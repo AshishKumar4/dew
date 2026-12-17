@@ -620,20 +620,24 @@ def test_a_moe_decodes_gate_up_and_down_read_their_groups_live_rows(name, tokens
     (`_kernel_loads`): a plain stream's at the least of its rungs holding them (`rings.Live`,
     `rings.live_rungs`: whole 8-row tiles doubling to the block's), a copy a rung, and a gathered stream's
     gather bounded by their count (`rings.Rows.live`, `gathered.Gathers`' `bounded`: its count an operand),
-    where the same tile over 8192 tokens' groups, whose rows fill their tiles (past `groups * block_m`:
-    `mosaic_gpu.reads_live_rows`), loads each tile whole, as every tile read its rows, mostly other
-    experts', over each column tile; each compiles within the part's resources as its model plans it."""
+    where the same tile, unsplit, over twice as many rows as its groups' tiles hold (past `groups *
+    block_m`: `mosaic_gpu.reads_live_rows`), loads each tile whole, as every tile read its rows, mostly
+    other experts', over each column tile; each compiles within the part's resources as its model plans
+    it."""
     from test_kernel_configs import _compile_tiles
 
-    for (fn, shapes), (filled, filled_shapes) in zip(_moe_decode(tokens), _moe_decode(8192), strict=True):
+    for at, (fn, shapes) in enumerate(_moe_decode(tokens)):
         with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"):
             with tuning.seen() as launches:
-                decode = _kernel_loads(jax.make_jaxpr(fn)(*shapes).jaxpr)
+                jax.eval_shape(fn, *shapes)
             [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
             tile = launch.config
-            with tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-                whole = _kernel_loads(jax.make_jaxpr(filled)(*filled_shapes).jaxpr)
-        assert isinstance(tile, tiling.Tiles) and decode > whole, (fn.__name__, tile, decode, whole)
+            assert isinstance(tile, tiling.Tiles), tile
+            filled, filled_shapes = _moe_decode(2 * 256 * tile.block_m // 8)[at]
+            with tuning.pinned({grouped_matmul.MosaicGmm: dataclasses.replace(tile, splits=1)}):
+                decode, whole = (_kernel_loads(jax.make_jaxpr(each)(*operands).jaxpr)
+                                 for each, operands in ((fn, shapes), (filled, filled_shapes)))
+        assert decode > whole, (fn.__name__, tile, decode, whole)
         _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} of {tokens} tokens", tile)])
 
 
