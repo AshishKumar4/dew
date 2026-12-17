@@ -608,10 +608,13 @@ def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_w
 
     mixed, traced = jnp.asarray([fewest, 3], jnp.int32), jax.jit(recorded)
     held = np.asarray(traced(CheckedPasses(mixed, fewest)))
-    for row, count in enumerate((fewest, 3)):
-        # The row's context as the one program records it for rows all at its count, bit for bit.
-        alone = np.asarray(traced(CheckedPasses(jnp.full((2,), count, jnp.int32), fewest)))
-        np.testing.assert_array_equal(held[row], alone[row], err_msg=str(count))
+    # Each row's context as the one program records it for every row at one count, bit for bit: a prompt's at
+    # the short count apart from its own at every pass, so each row's is its own count's.
+    short, every = (np.asarray(traced(CheckedPasses(jnp.full((2,), count, jnp.int32), fewest)))
+                    for count in (fewest, 3))
+    assert not any(np.array_equal(short[row], every[row]) for row in range(2))
+    np.testing.assert_array_equal(held[0], short[0])
+    np.testing.assert_array_equal(held[1], every[1])
     if fewest > 1:
         with pytest.raises(ValueError):
             recorded(fewest - 1)
