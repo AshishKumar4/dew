@@ -1128,7 +1128,7 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
     one axis, which JAX refuses (a Mamba layer's `A_log` decaying each step, a two-dimensional bias added to
     a product). Followed into the programs `jaxpr` runs (`_handed`) and out of what they return, each
     result computed as its program computes it (a layer boundary's tie hands its parameters on as they are),
-    a while loop's carry after any number of iterations (`looped`); an operation whose programs are no such
+    a while loop's carry after any number of iterations (`_looped`); an operation whose programs are no such
     call's, computed from everything it was handed."""
     found: set[int] = set()
 
@@ -1142,7 +1142,7 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
             if equation.primitive in CONTRACTIONS or opaque(equation):
                 read = frozenset()
             elif equation.primitive is jax.lax.while_p:
-                looped(equation, held, active)
+                _looped(equation, held, active, walk)
                 continue
             elif operands and all(inner is not None for inner, _ in handed):
                 programs: dict[int, tuple[jcore.Jaxpr, dict, set]] = {}
@@ -1174,45 +1174,47 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
                 held.update(dict.fromkeys(equation.outvars, read))
         return held, active
 
-    def looped(equation: jcore.JaxprEqn, held: dict, active: set) -> None:
-        # A while loop's results its carry after none, one or many iterations: each carried value what it
-        # enters with joined with what the body returns of it, to a fixed point (the sets only grow), the
-        # predicate read at each; the body alone makes its results.
-        (predicate, body), (tested, stepped) = loop_programs(equation), loop_counts(equation)
-        given, carried = equation.invars[:tested + stepped], equation.invars[tested + stepped:]
-        reads = [held.get(atom, frozenset()) if isinstance(atom, jcore.Var) else frozenset()
-                 for atom in carried]
-        acts = [isinstance(atom, jcore.Var) and atom in active for atom in carried]
-
-        def entered(program: jcore.Jaxpr, consts) -> tuple[dict, set]:
-            pairs = [*zip(program.invars[:len(consts)], consts, strict=True)]
-            inner = {var: held[atom] for var, atom in pairs if isinstance(atom, jcore.Var) and atom in held}
-            acting = {var for var, atom in pairs if isinstance(atom, jcore.Var) and atom in active}
-            for var, read, act in zip(program.invars[len(consts):], reads, acts, strict=True):
-                if read:
-                    inner[var] = read
-                if act:
-                    acting.add(var)
-            return inner, acting
-
-        while True:
-            walk(predicate.jaxpr, *entered(predicate.jaxpr, given[:tested]))
-            made, making = walk(body.jaxpr, *entered(body.jaxpr, given[tested:]))
-            more = [read | made.get(out, frozenset()) if isinstance(out, jcore.Var) else read
-                    for read, out in zip(reads, body.jaxpr.outvars, strict=True)]
-            acting = [act or (isinstance(out, jcore.Var) and out in making)
-                      for act, out in zip(acts, body.jaxpr.outvars, strict=True)]
-            if (more, acting) == (reads, acts):
-                break
-            reads, acts = more, acting
-        for out, read, act in zip(equation.outvars, reads, acts, strict=True):
-            if act:
-                active.add(out)
-            elif read:
-                held[out] = read
-
     walk(jaxpr, {var: frozenset({index}) for index, var in enumerate(matrices)}, set(activations))
     return [index in found for index in range(len(matrices))]
+
+
+def _looped(equation: jcore.JaxprEqn, held: dict, active: set,
+            walk: Callable[[jcore.Jaxpr, dict, set], tuple[dict, set]]) -> None:
+    """`mixed_reads`' walk (`walk`) of a while loop (`jax.lax.while_p`), its results' reads and activity set
+    in `held` and `active`: its carry after none, one or many iterations, each carried value what it enters
+    with joined with what the body returns of it, to a fixed point (the sets only grow), the predicate read
+    at each; the body alone makes its results."""
+    (predicate, body), (tested, stepped) = loop_programs(equation), loop_counts(equation)
+    given, carried = equation.invars[:tested + stepped], equation.invars[tested + stepped:]
+    reads = [held.get(atom, frozenset()) if isinstance(atom, jcore.Var) else frozenset() for atom in carried]
+    acts = [isinstance(atom, jcore.Var) and atom in active for atom in carried]
+
+    def entered(program: jcore.Jaxpr, consts) -> tuple[dict, set]:
+        pairs = [*zip(program.invars[:len(consts)], consts, strict=True)]
+        inner = {var: held[atom] for var, atom in pairs if isinstance(atom, jcore.Var) and atom in held}
+        acting = {var for var, atom in pairs if isinstance(atom, jcore.Var) and atom in active}
+        for var, read, act in zip(program.invars[len(consts):], reads, acts, strict=True):
+            if read:
+                inner[var] = read
+            if act:
+                acting.add(var)
+        return inner, acting
+
+    while True:
+        walk(predicate.jaxpr, *entered(predicate.jaxpr, given[:tested]))
+        made, making = walk(body.jaxpr, *entered(body.jaxpr, given[tested:]))
+        more = [read | made.get(out, frozenset()) if isinstance(out, jcore.Var) else read
+                for read, out in zip(reads, body.jaxpr.outvars, strict=True)]
+        acting = [act or (isinstance(out, jcore.Var) and out in making)
+                  for act, out in zip(acts, body.jaxpr.outvars, strict=True)]
+        if (more, acting) == (reads, acts):
+            break
+        reads, acts = more, acting
+    for out, read, act in zip(equation.outvars, reads, acts, strict=True):
+        if act:
+            active.add(out)
+        elif read:
+            held[out] = read
 
 
 def _handed(equation: jcore.JaxprEqn, index: int) -> list[tuple[jcore.Jaxpr, jcore.Var]] | None:
