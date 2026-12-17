@@ -59,6 +59,25 @@ def is_settled(value) -> bool:
     return any(value is held for held in _SETTLED.get())
 
 
+def settled_through(function: Callable, operands) -> Callable:
+    """`function` as a trace of `operands` calls it with fresh tracers of them (a platform's branch, a
+    batching rule's body, a launch's capture or lowering), those at the places of `operands`' settled leaves
+    (`derivatives.settled_places`) settled again within it (`derivatives.settled_again`): a retraced value is
+    another object, which no enclosing `settled` names (row 17550: a step's settled weights reached their
+    launches unsettled through such traces)."""
+    from dew.nn import derivatives
+
+    places = derivatives.settled_places(jax.tree.leaves(operands))
+    if not places:
+        return function
+
+    def again(*args, **kwargs):
+        with derivatives.settled_again(jax.tree.leaves((args, kwargs)), places):
+            return function(*args, **kwargs)
+
+    return again
+
+
 def settled_view(view, source):
     """`view`, a launch's reading of `source` as it lies (a dense matrix as its one group, `gemm.as_groups`),
     settled within the enclosing `settled` where `source` is (`is_settled`): the same bytes, whose compiled

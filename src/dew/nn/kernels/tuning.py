@@ -51,7 +51,7 @@ from dew._files import Publisher, is_uri, publisher
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 from dew.algebra.terms import opaque, parameter_key
-from dew.nn import derivatives, programs
+from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import owned_program
 from dew.telemetry.instrumentation import LAUNCH
@@ -587,24 +587,22 @@ class KernelOp(tokamax.Op):
                   walk: Callable | None, awaiting: tuple | None = None):
         """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
         alone. A certification captures the actual call unless the op states a narrower walk."""
-        from dew.nn.kernels.templates import launch_names, report
+        from dew.nn.kernels.templates import bodies, launch_names, report
 
         if awaiting is None and not hooked:
             return walk(args, kwargs) if walk is not None else self._fwd(*args, config=config, **kwargs)[0]
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
-        # The call's settled arrays, settled again as the trace's fresh tracers of them: a settled launch
-        # traces as the call reads it (row 17550: its capture traced it unsettled).
-        places = derivatives.settled_places(arrays)
 
         def renamed(only: Callable | None) -> tuple:
             def call(*xs):
                 args, kwargs = fill(xs)
-                with derivatives.settled_again(xs, places):
-                    if only is not None:
-                        return only(args, kwargs)
-                    return self._fwd(*args, config=config, **kwargs)[0]
+                if only is not None:
+                    return only(args, kwargs)
+                return self._fwd(*args, config=config, **kwargs)[0]
 
-            closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
+            # Its settled arrays settled again as the trace's fresh tracers (`bodies.settled_through`).
+            traced = bodies.settled_through(call, arrays)
+            closed, shapes = jax.make_jaxpr(traced, return_shape=True)(*arrays)
             return closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr)), shapes
 
         closed, shapes = renamed(walk)
@@ -881,30 +879,29 @@ class KernelOp(tokamax.Op):
         their abstract values, each of its array's manual axis type in its call's map
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
-        from dew.nn.kernels.templates import launch_names
+        from dew.nn.kernels.templates import bodies, launch_names
 
         dynamic, fill = programs.holes((ba.args, ba.kwargs),
                                        lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
         walk = None if config is None else self.certified_walk(ba, config)
-        # The call's settled arrays, settled again as the lowering's fresh tracers of them: a settled launch
-        # lowers as the call's reads it (row 17550: a certification lowered it unsettled).
-        places = derivatives.settled_places(dynamic)
 
         def fn(*arrays):
             args, kwargs = fill(arrays)
             if "interpret" in kwargs:
                 kwargs = {**kwargs, "interpret": False}
-            with derivatives.settled_again(arrays, places):
-                if config is None:
-                    return self(*args, **kwargs)
-                # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
-                # launch's register models (`refusals.Launch.kernels`).
-                with launch_names.launching(self, ba, config) as hooks:
-                    return self._captured(config, args, kwargs, hooks, walk)
+            if config is None:
+                return self(*args, **kwargs)
+            # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
+            # launch's register models (`refusals.Launch.kernels`).
+            with launch_names.launching(self, ba, config) as hooks:
+                return self._captured(config, args, kwargs, hooks, walk)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
-        return fn, tuple(programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
-                         for leaf, each in zip(dynamic, typed, strict=True))
+        # Lowered with its settled arrays settled again as the lowering's fresh tracers of them, as the call
+        # reads them (`bodies.settled_through`).
+        return bodies.settled_through(fn, dynamic), tuple(
+            programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
+            for leaf, each in zip(dynamic, typed, strict=True))
 
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
         """Arrays at `specs` to time the launch on: normal floats, zero integers."""

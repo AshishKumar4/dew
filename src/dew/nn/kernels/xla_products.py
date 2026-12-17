@@ -100,8 +100,13 @@ def dispatched(kernel, portable, interpret_on_cpu: bool, *operands):
     branch selects, then runs eagerly on the committed device (row 11887)."""
     from jax.core import Tracer
 
+    from dew.nn.kernels.templates import bodies
+
     def run():
         branches, default = _on_platform(kernel, portable, interpret_on_cpu)
+        # Each branch traced with the operands' settled arrays settled again (`bodies.settled_through`).
+        default = bodies.settled_through(default, operands)
+        branches = {name: bodies.settled_through(branch, operands) for name, branch in branches.items()}
 
         def call(*args):
             return jax.lax.platform_dependent(*args, default=default, **branches)
