@@ -179,14 +179,16 @@ def _negated(next_fun, args, kwargs, context):
 
 @pytest.mark.parametrize("caller", ["observed", "intercepted"])
 def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_cache_as_a_plain_step(caller):
-    """A QSA decoder's cached steps whose caller captures its indexer's norm (`capture_intermediates`) or
-    replaces what it returns (`nn.intercept_methods`, negated): an observed step normalizes the cache's
-    windows once, their means as the cache keeps them (`[2, 16, 16]`), and no window its key closes
-    (`[2, 1, 16]`); a replaced one ranks them by the replaced norm alone. Either way the cache keeps the
-    windows' means, which no norm reads, so a step after them, no longer observed or replaced, computes what
-    a step of a run never observed or replaced does, bit for bit."""
+    """A decoder of one QSA layer (its cache what its inputs write, none of its outputs), its cached steps'
+    caller capturing its indexer's norm (`capture_intermediates`) or replacing what it returns
+    (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, their means as
+    the cache keeps them (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks
+    them by the replaced norm alone. Either way the cache keeps the windows' means, which no norm reads, so a
+    step after them, no longer observed or replaced, computes what a step of a run never observed or
+    replaced does, bit for bit."""
     capacity = 32
-    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32")
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32",
+                    num_layers=1)
     tokens = jnp.asarray(np.random.default_rng(17287).integers(0, 37, (2, 14)), jnp.int32)
     params = model.init(jax.random.key(0), tokens[:, :8])
 
