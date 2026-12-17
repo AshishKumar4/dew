@@ -39,7 +39,8 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 """A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
 on."""
 
-SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
+SEEDS = {"qsa key holes, a block of seven": 16, "qsa key holes, a step": 16,
+         "qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
          "qsa cached decode, longrope past its switch": 16, "qsa cached decode, 33 slots": 16,
          "qsa cached decode, 33 slots in pages of 3": 16, "qsa blocked decode": 16,
          "qsa blocked decode, gated and paged": 16, "qsa blocked decode of eight, packed": 16,
@@ -221,6 +222,40 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
         return jax.jit(lambda params, ids: model.apply(params, ids)[:, prompt - 1:])
 
     assert_as_exact(jax.jit(blocked), full(model), drawn(model, batch=4, length=length), label,
+                    seeds=SEEDS[label], truth_fn=full(float64(model)))
+
+
+@pytest.mark.parametrize("label", ["qsa key holes, a block of seven", "qsa key holes, a step"])
+def test_a_cached_qsa_call_hides_the_keys_its_caller_marks_invalid(label):
+    """A QSA decoder over 16 slots, windows of four and a budget of four, its first key marked invalid by
+    its caller (`attention_key_valid`): a cached call of seven queries over an empty cache (their kept keys
+    outnumbering the row's slots, the packed arm, `_bits_kept`) or a step after six (each query's kept keys
+    gathered, `_gathered`) on par with its full pass whose first key is marked invalid alike (check 1),
+    from its second query on: no query's unfinished run reads the hidden key and no window is scored by
+    it, where both arms read the row's occupancy alone and the first query's run exposed it."""
+    fields = {**QSA_FIELDS, "indexer_budget": 4, "indexer_compress_ratio": 4}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=16)
+    length, prompt = 7, 0 if "seven" in label else 6
+    # The first query sees no key but the hidden one: its output is no attention's.
+    first = max(prompt, 1)
+
+    def cached(params, ids):
+        hidden = jnp.ones((ids.shape[0], 16), bool).at[:, 0].set(False)
+        held = {"cache": allocated_cache(model, params, ids.shape[0])}
+        if prompt:
+            _, held = model.apply({**params, **held}, ids[:, :prompt], decode=True,
+                                  attention_key_valid=hidden, mutable=["cache"])
+        out, _ = model.apply({**params, **held}, ids[:, prompt:], decode=True, attention_key_valid=hidden,
+                             mutable=["cache"])
+        return out[:, first - prompt:]
+
+    def full(model):
+        def run(params, ids):
+            hidden = jnp.ones(ids.shape, bool).at[:, 0].set(False)
+            return model.apply(params, ids, attention_key_valid=hidden)[:, first:]
+        return jax.jit(run)
+
+    assert_as_exact(jax.jit(cached), full(model), drawn(model, batch=4, length=length), label,
                     seeds=SEEDS[label], truth_fn=full(float64(model)))
 
 
