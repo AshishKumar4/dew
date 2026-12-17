@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod exact;
 pub mod nvgpu_lean;
 pub mod op_work;
 pub mod work;
@@ -60,6 +61,12 @@ pub enum FactsError {
     },
     #[error("invalid ring stage count {stages}: a ring's copies through < 2 stages hide nothing")]
     InvalidRingStages { stages: i64 },
+    #[error("a chain list longer than one allocation holds (isize::MAX bytes)")]
+    UnrepresentableChains,
+    #[error("the {rate} rate is not positive")]
+    InvalidRate { rate: &'static str },
+    #[error("the {rate} rate rounds to zero or overflows from finite facts")]
+    UnrepresentableRate { rate: &'static str },
     #[error("invalid facts JSON: {0}")]
     InvalidJson(String),
     #[error("unknown Work field {0:?}")]

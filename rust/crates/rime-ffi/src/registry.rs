@@ -360,6 +360,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn persist_error_propagates_loudly_on_invalid_cache_dir() {
         let _guard = TEST_CACHE_LOCK.lock().unwrap();
         let prev = persistent_cache_dir();

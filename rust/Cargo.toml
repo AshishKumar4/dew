@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rime-facts",
     "crates/rime-canon",
+    "crates/rime-algebra",
     "crates/rime-ptx",
     "crates/rime-ffi",
     "crates/rime-py",
@@ -25,6 +26,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Kani (tools/kani.sh reads this manifest): harnesses may stub what Lean proves, #[kani::stub].
+[workspace.metadata.kani.unstable]
+stubbing = true
 
 [profile.release]
 opt-level = 3
