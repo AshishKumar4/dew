@@ -236,8 +236,9 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     if mtp_hc is not None:
         if model.num_nextn_predict_layers != 1:
             raise ValueError("mtp_hyper_connections requires a single prediction depth")
-        if mtp_hc.head != 'weighted':
-            raise ValueError("mtp_hyper_connections requires the V4 weighted stream-collapse head")
+        if mtp_hc.head not in ('weighted', 'gated'):
+            raise ValueError("mtp_hyper_connections requires a learned stream-collapse head, V4's weighted "
+                             "or Qwen4-Exp's gated")
         if model.hyper_connections is None or mtp_hc.hc_mult != model.hyper_connections.hc_mult:
             raise ValueError("mtp_hyper_connections must match the trunk's residual stream count")
     _kinds(model, kinds)

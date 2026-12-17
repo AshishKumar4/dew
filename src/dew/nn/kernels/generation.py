@@ -18,6 +18,7 @@ import functools
 import inspect
 import itertools
 import logging
+import math
 import os
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
@@ -485,6 +486,34 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
 platform_name: "CUDA"
 device_description_str: "{target.device_kind}"
 """
+
+
+@functools.cache
+def compile_only_tpus(topology: str) -> tuple:
+    """The devices of the TPU `topology` ('v5e:4x4', as `jax.experimental.topologies` names one,
+    `tpu_topology` one fitting a placement), none attached: libtpu compiles a program over them on any host
+    that holds it, as MaxText's train_compile does, a mesh's collectives included, as for that topology's
+    TPUs."""
+    import jax.experimental.topologies as topologies
+
+    return tuple(topologies.get_topology_desc(topology, "tpu").devices)
+
+
+def tpu_topology(generation: str, count: int) -> str:
+    """The smallest topology of the TPU `generation` holding `count` chips: its catalog's compile-only one
+    (`targets.GpuTarget.compile_topology`, 'v5e:2x2'), its smallest axis doubled (the last of those alike)
+    until it holds them, as TPU slices grow ('v5e:2x4', '4x4', '4x8'; 'v5p:2x2x2', '2x2x4', '2x4x4'). A
+    generation of no compile-only topology (a GPU's) is refused."""
+    stated = gpu_target(generation).compile_topology
+    if stated is None:
+        raise ValueError(f"{generation!r} states no compile-only TPU topology")
+    kind, _, shape = stated.partition(":")
+    axes = [int(size) for size in shape.split("x")]
+    while math.prod(axes) < count:
+        smallest = min(axes)
+        at = max(index for index, size in enumerate(axes) if size == smallest)
+        axes[at] *= 2
+    return f"{kind}:{'x'.join(map(str, axes))}"
 
 
 def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None,

@@ -312,7 +312,7 @@ CACHED = """
 import concurrent.futures, json, sys, threading
 import fsspec, jax
 from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
-from dew.nn.kernels import tuning, tuning_run, verdict_store
+from dew.nn.kernels import pick_store, tuning, verdict_store
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
@@ -325,7 +325,7 @@ print(on_the_host, records_root().startswith(sys.argv[1]))
 # Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
 verdict_store.store_choice("sm90", "a launch", (64, 128))
 verdict_store.store_verdict("sm90", "a launch", {})
-tuning_run._store("NVIDIA H100", {})
+pick_store._store("NVIDIA H100", {})
 print(verdict_store.stored_choice("sm90", "a launch") == (64, 128))
 verdict_store.choices_written()
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
@@ -352,8 +352,8 @@ def outdated(path):
     tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found[1])
     return found
 tuning._versioned = outdated
-tuning_run._store("NVIDIA H100", {})
-print(tuning_run._stored(picks, tuning._contents(picks)))
+pick_store._store("NVIDIA H100", {})
+print(pick_store._stored(picks, tuning._contents(picks)))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
 JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing

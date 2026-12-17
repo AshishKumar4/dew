@@ -261,7 +261,39 @@ class FitEnded:
         if error is None or (isinstance(error, SystemExit) and error.code in (0, None)):
             return cls('preempted' if preempted else 'completed', seconds)
         return cls('interrupted' if isinstance(error, KeyboardInterrupt) else 'failed', seconds,
-                   f'{type(error).__name__}: {error}', ''.join(traceback.format_exception(error)))
+                   f'{type(error).__name__}: {error}', _traced(error))
+
+
+def _traced(error: BaseException) -> str:
+    """`error`'s traceback, its causes', the failures it was raised handling before it and an exception
+    group's members' (`asyncio.TaskGroup`'s), as `traceback.format_exception` writes them, each frame by its
+    file, line and function alone: no frame's source quoted nor its file touched, which reading every
+    frame's file (`linecache`) made a wait of its own wherever a source path is slow to reach (a failed
+    fit's end record on a CI task, 41 s of its 42). Python's own formatter of the exceptions' tree, taken
+    with no frame (`limit=0`, so it walks no file), each exception's frames then set from its own traceback
+    with no source line (row 17471: a writer of its own left out a group's members)."""
+    held = traceback.TracebackException.from_exception(error, limit=0)
+    _framed(held, error, set())
+    return "".join(held.format())
+
+
+def _framed(held: traceback.TracebackException, error: BaseException, seen: set[int]) -> None:
+    """`held`, Python's reading of `error` taken with no frame, given `error`'s frames, each its file, line
+    and function with no source line (`FrameSummary`'s `line`, which no file is read for), and so each
+    exception it was caused by, raised handling or groups, as `held` holds it."""
+    if id(held) in seen:
+        return
+    seen.add(id(held))
+    held.stack = traceback.StackSummary.from_list([
+        traceback.FrameSummary(frame.f_code.co_filename, line, frame.f_code.co_name, lookup_line=False,
+                               line="")
+        for frame, line in traceback.walk_tb(error.__traceback__)])
+    pairs = [(held.__cause__, error.__cause__), (held.__context__, error.__context__),
+             *zip(held.exceptions or (), error.exceptions if isinstance(error, BaseExceptionGroup) else (),
+                  strict=False)]
+    for each, raised in pairs:
+        if each is not None and raised is not None:
+            _framed(each, raised, seen)
 
 
 @dataclasses.dataclass(frozen=True)

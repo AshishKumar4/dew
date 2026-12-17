@@ -1079,3 +1079,54 @@ def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
         kinds = ("data/rows/", "data/rejected/")
         counted = [value for name, value in rolled.items() if name.startswith(kinds)]
         assert all(value == 0 for value in counted)
+
+
+class Several(Exception):
+    """An error of a library's own naming `exceptions` that is no exception group."""
+
+    exceptions = None
+
+
+@pytest.mark.parametrize("failure", ["caused", "grouped", "named"])
+def test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source(failure):
+    """A failed run's end record (`FitEnded.outcome`) holds its failure's traceback as Python writes one,
+    each frame by its file, line and function, with its cause, or an exception group's every member and
+    theirs (row 17471: a group's members were left out), an error of its own naming `exceptions` as any
+    other (its review: its `exceptions` were read as a group's), and touches no frame's file, which reading
+    every frame's file made a wait of its own where a source path is slow to reach (a cached file's check
+    stats it)."""
+    import traceback
+    from unittest import mock
+
+    def reading(kind: type[Exception], said: str):
+        raise kind(said)
+
+    def failing():
+        if failure == "grouped":
+            raised = []
+            for kind, said in ((KeyError, "a key this run cannot read"), (ValueError, "a value it cannot")):
+                try:
+                    reading(kind, said)
+                except Exception as each:
+                    raised.append(each)
+            raise ExceptionGroup("the run's tasks failed", raised)
+        if failure == "named":
+            reading(Several, "a library's failure")
+        try:
+            reading(KeyError, "a key this run cannot read")
+        except KeyError as missing:
+            raise RuntimeError("a run that cannot go on") from missing
+
+    with pytest.raises(Exception) as raised:
+        failing()
+    touched = AssertionError("a frame's file was touched")
+    with (mock.patch("linecache.getline", side_effect=touched),
+          mock.patch("linecache.checkcache", side_effect=touched),
+          mock.patch("linecache.lazycache", side_effect=touched),
+          mock.patch("linecache.updatecache", side_effect=touched)):
+        ended = FitEnded.outcome(1.0, raised.value)
+    # Python's own text of the failure, each frame given no source line.
+    with mock.patch("linecache.getline", return_value=""):
+        written = "".join(traceback.format_exception(raised.value))
+    assert ended.traceback == written
+
