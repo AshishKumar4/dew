@@ -20,13 +20,14 @@ import bisect
 import dataclasses
 import functools
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
+from dew._records import integer
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch, token_fields, token_layout
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -373,6 +374,52 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
     return rows, dealt
 
 
+class _WholeBatches(pygrain.IterDataset[list[Batch]]):
+    """A stream's whole batches of `size` rows (`_delivered_stream`), handed on as they come, its position the
+    one the stream's rows batched again at that size hold (Grain's flat map of the batches under a batch of
+    its rows): where its batches stand before the one it handed last, and that batch's rows it handed, all
+    or none (`next_index_in_buffer`). One cursor at the boundary the stages moving the batches read, so a
+    position saved where a read gave the rows on and batched them again resumes here, and one saved here
+    resumes there (row 17393: the batches' own position, a level shallower, refused that one)."""
+
+    def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int):
+        super().__init__(parent)
+        self._batches, self._size = parent, size
+
+    def __iter__(self) -> pygrain.DatasetIterator[list[Batch]]:
+        return _WholeBatchesIterator(self._batches.__iter__(), self._size)
+
+
+class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
+    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int):
+        super().__init__(parent)
+        self._batches, self._size = parent, size
+        self._before, self._handed = parent.get_state(), 0
+
+    def __next__(self) -> list[Batch]:
+        self._before = self._batches.get_state()
+        batch = next(self._batches)
+        self._handed = self._size
+        return batch
+
+    def get_state(self) -> dict[str, object]:
+        return {"parent": self._before, "next_index_in_buffer": self._handed}
+
+    def set_state(self, state: Mapping[str, object]) -> None:
+        handed = integer(state["next_index_in_buffer"], "the rows of a delivered batch handed on")
+        if handed not in (0, self._size):
+            raise ValueError(f"a delivered batch of {self._size} rows is handed on whole or not at all, and "
+                             f"the saved position handed {handed} of its rows")
+        self._batches.set_state(state["parent"])
+        self._before, self._handed = state["parent"], handed
+        if handed:
+            # The batch handed last, read again past (none where the batches ended there).
+            next(self._batches, None)
+
+    def close(self) -> None:
+        self._batches.close()
+
+
 @dataclasses.dataclass(frozen=True)
 class _Rows(gx.FlatMapTransform):
     """A chunk of a stream's rows (a list, `_delivered_stream`) given row by row again."""
@@ -403,6 +450,8 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
         # Each row numbered before its batch moves, so the counts it carries release where it is given.
         numbered = Numbered(gx.FlatMapIterDataset(placed, _Rows(size)), reach=hold.reach)
         placed = numbered.batch(size, batch_fn=list)
+    else:
+        placed = _WholeBatches(placed, size)
     for at in placing:
         placed = build.stage(placed, pipeline.stages[at], pipeline, over, at, counted=False)
     rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))

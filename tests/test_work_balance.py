@@ -5,6 +5,7 @@ import contextlib
 import functools
 import itertools
 import json
+from pathlib import Path
 
 import grain.python as pygrain
 import jax
@@ -660,6 +661,23 @@ def test_a_balanced_reads_payloads_run_in_written_order_on_the_batches_it_deals(
         with contextlib.closing(train(DataPartition())) as resumed:
             resumed.set_state(state)
             assert given + draws(resumed) == dealt[0], at
+
+
+def test_a_position_main_saved_of_an_elastic_ramped_read_whose_batches_move_resumes_as_it_was_read():
+    """A position main saved at 0efc8f38f of an elastic balanced read ramped from 4 records a step, whose
+    batches a shuffle moves with no count held there (`saved_positions_support.elastic_ramped_moved`), while
+    its read gave the batches' rows on and batched them again before the shuffle: this Dew, which hands the
+    batches on as they come, resumes it and reads what a read of the same chain stopped where it stopped
+    reads after it (`dew.data.balance._WholeBatches`, row 17393: its restore refused the position)."""
+    from resumed_support import resumed_as_read
+    from saved_positions_support import SAVED
+
+    loader, steps = SAVED["elastic_ramped_moved"]
+    saved = (Path(__file__).with_name("fixtures") / "positions" / "main-0efc8f38f"
+             / "elastic_ramped_moved.position")
+    stopped, restored = resumed_as_read(loader, steps, saved.read_bytes(),
+                                        lambda batch: np.asarray(batch["id"]).tolist(), 6)
+    assert restored == stopped and stopped
 
 
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
