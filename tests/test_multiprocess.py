@@ -200,7 +200,7 @@ def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survi
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
     assert sorted(report["stopped"] for report in reports) == sorted([stop, "PeerFailure"])
     if mode == "interrupted_validation":
-        # The rollback's failure rides the interrupt, the failure the run ends with.
+        # The rollback's injected failure rides the interrupt, the failure the run ends with, on every rank.
         assert all(report["noted"] for report in reports), reports
 
 
@@ -1284,6 +1284,18 @@ def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_w
         assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True,
                           "control": {"consumed_examples": worker.BATCH, "patience": 3}, "window": 1,
                           "retried": {"consumed_examples": worker.BATCH}}, report
+
+
+@pytest.mark.distributed
+def test_a_pools_local_step_an_earlier_dew_wrote_restores_its_clocks_reached_rows(tmp_path):
+    """A pool's local step holding a message clock's tables as an earlier Dew wrote them, a row a knot some
+    no count reaches, each split over the pool along its rows, restores onto the run's own template on every
+    process, each table read where the step wrote it and its reached rows taken (`checkpoints._legacy.asked`;
+    row 17320's review: the read asked them whole along their rows, which the step's placement check
+    refused)."""
+    reports = run_pool("legacy_clocks", tmp_path / "out", 2, name="clocks", run_dir=tmp_path / "run",
+                       fsdp_size=2, local_dir=tmp_path / "local")
+    assert reports == [{"as_written": True}] * 2, reports
 
 
 @pytest.mark.distributed

@@ -48,7 +48,6 @@ import dataclasses
 import enum
 import functools
 import hashlib
-import importlib.metadata
 import inspect
 import json
 import logging
@@ -62,13 +61,13 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
-from egglog import ConvertError, String, Vec, f64, get_callable_args, i64
 from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, Primitive, primitives
 
+import _rime
 from dew import _code, _environment, _files
 from dew._builds import dew_cache_dir
-from dew.algebra import _bind, records, rules, terms
+from dew.algebra import records, rules, terms
 from dew.algebra.terms import Term
 
 if TYPE_CHECKING:
@@ -76,8 +75,8 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-FORMAT = 6
-"""The entries' layout and key, in every key: an entry of another is never read."""
+FORMAT = 8
+"""The entries' layout and key, in every key: an entry of another is never read (`RIMEDER1` framed)."""
 
 CONSTRUCTORS: Mapping[str, Callable] = {
     **{written.constructor: getattr(Term, written.constructor) for written in terms.WRITTEN.values()},
@@ -124,7 +123,8 @@ def shipped() -> str:
 
 
 DERIVING = ("dew.algebra", "dew.nn.programs", "dew.nn.precision_values", "dew.nn.division_primitive",
-            "dew.nn.kernels.targets", "dew._rime.facts", "dew._rime.op_work")
+            "dew.nn.kernels.targets", "dew._rime.facts", "dew._rime.op_work",
+            "dew._rime.algebra", "dew._rime.algebra_proofs")
 """The packages and modules whose code in `derive`'s closure a derivation runs, keyed (`key`): the algebra's
 (its rules, engine, extractor, codec and pricing), the dtype and precision tables its proofs and prices
 read, and the templates' pricing, product modes, device facts and the program forms it prices. What else
@@ -174,9 +174,13 @@ def written_digest(*written: list) -> str:
 
 @functools.cache
 def versions() -> tuple[str, str, str, tuple[int, ...]]:
-    """egglog's, JAX's, NumPy's and Python's versions (`key`), read once: egglog's package metadata is a
-    millisecond's file reading at each ask."""
-    return importlib.metadata.version("egglog"), jax.__version__, np.__version__, tuple(sys.version_info[:2])
+    """Rime's version + Rust algebra source digest, JAX's, NumPy's and Python's versions (`key`)."""
+    return (
+        f"{_rime.RIME_CORE_VERSION}+{_rime.RIME_ALGEBRA_SOURCE_DIGEST[:16]}",
+        jax.__version__,
+        np.__version__,
+        tuple(sys.version_info[:2]),
+    )
 
 
 def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
@@ -190,25 +194,21 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     entry, else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to
     decode, raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so
     such an entry is no state a run leaves, and none is ever read in its region's place."""
-    for held in (directory(), shipped()):
-        path = os.path.join(held, f"{name}.json")
-        try:
-            with open(path, "rb") as file:
-                text = file.read()
-            break
-        except FileNotFoundError:
-            continue
-    else:
+    try:
+        found = _rime.algebra_store_read_from_dirs(
+            [directory(), shipped()], f"{name}.json", _store_key(name)
+        )
+    except _rime.StoreTornError:
+        _log.info("the stored derivation %s is torn: derived afresh and written whole", name)
+        return None
+    if found is None:
         _log.debug("no stored derivation %s: derived afresh", name)
         return None
+    path, payload = found
     try:
-        record = _record(name, text)
+        record = _decode_payload(payload)
         made = bound(record, region, assembled, rescaled=rescaled)
-    except Torn:
-        _log.info("the stored derivation %s is torn: derived afresh and written whole", path)
-        return None
-    except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
-            ConvertError) as failed:
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
     records.record_stored("hit")
     return made, record
@@ -236,7 +236,7 @@ def bound(record: Mapping, region: terms.Region, assembled: Callable[..., _Forms
                        states=len(_listed(record["steps"])), rescaled=rescaled)
     made = assembled(record, decoded=decoded, value=_value)
     # Each literal a derivation appends is shaped as it is (`_appended`).
-    shapes = [(Term.literal(i64(index)), literal.shape)
+    shapes = [(Term.literal(index), literal.shape)
               for index, literal in enumerate(literals, start=len(region.literals))]
     region.params.extend(params)
     region.literals.extend(literals)
@@ -286,30 +286,39 @@ def entry(path: str | os.PathLike) -> bool:
     return True
 
 
-def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
-    """The record an entry `name` of `text` holds, its digest checked before its body is parsed (`_summed`: a
-    text not its own is never read, `Torn`) and its format `layout`; `ValueError` otherwise
-    (`RecursionError` where a body of its own nests past Python's depth)."""
-    summed, _, body = text.decode(errors="replace").partition("\n")
-    if summed != _summed(name, body):
-        raise Torn("an entry whose digest is not its own")
-    record = json.loads(body)
+def _store_key(name: str) -> str:
+    """Domain-separated 32-byte BLAKE3 key hex binding `RIMEDER1` frames to `name`."""
+    return _rime.blake3_domain_bytes("dew.algebra.stored.v1", name.encode("utf-8"))
+
+
+def _decode_payload(payload: bytes, layout: int = FORMAT) -> dict:
+    record = json.loads(payload.decode("utf-8"))
     if not isinstance(record, dict) or record.get("format") != layout:
         raise ValueError("an entry of another layout")
     return record
 
 
-def _framed(name: str, record: Mapping) -> str:
-    """`record` as the text of the entry `name`: its body's digest (`_summed`), then its body, as `_record`
-    reads it."""
-    body = json.dumps(record, sort_keys=True)
-    return f"{_summed(name, body)}\n{body}"
+def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
+    """The record an entry `name` of `text` holds, BLAKE3-verified by `rime-algebra` (`RIMEDER1`)
+    before JSON decoding (`Torn` on checksum/magic/key failure) and checked against `layout`."""
+    try:
+        payload = _rime.algebra_store_decode(_store_key(name), text)
+    except _rime.StoreTornError as err:
+        raise Torn(str(err)) from None
+    return _decode_payload(payload, layout)
 
 
-def _summed(name: str, body: str) -> str:
-    """The digest an entry `name` of text `body` is written under: an entry is read only where it is its
-    own."""
-    return hashlib.blake2b(f"{name}\n{body}".encode(), digest_size=20).hexdigest()
+def _framed(name: str, record: Mapping) -> bytes:
+    """`record` encoded as a self-verifying `RIMEDER1` BLAKE3 binary frame bound to `name`."""
+    body = json.dumps(record, sort_keys=True).encode("utf-8")
+    return _rime.algebra_store_encode(_store_key(name), body)
+
+
+def _write_framed(path: str, name: str, record: Mapping) -> None:
+    if _one_directory(directory(), shipped()):
+        raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
+    body = json.dumps(record, sort_keys=True).encode("utf-8")
+    _rime.algebra_store_write_file(path, _store_key(name), body)
 
 
 def stored(name: str, region: terms.Region, params_from: int, literals_from: int, shapes_from: int,
@@ -355,14 +364,12 @@ def encoded_parameter(primitive: Primitive, params: Mapping) -> list:
 
 
 def written(name: str, record: Mapping) -> None:
-    """`record` written as the entry `name` in Dew's cache; `Unstated` where Dew's cache is the read-only
-    store, `OSError` where it cannot be written. Renamed into place whole but not flushed to the disk first
-    (`durable=False`): an entry is read only where its digest is its own (`_record`), so one a crash leaves
-    torn is a miss, derived again (110 flushes, 1.1 s of a cold laws case's 54 s)."""
-    _write(os.path.join(directory(), f"{name}.json"), _framed(name, record))
+    """`record` written as the entry `name` in Dew's cache via Rust `rime-algebra`'s atomic `RIMEDER1`
+    file store (`Unstated` where Dew's cache is the read-only store, `OSError` on write failure)."""
+    _write_framed(os.path.join(directory(), f"{name}.json"), name, record)
 
 
-def _write(path: str, text: str) -> None:
+def _write(path: str, text: str | bytes) -> None:
     if _one_directory(directory(), shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -403,17 +410,19 @@ VERDICTS = "verdicts"
 (`dew.algebra.extract._Program._least`), named by the program, its solver's identity and the code that
 writes and reads it (`verdict_code`)."""
 
-VERDICT_FORMAT = 1
-"""The layout of a verdict's record (`keep_verdict`): its optimum and each variable's value."""
+VERDICT_FORMAT = 2
+"""The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual
+bound."""
 
 
 class Verdict(NamedTuple):
     """The oracle's verdict as one read of the store found it (`verdict`): `held` its optimum and its
     variables' values, None where it was `missing` (no file) or `refused` (a file whose text is not its own,
-    `_record`, or a record of another layout, width or no finite optimum)."""
+    `_record`, or a record of another layout, width or no finite optimum), plus optional `dual_bound`."""
 
     held: tuple[float, np.ndarray] | None
     refused: bool
+    dual_bound: float | None = None
 
 
 def verdict(name: str, width: int) -> Verdict:
@@ -421,33 +430,46 @@ def verdict(name: str, width: int) -> Verdict:
     and whether a file its read found was refused: all of one read, so a verdict another process keeps after
     it found none never reads as refused (row 15830)."""
     try:
-        with open(_verdict_path(name), "rb") as file:
-            text = file.read()
-    except FileNotFoundError:
-        return Verdict(None, refused=False)
+        payload = _rime.algebra_store_read_file(_verdict_path(name), _store_key(name))
+    except _rime.StoreTornError as error:
+        _log.debug("the oracle's verdict %s is torn: %s", name, error)
+        return Verdict(None, refused=True)
     except OSError as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return Verdict(None, refused=True)
+    if payload is None:
+        return Verdict(None, refused=False)
     try:
-        record = _record(name, text, VERDICT_FORMAT)
+        record = _decode_payload(payload, VERDICT_FORMAT)
         optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
+        raw_db = record.get("dual_bound")
+        dual_bound = None if raw_db is None else float(raw_db)
     except (ValueError, TypeError, KeyError, RecursionError) as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return Verdict(None, refused=True)
-    if chosen.shape != (width,) or not math.isfinite(optimum):
+    if (chosen.shape != (width,) or not math.isfinite(optimum)
+            or (dual_bound is not None and not math.isfinite(dual_bound))):
         _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
         return Verdict(None, refused=True)
-    return Verdict((optimum, chosen), refused=False)
+    return Verdict((optimum, chosen), refused=False, dual_bound=dual_bound)
 
 
-def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
-    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written, as `written`
-    writes an entry (not flushed: a torn one is no verdict, `verdict`); none where it is the read-only store
-    or cannot be written, the program solved again where next asked."""
+def keep_verdict(
+    name: str, optimum: float, chosen: np.ndarray, *, dual_bound: float | None = None
+) -> None:
+    """The oracle's verdict `name`, `optimum` at `chosen` (with optional verified `dual_bound`), written
+    where the store is written, as `written` writes an entry (not flushed: a torn one is no verdict,
+    `verdict`); none where it is the read-only store or cannot be written, the program solved again where
+    next asked."""
     try:
-        record = {"format": VERDICT_FORMAT, "optimum": float(optimum),
-                  "chosen": np.asarray(chosen, float).tolist()}
-        _write(_verdict_path(name), _framed(name, record))
+        record: dict[str, object] = {
+            "format": VERDICT_FORMAT,
+            "optimum": float(optimum),
+            "chosen": np.asarray(chosen, float).tolist(),
+        }
+        if dual_bound is not None:
+            record["dual_bound"] = float(dual_bound)
+        _write_framed(_verdict_path(name), name, record)
     except (OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
@@ -467,9 +489,21 @@ def verdict_code(*writers: Callable) -> str | None:
     the program's own arrays name) reads the verdicts kept before it (row 15797). None where that code's
     source cannot be read (a sourceless import, a checkout whose file is gone since it was imported): no
     verdict is named, read or kept then, and every program is solved."""
-    digest = hashlib.blake2b(f"{VERDICT_FORMAT}".encode(), digest_size=20)
+    digest = hashlib.blake2b(
+        f"{VERDICT_FORMAT}:{_rime.ALGEBRA_STORE_FORMAT_VERSION}:{_rime.RIME_ALGEBRA_SOURCE_DIGEST}".encode(),
+        digest_size=20,
+    )
     try:
-        for function in (*writers, verdict, keep_verdict, _verdict_path, _write, _record, _framed, _summed):
+        codec_fns = (
+            *writers,
+            verdict,
+            keep_verdict,
+            _verdict_path,
+            _write_framed,
+            _decode_payload,
+            _store_key,
+        )
+        for function in codec_fns:
             digest.update(_syntax(function).encode())
     except (OSError, TypeError) as unread:
         _log.info("the oracle's verdicts are neither read nor kept: their code is unread: %s", unread)
@@ -492,14 +526,15 @@ def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> Non
     `literals_from`, each in its order at its own shape, as a reading replays them (`loaded`); `Unstated`
     otherwise."""
     held = [(terms.key(term), tuple(extent)) for term, extent in region.shapes[shapes_from:]]
-    if held != [(terms.key(Term.literal(i64(index))), np.shape(region.literals[index]))
+    if held != [(terms.key(Term.literal(index)), np.shape(region.literals[index]))
                 for index in range(literals_from, len(region.literals))]:
         raise Unstated("a derivation's appended shapes are not its appended literals'")
 
 
 def _called(term) -> tuple[str, tuple]:
     """`term`'s constructor's name and its arguments (`CONSTRUCTORS`, by reference: `terms.made_by`)."""
-    if (name := _NAMED.get(terms.made_by(term))) is None:
+    made = terms.made_by(term)
+    if made is None or (name := _NAMED.get(made)) is None:
         raise Unstated(f"a term of no stored constructor: {str(term)[:80]}")
     return name, terms.arguments(term)
 
@@ -536,17 +571,14 @@ class _Writer:
     def _argument(self, argument) -> list:
         if isinstance(argument, Term):
             return ["t", self.at[terms.key(argument)]]
-        if isinstance(argument, i64):
-            return ["i", terms.integer(argument)]
-        if isinstance(argument, String):
-            return ["s", terms.text(argument)]
-        if isinstance(argument, f64):
-            return ["f", terms.real(argument).hex()]
-        if (axes := get_callable_args(argument, Vec[i64])) is not None:
-            # egglog writes a vector typed or not, each a term of its own: kept as written, told by its
-            # declaration (its text is black's formatting of it, dear across a cold derivation).
-            typed = terms.key(argument) == terms.key(Vec[i64](*axes))
-            return ["v" if typed else "u", [self._argument(axis) for axis in axes]]
+        if integral(argument):
+            return ["i", int(argument)]
+        if isinstance(argument, str):
+            return ["s", argument]
+        if isinstance(argument, float):
+            return ["f", float(argument).hex()]
+        if isinstance(argument, tuple) and all(integral(axis) for axis in argument):
+            return ["v", [["i", int(axis)] for axis in argument]]
         raise Unstated(f"an argument of no stored kind: {str(argument)[:80]}")
 
 
@@ -604,7 +636,7 @@ def _decoded(table: list, *, leaves: int, literals: int, primitives: Sequence[Pr
             # A leaf's and a literal's index, its first argument.
             if not 0 <= terms.integer(values[0]) < (leaves if name == "leaf" else literals):
                 raise ValueError(f"a {name} past its region's")
-        elif values and isinstance(values[-1], i64):
+        elif values and integral(values[-1]):
             # An operation's parameters by index, its last argument where it is one.
             if not 0 <= (index := terms.integer(values[-1])) < len(primitives):
                 raise ValueError(f"a {name}'s parameters past its region's")
@@ -622,7 +654,7 @@ def _operated(name: str, values: list, primitive: Primitive, rescaled: frozenset
     (`terms.RESCALE`), no program's operation, reads an exponential's (`derive.scales`) of `rescaled`, those
     its declaration's own rescale reads: none where it states no rescale, whose walk writes none. `ValueError`
     otherwise."""
-    named = terms.text(values[1]) if len(values) > 1 and isinstance(values[1], String) else None
+    named = terms.text(values[1]) if len(values) > 1 and isinstance(values[1], str) else None
     operation = terms.OPERATIONS.get(primitive)
     if name == "binary" and named == terms.RESCALE:
         if operation is None or operation.symbol not in rescaled:
@@ -637,19 +669,17 @@ def _operated(name: str, values: list, primitive: Primitive, rescaled: frozenset
 def _argument(kind: str, value):
     """A term's argument other than a term, of its `kind`, checked of its type."""
     if kind == "i" and integral(value):
-        return _bind.int_lit(value)
+        return int(value)
     if kind == "s" and isinstance(value, str):
-        return _bind.str_lit(value)
+        return value
     if kind == "f" and isinstance(value, str):
-        return f64(float.fromhex(value))
+        return float.fromhex(value)
     if kind in ("v", "u"):
-        # A vector of integers, as `_Writer` writes one; egglog types an untyped one by its first axis.
         axes = [_listed(axis) for axis in _listed(value)]
         if not all(len(axis) == 2 and axis[0] == "i" and integral(axis[1]) for axis in axes) or (
                 kind == "u" and not axes):
             raise ValueError(f"a vector {value!r} of no integers")
-        sizes = tuple(axis[1] for axis in axes)
-        return _bind.shape_vec(sizes) if kind == "v" else Vec(*map(_bind.int_lit, sizes))
+        return tuple(int(axis[1]) for axis in axes)
     raise ValueError(f"an argument of no stored kind {kind!r}")
 
 

@@ -96,6 +96,8 @@ def ofFields (s : Bool) (e t : ℕ) : IEEEFloat f :=
   ⟨BitVec.ofNat _ ((if s then 2 ^ (f.e + f.m) else 0) + e % 2 ^ f.e * 2 ^ f.m + t % 2 ^ f.m)⟩
 
 def zero (s : Bool) : IEEEFloat f := ofFields s 0 0
+
+instance : Inhabited (IEEEFloat f) := ⟨zero false⟩
 def inf (s : Bool) : IEEEFloat f := ofFields s f.top 0
 
 /-- The quiet NaN, which stands for every NaN. -/
@@ -251,5 +253,34 @@ def core.cmp.impls.PartialEqF64.eq (x y : F64) : Result Bool := .ok (x == y)
 @[reducible] def core.cmp.PartialEqF64 : core.cmp.PartialEq F64 F64 := {
   eq := core.cmp.impls.PartialEqF64.eq
 }
+
+/-- An interpretation of float `/`, which every generated file takes as a section variable (the
+patch translates `/` to `Division.quot`). Rust's is `Division.exact`: IEEE division on every
+operand. Theorems over the extraction hold for every interpretation that is IEEE division wherever
+the divisor is not zero (`LawfulDivision`), `Division.strict` among them, which fails on a zero one:
+such a theorem's program never divides by zero. -/
+class Division where
+  quot {f : FloatFormat} : IEEEFloat f → IEEEFloat f → Result (IEEEFloat f)
+
+/-- A division that is IEEE division wherever the divisor is not zero. -/
+class LawfulDivision [Division] : Prop where
+  quot_eq {f : FloatFormat} (a b : IEEEFloat f) :
+    b.isZero = false → Division.quot a b = .ok (IEEEFloat.div a b)
+
+/-- Rust's `/`: IEEE division on every operand. -/
+@[reducible] def Division.exact : Division := ⟨fun a b => .ok (IEEEFloat.div a b)⟩
+
+/-- `/` failing, as an outer `Result` failure no program catches, wherever the divisor is zero. -/
+@[reducible] def Division.strict : Division :=
+  ⟨fun a b => if b.isZero then .fail .divisionByZero else .ok (IEEEFloat.div a b)⟩
+
+instance Division.exact_lawful : @LawfulDivision Division.exact :=
+  @LawfulDivision.mk Division.exact fun _ _ _ => rfl
+
+instance Division.strict_lawful : @LawfulDivision Division.strict :=
+  @LawfulDivision.mk Division.strict fun a b h => by
+    show (if b.isZero then Result.fail .divisionByZero else Result.ok (IEEEFloat.div a b)) = _
+    rw [h]
+    rfl
 
 end Aeneas.Std

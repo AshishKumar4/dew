@@ -10,7 +10,7 @@ up to the first equation outside them that reads one of their values, with the b
 their captured operands (a bias's), are one region (`_regions`), a product alone among them: its inputs the
 values it reads from before it, its outputs the values read after it. A product of rows held in several axes
 (a model's `[batch, sequence, features]` projection, as Dew's layers trace them) is the template's over its
-rows flattened, its region replayed so by one layout plan (`_Laid`): its stages fuse as a matrix's do, so a
+rows flattened, its region replayed so by one layout plan (`LaidRows`): its stages fuse as a matrix's do, so a
 cast after it is the launch's epilogue, not a float32 output XLA then converts (its kernel gradient alone,
 whose rows are contracted). A product whose left operand is its rows (x @ W, dy @ Wᵀ, a group's
 rows) takes as its prologue the elementwise equations of the operand's shape that make it, back to a value
@@ -115,7 +115,7 @@ class Region(NamedTuple):
     product: int
     form: Form
     prologue: tuple[int, ...] = ()
-    laid: _Laid | None = None
+    laid: LaidRows | None = None
     narrowed: _Narrowing | None = None
     """Where its epilogue ends in a sum over runs of its columns (`_narrowed`): the plan of its narrowed
     read (`wide.Narrowed`), its matrix's runs side by side; None for any other region."""
@@ -1162,14 +1162,14 @@ def _rows_led(shape: tuple[int, ...], rows: tuple[int, ...]) -> bool:
 def _reads(equation: jcore.JaxprEqn, rows: tuple[int, ...], *,
            product: bool = False) -> tuple[bool, ...] | None:
     """How a region whose product holds its rows in the axes `rows` reads each of `equation`'s operands:
-    along its rows (True: laid flat where its replay runs over several flattened, `_Laid`, split as the rows
-    where it runs on each device's, `shards.of`) or as written (False); None where it cannot bind `equation`
-    so, every value the equation makes a row value (`_flat_shape`). The product reads its rows along them
-    and its matrix and sizes as written; a reshape its operand as written, laid onto the rows by its own
-    sizes and dimensions; a broadcast a scalar or the columns' vector as written, and an operand of every
-    row axis in order (each its own or every one one) along them; every other equation (entrywise, a gated
-    activation, a call of entrywise equations, a name) a scalar as written and each other operand, a row
-    value (`_rows_led`), along them."""
+    along its rows (True: laid flat where its replay runs over several flattened, `LaidRows`, split as the
+    rows where it runs on each device's, `shards.of`) or as written (False); None where it cannot bind
+    `equation` so, every value the equation makes a row value (`_flat_shape`). The product reads its rows
+    along them and its matrix and sizes as written; a reshape its operand as written, laid onto the rows by
+    its own sizes and dimensions; a broadcast a scalar or the columns' vector as written, and an operand of
+    every row axis in order (each its own or every one one) along them; every other equation (entrywise, a
+    gated activation, a call of entrywise equations, a name) a scalar as written and each other operand, a
+    row value (`_rows_led`), along them."""
     if product:
         return (True, *(False,) * (len(equation.invars) - 1))
     if any(_flat_shape(shape_of(var), rows) is None for var in equation.outvars):
@@ -1412,7 +1412,7 @@ def analyzed(index: Index, region: Region):
     region replayed (`_replayed`, lowering bare products and kernel gradients directly so shared discovery
     observes their unbuilt direct call without running the fuser; a kernel gradient's chain as its launch's
     epilogue, `_chained_gradient`) over its inputs' types, each laid as its
-    replay reads it (`_Laid`), its routes and both prices (`fused_gemm.Analysis`); a region of a program
+    replay reads it (`LaidRows`), its routes and both prices (`fused_gemm.Analysis`); a region of a program
     staged under x64 (the CPU arithmetic's float64 sums) analyzed under it, its 64-bit values as it states
     them, and under the mesh its values are typed on (`forms.meshed`: an Auto mesh's values in a pass run
     inside an Explicit region, a gathered loop's); at a device's rows where it runs on each's (`shards`)."""
@@ -1495,7 +1495,7 @@ def _regions(index: Index) -> list[Region]:
         rows, alone = None, None
         if not form.grouped and len(shape_of(equation.invars[0])) > 2:
             # A product of rows held in several axes (a model's `[batch, sequence, features]`) is the
-            # template's over its rows flattened, its region replayed so (`_Laid`); its kernel gradient,
+            # template's over its rows flattened, its region replayed so (`LaidRows`); its kernel gradient,
             # whose rows it contracts, alone, its consumers XLA's after it (`gemm.gemm_t`'s).
             if not _flattens(equation, form):
                 continue
@@ -2000,11 +2000,11 @@ def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs:
 def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
               mapped: shards.Shards | None = None):
     """Run a product's region with the template product and the tile's layout rules, on a device's rows where
-    `mapped` maps it, by its plan there (`_Laid.local`: each shape it states over the rows a device's,
+    `mapped` maps it, by its plan there (`LaidRows.local`: each shape it states over the rows a device's,
     whether they are held in one axis or several)."""
     body = window(jaxpr, region.inputs, region.replayed, region.outputs)
     product = jaxpr.eqns[region.product]
-    plan = region.laid if mapped is None else _Laid(mapped.rows, mapped.along, mapped.local)
+    plan = region.laid if mapped is None else mapped.plan
     issue = bound if plan is None else plan.bound
 
     def stage(equation, operands):
@@ -2026,13 +2026,13 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
 
 def _rows(jaxpr: jcore.Jaxpr, region: Region) -> tuple[int, ...] | None:
     """The axes `region`'s product holds its rows in where they are several (`product_form`), over which it
-    replays flattened (`_Laid`); None for a matrix's rows, a grouped product's, or a kernel gradient's,
+    replays flattened (`LaidRows`); None for a matrix's rows, a grouped product's, or a kernel gradient's,
     which `_product` flattens itself."""
     lhs = shape_of(jaxpr.eqns[region.product].invars[0])
     return lhs[:-1] if len(lhs) > 2 and not region.form.grouped and not region.form.transpose_lhs else None
 
 
-class _Laid(NamedTuple):
+class LaidRows(NamedTuple):
     """The layout plan of a region whose product holds its rows in the axes `rows` (`_rows`): its replay
     runs over them flattened, as a matrix's region's does, every value it makes and each input in `flat`
     laid flat (`_flat_shape`), every other input (the product's matrix, a reshape's or a broadcast's
@@ -2131,17 +2131,17 @@ def along_rows(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> fro
     return frozenset(var for var, along in reads.items() if along and var not in made)
 
 
-def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> _Laid | None:
-    """`region`'s layout plan over its rows `rows` (`_Laid`): each input its stages read along them laid flat
-    (`along_rows`) and each value the region makes; None where its stages read none so, or a laid value
-    lies otherwise than flat as placed (`_placeable`)."""
+def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> LaidRows | None:
+    """`region`'s layout plan over its rows `rows` (`LaidRows`): each input its stages read along them laid
+    flat (`along_rows`) and each value the region makes; None where its stages read none so, or a laid
+    value lies otherwise than flat as placed (`_placeable`)."""
     flat = along_rows(jaxpr, region, rows)
     if flat is None:
         return None
     made = {var for place in region.replayed for var in jaxpr.eqns[place].outvars}
     if not all(_placeable(forms.aval(var), rows) for var in (*flat, *made) if len(shape_of(var)) > 1):
         return None
-    return _Laid(rows, flat)
+    return LaidRows(rows, flat)
 
 
 def _planned(jaxpr: jcore.Jaxpr, region: Region) -> Region:
@@ -2158,7 +2158,7 @@ def _planned(jaxpr: jcore.Jaxpr, region: Region) -> Region:
 
 def _laid(region: Region, call: Callable) -> Callable:
     """`call`, `region` replayed over its rows flattened, as a function of the region's own inputs and
-    outputs: each input its plan lays flat (`_Laid.flat`) laid so before it and each output laid back after
+    outputs: each input its plan lays flat (`LaidRows.flat`) laid so before it and each output laid back after
     it, outside any launch it fuses, whose tiles no reshape enters."""
     plan = region.laid
     if plan is None:
@@ -2204,11 +2204,11 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
                               out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
 
-def _shapes(variables: Sequence[jcore.Var], plan: _Laid | None = None, *,
+def _shapes(variables: Sequence[jcore.Var], plan: LaidRows | None = None, *,
             placed: bool = False) -> list[jax.ShapeDtypeStruct]:
     """Each of `variables` as its type (each a region's value, an array's, `forms.typed`), unplaced outside a
     manual mesh but `placed`: the fusion's proof replays its product regions over unplaced operands; laid
-    flat where `plan` lays it (`_Laid.aval`)."""
+    flat where `plan` lays it (`LaidRows.aval`)."""
     return [forms.typed(plan.aval(var.aval) if plan is not None and var in plan.flat else var, placed=placed)
             for var in variables if isinstance(var.aval, ShapedArray)]
 
@@ -2318,7 +2318,7 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
         return RegionDecision(taken, launchable, launched, found)
     mapped = shards.of(index.jaxpr, region)
-    candidate = step_ab.candidate(index, region, found, None if mapped is None else mapped.local)
+    candidate = step_ab.candidate(index, region, found, None if mapped is None else mapped.plan.local)
     return RegionDecision(candidate is not None and candidate.ratio <= step_ab.BEHIND, launchable, launched,
                           found, candidate=candidate)
 
