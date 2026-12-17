@@ -532,7 +532,7 @@ impl LaunchDescriptor {
     }
 
     pub fn decode_hex_bytes(b: &[u8]) -> Result<Self, FfiError> {
-        if b.len() % 2 != 0 {
+        if !b.len().is_multiple_of(2) {
             return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
                 "odd hex length",
             )));
@@ -554,7 +554,7 @@ impl LaunchDescriptor {
         }
         let body_len = bytes.len() - LAUNCH_CHECKSUM_BYTES;
         let expected_sum = blake3::hash(&bytes[..body_len]);
-        if &bytes[body_len..] != &expected_sum.as_bytes()[..LAUNCH_CHECKSUM_BYTES] {
+        if bytes[body_len..] != expected_sum.as_bytes()[..LAUNCH_CHECKSUM_BYTES] {
             return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
                 "launch descriptor checksum mismatch",
             )));

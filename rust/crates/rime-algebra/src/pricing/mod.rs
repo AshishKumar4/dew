@@ -42,13 +42,19 @@ pub const fn kept_bytes(elements: f64, itemsize: f64) -> f64 {
     2.0 * elements * itemsize
 }
 
-/// Prices `count` matrix products `[rows, depth] @ [depth, columns]` at `dtype` and `precision`
-/// on `target` (`cost.product_work`).
+/// Matrix product geometry `[rows, depth] @ [depth, columns]` batched `count` times.
+#[derive(Debug, Clone, Copy)]
+pub struct ProductDims {
+    pub rows: usize,
+    pub depth: usize,
+    pub columns: usize,
+    pub count: usize,
+}
+
+/// Prices `dims.count` matrix products `[rows, depth] @ [depth, columns]` at `dtype` and
+/// `precision` on `target` (`cost.product_work`).
 pub fn product_work(
-    rows: usize,
-    depth: usize,
-    columns: usize,
-    count: usize,
+    dims: ProductDims,
     dtype: &str,
     precision_names: &[&str],
     asks_default: bool,
@@ -56,6 +62,12 @@ pub fn product_work(
     dot_tpu_preset: Option<&str>,
     target: &TargetSpec,
 ) -> Result<Work, String> {
+    let ProductDims {
+        rows,
+        depth,
+        columns,
+        count,
+    } = dims;
     let (field, passes) = product_mode_rules(
         target,
         dot_arith,
@@ -156,6 +168,9 @@ pub struct ParamPriceInfo {
     pub shaped_axes: Vec<usize>,
 }
 
+/// Frozen `(shape, dtype)` expectation for one region output root.
+pub type RootContractSpec = (Option<Vec<usize>>, Option<String>);
+
 /// Region-scoped pricing inputs passed once from the caller (zero per-node FFI callbacks).
 #[derive(Debug, Clone)]
 pub struct RegionPriceSpec {
@@ -174,7 +189,7 @@ pub struct RegionPriceSpec {
     pub literals: Option<Vec<(Vec<usize>, String)>>,
     /// Optional frozen ordered `(shape, dtype)` contract for the region's output root(s), captured
     /// from `Region` BEFORE `egglog` runs (never derived from `egglog`'s own fact tables).
-    pub expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
+    pub expected_roots: Option<Vec<RootContractSpec>>,
     /// Frozen `(shape, dtype)` table for `TermState(slot, side)` entries (empty outside derivation
     /// mode, so any `TermState` in an ordinary region is rejected).
     pub states: Vec<(Vec<usize>, String)>,
@@ -1097,10 +1112,12 @@ impl ChunkPriceSpec {
     ) -> Result<Work, AlgebraError> {
         let prec_refs: Vec<&str> = self.precision_names.iter().map(String::as_str).collect();
         product_work(
-            rows,
-            depth,
-            cols,
-            count,
+            ProductDims {
+                rows,
+                depth,
+                columns: cols,
+                count,
+            },
             "float32",
             &prec_refs,
             self.asks_default,
@@ -1721,8 +1738,8 @@ mod tests {
                 rescaled_ops: Vec::new(),
             };
             let canon = spec.sum_nodes_to_cost(&works, &[0, 1]).unwrap();
-            for depth in 0..spec.num_levels() {
-                let canon_v = canon.levels[depth].valued();
+            for (depth, canon_level) in canon.levels.iter().enumerate() {
+                let canon_v = canon_level.valued();
                 let unit = if canon_v > 0.0 { canon_v } else { 1.0 };
                 let (sa, pa, aa) =
                     raw_work_milp_level(&h100, sched, &works[0].0, works[0].1, works[0].2, depth, unit, true);

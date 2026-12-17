@@ -491,6 +491,10 @@ unsafe fn extract_gemm_buffers_and_meta(
 }
 
 /// CUDA XLA FFI v0.5 handler bundle (`INSTANTIATE`, `PREPARE`, `INITIALIZE`, `EXECUTE`, `RECORD`).
+///
+/// # Safety
+/// `frame` must be a valid, non-null `XLA_FFI_CallFrame` constructed by XLA FFI v0.5 whose
+/// `api`, arguments, results, attributes, and execution context obey the XLA FFI ABI contract.
 pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits =
         XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE | XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
@@ -847,6 +851,10 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
 /// `INSTANTIATE` image-digest + ELF64 CUBIN verification, `SiteState` lifecycle, buffer
 /// donation aliasing check (`rets[0].data == args[2].data`), and transposed layout indexing
 /// directly on CPU workers (distinct from real GPU CUBIN execution).
+///
+/// # Safety
+/// `frame` must be a valid, non-null `XLA_FFI_CallFrame` constructed by XLA FFI v0.5 whose
+/// `api`, arguments, results, attributes, and execution context obey the XLA FFI ABI contract.
 pub unsafe extern "C" fn rime_cpu_abi_handler(
     frame: *mut XLA_FFI_CallFrame,
 ) -> *mut XLA_FFI_Error {

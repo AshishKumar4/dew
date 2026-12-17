@@ -17,7 +17,7 @@ use rime_algebra::engine::{AlgebraError, SaturationReport};
 use rime_algebra::extract::MultiLevelCost;
 use rime_algebra::lag::{self, LagGraph, LagLiteralInfo, LagNode};
 use rime_algebra::pricing::{
-    LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductParamInfo, RegionPriceSpec,
+    LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductDims, ProductParamInfo, RegionPriceSpec,
     ShapedParamKind, plan_contraction_sums, product_work,
 };
 use rime_algebra::rules;
@@ -929,10 +929,12 @@ fn algebra_product_work(
         operations,
     });
     let inner = product_work(
-        rows,
-        depth,
-        columns,
-        count,
+        ProductDims {
+            rows,
+            depth,
+            columns,
+            count,
+        },
         dtype,
         &prec_refs,
         asks_default,
