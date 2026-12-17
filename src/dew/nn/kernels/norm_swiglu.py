@@ -51,7 +51,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Hashable
-from typing import Any, ClassVar, NamedTuple, Protocol, overload
+from typing import ClassVar, NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -422,7 +422,8 @@ def whole_rows(first, axes, whole: int) -> tuple:
 
 
 @overload
-def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | None = None) -> Any: ...
+def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: int = 0, kept: int | None = None
+                  ) -> T: ...
 
 
 @overload
