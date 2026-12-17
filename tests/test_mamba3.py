@@ -209,7 +209,7 @@ def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
     the compensated value sum's running total, carry and partial, and spilled at every value block, and the
     template refused the training call (row 17164)."""
     from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, uncompiled
 
     from dew.nn.kernels import generation
 
@@ -219,9 +219,8 @@ def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
     with generation.chosen(gated_delta_rule="mosaic_gpu"):
         found = compile_mosaic_kernels([case], "sm80")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
-    # Its fast backward's launches compiled, not the portable math's gradient beside a Mosaic forward.
-    compiled = {kernel["kernel"] for record in found for kernel in record.get("kernels", ())}
-    assert all(any(name.startswith(launch) for name in compiled) for launch in BACKWARD_LAUNCHES), compiled
+    # Every build's fast backward launches compiled, not the portable math's gradient beside a Mosaic forward.
+    assert not (missing := uncompiled(found, BACKWARD_LAUNCHES)), missing
 
 
 def test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_the_template():

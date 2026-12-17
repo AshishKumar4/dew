@@ -94,7 +94,7 @@ def compiled_rung(cases, target: str, build: str, owners=None) -> Iterator[list[
 def refused_kernels(record: dict, launches) -> set[str]:
     """Match a planned launch and any suffixed copies the compiler emitted."""
     return {kernel["kernel"] for kernel in record.get("kernels", ()) for name in launches
-            if kernel["kernel"] == name or kernel["kernel"].startswith(f"{name}__")}
+            if kernel_compile.of_launch(kernel["kernel"], name)}
 
 
 def rejected(record, apart=()) -> set[str]:

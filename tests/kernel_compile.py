@@ -1292,6 +1292,24 @@ def runs(found: list[dict]) -> list[dict]:
             for each in (record, *record.get("builds", {}).values())]
 
 
+def of_launch(kernel: str, launch: str) -> bool:
+    """Whether a compiled kernel is `launch`'s: the launch's own name, or a copy its lowering suffixed
+    (`launch__<key>`)."""
+    return kernel == launch or kernel.startswith(f"{launch}__")
+
+
+def uncompiled(found: list[dict], launches) -> dict[str, list[str]]:
+    """Each run of `found`'s records (`runs`: every build's) that compiled no kernel of a launch of
+    `launches` (`of_launch`), by its name, with those launches: a call that fell to another program on one
+    build alone is that build's run's."""
+    missing = {}
+    for run in runs(found):
+        kernels = [kernel["kernel"] for kernel in run.get("kernels", ())]
+        missing[run["name"]] = [launch for launch in launches
+                                if not any(of_launch(kernel, launch) for kernel in kernels)]
+    return {name: absent for name, absent in missing.items() if absent}
+
+
 def spills(found: list[dict]) -> dict[str, set[str]]:
     """Each run of `found`'s records (`runs`: every build's) that spills, by its name, with the kernels that
     spill there: a check of spills reads every build's, a spill one build's alone among them."""
