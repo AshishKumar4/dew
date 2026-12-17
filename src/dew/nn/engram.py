@@ -53,7 +53,7 @@ from dew.nn.dense import Dense
 from .flops import conv_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
-from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d, staged_histories
+from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d
 from .norms import RMSNorm
 from .precision import at_least_fp32, float32_dot_general, rms_statistics
 from .sharding import RESIDUAL, declared
@@ -565,12 +565,11 @@ class PLELayer(nn.Module):
             convolved = forked_conv(normed, dilated.astype(normed.dtype), tokens,
                                     history=None if held is None else held.value)
         else:
+            # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
             convolved, history = held_conv1d(normed, dilated.astype(normed.dtype), token_mask,
-                                             None if held is None else held.value, segments=segments)
+                                             None if held is None else held.value, segments=segments,
+                                             each=held is not None and is_staged())
             if held is not None:
-                if is_staged():
-                    # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
-                    history = staged_histories(normed, span - 1, token_mask, held.value.astype(normed.dtype))
                 # The history kept in the cache's dtype, as it always was.
                 kept(held, history.astype(held.value.dtype), 'conv_state')
         return streams + (gated + jnp.asarray(convolved)).reshape(streams.shape).astype(streams.dtype)

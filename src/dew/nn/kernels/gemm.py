@@ -1490,19 +1490,19 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype
 
 
 def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
-                                whole: bool, out_dtype=jnp.float32,
+                                whole: bool, out_dtype=jnp.float32, dense: bool = False,
                                 interpret_on_cpu: bool = False) -> Taken[tuple] | None:
     """`block_scaled_gradient` on operands laid as `lhs` and `rhs` (their codes and scales abstract,
-    `MxFp8.laid`), placed `whole`, stored in `out_dtype`, as `op` decides it, published nowhere: its decision
-    where it runs the template (`Taken`, the gradient's `taken`), else None, as `mxfp8_takes`."""
-    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole, out_dtype)
+    `MxFp8.laid`), placed `whole`, stored in `out_dtype`, `dense` as its, as `op` decides it, published
+    nowhere: its decision where it runs the template (`Taken`, the gradient's `taken`), else None."""
+    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole, out_dtype, dense)
     route = selection.decided(op, prepared[1])
     return Taken(prepared, route) if route.kernel == 'mosaic' else None
 
 
 def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
                           out_dtype=jnp.float32, interpret_on_cpu: bool = False,
-                          taken: Taken[tuple] | None = None) -> jax.Array:
+                          taken: Taken[tuple] | None = None, dense: bool = False) -> jax.Array:
     """Each group's rows of `lhs` and of `rhs`, both block-scaled along their rows (`MxFp8`'s or
     `NvFp4Block`'s `transpose`: codes `[depth, rows]` and `[width, rows]`, each block of rows a scale),
     contracted over the group's rows: `[groups, depth, width]`, every product exact and summed in fp32, stored
@@ -1512,12 +1512,12 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     selector `op` (`MXFP8`, `NVFP4_BLOCK_OP`) runs the template's block-scaled kernel gradient on Blackwell's
     tensor cores (`grouped_quantized.MosaicMxTgmm`) wherever it plans a tile, else the operands decoded in
     `decoded` (each value exact in bfloat16 where quantized from 16-bit values) and contracted by `gemm_t`: a
-    recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's. `taken`, its
-    decision from `block_scaled_gradient_takes`, which it runs as decided."""
+    recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's; `dense`, its one
+    group every row (a launch's stated walk, `tgmm`'s). `taken`, its `block_scaled_gradient_takes`."""
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, (group_blocks * SCALE_DEPTH).astype(jnp.int32))
     launch, case = (taken.prepared if taken is not None
                     else _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, launched_whole(*operands),
-                                        out_dtype))
+                                        out_dtype, dense))
     stored = jnp.dtype(out_dtype)
 
     def portable(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes):
@@ -1537,10 +1537,10 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     return _scaled_run(generation.published(route), case, mosaic, kept, interpret_on_cpu, *operands)
 
 
-def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bool, out_dtype) -> tuple:
-    """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes alone
-    (arrays or `Laid`'s) and its output's dtype: bound as a kernel gradient states its operands, rows first,
-    their scales in the template's tiles (`_in_tiles`)."""
+def _gradient_case(lhs, rhs, group_blocks, interpret: bool, whole: bool, out_dtype, dense: bool) -> tuple:
+    """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes (arrays
+    or `Laid`'s), its output's dtype and its `dense` (its planner's and launch's alike): bound as a kernel
+    gradient states its operands, rows first, their scales in the template's tiles (`_in_tiles`)."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxTgmm()
@@ -1550,9 +1550,9 @@ def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bo
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return _planned(launch, launch.bind(
             *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), out_dtype=jnp.dtype(out_dtype).name,
-            interpret=interpret, mx_scales=tuple(_in_tiles(*each) for each in specs)))
+            interpret=interpret, dense=dense, mx_scales=tuple(_in_tiles(*each) for each in specs)))
 
-    return launch, ScaledCase(planned, whole=whole)
+    return functools.partial(launch, dense=dense), ScaledCase(planned, whole=whole)
 
 
 def _in_tiles(scales, tiled: bool):
