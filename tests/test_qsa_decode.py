@@ -40,9 +40,12 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 on."""
 
 SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
-         "qsa cached decode, longrope past its switch": 16, "qsa blocked decode": 16,
-         "qsa blocked decode, gated and paged": 16, "served qsa": 16, "served qsa, paged": 16,
-         "served qsa, paged in pieces": 16}
+         "qsa cached decode, longrope past its switch": 16, "qsa cached decode, 33 slots": 16,
+         "qsa cached decode, 33 slots in pages of 3": 16, "qsa blocked decode": 16,
+         "qsa blocked decode, gated and paged": 16, "qsa blocked decode of eight, packed": 16,
+         "served qsa": 16, "served qsa, paged": 16, "served qsa, paged in pieces": 16,
+         "served qsa, paged, its prefixes shared and spilled": 16,
+         "served qsa, paged in threes, its prefixes shared and spilled": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -144,20 +147,25 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
 
 @attending("reference")
 @pytest.mark.parametrize("label", ["qsa cached decode", "qsa cached decode, projected sinks",
-                                   "qsa cached decode, paged", "qsa cached decode, longrope past its switch"])
+                                   "qsa cached decode, paged", "qsa cached decode, longrope past its switch",
+                                   "qsa cached decode, 33 slots",
+                                   "qsa cached decode, 33 slots in pages of 3"])
 def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
     thirteen more, its steps reading only the keys they keep (`_gathered`), with sinks its queries project
     or none, its cache dense or in pages of 8 (its keys, values, indexer keys and windows each in its row's
     pages, read through their tables), or under LongRoPE switching its factors at 16 tokens, prefilled with
     17 (each window its prompt closes turned at the factors its prompt's keys take, the long ones, as a full
-    pass turns them, where the windows' own places took the short ones) and stepped to 24: on par with its
-    full passes at each width (check 1, `decoded_against_full`), each discarding a window from six keys on."""
+    pass turns them, where the windows' own places took the short ones) and stepped to 24; or over 33 slots,
+    its capacity ending inside a window that takes no entry, dense or in pages of 3 that windows of two
+    span (each window's entry in its first slot's page): on par with its full passes at each width (check 1,
+    `decoded_against_full`), each discarding a window from six keys on."""
     longrope = "longrope" in label
     scaling = (LongRopeScaling(short_factor=(1.0,) * 4, long_factor=(2.0, 3.0, 4.0, 5.0),
                                original_max_position_embeddings=16) if longrope else None)
+    page = 3 if "pages of 3" in label else 8 if "paged" in label else None
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS, projected_sinks="sinks" in label),
-                    max_seq_len=32, kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
+                    max_seq_len=33 if "33 slots" in label else 32, kv_cache=KVCache(page_size=page),
                     rope_scaling=scaling)
     decoded_against_full(model, 17 if longrope else 3, label, SEEDS[label], length=24 if longrope else 16,
                          batch=4)
@@ -182,17 +190,19 @@ def test_a_qsa_pass_past_its_longrope_switch_turns_its_windows_at_its_rows_reach
 
 
 @attending("reference")
-@pytest.mark.parametrize("label", ["qsa blocked decode", "qsa blocked decode, gated and paged"])
+@pytest.mark.parametrize("label", ["qsa blocked decode", "qsa blocked decode, gated and paged",
+                                   "qsa blocked decode of eight, packed"])
 def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over 32 slots, prefilled with three tokens and continued by cached calls of
     four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_gathered`:
     `[B, 4, K]` gathered, where the call masked `[B, 4, 32]` and scored every slot), its output gated or not,
-    its cache dense or in pages of 8: on par with its full passes (check 1), its queries discarding windows
-    from six keys on."""
+    its cache dense or in pages of 8, or by calls of eight, whose kept keys outnumber a row's slots, each
+    query's selection packed as bits over the row's keys (`_packed`): on par with its full passes (check 1),
+    its queries discarding windows from six keys on."""
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32,
                     kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
                     output_gate="gated" in label)
-    prompt, block, length = 3, 4, 19
+    prompt, block, length = 3, 8 if "eight" in label else 4, 19
 
     def blocked(params, ids):
         cache = allocated_cache(model, params, ids.shape[0])
@@ -212,15 +222,30 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
 
 
 @attending("reference")
-@pytest.mark.parametrize("label", ["served qsa", "served qsa, paged", "served qsa, paged in pieces"])
+@pytest.mark.parametrize("label", ["served qsa", "served qsa, paged", "served qsa, paged in pieces",
+                                   "served qsa, paged, its prefixes shared and spilled",
+                                   "served qsa, paged in threes, its prefixes shared and spilled"])
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
     """A server of four rows over a QSA decoder, its prompts admitted in the step its rows decode in (a mixed
     step: its decoding rows each reading the keys it keeps, its prompts' queries their selections as bits),
     whole or in pieces of 3, its rows' windows kept in its cache as their prompts and draws close them, the
-    cache dense or a pool of pages of 4 its rows share: every request draws what it draws alone, its
-    likelihoods on par with a full forward (check 1, `assert_served_as_exact`)."""
+    cache dense or a pool of pages of 4 its rows share; or two rows whose pool of pages of 4, or of 3 that
+    windows of two span, shares full pages of their prompts' (`prefix_cache`) and spills pages to a host
+    tier, a repeated prompt's indexer keys, places, starts and windows read off the pages it shares as its
+    keys are (`POOLED`), each window in the page its last key closes it in: every request draws what it
+    draws alone, its likelihoods on par with a full forward (check 1, `assert_served_as_exact`)."""
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=64)
     task = TextGeneration(model, initialized(model))
+    if "prefixes" in label:
+        # A repeat shares its prompt's full pages before its last token's: eight tokens of pages of 4, nine
+        # of pages of 3; the flipped tenth token's prompt as many.
+        page, shared = (3, 9) if "threes" in label else (4, 8)
+        serving = {"slots": 2, "capacity": 8 * page,
+                   "cache": PagedKV(page_size=page, pages=20, prefix_cache=True, host_pages=8)}
+        assert_served_as_exact(task, (Served(12), Served(12), Served(12, flipped=(9,))), label,
+                               serving=serving, hits=(0, shared, 2 * shared), seeds=(SEEDS[label],) * 2,
+                               budget=8)
+        return
     serving = {"slots": 4, "capacity": 64, **({"cache": PagedKV(page_size=4, pages=48)} if "paged" in label
                                               else {}), **({"chunk": 3} if "pieces" in label else {})}
     assert_served_as_exact(task, (Served(7), Served(5), Served(9)), label, serving=serving,
@@ -237,7 +262,8 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     writes and its document continues the slot's before it, so no running scan, sort, top-k or reduction
     reads them (where each step ran a running maximum over the cache's documents, and a maximum over its
     row's), and its windows wait normed and turned (`window_keys`), so no root or rotary angle is taken over
-    the 48 (where each step normed and turned every window again)."""
+    the 48 (where each step normed and turned every window again), and a dense row's windows are its own, so
+    no division of their first slots checks whose they are (a paged pool's reader's check, `_windows_read`)."""
     from jax._src.interpreters import partial_eval
 
     capacity = 96
@@ -257,11 +283,47 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     scans = [(name, shape) for name, shape in read if capacity in shape and name in SCANS]
     windows = capacity // QSA_FIELDS["indexer_compress_ratio"]
     rebuilt = [(name, shape) for name, shape in read if name in ("rsqrt", "cos", "sin") and windows in shape]
+    owned = [(name, shape) for name, shape in read if name == "div" and shape == (2, windows)]
     assert products and not [shape for shape in products if capacity in shape], products
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
     assert not scans, scans
     assert not rebuilt, rebuilt
+    assert not owned, owned
+
+
+def test_a_qsa_cached_call_past_its_rows_slots_scores_its_caches_windows_and_keeps_its_named_attention():
+    """A QSA decoder's cached call of 24 queries over 96 slots (48 windows), its kept keys (24 queries of
+    five) past a row's slots: its selections packed as bits over the row's keys (`_packed`: `piece_bits`), the
+    cache's windows scored as it keeps them, normalized and turned for the twelve its call closes alone (where
+    it pooled, normalized and turned the cache's 48 again from its raw keys); and its cached call of four,
+    each a decode row over its kept keys (`_gathered`), under `generation.chosen(attention="reference")`,
+    runs the reference its caller names, forced (where its compact call took the decode selector's pick)."""
+    from jax._src.interpreters import partial_eval
+
+    from dew.nn.kernels import generation
+
+    capacity, windows = 96, 96 // QSA_FIELDS["indexer_compress_ratio"]
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    ids = jnp.zeros((2, 24), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+
+    def call(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    traced = jax.make_jaxpr(call)(params, cache, ids)
+    live, _ = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True, instantiate=True)
+    rebuilt = [(eq.primitive.name, tuple(var.aval.shape)) for eq in programs.equations(live)
+               for var in eq.invars if isinstance(var.aval, ShapedArray)
+               and eq.primitive.name in ("rsqrt", "cos", "sin") and windows in var.aval.shape]
+    assert not rebuilt, rebuilt
+    with generation.chosen(attention="reference"), generation.routes() as taken:
+        jax.make_jaxpr(call)(params, cache, ids[:, :4])
+    attending_routes = [route for route in taken
+                        if route.choice in (generation.Choice.ATTENTION, generation.Choice.DECODE)]
+    assert attending_routes, taken
+    assert all(route.forced == "reference" for route in attending_routes), attending_routes
 
 
 def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():

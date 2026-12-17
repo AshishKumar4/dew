@@ -75,6 +75,11 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
+    INDEX_FIRSTS,
+    INDEX_KEYS,
+    INDEX_PLACES,
+    INDEX_STARTS,
+    INDEX_WINDOWS,
     TABLE,
     CacheSpec,
     KVSpec,
@@ -382,11 +387,6 @@ class _Masking(NamedTuple):
     each query's own, the keys it reads alone in their slots' order (a QSA call's kept keys, `_gathered`),
     which its decode route reads as a cache's lengths, a query a row."""
 
-
-INDEX_KEYS, INDEX_PLACES = "index_keys", "index_places"
-INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS = "index_windows", "index_firsts", "index_starts"
-"""A QSA cache's window keys and their first slots (`dew.nn.qsa.closed_windows`' entries, `window_keys`), and
-each slot's document's first slot (`dew.nn.qsa.call_starts`)."""
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
@@ -1482,6 +1482,8 @@ class CausalSelfAttention(nn.Module):
             if gathers and self._gathers_each(masking, S):
                 return self._gathered(masking, query, store, starts, append,
                                       self._windows_read(store, turn, traced))
+            if S > 1 and self._ordinary(masking):
+                return self._packed(masking, query, store, append, self._windows_read(store, turn, traced))
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
             bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
@@ -1528,8 +1530,16 @@ class CausalSelfAttention(nn.Module):
     def _windows_read(self, store: KVStore, turn, traced: bool, rows=None) -> tuple[jax.Array, jax.Array]:
         """The cache's windows a call scores, their keys `[B, G, width]` and first slots `[B, G]` (of `rows`
         where given): those it keeps (`_windows_closed`), or, where the call observes or replaces its
-        indexer's norm (`traced`), its own from their raw keys (`window_keys`, traced), turned by `turn`."""
+        indexer's norm (`traced`), its own from their raw keys (`window_keys`, traced), turned by `turn`. A
+        paged store's entry whose first slot is not its own (a page another row's windows left, recycled)
+        names none (-1); a dense row's entries are its own, each written at its first slot over the
+        ratio."""
         firsts = store.entries(INDEX_FIRSTS, rows=rows)
+        if store.layout.page_size is not None:
+            assert self.qsa is not None
+            ratio = self.qsa.indexer_compress_ratio
+            own = firsts // ratio == jnp.arange(firsts.shape[1], dtype=firsts.dtype)
+            firsts = jnp.where(own, firsts, -1)
         if not traced:
             return store.entries(INDEX_WINDOWS, rows=rows), firsts
         return self._window_keys(store, firsts, turn, rows, traced=True), firsts
@@ -1573,8 +1583,29 @@ class CausalSelfAttention(nn.Module):
         if queries == 1:
             return masking.mask is masking.cursor
         kept = self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
-        return (masking.mask is None and masking.runs is None and masking.query_slots is None
-                and queries * kept <= self.ctx.max_seq_len)
+        return self._ordinary(masking) and queries * kept <= self.ctx.max_seq_len
+
+    @staticmethod
+    def _ordinary(masking: _Masking) -> bool:
+        """Whether a cached call's queries see their own documents' keys alone (a speculative block, a
+        continuation), no mask, runs or fork's ancestors among their keys (`_gathered`, `_packed`)."""
+        return masking.mask is None and masking.runs is None and masking.query_slots is None
+
+    def _packed(self, masking: _Masking, query, store: KVStore, append, windows) -> _Masking:
+        """An ordinary cached call whose queries' kept keys outnumber a row's slots (`_gathers_each`): each
+        query's selection over its row's cache packed as bits (`piece_bits`: the cache's windows it scores,
+        `windows`, and its unfinished prefix, each key off its slot's document's first slot), which its
+        attention reads over the row's keys, no `[B, S, capacity]` mask formed and no raw keys pooled again
+        (a 16-token verify at a budget of 2048, ratio 4, over 32768 slots)."""
+        assert self.qsa is not None
+        blocks, firsts = windows
+        # A row's slots its keys fill, its call's among them; a padding row's (all -1) none.
+        filled = filled_slots(jnp.max(append.positions, axis=1) + 1, self.ctx.max_seq_len)
+        bits = piece_bits(self.qsa, query, blocks, firsts, append.positions, store.entries(INDEX_STARTS),
+                          filled, self.indexer)
+        return masking._replace(runs=bits, causal=False, window=None, mask=None, documents=None,
+                                max_segments=None, valid=None, cursor=None, starts=None, groups=_Groups(),
+                                query_places=None)
 
     def _gathered(self, masking: _Masking, query, store: KVStore, starts, append, windows) -> _Masking:
         """A cached call's attention, each query over its kept keys alone (`decode_slots` over the windows
@@ -1625,8 +1656,10 @@ class CausalSelfAttention(nn.Module):
             keys, values = (x.reshape(B * S, *x.shape[2:]) for x in (key, value))
             # A query's own sinks (`projected_sinks`, `[B, S, heads]`) its row's; a head's every row's.
             sunk = sinks if sinks is None or sinks.ndim < 3 else apart(sinks)
+            # The call's named implementation kept (`generation.chosen(attention=...)`), its route refusing
+            # a name that reads no compact lengths as any call's does.
             attention = self._decode_attention(apart(query), keys, values, reads.reshape(-1), None, sunk,
-                                               gate=apart(gate))
+                                               gate=apart(gate), implementation=implementation)
             return attention.reshape(B, S, *attention.shape[2:])
         B, S = query.shape[:2]
         blocks, images = groups.block_groups, groups.image_groups
@@ -1880,10 +1913,12 @@ class CausalSelfAttention(nn.Module):
                 "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
                 "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
 
-    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None):
+    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None,
+                          implementation: AttentionImpl = "auto"):
         """One query per row over compact cache slots `[0..reads)` from optional `starts`, gated by `gate`
-        (`_gated_hook`) where given."""
+        (`_gated_hook`) where given, on `implementation` where the call names one."""
         attention = scaled_dot_product_attention(query, key, value, route=route,
+                                                 implementation=implementation,
                                                  output_hook=self._gated_hook(gate),
                                                  **self._decode_call(reads, starts, sinks))
         return checkpoint_name(attention, Residual.CONTEXT)

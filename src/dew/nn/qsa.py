@@ -390,16 +390,16 @@ def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAInd
 
 
 def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer) -> jax.Array:
-    """Which of a row's cached windows (keys `blocks` `[B, G, width]` from slots `firsts` `[B, G]`, each at
-    its own entry, `window_keys`) each query `[B, Q, heads, width]` keeps `[B, Q, G]`: those of its document
-    (from slot `start` `[B, Q]`) it sees whole at its slot `place` `[B, Q]` (-1 none), scored and kept as
-    `qsa_bits` keeps a query's, their scores and choice sown (`_sown`)."""
+    """Which of a row's cached windows (keys `blocks` `[B, G, width]` from slots `firsts` `[B, G]`, -1 none,
+    `window_keys`) each query `[B, Q, heads, width]` keeps `[B, Q, G]`: those of its document (from slot
+    `start` `[B, Q]`) it sees whole at its slot `place` `[B, Q]` (-1 none), scored and kept as `qsa_bits`
+    keeps a query's, their scores and choice sown (`_sown`). An entry a recycled page left another row's
+    names no window of this one's (its reader's, a paged store's `_windows_read`)."""
     ratio = spec.indexer_compress_ratio
     scores, agreements = _scores(spec, query, blocks, indexer)
     first = firsts[:, None, :]
     opened = first - start[..., None]
-    own = firsts // ratio == jnp.arange(firsts.shape[1], dtype=firsts.dtype)
-    complete = (own[:, None] & (place >= 0)[..., None] & (opened >= 0) & (opened % ratio == 0)
+    complete = ((place >= 0)[..., None] & (opened >= 0) & (opened % ratio == 0)
                 & (first + ratio <= place[..., None] + 1))
     _sown(indexer, scores, agreements, complete, spec.blocks)
     return top_k_keys(scores, complete, spec.blocks)
