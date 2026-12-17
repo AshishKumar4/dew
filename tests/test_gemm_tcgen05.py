@@ -571,6 +571,18 @@ def _blockwise_scaled():
                      jax.ShapeDtypeStruct((groups, depth // 128, width // 128), jnp.float32))
 
 
+def _exact_fp8(tile):
+    """The 4B's up projection (12,288 rows of 2560 into 9216) of FP8 codes, its matrix K-major, summed exactly
+    in fp32 a 128-deep window at a time (`product_modes.eight`), pinned at `tile` 128 deep."""
+    def product(x, w):
+        with tuning.pinned({grouped_matmul.MosaicGmm: dataclasses.replace(tile, block_k=128)}):
+            return grouped_matmul.MosaicGmm()(x, w, jnp.full((1,), 12288, jnp.int32), out_dtype="float32",
+                                              trans_rhs=True, exact_sums=True, interpret=False)
+
+    return product, (jax.ShapeDtypeStruct((12288, 2560), jnp.float8_e4m3fn),
+                     jax.ShapeDtypeStruct((1, 9216, 2560), jnp.float8_e4m3fn))
+
+
 COMPILED = {
     "gated mlp, one CTA": ("sm100", lambda: _gated_product(dataclasses.replace(TILE, block_n=64))),
     "gated mlp, pair": ("sm100", lambda: _gated_product(dataclasses.replace(PAIRED, block_n=64))),
@@ -591,6 +603,8 @@ COMPILED = {
     "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
     "blockwise fp8 scaled windows, B200": ("sm100", _blockwise_scaled),
     "blockwise fp8 scaled windows, B300": ("sm103", _blockwise_scaled),
+    "exactly summed fp8 product, pair, B200": ("sm100", lambda: _exact_fp8(PAIRED)),
+    "exactly summed fp8 product, one CTA, B300": ("sm103", lambda: _exact_fp8(TILE)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
@@ -603,7 +617,8 @@ by its gates' product's epilogue, each stream a run of one side, at its derived 
 product's rows' partial sums stored a block a row of a transposed buffer (`quantized.summed_blocks`); a
 mixture's down projection's input gradient through its gated pullback's two sides, staged a chunk at a time
 (row 16796); DeepSeek-V3's blockwise FP8 product, each window's partial scaled by its fp32 scales as its
-epilogue promotes it, which loads them itself (row 17541)."""
+epilogue promotes it, which loads them itself (row 17541), and an FP8 product summed exactly a window at a
+time on tcgen05's rings, a pair's and one CTA's."""
 
 
 @COMPILES_ON_CPU
