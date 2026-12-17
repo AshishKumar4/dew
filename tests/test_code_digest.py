@@ -4,6 +4,7 @@ records, one inside it computes them again, and a closure holding an import by a
 covers is keyed by the whole package."""
 
 import functools
+import json
 import shutil
 from pathlib import Path
 
@@ -22,11 +23,14 @@ class Kept(logging.Handler):
 logging.getLogger("dew._code").addHandler(Kept())
 from dew._code import closure, code_digest, whole_digest
 from dew.algebra.stored import DERIVING
+APART = ("dew._apart_package",)
 print(json.dumps({name: code_digest(*roots) for name, roots in (
     ("certification", ("dew.nn.kernels.templates.report",)), ("communicators", ("dew.communicators",)),
     ("derivation", ("dew.algebra.derive",)), ("reader", ("dew._reader",)), ("computed", ("dew._computed",)))}
     | {"stored": code_digest("dew.algebra.derive", within=DERIVING), "whole": whole_digest(),
-       "logged": logged, "sites": closure("dew._computed")[1]}))
+       "logged": logged, "sites": closure("dew._computed")[1],
+       "through": code_digest("dew._apart_root"), "apart": code_digest("dew._apart_root", apart=APART),
+       "apart_closure": sorted(closure("dew._apart_root", apart=APART)[0])}))
 """
 
 STORES = """
@@ -129,7 +133,9 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     identity its kept lowerings key on, which read its verdicts only as the refused configs their keys hold
     and its picks through their store alone (`pick_store`); one of the launch's code moves its derivation and
     lowerings, one of the counting its count. No
-    store's code holds an unreviewed dynamic import (none is the whole package's; nothing logged); a module
+    store's code holds an unreviewed dynamic import (none is the whole package's; nothing logged). A digest
+    taken apart from a package (`apart`) neither reads its lazy table nor keys a module its table re-exports
+    from outside it, reached through it alone: an edit of either keeps it. A module
     importing by a computed name, through an alias of `import_module`, is the whole package's, its site
     logged."""
     tree = tmp_path / "src"
@@ -140,6 +146,10 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     (package / "_computed.py").write_text(COMPUTED)
     for name in ("_unread.py", "_spare.py"):
         (package / name).write_text("")
+    (package / "_apart_package").mkdir()
+    (package / "_apart_package" / "__init__.py").write_text('_EXPORTS = {"helper": "dew._apart_target"}\n')
+    (package / "_apart_target.py").write_text("def helper():\n    return 1\n")
+    (package / "_apart_root.py").write_text("from dew._apart_package import helper\n")
 
     def digests(*edits: Path) -> dict:
         return _edited_run(DIGESTS, tree, tmp_path, edits)
@@ -160,6 +170,12 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
         assert (now["stored"] == kept["stored"]) == read, parts
         assert not read or now["reader"] != kept["reader"], parts
         kept = now
+    # A digest taken apart from a package reads neither its lazy table nor a module reached only through it.
+    assert "dew._apart_root" in before["apart_closure"], before["apart_closure"]
+    assert not {"dew._apart_package", "dew._apart_target"} & set(before["apart_closure"])
+    through = digests(package / "_apart_target.py", package / "_apart_package" / "__init__.py")
+    assert through["through"] != kept["through"] and through["apart"] == kept["apart"]
+    kept = through
     now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
     assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
@@ -332,18 +348,32 @@ def walked(*roots):
     raise AssertionError(f"walked {roots}")
 
 
+opened = []
+
+
+def heard(event, arguments):
+    shared = os.environ.get("DEW_CODE_DIR")
+    # A record read (a write's temporary is no read).
+    if (event == "open" and shared and isinstance(arguments[0], str) and arguments[0].startswith(shared)
+            and "r" in (arguments[1] or "")):
+        opened.append(arguments[0])
+
+
 if sys.argv[1] == "read":
     dew._code.closure = walked
+sys.addaudithook(heard)
 mine = os.environ["JAX_COMPILATION_CACHE_DIR"] + "/dew-code"
 print(json.dumps({"digest": dew._code.code_digest("dew.communicators"),
-                  "own": sorted(os.listdir(mine)) if os.path.isdir(mine) else []}))
+                  "own": sorted(os.listdir(mine)) if os.path.isdir(mine) else [], "opened": len(opened)}))
 """
 
 
 def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_path):
     """Two trees whose closures differ (a module of the closure edited, as two commits run side by side)
     keep their closures in one shared directory side by side, and a start of the first after the second's
-    reads its own, walking nothing and touching none (each record's modification time its publication's)."""
+    and after many other commits' records reaches its own digest reading two of them alone (the newest, and
+    the largest to seed its walk), keeping and touching none (each record's modification time its
+    publication's): every record read until one held decoded thousands in a cold start."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -358,10 +388,16 @@ def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_pa
     communicators.write_text(written + "\n# another commit's edit\n")
     other = run("walk")
     communicators.write_text(written)
+    kept = sorted((tmp_path / "shared").iterdir())
+    assert len(kept) == 2 and other["digest"] != first["digest"]
+    # Other commits' closures of the same root published since, each a record of its own name.
+    named = kept[0].name.rsplit("-", 1)[0]
+    for each in range(64):
+        record = tmp_path / "shared" / f"{named}-{each:016x}"
+        record.write_text(json.dumps({"roots": ["dew.communicators"]}))
     published = {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()}
-    again = run("read")
-    assert len(published) == 2 and other["digest"] != first["digest"]
-    assert again["digest"] == first["digest"]
+    again = run("seeded")
+    assert again["digest"] == first["digest"] and again["opened"] <= 2, again
     assert {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()} == published
 
 
