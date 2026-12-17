@@ -669,8 +669,12 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     cotangent's consumers fused (`hook`); a formed operand of no stream's parts side by side refused, the
     launch laying its rows by none. The write's streams and their squares (`formed_statistics`, the mix
     written once beside each token's sum of its rounded streams' squares) and, given the next site's map
-    (`table`), its product with them, its launch interpreted and XLA's arm: the streams bitwise the mix's,
-    the squares and the map's product within the fp32 reduction bound of float64's."""
+    (`table`), its product with them, its launch interpreted and XLA's arm, the latter too over a mesh
+    splitting the tokens (Auto, no axes stated: XLA's program partitions itself, no map of whole rows),
+    chosen or named: the streams bitwise the mix's, the squares and the map's product within the fp32
+    reduction bound of float64's."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.precision import rounded_to
@@ -737,10 +741,18 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     flat = np.asarray(streams, np.float64).reshape(*lead, parts * width)
     products = flat @ np.asarray(table, np.float64).T
     bounds = np.abs(flat) @ np.abs(np.asarray(table, np.float64)).T
-    walked = functools.partial(norm_swiglu._written_statistics, formed, lead=tuple(lead), out=bf16,
-                               kernel="pallas", interpret=True)
+    # The write's XLA arm over a mesh splitting the tokens (Auto, no axes stated), as chosen and as named.
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(mesh):
+        tokens = NamedSharding(mesh, PartitionSpec("data"))
+        placed = Hook(mixed, tuple(Side(jax.device_put(side.value, tokens), side.axes)
+                                   for side in formed.sides))
+        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, table=table, implementation=each)
+                 for each in ("auto", "xla")]
+    walked = functools.partial(norm_swiglu._written_statistics, formed, 0, out=bf16, kernel="pallas",
+                               interpret=True)
     for written, summed, *mapped in (walked(None), walked(table),
-                                     norm_swiglu.formed_statistics(formed, dtype=bf16, table=table)):
+                                     norm_swiglu.formed_statistics(formed, dtype=bf16, table=table), *split):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
         for found in mapped:

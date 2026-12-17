@@ -972,19 +972,20 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
 
     # Its consumers' outputs as it writes them, its rows' sums along the row (`along`); its streams' own
     # cotangent not stored where its consumers are fused (`finish`).
-    stored_dtypes, sums = formed_rows.stored_dtypes(stored_as, parted=collapsed)
+    stored_dtypes, sums = formed_rows.stored_dtypes(stored_as, parted=collapsed, parts=parts)
     own = None if collapsed and cotangent is not None else rows.Parted(x_dtype) if collapsed else x_dtype
     dx, *made = rows.reduce_rows(
         (*sources, gate, dy, ds, branch, collapse, *sides), terms, finish, name="rms_norm_backward",
         dtypes=(own, *stored_dtypes, None if gate is None else gate.dtype),
         interpret=interpret, weight=scale, statistics=mean_square, row_block=row_block, warps=warps,
         programs=programs, mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret),
-        along=parts * (1 + sums) if collapsed else int(branch is not None), parts=parts,
+        along=((rows.Along(jnp.float32, parts), *sums) if collapsed
+               else (rows.Along(),) if branch is not None else ()), parts=parts,
         parted=(*first, None, None, None, None, "values", *side_parts) if collapsed else (), formed=engine)
     written, (dgate, *summed, partial) = made[:len(stored_dtypes)], made[len(stored_dtypes):]
-    # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`).
-    injected = jnp.stack(summed[:parts], axis=-1) if collapsed else summed[0] if summed else None
-    fused = formed_rows.stored_outputs(written, summed[parts:] if collapsed else (), stored_as, parts)
+    # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`), as written.
+    injected = summed[0] if summed else None
+    fused = formed_rows.stored_outputs(written, summed[1:], stored_as)
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 
@@ -1682,12 +1683,14 @@ class FormedStatistics(_Relieved):
 _FORMED_STATISTICS = FormedStatistics()
 
 
-def _written_statistics(formed: Hook, table, lead: tuple[int, ...], out, *, kernel: str,
-                        interpret: bool) -> tuple:
-    """`formed_statistics` on one shard's tokens `lead`: its launch (`_FORMED_STATISTICS`, interpreted where
-    `interpret`), or XLA's program of the same where `kernel` is 'xla' (the streams formed whole, rounded,
-    their squares summed in fp32 and their product with `table`'s rows in fp32)."""
-    parts, width = next(side.value.shape[-2:] for side in formed.sides if tuple(side.axes) == _STREAMS_AXES)
+def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, interpret: bool) -> tuple:
+    """`formed_statistics` of the streams its side `at` holds (`formed_rows.anchor`), on whichever tokens it
+    is given (a shard's, or every token where XLA's program runs over a mesh as it is): its launch
+    (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same where `kernel` is
+    'xla' (the streams formed whole, rounded, their squares summed in fp32 and their product with `table`'s
+    rows in fp32)."""
+    *rows, parts, width = formed.sides[at].value.shape
+    lead = tuple(rows)
     made, laid = formed_rows.formed_sides(formed, lead, parts, _refused("formed_side"))
     out = jnp.dtype(out)
     if kernel == 'xla':
@@ -1705,10 +1708,6 @@ def _written_statistics(formed: Hook, table, lead: tuple[int, ...], out, *, kern
         return written
     return (*written, sums.reshape(*lead, -1))
 
-_STREAMS_AXES = ("rows", "parts", "columns")
-"""A formed side's axes holding the streams it mixes (`formed_rows.KINDS`' 'rows'), whose shape the written
-streams take."""
-
 
 def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementation: str = 'auto'):
     """A hyper-connection's written streams and each token's fp32 sum of their squares: `(streams, squares)`,
@@ -1723,23 +1722,24 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
     takes the streams' rows (`WRITTEN`; `implementation` as a norm's), the streams neither formed by a mix
     product and an add apart nor read back for their statistics or the map's product, else XLA's program
     of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a shard each
-    (`_per_shard`), the table whole on each. Forward alone: the algebra pass's form of a differentiated
-    step's write."""
-    at = next((at for at, side in enumerate(formed.sides) if tuple(side.axes) == _STREAMS_AXES), None)
-    if at is None:
-        raise ValueError(f"written streams form from the streams they mix, a side of axes {_STREAMS_AXES}")
-    out = jnp.dtype(dtype)
+    (`_per_shard`), the table whole on each, XLA's program over the mesh as it is. Forward alone: the
+    algebra pass's form of a differentiated step's write."""
+    at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
     kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
                        implementation)
-    order = (at, *(each for each in range(len(formed.sides)) if each != at))
+    if kernel == 'xla':
+        # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
+        # which a mesh's split of no stated axes leaves none of.
+        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
+    order = formed_rows.ordered(at, len(formed.sides))
     count = len(order)
 
     def local(*values):
         given = dict(zip(order, values[:count], strict=True))
         hook = Hook(formed.fn, tuple(Side(given[each], side.axes) for each, side in enumerate(formed.sides)))
-        return _written_statistics(hook, values[count] if table is not None else None, given[at].shape[:-2],
-                                   out, kernel=kernel, interpret=not generation.cuda_at_least(8, 0))
+        return _written_statistics(hook, at, values[count] if table is not None else None, out, kernel=kernel,
+                                   interpret=not generation.cuda_at_least(8, 0))
 
     values = (*(formed.sides[each].value for each in order), *(() if table is None else (table,)))
     return _per_shard(local, _parted_axes(axes), values, (False,) * count + (True,) * (table is not None), 2,

@@ -113,16 +113,18 @@ type Stored = str | Row | RowSums
 a `RowSums`' reduction of the hook's tiles a part."""
 
 
-def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool) -> tuple[tuple, int]:
-    """A hooked row launch's stored outputs' dtypes as it writes them (`rows.reduce_rows`' `dtypes`): a
-    dtype's tile a part (`rows.Parted`) where its rows are `parted`, a `Row`'s one tile, none of a `RowSums`',
-    and how many `RowSums` it sums along the row."""
+def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
+    """A hooked row launch's stored outputs as it writes them: their dtypes (`rows.reduce_rows`' `dtypes`), a
+    dtype's tile a part (`rows.Parted`) where its rows are `parted`, a `Row`'s one tile, none of a
+    `RowSums`'; and each `RowSums`' sums along the row (its `along`, `rows.Along`), its `parts` a row side by
+    side in its own dtype, as the launch writes them."""
     from .templates import rows
 
     dtypes = tuple(jnp.dtype(layout.dtype) if isinstance(layout, Row)
                    else rows.Parted(jnp.dtype(layout)) if parted else jnp.dtype(layout)
                    for layout in stored_as if not isinstance(layout, RowSums))
-    return dtypes, sum(isinstance(layout, RowSums) for layout in stored_as)
+    return dtypes, tuple(rows.Along(jnp.dtype(layout.dtype), parts) for layout in stored_as
+                         if isinstance(layout, RowSums))
 
 
 def laid_outputs(made: tuple, stored_as: Sequence[Stored]) -> tuple[list, list]:
@@ -137,13 +139,11 @@ def laid_outputs(made: tuple, stored_as: Sequence[Stored]) -> tuple[list, list]:
     return stored, summed
 
 
-def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stored], parts: int) -> tuple:
-    """A hooked launch's outputs in `stored_as`' order: each written one as it is (`written`), each
-    `RowSums`' its parts' sums along the row (`summed`, `parts` of them an output) side by side, `[rows,
-    parts]`, rounded once to its dtype."""
+def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stored]) -> tuple:
+    """A hooked launch's outputs in `stored_as`' order: each written one (`written`) and each `RowSums`' (its
+    parts' sums along the row, `[rows, parts]` in its dtype, `summed`), each as the launch wrote it."""
     outputs, sums = iter(written), iter(summed)
-    return tuple(jnp.stack([next(sums) for _ in range(parts)], axis=-1).astype(layout.dtype)
-                 if isinstance(layout, RowSums) else next(outputs) for layout in stored_as)
+    return tuple(next(sums) if isinstance(layout, RowSums) else next(outputs) for layout in stored_as)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -242,8 +242,8 @@ class Formed:
 
     @property
     def order(self) -> tuple[int, ...]:
-        """The sides in the launch's order: the one it lays its rows by, then the rest."""
-        return (self.first, *(at for at in range(len(self.kinds)) if at != self.first))
+        """The sides in the launch's order: the one it lays its rows by, then the rest (`ordered`)."""
+        return ordered(self.first, len(self.kinds))
 
     @property
     def roles(self) -> tuple[str | None, ...]:
@@ -289,6 +289,23 @@ def traced(value) -> str | None:
     return "formed:" + tuning.program(made, *reads(kinds, made.parts, (2, 3), (jnp.float32,) * count))
 
 
+def anchor(hook: Hook, refused: Callable[[str], Exception]) -> int:
+    """The side of `hook` (streams formed from its sides) a launch lays its rows by: the one holding a
+    stream's parts side by side (`KINDS`' 'rows', `[..., parts, width]`), whose leading dimensions are the
+    rows and whose last two the streams' shape; `refused(why)` raised where a side follows no kind's axes
+    (`kinds_of`) or none holds a stream's parts."""
+    kinds = kinds_of(hook, refused)
+    first = next((at for at, kind in enumerate(kinds) if kind == "rows"), None)
+    if first is None:
+        raise refused(f"none of a formed operand's sides ({kinds}) holds a stream's parts side by side")
+    return first
+
+
+def ordered(first: int, count: int) -> tuple[int, ...]:
+    """`count` sides in a launch's order: the one it lays its rows by (`anchor`), then the rest in theirs."""
+    return (first, *(at for at in range(count) if at != first))
+
+
 def formed_sides(hook: Hook, lead: tuple[int, ...], parts: int,
                  refused: Callable[[str], Exception]) -> tuple[Formed, tuple]:
     """`hook` (a `Hook` forming streams `[*lead, parts, width]` from its sides) as a launch takes it: its
@@ -297,10 +314,7 @@ def formed_sides(hook: Hook, lead: tuple[int, ...], parts: int,
     or none holds a stream's parts side by side, which the launch lays its rows by."""
     if hook.fn is None:
         raise refused("streams formed by no function")
-    kinds = kinds_of(hook, refused)
-    first = next((at for at, kind in enumerate(kinds) if kind == "rows"), None)
-    if first is None:
-        raise refused(f"none of a formed operand's sides ({kinds}) holds a stream's parts side by side")
+    kinds, first = kinds_of(hook, refused), anchor(hook, refused)
     groups = laid(hook, kinds, lead, parts, hook.sides[first].value.shape[-1], refused)
     formed = Formed(hook.fn, kinds, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides), "float32",
                     parts, first)
