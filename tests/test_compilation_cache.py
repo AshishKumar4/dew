@@ -210,6 +210,58 @@ def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_progr
     assert second.get("hit") and not second.get("miss"), second
 
 
+FREE_LOWERED = """
+import collections, json, sys
+import jax, jax.numpy as jnp
+from jax._src import monitoring
+from jax.sharding import NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, launches
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.training.runtime import ready_process
+
+served = []
+monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/triton/lowerings/" in event else None)
+ready_process()
+devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
+x = jax.ShapeDtypeStruct((128, 256), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+
+
+def doubled(x_ref, out_ref):
+    out_ref[...] = x_ref[...] * 2
+
+
+free = launches.pallas_call(doubled, name="free_doubled",
+                            out_shape=jax.ShapeDtypeStruct((128, 256), jnp.float32))
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+    for at in range(int(sys.argv[1])):
+        served.append(collections.Counter())
+        jax.jit(lambda x: free(x) + at).trace(x).lower()
+print(json.dumps([dict(counts) for counts in served]))
+"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
+                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
+def test_a_kernel_no_launch_names_is_kept_by_its_body_for_another_program_and_process(tmp_path):
+    """A Pallas kernel called outside any launch (a free-standing `launches.pallas_call`, as a sparse
+    selection's or an indexer's are), its name no launch's, is kept by its own body
+    (`kept_lowerings.body_identity`): a second program of the process and a second process read its lowering
+    back, where every lowering of it was unkeyed (row 17183: a recomputed frontier step lowered its free
+    kernels again in each program)."""
+    from process_support import fresh
+
+    def lowered(programs: int) -> list[dict]:
+        return fresh(FREE_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
+                     variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
+
+    first, again = lowered(2)
+    assert first.get("miss") and not first.get("unkeyed") and again.get("hit") and not again.get("miss"), (
+        first, again)
+    (second,) = lowered(1)
+    assert second.get("hit") and not second.get("miss"), second
+
+
 def test_a_lone_process_admits_the_default_cache_unopened_and_runs_uncached_where_it_cannot_be_made(tmp_path):
     """A process alone, named no cache directory, admits the default one without opening its backend, so XLA
     reads the autotuner's flags the cache sets as the backend opens (the review of row 15388: its admission's
