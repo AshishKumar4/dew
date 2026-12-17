@@ -470,13 +470,16 @@ SAMPLED_DRAFT_SEEDS = 8
 
 
 @attending("reference")
-def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluations_alone():
+@pytest.mark.parametrize(("passes", "same"), [(3, 3), (2, 1)], ids=["a whole Heun step", "its first stage"])
+def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluations_alone(passes, same):
     """A draft through the first passes of a residual-read loop walking by a sampler of its own (Heun's,
     `Loop.sampler`) runs the first evaluations of the loop's plan alone, each at its own time
-    (`_Passes.sampled`): its logits the loop's uncached forward's at that count (check 1, over drawn
-    prompts and tokens), each later evaluation's cache entries as the prefill left them and each earlier
-    one's written (row 17290's review: the draft ran every evaluation of the plan, writing every later
-    pass's cache, at the cost of the whole model)."""
+    (`_Passes.sampled`), its coda reading the walk where they leave it: its logits the loop's uncached
+    forward's at the count that walk stands at (check 1, over drawn prompts and tokens), a whole Heun step's
+    at its own, a first stage's, which moves no state, the first pass's alone; each later evaluation's cache
+    entries as the prefill left them and each earlier one's written, the first stage's among them (row
+    17290's review: the draft ran every evaluation of the plan, writing every later pass's cache, at the
+    cost of the whole model; and a first stage's raw output reached the coda)."""
     from reference_error import as_given, assert_as_exact, widened
 
     from dew.nn.backbones.decoder_stack import Loop
@@ -488,7 +491,6 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
     loop = Loop(5, layers=(1, 3), step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3)))
     model = predictor("attention", num_layers=4, num_nextn_predict_layers=0, loop=loop)
     params = jax.jit(model.init)(jax.random.key(0), jnp.ones((2, 3), jnp.int32))
-    passes = 3
 
     @jax.jit
     def drafted(prompts, token):
@@ -499,7 +501,7 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
     def forward(model, params):
         return lambda prompts, token: np.asarray(model.apply(
             params, jnp.concatenate([jnp.asarray(prompts), jnp.asarray(token)[:, None]], axis=1),
-            loop_passes=passes)[:, -1])
+            loop_passes=same)[:, -1])
 
     with jax.enable_x64(new_val=True):
         wide = forward(model.clone(dtype=jnp.float64), widened(params))
@@ -515,7 +517,7 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
                 rng.integers(1, model.vocab_size, (2,)).astype(np.int32))
 
     assert_as_exact(as_given(lambda prompts, token: np.asarray(drafted(prompts, token)[2])),
-                    as_given(forward(model, params)), draw, "a Heun loop's draft through its first passes",
+                    as_given(forward(model, params)), draw, f"a Heun loop's draft through {passes} passes",
                     seeds=SAMPLED_DRAFT_SEEDS, truth_fn=truth)
 
     def by_layer(cache) -> dict[int, list[np.ndarray]]:
@@ -529,8 +531,8 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
         return held
 
     before, after = (by_layer(each.cache) for each in drafted(*draw(0))[:2])
-    # The block's later evaluations' layers after the trunk's four, two an evaluation: the draft's first
-    # two, and the plan's last two, which no draft reaches.
+    # The block's later evaluations' layers after the trunk's four, two an evaluation: those the draft runs,
+    # and the plan's rest, which it does not reach.
     ran, beyond = range(4, 4 + 2 * (passes - 1)), range(4 + 2 * (passes - 1), 4 + 2 * (loop.steps - 1))
     assert set(ran) | set(beyond) <= set(before)
     for index in ran:
