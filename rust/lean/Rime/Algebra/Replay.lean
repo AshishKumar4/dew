@@ -1,4 +1,4 @@
-import Rime.Algebra.Pass
+import Rime.Algebra.Phase
 
 /-!
 # A replayed certificate's claims hold in every model of its rules and seeds
@@ -9,7 +9,8 @@ equational certificate supplies only steps, citing the rows of one static rule t
 statement's seeds, and the step proving each claim; `check_cert` recomputes every step's conclusion.
 `check_cert_sound`: whatever a model of agreement makes of the statement's terms — a relation per
 level that is an equivalence, coarser at each looser level and a congruence (real agreement lifted
-only through operands an operator reads for their real value), and facts that survive agreement up
+only through operands an operator reads for their real value, given the operands' dtypes by the
+statement's typing and the never-zero facts concluded of them), and facts that survive agreement up
 to the level the table gives them — if every row of the table is sound in it and every seed holds in
 it, every claim `check_cert` accepts holds in it at the level it reports.
 -/
@@ -125,29 +126,61 @@ theorem getElem!_map_val {l : List Std.Usize} {n : ℕ} (h : n < l.length) :
 
 /-! ## Models -/
 
+/-- Whether a dtype kind is real: boolean, integer or float, not complex. -/
+def realKind : Option DtypeKind → Bool
+  | some .Bool | some .Int | some .Uint | some .Float => true
+  | _ => false
+
+/-- Whether a checked node's type is a term of a real dtype under a statement's sorting. -/
+def realTy : Sorting → NodeType → Bool
+  | .Term c, .Term a => realKind (kindAt c a.dtype.val)
+  | _, _ => false
+
+/-- Node `n` of the statement is a term of a real dtype by the typing of its frozen job. -/
+def RealAt (stmt : Statement) (n : ℕ) : Prop :=
+  match stmt.sorting with
+  | .Term c => ∃ tys, TermTyped stmt.terms c tys ∧ ∃ a, tys[n]? = some (.term a) ∧
+      realKind (kindAt c a.2) = true
+  | .Lang _ => False
+
 /-- Whether operator `op`'s result keeps its real value when operand `j` changes for one equal to it
-in the reals, for every dtype the kernel admits: only where `op` reads no more of that operand than
-its real value, so not a zero's sign nor the side of a complex branch cut (`respects_reals`). -/
-def respectsReals : CheckedOp → ℕ → Bool
-  | .TermBinary p, j => match p with
+in the reals, given whether both operands are of a real dtype (`real`) and whether the operand is
+never zero (`nz`): only where `op` reads no more of that operand than its real value, so neither a
+zero's sign nor the side of a complex branch cut (`respects_reals`). -/
+def respectsReals : CheckedOp → ℕ → Bool → Bool → Bool
+  | .TermBinary p, j, real, nz => match p with
     | .Add | .Sub | .Mul | .Max | .Min => true
-    | .Div => j != 1
+    | .Div => j != 1 || nz
+    | .Pow => j == 1 || (real && nz)
     | _ => false
-  | .TermUnary p, _ => match p with
+  | .TermUnary p, _, real, nz => match p with
     | .Sign | .Square | .ErfInv | .IsFinite | .OptimizationBarrier | .Neg | .Abs | .Exp | .Exp2
     | .Expm1 | .Tanh | .Logistic | .Sin | .Cos | .Erf | .Floor | .Ceil | .Round => true
+    | .Log | .Log2 | .Log1p | .Sqrt => real
+    | .Rsqrt => real && nz
+    | .IntegerPow => nz
     | _ => false
-  | .TermCompare _, _ | .TermSelect, _ | .TermClamp, _ | .TermConvert, _ | .TermShaped _, _
-  | .TermReduce _, _ | .TermDot, _ => true
-  | _, _ => false
+  | .TermCompare _, _, _, _ | .TermSelect, _, _, _ | .TermClamp, _, _, _ | .TermConvert, _, _, _
+  | .TermShaped _, _, _, _ | .TermReduce _, _, _, _ | .TermDot, _, _, _ => true
+  | _, _, _, _ => false
+
+/-- Operand `j` of `op`, agreeing in the reals between nodes `a` and `b`, keeps `op`'s real value:
+for whether both are of a real dtype by their typing and whether `a` is never zero by a fact of a
+kind the table marks `nonzero` (`holds`, the model's facts). -/
+def Lifts (stmt : Statement) (t : RuleTable) (holds : ℕ → List ℕ → Prop) (op : CheckedOp)
+    (j a b : ℕ) : Prop :=
+  ∃ real nz, (real = true → RealAt stmt a ∧ RealAt stmt b) ∧
+    (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ holds k [a]) ∧ respectsReals op j real nz = true
 
 /-- What a certificate's agreements and facts mean: a relation between its terms at each level —
 an equivalence, coarser at each looser level, a congruence — and the facts of each kind, each
 surviving agreement up to the level the table gives it. Dew's reading: `Exact` bitwise equality;
 `Reorders` equality of the exact real values, lifted through an operator only where it reads no
-more of each operand than its real value (`respectsReals`), every other operand agreeing bitwise;
-`Bounded` the rewriting through rule sets only an error measurement admits, a congruence and no
-numerical bound (a claim there stands only once the final candidate's measured error admits it). -/
+more of each operand than its real value (`respectsReals`, for the operands' checked dtypes and
+for the facts of a kind the table marks `nonzero`, which hold only of terms never zero), every
+other operand agreeing bitwise; `Bounded` the rewriting through rule sets only an error measurement
+admits, a congruence and no numerical bound (a claim there stands only once the final candidate's
+measured error admits it). -/
 structure Model (stmt : Statement) (t : RuleTable) where
   agree : Level → ℕ → ℕ → Prop
   holds : ℕ → List ℕ → Prop
@@ -158,8 +191,9 @@ structure Model (stmt : Statement) (t : RuleTable) where
   cong : ∀ l a b, stmt.terms.ops.val[a]? = stmt.terms.ops.val[b]? →
     List.Forall₂ (agree l) (childrenOf stmt.terms a) (childrenOf stmt.terms b) →
     (l = .Reorders → ∀ op, stmt.terms.ops.val[a]? = some op →
-      ∀ j < (childrenOf stmt.terms a).length, respectsReals op j = false →
-        agree .Exact (childrenOf stmt.terms a)[j]! (childrenOf stmt.terms b)[j]!) →
+      ∀ j < (childrenOf stmt.terms a).length,
+        agree .Exact (childrenOf stmt.terms a)[j]! (childrenOf stmt.terms b)[j]! ∨
+        Lifts stmt t holds op j (childrenOf stmt.terms a)[j]! (childrenOf stmt.terms b)[j]!) →
     agree l a b
   moves : ∀ k l xs ys, rankL l ≤ rankL t.facts.val[k]! → List.Forall₂ (agree l) xs ys →
     holds k xs → holds k ys
@@ -319,47 +353,221 @@ theorem agreement_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp
 macro "drop_tac" : tactic => `(tactic|
   (simp only [Option.isNone_some, Option.isNone_none, Bool.false_eq_true, ↓reduceIte]; omega))
 
-/-- `respects_reals(op, j)` is `respectsReals`. -/
-theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) :
-    respects_reals op j ⦃ b => b = respectsReals op j.val ⦄ := by
+theorem u16_usize (d : Std.U16) : (UScalar.cast .Usize d).val = d.val := by
+  rw [UScalar.cast_val_eq]
+  apply Nat.mod_eq_of_lt
+  have := d.hBounds
+  rcases Usize.bounds_eq with e | e <;> scalar_tac
+
+/-- `respects_reals(op, j, real, nonzero)` is `respectsReals`. -/
+theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz : Bool) :
+    respects_reals op j real nz ⦃ b => b = respectsReals op j.val real nz ⦄ := by
   unfold respects_reals
   cases op
   case TermBinary p =>
     cases p
     case Div =>
-      simp only [WP.spec_ok, respectsReals]
-      rw [Bool.eq_iff_iff, bne_iff_ne, bne_iff_ne, ne_eq, ne_eq, usize_eq_iff]
-      simp
+      by_cases hj : j.val = 1
+      · rw [if_neg' (by simp [usize_eq_iff, hj])]
+        simp [respectsReals, hj]
+      · rw [if_pos' (by simpa [usize_eq_iff] using hj)]
+        simp [respectsReals, hj]
+    case Pow =>
+      by_cases hj : j.val = 1
+      · rw [if_pos' (usize_eq_iff.mpr hj)]
+        simp [respectsReals, hj]
+      · rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
+        cases real <;> simp [respectsReals, hj]
     all_goals simp [respectsReals]
-  case TermUnary p => cases p <;> simp [respectsReals]
+  case TermUnary p => cases p <;> cases real <;> simp [respectsReals]
   all_goals simp [respectsReals]
 
+/-- `real_ty(sorting, t)` is `realTy`. -/
+theorem real_ty_spec (sorting : Sorting) (nt : NodeType) :
+    real_ty sorting nt ⦃ b => b = realTy sorting nt ⦄ := by
+  unfold real_ty
+  cases sorting with
+  | Lang l => cases nt <;> simp [realTy]
+  | Term c =>
+    cases nt
+    case Term a =>
+      simp only [realTy, kindAt, infoAt, lift, bind_ok]
+      by_cases h : a.dtype.val < c.dtypes.length
+      · have hb : (UScalar.cast .Usize a.dtype).val < c.dtypes.length := by rw [u32_usize]; exact h
+        rw [if_pos' ((UScalar.lt_equiv _ _).mpr (by rw [alloc.vec.Vec.len_val]; exact hb))]
+        step with alloc.vec.Vec.index_usize_spec as ⟨di, hdi⟩
+        have hl : a.dtype.val < c.dtypes.val.length := h
+        have hget : c.dtypes.val[a.dtype.val]? = some di := by
+          rw [hdi, List.getElem?_eq_getElem hl]
+          simp only [u32_usize]
+        rw [hget]
+        cases hk : di.kind <;> simp [realKind, hk]
+      · rw [if_neg' (fun e => h (by
+          have := (UScalar.lt_equiv _ _).mp e; rwa [u32_usize, alloc.vec.Vec.len_val] at this))]
+        have hl : c.dtypes.val.length ≤ a.dtype.val := by
+          have : c.dtypes.length = c.dtypes.val.length := rfl; omega
+        rw [List.getElem?_eq_none hl]
+        simp [realKind]
+    all_goals simp [realTy]
+
+/-- `real_nodes(sorting, types)`: whether each node is a term of a real dtype, in node order. -/
+theorem real_nodes_spec (sorting : Sorting) (types : Slice NodeType) :
+    real_nodes sorting types ⦃ v => v.val = types.val.map (realTy sorting) ⦄ := by
+  unfold real_nodes real_nodes_loop
+  have htl : types.length = types.val.length := rfl
+  have hcap : types.val.length ≤ Usize.max := types.property
+  apply loop.spec_decr_nat
+    (fun (st : alloc.vec.Vec Bool × Std.Usize) => types.length - st.2.val)
+    (fun st => st.2.val ≤ types.length ∧ st.1.val = (types.val.take st.2.val).map (realTy sorting))
+  · rintro ⟨w, k⟩ ⟨hk, hw⟩
+    dsimp only at hk hw ⊢
+    unfold real_nodes_loop.body
+    dsimp only
+    split
+    · rename_i hlt
+      have hlt' : k.val < types.length := (lt_len_iff _ _).mp hlt
+      step with Slice.index_usize_spec as ⟨nt, hnt⟩
+      step with real_ty_spec as ⟨b, hb⟩
+      have hwl : w.val.length = k.val := by
+        rw [hw, List.length_map, List.length_take]; omega
+      have hpush : w.val.length < Usize.max := by omega
+      step with alloc.vec.Vec.push_spec as ⟨w1, hw1⟩
+      step with Usize.add_spec as ⟨k1, hk1⟩
+      refine ⟨by omega, ?_, by omega⟩
+      rw [hw1, hk1, take_succ_of_lt _ _ (by omega), hw, List.map_append, hb, hnt]
+      rfl
+    · rename_i hge
+      have hle : types.length ≤ k.val := not_lt.mp (fun h => hge ((lt_len_iff _ _).mpr h))
+      simp only [WP.spec_ok]
+      rw [hw, List.take_of_length_le (by omega)]
+  · exact ⟨by simp, by simp⟩
+
+/-- `nonzero_at(table, replay, i, n)`: where it holds, a fact of a kind the table marks `nonzero`
+holds of `n` alone. -/
+theorem nonzero_at_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : Replay)
+    (i n : Std.Usize) (hi : i.val ≤ rp.concls.length) (hv : Valid M rp) :
+    nonzero_at t rp i n ⦃ b => b = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [n.val] ⦄ := by
+  unfold nonzero_at nonzero_at_loop
+  have hcl : rp.concls.length = rp.concls.val.length := rfl
+  have hal : rp.concl_args.length = rp.concl_args.val.length := rfl
+  apply loop.spec_decr_nat
+    (fun (st : RuleTable × Bool × Std.Usize) => i.val - st.2.2.val)
+    (fun st => st.1 = t ∧ st.2.2.val ≤ i.val ∧
+      (st.2.1 = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [n.val]))
+  · rintro ⟨tb, found, s⟩ ⟨htb, hs, hfound⟩
+    dsimp only at htb hs hfound ⊢
+    subst htb
+    unfold nonzero_at_loop.body
+    cases found with
+    | true => simpa using hfound
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases hlt : s.val < i.val
+      swap
+      · rw [if_neg' (fun h => hlt (by scalar_tac)), WP.spec_ok]
+        simp
+      rw [if_pos' (by scalar_tac)]
+      step with alloc.vec.Vec.index_usize_spec as ⟨c, hc⟩
+      have hok := hv s.val (by omega)
+      rw [getElem!_pos rp.concls.val s.val (by omega), ← hc] at hok
+      apply WP.spec_bind (Pₘ := fun (tf : RuleTable × Bool) => tf.1 = tb ∧
+        (tf.2 = true → ∃ k, tb.nonzero.val[k]! = true ∧ M.holds k [n.val]))
+      · cases c with
+        | Eq a b l => simp
+        | Holds kind start fin =>
+          obtain ⟨hse, hel, hh⟩ := hok
+          simp only [lift, bind_ok]
+          by_cases hk : kind.val < tb.nonzero.length
+          swap
+          · rw [if_neg' (fun e => hk (by
+              have := (UScalar.lt_equiv _ _).mp e; rwa [u16_usize, alloc.vec.Vec.len_val] at this))]
+            simp
+          have hb : (UScalar.cast .Usize kind).val < tb.nonzero.length := by
+            rw [u16_usize]; exact hk
+          rw [if_pos' ((UScalar.lt_equiv _ _).mpr (by rw [alloc.vec.Vec.len_val]; exact hb))]
+          step with alloc.vec.Vec.index_usize_spec as ⟨b1, hb1⟩
+          by_cases hb1t : b1 = true
+          swap
+          · rw [if_neg' hb1t]; simp
+          rw [if_pos' hb1t]
+          step with Usize.sub_spec as ⟨d, hd⟩
+          by_cases hd1 : d.val = 1
+          swap
+          · rw [if_neg' (fun h => hd1 (usize_eq_iff.mp h))]; simp
+          rw [if_pos' (usize_eq_iff.mpr hd1)]
+          have hsl : start.val < rp.concl_args.length := by
+            simp only [List.length_map] at hel; omega
+          step with alloc.vec.Vec.index_usize_spec as ⟨a, ha⟩
+          simp only [decide_eq_true_eq]
+          intro han
+          refine ⟨kind.val, ?_, ?_⟩
+          · rw [getElem!_pos tb.nonzero.val kind.val hk, ← hb1t, hb1]
+            simp only [u16_usize]
+          · have hlist : (List.drop start.val (rp.concl_args.val.map (·.val))).take
+                (fin.val - start.val) = [n.val] := by
+              rw [show fin.val - start.val = 1 by omega,
+                List.drop_eq_getElem_cons (by simp only [List.length_map]; omega)]
+              simp [← ha, han]
+            rw [hlist] at hh
+            exact hh
+      · rintro ⟨tb1, f1⟩ ⟨htb1, hf1⟩
+        dsimp only at htb1 hf1
+        step with Usize.add_spec as ⟨s1, hs1⟩
+        exact ⟨htb1, by omega, hf1, by omega⟩
+  · exact ⟨rfl, by simp, by simp⟩
+
+/-- `lifts(table, replay, i, op, j, real, n)`: where it holds, `op` reads no more of operand `j`
+than its real value, given `real` and, where it asks, a never-zero fact of `n`. -/
+theorem lifts_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : Replay)
+    (i : Std.Usize) (op : CheckedOp) (j : Std.Usize) (real : Bool) (n : Std.Usize)
+    (hi : i.val ≤ rp.concls.length) (hv : Valid M rp) :
+    lifts t rp i op j real n ⦃ b => b = true → ∃ nz,
+      (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [n.val]) ∧
+      respectsReals op j.val real nz = true ⦄ := by
+  unfold lifts
+  step with respects_reals_spec as ⟨b, hb⟩
+  by_cases hbt : b = true
+  · rw [if_pos' hbt, WP.spec_ok]
+    exact fun _ => ⟨false, (fun h => by cases h), by rw [← hb]; exact hbt⟩
+  rw [if_neg' hbt]
+  step with respects_reals_spec as ⟨b1, hb1⟩
+  by_cases hb1t : b1 = true
+  · rw [if_pos' hb1t]
+    apply WP.spec_mono (nonzero_at_spec M rp i n hi hv)
+    exact fun b4 h4 hb4 => ⟨true, fun _ => h4 hb4, by rw [← hb1]; exact hb1t⟩
+  · rw [if_neg' hb1t, WP.spec_ok]
+    intro h; cases h
+
 /-- `cong_level`'s loop: unless it failed, the children before `j` agree at the level so far, and
-each one `op` reads more of than its real value agrees bit for bit or the level is `Bounded` or
-looser. -/
+each one agrees bit for bit, lifts through `op` for its dtypes and facts, or leaves the level
+`Bounded` or looser. -/
 def CongUpTo {stmt : Statement} {t : RuleTable} (M : Model stmt t) (op : CheckedOp)
     (left right : Slice Std.Usize) : Level × Option CertFault × Std.Usize → Prop
   | (level, fault, j) => fault = none → j.val ≤ left.length ∧
     (∀ k < j.val, M.agree level left.val[k]!.val right.val[k]!.val) ∧
-    ∀ k < j.val, respectsReals op k = false →
-      M.agree .Exact left.val[k]!.val right.val[k]!.val ∨ rankL .Bounded ≤ rankL level
+    ∀ k < j.val, M.agree .Exact left.val[k]!.val right.val[k]!.val ∨
+      Lifts stmt t M.holds op k left.val[k]!.val right.val[k]!.val ∨ rankL .Bounded ≤ rankL level
 
-theorem cong_level_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : Replay)
-    (i : Std.Usize) (op : CheckedOp) (left right args : Slice Std.Usize)
+theorem cong_level_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (real : Slice Bool)
+    (rp : Replay) (i : Std.Usize) (op : CheckedOp) (left right args : Slice Std.Usize)
     (hlen : rp.concls.length = i.val) (hv : Valid M rp) (hl : args.length = left.length)
-    (hr : args.length = right.length) :
-    cong_level rp i op left right args ⦃ r => ∀ l, r = .Ok l →
+    (hr : args.length = right.length)
+    (hreal : ∀ n < real.length, real.val[n]! = true → RealAt stmt n)
+    (hlr : ∀ k < left.length, left.val[k]!.val < real.length)
+    (hrr : ∀ k < right.length, right.val[k]!.val < real.length) :
+    cong_level t real rp i op left right args ⦃ r => ∀ l, r = .Ok l →
       (∀ k < args.length, M.agree l left.val[k]!.val right.val[k]!.val) ∧
-      (l = .Reorders → ∀ k < args.length, respectsReals op k = false →
-        M.agree .Exact left.val[k]!.val right.val[k]!.val) ⦄ := by
+      (l = .Reorders → ∀ k < args.length, M.agree .Exact left.val[k]!.val right.val[k]!.val ∨
+        Lifts stmt t M.holds op k left.val[k]!.val right.val[k]!.val) ⦄ := by
   unfold cong_level
   have hll : left.length = left.val.length := rfl
   have hrl : right.length = right.val.length := rfl
   have hal : args.length = args.val.length := rfl
+  have hrel : real.length = real.val.length := rfl
   apply WP.spec_bind (Pₘ := fun (lf : Level × Option CertFault) => lf.2 = none →
     (∀ k < args.length, M.agree lf.1 left.val[k]!.val right.val[k]!.val) ∧
-    ∀ k < args.length, respectsReals op k = false →
-      M.agree .Exact left.val[k]!.val right.val[k]!.val ∨ rankL .Bounded ≤ rankL lf.1)
+    ∀ k < args.length, M.agree .Exact left.val[k]!.val right.val[k]!.val ∨
+      Lifts stmt t M.holds op k left.val[k]!.val right.val[k]!.val ∨ rankL .Bounded ≤ rankL lf.1)
   · unfold cong_level_loop
     apply loop.spec_decr_nat
       (fun (st : Level × Option CertFault × Std.Usize) =>
@@ -403,45 +611,66 @@ theorem cong_level_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (r
             rw [getElem!_pos left.val j.val (by omega), ← hlx, ← hx]
           have hyr : right.val[j.val]!.val = y.val := by
             rw [getElem!_pos right.val j.val (by omega), ← hry, ← hy]
-          -- The step's level joined in: every child so far agrees at the join, and a child `op`
-          -- reads more of than its real value agrees bitwise or leaves the join `Bounded` or
-          -- looser.
-          have hstep : ∀ (hl : l ≠ .Reorders ∨ respectsReals op j.val = true),
+          -- The step's level joined in: every child so far agrees at the join, and each agrees
+          -- bitwise, lifts through `op` or leaves the join `Bounded` or looser.
+          have hstep : ∀ (hl : l ≠ .Reorders ∨ Lifts stmt t M.holds op j.val x.val y.val),
               (∀ k < j.val + 1, M.agree (joinL level l) left.val[k]!.val right.val[k]!.val) ∧
-              ∀ k < j.val + 1, respectsReals op k = false →
-                M.agree .Exact left.val[k]!.val right.val[k]!.val ∨
+              ∀ k < j.val + 1, M.agree .Exact left.val[k]!.val right.val[k]!.val ∨
+                Lifts stmt t M.holds op k left.val[k]!.val right.val[k]!.val ∨
                   rankL .Bounded ≤ rankL (joinL level l) := by
             intro hl
-            refine ⟨fun k hk => ?_, fun k hk hk' => ?_⟩
+            refine ⟨fun k hk => ?_, fun k hk => ?_⟩
             · by_cases hkj : k = j.val
               · rw [hkj, hxl, hyr]; exact M.agree_join_right hxy
               · exact M.agree_join_left (hall k (by omega))
             · by_cases hkj : k = j.val
-              · rw [hkj] at hk' ⊢
-                rw [hxl, hyr]
+              · rw [hkj, hxl, hyr]
                 rcases hl with hl | hl
                 · cases l
                   case Exact => exact Or.inl hxy
                   case Reorders => exact absurd rfl hl
-                  all_goals exact Or.inr (le_trans (by simp [rankL]) (rankL_join_right level _))
-                · rw [hl] at hk'; cases hk'
-              · rcases hexact k (by omega) hk' with h | h
+                  all_goals exact Or.inr (Or.inr
+                    (le_trans (by simp [rankL]) (rankL_join_right level _)))
+                · exact Or.inr (Or.inl hl)
+              · rcases hexact k (by omega) with h | h | h
                 · exact Or.inl h
-                · exact Or.inr (le_trans h (rankL_join_left level l))
+                · exact Or.inr (Or.inl h)
+                · exact Or.inr (Or.inr (le_trans h (rankL_join_left level l)))
           apply WP.spec_bind (Pₘ := fun b1 => (b1 = true ↔ l = .Reorders))
           · cases l <;> simp
           intro b1 hb1
           by_cases hre : l = .Reorders
           · rw [if_pos' (hb1.mpr hre)]
-            step with respects_reals_spec as ⟨b2, hb2⟩
-            by_cases hb2t : b2 = true
-            · rw [if_pos' hb2t, join_eq]
+            have hxr : lx.val < real.length := by
+              have := hlr j.val (by omega)
+              rwa [getElem!_pos left.val j.val (by omega), ← hlx] at this
+            have hyrl : ry.val < real.length := by
+              have := hrr j.val (by omega)
+              rwa [getElem!_pos right.val j.val (by omega), ← hry] at this
+            step with Slice.index_usize_spec real lx hxr as ⟨b2, hb2⟩
+            apply WP.spec_bind
+              (Pₘ := fun b3 => b3 = true → RealAt stmt x.val ∧ RealAt stmt y.val)
+            · by_cases hb2t : b2 = true
+              · rw [if_pos' hb2t]
+                apply WP.spec_mono (Slice.index_usize_spec real ry hyrl)
+                intro b3 hb3 hb3t
+                rw [hx, hy]
+                refine ⟨hreal lx.val hxr ?_, hreal ry.val hyrl ?_⟩
+                · rw [getElem!_pos real.val lx.val (by omega), ← hb2]; exact hb2t
+                · rw [getElem!_pos real.val ry.val (by omega), ← hb3]; exact hb3t
+              · rw [if_neg' hb2t, WP.spec_ok]
+                intro h; cases h
+            intro b3 hb3
+            step with lifts_spec M rp i op j b3 lx (by omega) hv as ⟨b5, hb5⟩
+            by_cases hb5t : b5 = true
+            · rw [if_pos' hb5t, join_eq]
               simp only [bind_ok]
               step as ⟨j1, hj1⟩
-              have hres := hstep (Or.inr (by rw [← hb2]; exact hb2t))
+              obtain ⟨nz, hnz, hresp⟩ := hb5 hb5t
+              have hres := hstep (Or.inr ⟨b3, nz, hb3, fun h => by rw [hx]; exact hnz h, hresp⟩)
               refine ⟨fun _ => ⟨by omega, fun k hk => hres.1 k (by omega),
                 fun k hk => hres.2 k (by omega)⟩, by drop_tac⟩
-            · rw [if_neg' hb2t, WP.spec_ok]
+            · rw [if_neg' hb5t, WP.spec_ok]
               exact ⟨(fun h => by cases h), by drop_tac⟩
           · rw [if_neg' (fun h => hre (hb1.mp h)), join_eq]
             simp only [bind_ok]
@@ -462,9 +691,10 @@ theorem cong_level_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (r
       intro l hl'
       cases hl'
       obtain ⟨hall, hexact⟩ := h rfl
-      refine ⟨hall, fun hre k hk hk' => ?_⟩
-      rcases hexact k hk hk' with h' | h'
-      · exact h'
+      refine ⟨hall, fun hre k hk => ?_⟩
+      rcases hexact k hk with h' | h' | h'
+      · exact Or.inl h'
+      · exact Or.inr h'
       · rw [hre] at h'; simp [rankL] at h'
     | some f =>
       simp only [WP.spec_ok]
@@ -707,12 +937,25 @@ theorem step_args_spec (cert : EquationalCert) (h : StepsLaid cert) (i : Std.Usi
   unfold step_args
   exact spanned_spec cert.step_indptr cert.step_args h.2 i (by have := h.1; omega)
 
+/-- Each child of a node of a well laid out DAG is a node. -/
+theorem child_lt (stmt : Statement) (hlay : Layout stmt.terms) {m : ℕ}
+    (hm : m < stmt.terms.ops.length) {c : ℕ} (hc : c ∈ childrenOf stmt.terms m) :
+    c < stmt.terms.ops.length := by
+  have := hlay.2.2.2.2 m hm c hc
+  omega
+
+/-- Which of the statement's nodes the replay knows to be terms of a real dtype: one flag per node,
+each set only of a node `RealAt`. -/
+def RealOk (stmt : Statement) (real : Slice Bool) : Prop :=
+  real.length = stmt.terms.ops.length ∧ ∀ n < real.length, real.val[n]! = true → RealAt stmt n
+
 /-- `Cong(a, b)` at step `i`: where it concludes, `a` and `b` agree at its level. -/
 theorem cong_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M : Model stmt t)
-    (rp : Replay)
+    (real : Slice Bool) (rp : Replay)
     (i a b : Std.Usize) (hlay : Layout stmt.terms) (hsteps : StepsLaid cert)
-    (hi : i.val < cert.steps.length) (hlen : rp.concls.length = i.val) (hv : Valid M rp) :
-    cong stmt cert rp i a b ⦃ r => ∀ c, r = .Ok c →
+    (hi : i.val < cert.steps.length) (hlen : rp.concls.length = i.val) (hv : Valid M rp)
+    (hreal : RealOk stmt real) :
+    cong stmt cert t real rp i a b ⦃ r => ∀ c, r = .Ok c →
       ConclOk M (rp.concl_args.val.map (·.val)) c ⦄ := by
   unfold cong
   dsimp only
@@ -756,7 +999,15 @@ theorem cong_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M 
     intro c h
     cases h
   rw [if_neg' (fun h => (len_bne_iff' args left).mp h hal')]
-  step with cong_level_spec M rp i co left right args hlen hv hal' (by omega) as ⟨r, hr⟩
+  have hkid : ∀ (m : Std.Usize) (ch : Slice Std.Usize), m.val < stmt.terms.ops.length →
+      dims ch = childrenOf stmt.terms m.val → ∀ k < ch.length, ch.val[k]!.val < real.length := by
+    intro m ch hm hch k hk
+    rw [hreal.1]
+    apply child_lt stmt hlay hm
+    rw [← hch, getElem!_pos ch.val k hk]
+    exact List.mem_map_of_mem (List.getElem_mem hk)
+  step with cong_level_spec M real rp i co left right args hlen hv hal' (by omega) hreal.2
+    (hkid a left ha hleft) (hkid b right hb hright) as ⟨r, hr⟩
   rcases r with level | f
   · simp only [branch_ok, bind_ok, WP.spec_ok]
     intro c h
@@ -772,13 +1023,13 @@ theorem cong_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M 
       have := hall k (by simp [dims] at hk1; omega)
       simpa [dims, getElem!_pos left.val k (by simp [dims] at hk1; omega),
         getElem!_pos right.val k (by simp [dims] at hk2; omega)] using this
-    · intro hre op hop k hk hk'
+    · intro hre op hop k hk
       rw [List.getElem?_eq_getElem (show a.val < stmt.terms.ops.val.length by omega), ← hco] at hop
       cases hop
       rw [← hleft] at hk
       have hk2 : k < left.val.length := by simpa [dims] using hk
       rw [← hleft, ← hright, getElem!_map_val (by omega), getElem!_map_val (by omega)]
-      exact hexact hre k (by omega) hk'
+      exact hexact hre k (by omega)
   · simp [branch_err, from_residual_err]
 
 /-- What any one step may append to the replay's arguments: a seed's, a step's or a head's. -/
@@ -1895,13 +2146,6 @@ theorem int_of_spec (stmt : Statement) (m : Std.Usize) (hm : m.val < stmt.terms.
   rw [List.getElem?_eq_getElem (show m.val < stmt.terms.ops.val.length from hm), ← hco]
   cases co <;> simp
 
-/-- Each child of a node of a well laid out DAG is a node. -/
-theorem child_lt (stmt : Statement) (hlay : Layout stmt.terms) {m : ℕ}
-    (hm : m < stmt.terms.ops.length) {c : ℕ} (hc : c ∈ childrenOf stmt.terms m) :
-    c < stmt.terms.ops.length := by
-  have := hlay.2.2.2.2 m hm c hc
-  omega
-
 /-- `ints_of`'s loop: unless a child was no integer atom, the children's integers so far. -/
 theorem ints_of_loop_spec (stmt : Statement) (hlay : Layout stmt.terms) (m : Std.Usize)
     (hm : m.val < stmt.terms.ops.length) (kids : Slice Std.Usize)
@@ -2316,9 +2560,11 @@ def RowClosed (t : RuleTable) (r : ℕ) : Prop :=
     ∀ a ∈ spanOf t.guard_indptr t.guard_args.val g, a.val < patCount t r) ∧
   ∀ a ∈ spanOf t.head_indptr t.head_args.val r, a.val < patCount t r
 
-/-- A well formed table: its patterns, guards and heads laid out, each row closed. -/
+/-- A well formed table: its patterns, guards and heads laid out, a `nonzero` mark per fact kind,
+each row closed. -/
 def TableLaid (t : RuleTable) : Prop :=
-  PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧ ∀ r < t.levels.length, RowClosed t r
+  PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧ t.nonzero.length = t.facts.length ∧
+    ∀ r < t.levels.length, RowClosed t r
 
 /-- The nodes `bound` bind row `r`'s pattern nodes: one node each, an operator's node that
 operator over the nodes its pattern children are bound to. -/
@@ -2388,7 +2634,7 @@ theorem rule_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M 
     (htab : TableLaid t) (hsound : ∀ r < t.levels.length, RowSound M r)
     (hroom : rp.concl_args.length + t.head_args.length ≤ Usize.max) :
     rule stmt cert t rp i r dir ⦃ StepOk cert M rp ⦄ := by
-  obtain ⟨hpats, hguards, ⟨hhl, hhil, hhsp⟩, hrows⟩ := htab
+  obtain ⟨hpats, hguards, ⟨hhl, hhil, hhsp⟩, -, hrows⟩ := htab
   have hprl := hpats.1
   have hprsp := hpats.2.1
   unfold rule StepOk
@@ -2572,12 +2818,13 @@ theorem rule_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M 
 
 /-- `step(i)`: the step's outcome is sound. -/
 theorem step_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M : Model stmt t)
-    (rp : Replay)
+    (real : Slice Bool) (rp : Replay)
     (i : Std.Usize) (hlay : Layout stmt.terms) (hsteps : StepsLaid cert) (hseedl : SeedsLaid stmt)
     (hi : i.val < cert.steps.length) (hlen : rp.concls.length = i.val) (hv : Valid M rp)
     (htab : TableLaid t) (hsound : ∀ r < t.levels.length, RowSound M r) (hseeds : SeedsHold M)
+    (hreal : RealOk stmt real)
     (hroom : rp.concl_args.length + stepRoom stmt cert t ≤ Usize.max) :
-    step stmt cert t rp i ⦃ StepOk cert M rp ⦄ := by
+    step stmt cert t real rp i ⦃ StepOk cert M rp ⦄ := by
   unfold step
   have hsl : i.val < cert.steps.val.length := hi
   step with alloc.vec.Vec.index_usize_spec as ⟨cs, hcs⟩
@@ -2633,7 +2880,7 @@ theorem step_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M 
   | Cong a b =>
     unfold StepOk
     dsimp only
-    step with cong_spec stmt cert M rp i a b hlay hsteps hi hlen hv as ⟨r, hr⟩
+    step with cong_spec stmt cert M real rp i a b hlay hsteps hi hlen hv hreal as ⟨r, hr⟩
     exact ⟨Nat.le_add_right _ _, hv, hr⟩
   | Rule r dir =>
     exact rule_spec stmt cert M rp i r dir hlay hsteps hi hlen hv htab hsound
@@ -2884,7 +3131,8 @@ theorem table_laid_spec (t : RuleTable) : table_laid t ⦃ b => b = true → Tab
   unfold table_laid
   dsimp only
   step with spans_ok_spec as ⟨b, hb⟩
-  apply WP.spec_bind (Pₘ := fun ok1 => ok1 = true → PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t)
+  apply WP.spec_bind (Pₘ := fun ok1 => ok1 = true → PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧
+    t.nonzero.length = t.facts.length)
   · by_cases hbt : b = true
     swap
     · rw [if_neg' hbt]; simp
@@ -2983,40 +3231,48 @@ theorem table_laid_spec (t : RuleTable) : table_laid t ⦃ b => b = true → Tab
       have h3 := alloc.vec.Vec.len_val t.head_indptr
       clear * - hi18 h1 h3 hhil1
       scalar_tac
+    by_cases hnz : alloc.vec.Vec.len t.nonzero = alloc.vec.Vec.len t.facts
+    swap
+    · rw [if_neg' hnz]; simp
+    rw [if_pos' hnz]
+    have hnzl : t.nonzero.length = t.facts.length := by
+      have := congrArg UScalar.val hnz
+      rwa [alloc.vec.Vec.len_val, alloc.vec.Vec.len_val] at this
     have hstr : 0 < t.str_indptr.length := by rw [← alloc.vec.Vec.len_val]; omega
     apply WP.spec_mono (pat_strs_named_spec t hstr)
     intro ok1 hstrs hok1
     exact ⟨⟨hprl, hprsp, hpil, hpisp, hssp, hstrs hok1⟩, ⟨hgrl, hgrsp, hgil, hgisp⟩,
-      ⟨hhl, hhil, hhsp⟩⟩
+      ⟨hhl, hhil, hhsp⟩, hnzl⟩
   · intro ok1 hok1
     unfold table_laid_loop
     have hll : t.levels.length = t.levels.val.length := rfl
     have hcap : t.levels.val.length ≤ Usize.max := t.levels.property
     apply loop.spec_decr_nat (fun (st : Bool × Std.Usize) => t.levels.length - st.2.val)
       (fun st => st.2.val ≤ t.levels.length ∧ (st.1 = true →
-        PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧ ∀ r < st.2.val, RowClosed t r))
+        PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧ t.nonzero.length = t.facts.length ∧
+          ∀ r < st.2.val, RowClosed t r))
     · rintro ⟨ok, r⟩ ⟨hr, hinv⟩
       dsimp only at hr hinv
       unfold table_laid_loop.body
       cases ok with
       | false => simp
       | true =>
-        obtain ⟨hp, hg, hh, hall⟩ := hinv rfl
+        obtain ⟨hp, hg, hh, hnz, hall⟩ := hinv rfl
         simp only [↓reduceIte]
         by_cases hlt : r.val < t.levels.length
         swap
         · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
-          exact fun _ => ⟨hp, hg, hh, fun r' hr' => hall r' (by omega)⟩
+          exact fun _ => ⟨hp, hg, hh, hnz, fun r' hr' => hall r' (by omega)⟩
         rw [if_pos' ((vlt_len_iff _ _).mpr hlt)]
         step with row_args_closed_spec t r hlt hp hg hh as ⟨ok2, hok2⟩
         step as ⟨r1, hr1⟩
-        refine ⟨by omega, fun hok => ⟨hp, hg, hh, fun r' hr' => ?_⟩, by omega⟩
+        refine ⟨by omega, fun hok => ⟨hp, hg, hh, hnz, fun r' hr' => ?_⟩, by omega⟩
         by_cases hrr : r' = r.val
         · rw [hrr]; exact hok2 hok
         · exact hall r' (by omega)
     · exact ⟨by simp, fun h => by
-        obtain ⟨hp, hg, hh⟩ := hok1 h
-        exact ⟨hp, hg, hh, fun r hr => absurd hr (by simp)⟩⟩
+        obtain ⟨hp, hg, hh, hnz⟩ := hok1 h
+        exact ⟨hp, hg, hh, hnz, fun r hr => absurd hr (by simp)⟩⟩
 
 /-! ## The certificate -/
 
@@ -3166,11 +3422,13 @@ def ReplayUpTo {stmt : Statement} (cert : EquationalCert) {t : RuleTable} (M : M
     Valid M rp ∧ rp.concl_args.length ≤ i.val * stepRoom stmt cert t)
 
 theorem check_cert_loop_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert)
-    (M : Model stmt t)
+    (M : Model stmt t) (real : alloc.vec.Vec Bool)
     (hlay : Layout stmt.terms) (hsteps : StepsLaid cert) (hseedl : SeedsLaid stmt)
     (htab : TableLaid t) (hsound : ∀ r < t.levels.length, RowSound M r) (hseeds : SeedsHold M)
+    (hreal : RealOk stmt (alloc.vec.Vec.deref real))
     (hroom : cert.steps.length * stepRoom stmt cert t ≤ Usize.max) :
-    check_cert_loop stmt.terms stmt.seeds stmt.seed_indptr stmt.seed_args stmt.claims cert t
+    check_cert_loop stmt.terms stmt.sorting stmt.seeds stmt.seed_indptr stmt.seed_args stmt.claims
+      cert t real
       { concls := alloc.vec.Vec.new Concl, concl_args := alloc.vec.Vec.new Std.Usize } none 0#usize
       ⦃ r => r.1 = cert ∧ (r.2.2.1 = none → Valid M r.2.1) ⦄ := by
   unfold check_cert_loop
@@ -3197,8 +3455,8 @@ theorem check_cert_loop_spec {t : RuleTable} (stmt : Statement) (cert : Equation
           Nat.mul_le_mul_right _ (by omega)
         rw [Nat.add_mul, Nat.one_mul] at this
         omega
-      step with step_spec stmt cert M rp i hlay hsteps hseedl hlt hlen hv htab hsound hseeds
-        hroom' as ⟨res, rp1, hstep⟩
+      step with step_spec stmt cert M (alloc.vec.Vec.deref real) rp i hlay hsteps hseedl hlt hlen hv
+        htab hsound hseeds hreal hroom' as ⟨res, rp1, hstep⟩
       obtain ⟨hconcls, hgrow, hv1, hok⟩ : rp1.concls = rp.concls ∧
           rp1.concl_args.length ≤ rp.concl_args.length + stepRoom stmt cert t ∧ Valid M rp1 ∧
           ∀ c, res = .Ok c → ConclOk M (rp1.concl_args.val.map (fun x : Std.Usize => x.val)) c :=
@@ -3224,6 +3482,52 @@ theorem check_cert_loop_spec {t : RuleTable} (stmt : Statement) (cert : Equation
         exact ⟨⟨hi, fun h => by cases h⟩, by drop_tac⟩
   · exact ⟨by simp, fun _ => ⟨by simp, fun j hj => absurd hj (by simp), by simp⟩⟩
 
+
+/-- The statement's terms are typed as its sorting says: by JAX's rules under the frozen job's
+contract, or by its language's sorts. -/
+def StmtTyped (stmt : Statement) (tys : List Ty) : Prop :=
+  match stmt.sorting with
+  | .Term c => TermTyped stmt.terms c tys
+  | .Lang l => Sorted stmt.terms l tys
+
+/-- The real-node flags `real_nodes` computes from a typed statement's checked types set only nodes
+`RealAt`, one per node. -/
+theorem realOk_of_typed (stmt : Statement) (ts : alloc.vec.Vec NodeType)
+    (hty : StmtTyped stmt (ts.val.map ty)) (real : alloc.vec.Vec Bool)
+    (hrv : real.val = (alloc.vec.Vec.deref ts).val.map (realTy stmt.sorting)) :
+    RealOk stmt (alloc.vec.Vec.deref real) := by
+  have hrv' : (alloc.vec.Vec.deref real).val = ts.val.map (realTy stmt.sorting) := by
+    rw [slice_val_deref, hrv, slice_val_deref]
+  have htl : ts.val.length = stmt.terms.ops.length := by
+    unfold StmtTyped at hty
+    cases hsort : stmt.sorting with
+    | Term c =>
+      rw [hsort] at hty
+      have := hty.1.2.1
+      rwa [List.length_map] at this
+    | Lang l =>
+      rw [hsort] at hty
+      have := hty.1.2.1
+      rwa [List.length_map] at this
+  have hlen : (alloc.vec.Vec.deref real).length = ts.val.length := by
+    show (alloc.vec.Vec.deref real).val.length = _
+    rw [hrv', List.length_map]
+  refine ⟨by rw [hlen, htl], fun n hn hnr => ?_⟩
+  have hn' : n < ts.val.length := by rw [← hlen]; exact hn
+  rw [hrv', getElem!_pos _ n (by rw [List.length_map]; exact hn'), List.getElem_map] at hnr
+  unfold RealAt
+  unfold StmtTyped at hty
+  cases hsort : stmt.sorting with
+  | Lang l => rw [hsort] at hnr; simp [realTy] at hnr
+  | Term c =>
+    rw [hsort] at hnr hty
+    cases hts : ts.val[n] with
+    | Term a =>
+      rw [hts] at hnr
+      refine ⟨ts.val.map ty, hty, av a, ?_, hnr⟩
+      rw [List.getElem?_map, List.getElem?_eq_getElem hn', hts]
+      rfl
+    | _ => rw [hts] at hnr; simp [realTy] at hnr
 
 /-- A certificate the checker accepts proves the caller's statement: in every model where the
 table's rows are sound and the statement's seeds hold, each of its claims' source and extracted
@@ -3295,7 +3599,25 @@ theorem check_cert_sound {t : RuleTable} (stmt : Statement) (cert : EquationalCe
     · rw [if_neg' hl]; simp
     rw [if_pos' hl]
     obtain ⟨hsteps, hseedl⟩ := hlaid hl
-    step with check_cert_loop_spec stmt cert1 M hlay hsteps hseedl htab hsound hseeds hroom as
+    apply WP.spec_bind (Pₘ := fun (st : Sorting × core.result.Result (alloc.vec.Vec NodeType)
+        Rejected) => st.1 = stmt.sorting ∧ ∀ ts, st.2 = .Ok ts → StmtTyped stmt (ts.val.map ty))
+    · unfold StmtTyped
+      cases stmt.sorting with
+      | Term c =>
+        step with type_term_dag_spec as ⟨r, hr1, _⟩
+        exact hr1
+      | Lang l =>
+        step with sort_dag_spec as ⟨r, hr1, _⟩
+        exact hr1
+    rintro ⟨s, types⟩ ⟨hs, htypes⟩
+    dsimp only at hs htypes
+    subst hs
+    rcases types with ts | e
+    swap
+    · simp
+    step with real_nodes_spec as ⟨real, hrealv⟩
+    step with check_cert_loop_spec stmt cert1 M real hlay hsteps hseedl htab hsound hseeds
+      (realOk_of_typed stmt ts (htypes ts rfl) real hrealv) hroom as
       ⟨cert2, rp, fault, i, hc2, hrp⟩
     cases hc2
     cases fault with
@@ -3303,5 +3625,30 @@ theorem check_cert_sound {t : RuleTable} (stmt : Statement) (cert : EquationalCe
     | none =>
       simp only
       exact claims_spec M _ rp (hrp rfl)
+
+/-- The RMSNorm radicand (`src/dew/nn/precision.py`'s `mean(square(x)) + eps` under `rsqrt`): where
+`s` and `s'` agree in the reals, both are real by the statement's typing and `s` is never zero by a
+fact of a kind the table marks `nonzero`, `rsqrt(s)` and `rsqrt(s')` over one parameter agree in the
+reals in every model, as `check_cert` accepts them (`cong_level`'s `lifts`). -/
+theorem rsqrt_reorders_of_nonzero {stmt : Statement} {t : RuleTable} (M : Model stmt t)
+    {a b r r' p : ℕ} (hop : stmt.terms.ops.val[a]? = some (.TermUnary .Rsqrt))
+    (hopb : stmt.terms.ops.val[b]? = some (.TermUnary .Rsqrt))
+    (hka : childrenOf stmt.terms a = [r, p]) (hkb : childrenOf stmt.terms b = [r', p])
+    (hrr : M.agree .Reorders r r') (hreal : RealAt stmt r ∧ RealAt stmt r')
+    (hnz : ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [r]) :
+    M.agree .Reorders a b := by
+  have hp : M.agree .Reorders p p := M.mono .Exact .Reorders p p (by simp [rankL]) (M.refl p)
+  apply M.cong .Reorders a b (by rw [hop, hopb])
+  · rw [hka, hkb]
+    exact List.Forall₂.cons hrr (List.Forall₂.cons hp List.Forall₂.nil)
+  · intro _ op hop' j hj
+    rw [hop] at hop'
+    cases hop'
+    rw [hka] at hj ⊢
+    rw [hkb]
+    rcases j with _ | _ | j
+    · exact Or.inr ⟨true, true, fun _ => hreal, fun _ => hnz, rfl⟩
+    · exact Or.inl (M.refl p)
+    · simp at hj
 
 end Rime.Algebra
