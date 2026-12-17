@@ -1742,12 +1742,13 @@ def test_a_run_ending_before_a_phase_that_waits_reads_none_of_it_and_returns(fed
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]
 
 
-def test_a_checkpoints_phases_position_of_a_damaged_reader_position_is_refused_on_another_share_count():
-    """A phases' position whose reader's position is no base64 (characters a lenient decode drops), in a
-    checkpoint's position table read on another process count (`read_position`): refused as damage
-    (`ValueError`), as the phases' own restore refuses it, never taken for one share's own offset, the
-    topology's change (`PlanChanged`) a relaxed resume starts the data again past (row 17501's review: the
-    table decoded it leniently)."""
+@pytest.mark.parametrize("damage", ["unbased", "null"])
+def test_a_checkpoints_damaged_phases_position_is_refused_on_another_share_count(damage):
+    """A phases' position whose reader's position is no base64 (characters a lenient decode drops), or whose
+    envelope holds nothing (`null`), in a checkpoint's position table read on another process count
+    (`read_position`): refused as damage (`ValueError`), as the phases' own restore refuses it, never taken
+    for one share's own offset, the topology's change (`PlanChanged`) a relaxed resume starts the data again
+    past (row 17501's review: the table decoded the first leniently, and took the second for no envelope)."""
     from saved_positions_support import SAVED
 
     from dew.checkpoints._step_records import read_position
@@ -1758,7 +1759,10 @@ def test_a_checkpoints_phases_position_of_a_damaged_reader_position_is_refused_o
         for _ in range(steps):
             next(written)
         held = json.loads(written.get_state())
-    held[_position.STEP_PHASES]["position"] = "AAAA!AAAA"
+    if damage == "unbased":
+        held[_position.STEP_PHASES]["position"] = "AAAA!AAAA"
+    else:
+        held[_position.STEP_PHASES] = None
     saved = json.dumps(held).encode()
     table = {"rows": np.frombuffer(saved, np.uint8)[None], "lengths": np.asarray([len(saved)]),
              "shares": np.asarray([[0, 1]])}

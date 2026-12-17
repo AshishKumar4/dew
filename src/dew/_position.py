@@ -360,7 +360,7 @@ def per_share(position: bytes) -> Mapping[str, object]:
 
 OTHER_READS = (ENVELOPE, RAMPED, STEP_PHASES)
 """The keys of the positions Dew writes of reads other than a per-share one: a global order's (`decode`), a
-ramp's over an elastic read (`ramped`) and phases' (`phase_position`)."""
+ramp's over an elastic read (`ramped`) and phases' (`phased`)."""
 
 
 def reader_position(position: bytes) -> None:
@@ -405,16 +405,6 @@ def saved_plan(position: bytes) -> Mapping[str, object] | None:
     return plan if isinstance(plan, Mapping) else None
 
 
-def phase_position(position: bytes) -> bytes | None:
-    """The position of the phase's own reader inside a read of phases' `position` (`STEP_PHASES`), or None
-    for any other kind, and for one standing in a phase it has read nothing of, whose reader it holds none
-    of (`dew.data.dataset.StepPhases.get_state`): read whole as its own restore reads it (`phased`), so a
-    checkpoint's position table on another process count (`translates`, `place`) refuses a damaged one as
-    the read would (row 17501's review: decoded leniently there, it was taken for a share's own)."""
-    held = _enveloped(position, STEP_PHASES)
-    return None if held is None else phased(held).position
-
-
 def phase_of(place: bytes | Cursor) -> int:
     """The phase a read of phases' `place` stands in: the saved phase of phases each on its own stream
     (`STEP_PHASES`), else the phases a global place completed (`global_of`)."""
@@ -441,8 +431,10 @@ def place(position: bytes) -> Mapping[str, object]:
     place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
     reader's position are read the same way."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
-        phased = phase_position(position)
-        return {STEP_PHASES: {**held, "position": None if phased is None else place(phased)}}
+        # Its phase's reader's position read whole as its own restore reads it (`phased`), so a checkpoint's
+        # position table on another process count refuses a damaged one as the read would (row 17501).
+        own = phased(held).position
+        return {STEP_PHASES: {**held, "position": None if own is None else place(own)}}
     if (globally := decode(position)) is not None:
         completed = [[unplaced(json.loads(order)), end] for order, end in globally.completed]
         return {ENVELOPE: {**dataclasses.asdict(globally), "order": unplaced(json.loads(globally.order)),
@@ -476,29 +468,31 @@ def _held(position: bytes, key: str) -> dict:
 
 
 def _enveloped(position: bytes, key: str) -> dict | None:
-    """The object `position` holds under dew's `key`, None where it is not JSON or holds no object
-    there."""
+    """The object `position` holds under dew's `key`, None where it is not JSON or holds no such key; a key
+    it holds of anything but an object refused, a damaged position of that kind, never another kind's (row
+    17501's review: `{"dew_step_phases": null}` was taken for one share's own offset)."""
     try:
         stored = json.loads(position)
     except (UnicodeDecodeError, json.JSONDecodeError):
         # Bytes that are not JSON take the same path as JSON that is not this
         # envelope, which is the one `decode` promises.
-        stored = None
-    held = stored.get(key) if isinstance(stored, dict) else None
-    return held if isinstance(held, dict) else None
+        return None
+    if not isinstance(stored, dict) or key not in stored:
+        return None
+    return dict(record(stored[key], f"the saved data position's {key}"))
 
 
 def translates(position: bytes) -> bool:
     """Whether a process count other than the one that wrote `position` can
     read it: true for a global position, an elastic read's and a ramp's over
     one, false for one shard's own offset; a read of phases' as its phase's
-    own reader's (`phase_position`) where the draws it carries for later phases are the pool's, and not
+    own reader's (`phased`, read whole) where the draws it carries for later phases are the pool's, and not
     where a phase read per share left any of them (`apart`), which hold that share's alone; one standing in
     a phase it has read nothing of, whose reader it holds none of, as the reader of the phase it read last
     said (`translates`)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
-        phased = phase_position(position)
-        read = bool(held.get("translates")) if phased is None else translates(phased)
+        own = phased(held).position
+        read = bool(held.get("translates")) if own is None else translates(own)
         return read and not held.get("apart")
     # A global position by its envelope alone: one a reader refuses (`decode`) still translates.
     return (_enveloped(position, ENVELOPE) is not None or replicated(position) is not None
