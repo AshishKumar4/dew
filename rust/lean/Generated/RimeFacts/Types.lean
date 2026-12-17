@@ -152,7 +152,7 @@ structure catalog.Clocked where
   gather : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 355:0-364:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 356:0-365:1
     Visibility: public -/
 @[discriminant isize]
 inductive UnitKind where
@@ -166,7 +166,7 @@ inductive UnitKind where
 | Ratio : UnitKind
 
 /-- [rime_facts::ProvenanceKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 308:0-315:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 309:0-316:1
     Visibility: public -/
 @[discriminant isize]
 inductive ProvenanceKind where
@@ -178,7 +178,7 @@ inductive ProvenanceKind where
 | Simulator : ProvenanceKind
 
 /-- [rime_facts::Provenance]
-    Source: 'crates/rime-facts/src/lib.rs', lines 383:0-389:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 384:0-390:1
     Visibility: public -/
 structure Provenance where
   kind : ProvenanceKind
@@ -224,8 +224,15 @@ structure catalog.TargetSpec where
     alloc.alloc.Global
   provenance : alloc.vec.Vec catalog.FactProvenance
 
+/-- [rime_facts::exact::ExactSum]
+    Source: 'crates/rime-facts/src/exact.rs', lines 24:0-27:1
+    Visibility: public -/
+structure exact.ExactSum where
+  limbs : Array Std.U64 34#usize
+  non_finite : F64
+
 /-- [rime_facts::TargetSm]
-    Source: 'crates/rime-facts/src/lib.rs', lines 22:0-47:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 23:0-48:1
     Visibility: public -/
 @[discriminant u16 [75,80,86,87,89,90,901,100,1001,103,1031,110,1101,120,1201,121,1211,2002,2003,2004,2005,2006,2007,2008]]
 inductive TargetSm where
@@ -255,7 +262,7 @@ inductive TargetSm where
 | Tpu7x : TargetSm
 
 /-- [rime_facts::FactsError]
-    Source: 'crates/rime-facts/src/lib.rs', lines 50:0-80:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 51:0-81:1
     Visibility: public -/
 @[discriminant isize]
 inductive FactsError where

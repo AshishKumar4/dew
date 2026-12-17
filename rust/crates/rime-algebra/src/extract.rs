@@ -8,525 +8,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rime_canon::cert::{GraphView, tarjan_reachable};
+use rime_facts::exact::ExactSum;
 use rime_facts::work::{FusedSchedule, PricedTarget, WalkSchedule, Work};
 
 /// Relative slack matching `extract.FEASIBLE` (1e-6) for lexicographic level bounds.
 pub const FEASIBLE_SLACK: f64 = 1e-6;
-
-/// Order-independent exact floating-point accumulator (Shewchuk 1997 `Grow-Expansion` with
-/// exact round-to-nearest finalization matching Python `math.fsum`).
-///
-/// Stores up to 8 non-overlapping partials inline (one 64-byte cache line, zero heap allocation on
-/// the common path) and spills arbitrarily many additional partials to `overflow` with zero static
-/// cap. Guarantees that for any finite non-negative summands and any subset `A ⊆ B` summed in any
-/// order, `finish(A) <= finish(B)` with **zero** summation-order ULP drift. Shared across
-/// `ExtractGraph::price_chosen`, `RegionPriceSpec::sum_nodes_to_cost`, `ChunkPriceSpec`, and
-/// `MilpSession` so solving, pruning, and reporting use one exact canonical accumulator.
-#[derive(Debug, Clone)]
-pub struct ExactSum {
-    inline: [f64; 8],
-    overflow: Vec<f64>,
-    len: usize,
-    /// Exact multiples of `2^1023` stripped via Sterbenz's Lemma so intermediate `TwoSum` never
-    /// overflows `f64::MAX` for any finite input sequence.
-    overflow_units: i64,
-    non_finite: f64,
-}
-
-impl Default for ExactSum {
-    fn default() -> Self {
-        Self {
-            inline: [0.0; 8],
-            overflow: Vec::new(),
-            len: 0,
-            overflow_units: 0,
-            non_finite: 0.0,
-        }
-    }
-}
-
-impl ExactSum {
-    const INLINE_CAP: usize = 8;
-    const SPLIT_2P1023: f64 = f64::from_bits((1023u64 + 1023) << 52);
-    const SPLIT_2P1022: f64 = f64::from_bits((1023u64 + 1022) << 52);
-    const SPLIT_2P1021: f64 = f64::from_bits((1023u64 + 1021) << 52);
-    const TINY_SCALE_CUTOFF: f64 = f64::from_bits((1023u64 - 963) << 52);
-    const STICKY_SCALED: f64 = f64::from_bits((1023u64 - 1022) << 52);
-
-    #[inline]
-    fn strip_overflow(x: &mut f64, units: &mut i64) {
-        if *x >= Self::SPLIT_2P1023 {
-            // Exact by Sterbenz's Lemma (`2^1023 <= x < 2^1024`).
-            *x -= Self::SPLIT_2P1023;
-            *units = units.saturating_add(1);
-        } else if *x <= -Self::SPLIT_2P1023 {
-            *x += Self::SPLIT_2P1023;
-            *units = units.saturating_sub(1);
-        }
-    }
-
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Pre-reserves overflow limb storage so repeated `reset()` + `add()` evaluations never
-    /// allocate on the heap even for expansions exceeding `INLINE_CAP` limbs.
-    #[inline]
-    pub fn reserve_overflow(&mut self, cap: usize) {
-        self.overflow.reserve(cap);
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> f64 {
-        if idx < Self::INLINE_CAP {
-            self.inline[idx]
-        } else {
-            self.overflow[idx - Self::INLINE_CAP]
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize, val: f64) {
-        if idx < Self::INLINE_CAP {
-            self.inline[idx] = val;
-        } else {
-            self.overflow[idx - Self::INLINE_CAP] = val;
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, val: f64) {
-        if self.len < Self::INLINE_CAP {
-            self.inline[self.len] = val;
-        } else {
-            self.overflow.push(val);
-        }
-        self.len += 1;
-    }
-
-    #[inline]
-    fn truncate(&mut self, new_len: usize) {
-        if new_len < self.len && self.len > Self::INLINE_CAP {
-            self.overflow.truncate(new_len.saturating_sub(Self::INLINE_CAP));
-        }
-        self.len = new_len;
-    }
-
-    #[inline]
-    pub fn reset(&mut self) {
-        self.reset_bounded(usize::MAX);
-    }
-
-    #[inline]
-    pub fn reset_bounded(&mut self, max_len: usize) {
-        if max_len > Self::INLINE_CAP && self.len > Self::INLINE_CAP {
-            self.overflow.clear();
-        }
-        self.len = 0;
-        self.overflow_units = 0;
-        self.non_finite = 0.0;
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        if self.len > Self::INLINE_CAP {
-            self.overflow.clear();
-        }
-        self.len = 0;
-        self.overflow_units = 0;
-    }
-
-    #[inline]
-    pub fn add(&mut self, x: f64) {
-        self.add_bounded(x, usize::MAX);
-    }
-
-    /// Adds `x` to the Shewchuk expansion given the caller's known upper bound `max_len >= self.len`
-    /// prior to this call (e.g. loop iteration index `ci` after `reset`). When `max_len < INLINE_CAP`,
-    /// the result is guaranteed to stay within `self.inline` with zero heap `overflow` access.
-    #[inline]
-    pub fn add_bounded(&mut self, x: f64, max_len: usize) {
-        self.add_core_bounded::<true>(x, max_len);
-    }
-
-    #[inline]
-    fn add_core_bounded<const STRIP: bool>(&mut self, mut x: f64, max_len: usize) {
-        if x == 0.0 {
-            return;
-        }
-        if !x.is_finite() {
-            self.non_finite += x;
-            if max_len > Self::INLINE_CAP {
-                self.clear();
-            } else {
-                self.len = 0;
-                self.overflow_units = 0;
-            }
-            return;
-        }
-        if self.non_finite != 0.0 || self.non_finite.is_nan() {
-            return;
-        }
-        if STRIP {
-            Self::strip_overflow(&mut x, &mut self.overflow_units);
-            if x == 0.0 {
-                return;
-            }
-        }
-        let len = if self.len < max_len { self.len } else { max_len };
-        if max_len == 0 || len == 0 {
-            self.inline[0] = x;
-            self.len = 1;
-            return;
-        }
-        if max_len == 1 || len == 1 {
-            let mut y = self.inline[0];
-            if x.abs() < y.abs() {
-                let tmp = x;
-                x = y;
-                y = tmp;
-            }
-            // Both `|x|, |y| < 2^1023`, so `|x + y| <= f64::MAX` is strictly finite.
-            let mut hi = x + y;
-            let lo = y - (hi - x);
-            if STRIP {
-                Self::strip_overflow(&mut hi, &mut self.overflow_units);
-            }
-            if lo != 0.0 && hi != 0.0 {
-                self.inline[0] = lo;
-                self.inline[1] = hi;
-                self.len = 2;
-            } else if hi != 0.0 {
-                self.inline[0] = hi;
-                self.len = 1;
-            } else if lo != 0.0 {
-                self.inline[0] = lo;
-                self.len = 1;
-            } else {
-                self.len = 0;
-            }
-            return;
-        }
-        let mut write = 0usize;
-        let inline_cap = if max_len < Self::INLINE_CAP {
-            max_len
-        } else {
-            Self::INLINE_CAP
-        };
-        let inline_n = if len < inline_cap { len } else { inline_cap };
-        let mut read = 0usize;
-        while read < inline_cap && read < inline_n {
-            let mut y = self.inline[read];
-            if x.abs() < y.abs() {
-                let tmp = x;
-                x = y;
-                y = tmp;
-            }
-            let mut hi = x + y;
-            let lo = y - (hi - x);
-            if STRIP {
-                Self::strip_overflow(&mut hi, &mut self.overflow_units);
-            }
-            if lo != 0.0 {
-                self.inline[write] = lo;
-                write += 1;
-            }
-            x = hi;
-            read += 1;
-        }
-        if max_len < Self::INLINE_CAP {
-            if x != 0.0 {
-                self.inline[write] = x;
-                self.len = write + 1;
-            } else {
-                self.len = write;
-            }
-            return;
-        }
-        if len > Self::INLINE_CAP {
-            let mut oidx = Self::INLINE_CAP;
-            while oidx < len {
-                let mut y = self.overflow[oidx - Self::INLINE_CAP];
-                if x.abs() < y.abs() {
-                    let tmp = x;
-                    x = y;
-                    y = tmp;
-                }
-                let mut hi = x + y;
-                let lo = y - (hi - x);
-                if STRIP {
-                    Self::strip_overflow(&mut hi, &mut self.overflow_units);
-                }
-                if lo != 0.0 {
-                    self.set(write, lo);
-                    write += 1;
-                }
-                x = hi;
-                oidx += 1;
-            }
-        }
-        self.truncate(write);
-        if x != 0.0 {
-            self.push(x);
-        }
-    }
-
-    #[inline]
-    fn copy_prefix_into(&self, dst: &mut ExactSum, count: usize) {
-        dst.reset();
-        let inl = count.min(Self::INLINE_CAP);
-        dst.inline[..inl].copy_from_slice(&self.inline[..inl]);
-        if count > Self::INLINE_CAP {
-            let extra = count - Self::INLINE_CAP;
-            dst.overflow.extend_from_slice(&self.overflow[..extra]);
-        }
-        dst.len = count;
-    }
-
-    #[cold]
-    fn finish_overflow_with_scratch(&self, scratch: &mut ExactSum) -> f64 {
-        let units = self.overflow_units;
-        if units >= 3 {
-            return f64::INFINITY;
-        }
-        if units <= -3 {
-            return f64::NEG_INFINITY;
-        }
-        let n = self.len;
-        let top = if n > 0 { self.get(n - 1) } else { 0.0 };
-        if units == 2 && top >= 0.0 {
-            return f64::INFINITY;
-        }
-        if units == -2 && top <= 0.0 {
-            return f64::NEG_INFINITY;
-        }
-        if (units == 1 && top < -Self::SPLIT_2P1022) || (units == -1 && top > Self::SPLIT_2P1022) {
-            let rem_top = top + if units > 0 {
-                Self::SPLIT_2P1023
-            } else {
-                -Self::SPLIT_2P1023
-            };
-            let rem_len = n.saturating_sub(1);
-            self.copy_prefix_into(scratch, rem_len);
-            scratch.add_core_bounded::<false>(rem_top, usize::MAX);
-            return scratch.finish_shewchuk_core(usize::MAX);
-        }
-        let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
-        scratch.reset();
-        let mut last_tiny = 0.0f64;
-        for i in 0..n {
-            let v = self.get(i);
-            if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
-                last_tiny = v;
-            }
-        }
-        if last_tiny > 0.0 {
-            scratch.push(Self::STICKY_SCALED);
-        } else if last_tiny < 0.0 {
-            scratch.push(-Self::STICKY_SCALED);
-        }
-        for i in 0..n {
-            let v = self.get(i);
-            if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                scratch.push(v * 0.25);
-            }
-        }
-        scratch.add_core_bounded::<false>(unit_scaled, usize::MAX);
-        let r = scratch.finish_shewchuk_core(usize::MAX);
-        if r >= Self::SPLIT_2P1022 {
-            f64::INFINITY
-        } else if r <= -Self::SPLIT_2P1022 {
-            f64::NEG_INFINITY
-        } else {
-            r * 4.0
-        }
-    }
-
-    /// Non-recursive finalizer for `overflow_units != 0`. Keeps small `max_len <= 4` expansions
-    /// strictly inline (zero `Vec` clone/grow) so bounded proofs stay heap-free and non-recursive.
-    #[cold]
-    fn finish_overflow_bounded(&self, max_len: usize) -> f64 {
-        if max_len > 4 {
-            let mut scratch = ExactSum::new();
-            return self.finish_overflow_with_scratch(&mut scratch);
-        }
-        let units = self.overflow_units;
-        if units >= 3 {
-            return f64::INFINITY;
-        }
-        if units <= -3 {
-            return f64::NEG_INFINITY;
-        }
-        let n = if self.len < max_len { self.len } else { max_len };
-        let top = if n > 0 { self.inline[n - 1] } else { 0.0 };
-        if units == 2 && top >= 0.0 {
-            return f64::INFINITY;
-        }
-        if units == -2 && top <= 0.0 {
-            return f64::NEG_INFINITY;
-        }
-        // When `units == ±1` and the expansion opposes by `> 2^1022`, total magnitude is `< 2^1022`
-        // (potentially down to subnormals): by Sterbenz's Lemma (`2^1022 < |top| < 2^1023`),
-        // `top ± 2^1023` is exact in one `f64` add with zero rounding error and `< 2^1022`.
-        if (units == 1 && top < -Self::SPLIT_2P1022) || (units == -1 && top > Self::SPLIT_2P1022) {
-            let rem_top = top + if units > 0 {
-                Self::SPLIT_2P1023
-            } else {
-                -Self::SPLIT_2P1023
-            };
-            let rem_len = n.saturating_sub(1);
-            let mut folded = ExactSum {
-                inline: self.inline,
-                overflow: Vec::new(),
-                len: rem_len,
-                overflow_units: 0,
-                non_finite: 0.0,
-            };
-            folded.add_core_bounded::<false>(rem_top, max_len.saturating_sub(1));
-            return folded.finish_shewchuk_core(max_len);
-        }
-        // Otherwise exact total magnitude lies in `[2^1021, 2^1024)`: scale all limbs `>= 2^-963`
-        // directly by `0.25` (exact and preserves Shewchuk non-overlapping order with ULP >= 2^-1017),
-        // fold any smaller tail into a single non-overlapping sticky limb `±2^-1022` (sign of the
-        // largest non-zero tiny limb), add `units * 2^1021` once, and round once to nearest-even.
-        let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
-        let mut scaled = ExactSum::new();
-        let mut last_tiny = 0.0f64;
-        let mut i = 0usize;
-        while i < max_len && i < n {
-            let v = self.inline[i];
-            if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
-                last_tiny = v;
-            }
-            i += 1;
-        }
-        let mut w = 0usize;
-        if last_tiny > 0.0 {
-            scaled.inline[w] = Self::STICKY_SCALED;
-            w += 1;
-        } else if last_tiny < 0.0 {
-            scaled.inline[w] = -Self::STICKY_SCALED;
-            w += 1;
-        }
-        let mut j = 0usize;
-        while j < max_len && j < n {
-            let v = self.inline[j];
-            if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                scaled.inline[w] = v * 0.25;
-                w += 1;
-            }
-            j += 1;
-        }
-        scaled.len = w;
-        // At most `n <= max_len` entries exist (either a tiny limb was replaced by one sticky
-        // limb or no tiny limb existed), so `w <= max_len <= 4` holds unconditionally.
-        scaled.add_core_bounded::<false>(unit_scaled, max_len);
-        let r = scaled.finish_shewchuk_core(max_len + 1);
-        if r >= Self::SPLIT_2P1022 {
-            f64::INFINITY
-        } else if r <= -Self::SPLIT_2P1022 {
-            f64::NEG_INFINITY
-        } else {
-            r * 4.0
-        }
-    }
-
-    #[inline]
-    pub fn finish(&self) -> f64 {
-        self.finish_bounded(usize::MAX)
-    }
-
-    /// Correctly rounds the Shewchuk expansion while reusing `scratch`'s backing buffer on the
-    /// near-MAX overflow path (zero per-call heap allocations once `scratch` is warmed).
-    #[inline]
-    pub fn finish_with_scratch(&self, scratch: &mut ExactSum) -> f64 {
-        if self.non_finite != 0.0 || self.non_finite.is_nan() {
-            return self.non_finite;
-        }
-        if self.overflow_units != 0 {
-            return self.finish_overflow_with_scratch(scratch);
-        }
-        self.finish_shewchuk_core(usize::MAX)
-    }
-
-    /// Correctly rounds the Shewchuk expansion given `max_len >= self.len`.
-    #[inline]
-    pub fn finish_bounded(&self, max_len: usize) -> f64 {
-        if self.non_finite != 0.0 || self.non_finite.is_nan() {
-            return self.non_finite;
-        }
-        if self.overflow_units != 0 {
-            return self.finish_overflow_bounded(max_len);
-        }
-        self.finish_shewchuk_core(max_len)
-    }
-
-    #[inline]
-    fn finish_shewchuk_core(&self, max_len: usize) -> f64 {
-        let mut n = if self.len < max_len { self.len } else { max_len };
-        if max_len == 0 || n == 0 {
-            return 0.0;
-        }
-        if max_len == 1 || n == 1 {
-            return self.inline[0];
-        }
-        if max_len <= Self::INLINE_CAP {
-            let mut hi = self.inline[n - 1];
-            n -= 1;
-            let mut rem = max_len - 1;
-            while rem > 0 && n > 0 {
-                rem -= 1;
-                let x = hi;
-                let y = self.inline[n - 1];
-                n -= 1;
-                hi = x + y;
-                let lo = y - (hi - x);
-                if lo != 0.0 {
-                    if n > 0 {
-                        let next = self.inline[n - 1];
-                        if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
-                            let nudged = lo * 2.0;
-                            let maybe = hi + nudged;
-                            if nudged == maybe - hi {
-                                hi = maybe;
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-            return hi;
-        }
-        let mut hi = self.get(n - 1);
-        n -= 1;
-        let mut inline_rem = Self::INLINE_CAP;
-        while n > 0 && (self.len > Self::INLINE_CAP || inline_rem > 0) {
-            if inline_rem > 0 {
-                inline_rem -= 1;
-            }
-            let x = hi;
-            let y = self.get(n - 1);
-            n -= 1;
-            hi = x + y;
-            let lo = y - (hi - x);
-            if lo != 0.0 {
-                if n > 0 {
-                    let next = self.get(n - 1);
-                    if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
-                        let nudged = lo * 2.0;
-                        let maybe = hi + nudged;
-                        if nudged == maybe - hi {
-                            hi = maybe;
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        hi
-    }
-}
 
 /// One lexicographic level of a DAG's price (`extract.Level`):
 /// `valued = max(summed..., peak) + added`.
@@ -1831,7 +1317,7 @@ impl FlatGraphCosts {
     ) {
         let mut s = 0usize;
         while s < self.total_summed {
-            scratch.summed_acc[s].reset_bounded(max_nodes);
+            scratch.summed_acc[s].reset();
             s += 1;
         }
         if self.any_peak || self.any_added {
@@ -1841,7 +1327,7 @@ impl FlatGraphCosts {
                     scratch.peaks[l] = 0.0;
                 }
                 if self.any_added && self.level_has_added[l] {
-                    scratch.added_acc[l].reset_bounded(max_nodes);
+                    scratch.added_acc[l].reset();
                 }
                 l += 1;
             }
@@ -1852,7 +1338,7 @@ impl FlatGraphCosts {
             let s_base = nid * self.total_summed;
             let mut si = 0usize;
             while si < self.total_summed {
-                scratch.summed_acc[si].add_bounded(self.node_summed[s_base + si], ci);
+                scratch.summed_acc[si].add(self.node_summed[s_base + si]);
                 si += 1;
             }
             if self.any_peak || self.any_added {
@@ -1866,7 +1352,7 @@ impl FlatGraphCosts {
                         }
                     }
                     if self.any_added && self.level_has_added[li] {
-                        scratch.added_acc[li].add_bounded(self.node_added[l_base + li], ci);
+                        scratch.added_acc[li].add(self.node_added[l_base + li]);
                     }
                     li += 1;
                 }
@@ -1884,14 +1370,14 @@ impl FlatGraphCosts {
             };
             let mut si = start;
             while si < self.total_summed && si < end {
-                let v = scratch.summed_acc[si].finish_bounded(max_nodes);
+                let v = scratch.summed_acc[si].finish();
                 if v.is_nan() || v > best {
                     best = v;
                 }
                 si += 1;
             }
             let added = if self.any_added && self.level_has_added[li] {
-                scratch.added_acc[li].finish_bounded(max_nodes)
+                scratch.added_acc[li].finish()
             } else {
                 0.0
             };
@@ -2775,35 +2261,6 @@ mod tests {
         assert_eq!(exact.total_cost.levels[0].valued(), 1.0 - eps);
         assert_eq!(exact.total_cost.levels[1].valued(), 2.0);
 
-        // ExactSum order independence & subset monotonicity across extreme magnitude ratios.
-        let vals = [1.0, 2.0_f64.powi(-53), 2.0_f64.powi(-53), 2.0_f64.powi(-53)];
-        let mut fwd = ExactSum::new();
-        for &v in &vals {
-            fwd.add(v);
-        }
-        let mut rev = ExactSum::new();
-        for &v in vals.iter().rev() {
-            rev.add(v);
-        }
-        assert_eq!(fwd.finish(), rev.finish());
-        assert!(fwd.finish() > 1.0);
-
-        // Overflow beyond the 8-element inline buffer preserves exact Shewchuk cancellation
-        // and order-independence with zero static cap.
-        let wide = [
-            1e240, 1e200, 1e160, 1e120, 1e80, 1e40, 1.0, 1e-40, 1e-80, 1e-120, 1e-160, -1e240,
-            -1e200, -1e160, -1e120, -1e80, -1e40,
-        ];
-        let mut s_fwd = ExactSum::new();
-        for &v in &wide {
-            s_fwd.add(v);
-        }
-        let mut s_rev = ExactSum::new();
-        for &v in wide.iter().rev() {
-            s_rev.add(v);
-        }
-        assert_eq!(s_fwd.finish(), 1.0);
-        assert_eq!(s_rev.finish(), 1.0);
     }
 
     #[test]
@@ -2843,44 +2300,6 @@ mod tests {
         assert_eq!(exact.chosen_by_class.get(&0), Some(&n_alt_root));
         assert_eq!(exact.chosen_by_class.get(&1), Some(&n_child));
         assert_eq!(exact.total_cost.levels[0].valued(), 0.0);
-    }
-
-    #[test]
-    fn exact_sum_handles_intermediate_overflow_near_f64_max_bit_exactly() {
-        // Exact boundary counterexample:
-        // M = f64::MAX = 2^1024 - 2^971, b = 2^970 - 2^917, c = 2^917 - 2^864.
-        // Exact sum M + b + c = (2^1024 - 2^970) - 2^864 < overflow tie threshold (2^1024 - 2^970),
-        // so exact IEEE-754 RNE rounds to `f64::MAX` in EVERY permutation, while adding +2^864 hits
-        // the exact halfway tie (even target = +inf) and rounds to `+inf`.
-        let m = f64::MAX;
-        let p970 = f64::from_bits((1023u64 + 970) << 52);
-        let p917 = f64::from_bits((1023u64 + 917) << 52);
-        let p864 = f64::from_bits((1023u64 + 864) << 52);
-        let b = p970 - p917;
-        let c = p917 - p864;
-        for perm in [
-            [m, b, c],
-            [m, c, b],
-            [b, m, c],
-            [b, c, m],
-            [c, m, b],
-            [c, b, m],
-        ] {
-            let mut acc = ExactSum::new();
-            for v in perm {
-                acc.add(v);
-            }
-            assert_eq!(acc.finish(), f64::MAX, "perm {perm:?} must round to f64::MAX");
-            acc.add(p864);
-            assert_eq!(acc.finish(), f64::INFINITY, "adding +2^864 must tie-to-even to +inf");
-        }
-        // Full cancellation across f64::MAX preserves subnormal residuals down to 2^-1074.
-        let sub = f64::from_bits(1);
-        let mut cancel = ExactSum::new();
-        cancel.add(m);
-        cancel.add(sub);
-        cancel.add(-m);
-        assert_eq!(cancel.finish().to_bits(), sub.to_bits());
     }
 
     #[test]
@@ -2971,6 +2390,36 @@ mod tests {
     }
 
     #[test]
+    fn flat_graph_costs_price_vals_keeps_rounding_residuals() {
+        // `1.0 + (a + b) * 2^-53` rounded once to nearest, ties to even, in every order of the
+        // three nodes: naive left-to-right `f64` addition loses the residuals.
+        let eps53 = f64::from_bits((1023u64 - 53) << 52);
+        let eps52 = f64::from_bits((1023u64 - 52) << 52);
+        let one = |v: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
+        };
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for a in 0..=7u64 {
+            for b in 0..=7u64 {
+                let mut g = ExtractGraph::with_capacity(3, 3, 1);
+                g.add_node(0, "", vec![], one(1.0));
+                g.add_node(1, "", vec![], one(a as f64 * eps53));
+                g.add_node(2, "", vec![], one(b as f64 * eps53));
+                let flat = FlatGraphCosts::from_graph(&g);
+                let mut scratch = flat.new_scratch();
+                let s = a + b;
+                let ulps = (s >> 1) + ((s & 1) & ((s >> 1) & 1));
+                let expected = 1.0 + ulps as f64 * eps52;
+                for seq in perms {
+                    let mut out = [0.0f64; 1];
+                    flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
+                    assert_eq!(out[0].to_bits(), expected.to_bits(), "a={a} b={b} seq={seq:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unrestricted_callback_skips_partial_assignments_and_preserves_extra_levels() {
         let one = |v: f64| MultiLevelCost {
             levels: vec![Level::new(vec![v], 0.0, 0.0)],
@@ -3029,20 +2478,6 @@ mod tests {
             ExactExtraction::NeedsExternalMilp { .. } => panic!("expected Solved"),
         }
 
-        let mut scratch = ExactSum::new();
-        let mut s1 = ExactSum::new();
-        s1.add(f64::MAX);
-        s1.add(f64::MAX);
-        s1.add(-f64::MAX);
-        s1.add(-f64::MAX);
-        s1.add(42.5);
-        assert_eq!(s1.finish_with_scratch(&mut scratch), 42.5);
-        assert_eq!(s1.finish(), 42.5);
-
-        let mut s2 = ExactSum::new();
-        s2.add(f64::MAX);
-        s2.add(-1.0e290);
-        assert_eq!(s2.finish_with_scratch(&mut scratch), s2.finish());
     }
 }
 
@@ -3138,171 +2573,57 @@ mod kani_proofs {
         }
     }
 
-    /// Proves compositional pricing equivalence: on the 4-class diamond graph's `2^-45` dyadic
-    /// level-0 costs, `FlatGraphCosts::price_vals_into` (running real `ExactSum` + scratch reuse
-    /// Proves compositional pricing equivalence for the `2^-45`-scaled cost domain of the 4-class
-    /// diamond graph: `FlatGraphCosts::price_vals_into` (including dirty scratch reuse) matches an
-    /// independent exact integer-numerator mathematical oracle computed directly from the raw
-    /// symbolic inputs (NOT `flat.node_summed`) bit-for-bit across every sequence of length `1..=4`.
+    /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph, from dirty scratch, feeds
+    /// its accumulator exactly the raw values `ExtractGraph::add_node` was given, any `f64`s, for
+    /// every chosen sequence of length `1..=4`, in sequence order, from a reset accumulator (the dirt
+    /// is gone), finishes that accumulator once and returns its finish as the level's value.
+    /// `ExactSum::add` is stubbed by a recorder of the summands and `finish` by any nonnegative
+    /// finite value it notes, so the model checker never reasons about the Kulisch arithmetic: `add`
+    /// is a function of the state and the summand, so these summands from the reset state give the
+    /// real accumulator their sum, whose exactness, single rounding and order independence are
+    /// Lean's `exact_sum_spec` and `exact_sum_perm`, and the level's value is that sum's finish.
     #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(8)]
-    fn kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic() {
-        // Exact IEEE-754 binary64 constant 2^-45 (avoids CBMC's over-approximated `powif64` stub).
-        const EPS_2M45: f64 = f64::from_bits((1023u64 - 45) << 52);
-        const SCALE: u64 = 1u64 << 45;
-        const ONE_MINUS: [f64; 4] = [
-            1.0,
-            1.0 - EPS_2M45,
-            1.0 - 2.0 * EPS_2M45,
-            1.0 - 3.0 * EPS_2M45,
-        ];
-        const SH_VALS: [f64; 4] = [0.0, EPS_2M45, 2.0 * EPS_2M45, 3.0 * EPS_2M45];
-        let d1_eps: usize = kani::any();
-        let u1_eps: usize = kani::any();
-        let d2_eps: usize = kani::any();
-        let u2_eps: usize = kani::any();
-        let sh_eps: usize = kani::any();
-        kani::assume(d1_eps < 4 && u1_eps < 4 && d2_eps < 4 && u2_eps < 4 && sh_eps < 4);
-
-        let one = |l0: f64| MultiLevelCost {
-            levels: vec![Level::new(vec![l0], 0.0, 0.0)],
-        };
-        let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        g.add_node(0, "", vec![1, 2], one(0.0));
-        g.add_node(1, "", vec![], one(ONE_MINUS[d1_eps]));
-        g.add_node(1, "", vec![3], one(ONE_MINUS[u1_eps]));
-        g.add_node(2, "", vec![], one(ONE_MINUS[d2_eps]));
-        g.add_node(2, "", vec![3], one(ONE_MINUS[u2_eps]));
-        g.add_node(3, "", vec![], one(SH_VALS[sh_eps]));
-
-        let flat = FlatGraphCosts::from_graph(&g);
-        let mut scratch = flat.new_scratch();
-        // Pre-dirty `scratch` with concrete non-zero state to prove `reset_bounded` clears it.
-        scratch.summed_acc[0].add_bounded(1.5, 0);
-
-        let k: usize = kani::any();
-        let n0: usize = kani::any();
-        let n1: usize = kani::any();
-        let n2: usize = kani::any();
-        let n3: usize = kani::any();
-        kani::assume(k >= 1 && k <= 4);
-        kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
-        let seq = [n0, n1, n2, n3];
-        let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
-
-        // Independent exact integer-numerator oracle over raw inputs (zero reliance on `flat.node_summed`).
-        let raw_nums: [u64; 6] = [
-            0,
-            SCALE - (d1_eps as u64),
-            SCALE - (u1_eps as u64),
-            SCALE - (d2_eps as u64),
-            SCALE - (u2_eps as u64),
-            sh_eps as u64,
-        ];
-        let mut num_sum = 0u64;
-        let mut i = 0usize;
-        while i < 4 && i < k {
-            num_sum += raw_nums[seq[i]];
-            i += 1;
-        }
-        let expected = (num_sum as f64) * EPS_2M45;
-        assert_eq!(out[0].to_bits(), expected.to_bits());
-    }
-
-    /// Proves compositional pricing equivalence for the integer cost domain (`0..=15`) of the
-    /// 4-class diamond graph: `FlatGraphCosts::price_vals_into` matches an independent integer
-    /// mathematical oracle over the raw symbolic inputs (NOT `flat.node_summed`) bit-for-bit.
-    #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(8)]
-    fn kani_flat_graph_costs_price_vals_exact_sum_matches_int() {
-        let d1: u8 = kani::any();
-        let u1: u8 = kani::any();
-        let d2: u8 = kani::any();
-        let u2: u8 = kani::any();
-        let sh: u8 = kani::any();
-        kani::assume(d1 <= 15 && u1 <= 15 && d2 <= 15 && u2 <= 15 && sh <= 15);
-
-        let one = |v: u8| MultiLevelCost {
-            levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
-        };
-        let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        g.add_node(0, "", vec![1, 2], one(0));
-        g.add_node(1, "", vec![], one(d1));
-        g.add_node(1, "", vec![3], one(u1));
-        g.add_node(2, "", vec![], one(d2));
-        g.add_node(2, "", vec![3], one(u2));
-        g.add_node(3, "", vec![], one(sh));
-
-        let flat = FlatGraphCosts::from_graph(&g);
-        let mut scratch = flat.new_scratch();
-        scratch.summed_acc[0].add_bounded(3.5, 0);
-
-        let k: usize = kani::any();
-        let n0: usize = kani::any();
-        let n1: usize = kani::any();
-        let n2: usize = kani::any();
-        let n3: usize = kani::any();
-        kani::assume(k >= 1 && k <= 4);
-        kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
-        let seq = [n0, n1, n2, n3];
-        let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
-
-        // Independent exact integer oracle over raw inputs (zero reliance on `flat.node_summed`).
-        let raw_ints: [u64; 6] = [0, d1 as u64, u1 as u64, d2 as u64, u2 as u64, sh as u64];
-        let mut int_sum = 0u64;
-        let mut i = 0usize;
-        while i < 4 && i < k {
-            int_sum += raw_ints[seq[i]];
-            i += 1;
-        }
-        assert_eq!(out[0].to_bits(), (int_sum as f64).to_bits());
-    }
-
-    /// Proves that `FlatGraphCosts::price_vals_into` preserves sub-ULP rounding residuals across
-    /// node-to-flat conversion and matches exact IEEE-754 RNE of `1.0 + (a + b) * 2^-53` in ALL 6
-    /// node permutations (where naive left-to-right `f64` addition loses `2^-53` residuals!).
-    #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(6)]
-    fn kani_flat_graph_costs_price_vals_rounding_residual_exact() {
-        const EPS_2M53: f64 = f64::from_bits((1023u64 - 53) << 52);
-        const EPS_2M52: f64 = f64::from_bits((1023u64 - 52) << 52);
-        let a: u8 = kani::any();
-        let b: u8 = kani::any();
-        let perm_idx: usize = kani::any();
-        kani::assume(a <= 7 && b <= 7 && perm_idx < 6);
-
+    #[kani::stub(ExactSum::add, ExactSum::kani_record)]
+    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_any)]
+    #[kani::unwind(35)]
+    fn kani_flat_graph_costs_price_vals_feeds_raw_values() {
+        let raw: [f64; 6] = kani::any();
         let one = |v: f64| MultiLevelCost {
             levels: vec![Level::new(vec![v], 0.0, 0.0)],
         };
-        let mut g = ExtractGraph::with_capacity(3, 3, 1);
-        g.add_node(0, "", vec![], one(1.0));
-        g.add_node(1, "", vec![], one((a as f64) * EPS_2M53));
-        g.add_node(2, "", vec![], one((b as f64) * EPS_2M53));
+        let mut g = ExtractGraph::with_capacity(4, 6, 1);
+        g.add_node(0, "", vec![1, 2], one(raw[0]));
+        g.add_node(1, "", vec![], one(raw[1]));
+        g.add_node(1, "", vec![3], one(raw[2]));
+        g.add_node(2, "", vec![], one(raw[3]));
+        g.add_node(2, "", vec![3], one(raw[4]));
+        g.add_node(3, "", vec![], one(raw[5]));
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
-        const PERMS: [[usize; 3]; 6] = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        let seq = PERMS[perm_idx];
-        let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
+        scratch.summed_acc[0].add(1.5);
 
-        // Exact RNE of `1.0 + s * 2^-53` (`s in 0..=14`): half-ULP ties (`s` odd) round to even ULP.
-        let s = (a as u64) + (b as u64);
-        let ulps = (s >> 1) + ((s & 1) & ((s >> 1) & 1));
-        let expected = 1.0 + (ulps as f64) * EPS_2M52;
-        assert_eq!(out[0].to_bits(), expected.to_bits());
+        let k: usize = kani::any();
+        let n0: usize = kani::any();
+        let n1: usize = kani::any();
+        let n2: usize = kani::any();
+        let n3: usize = kani::any();
+        kani::assume(k >= 1 && k <= 4);
+        kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
+        let seq = [n0, n1, n2, n3];
+        let mut out = [0.0f64; 1];
+        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+
+        let acc = &scratch.summed_acc[0];
+        assert!(acc.kani_recorded(0) == k as u64);
+        let mut i = 0usize;
+        while i < k {
+            assert!(acc.kani_recorded(1 + i) == raw[seq[i]].to_bits());
+            i += 1;
+        }
+        let (finishes, finished, value) = ExactSum::kani_finished();
+        assert!(finishes == 1 && finished == acc as *const ExactSum as usize);
+        assert!(out[0] == value);
     }
 
     /// Proves the exact `CostVal` order-isomorphism between non-NaN non-negative normalized IEEE-754
