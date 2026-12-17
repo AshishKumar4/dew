@@ -514,15 +514,7 @@ fn audit_report_to_py<'py>(
     report: smt_cert::SmtAuditReport,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    let audited = PyList::empty(py);
-    for rs in report.rulesets_audited {
-        let d = PyDict::new(py);
-        d.set_item("label", rs.label)?;
-        d.set_item("name", rs.name)?;
-        d.set_item("rules", rs.rules)?;
-        audited.append(d)?;
-    }
-    out.set_item("rulesets_audited", audited)?;
+    out.set_item("rulesets_audited", report.rulesets_audited)?;
     let obs = PyList::empty(py);
     for ob in report.obligations {
         let d = PyDict::new(py);

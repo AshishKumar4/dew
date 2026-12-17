@@ -75,19 +75,12 @@ pub struct NonSmtAuditEntry {
     pub detail: String,
 }
 
-/// One audited ruleset: the label its dispositions carry, its name, and how many rules it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditedRuleset {
-    pub label: String,
-    pub name: String,
-    pub rules: usize,
-}
-
-/// Audit of a set of rulesets: each ruleset audited, and one disposition, an obligation or a
-/// classification, per `Action::Union`, each naming its ruleset, family, rule and action.
+/// Audit of a set of rulesets: the label of each ruleset audited, and one disposition, an
+/// obligation or a classification, per `Action::Union`, each naming its ruleset, family, rule and
+/// action.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmtAuditReport {
-    pub rulesets_audited: Vec<AuditedRuleset>,
+    pub rulesets_audited: Vec<String>,
     pub obligations: Vec<SmtObligation>,
     pub classified_non_smt: Vec<NonSmtAuditEntry>,
 }
@@ -124,11 +117,7 @@ impl SmtAuditReport {
 
     /// Disposes of every `Action::Union` of `rs`, audited under `label`.
     fn audit_ruleset(&mut self, label: &str, rs: &RulesetSpec) {
-        self.rulesets_audited.push(AuditedRuleset {
-            label: label.to_string(),
-            name: rs.name.to_string(),
-            rules: rs.families.iter().map(|fam| fam.rules.len()).sum(),
-        });
+        self.rulesets_audited.push(label.to_string());
         for fam in &rs.families {
             self.audit_family(label, fam.name, &fam.rules);
         }
@@ -722,11 +711,7 @@ pub fn check_runtime_ruleset(
     families: &[(String, Vec<RuleSpec>)],
 ) -> SmtAuditReport {
     let mut report = SmtAuditReport {
-        rulesets_audited: vec![AuditedRuleset {
-            label: ruleset_name.to_string(),
-            name: ruleset_name.to_string(),
-            rules: families.iter().map(|(_, rules)| rules.len()).sum(),
-        }],
+        rulesets_audited: vec![ruleset_name.to_string()],
         ..SmtAuditReport::default()
     };
     for (family, rules) in families {
@@ -846,54 +831,73 @@ mod tests {
         sets
     }
 
-    #[test]
-    fn the_audit_disposes_of_every_union_action_the_compiler_builds_once() {
-        let mut built = Vec::new();
-        for rs in compiler_rulesets() {
-            for fam in &rs.families {
-                for (rule_index, rule) in fam.rules.iter().enumerate() {
-                    match rule {
-                        RuleSpec::Rewrite { .. } | RuleSpec::BiRewrite { .. } => {
-                            built.push((fam.name.to_string(), rule_index, 0));
-                        }
-                        RuleSpec::Rule { actions, .. } => {
-                            for (action_index, action) in actions.iter().enumerate() {
-                                if matches!(action, Action::Union(..)) {
-                                    built.push((fam.name.to_string(), rule_index, action_index));
-                                }
+    /// Every union action of `rs` as (family, rule, action): a rewrite is its rule's one action.
+    fn union_actions(rs: &RulesetSpec) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        for fam in &rs.families {
+            for (rule_index, rule) in fam.rules.iter().enumerate() {
+                match rule {
+                    RuleSpec::Rewrite { .. } | RuleSpec::BiRewrite { .. } => {
+                        out.push((fam.name.to_string(), rule_index, 0));
+                    }
+                    RuleSpec::Rule { actions, .. } => {
+                        for (action_index, action) in actions.iter().enumerate() {
+                            if matches!(action, Action::Union(..)) {
+                                out.push((fam.name.to_string(), rule_index, action_index));
                             }
                         }
                     }
                 }
             }
         }
-        built.sort();
-        let report = audit_all_compiler_rulesets().unwrap();
-        let mut sets: Vec<_> = compiler_rulesets()
-            .iter()
-            .map(|rs| (rs.name.to_string(), rs.families.iter().map(|f| f.rules.len()).sum()))
-            .collect();
+        out
+    }
+
+    #[test]
+    fn the_audit_disposes_of_every_union_action_the_compiler_builds_once() {
+        // A ruleset's identity is its whole content (two chunk configurations can share a name,
+        // families and counts and differ only in their expressions), so each ruleset and each
+        // action is keyed by its ruleset's rendering. The built-in report names rulesets by label;
+        // the catalogue it audited resolves each label to the ruleset behind it.
+        let identity = |rs: &RulesetSpec| format!("{rs:?}");
+        let built = compiler_rulesets();
+        let mut sets: Vec<_> = built.iter().map(identity).collect();
         sets.sort();
+        let mut actions: Vec<_> = built
+            .iter()
+            .flat_map(|rs| {
+                let id = identity(rs);
+                union_actions(rs).into_iter().map(move |(f, r, a)| (id.clone(), f, r, a))
+            })
+            .collect();
+        actions.sort();
+
+        let catalogue: BTreeMap<String, String> = all_compiler_rulesets_labeled()
+            .unwrap()
+            .iter()
+            .map(|(label, rs)| (label.clone(), identity(rs)))
+            .collect();
+        let report = audit_all_compiler_rulesets().unwrap();
+        assert_eq!(catalogue.len(), report.rulesets_audited.len(), "labels name one ruleset each");
         let mut audited: Vec<_> = report
             .rulesets_audited
             .iter()
-            .map(|rs| (rs.name.clone(), rs.rules))
+            .map(|label| catalogue[label].clone())
             .collect();
         audited.sort();
         assert_eq!(audited, sets);
         let mut disposed: Vec<_> = report
             .obligations
             .iter()
-            .map(|ob| (ob.family.clone(), ob.rule_index, ob.action_index))
-            .chain(
-                report
-                    .classified_non_smt
-                    .iter()
-                    .map(|e| (e.family.clone(), e.rule_index, e.action_index)),
-            )
+            .map(|ob| {
+                (catalogue[&ob.ruleset].clone(), ob.family.clone(), ob.rule_index, ob.action_index)
+            })
+            .chain(report.classified_non_smt.iter().map(|e| {
+                (catalogue[&e.ruleset].clone(), e.family.clone(), e.rule_index, e.action_index)
+            }))
             .collect();
         disposed.sort();
-        assert_eq!(disposed, built);
+        assert_eq!(disposed, actions);
 
         // Grouped apart (`apart = 2`) emits the extra `ChunkGram(..., 2, ...)` shape rule.
         let rules = |apart| -> usize {

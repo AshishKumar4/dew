@@ -274,8 +274,9 @@ def _consts(expr: z3.ExprRef, out: dict[str, z3.ExprRef]) -> dict[str, z3.ExprRe
 
 
 def _check_divisors(ob: dict, rule: dict) -> set[bool]:
-    """Checks with Z3 that an obligation's discharged facts admit, of the divisors -2, -1/2, 0, 1/2
-    and 2, exactly those its rule's facts state; returns the kinds of statement it checked."""
+    """Checks with Z3 that an obligation's discharged facts about each divisor its rule's facts
+    bind are equivalent to what those facts state, `y != 0` or `|y| >= 1`; returns the kinds of
+    statement it checked."""
     names: dict[str, z3.ExprRef] = {}
     for assertion in z3.parse_smt2_string(ob["smtlib2"]):
         _consts(assertion, names)
@@ -284,13 +285,12 @@ def _check_divisors(ob: dict, rule: dict) -> set[bool]:
     for divisor, at_least_one in _divisors(rule).items():
         if divisor not in names:
             continue
-        admitted = []
-        for value in (z3.Q(-2, 1), z3.Q(-1, 2), z3.Q(0, 1), z3.Q(1, 2), z3.Q(2, 1)):
-            solver = z3.Solver()
-            solver.add(*guards, names[divisor] == value)
-            admitted.append(solver.check() == z3.sat)
-        stated = [True, not at_least_one, False, not at_least_one, True]
-        assert admitted == stated, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}] on {divisor}"
+        y = names[divisor]
+        own = [guard for guard in guards if set(_consts(guard, {})) == {divisor}]
+        stated = z3.Or(y >= 1, y <= -1) if at_least_one else y != 0
+        solver = z3.Solver()
+        solver.add(z3.Xor(z3.And(*own), stated))
+        assert solver.check() == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}] on {divisor}"
         checked.add(at_least_one)
     return checked
 
