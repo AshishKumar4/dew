@@ -1708,20 +1708,23 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     # its partial depth's untiled view is no whole tile of the half (an H100's 64 x 32 pair over a 200-deep
     # dense forward failed to lower: "a multiple of its tiling 32, but got 200"), so it is padded.
     paired = tiles.cluster > 1
-    # The products' two staged operands take one swizzle (`swizzling.swizzle_for`): a matrix lying `[depth,
-    # width]` stages rows its tile's columns wide at its rings' swizzle where its columns are no whole widest
-    # swizzles (`ring_family.staged_swizzle`: 96 bf16 columns at 64 bytes), else the one its products read it
-    # at (`Issuer.right_swizzle`: a 64-row tcgen05 product's halves', 64 bf16 columns at 64 bytes). Where
-    # that is narrower than the widest swizzle's, the rows' block is staged narrower too, a step two of its
-    # tiles deep, and the matrix's copy two tiles wide, whose partial last step or column tile no copy's
-    # untiled view takes (an H100's one-warpgroup 64 x 32 tile over a 200-deep dense forward; a B200's
-    # 64 x 64 tcgen05 tile over a frontier step's 144 columns: "a multiple of its tiling 32"), so each is
-    # padded.
+    # The products' two staged operands take one swizzle (`swizzling.swizzle_for`): the matrix's block
+    # (`[depth, width]`, or `[width, depth]` where it lies so) at its rings' swizzle where its rows are no
+    # whole widest swizzles (`ring_family.staged_swizzle`: 96 bf16 columns at 64 bytes), else the one its
+    # products read its rows at (`Issuer.right_swizzle`: a 64-row tcgen05 product's halves', 64 bytes, a
+    # row a step deep where the matrix lies `[width, depth]`). Where that
+    # is narrower than the widest swizzle's, a step is two of its tiles deep in the rows' block, and in the
+    # matrix's where it lies `[width, depth]`, and a matrix lying `[depth, width]` copies two tiles wide:
+    # their partial last step or column tile no copy's untiled view takes (an H100's one-warpgroup 64 x 32
+    # tile over a 200-deep dense forward; a B200's 64 x 64 tcgen05 tile over a frontier step's reverse, 144
+    # deep: "a multiple of its tiling 32"), so each is padded; a matrix's block narrower than a step stages
+    # its columns narrower still.
     columns = tile_columns(tiles, family)
-    stated = ring_family.staged_swizzle((tiles.block_k, columns), dtype, tiles.sharing)
-    swizzle = family.right_swizzle(dtype, columns) if stated is None else stated
+    block = (columns, tiles.block_k) if transpose_rhs else (tiles.block_k, columns)
+    stated = ring_family.staged_swizzle(block, dtype, tiles.sharing)
+    swizzle = family.right_swizzle(dtype, block[-1]) if stated is None else stated
     staged = swizzling.swizzle_columns(dtype, swizzle)
-    narrow = not transpose_rhs and min(columns, staged) < one
+    narrow = staged < one or (not transpose_rhs and columns < one)
     return (bounded and not gathered and tiles.block_k == one and not tall and not paired and not narrow,
             bounded and not scattered and (transpose_rhs or (columns == one and staged == one)))
 

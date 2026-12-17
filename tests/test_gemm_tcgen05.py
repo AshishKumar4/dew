@@ -229,23 +229,27 @@ def test_a_64_row_tcgen05_tile_is_at_most_one_product_wide_however_it_is_stated(
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("depth", "width"), [(144, 192), (256, 144)], ids=["depth", "width"])
+@pytest.mark.parametrize(("depth", "width", "transpose_rhs"), [(144, 192, False), (256, 144, False),
+                                                              (144, 256, True)],
+                         ids=["depth", "width", "depth of a matrix lying width by depth"])
 def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_its_matrix_stages_narrower(
-        depth, width):
+        depth, width, transpose_rhs):
     """Row 17329 review: a B200 decode step's grouped product on one CTA's 64 x 64 tcgen05 tile, whose
-    matrix block stages at its products' halves' swizzle (`halves_swizzle`: 64 bytes, narrower than the
-    widest), its copy two tiles wide and its rows' block's with it, a step two tiles deep: a partial last
-    step or column tile no copy's untiled view takes, so the launch pads the extent its tile does not divide
-    (`partial_runs`), a 144-deep product's or a frontier step's 144-wide one's. Its kernel compiles within
+    blocks stage at its products' halves' swizzle (`halves_swizzle`: 64 bytes, narrower than the widest),
+    both operands' at one: the matrix's copy two tiles wide and the rows' block's a step two tiles deep, or
+    a matrix lying `[width, depth]` (`transpose_rhs`, a frontier step's reverse) its step two tiles deep too:
+    a partial last step or column tile no copy's untiled view takes, so the launch pads the extent its tile
+    does not divide (`partial_runs`), a 144-deep product's or a 144-wide one's. Its kernel compiles within
     the B200's resources, where it ran the last one partial and did not lower ("a multiple of its tiling
     32, but got 144")."""
     from test_kernel_configs import _compile_tiles
 
     sizes = np.full((2,), 8, np.int32)
     shapes = (jax.ShapeDtypeStruct((16, depth), jnp.bfloat16),
-              jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16))
+              jax.ShapeDtypeStruct((2, width, depth) if transpose_rhs else (2, depth, width), jnp.bfloat16))
     with generation.assumed("sm100"), tuning.seen() as seen:
-        jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16), *shapes)
+        jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, transpose_rhs=transpose_rhs,
+                                              out_dtype=jnp.bfloat16), *shapes)
     [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     _compile_tiles("sm100", launch.op, launch.arguments,
                    [(f"{depth} deep, {width} wide at 64 x 64",
