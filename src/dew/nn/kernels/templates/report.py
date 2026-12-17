@@ -408,12 +408,10 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     def described(name, value):
         if name in op.HOOKS:
             return op.identified(name, value)
-        # A host constant (NumPy's: stated group sizes, a table made on the host) by its values too, which its
-        # launch's tables and its tile's legality read (`row_tiles.whole_tiles`).
-        return jax.tree.map(lambda leaf: (tuple(leaf.shape), str(leaf.dtype),
-                                          *((hashlib.sha256(leaf.tobytes()).hexdigest()[:16],)
-                                            if isinstance(leaf, np.ndarray) else ()))
-                            if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf, value)
+        # A host constant (stated group sizes) by its values too: its tile's legality reads them.
+        return jax.tree.map(lambda leaf: (tuple(leaf.shape), str(leaf.dtype)) + (
+            (hashlib.sha256(leaf.tobytes()).hexdigest()[:16],) if isinstance(leaf, np.ndarray) else ())
+            if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf, value)
     # The tuner imports this module: read at a call.
     from dew.nn.kernels import tuning
 
