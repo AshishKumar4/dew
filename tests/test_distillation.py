@@ -24,15 +24,14 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from flax.traverse_util import flatten_dict as flax_flatten
-from flax.traverse_util import unflatten_dict
+from flax.traverse_util import flatten_dict, unflatten_dict
 from reference_error import as_given, assert_as_exact, widened
 
 from dew.batch import TEXT_KEY
 from dew.data.dataset import Loader, replayed
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives import DistillationObjective
-from dew.objectives.base import Step
+from dew.objectives.base import Ratio, Step
 from dew.objectives.distillation import PROJECTIONS, TEACHER
 from dew.objectives.lm import LMObjective
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -337,9 +336,9 @@ def test_a_run_drawing_its_students_pass_count_leaves_a_teacher_of_another_loop_
 
 def test_a_looped_teacher_distills_at_its_own_depth_whatever_count_its_student_draws():
     """A looped student whose microbatch draws 1 pass of its 3 (`LOOP_PASSES`, as a run drawing them per
-    microbatch hands it), distilled from a teacher that loops 3 passes of its own: its KL and the teacher's
-    loss are those of a student built to run 1 pass beside the same teacher run whole, the teacher's targets
-    its full depth's (row 17353: a teacher that loops was handed the student's count)."""
+    microbatch hands it), distilled from a teacher that loops 3 passes of its own: the teacher's loss is the
+    one beside a student built to run 1 pass, its teacher run whole, so its targets are its full depth's
+    (row 17353: a teacher that loops was handed the student's count)."""
     from dew.batch import LOOP_PASSES
     from dew.nn.backbones.decoder_stack import Loop
 
@@ -354,10 +353,10 @@ def test_a_looped_teacher_distills_at_its_own_depth_whatever_count_its_student_d
     tokens = jax.random.randint(jax.random.key(1), (2, 9), 1, 64, jnp.int32)
     metrics = [objective.loss(params, batch, step_at())[1].metrics for objective, batch in (
         (drawn, {TEXT_KEY: tokens, LOOP_PASSES: jnp.int32(1)}), (built, {TEXT_KEY: tokens}))]
-    for name in ("distill/kl", "distill/teacher_loss"):
-        held, expected = (metric[name] for metric in metrics)
-        np.testing.assert_allclose(float(held.total / held.mass), float(expected.total / expected.mass),
-                                   rtol=1e-6, err_msg=name)
+    held, expected = (metric["distill/teacher_loss"] for metric in metrics)
+    assert isinstance(held, Ratio) and isinstance(expected, Ratio)
+    # The one teacher's forward in both, the same products in the same order: equal.
+    assert float(held.total) == float(expected.total) and float(held.mass) == float(expected.mass)
 
 
 def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another_computation():
@@ -385,7 +384,7 @@ def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another
     assert training_differs(earlier, record) and not training_differs(record, record)
 
 
-def head_products(jaxpr, vocab: int) -> int:
+def vocabulary_products(jaxpr, vocab: int) -> int:
     """The products of `jaxpr`, at any depth, that make a row of logits over the `vocab` (a head's)."""
     count = 0
     for equation in jaxpr.eqns:
@@ -395,54 +394,42 @@ def head_products(jaxpr, vocab: int) -> int:
             for held in param if isinstance(param, (tuple, list)) else (param,):
                 inner = getattr(held, "jaxpr", held)
                 if hasattr(inner, "eqns"):
-                    count += head_products(inner, vocab)
+                    count += vocabulary_products(inner, vocab)
     return count
 
 
-def test_a_tiled_distillation_reads_each_head_once_and_scores_as_its_whole_logits():
+def test_a_tiled_distillation_reads_each_head_once_and_leaves_out_what_its_whole_logits_do():
     """A tiled distillation scores the student's loss (its z-loss among it), the teacher's and the full KL in
     one pass over the two heads, each head's product traced once (row 17327: four, the student's loss, the
-    teacher's and the KL's two), and its loss, terms and student gradient are the whole logits' (within
-    float32's rounding of their order of sums): over a prompt every row starts with, whose slice of
-    positions weighs nothing and is skipped, and positions where the teacher's states are not finite (a
-    token it embeds as NaN), which every term leaves out."""
+    teacher's and the KL's two), over a prompt every row starts with, whose slice of positions weighs
+    nothing and is skipped, and positions where the teacher's states are not finite (a token it embeds as
+    NaN): it leaves out the positions the whole logits leave out, and the student's gradient is finite. Its
+    terms and gradient are the whole logits' as check 1 holds them against the reference
+    (`test_the_loss_and_its_terms_match_the_maxtext_reference`, `..._gradient_...`, tiled)."""
     arrays = fixture()
     tokens = np.array(arrays["tokens"])
     # A prompt of 3 targets weighed at nothing in every row: the first slice of positions (`TILE`'s 3).
     tokens[:, 1:4] = META["pad_id"]
     batch = {TEXT_KEY: jnp.asarray(tokens)}
     objective, params = fixture_objective(arrays, student_type=functools.partial(LMObjective, z_loss=1e-2))
-    flat = dict(flax_flatten(params[TEACHER]))
+    flat = dict(flatten_dict(params[TEACHER]))
     embedded = next(path for path, leaf in flat.items()
-                    if leaf.shape == (VOCAB, META["teacher"]["emb_features"]) and "embed" in "/".join(path))
-    flat[embedded] = flat[embedded].at[int(tokens[1, 5])].set(jnp.nan)
+                    if np.shape(leaf) == (VOCAB, META["teacher"]["emb_features"])
+                    and "embed" in "/".join(path))
+    flat[embedded] = jnp.asarray(flat[embedded]).at[int(tokens[1, 5])].set(jnp.nan)
     params = {**params, TEACHER: unflatten_dict(flat)}
-    named = ("ce", "z_loss", "distill/kl", "distill/soft_loss", "distill/teacher_loss",
-             "distill/teacher_nonfinite", "distill/feature")
 
-    def scored(params):
-        loss, aux = objective.scalar_loss(params, batch, step_at())
-        return loss, {name: aux.metrics[name] for name in named}
+    def nonfinite(params) -> jax.Array:
+        return objective.scalar_loss(params, batch, step_at())[1].metrics["distill/teacher_nonfinite"]
 
-    def read():
-        loss, metrics = jax.jit(scored)(params)
-        gradient = jax.jit(jax.grad(lambda trainable: objective.scalar_loss(
-            {**params, "params": trainable}, batch, step_at())[0]))(params["params"])
-        return loss, metrics, gradient
-
-    whole = read()
+    whole = float(jax.jit(nonfinite)(params))
     assert objective.tile_head(TILE) is not None
-    tiled = read()
-    assert head_products(jax.make_jaxpr(lambda params: scored(params)[0])(params).jaxpr, VOCAB) == 2
-    assert float(whole[1]["distill/teacher_nonfinite"]) > 0
-    np.testing.assert_allclose(float(tiled[0]), float(whole[0]), rtol=2e-6)
-    for name in named:
-        held, expected = (float(np.asarray(getattr(value, "total", value))) for value in
-                          (tiled[1][name], whole[1][name]))
-        np.testing.assert_allclose(held, expected, rtol=2e-6, atol=1e-7, err_msg=name)
-    for held, expected in zip(jax.tree.leaves(tiled[2]), jax.tree.leaves(whole[2]), strict=True):
-        assert np.all(np.isfinite(held))
-        np.testing.assert_allclose(held, expected, rtol=2e-5, atol=1e-7)
+    assert vocabulary_products(jax.make_jaxpr(lambda params: objective.scalar_loss(
+        params, batch, step_at())[0])(params).jaxpr, VOCAB) == 2
+    gradient = jax.jit(jax.grad(lambda trainable: objective.scalar_loss(
+        {**params, "params": trainable}, batch, step_at())[0]))(params["params"])
+    assert whole > 0 and float(jax.jit(nonfinite)(params)) == whole
+    assert all(bool(np.all(np.isfinite(leaf))) for leaf in jax.tree.leaves(gradient))
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():

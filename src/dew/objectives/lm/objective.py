@@ -1908,11 +1908,12 @@ class LMObjective(TokenScorer):
         its predecessor's where forks give them, and the states of `layers`, no head applied
         (`Objective.final_states`)."""
         prepared = self._text(batch)
-        self._refuse_blocks(prepared, False)
+        self._refuse_blocks(prepared, depths=False)
         inputs, _ = self._rows(prepared)
-        hidden, gathered = self._hidden_states(thaw(params), inputs, False, None, [],
-                                               _inputs(prepared).kwargs(), layers, self.progress(step))
-        before = self._predecessors(prepared, False)
+        hidden, gathered = self._hidden_states(thaw(params), inputs, train=False, rngs=None, collections=[],
+                                               packing=_inputs(prepared).kwargs(), layers=layers,
+                                               progress=self.progress(step))
+        before = self._predecessors(prepared, depths=False)
         return (hidden if before is None else _predicted(hidden, before),
                 tuple(self._layer_states().layer_state(gathered, index) for index in layers))
 

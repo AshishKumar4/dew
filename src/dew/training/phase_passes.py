@@ -258,8 +258,8 @@ class PhasePasses[L, E]:
         that run their own whatever its count (`ProgramModule.counted`, a frozen teacher's) by their places
         among `objective`'s (`own_passes`): a checkpoint written before row 17327 holds none, and its run
         ran them at its count, which a resume refuses as another computation (row 17351)."""
-        own = [place for place, entry in enumerate(objective.program_key())
-               if not entry.counted and _looped(entry.module)]
+        own: list[JSON] = [place for place, entry in enumerate(objective.program_key())
+                           if not entry.counted and _looped(entry.module)]
         counting = self.sampled is not None or bool(self.counts)
         return {**objective.training_record(), **self.passes_record(trained=trained),
                 **({"own_passes": own} if own and counting else {})}
