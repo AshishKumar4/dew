@@ -812,8 +812,8 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
     (test_recurrence_chunk's turned states), not this pair (row 7971); packed, four tasks (row 6745); one
     sequence, two (row 11979). The template's packed call bounded as a layer bounds its batch
     (`max_segments`, its rows' most documents): unbounded it laid a slot a token, each dead one walked by the
-    interpreter; the turned form's unbounded layout keeps its witness, test_recurrence_mosaic_gradient's fp32
-    turned-packed cell."""
+    interpreter; the unbounded layout keeps its witnesses, test_recurrence_chunk's write over packed
+    documents and test_recurrence_mosaic_gradient's fp32 delta rule's (a layout's slots are no form's)."""
     documents = ((0, 24, 40), (10, 48))
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
 

@@ -12,7 +12,7 @@ import pytest
 from fla_sites import LIGHTNING_LEAVES, chunk_of, sites, the_template_is_as_exact_as_fla
 from process_support import fresh
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import chunk_on, draw as hooked_draw, formed, token_by_token
+from test_recurrence_chunk import MOST_DOCUMENTS, chunk_on, draw as hooked_draw, formed, token_by_token
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
@@ -222,10 +222,13 @@ def test_lightning_attention_two_key_blocks_wide_trains_as_its_halves_do_interpr
     chunk_bwd_dh), its output, final memory and every operand's gradient on par from float64 with its two
     64-key halves' calls' (a head's memory's key rows apart: the output and the values' gradient the halves'
     sums, the queries', keys' and initial memory's gradients each half's own; check 1, the truth the
-    recurrence a token at a time in float64)."""
+    recurrence a token at a time in float64). Packed documents bounded as a layer bounds its batch
+    (`MOST_DOCUMENTS`): unbounded, each dead slot of the layout walked by the interpreter took most of the
+    site's 373 CPU-s a train; the unbounded layout's witness is test_recurrence_chunk's write."""
     from test_recurrence_chunk import cotangents
 
-    run = fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64))
+    bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
+    run = fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64, **bound))
 
     def halves(given):
         def half(keys):
