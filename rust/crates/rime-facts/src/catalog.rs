@@ -6,13 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 
+use crate::nvgpu_lean::NvgpuLeanFacts;
 use crate::{FactsError, Provenance, ProvenanceKind, UnitKind};
 
 pub const CUDA_EXPONENTIALS: f64 = 16.0;
 pub const INTEGER_PER_CLOCK: f64 = 64.0;
 pub const SHARED_BUDGET: u64 = 99 * 1024;
-pub const B200_CLOCKS: f64 = 1965.0 / 2032.0;
 
 /// Register counts that `setmaxnreg` moves a warpgroup's per-thread allocation to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -466,30 +467,50 @@ fn arch_turing() -> Architecture {
     }
 }
 
+fn rates_from_facts(facts: &NvgpuLeanFacts) -> ArchitectureRates {
+    ArchitectureRates {
+        tensor_rates: facts.tensor_flop_rates(),
+        vector_per_clock: facts.vector_per_clock(),
+        exponentials_per_clock: facts.exponentials_per_clock(),
+        integer_per_clock: facts.integer_per_clock(),
+        integer_multiply_adds_per_clock: facts.integer_multiply_adds_per_clock(),
+        ..ArchitectureRates::default()
+    }
+}
+
+fn require_pinned_facts(sku: &str) -> &'static NvgpuLeanFacts {
+    pinned_facts_for(sku).expect("embedded pinned_sku_facts.json must include canonical SKU")
+}
+
+fn b200_to_b300_clock_scale() -> f64 {
+    let b200 = require_pinned_facts("b200")
+        .clock_mhz
+        .expect("pinned b200 facts must carry clockMHz");
+    let b300 = require_pinned_facts("b300")
+        .clock_mhz
+        .expect("pinned b300 facts must carry clockMHz");
+    b200 / b300
+}
+
 fn arch_ampere() -> Architecture {
+    let facts = require_pinned_facts("a100-40");
+    let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
+    let mut rates = rates_from_facts(facts);
+    rates.global_reduction_requests_per_clock = Some(3.0 / 16.0);
+    rates.whole_reduction_requests_per_clock = Some(0.34);
+    let mut mp = facts.multiprocessor_limits();
+    mp.register_raises = None;
+    mp.issue_interval = Some(8.7);
+    mp.resident_issue_share = 0.17;
     Architecture {
         legality: IsaLegality {
             issuers: str_vec(&["mma.sync"]),
+            portable_max_cluster_ctas: portable_cluster,
+            nonportable_max_cluster_ctas: nonportable_cluster,
             ..IsaLegality::default()
         },
-        rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 2048), ("tf32", 1024)]),
-            vector_per_clock: Some(128.0),
-            exponentials_per_clock: Some(CUDA_EXPONENTIALS),
-            integer_per_clock: Some(INTEGER_PER_CLOCK),
-            integer_multiply_adds_per_clock: Some(INTEGER_PER_CLOCK),
-            global_reduction_requests_per_clock: Some(3.0 / 16.0),
-            whole_reduction_requests_per_clock: Some(0.34),
-            ..ArchitectureRates::default()
-        },
-        multiprocessor: Some(Multiprocessor {
-            resident_threads: 2048,
-            resident_blocks: 32,
-            register_raises: None,
-            issue_interval: Some(8.7),
-            resident_issue_share: 0.17,
-            ..Multiprocessor::default()
-        }),
+        rates,
+        multiprocessor: Some(mp),
         control: None,
     }
 }
@@ -540,34 +561,28 @@ fn arch_ada() -> Architecture {
 }
 
 fn arch_hopper() -> Architecture {
+    let facts = require_pinned_facts("h100");
+    let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
+    let mut rates = rates_from_facts(facts);
+    rates.global_reduction_requests_per_clock = Some(2.23e9 / (33.2e-3 * 132.0 * 1.83e9));
+    rates.whole_reduction_requests_per_clock = None;
+    rates.pair_reduction_requests_per_clock = Some(1.1157e9 / (35.76e6 * 132.0));
+    rates.l2_reduction_bytes_per_clock = Some(11.8);
+    rates.l2_shares_reductions = true;
+    let mut mp = facts.multiprocessor_limits();
+    mp.issue_interval = Some(4.6);
     Architecture {
         legality: IsaLegality {
             issuers: str_vec(&["wgmma", "mma.sync"]),
             tma: true,
             dependent_launch: true,
             cluster: 2,
-            portable_max_cluster_ctas: 8,
-            nonportable_max_cluster_ctas: 16,
+            portable_max_cluster_ctas: portable_cluster,
+            nonportable_max_cluster_ctas: nonportable_cluster,
             ..IsaLegality::default()
         },
-        rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 4096), ("tf32", 2048), ("8bit", 8192)]),
-            vector_per_clock: Some(256.0),
-            exponentials_per_clock: Some(CUDA_EXPONENTIALS),
-            integer_per_clock: Some(INTEGER_PER_CLOCK),
-            integer_multiply_adds_per_clock: Some(INTEGER_PER_CLOCK),
-            global_reduction_requests_per_clock: Some(2.23e9 / (33.2e-3 * 132.0 * 1.83e9)),
-            whole_reduction_requests_per_clock: None,
-            pair_reduction_requests_per_clock: Some(1.1157e9 / (35.76e6 * 132.0)),
-            l2_reduction_bytes_per_clock: Some(11.8),
-            l2_shares_reductions: true,
-        },
-        multiprocessor: Some(Multiprocessor {
-            resident_threads: 2048,
-            resident_blocks: 32,
-            issue_interval: Some(4.6),
-            ..Multiprocessor::default()
-        }),
+        rates,
+        multiprocessor: Some(mp),
         control: Some(Control {
             wait: 2.0,
             turn: 6.0,
@@ -584,7 +599,10 @@ fn arch_hopper() -> Architecture {
     }
 }
 
-fn arch_blackwell_base() -> Architecture {
+fn arch_blackwell_from_facts(facts: &NvgpuLeanFacts) -> Architecture {
+    let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
+    let mut mp = facts.multiprocessor_limits();
+    mp.issue_interval = Some(4.6);
     Architecture {
         legality: IsaLegality {
             issuers: str_vec(&["tcgen05", "mma.sync"]),
@@ -592,27 +610,19 @@ fn arch_blackwell_base() -> Architecture {
             dependent_launch: true,
             tmem_columns: Some(512),
             cluster: 2,
-            portable_max_cluster_ctas: 8,
-            nonportable_max_cluster_ctas: 16,
+            portable_max_cluster_ctas: portable_cluster,
+            nonportable_max_cluster_ctas: nonportable_cluster,
             block_scales: true,
             ..IsaLegality::default()
         },
-        rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 8192), ("tf32", 4096), ("8bit", 16384)]),
-            vector_per_clock: Some(256.0),
-            exponentials_per_clock: Some(CUDA_EXPONENTIALS),
-            integer_per_clock: Some(INTEGER_PER_CLOCK),
-            integer_multiply_adds_per_clock: Some(INTEGER_PER_CLOCK),
-            ..ArchitectureRates::default()
-        },
-        multiprocessor: Some(Multiprocessor {
-            resident_threads: 2048,
-            resident_blocks: 32,
-            issue_interval: Some(4.6),
-            ..Multiprocessor::default()
-        }),
+        rates: rates_from_facts(facts),
+        multiprocessor: Some(mp),
         control: None,
     }
+}
+
+fn arch_blackwell_base() -> Architecture {
+    arch_blackwell_from_facts(require_pinned_facts("b200"))
 }
 
 fn arch_b200() -> Architecture {
@@ -622,38 +632,33 @@ fn arch_b200() -> Architecture {
 }
 
 fn arch_b300() -> Architecture {
-    let mut a = arch_b200();
+    // Derives B300's 2x exponential throughput (32.0/clock) directly from pinned `MUFU.EX2` facts.
+    let mut a = arch_blackwell_from_facts(require_pinned_facts("b300"));
+    a.rates.tensor_rates.insert("nvfp4".into(), 32768);
     a.rates.tensor_rates.insert("nvfp4_k96".into(), 49152);
-    a.rates.exponentials_per_clock = Some(2.0 * CUDA_EXPONENTIALS);
     a
 }
 
 fn arch_blackwell_consumer() -> Architecture {
+    let facts = require_pinned_facts("rtxpro6000");
+    let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
+    let mut rates = rates_from_facts(facts);
+    rates.global_reduction_requests_per_clock = Some(0.2695);
+    rates.whole_reduction_requests_per_clock = Some(0.2192);
+    rates.pair_reduction_requests_per_clock = Some(0.2190);
+    rates.l2_reduction_bytes_per_clock = Some(7.04);
+    rates.l2_shares_reductions = false;
     Architecture {
         legality: IsaLegality {
             issuers: str_vec(&["mma.sync"]),
             tma: true,
             dependent_launch: true,
-            portable_max_cluster_ctas: 8,
-            nonportable_max_cluster_ctas: 8,
+            portable_max_cluster_ctas: portable_cluster,
+            nonportable_max_cluster_ctas: nonportable_cluster,
             ..IsaLegality::default()
         },
-        rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 1024), ("tf32", 512), ("8bit", 2048)]),
-            vector_per_clock: Some(256.0),
-            exponentials_per_clock: Some(CUDA_EXPONENTIALS),
-            integer_per_clock: Some(INTEGER_PER_CLOCK),
-            integer_multiply_adds_per_clock: Some(INTEGER_PER_CLOCK),
-            global_reduction_requests_per_clock: Some(0.2695),
-            whole_reduction_requests_per_clock: Some(0.2192),
-            pair_reduction_requests_per_clock: Some(0.2190),
-            l2_reduction_bytes_per_clock: Some(7.04),
-            l2_shares_reductions: false,
-        },
-        multiprocessor: Some(Multiprocessor {
-            resident_blocks: 24,
-            ..Multiprocessor::default()
-        }),
+        rates,
+        multiprocessor: Some(facts.multiprocessor_limits()),
         control: None,
     }
 }
@@ -792,6 +797,25 @@ fn prov(field: &str, kind: ProvenanceKind, subject_sku: &str, units: UnitKind, s
 /// Pinned factual export for the 10 NVIDIA SKUs covered by `nvgpu-lean` (`facts-*.json` schema).
 pub const PINNED_SKU_FACTS_JSON: &str = include_str!("../data/pinned_sku_facts.json");
 
+static PINNED_SKU_FACTS: OnceLock<Vec<NvgpuLeanFacts>> = OnceLock::new();
+
+/// Returns the parsed, cached `nvgpu-lean` SKU facts bundle (parsed once per process).
+pub fn pinned_sku_facts() -> &'static [NvgpuLeanFacts] {
+    PINNED_SKU_FACTS
+        .get_or_init(|| {
+            crate::nvgpu_lean::parse_pinned_sku_facts_bundle(PINNED_SKU_FACTS_JSON)
+                .expect("embedded pinned_sku_facts.json must be valid")
+        })
+        .as_slice()
+}
+
+/// Looks up one parsed `nvgpu-lean` SKU facts document by case-insensitive SKU id (`"b300"`, `"h100"`, ...).
+pub fn pinned_facts_for(sku: &str) -> Option<&'static NvgpuLeanFacts> {
+    pinned_sku_facts()
+        .iter()
+        .find(|doc| doc.part.eq_ignore_ascii_case(sku))
+}
+
 fn generation_for_isa(isa: &str) -> Result<String, FactsError> {
     match isa {
         "sm_75" => Ok("sm75".into()),
@@ -806,14 +830,29 @@ fn generation_for_isa(isa: &str) -> Result<String, FactsError> {
     }
 }
 
-fn provenance_from_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts, subject: &str) -> Vec<FactProvenance> {
+fn provenance_from_facts(facts: &NvgpuLeanFacts, subject: &str) -> Vec<FactProvenance> {
     let mut out = Vec::new();
     for row in &facts.rows {
         let units = match row.name.as_str() {
             "clockMHz" => UnitKind::Hertz,
-            "sms" | "smsps" | "maxClusterCtas" | "mem.l2Partitions" => UnitKind::Count,
-            "smemPerSM" | "smemPerCtaMax" | "mem.l2Bytes" => UnitKind::Bytes,
-            "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" => UnitKind::BytesPerSecond,
+            "sms" | "smsps" | "maxClusterCtas" | "maxCtasPerSM" | "maxThreadsPerSM"
+            | "maxWarpsPerSM" | "regsPerSM" | "mem.l2Partitions" => UnitKind::Count,
+            "smemPerSM" | "smemPerCtaMax" | "smemReservedPerCta" | "mem.l2Bytes"
+            | "mem.l1BytesPerCycle" | "mem.l2SliceBytesPerCycle" | "mem.xbarBytesPerCycle"
+            | "mem.gpcLinkBytesPerCycle" => UnitKind::Bytes,
+            "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
+                UnitKind::BytesPerSecond
+            }
+            "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8"
+            | "tensor.fmaPerCycleF64" => UnitKind::OpsPerSecond,
+            "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
+            | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
+            | "sync.namedBarrierLatency" | "sync.fenceAcqRelSys" | "sync.atomAcqRelGpu"
+            | "sync.atomRelaxedGpu" | "sync.ldAcquireGpu" | "sync.redReleaseGpu"
+            | "FFMA" | "MUFU" | "MUFU.EX2" | "MUFU.EX2.F16x2" | "IMAD" | "IADD3" | "SHFL" => {
+                UnitKind::Cycles
+            }
+            "sync.flagHopPs" => UnitKind::Seconds,
             _ => continue,
         };
         let sku = row
@@ -1161,10 +1200,10 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             )]);
         }
         "b300" => {
+            let b200_clocks = b200_to_b300_clock_scale();
             spec.device_kind = "NVIDIA B300".into();
             spec.dense_peaks = peaks_map(&[("NVIDIA B300", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
-            // HGX B300 SXM6 AC native CUDA driver capture overrides B200-borrowed 1965 MHz.
-            spec.clock_hz = Some(2032e6);
+            // Exact HGX B300 HBM3e bandwidth and capacity (clock_hz comes directly from pinned facts: 2032 MHz).
             spec.memory_bandwidth = Some(7.67232e12);
             spec.memory = Some(287_428_640_768);
             spec.l2_bytes = None;
@@ -1175,12 +1214,12 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                 "NVIDIA B300".into(),
                 Clocked {
                     step: Some(5.41e-6),
-                    kernel_step: Some(144.0e-9 * B200_CLOCKS),
-                    product: Some((131.3e-9 * B200_CLOCKS, 1.042e-9 * B200_CLOCKS)),
-                    barrier: Some(63e-9 * B200_CLOCKS),
-                    copy: Some((204.1e-9 * B200_CLOCKS, 4.118e-12 * B200_CLOCKS)),
-                    mma: Some((0.0, 2.397e-9 * B200_CLOCKS)),
-                    fence: Some((82.3e-9 * B200_CLOCKS, 9.50e-12 * B200_CLOCKS)),
+                    kernel_step: Some(144.0e-9 * b200_clocks),
+                    product: Some((131.3e-9 * b200_clocks, 1.042e-9 * b200_clocks)),
+                    barrier: Some(63e-9 * b200_clocks),
+                    copy: Some((204.1e-9 * b200_clocks, 4.118e-12 * b200_clocks)),
+                    mma: Some((0.0, 2.397e-9 * b200_clocks)),
+                    fence: Some((82.3e-9 * b200_clocks, 9.50e-12 * b200_clocks)),
                     store: None,
                     store_reduce: None,
                     gather: None,
@@ -1238,13 +1277,6 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
     spec.provenance = provenance_from_facts(facts, &spec.device_kind);
     if sku == "b300" {
         spec.provenance.push(prov(
-            "clock_hz",
-            ProvenanceKind::Measured,
-            "NVIDIA B300 SXM6 AC",
-            UnitKind::Hertz,
-            "HGX B300 driver capture override over B200-borrowed 1965 MHz",
-        ));
-        spec.provenance.push(prov(
             "memory",
             ProvenanceKind::Measured,
             "NVIDIA B300 SXM6 AC",
@@ -1281,9 +1313,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
 /// live beside them in the same map with explicit provenance.
 pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
     let mut map: BTreeMap<(String, String), TargetSpec> = BTreeMap::new();
-    let pinned = crate::nvgpu_lean::parse_pinned_sku_facts_bundle(PINNED_SKU_FACTS_JSON)
-        .expect("embedded pinned_sku_facts.json must be valid");
-    for doc in &pinned {
+    for doc in pinned_sku_facts() {
         let (key, spec) =
             build_sku_from_pinned_facts(doc).expect("pinned SKU facts must build cleanly");
         map.insert(key, spec);
@@ -1710,6 +1740,6 @@ mod tests {
         assert_eq!(b200.copy_latency(), Some((204.1e-9, 4.118e-12)));
         let b300 = target_by_generation("sm103").unwrap();
         assert_eq!(b300.step_seconds(), Some(5.41e-6));
-        assert_eq!(b300.barrier_seconds(), Some(63e-9 * B200_CLOCKS));
+        assert_eq!(b300.barrier_seconds(), Some(63e-9 * b200_to_b300_clock_scale()));
     }
 }

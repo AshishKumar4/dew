@@ -30,6 +30,11 @@ ISSUED_UNITS: tuple[str, ...] = tuple(_rime.ISSUED_UNITS)
 RegisterRaises = _rime.RegisterRaises
 Control = _rime.Control
 Multiprocessor = _rime.Multiprocessor
+Measured = _rime.Measured
+Clocked = _rime.Clocked
+Architecture = _rime.Architecture
+ResidualEstimate = _rime.ResidualEstimate
+ResidualCalibrator = _rime.ResidualCalibrator
 Chain = _rime.Chain
 Work = _rime.Work
 Rates = _rime.Rates
@@ -41,6 +46,10 @@ VALUE_TYPES: tuple[type, ...] = (
     RegisterRaises,
     Control,
     Multiprocessor,
+    Measured,
+    Clocked,
+    Architecture,
+    ResidualCalibrator,
     Chain,
     Work,
     Rates,
@@ -50,11 +59,13 @@ VALUE_TYPES: tuple[type, ...] = (
 VALUE_TYPES_BY_NAME: dict[str, type] = {cls.__name__: cls for cls in VALUE_TYPES}
 
 capability = _rime.facts_capability
-architecture_raw = _rime.facts_architecture_for
+architecture_for = _rime.facts_architecture_for
 family_for = _rime.facts_family_for
-catalog_targets_raw = _rime.facts_catalog_targets
-catalog_skus_raw = _rime.facts_catalog_skus
-target_by_sku_raw = _rime.facts_target_by_sku
+catalog_targets = _rime.facts_catalog_targets
+catalog_skus = _rime.facts_catalog_skus
+target_by_sku = _rime.facts_target_by_sku
+sku_bounds_summary = _rime.facts_sku_bounds_summary
+sku_roofline_bound = _rime.facts_sku_roofline_bound
 is_free_primitive_name = _rime.facts_is_free_primitive
 reconcile_nvgpu_lean_facts = _rime.reconcile_nvgpu_lean_facts
 

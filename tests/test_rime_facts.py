@@ -75,11 +75,12 @@ def test_target_catalog_strict_legality_and_sku_selectors() -> None:
     assert b300.memory_bandwidth == 7_672_320_000_000.0
     assert b300.memory == 287_428_640_768
 
-    skus = facts.catalog_skus_raw()
+    skus = facts.catalog_skus()
     assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
-    h100_pcie_row = facts.target_by_sku_raw("h100-pcie", "sm_90a")
-    assert h100_pcie_row["multiprocessors"] == 114
-    assert h100_pcie_row["clock_hz"] == 1_755_000_000.0
+    h100_pcie_handle = facts.target_by_sku("h100-pcie", "sm_90a")
+    assert h100_pcie_handle.multiprocessors == 114
+    assert h100_pcie_handle.clock_hz == 1_755_000_000.0
+    assert h100_pcie_handle.architecture().wgmma
     h100_pcie = generation.gpu_target("NVIDIA H100 PCIe")
     assert h100_pcie.generation == "sm90"
     assert h100_pcie.multiprocessors == 114
@@ -339,10 +340,47 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
     control = h100.architecture.control
     assert control is not None
+    h100_part = h100.part
+    assert h100_part is not None
+    cal = facts.ResidualCalibrator.fit_ridge(
+        [
+            (1.0e-5, 1.08e-5, [0.0]),
+            (2.0e-5, 2.24e-5, [1.0]),
+            (4.0e-5, 4.68e-5, [2.0]),
+            (8.0e-5, 9.72e-5, [3.0]),
+        ],
+        ridge_lambda=1.0,
+    )
+    pure_est = facts.ResidualCalibrator.pure_physics().predict(2.5e-6)
+    assert pure_est.mu_seconds == 2.5e-6 and pure_est.sigma_seconds == 0.0
+    in_est = cal.predict(2.0e-5, [1.5])
+    ood_est = cal.predict(2.0e-5, [10.0])
+    assert in_est.mu_seconds > 2.0e-5 and in_est.sigma_seconds > 0.0
+    assert ood_est.log_sigma > in_est.log_sigma
+
+    b300_summary = facts.sku_bounds_summary("b300")
+    assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148
+    assert b300_summary["pipes"]["MUFU.EX2"] == (148 * 4, 4)
+    assert b300_summary["pipes"]["MUFU.EX2.F16x2"] == (148 * 4, 8)
+    b300_bound = facts.sku_roofline_bound(
+        "b300",
+        "softmax-tile",
+        dram_bytes=16 * 1024 * 1024,
+        macs_16=64 * 1024 * 1024,
+        pipe_warps={"MUFU.EX2": 100_000},
+        chain_latencies=[63, 332],
+    )
+    assert b300_bound["binding"] == "DRAM"
+    assert b300_bound["cycles"] > 0 and b300_bound["seconds"] > 0.0
+
     samples = [
         facts.SETMAXNREG,
         control,
         h100.multiprocessor,
+        h100.architecture,
+        h100_part,
+        h100.clocks,
+        cal,
         c1,
         total,
         facts.rates(h100, device=True),
