@@ -798,9 +798,18 @@ def carried(spec: Forward, m: jax.Array, safe: jax.Array) -> jax.Array:
     accurate call alone (`Forward.accurate`)."""
     if not spec.natural:
         return spec.power(m - safe)
-    if not spec.accurate:
-        return natural_exp(m - safe, scale=spec.scale) if spec.raw else natural_exp(m - safe)
-    return natural_carried(m, safe, raw=spec.raw, scale=spec.scale)
+    return natural_rescale(spec.scale if spec.raw else None, accurate=spec.accurate)(m, safe)
+
+
+def natural_rescale(raw: float | None, *, accurate: bool) -> Callable[[jax.Array, jax.Array], jax.Array]:
+    """A natural walk's rescale of its sums from maximum `m` to `safe`, `exp(m - safe)` at a raw product's
+    scale `raw` (None: logits of their own): compensated (`natural_carried`) in an accurate call alone, else
+    as the reference's rescale takes it (`natural_exp`). The hand walk's (`carried`) and the derived forms'
+    (`declaration`) one decision."""
+    scale = 1.0 if raw is None else raw
+    if accurate:
+        return functools.partial(natural_carried, raw=raw is not None, scale=scale)
+    return lambda m, safe: natural_exp(m - safe, scale=scale)
 
 
 def fold_exp(x: jax.Array, scale: float = 1.0) -> jax.Array:
@@ -1810,10 +1819,7 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
                           raw=raw, guarded=guarded)
 
     if natural:
-        scale = 1.0 if raw is None else raw
-        stated = {"exponential": natural_exp,
-                  "rescale": (functools.partial(natural_carried, raw=raw is not None, scale=scale) if accurate
-                              else lambda m, safe: natural_exp(m - safe, scale=scale))}
+        stated = {"exponential": natural_exp, "rescale": natural_rescale(raw, accurate=accurate)}
     else:
         # A raw fold's weights are its products' difference times `raw`, which its exponential and rescale
         # carry (`fold_exp`).
