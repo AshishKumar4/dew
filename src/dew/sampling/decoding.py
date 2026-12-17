@@ -348,7 +348,8 @@ def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
     if placed is not None and rows is None:
         automatic = set(placed.mesh.axis_names) - set(placed.mesh.explicit_axes)
         taken = row_axes(scores.shape[0], mesh=placed.mesh)
-        rows = tuple(axis for axis in taken if axis in automatic) or None
+        kept = [axis for axis in taken if axis in automatic]
+        rows = tuple(kept) if kept else None
     width = scores.shape[-1]
 
     def filtered(values: jax.Array) -> jax.Array:
