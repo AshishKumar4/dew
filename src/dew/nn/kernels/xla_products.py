@@ -106,9 +106,10 @@ def dispatched(kernel, portable, interpret_on_cpu: bool, *operands):
     held = {at: each for at, each in enumerate(operands) if isinstance(each, np.ndarray)}
     if held:
         def bound(function):
-            def call(*traced):
+            def call(*traced, **named):
                 given = iter(traced)
-                return function(*(held[at] if at in held else next(given) for at in range(len(operands))))
+                return function(*(held[at] if at in held else next(given) for at in range(len(operands))),
+                                **named)
             return call
 
         return dispatched(bound(kernel), bound(portable), interpret_on_cpu,
