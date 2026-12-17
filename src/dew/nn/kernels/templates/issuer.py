@@ -408,6 +408,14 @@ class Issuer[Accumulator](abc.ABC):
     are at most; None where a tile's columns are many products' (mma.sync's 8 each), held by its
     registers alone (`resources.tile_registers`)."""
 
+    def holds_columns(self, columns: int) -> bool:
+        """Whether a tile `columns` wide is one this family issues: any width its products and accumulator
+        turns take; a family issuing its whole tile as one product, none past that product
+        (`mosaic_sm100.Tcgen05Rings64`). The one width rule a derived tile, a pinned or stored one and a
+        direct call all meet (`pricing.granular_tile`, `mosaic_gpu._gmm_shape_refused`)."""
+        del columns
+        return True
+
     takes_tf32: bool = False
     """Whether its products take fp32 operands, as TF32 (warpgroup MMA's kind::tf32: Mosaic's wgmma issues
     fp32 shared-memory operands so; mma.sync's m16n8k8.tf32, the fork's from 0.12.0.1.post42); where not, a

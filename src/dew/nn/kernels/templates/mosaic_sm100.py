@@ -1543,6 +1543,10 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
         # One turn: its half-lane accumulators are allocated apart, none a slice a turn indexes.
         return self if turns == 1 else None
 
+    def holds_columns(self, columns: int) -> bool:
+        # Its whole tile one product (`widest_product`), however a pin or a stored pick states it.
+        return columns <= PRODUCT_COLUMNS
+
     def chunk_columns(self, columns: int) -> int:
         # A half-lane tile is read whole: no slice of its columns addresses tensor memory.
         return columns
