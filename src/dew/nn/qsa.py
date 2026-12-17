@@ -325,8 +325,13 @@ def closed_windows_compact(spec: QSA, slots, starts) -> jax.Array:
     count = -(-slots.shape[1] // ratio)
     first = jnp.min(jnp.where(slots >= 0, slots, jnp.iinfo(jnp.int32).max), axis=1, keepdims=True)
     place = jnp.where(closing >= 0, (slots - first) // ratio, count)
-    rows = jnp.arange(slots.shape[0])[:, None]
-    return jnp.full((slots.shape[0], count), -1, jnp.int32).at[rows, place].set(closing, mode='drop')
+
+    def placed(place, closing):
+        rows = jnp.arange(place.shape[0])[:, None]
+        return jnp.full((place.shape[0], count), -1, jnp.int32).at[rows, place].set(closing, mode='drop')
+
+    # Each row's closures placed on its own shard (`rows_mapped`), as its windows are put.
+    return rows_mapped(placed, place, closing)
 
 
 def window_means(spec: QSA, keys, firsts) -> jax.Array:
