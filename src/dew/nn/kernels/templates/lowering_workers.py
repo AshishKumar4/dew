@@ -12,7 +12,7 @@ devices standing for that GPU (`Placement.mesh`), and sending back the lowerings
 (`kept_lowerings.Made`), which this process's provider holds as it receives them
 (`kept_lowerings.received`): its certification of the launch then reads each (`awaited`), and compiles them
 here as before. A worker's lowering is read only under the full key this process asks it by
-(`kept_lowerings.lowering_key`): one of another key costs a lowering here and is told with the parts the
+(`kept_lowerings.Keyed`): one of another key costs a lowering here and is told with the parts the
 two keys differ in (`kept_lowerings.SHIPPED`), never read. A launch no worker can rebuild (a hook closing
 over a function of its own, which pickle carries by name only) is lowered here as before, and told
 (`tally`)."""
@@ -224,7 +224,7 @@ class Lowered:
     taken: tuple[str, ...] = ()
     """The keys of the kernels it read where its parent's directory held them (`read`'s)."""
     unkeyed: tuple[str, ...] = ()
-    """The kernels it lowered keying none (`kept_lowerings.lowering_key`'s None), lowered here again."""
+    """The kernels it lowered keying none (`PallasLowerings.keyed`'s None), lowered here again."""
     notes: tuple[str, ...] = ()
     """Where it keyed one none, what its keying logged (`_NOTED`), which tells why."""
     peak: int = 0
@@ -763,18 +763,17 @@ class _Making(kept_lowerings.PallasLowerings):
         self.unkeyed: list[str] = []
 
     def lookup(self, request) -> bytes | None:
-        if (key := kept_lowerings.lowering_key(request, self.identity_of(request))) is None:
+        keyed = self.keyed(request)
+        if keyed is None:
             self.unkeyed.append(request.name)
-        artifact = super().lookup(request)
-        if artifact is not None and key is not None:
-            self.read[request.name] = kept_lowerings.key_parts(request, self.identity_of(request))
-            self.taken.append(key)
+        artifact = self.looked(request, keyed)
+        if artifact is not None and keyed is not None:
+            self.read[request.name] = keyed.parts()
+            self.taken.append(keyed.key)
         return artifact
 
     def store(self, request, artifact: bytes) -> None:
-        identity = self.identity_of(request)
-        if (key := kept_lowerings.lowering_key(request, identity)) is None:
+        if (keyed := self.keyed(request)) is None:
             return
-        self._hold(key, artifact)
-        self.made.append(kept_lowerings.Made(key, artifact, request.name,
-                                             kept_lowerings.key_parts(request, identity)))
+        self._hold(keyed.key, artifact)
+        self.made.append(kept_lowerings.Made(keyed.key, artifact, request.name, keyed.parts()))

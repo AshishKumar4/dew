@@ -1,5 +1,5 @@
 """Dew's Pallas lowerings kept for every process, Mosaic GPU's and Pallas Triton's (`PallasLowerings`, the
-provider each of JAX's lowerings asks, `dew._cache.keep_lowerings`): each by its full key (`lowering_key`),
+provider each of JAX's lowerings asks, `dew._cache.keep_lowerings`): each by its full key (`Keyed`),
 its kernel's identity as its launch named it (`launch_names.kernel_identity`), what the lowering is given and
 reads, and the installed JAX (`_builds`)."""
 
@@ -152,7 +152,7 @@ def _noted(part: str, *keys: str) -> None:
 @dataclasses.dataclass(frozen=True)
 class Made:
     """A lowering another process made and kept (a lowering worker's, `lowering_workers`): its full key
-    (`lowering_key`), its artifact, its kernel's name and the digest of each part of its key (`key_parts`),
+    (`Keyed.key`), its artifact, its kernel's name and the digest of each part of its key (`Keyed.parts`),
     which a request of this process missing it is told apart from (`SHIPPED`)."""
 
     key: str
@@ -457,7 +457,7 @@ asked for let go past them, its directory keeping each."""
 class PallasLowerings:
     """The Pallas lowerings of Dew's kernels it holds (`held`) and keeps in `directory` for every process
     (none where None), as JAX's lowering providers ask for and hand them (`_PROVIDERS`: Mosaic GPU's and
-    Pallas Triton's), each by its full key (`lowering_key`). A kernel no launch named alone is kept by its own
+    Pallas Triton's), each by its full key (`Keyed`). A kernel no launch named alone is kept by its own
     body where every process states it (`body_identity`), else lowered as it is with none kept. An entry
     holds its artifact's digest, which a read checks: one of other bytes (torn, of another version) reads as
     none, and the lowering then made is published over whatever holds its name by then
@@ -516,11 +516,22 @@ class PallasLowerings:
             launched = kernel_names.launched(request.name)
         return None if launched else body_identity(request)
 
+    def keyed(self, request) -> "Keyed | None":
+        """`request`'s full key read once (`Keyed`): its kernel's identity (`identity_of`) and what the
+        lowering is given and reads (`_keyed`); None where it keys none."""
+        keyed = _keyed(request, self.identity_of(request))
+        return None if keyed is None else Keyed(_key(keyed), keyed)
+
     def lookup(self, request) -> bytes | None:
+        return self.looked(request, self.keyed(request))
+
+    def looked(self, request, keyed: "Keyed | None") -> bytes | None:
+        """`lookup` of `request` by its key read once (`keyed`), which a caller reporting it reads too."""
         events = _EVENTS[_kind(request)]
-        if (key := lowering_key(request, self.identity_of(request))) is None:
+        if keyed is None:
             jax.monitoring.record_event(events + "unkeyed")
             return None
+        key = keyed.key
         if (artifact := self._asked(key)) is None and (artifact := self._read(key)) is not None:
             self._hold(key, artifact)
         if artifact is not None:
@@ -529,9 +540,9 @@ class PallasLowerings:
                 _noted("read", key)
             return artifact
         jax.monitoring.record_event(events + "miss")
-        self._said("missed", request)
+        self._said("missed", request, keyed)
         if (shipped := SHIPPED.get()) is not None:
-            self._unshared(request, shipped)
+            self._unshared(request, shipped, keyed)
         return None
 
     def _read(self, key: str) -> bytes | None:
@@ -546,30 +557,30 @@ class PallasLowerings:
         digest, artifact = held[:32], held[32:]
         return artifact if len(digest) == 32 and hashlib.sha256(artifact).digest() == digest else None
 
-    def _said(self, what: str, request) -> None:
+    def _said(self, what: str, request, keyed: "Keyed") -> None:
         """A lowering missed or kept, logged with a digest of each part of its key, so a reader of two
         programs' logs finds the part a kernel's two requests differ in (a step missing what its
         certification kept)."""
-        if _log.isEnabledFor(logging.DEBUG) and (parts := key_parts(request, self.identity_of(request))):
-            _log.debug("%s the lowering of %s: %s", what, request.name, parts)
+        if _log.isEnabledFor(logging.DEBUG):
+            _log.debug("%s the lowering of %s: %s", what, request.name, keyed.parts())
 
-    def _unshared(self, request, shipped: dict[str, dict[str, str]]) -> None:
+    def _unshared(self, request, shipped: dict[str, dict[str, str]], keyed: "Keyed") -> None:
         """A kernel this process lowers again although a lowering worker lowered its launch (`SHIPPED`), told
         loudly with the parts of its key the worker's differs in: a state the worker's trace missed."""
         jax.monitoring.record_event(_EVENTS[_kind(request)] + "unshared")
-        mine, theirs = key_parts(request, self.identity_of(request)), shipped.get(request.name)
+        mine, theirs = keyed.parts(), shipped.get(request.name)
         differing = (f"no kernel of that name (it lowered {sorted(shipped)})" if theirs is None else
                      sorted(part for part in {*mine, *theirs} if mine.get(part) != theirs.get(part)))
         _log.warning("the lowering of %s is made again although a lowering worker lowered its launch: its "
                      "key differs in %s", request.name, differing)
 
     def store(self, request, artifact: bytes) -> None:
-        if (key := lowering_key(request, self.identity_of(request))) is None:
+        if (keyed := self.keyed(request)) is None:
             return
-        self.kept(key, artifact)
-        self._said("kept", request)
+        self.kept(keyed.key, artifact)
+        self._said("kept", request, keyed)
         if _LEDGERS:
-            _noted("kept", key)
+            _noted("kept", keyed.key)
 
     def kept(self, key: str, artifact: bytes) -> None:
         """`artifact`, a lowering made under `key` here or by another process (`received`), held and kept in
@@ -604,33 +615,30 @@ _LOWERING_RULES = "dew.nn.kernels.launches"
 `launches.mosaic_gpu_rules`): code a body's lowering runs that the body names only by its primitives."""
 
 
-def key_parts(request, identity: str | None) -> dict[str, str]:
-    """A digest of each part of `request`'s full key (`_keyed`), so the logs of two processes, or a lowering
-    worker's lowering and this process's request (`PallasLowerings._unshared`), tell the part two keys of one
-    kernel differ in; none where it keys none."""
-    if (keyed := _keyed(request, identity)) is None:
-        return {}
-    _, installed, identity, given, read = keyed
-    parts = {"installed": installed, "identity": identity, **given,
-             **{f"read.{field}": value for field, value in read.items()}}
-    return {part: _key([value])[:10] for part, value in sorted(parts.items())}
+class Keyed(NamedTuple):
+    """A lowering request's full key as its provider reads it once (`PallasLowerings.keyed`): its digest
+    (`key`) and what it digests (`_keyed`: its kind, the installation, its kernel's identity, what the
+    lowering is given and reads)."""
 
+    key: str
+    keyed: list
 
-
-def lowering_key(request, identity: str | None) -> str | None:
-    """The full key of the lowering `request` asks for (`PallasLowerings`): its kind (`_kind`), its kernel's
-    identity (`launch_names.kernel_identity`: the launch that named it, all its body is traced from and Dew's
-    code it runs), what the lowering is given and reads of the process (`_given`), and the installed JAX,
-    jaxlib and CUDA plugins (`dew._builds.installation`). None
-    where no process may serve it: a kernel of no identity (no launch named it alone, nor does its body state
-    it, `body_identity`), an installation of no identity, a value given of no exact form (`_typed`)."""
-    keyed = _keyed(request, identity)
-    return None if keyed is None else _key(keyed)
+    def parts(self) -> dict[str, str]:
+        """A digest of each part of the key, so the logs of two processes, or a lowering worker's lowering
+        and this process's request (`PallasLowerings._unshared`), tell the part two keys of one kernel
+        differ in."""
+        _, installed, identity, given, read = self.keyed
+        parts = {"installed": installed, "identity": identity, **given,
+                 **{f"read.{field}": value for field, value in read.items()}}
+        return {part: _key([value])[:10] for part, value in sorted(parts.items())}
 
 
 def _keyed(request, identity: str | None) -> list | None:
-    """What `lowering_key` digests of `request`: the installation, the identity, what the lowering is given
-    and what it reads, each by name; None where it keys none."""
+    """What the full key of the lowering `request` asks for digests (`Keyed`): its kind (`_kind`), the
+    installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`), its kernel's `identity` (the launch's
+    that named it, `launch_names.kernel_identity`, or its body's, `body_identity`), what the lowering is given
+    and what it reads of the process (`_given`), each by name. None where no process may serve it: a kernel of
+    no identity, an installation of no identity, a value given of no exact form (`_typed`)."""
     installed = _builds.installation()
     if identity is None:
         _log.debug("the lowering of %s is kept by no process: no launch named it alone, nor does its body "
@@ -651,12 +659,13 @@ def _given(request) -> tuple[dict, dict]:
     each by name (`_typed`). A Mosaic GPU lowering's: each field of its request (its operands' and results'
     types, its compiler parameters and meshes, the serialization mode JAX 0.12.2.post18 states) and of its
     inputs (the GPU it targets, its shared memory, topology and NVSHMEM). A Pallas Triton lowering's: the
-    platform and compute capability it lowers for, its grid, and each block's shape and the array it walks;
-    it reads nothing of the process. Either beside the devices its operands' types are placed on
-    (`_devices`)."""
+    platform and compute capability it lowers for, its grid, and each block's shape, the array it walks and
+    the index map it is read at (`_index_map`), which its kernel embeds as offsets; it reads nothing of the
+    process. Either beside the devices its operands' types are placed on (`_devices`)."""
     if _kind(request) == "triton lowering":
         mapping = request.grid_mapping
-        blocks = [(str(block.block_shape), _typed(block.array_aval)) for block in mapping.block_mappings]
+        blocks = [(str(block.block_shape), _typed(block.array_aval), _index_map(block.index_map_jaxpr))
+                  for block in mapping.block_mappings]
         return ({"name": request.name, "platform": request.platform,
                  "compute_capability": request.compute_capability, "grid": _typed(mapping.grid),
                  "blocks": _typed(blocks),
@@ -665,6 +674,16 @@ def _given(request) -> tuple[dict, dict]:
                if field.name not in ("jaxpr", "inputs")} for stated in (request, request.inputs)]
     given, read = ({name: _typed(value) for name, value in stated.items()} for stated in fields)
     return {**given, "operand devices": _devices(fields[0].values())}, read
+
+
+def _index_map(closed) -> str:
+    """A block's index map (its closed jaxpr) as a key states it: its program (`hooked_program`) and its
+    constants' types; one no process states alike (a value of no portable key) refuses (`TypeError`), its
+    lowering kept by none."""
+    program, portable = hooked_program(closed.jaxpr)
+    if not portable:
+        raise TypeError("a block's index map holds a value no process states")
+    return json.dumps([program, _typed([*map(jax.typeof, closed.consts)])])
 
 
 def _devices(values) -> tuple:
