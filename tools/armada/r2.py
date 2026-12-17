@@ -640,27 +640,29 @@ class FileStore:
                 raise FileExistsError(marker)
         return True
 
-    def written(self, key: str, body: bytes, headers: Mapping[str, str]) -> None:
-        """`body` written at `key`, on `headers`' condition (If-Match: an ETag; If-None-Match: *): `Conflict`
-        where it does not hold or another write took the version it would make."""
+    def written(self, key: str, body: bytes, headers: Mapping[str, str]) -> int:
+        """`body` written at `key`, on `headers`' condition (If-Match: an ETag; If-None-Match: *): the version
+        it made (`linked`), which a caller reading its write back checks, or, for an empty body where the key
+        holds none, the version it found; `Conflict` where the condition does not hold or another write took
+        the version it would make."""
         given = {name.lower(): value for name, value in headers.items()}
         if "if-match" in given:
             after = int(given["if-match"].strip('"'))
             version,_,size=self.current(key)
             if not size or version != after or not self.linked(key,after+1,body):
                 raise Conflict(f"{key}: not at version {after}")
-            return
+            return after + 1
         if given.get("if-none-match") == "*":
             version,_,size=self.current(key)
             if size or not self.linked(key,version+1,body):
                 raise Conflict(f"{key}: written already")
-            return
+            return version + 1
         for _ in range(TRIES):
             version,_,size=self.current(key)
             if not body and not size:
-                return
+                return version
             if self.linked(key,version+1,body):
-                return
+                return version + 1
         raise Unavailable(f"{key}: every version it reached was taken")
 
     def listed(self, prefix: str) -> list[str]:

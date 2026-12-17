@@ -9,7 +9,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew.batch import document_firsts
+from dew.layout import document_firsts
 
 from .scatter import gather_positions
 from .sharding import rows_put

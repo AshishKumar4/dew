@@ -35,11 +35,11 @@ from selective_support import mamba_selective_side, selective_draw, selective_xl
 from test_recurrence_chunk import ROUTES, against_the_portable_math, on_route
 from upstream_support import upstream_arm
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, recurrence_algebra, recurrence_selective, targets
 from dew.nn.kernels.chunked_launch import Forked
-from dew.nn.kernels.templates import base, bundles, mosaic_sm90, report
+from dew.nn.kernels.templates import base, bundles, mosaic_sm90, refusals
 from dew.nn.kernels.templates.recurrence import selective
 from dew.nn.mixers.mamba import Mamba, selective_scan as portable
 from dew.parity import MOST_SEEDS
@@ -819,7 +819,7 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
 def test_a_launchs_backward_kernel_carries_its_launch(split):
     """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`), pinned to its
     channel walk and to its split float2 forward: its backward kernel, which JAX traces on the pullback after
-    the launch's scope ended, carries the launch that traced its forward (`report.relaunched`), as every
+    the launch's scope ended, carries the launch that traced its forward (`launch_names.relaunched`), as every
     kernel of the launch does, the split forward's repair of flagged channels (`selective_repair`) beside its
     scan there, so a compile that finds it spilling refuses that launch and steps the backward's tokens down
     (row 3851). Each forward's kernels are its own: the split's scan, repair and backward, the walk's scan and
@@ -903,7 +903,7 @@ def test_a_decode_steps_scan_lowers_on_the_template(product, length, target):
     backward the channel walk's (`selective.walked_backward`) below a chunk, which its derivation prices
     below the blocked backward's 128-token block a channel, and the blocked one at a chunk's 32 tokens, past
     a thread's registers (`selective.walked_back_registers`); and every kernel carries the launch that traced
-    its forward (`report.relaunched`), so a compile that finds one spilling refuses that launch."""
+    its forward (`launch_names.relaunched`), so a compile that finds one spilling refuses that launch."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -944,8 +944,8 @@ def _call(length: int, states: int = 16, *, training: bool = False) -> base.Call
 
 
 def test_a_spill_steps_the_kernel_that_spilled():
-    """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): a backward kernel that
-    spilled gives the call another config, legal and not the one refused; a forward kernel's spill, whose
+    """`Selective.derived` past a compile's spill (`refusals.refuse`, a refusals scope): a backward kernel
+    that spilled gives the call another config, legal and not the one refused; a forward kernel's spill, whose
     registers no tile sets, leaves the call no config (rows 3851, 3861). Interpreted, the stepped config
     lowers to the default's programs, so its output and gradients on par from float64 are
     `test_the_template_is_as_exact_as_its_reference_interpreted[None]`'s check 1, the same programs on the
@@ -954,12 +954,12 @@ def test_a_spill_steps_the_kernel_that_spilled():
     target = generation.gpu_target('sm90')
     with generation.assumed(target):
         derived = selective.SELECTIVE.derived(bound, target)
-        identity = report._identity(selective.SELECTIVE, bound, generation.gpu_target())
-        with report.refusals():
-            report.refuse([(identity, derived, {'selective_scan_backward'})])
+        identity = refusals._identity(selective.SELECTIVE, bound, generation.gpu_target())
+        with refusals.scope():
+            refusals.refuse([(identity, derived, {'selective_scan_backward'})])
             stepped = selective.SELECTIVE.derived(bound, target)
-        with report.refusals():
-            report.refuse([(identity, derived, {'selective_scan'})])
+        with refusals.scope():
+            refusals.refuse([(identity, derived, {'selective_scan'})])
             assert selective.SELECTIVE.derived(bound, target) is None
         assert stepped is not None and stepped != derived
         assert selective.SELECTIVE.legal(bound, stepped, target)
@@ -1080,7 +1080,7 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls, mosaic_launch
-    from dew.nn.kernels.templates import assembled, resources
+    from dew.nn.kernels.templates import kernel_names, resources
 
     length, states = 2048, 16
     operands = (jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16),) * 2 + (
@@ -1099,7 +1099,7 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
 
     lowered = lowered_for(dispatched, operands, 'sm90')
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
-    named = {assembled.launch_name(call.name, call.launch): call for call in calls}
+    named = {kernel_names.launch_name(call.name, call.launch): call for call in calls}
     (stated,) = {mosaic_launch(call.ir).scratch for name, call in named.items()
                  if name.startswith('selective_scan__') or name == 'selective_scan'}
     dtypes = (jnp.bfloat16,) * 2

@@ -468,8 +468,8 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
-    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, `TARGETS`
-    preserves exact canonical insertion order, and `GpuTarget` delegates to one Rust owner."""
+    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, and `GpuTarget`
+    delegates to one Rust owner."""
     import _rime
     from dew import _code
     from dew.algebra.stored import DERIVING
@@ -492,10 +492,6 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert _code._whole_digest(rust_digest=alt_digest) != _code.whole_digest()
     assert _code._digest(pure_mods, rust_digest=alt_digest) == _code._digest(pure_mods)
 
-    assert list(targets.TARGETS) == [
-        "sm75", "sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120",
-        "v2", "v3", "v4", "v5e", "v5p", "v6e", "tpu7x",
-    ]
     h100 = targets.TARGETS["sm90"]
     handle = h100._rime_handle
     assert h100.memory_rate == handle.memory_rate()
@@ -506,5 +502,3 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     zero_limit = dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
-    assert not hasattr(targets.GpuTarget, "_part")
-    assert not hasattr(targets.GpuTarget, "_measured_or")

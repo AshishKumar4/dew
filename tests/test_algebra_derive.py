@@ -10,9 +10,10 @@ import pytest
 from algebra_support import shaped, walked
 from reference_error import assert_as_exact, assert_within_roundings
 
-from dew.algebra import SATURATION, derive, walks
+from dew.algebra import SATURATION, derive, records, walks
 from dew.algebra.forms import Derived
 from dew.nn import precision
+from dew.nn.kernels.templates import refusals
 
 QUERIES, KEYS, WIDTH, TILE = 16, 96, 32, 32
 
@@ -118,13 +119,12 @@ def row_scaled_attention(q, k, v, rows, keys):
 def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_function():
     """A linear rewrite inside the derived attention walk fires and
     holds check 1 against the written whole-operand function (docs/design/algebra.md §6.9)."""
-    from dew.nn.kernels.templates import report
 
     derived = walks.derive(declared(row_scaled_attention), accurate=False, saturation=SATURATION)
     q, k, v = draw(0)
-    with report.refusals():
+    with refusals.scope():
         jax.make_jaxpr(walked_whole(derived))(q, k, v)
-        fired = [made.fired for made in report.rewrites()]
+        fired = [made.fired for made in records.rewrites()]
     assert any(counts.get("linear", 0) > 0 for counts in fired), fired
     assert_as_exact(jax.jit(walked_whole(derived)), jax.jit(whole(row_scaled_attention)), draw,
                     "row-scaled contraction rewritten", seeds=8)
@@ -397,7 +397,6 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
     import dataclasses
 
     from dew._cache import ALGEBRA
-    from dew.nn.kernels.templates import report
 
     def summed(values):
         return jnp.sum(jnp.exp(values), axis=0)
@@ -411,9 +410,9 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
         tile = {"values": jnp.asarray(np.random.default_rng(seed).standard_normal((4, 3)), jnp.float32)}
         with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked, oracle=oracle)):
             forms = exact or walks.derive(declaration, accurate=False, saturation=SATURATION)
-            before = dict(report.stored())
+            before = dict(records.stored())
             state = forms.step(forms.init(shaped(tile)), tile)
-            after = report.stored()
+            after = records.stored()
         events = {key for key in after if after[key] > before.get(key, 0)}
         return state, events
 

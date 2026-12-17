@@ -882,7 +882,9 @@ def test_a_prefix_read_pass_after_pass_is_continued_from_one_run_of_its_passes()
     (`take(100).repeat()`), then whole: what the compile holds of the first phase's places, to continue the
     second from, takes no more memory over ten million records than over ten thousand, one run of passes
     for them all (row 15589: a place apiece, ten million of them, built and sorted where the compile staged
-    the second phase)."""
+    the second phase). Both measured past a process's first compile, which reads once what every later one
+    reuses (`dew.data.plan._locked`, 1.8 MB of distributions' metadata), so a run of this test alone compares
+    what the steps take (row 17159: the larger count's compile came first, and held that read)."""
     rows = Memory(Indexed(1, 1000))
 
     def held(steps: int) -> int:
@@ -895,6 +897,7 @@ def test_a_prefix_read_pass_after_pass_is_continued_from_one_run_of_its_passes()
         finally:
             tracemalloc.stop()
 
+    held(1_000)
     assert held(1_000_000) < held(1_000) + 2**20
 
 
@@ -1063,7 +1066,8 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, sh
     their ends, no restart's shift. Saved after any step, a read resumes there exactly, the phase of each
     step its own, and saved again once restored, before a read, it is the same place (not that of the
     batch start a resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`)
-    reads the phase the run stands in again from its start, at the ramp's own steps. A run whose first
+    reads the phase the run stands in again from its start, at the ramp's own steps, the phases after it
+    continuing past what it read after the restart; at a phase's end, it stands in the next. A run whose first
     phase ends before a saved position refuses it, and restarts there in its second phase; a ramp over
     phases of other batches is refused. An epoch of the first phase's corpus takes the ramp's steps: eight
     records two a step, then four a step (the review of 415455000f, F7: it took the phases' batch's)."""
@@ -1093,8 +1097,14 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, sh
                                                                  for rows, phase in expected[steps:]]
         reread = [row for rows, phase in again if phase == finished for row in rows]
         assert reread == [row for rows, phase in expected if phase == finished for row in rows][:len(reread)]
+        # The phases after it continue past the rows it read after the restart, not past those it read
+        # before (row 17112): the corpus's rows, numbered in its order, as many back; at its end, as they
+        # were.
+        before = [row for rows, phase in expected[:steps] if phase == finished for row in rows]
+        moved = len(before) if reread else 0
         assert ([step for step in again if step[1] != finished]
-                == [step for step in expected[steps:] if step[1] != finished])
+                == [([row - moved for row in rows], phase) for rows, phase in expected[steps:]
+                    if phase != finished])
     if shortened is not None:
         # Its first phase a step shorter: the position after that phase's last step stands past its end.
         shorter = ramped_phases(case, until - 1).train
@@ -1218,8 +1228,8 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
             super().set_state(state)
 
     def readers(share):
-        return Observed([(lambda _: data.phases[0].train(share), 16),
-                         (lambda _: data.phases[1].train(share), None)], READ.stop_seconds,
+        return Observed([(lambda *_: data.phases[0].train(share), 16),
+                         (lambda *_: data.phases[1].train(share), None)], READ.stop_seconds,
                         batches=(8, 8), steps=(2, None))
 
     run("resumed").fit(dataclasses.replace(data, train=readers), steps=4, checkpoint_every=None,

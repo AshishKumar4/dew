@@ -10,7 +10,8 @@ from flax import linen as nn
 from flax.core import unfreeze
 from model_support import decoder
 
-from dew.batch import TEXT_KEY, coordinates, freeze
+from dew.batch import TEXT_KEY, freeze
+from dew.layout import coordinates
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Step

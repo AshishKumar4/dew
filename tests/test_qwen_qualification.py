@@ -16,8 +16,8 @@ import pytest
 from model_support import attending, stepped_outputs
 from reference_error import as_given
 
-from dew.batch import coordinates, flat_field, prefix_sum, real_slots, token_positions
 from dew.interop import Pretrained
+from dew.layout import coordinates, flat_field, prefix_sum, real_slots, token_positions
 from dew.objectives.lm import LMObjective
 from dew.training import TrainerAdvanced
 

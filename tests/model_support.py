@@ -213,7 +213,7 @@ def decode_logits(model, params, prompt, rest, steps=None, *, prefilled: bool = 
 def two_documents(rng: np.random.Generator, rows: int, length: int):
     """The `Coordinates` of `rows` packed rows of `length` tokens: two documents a row, the second
     starting at a column `rng` draws for each row, and the last row's final three slots padding."""
-    from dew.batch import coordinates
+    from dew.layout import coordinates
 
     segments = np.ones((rows, length), np.int32)
     positions = np.zeros((rows, length), np.int32)
@@ -366,6 +366,16 @@ def decoder(kind: str = "attention") -> CausalTransformer:
     return CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2,
                              head_dim=8, mlp_features=32, max_seq_len=12,
                              dtype="float32", mixer=mixer)
+
+
+def assert_leaves_equal(read, want, where: str = "") -> None:
+    """`read` holds `want`'s leaves at their paths, each equal to its own: a run's tree read back as a step,
+    a resume or a saved run hands it."""
+    got, wanted = (dict(jax.tree_util.tree_leaves_with_path(tree)) for tree in (read, want))
+    assert got.keys() == wanted.keys(), (where, sorted(map(jax.tree_util.keystr, got.keys() ^ wanted.keys())))
+    for path, leaf in wanted.items():
+        np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
+                                      err_msg=f"{where} {jax.tree_util.keystr(path)}")
 
 
 def initialized(model: nn.Module, *args, key: int = 0, **fields) -> dict:

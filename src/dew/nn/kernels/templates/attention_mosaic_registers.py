@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.attention_mosaic_trig import (
     has_rewritable_trig,
     has_trig,
     prologue_out_widths,
+    prologue_rows,
     rewrite_trig as rewrite_trig_program,
 )
 from dew.nn.programs import branches, called, equations, flattened
@@ -369,9 +370,10 @@ class ForwardRegisters:
         in_kernel_prescale = self.prescaled or (tiles.natural_form and self.rewalk_prescaled)
         if self.prologue is not None:
             hook, kinds, dtypes, widths, query_trig = self.prologue
-            rewrite = (tiles.block_q, width, prologue_out_widths(kinds, widths)) in query_trig
-            before = prologue_registers(family, tiles.block_q, width, self.dtype, hook, kinds, dtypes,
-                                        widths, rewrite_trig=rewrite)
+            rows = prologue_rows(family, tiles.block_q)
+            rewrite = (rows, width, prologue_out_widths(kinds, widths)) in query_trig
+            before = prologue_registers(family, rows, width, self.dtype, hook, kinds, dtypes, widths,
+                                        rewrite_trig=rewrite)
         elif (in_kernel_prescale and powered_in_kernel(family, self.dtype, parts=self.parts)
               and query_swizzle(family) is None):
             before = resources.live_registers(family, [], [(tiles.block_q, width, self.dtype)])
@@ -579,14 +581,15 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     whose steps read their tiles' ids (`_ids_registers`) beside the ids their walk holds."""
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
-        # A part's slice of the walked tile a step (`attention_mosaic_scores.PART`), a call of documents' ids
-        # its columns' beside the resident rows' (`_ids_registers`); a walk staging its lefts reads its turn
-        # whole (`attention_mosaic_dkv._placed_step`), its step's scores, their cotangents, weights and pulled
-        # cotangents at once, no part's statistics carried apart: a width-128 softcapped call's 128-query
-        # step spilled 3 KB at 168 registers, which a part's count put at 56, a width-256 call's 64-query
-        # step held 158 unspilled.
-        staged = placed.walked(family).staged_lefts and not dq
-        part, held = (block_q, block_k) if staged else (16, block_q if dq else block_k)
+        # A part's slice of the walked tile a step (`placed.PART` of a dQ walk's keys, `step_part` of a dK/dV
+        # walk's queries), a call of documents' ids its columns' beside the resident rows' (`_ids_registers`);
+        # a walk staging its lefts reads its turn whole (`attention_mosaic_dkv._placed_step`), its step's
+        # scores, their cotangents, weights and pulled cotangents at once, no part's statistics carried apart:
+        # a width-128 softcapped call's 128-query step spilled 3 KB at 168 registers, which a part's count put
+        # at 56, a width-256 call's 64-query step held 158 unspilled.
+        walked = placed.walked(family)
+        staged = walked.staged_lefts and not dq
+        part, held = (placed.PART, block_q) if dq else (walked.step_part(block_q), block_k)
         carried = [(held, 1, jnp.float32)] * 8 if dq else [] if staged else [(held, part, jnp.float32)] * 2
         if config.fused and family.pairs_product and not dq:
             # A fused pair's score cotangents read for its exchange, each CTA's half of the step's queries
@@ -607,6 +610,9 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         keyed = any(kind is Kind.KEY for kind, _ in params)
         hook_tiles += ([(held, block_k, jnp.float32)] * 3 if dq and params else
                        [(held, block_q, jnp.float32)] * 2 if not dq and keyed else [])
+        # A dK/dV step's tile's or band's gradient, a part's, formed beside its parameter's and stored
+        # (`attention_mosaic_dkv._placed_step`'s `store_tiles`).
+        hook_tiles += [] if dq else [(part, held, jnp.float32) for kind, _ in params if kind in TILED]
         return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hook_tiles)
                 + ided + vectors)
     logits = (block_q, block_k, jnp.float32)
@@ -695,8 +701,13 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
 
 
 def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
-                            target: targets.GpuTarget | None) -> int:
-    family = bundle_of(tiles, spec.dtype, target=target)
+                            target: targets.GpuTarget | None, family: mosaic.Family | None = None) -> int:
+    if family is None:
+        family = bundle_of(tiles, spec.dtype, target=target)
+        if tiles.outputs and not dq:
+            # A launch apart by output, its passes' most (`placed.launch_walks`).
+            return max(_backward_registers_for(spec, tiles, dq, target, each)
+                       for each in placed.launch_walks(family, apart=True))
     width, value_width = (_width(each, family, spec.dtype) for each in (spec.width, spec.value_width))
     return backward_registers(family, tiles, width, value_width, spec.dtype, accurate=spec.accurate,
                               dq=dq, split=split_queries(family) and not spec.queries_first,
@@ -707,8 +718,8 @@ def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq:
 
 @functools.lru_cache(maxsize=4096)
 def _backward_registers_cached(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
-                               generation_name: str) -> int:
-    return _backward_registers_for(spec, tiles, dq, targets.TARGETS[generation_name])
+                               generation_name: str, family: mosaic.Family | None = None) -> int:
+    return _backward_registers_for(spec, tiles, dq, targets.TARGETS[generation_name], family)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -729,10 +740,12 @@ class BackwardRegisters:
     def __post_init__(self):
         object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
 
-    def at(self, tiles: BackwardTiles, *, dq: bool,
-           target: targets.GpuTarget | None = None) -> int:
+    def at(self, tiles: BackwardTiles, *, dq: bool, target: targets.GpuTarget | None = None,
+           family: mosaic.Family | None = None) -> int:
+        """A consumer's registers at `tiles`, on `family` where given (a pass of a launch apart by output's,
+        `placed.by_output`, which its tiles' family names not), else the family `tiles` names."""
         gen = generation.gpu_target().generation if target is None else target.generation
         if gen in targets.TARGETS:
-            return _backward_registers_cached(self, tiles, dq, gen)
-        return _backward_registers_for(self, tiles, dq, target)
+            return _backward_registers_cached(self, tiles, dq, gen, family)
+        return _backward_registers_for(self, tiles, dq, target, family)
 

@@ -9,6 +9,7 @@ import math
 import re
 import weakref
 from collections.abc import Callable, Mapping, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -308,8 +309,9 @@ class _Lanes:
     varying: set = dataclasses.field(default_factory=set)
     relative: dict = dataclasses.field(default_factory=dict)
     # The values runtime data decides, whether its lanes hold them alike or apart: an array operand's words,
-    # what a load, an atomic, a lane exchange or a warp's reduction returns (`_reads_data`), and what any op
-    # computes of one. Arithmetic on them is the kernel's own (`computes_data`); an index's is not.
+    # what a load, a lane exchange, a warp's reduction or inline PTX reading one returns (as `issued`
+    # dispatches them), and what any op computes of one. Arithmetic on them is the kernel's own
+    # (`computes_data`); an index's is not.
     data: set = dataclasses.field(default_factory=set)
     # Whether its addresses' term every lane holds alike is a whole number of sectors (Mosaic GPU's own
     # store into a view whose origin the count seeds, `atomic_store_work`); else, an inline body's, whose
@@ -330,8 +332,7 @@ class _Lanes:
         if op.results and (any(operand in self.varying for operand in op.operands) or _thread(op.name)
                            or any(operand in self.varying for operand in yielded)):
             self.varying.update(op.results)
-        if op.results and (_reads_data(op)
-                           or any(operand in self.data for operand in (*op.operands, *yielded))):
+        if op.results and any(operand in self.data for operand in (*op.operands, *yielded)):
             self.data.update(op.results)
         return work
 
@@ -530,8 +531,13 @@ class _Lanes:
             distinct = (float(np.unique(np.stack(known)[:, active], axis=1).shape[1])
                         if active.any() and len(known) == len(places) else moving)
             moved = _bytes(value) * distinct
+            if not stores:
+                # What memory holds: runtime data.
+                self.data.update(op.results)
             return Work(shared_bytes=moved) if _shared(address.type) else Work(device_bytes=moved)
         if name.startswith(("nvvm.shfl.sync", "nvvm.redux.sync")):
+            # What another lane held, a warp's reduction of its lanes': runtime data.
+            self.data.update(op.results)
             return Work(shuffles=issued)
         if name in _FREE or name.startswith(_FREE_PREFIXES):
             return Work()
@@ -547,7 +553,11 @@ class _Lanes:
                 value = op.operands[at - outputs]
                 return self.read(value), self.bounds(value), self.offsets(value)
 
-            return _assembly(ir.StringAttr(op.attributes["asm_string"]).value, active, operand, self.aligned)
+            assembled = _assembly(ir.StringAttr(op.attributes["asm_string"]).value, active, operand,
+                                  self.aligned)
+            if assembled.reads:
+                self.data.update(op.results)
+            return assembled.work
         if name == "nvvm.cp.async.shared.global":
             # Each active lane's copy of `size` bytes from device into shared memory.
             copied = ir.IntegerAttr(op.attributes["size"]).value * moving
@@ -597,7 +607,20 @@ _PTX_INTEGER = ("lop3.", "shf.", "prmt.", "and.", "or.", "xor.", "not.", "shl.",
 _PTX_MULTIPLY = ("mul.", "mad.")
 
 
-def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = False) -> Work:
+class Assembled(NamedTuple):
+    """Inline PTX's work (`_assembly`), and whether an instruction of it returns runtime data (`_PTX_READS`),
+    which its block's outputs then hold (`_Lanes.data`)."""
+
+    work: Work
+    reads: bool
+
+
+_PTX_READS = ("ld.", "atom.", "shfl.", "redux.")
+"""PTX instructions returning runtime data: a load's word, an atomic's old one, another lane's, a warp's
+reduction."""
+
+
+def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = False) -> Assembled:
     """Inline PTX's work, an instruction at a time: float arithmetic on the fp32 lanes (a packed pair's, `x2`,
     two an instruction), special functions on their units, integer arithmetic and bit manipulation on the
     integer units (a multiply on the FMA pipe; a compare's setp and a select's selp each an issue, ISETP and
@@ -609,8 +632,9 @@ def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = 
     (`@p`, `@!p`) runs on the `active` lanes that may take its guard: an operand's (`$N`, `operand`), or a
     predicate the block sets itself from operands and immediates whose lanes are known (`setp`, and-ed or
     or-ed with another predicate: an elected lane's, a last arriver's among it); a memory instruction whose
-    guard's lanes are unknown is refused. Raises `Uncounted` for any other instruction."""
-    work = Work()
+    guard's lanes are unknown is refused; beside it, whether an instruction it runs returns runtime data
+    (`Assembled.reads`). Raises `Uncounted` for any other instruction."""
+    work, reads = Work(), False
     predicates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     unknown = (np.ones(LANES, dtype=bool), np.zeros(LANES, dtype=bool))
 
@@ -697,6 +721,7 @@ def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = 
             continue
         if not words or words[0].startswith(".") or words[0].startswith(_PTX_FREE):
             continue
+        reads = reads or words[0].startswith(_PTX_READS)
         if guard is not None and words[0].startswith(("ld.", "st.", "atom.", "red.", "cp.async.")):
             raise Uncounted(f"a memory instruction under a guard of unknown lanes ({guard}): {words[0]}")
         if words[0].startswith(("atom.", "red.")) and ".global" in words[0]:
@@ -704,7 +729,7 @@ def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = 
             work = work + _reduced(words[0], places_of(address), running, issued, aligned)
             continue
         work = work + _instruction(words, issued, moving)
-    return work + closed(adding)
+    return Assembled(work + closed(adding), reads)
 
 
 def _statements(text: str) -> list[str]:
@@ -1011,23 +1036,6 @@ def _spins_at_barrier(op) -> bool:
                 if held.name.startswith("nvvm.mbarrier") or "mbarrier." in asm:
                     return True
     return False
-
-
-_DATA_SOURCES = ("memref.load", "vector.load", "llvm.load", "memref.atomic_rmw", "llvm.atomicrmw",
-                 "nvvm.shfl.sync", "nvvm.redux.sync")
-"""Ops whose results are runtime data whatever their operands: what memory holds, an atomic's old word, what
-another lane held, a warp's reduction."""
-
-_PTX_DATA = re.compile(r"\b(ld|atom|shfl|redux)\.")
-"""Inline PTX instructions whose results are runtime data alike: a load, an atomic, a lane exchange, a warp's
-reduction."""
-
-
-def _reads_data(op) -> bool:
-    """Whether `op` returns runtime data whatever its operands (`_DATA_SOURCES`, inline PTX's `_PTX_DATA`)."""
-    if op.name == "llvm.inline_asm":
-        return _PTX_DATA.search(ir.StringAttr(op.attributes["asm_string"]).value) is not None
-    return op.name.startswith(_DATA_SOURCES)
 
 
 def _yielded(op) -> list:

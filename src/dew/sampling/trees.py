@@ -3,7 +3,7 @@
 A drafter proposes a tree of candidate tokens after the row's next token, the root: several children a node,
 each a guess at the token after its parent. The target verifies every node in one pass over its cache
 (`TreeBlock`): the root and the nodes laid at the row's next cache slots in tree order, each a document
-continuing its parent's (`dew.batch.Forks`), so each node reads the row's prefix and its own ancestors alone,
+continuing its parent's (`dew.layout.Forks`), so each node reads the row's prefix and its own ancestors alone,
 at the place its depth gives it, and its logits are the target's distribution after the path to it.
 """
 
@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import Coordinates, Forks, coordinates
+from dew.layout import Coordinates, Forks, coordinates
 
 
 @dataclasses.dataclass(frozen=True)
@@ -77,7 +77,7 @@ class TreeShape:
 class TreeBlock(NamedTuple):
     """A verify block of a tree (`TreeShape`) as the target reads it: the root and the draft nodes fed in tree
     order from each row's next cache slot `cursor` `[rows]` (its real tokens), the root at coordinate `base`
-    `[rows]`. Each fed token is a document of its own continuing its parent's (`dew.batch.Forks`), the root's
+    `[rows]`. Each fed token is a document of its own continuing its parent's (`dew.layout.Forks`), the root's
     continuing the row's cache, so each reads the row's prefix and its own ancestors alone, at the place its
     depth gives it (`coordinates`)."""
 

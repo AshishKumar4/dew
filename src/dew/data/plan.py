@@ -27,12 +27,11 @@ from dew._position import PER_SHARE, PlanChanged, unplaced
 from dew._records import (
     ADDED,
     JSON,
+    MOVED_PATHS,
     earlier_described_fields,
-    earlier_spelling,
+    earlier_written,
     json_value,
     listed,
-    moved_paths,
-    moved_spelling,
     record,
 )
 from dew._stated import Unestablished, stated
@@ -142,13 +141,13 @@ def _dtype_class(named: str) -> dict[str, JSON] | None:
 
 
 def _earlier_fields(value: JSON) -> JSON:
-    return earlier_described_fields(moved_paths(value), scalar_class=("jax.numpy.", _dtype_class))
+    return earlier_described_fields(value, scalar_class=("jax.numpy.", _dtype_class), spelled=MOVED_PATHS.get)
 
 
 def _read_saved(saved: Mapping[str, object],
                 earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
-    (`moved_paths`, row 5996), their descriptions without the fields their classes lost since
+    (`MOVED_PATHS`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
     read = record(_earlier_fields(json_value(saved, "saved data plan")), "saved data plan")
@@ -211,9 +210,11 @@ def _differing(saved: dict[str, JSON] | list[JSON] | str | int | float | bool | 
 
 
 def _canonical(value: JSON | Mapping[str, object]) -> bytes:
-    return json.dumps(
-        json_value(value, "data plan"), sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode()
+    return _written(json_value(value, "data plan")).encode()
+
+
+def _written(value: JSON) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 class Digest(Protocol):
@@ -234,7 +235,7 @@ def array_digest(dtype: np.dtype, shape: Sequence[int]) -> Digest:
 
 def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
     """Hash order metadata, including an array's shape and dtype; a moved class by the path an earlier Dew
-    wrote (`dew._records.earlier_spelling`), so a digest a position saved before it moved is this one."""
+    wrote (`dew._records.earlier_written`), so a digest a position saved before it moved is this one."""
     if isinstance(value, np.ndarray):
         digest = array_digest(value.dtype, value.shape)
         if value.dtype.hasobject:
@@ -242,7 +243,7 @@ def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
         else:
             digest.update(np.ascontiguousarray(value).tobytes())
         return digest.hexdigest()
-    return hashlib.sha256(earlier_spelling(_canonical(value).decode()).encode()).hexdigest()
+    return hashlib.sha256(earlier_written(json_value(value, "data plan"), _written).encode()).hexdigest()
 
 
 def identified(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> bool:
@@ -1121,18 +1122,22 @@ def saved_identity(identity: str) -> str:
     """A plan's identity (`Plan.identity`) a position saved, as this Dew states it: one of 14 held its
     format's version among its parts, which no version this Dew reads tells rows apart by, so it is read
     without it; any other as saved (a phases' position's finished phases, `dew.data.dataset.StepPhases`);
-    a class an earlier Dew kept elsewhere by the path it has now (`moved_spelling`), its parts' digests
-    hashing the path it had (`fingerprint`)."""
-    moved = moved_spelling(identity)
-    order, separator, parts = moved.rpartition(" under plan ")
+    a class an earlier Dew kept elsewhere, where its order's descriptions name it, by the path it has now
+    (`dew._records.earlier_described_fields`), its parts' digests hashing the path it had (`fingerprint`)."""
+    order, separator, parts = identity.rpartition(" under plan ")
     try:
         held = json.loads(parts) if separator else None
     except json.JSONDecodeError:
-        return moved
-    if not isinstance(held, dict) or "version" not in held:
-        return moved
-    del held["version"]
-    return f"{order}{separator}{json.dumps(held, sort_keys=True)}"
+        return identity
+    if not isinstance(held, dict):
+        return identity
+    stages = json.loads(order)
+    if (moved := earlier_described_fields(stages, spelled=MOVED_PATHS.get)) != stages:
+        order = json.dumps(moved, sort_keys=True)
+    if "version" in held:
+        del held["version"]
+        parts = json.dumps(held, sort_keys=True)
+    return f"{order}{separator}{parts}"
 
 
 def read_by(version: int) -> int:
@@ -1156,6 +1161,38 @@ def streams_parquet(source: JSON) -> bool:
             return source.get("store") == "parquet" or any(map(streams_parquet, source.values()))
         case _:
             return False
+
+
+WINDOWS = "pass-remainder"
+"""How a window shuffle a read draws by index over an order that ends windows each pass
+(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder. Taken only
+where the window does not divide the order, which Grain's window shuffle draws alike."""
+
+LOWERED = ("windows", "completion")
+"""The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
+shuffle by index windows each pass (`WINDOWS`), and how a reorder holds the counts of its examples where it
+holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A reader names them in the
+positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
+
+
+def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
+    """Refuse a saved plan whose rules a read's lowering takes (`LOWERED`) are not those this read's lowered
+    datasets took (`noted`), naming each: its rows come next otherwise."""
+    held = record(saved.get("rules", {}), "saved data plan rules")
+    differ = [name for name in LOWERED if held.get(name) != noted.get(name)]
+    if differ:
+        read = "; ".join(f"{name} {held.get(name)!r} where this read takes {noted.get(name)!r}"
+                         for name in differ)
+        raise PlanChanged(tuple(f"rules.{name}" for name in differ),
+                          f"the saved data position read by other rules ({read}), which decide other rows "
+                          f"next (docs/design/data.md, the rules): {_RESUMED}")
+
+
+def lowered(plan: Mapping[str, object], noted: Mapping[str, str]) -> Mapping[str, object]:
+    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`)."""
+    if not noted:
+        return plan
+    return {**plan, "rules": {**record(plan.get("rules", {}), "data plan rules"), **noted}}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1308,7 +1345,7 @@ class Plan:
 
     def _compared(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
         """`check` of all but the version and the rules, the changed environment and members returned; the
-        saved plan's classes by the paths they have now (`moved_paths`, row 5996)."""
+        saved plan's classes by the paths they have now (`MOVED_PATHS`, row 5996)."""
         raw_saved = saved
         saved = _read_saved(saved, self.earlier)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":
@@ -1351,8 +1388,8 @@ class Plan:
             pools = record(topology.get("pools", {}), "data plan pools")
             saved_pools = record(saved_topology.get("pools", {}), "saved data plan pools")
             compared = set(pools) & set(saved_pools) if edited is not None else set(pools) | set(saved_pools)
-            # Where a balance dealt its batches (`balance`) binds a position inside a batch alone, which a
-            # ramp restoring one compares (`dew.data.ramp.RampedStream`): a batch's end resumes over any.
+            # The shares and row shards an earlier Dew's balance dealt over (`balance`), which binds no
+            # position: every one a run saves ends a step its balance dealt, its rows one set over any.
             apart = ("pools", "balance")
             if ({name: value for name, value in topology.items() if name not in apart}
                     != {name: value for name, value in saved_topology.items() if name not in apart}
@@ -1438,8 +1475,9 @@ class Plan:
     def _rules_alike(self, saved: Mapping[str, object]) -> None:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
-        compares itself (`dew.data.readers._PerShare.set_state`), is not compared here."""
-        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain"})
+        compares itself (`dew.data.readers._PerShare.set_state`), and those a reader's lowering takes
+        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here."""
+        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", *LOWERED})
                   if saved.get(name) != self.rules.get(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).

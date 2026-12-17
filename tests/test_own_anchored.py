@@ -8,6 +8,7 @@ memory is far off that math's at the bound.)"""
 
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -116,13 +117,19 @@ its forward's own pairs as anchored products (`anchored.anchoring`), its backwar
 
 EXACT_PAIRS = dataclasses.replace(UNBOUND_QUERIES, decay_bound=None)
 """The same hooks with no bound declared: the template's own pairs each their own decay, forward and back
-(`anchored.anchoring`), the reference the bounded call's gradients are held to."""
+(`anchored.anchoring`), the reference the bounded call's gradients are held to; the portable math's
+(`_portable`) where it takes them."""
 
 
 CANCELLING_HEADS = 2
 """The cancelling draws' value heads: a head's query channel is the element the two-part loss drops, every
 head's the same arithmetic, so two hold it on each draw (the stability suite's 16 a gradient's, whose heads'
 own parameters need them, took a draw 140 s interpreted, train-20261205T071055Z's tasks)."""
+
+CANCELLING_SHAPE = {'rows': 1, 'length': 38}
+"""The cancelling draws' rows and tokens: their loss lies in the first chunk's third token, every other
+token's score cotangents zero, so one row's one ragged chunk holds it (the suite's two rows of 70 tokens,
+two chunks each, walked the interpreted launches over four times the programs)."""
 
 
 def _cancelling(seed):
@@ -132,7 +139,8 @@ def _cancelling(seed):
     `(a, 2^-9 b, 2^-20 m)` and `(a, 2^-9 b, 0)`, and a unit cotangent on the third token's three value
     columns: its score cotangents `a + 2^-9 b + 2^-20 m` and `a + 2^-9 b`, its query's first channel
     `scale 2^-20 m` a value head (`CANCELLING_HEADS`)."""
-    (operands,) = stressed(UNBOUND_QUERIES, 'the decay bound', 0, value_heads=CANCELLING_HEADS)
+    (operands,) = stressed(UNBOUND_QUERIES, 'the decay bound', 0, value_heads=CANCELLING_HEADS,
+                           shape=CANCELLING_SHAPE)
     out, final = cotangents(operands, 0)
     operands = dataclasses.replace(operands, starts=None)
     a, b, m = (1.0 + np.random.default_rng([13497, seed]).integers(0, 128, 3) / 128.0)
@@ -148,10 +156,35 @@ def _cancelling(seed):
     return operands, (cotangent, jnp.zeros_like(final))
 
 
-def _through(hooks):
-    """The template's output, final memory and gradients for `hooks` (`chunk_on('mosaic_gpu')`), compiled
-    once for every draw (its interpreted kernels traced again a draw took the task past 15 minutes)."""
-    return jax.jit(with_gradients(lambda given: chunk_on('mosaic_gpu', hooks, given)))
+_bounded, _exact = (jax.jit(with_gradients(functools.partial(chunk_on, 'mosaic_gpu', hooks)))
+                    for hooks in (UNBOUND_QUERIES, EXACT_PAIRS))
+"""The template's output, final memory and gradients under Kimi's bound (its forward's own pairs anchored)
+and with its pairs each their own decay, each compiled once for every draw (its interpreted kernels traced
+again a draw took the task past 15 minutes)."""
+
+_portable = jax.jit(with_gradients(lambda given: chunk_on('xla', EXACT_PAIRS, given)))
+"""The portable math's (`chunk_on('xla')`): it reaches the query's gradient through the memory, whose
+corrected values' difference `v0 - (v0 + v1)` cancels exactly, so on the cancelling draws it equals float64
+where any sum of the score cotangents in fp32 keeps `2^-20 m` to the ulp of `a` (`_scored`)."""
+
+
+@jax.jit
+def _scored(operands, cotangents):
+    """The portable math's output, final memory and gradients (`_portable`), its query's gradient summed as a
+    chunked backward sums it (fla's chunked dq, the template's): the score cotangents `dS_j = do . u_j` in
+    fp32 against the corrected values the cancelling draws write (`_cancelling`: `u0 = v0`, `u1 = v0 + v1`,
+    keys `e0` and `-e0` written whole, no decay or memory), each key head's summed over its value heads, then
+    `dq = scale sum_j dS_j k_j` over the tokens past each write. A reference of the template's arithmetic
+    that shares none of its backward (`key_backward.gradients`, `own_pairs.key_pairs_own`)."""
+    found, grads = _portable(operands, cotangents)
+    value, key = operands.value.astype(jnp.float32), operands.key.astype(jnp.float32)
+    corrected = jnp.stack([value[:, 0], value[:, 0] + value[:, 1]], axis=1)
+    scores = jnp.einsum('bshd,bjhd->bshj', cotangents[0].astype(jnp.float32), corrected)
+    rows, tokens, heads = scores.shape[0], scores.shape[1], key.shape[2]
+    scores = scores.reshape(rows, tokens, heads, -1, 2).sum(axis=3)
+    scores = jnp.where(jnp.arange(tokens)[:, None, None] >= jnp.arange(2), scores, 0.0)
+    query = UNBOUND_QUERIES.scale * jnp.einsum('bskj,bjkd->bskd', scores, key[:, :2])
+    return found, dataclasses.replace(grads, query=query.astype(grads.query.dtype))
 
 
 _token_by_token = jax.jit(with_gradients(lambda given: token_by_token(UNBOUND_QUERIES, given)))
@@ -161,27 +194,26 @@ _token_by_token = jax.jit(with_gradients(lambda given: token_by_token(UNBOUND_QU
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_query_gradient_of_cancelling_score_cotangents_is_as_exact_as_the_exact_pairs():
     """The cancelling draws' gradients through the template under Kimi's bound (its forward's own pairs
-    anchored), interpreted, on par from float64 with its pairs each their own decay (check 1,
-    `EXACT_PAIRS`): a backward staging its score cotangents in two bf16 parts took both as `(a, 2^-9 b)` and
-    the query's gradient zero (a head review's P0 of 28c4e9f0f), which check 1 rejects
-    (`test_check_1_rejects_a_zeroed_query_gradient_of_the_cancelling_draws`)."""
-    assert_as_exact(_through(UNBOUND_QUERIES), _through(EXACT_PAIRS), _cancelling,
-                    "the cancelling draws' gradients under the bound", seeds=8, truth_fn=_token_by_token)
+    anchored), interpreted, on par from float64 with its pairs each their own decay (check 1, `EXACT_PAIRS`)
+    and with the portable math summing the score cotangents as the template does (`_scored`), which shares
+    none of the template's backward: a backward staging its score cotangents in two bf16 parts took both as
+    `(a, 2^-9 b)` and the query's gradient zero (a head review's P0 of 28c4e9f0f), which check 1 rejects on
+    either arm (`test_check_1_rejects_a_lost_query_gradient_of_the_cancelling_draws`)."""
+    assert_as_exact(_bounded, _exact, _cancelling, "the cancelling draws' gradients under the bound", seeds=8,
+                    truth_fn=_token_by_token, also={"the score cotangents summed in fp32": _scored})
 
 
-def test_check_1_rejects_a_zeroed_query_gradient_of_the_cancelling_draws():
-    """Check 1 over the cancelling draws rejects their query's gradient zeroed, a two-part backward's loss,
-    against the portable math's (`chunk_on('xla')`, every gradient its own and the query's zeroed): the
-    draws resolve the `scale 2^-20 m` element the loss would drop, so the template's check above holds
-    it."""
-    portable = jax.jit(with_gradients(lambda given: chunk_on('xla', EXACT_PAIRS, given)))
-
-    def zeroed(operands, cotangent):
-        found, grads = portable(operands, cotangent)
-        return found, dataclasses.replace(grads, query=jnp.zeros_like(grads.query))
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('kept', [0.0, 0.5])
+def test_check_1_rejects_a_lost_query_gradient_of_the_cancelling_draws(kept):
+    """Check 1 over the cancelling draws rejects the bounded template's query gradient zeroed or halved, as a
+    two-part backward's loss or a regression of the backward both template arms share leaves it, against
+    the portable math summing the score cotangents (`_scored`): the draws resolve the `scale 2^-20 m` element
+    such a loss drops, so the template's check above holds it."""
+    def lost(operands, cotangent):
+        found, grads = _bounded(operands, cotangent)
+        return found, dataclasses.replace(grads, query=grads.query * kept)
 
     with pytest.raises(AssertionError):
-        assert_as_exact(zeroed, portable, _cancelling, "a zeroed query gradient", seeds=8,
+        assert_as_exact(lost, _scored, _cancelling, "a lost query gradient", seeds=8,
                         truth_fn=_token_by_token)
-
-

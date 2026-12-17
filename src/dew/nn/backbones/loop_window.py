@@ -224,9 +224,11 @@ def _published(looped, length: int, cut, held, window) -> None:
     """The later passes' sows appended to the call's collections a pass at a time in pass order, as one scan
     of every pass appends them (`looping.PassStack.outside`): `held`'s rows (a row a later pass, a pass
     the held scan skipped zero) with the window's (`window`, a row a window step) at their passes' rows,
-    a window step before the first later pass dropped."""
+    a window step before the first later pass dropped; a pass past the window's last, which the count did
+    not reach, sows in place of no held report (`sows_appended`'s `ran`, row 17129)."""
     rows = cut - 1 + jnp.arange(looped.loop.backprop_steps)
     at = jnp.where(rows >= 0, rows, length)
+    ran = jnp.arange(length) <= rows[-1]
 
     def placed(base, own):
         if base is None:
@@ -244,7 +246,8 @@ def _published(looped, length: int, cut, held, window) -> None:
         for collection, tree in stitched.items():
             kept = out.get(collection, {})
             for index in range(length):
-                kept = sows_appended(kept, jax.tree.map(lambda leaf, index=index: leaf[index], tree))
+                row = jax.tree.map(lambda leaf, index=index: leaf[index], tree)
+                kept = sows_appended(kept, row, ran[index])
             out[collection] = kept
         return out
 

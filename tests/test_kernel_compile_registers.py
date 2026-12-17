@@ -14,7 +14,7 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
-from dew.nn.kernels.templates import assembled, report, sass
+from dew.nn.kernels.templates import assembled, kernel_names, launch_names, refusals, report, sass
 
 
 def _exchange_thunks(directory):
@@ -106,14 +106,14 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     for name, parts in (("probe", ("probe", None, None)), ("probe__l0123456789", ("probe", tag, None)),
                         ("probe__l0123456789__1", ("probe", tag, "1")), ("probe__1__l0123456789",
                                                                          ("probe__1", tag, None))):
-        assert assembled.kernel_of(name) == parts and assembled.launch_name(*parts) == name
+        assert kernel_names.kernel_of(name) == parts and kernel_names.launch_name(*parts) == name
 
     clean = assembled.Binary("attention_forward", tag, 64, 0, "triton", shared=16384, uses_tmem=False)
     binaries = [clean, dataclasses.replace(clean, registers=96, frame=24, index="1"),
                 dataclasses.replace(clean, kernel="attention_forward__1", registers=48, shared=8192),
                 dataclasses.replace(clean, kernel="tmem_triton", uses_tmem=True),
                 dataclasses.replace(clean, kernel="undecoded_triton", uses_tmem=None)]
-    seen = {assembled.launch_name(r.kernel, r.launch, r.index):
+    seen = {kernel_names.launch_name(r.kernel, r.launch, r.index):
             kc.inherited(dataclasses.asdict(r), {}, "sm80") for r in kc.reports({}, binaries)}
     assert len(seen) == len(binaries) and set(seen) == {binary.entry for binary in binaries}
     good, spill, distinct, tmem, unknown = [seen[binary.entry] for binary in binaries]
@@ -187,7 +187,7 @@ def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     assert kc._judged_alike(program, (certified,), Assembler("cuda13", "sm90")) is not None
     measured = moved = dataclasses.replace(original, spilled_in=(sass.CONSUMERS,))
     assert kc._judged_alike(program, (certified,), Assembler("cuda13", "sm90")) is None
-    assert report.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
+    assert refusals.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
 
 
 def _grouped_product() -> tuple:
@@ -351,7 +351,7 @@ def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
     nested = jax.jit(kc.triton_kernel(lambda row: row * 2, shape, "inner__l0123456789"))
     direct = kc.triton_kernel(lambda row: row + 1, shape, "outer__l0123456789")
     lowered = kc.lowered_for(lambda x: direct(nested(x)), (shape,), "sm90")
-    assert [assembled.kernel_of(call.name)[0] for call in kernel_calls(lowered)] == ["inner", "outer"]
+    assert [kernel_names.kernel_of(call.name)[0] for call in kernel_calls(lowered)] == ["inner", "outer"]
     assert [binary.kernel for binary in _cloned(lowered)] == ["outer", "inner"]
 
 
@@ -421,7 +421,8 @@ def _lowered_twice(*contexts) -> list[list[str]]:
     from dew.nn.kernels.templates import kept_lowerings
 
     launch, operands = _grouped_product()
-    previous = lowering_provider.set_provider(kept_lowerings.PallasLowerings(None, report.kernel_identity))
+    previous = lowering_provider.set_provider(
+        kept_lowerings.PallasLowerings(None, launch_names.kernel_identity))
     events = []
     try:
         for context, program in zip(contexts, (launch, lambda *values: launch(*values)), strict=True):
@@ -697,7 +698,7 @@ def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
-    certification's capture, a routes block and a weighing record its trace (`report.certifying`,
+    certification's capture, a routes block and a weighing record its trace (`refusals.certifying`,
     `compiling.kernels_read`, `tuning.seen`, `generation.routes`, `grouped_matmul.weighed`) under one route
     choice, then again on no
     certifying device, recording nothing, under another choosing an unrelated site's kernel, within the
@@ -715,8 +716,9 @@ def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first
 
     @contextlib.contextmanager
     def recorded():
-        with (generation.chosen(grouped_matmul="mosaic"), report.certifying(kc.compile_only_gpus("sm90")[0]),
-              compiling.kernels_read(), tuning.seen(), generation.routes(), grouped_matmul.weighed()):
+        with (generation.chosen(grouped_matmul="mosaic"),
+              refusals.certifying(kc.compile_only_gpus("sm90")[0]), compiling.kernels_read(), tuning.seen(),
+              generation.routes(), grouped_matmul.weighed()):
             yield
 
     @contextlib.contextmanager

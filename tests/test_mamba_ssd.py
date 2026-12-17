@@ -35,7 +35,7 @@ from test_recurrence_chunk import formed, on_route
 from tool_support import load
 from tuned import configs_by_kernel
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, mamba_ssd, tuning
 from dew.nn.kernels.lowered import kernel_calls

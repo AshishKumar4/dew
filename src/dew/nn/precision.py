@@ -159,10 +159,11 @@ def stochastic_bf16(x, noise):
     return jnp.where(jnp.isnan(x), x, rounded).astype(jnp.bfloat16)
 
 
-def at_least_fp32(*dtypes: DTypeLike | None) -> jnp.dtype:
+def at_least_fp32(dtype: DTypeLike | None, *more: DTypeLike | None) -> jnp.dtype:
     """The dtype arithmetic Dew keeps from rounding below float32 runs in:
     float32 for float32, every narrower float and a module's unset dtype
-    (None), and each of `dtypes` itself where it is wider, the widest of them.
+    (None), and `dtype` itself where it is wider; of several (`more`), the
+    widest of their floors.
     Norm statistics, softmaxes, rotary and time-embedding angles, the
     vocabulary head's product and loss reductions read it, so a bfloat16 model
     reduces in float32 and a float64 model computes in float64 throughout, not
@@ -170,8 +171,8 @@ def at_least_fp32(*dtypes: DTypeLike | None) -> jnp.dtype:
     gathered product's routes) in the widest of their floors. An 8-bit float,
     which promotes implicitly to nothing, reads float32 as every narrower
     float does, never promoted against another dtype."""
-    floors = (jnp.promote_types(dtype, jnp.float32) for dtype in dtypes
-              if dtype is not None and jnp.dtype(dtype).itemsize >= 4)
+    floors = (jnp.promote_types(each, jnp.float32) for each in (dtype, *more)
+              if each is not None and jnp.dtype(each).itemsize >= 4)
     return functools.reduce(jnp.promote_types, floors, jnp.dtype(jnp.float32))
 
 

@@ -16,7 +16,7 @@ import numpy as np
 from block_support import VOCAB, block_causal, model
 from model_support import attending
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation
 from dew.nn.mixers import AttentionMixer
