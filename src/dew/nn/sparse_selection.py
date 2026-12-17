@@ -335,10 +335,11 @@ def _top_k_tiled(keys, *, top_k: int) -> jax.Array:
         def tie(at, before):
             held = tiles.load(at)
             tied = held == threshold
-            # A tie's count of the row's ties before it (exact in fp32, a row's at most 2^24).
-            ahead = row.counted_before(tied) + row.full(width, before, jnp.float32)
+            # A tie's count of the row's ties before it, the tiles' before carried through the scan (exact in
+            # fp32, a row's at most 2^24), and the count past this tile.
+            ahead, past = row.counted_through(tied, before)
             tiles.store(at, jnp.where((held > threshold) | (tied & (ahead < room)), 1, 0).astype(jnp.int8))
-            return before + row.sum(jnp.where(tied, 1.0, 0.0))
+            return past
 
         jax.lax.fori_loop(0, count, tie, jnp.zeros((), jnp.float32))
 

@@ -146,13 +146,17 @@ class Row:
         return scan.counted(held, base, self.exchanged, decision, interpret=self.interpret)
 
     def counted_before(self, mask):
-        """Each position's count of `mask`'s positions before it, fp32: a warpgroup scan of their indicators
-        (`scan.linear_scan`, exclusive, every decay one) through the scan's own shared memory."""
+        """Each position's count of `mask`'s positions before it, fp32 (`counted_through`'s from none)."""
+        return self.counted_through(mask, jnp.zeros((), jnp.float32))[0]
+
+    def counted_through(self, mask, before):
+        """Each position's count of `mask`'s positions before it, from `before` (an fp32 scalar, a walk's
+        count of the tiles before this one), and the count past the block: a warpgroup scan of their
+        indicators (`scan.linear_scan`, exclusive, every decay one, `before` its carry) through the scan's
+        own shared memory, `(prefix, last)`."""
         indicators = jnp.where(mask, 1.0, 0.0).astype(jnp.float32)
-        states, _ = scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators,
-                                     jnp.zeros((), jnp.float32), self.held, exclusive=True,
-                                     interpret=self.interpret)
-        return states
+        return scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators, before, self.held,
+                                exclusive=True, interpret=self.interpret)
 
 
 def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
