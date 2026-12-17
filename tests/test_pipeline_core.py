@@ -555,3 +555,84 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
     earlier = codec.decode(spelled(options, b"dew.interop.source_options", b"dew.config.trainer"))
     assert isinstance(earlier, SourceOptions)
 
+
+def test_a_store_named_by_a_moved_classs_earlier_path_resumes_under_that_name():
+    """A store its user names with the text of a moved class's earlier path: a saved plan reads the name as
+    given, as it reads every string no record names a class by, so the run resumes where it stopped (row
+    17341: a saved plan read every string holding a moved class's earlier path as its path now)."""
+    def opened():
+        named = Memory([{"id": index} for index in range(12)], identity="dew.batch.Coordinates")
+        chain = Pipeline(named).repeat().batch(2).read("indexed")
+        return contextlib.closing(compile(chain, loading=READ, resume="exact").train(DataPartition()))
+
+    with opened() as reader, opened() as resumed:
+        next(reader)
+        resumed.set_state(reader.get_state())
+        assert next(resumed)["id"].tolist() == next(reader)["id"].tolist()
+
+
+def test_a_replayed_stream_saved_naming_its_layout_where_it_moved_replays():
+    """A replayed stream whose batches hold a token layout, its position saved by a Dew that wrote the layout
+    naming `dew.layout` (between its move and row 17340, `dew._records.spelled`): the digest it saved is one
+    its batch is, so it replays, and another batch's is refused (row 17340: only this Dew's digest read)."""
+    from dew._records import spelled
+    from dew.data.dataset import Replayed, batch_digest
+    from dew.data.sources import codec
+    from dew.layout import SegmentBound
+
+    def batches():
+        return iter([{"id": np.arange(2) + 2 * step, "bound": SegmentBound(4)} for step in range(3)])
+
+    # Dew wrote the layout then as an artifact naming it at dew.layout.
+    written = codec.encode(SegmentBound(4))
+    with spelled(now=True):
+        then = codec.encode(SegmentBound(4))
+        stream = Replayed(batches)
+        next(stream), next(stream)
+        state = stream.get_state()
+    held = codec.unpack_dict_of_byte_arrays(written)
+    assert then == codec.pack_dict_of_byte_arrays(
+        {**held, "schema": held["schema"].replace(b"dew.batch", b"dew.layout")})
+    assert state["last"] != batch_digest(list(batches())[1])
+    resumed = Replayed(batches)
+    resumed.set_state(state)
+    assert next(resumed)["id"].tolist() == [4, 5]
+    with pytest.raises(ValueError, match="does not replay"):
+        Replayed(batches).set_state({**state, "read": 1})
+
+
+@dataclasses.dataclass(frozen=True)
+class Unbound:
+    """A row's id alone, its other fields (a token layout among them) left behind."""
+
+    identity = "unbound@1"
+
+    def __call__(self, row):
+        return {"id": row["id"]}
+
+
+def test_a_position_saved_naming_a_stores_token_layouts_where_they_moved_resumes_exactly():
+    """A store whose rows hold a token layout, its position saved by a Dew that hashed the layout naming
+    `dew.layout` (between its move and row 17340, `dew._records.spelled`): its plan is this one as Dew wrote
+    it then, so the run resumes exactly where it stopped (row 17340: the store's digest was this Dew's
+    alone)."""
+    from dew._records import spelled
+    from dew.layout import SegmentBound
+
+    rows = [{"id": index, "bound": SegmentBound(4)} for index in range(12)]
+
+    def opened():
+        chain = Pipeline(Memory(rows)).map(Unbound()).repeat().batch(2).read("indexed")
+        return contextlib.closing(compile(chain, loading=READ, resume="exact").train(DataPartition()))
+
+    with spelled(now=True):
+        then = Memory(rows).fingerprint()["sha256"]
+        with opened() as reader:
+            next(reader)
+            state = reader.get_state()
+            following = next(reader)["id"].tolist()
+    assert then != Memory(rows).fingerprint()["sha256"]
+    with opened() as resumed:
+        resumed.set_state(state)
+        assert next(resumed)["id"].tolist() == following
+
