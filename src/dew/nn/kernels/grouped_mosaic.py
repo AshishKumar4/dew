@@ -348,16 +348,30 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether a consumer thread's `registers` hold at `config`, the call as it runs (`_ran`), as its
         placement holds them (`resources.plan`): within its family's cap at its consumer roles and producer,
         at its residency."""
-        from .templates.gemm import mosaic_gpu, pricing
-
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        if registers is None or not family.budgets_registers:
+        if registers is None:
             return True
-        rewritten = self.rewritten(ba, family)
-        roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
-        producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
-        return (registers <= family.registers(roles, producer=producer)
-                and config.programs <= family.programs(roles, registers, producer))
+        family, _, raised, _, producer = self.launch_roles(ba, config, target)
+        if not family.budgets_registers:
+            return True
+        return (registers <= family.registers(raised, producer=producer)
+                and config.programs <= family.programs(raised, registers, producer))
+
+    def launch_family(self, ba, config: tiling.Tiles, target) -> mosaic.Family:
+        """The family its launch at `config` runs on `target`, at the dtype its products multiply in
+        (`_operand_dtype`, `pricing.family_of`)."""
+        from .templates.gemm import pricing
+
+        return pricing.family_of(config, self._operand_dtype(ba), target)
+
+    def launch_roles(self, ba, config: tiling.Tiles, target, family: mosaic.Family | None = None):
+        """The roles its launch at `config` runs on `target` (`mosaic_gpu.launch_roles`) on its family
+        (`launch_family`, where its caller holds none), its stage rewritten where its family's own role
+        rewrites it (`rewritten`), its producer at its tile's cap: what its residency (`_holds`), its plan
+        (`_launch`) and its producer's ladder (`producers`) read."""
+        from .templates.gemm import mosaic_gpu
+
+        family = self.launch_family(ba, config, target) if family is None else family
+        return mosaic_gpu.launch_roles(config, family, self.rewritten(ba, family), self.KERNEL)
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         # Consumer live set (`resources.tile_registers`) beside max non-overlapping phase (staged/prologue/
@@ -1097,13 +1111,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # A family fixing its rings' slots streams them whatever the stages (`mosaic.Transport.ring_slots`).
         most = family.ring_slots or most
         # A family rewriting the staged rows in a role of its own runs it beside the consumers
-        # (`mosaic_tgmm.tgmm`'s `roles`).
-        rewritten = self.rewritten(ba, family)
-        roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
-        # Its producer at the registers its tile states, as its kernel lowers it: a derived tile's its
-        # ladder's first rung (`producers.started`), a pin's as pinned, no fewer than a rewriting producer's.
-        producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
-        return resources.Launch(scope, roles, registers, most=most, producer=producer,
+        # (`mosaic_tgmm.tgmm`'s `roles`); its producer at the registers its tile states, as its kernel lowers
+        # it: a derived tile's its ladder's first rung (`producers.started`), a pin's as pinned, no fewer than
+        # a rewriting producer's (`mosaic_gpu.launch_roles`).
+        roles = mosaic_gpu.launch_roles(config, family, self.rewritten(ba, family), self.KERNEL)
+        return resources.Launch(scope, roles.raised, registers, most=most, producer=roles.producer,
                                 entry=pricing.entry_floor(config, family))
 
     def rewritten(self, ba, family: mosaic.Family) -> bool:

@@ -46,7 +46,7 @@ def candidate(index: Index, region: Region, found, rows: int | None = None) -> C
     bf16-out receipt's product does, its sum in fp32 too), and the region fused at that ratio `r` the cheaper
     (`found.fused_seconds * r < found.unfused_seconds`: the product and its epilogue apart). Its receipt read
     at the `rows` its launch runs where given (a device's own, where the region runs on each's,
-    `shards.Shards.local`), as its prices weigh it."""
+    `fusion.LaidRows.local`), as its prices weigh it."""
     from dew.nn.kernels import grouped_cells
 
     launch, fused, apart = found.launch, found.fused_seconds, found.unfused_seconds

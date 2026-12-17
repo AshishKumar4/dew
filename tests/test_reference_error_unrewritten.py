@@ -14,19 +14,18 @@ import os
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import i64, rewrite, var
 from float64_terms import float64_terms
 from reference_error import (GateFailure, as_given, assert_as_exact, dew_path, dew_programs, over_windows,
                              run_to_run, windows)
 from rounding_bound import rounding_scale
 
 from dew import algebra
-
+from dew._rime.algebra import rewrite, var
 from dew.algebra import rules
 from dew.algebra.terms import Term
 from dew.nn.kernels import options
 
-x, params = var("x", Term), var("params", i64)
+x, params = var("x", Term), var("params", int)
 faulty = rules.RuleFamily("the exponential as its argument", (rewrite(x.unary("exp", params)).to(x),),
                       (jnp.exp, lambda x: x, None))
 rules.register(rules.Rules.declared("faulty exponential", "reorders", (faulty,), "a test's"))
