@@ -1676,11 +1676,13 @@ def test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone
     """A hyper-connection's write (each new stream its comb's mix of the previous streams and its post's
     share of the layer's output, rounded to bf16) read by its norm (`norm_swiglu.collapsed_rms_norm`, as an
     H100 runs it, interpreted), differentiated through its compile point (`dew.jit`) under a remat saving
-    the norm's launch alone: the write the remat forms again for the norm's reverse alone runs in that
+    the norm's launch and its rule's residuals (its forward's statistics, which a remat recomputing them
+    would read the write for too): the write the remat forms again for the norm's reverse alone runs in that
     launch's pass (`hooked._operand`, `Realization.formed`), the streams never written, and the step computes
     as written (`jax.jit`, the streams read whole), bit for bit; on two devices splitting the tokens
     (`sharding.on_shards`) each device forms its own rows from its rows of each side."""
     from flax import linen as nn
+    from jax.extend.core import primitives
     from jax.sharding import NamedSharding
 
     import dew
@@ -1696,7 +1698,8 @@ def test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone
         return _collapsed_read((mixed + post[..., None] * output.astype(f32)[..., None, :]).astype(bf16), pre,
                                scale)
 
-    remat = jax.checkpoint(layer, policy=lambda primitive, *_, **__: primitive is marked_call_p)
+    saved = (marked_call_p, primitives.custom_jvp_call_p)
+    remat = jax.checkpoint(layer, policy=lambda primitive, *_, **__: primitive in saved)
 
     def step(*operands):
         outputs, pull = jax.vjp(remat, *operands)
