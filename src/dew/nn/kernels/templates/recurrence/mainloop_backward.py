@@ -469,23 +469,26 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts) -> tuple:
 
 
 
-def _local_back_held(call: Call, vb: int) -> Held:
+def _local_back_held(call: Call, vb: int, *, gates: bool = False, skips: bool = False) -> Held:
     """`_local_back`'s consumer thread at value block `vb`: the local scores, their decays and masks; then
     their narrow form's product with a block of the output's gradient and its cast (`algebra.local_gradient`:
     the scores are narrowed before the products), in phases: as one, the model overstates ptxas's need.
     Where it forms the values' gradient whole (`Call.walks_values` false), each value block's local part then
-    held beside the keys' product with the memory's gradient, then beside the values its gate reads, a phase
-    apart from the local product (in one, its overstated need refused the launch)."""
+    held beside the keys' product with the memory's gradient, a phase apart from the local product (in one,
+    its overstated need refused the launch); where it `gates` the values, the gate's phase after it
+    (`_values_gated_back`): the gradient beside the values the gate reads and, with a skip (`skips`), the
+    output's gradient the skip reads and its product with the values, whose bands it sums
+    (`algebra.skipped_bands`), each fp32 as it reads them. Stated as the values' 16-bit tile alone, an
+    80-wide block of Nemotron-H 4B's SSD on an H100 planned two programs, whose 128 registers spilled."""
     pair, blocks = call.pair, call.pair_blocks
     held, given = call.held, call.given
     narrow = [*held_tile(held, pair, pair)] * blocks
     # The memory's part of the values' gradient where the walk forms none (`_local_back`'s `stored`): the
-    # local part and the product's accumulator and fragments, then the local part and the values the gate
-    # reads.
+    # local part and the product's accumulator and fragments, then the gated gradient's fp32 tiles.
     whole = () if call.walks_values else (
         [*narrow, f32(pair, vb), f32(pair, vb),
          *product_fragments(call, (given, pair, call.block), (call.entered, call.block, vb))],
-        [*narrow, f32(pair, vb), *held_tile(given, pair, vb)])
+        *([[*narrow, *[f32(pair, vb)] * (2 + 2 * skips)]] if gates else ()))
     # A block of query rows' keys against its queries read transposed (`algebra.local_gradient`'s 'local_t'),
     # the blocks' narrow scores before it held; then each block's narrow scores against its rows of a block of
     # the output's gradient ('local_dv'), whose multi-part product issues an accumulator a term (or an order,
@@ -540,7 +543,7 @@ def walk_laid(call: Call, name: str, held: Held, blocks: dict, grid: dict,
     return laid.holds(call.family), laid
 
 
-def _local_slab(call: Call, *, gates: bool):
+def _local_slab(call: Call, *, gates: bool, skips: bool):
     """`(slab, block, streams, staging, landing, laid)`: the widest value slab whose launch holds as
     `launch_kernel` lays it (`walk_laid`) at the widest value block within it that holds, at most the block a
     compile's spill narrowed it to (`Call.keys`, `template.Mosaic._narrowed`); the narrowest slab's
@@ -550,7 +553,7 @@ def _local_slab(call: Call, *, gates: bool):
                          keys=((call.chunk, call.width), call.given))
     base |= (vector_blocks(call, *head_names(call))
              | vector_blocks(call, *head_names(call, column=True), rows=call.chunk))
-    held = functools.partial(_local_back_held, call)
+    held = functools.partial(_local_back_held, call, gates=gates, skips=skips)
     staged = functools.partial(_local_back_staged, call, gates=gates)
     unit, name = call.value_block, "recurrence_local_back"
     cap = call.keys.of(named(name, call)) or call.value_width
@@ -633,7 +636,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
     given, grads = call.given, _local_values(call, gates=gates)
     # A value row a block at a time, from the whole width down to whole value tiles (`Call.value_block`).
-    slab, vb, tiles, staged, lands, laid = _local_slab(call, gates=gates)
+    slab, vb, tiles, staged, lands, laid = _local_slab(call, gates=gates, skips=skips)
 
     def program(at, q_ref, k_ref, do_ref, *refs, streams, staging, landing):
         limbs = call.prefix_limbs
@@ -729,8 +732,9 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     launched = launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                              grid_names=tuple(grid), blocks=tiles, stages=1,
                              live=chunk_liveness(3 + 2 * len(prefix)),
-                             steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
-                             landing=lands, persistent=True, laid=laid, block=narrowable(call, vb))(*inputs)
+                             steps=1, model=model, held=_local_back_held(call, vb, gates=gates, skips=skips),
+                             staging=staged, landing=lands, persistent=True, laid=laid,
+                             block=narrowable(call, vb))(*inputs)
     return launched if whole else launched[0]
 
 
