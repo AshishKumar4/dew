@@ -10,3 +10,4 @@
 --start-from=rime_algebra::validate::kernel::check_layout
 --start-from=rime_algebra::validate::kernel::type_term_dag
 --start-from=rime_algebra::validate::kernel::sort_dag
+--start-from=rime_algebra::validate::replay::check_cert
