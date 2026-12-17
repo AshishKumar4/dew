@@ -2287,8 +2287,9 @@ class _Build:
             rows, after, written = balancing.delivered(self, rows, pipeline, partition, batch_stage.size)
             rows = balancing.ordered(self, rows, pipeline, partition)
         whole = rows
-        # The records after a resume's count go to the shares in turn from the first on (`GlobalStream`), so
-        # a count ending inside a batch hands this share the rows the share that many places on holds.
+        # The records after a resume's count go to the shares in turn from the first of them on
+        # (`GlobalStream`), so a count that ends inside a batch hands this share the rows the share
+        # that many places on holds.
         share = partition.first(offset)
         held, real = (partition.cut(offset), True) if self.training else partition.held(len(whole), offset)
         rows = whole[held]
