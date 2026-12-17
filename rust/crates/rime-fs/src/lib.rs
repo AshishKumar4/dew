@@ -177,7 +177,7 @@ mod unix_fs_io {
         open_checked_parent_dir(parent, missing_display)
     }
 
-    pub(super) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
+    pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
         let (parent, file_name) = split_checked_entry_path(path)?;
         let c_name = CString::new(file_name.as_bytes())
             .map_err(|_| FsError::Refused("entry file name contains NUL".into()))?;
@@ -210,7 +210,7 @@ mod unix_fs_io {
         Ok(file)
     }
 
-    pub(super) fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
         let (parent, file_name) = split_checked_entry_path(path)?;
         let c_name = CString::new(file_name.as_bytes())
             .map_err(|_| FsError::Refused("entry file name contains NUL".into()))?;
@@ -684,7 +684,7 @@ mod win_fs_io {
         Err(ex_status)
     }
 
-    pub(super) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
+    pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
         let (parent, file_name) = split_checked_entry_path(path)?;
         let mut name_utf16 = encode_single_utf16_component(file_name)?;
         let dir = open_checked_parent_dir(parent, path, false)?;
@@ -720,7 +720,7 @@ mod win_fs_io {
         Ok(file)
     }
 
-    pub(super) fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
         let (parent, file_name) = split_checked_entry_path(path)?;
         let target_utf16 = encode_single_utf16_component(file_name)?;
         let dir = ensure_checked_parent_dir(parent, path)?;
