@@ -466,9 +466,14 @@ WKV4_SEEDS = {"jvp of grad": 256}
 sized 256 on the mesh."""
 
 
-@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
-def test_the_wkv4_scan_holds_its_orders(taken):
-    """RWKV4's WKV from a given carry. The matrix also checks the joins across spans."""
+@pytest.mark.parametrize("taken, forms", [*((taken, "fast") for taken in PRODUCT_ORDER_SETS),
+                                           ("first orders", "accurate")])
+def test_the_wkv4_scan_holds_its_orders(taken, forms, request):
+    """RWKV4's WKV from a given carry. The matrix also checks the joins across spans; its first orders under
+    the run's accurate forms too, whose spans sum `w`'s and `u`'s gradients compensated (`wkv4._added`)."""
+    if forms == "accurate":
+        request.getfixturevalue("accurate_forms")
+
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
