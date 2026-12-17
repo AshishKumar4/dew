@@ -102,8 +102,6 @@ def evicted_validation(args) -> dict:
         return held
 
     evaluation.fetched = unfetched
-    import jax
-
     agreed = survivals()
     if jax.process_index() != 1:
         return {"step": hosted_fit(args), "survived": agreed}
