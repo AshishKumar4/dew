@@ -430,7 +430,8 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
     or a while loop reading it whole every iteration (closed over or carried as it entered), a per-shard
     map, or beside a read of it as stored,
     which reads the master (row 16708: each was refused, its reads' cotangents summed narrow, where a read
-    now widens its own and every sum is fp32). A weight cast anywhere but such a read is planned none."""
+    now widens its own and every sum is fp32). A weight cast anywhere but such a read, or read from a scan's
+    stacked outputs holding it, is planned none."""
     from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import declared_tangent, formed_together
     from dew.nn.protocols import NARROW_READ
@@ -489,6 +490,11 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
     def raw(params, x):
         return (narrow(x) @ params["kernel"].astype(jnp.bfloat16)).sum()
 
+    def stacked(params, x):
+        # A scan returning the kernel as each step's stacked output, which the step then reads narrowly.
+        _, steps = jax.lax.scan(lambda carry, _: (carry, params["kernel"]), jnp.zeros(()), None, length=2)
+        return (narrow(x) @ narrow(steps[0])).sum()
+
     def beside_stored(params, x):
         return (narrow(x) @ narrow(params["kernel"])).sum() + (x @ params["kernel"]).sum()
 
@@ -500,7 +506,7 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
     copied = {("kernel",): jnp.dtype(jnp.bfloat16)}
     for loss in (tied, derived, twice, looped, while_looped, while_carried, mapped, beside_stored):
         assert casts(loss) == copied, loss.__name__
-    assert casts(raw) == {}
+    assert casts(raw) == casts(stacked) == {}
 
 
 def test_a_narrow_gather_that_reads_the_master_is_planned_no_copy():
@@ -649,7 +655,8 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
     value of it beside theirs outside a product: contracted with them each iteration it meets them nowhere;
     handed through the carry to the place an iteration adds to the activations, on its second, it does; and
     returned by a loop whose body replaces it (by zeros, or by the activations themselves), then added to
-    the activations, it does (a loop of no iteration returns it as it entered)."""
+    the activations, it does (a loop of no iteration returns it as it entered); that last result laid out
+    and contracted with them, it does not."""
     from dew.training.narrow import program_reads
 
     def contracted(params, x):
@@ -670,18 +677,23 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
                                      (0, params["replaced"]))
         return kept + x
 
-    def overwritten(params, x):
+    def overwritten(params, x, weight="overwritten"):
         # The body hands the carry the activations: the weight after no iteration, the activations after one.
         _, kept = jax.lax.while_loop(lambda carry: carry[0] > 0, lambda carry: (carry[0] - 1, x),
-                                     (jnp.int32(x.shape[0]) - 8, params["overwritten"]))
-        return kept + x
+                                     (jnp.int32(x.shape[0]) - 8, params[weight]))
+        return kept
+
+    def contracted_after(params, x):
+        # Either value laid out and contracted with the activations: no value of the weight beside theirs.
+        return x @ overwritten(params, x, "contracted after").T
 
     square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
-    params = {"contracted": square, "rotated": square, "replaced": square, "overwritten": square}
+    params = {"contracted": square, "rotated": square, "replaced": square, "overwritten": square,
+              "contracted after": square}
 
     def loss(params, x):
         return jnp.sum(contracted(params, x) + rotated(params, x) + replaced(params, x)
-                       + overwritten(params, x))
+                       + (overwritten(params, x) + x) + contracted_after(params, x))
 
     traced = jax.make_jaxpr(loss)(params, square)
     reads = program_reads(traced, params, mixed=True)

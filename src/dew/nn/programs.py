@@ -1169,11 +1169,15 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
                         _joined_into(out, [reads.get(var, frozenset()) for var, reads, _ in inner],
                                      [var in acts for var, _, acts in inner], held, active)
                     continue
-            elif read and acting:
+            # A weight's value beside an activation's: a mix, its result an activation's. One value either
+            # (a loop's or a branch's result, `_joined_into`) read alone, moved or laid out, mixes nothing:
+            # its result either still.
+            mixes = bool(read) and _co_read([atom for _, atom in operands], held, active)
+            if mixes:
                 found.update(read)
             if acting:
                 active.update(equation.outvars)
-            elif read:
+            if read and not mixes:
                 held.update(dict.fromkeys(equation.outvars, read))
         return held, active
 
@@ -1215,6 +1219,13 @@ def _looped(equation: jcore.JaxprEqn, held: dict, active: set,
         reads, acts = more, acting
     for out, read, act in zip(equation.outvars, reads, acts, strict=True):
         _joined_into(out, [read], [act], held, active)
+
+
+def _co_read(atoms: Sequence[jcore.Var], held: dict, active: set) -> bool:
+    """Whether an operation reads a weight's value (`held`) beside another value an activation's (`active`):
+    two of its operands, never one value read twice or alone."""
+    return any(weight in held and other in active and weight is not other
+               for weight in atoms for other in atoms)
 
 
 def _joined_into(out: jcore.Var, reads: Sequence[frozenset], acts: Sequence[bool], held: dict,
@@ -1368,10 +1379,11 @@ def invariant(equation: jcore.JaxprEqn, slot: int) -> bool:
     iteration: its body returns it in its own place as it entered, so the loop holds it as given, each
     iteration reading it as a constant is read, and returns it unchanged."""
     if equation.primitive is jax.lax.scan_p:
-        body, (consts, _) = scan_body(equation).jaxpr, scan_counts(equation)
-        return body.outvars[slot] is body.invars[consts + slot]
+        body, (consts, carry) = scan_body(equation).jaxpr, scan_counts(equation)
+        # A result past the carry is a stacked output, never carried.
+        return slot < carry and body.outvars[slot] is body.invars[consts + slot]
     body, (_, stepped) = loop_programs(equation)[1].jaxpr, loop_counts(equation)
-    return body.outvars[slot] is body.invars[stepped + slot]
+    return slot < len(body.outvars) and body.outvars[slot] is body.invars[stepped + slot]
 
 
 def loop_counts(equation: jcore.JaxprEqn) -> tuple[int, int]:
