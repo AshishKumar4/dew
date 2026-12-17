@@ -59,7 +59,7 @@ from dew.nn.inspection import INSPECTED
 
 from .. import programs
 from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
-from ..block_draft import VISITS_SKIPPED, admitted
+from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
@@ -814,7 +814,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
-        _refuse_count(model, passes, decode=decode)
+        passes = _refuse_count(model, passes, decode=decode)
     if loop.blocks is not None and (decode or driven is not None):
         raise ValueError("a loop over several blocks runs uncached and its blocks' own passes: a decode "
                          "cache keeps one block's passes (`pass_entries`), and a caller drives one block's")
@@ -986,22 +986,22 @@ def count_refusal(loop: Loop, *, known: bool = False) -> str | None:
     return None
 
 
-def _refuse_count(model, passes, *, decode: bool) -> None:
-    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
-    run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
-    loop = model.loop
-    known = decode and type(passes) is int
+def _refuse_count(model, passes, *, decode: bool):
+    """A count of passes given per call (`run_loop`'s `passes`, a `CheckedPasses`' own), refused where one
+    scan of every pass cannot run it (`_Passes.counted_step`), or a cached call's first passes (a draft's)."""
+    passes, floor = (passes.counts, passes.floor) if isinstance(passes, CheckedPasses) else (passes, 1)
+    loop, known = model.loop, decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
     if (refusal := count_refusal(loop, known=known)) is not None:
         raise ValueError(refusal)
-    # A traced count records a drafter's taps where a decode's request admitted it (`counts_admitted`).
+    # A traced count records a drafter's taps where its request was checked no fewer (`CheckedPasses`).
     fewest = model.drafted_passes if model.is_mutable_collection('prediction_inputs') else 1
-    if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and admitted())):
+    if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and floor >= fewest)):
         raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
     if known or (not loop.walk.latest and type(passes) is int):
-        return
+        return passes
     if captures_any_method(model):
         raise ValueError("a count of passes given per call switches each pass on it, which returns no "
                          "method's non-array: capture the modules' calls (capture_intermediates=True)")
@@ -1009,6 +1009,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     if not decode and loop.walk.latest and _coda_reads_block(model):
         raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
                          "publication of its last pass for the layers after the block, which read one")
+    return passes
 
 
 def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
@@ -2496,5 +2497,4 @@ def _exited(exited, last, threshold: float) -> tuple[jax.Array, jax.Array]:
     and the last pass's state, which a token none of them exits takes, and that pass, 1-based `[B, L]`."""
     choice = exit_choice([logit for _, logit in exited], threshold)
     leaving = jnp.stack([state for state, _ in exited] + [last])
-    return (jnp.take_along_axis(leaving, choice[None, ..., None], axis=0)[0],
-            choice.astype(jnp.int32) + 1)
+    return (jnp.take_along_axis(leaving, choice[None, ..., None], axis=0)[0], choice.astype(jnp.int32) + 1)

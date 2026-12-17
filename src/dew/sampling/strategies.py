@@ -28,6 +28,7 @@ from dew._distributions import counted, row_draw, wellformed
 from dew.batch import Variables
 from dew.layout import prefix_sum
 from dew.nn import categorical
+from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
@@ -67,10 +68,10 @@ class DecoderState:
     """Each row's adapter of an adapter set's model (`dew.lora.AdapterSet`), its place in the set's names,
     -1 for the base model alone, which every forward of the row names as its call's `adapters` field
     (`text.prefill_state`); None for a model of no set."""
-    passes: jax.Array | None = None
+    passes: CheckedPasses | None = None
     """Each row's count of a looped model's passes every call of it runs (`text.prefill_state`'s, a request's
-    or a server's at the row's admission), each pass past it leaving the row's cache as it stands; None runs
-    every pass."""
+    or a server's at the row's admission), checked no fewer than its decode runs (`CheckedPasses`), each pass
+    past it leaving the row's cache as it stands; None runs every pass."""
     pending: jax.Array | None = None
     """Each row's token a speculative block emitted last and has not fed, -1 for none: the next block feeds
     it first, beside its candidates, in its one verify (`block_step`), and `logits` and `hidden` are the

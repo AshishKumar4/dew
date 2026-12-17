@@ -581,14 +581,15 @@ def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_w
     tapped looped layer's visit runs in, its final states at every count), a row's own count among them, as
     it walks a token at a time at that count (`generate`'s `loop_passes`, a server's request's), at zero
     temperature its shortened target's walk; a fewer count is refused as it is asked (row 17499: every count
-    fewer than the loop's was refused as skipping the visits the drafter reads). A cached forward at a traced
-    count its request admitted (`counts_admitted`) records each row's drafter context as one at that row's
-    count does; a raw traced count is refused where a row's could skip a tapped visit (its review: a row
-    below the floor recorded a skipped pass's visit as its own)."""
+    fewer than the loop's was refused as skipping the visits the drafter reads). A cached forward at traced
+    counts checked no fewer than the floor (`CheckedPasses`) records each row's drafter context as one at
+    that row's count does; one program traced so refuses a raw count, or one checked at a lower floor, where a
+    row's could skip a tapped visit (its review: a row below the floor recorded a skipped pass's visit as
+    its own, a raw count trusted as checked)."""
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
     from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.block_draft import MarkovBlockDraft, counts_admitted
+    from dew.nn.block_draft import CheckedPasses, MarkovBlockDraft
     from dew.sampling import Sample
 
     draft = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=1, head_dim=16, mlp_features=32,
@@ -605,18 +606,18 @@ def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_w
                                  mutable=["cache", "prediction_inputs"])
         return model.apply(params, updated["prediction_inputs"], method="draft_context")
 
-    mixed = jnp.asarray([fewest, 3], jnp.int32)
-    with counts_admitted():
-        held = np.asarray(jax.jit(recorded)(mixed))
+    mixed, traced = jnp.asarray([fewest, 3], jnp.int32), jax.jit(recorded)
+    held = np.asarray(traced(CheckedPasses(mixed, fewest)))
     for row, count in enumerate((fewest, 3)):
         np.testing.assert_allclose(held[row], np.asarray(recorded(count))[row], rtol=1e-5, atol=1e-5,
                                    err_msg=str(count))
     if fewest > 1:
         with pytest.raises(ValueError):
             recorded(fewest - 1)
-        with pytest.raises(ValueError):
-            # A trace of its own, apart from the admitted one's.
-            jax.jit(lambda passes: recorded(passes))(mixed)
+        # The program the checked counts traced, called again: its floor no proof of these.
+        for unchecked in (mixed, CheckedPasses(mixed, fewest - 1)):
+            with pytest.raises(ValueError):
+                traced(unchecked)
     speculating, walking = (Sampling(temperature=0, strategy=strategy)
                             for strategy in (Speculative(block=3), Sample()))
 

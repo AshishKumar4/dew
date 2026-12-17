@@ -51,7 +51,7 @@ from dew.layout import (
     valid_order,
     with_validity,
 )
-from dew.nn.block_draft import counts_admitted
+from dew.nn.block_draft import VISITS_SKIPPED, CheckedPasses
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (
@@ -446,7 +446,7 @@ def adapter_field(adapters: jax.Array | None) -> AdapterField:
 def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops: DecodeOps,
                   cache: Variables | None = None, rounding: jax.Array | None = None,
                   progress: Progress = END, adapters: jax.Array | None = None,
-                  passes: int | jax.Array | None = None) -> tuple[DecoderState, jax.Array]:
+                  passes: CheckedPasses | None = None) -> tuple[DecoderState, jax.Array]:
     """The state after the prompt, and which rows hold a real token.
 
     A `Selective` decoder skips the prompt-wide head, the largest array a
@@ -459,11 +459,12 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     call (`dew.nn.kv_cache.with_rounding_keys`); None leaves the cache's. `adapters` is each row's adapter
     of an adapter set's model, held as int32, which every forward of the row names
     (`DecoderState.adapters`); `passes` the count of a looped model's passes the prompt and every later call
-    of the row run, one for every row or a row's own (`DecoderState.passes`).
+    of the row run, one for every row or a row's own, as its request was checked (`DecoderState.passes`).
     """
     adapters = None if adapters is None else jnp.asarray(adapters, jnp.int32)
     batch, width = inputs.tokens.shape
-    passes = None if passes is None else jnp.broadcast_to(jnp.asarray(passes, jnp.int32), (batch,))
+    passes = None if passes is None else jax.tree.map(
+        lambda counts: jnp.broadcast_to(jnp.asarray(counts, jnp.int32), (batch,)), passes)
     held = (offloaded_like(model, empty_cache(model, params, batch, ops.depths, ops.record is not None,
                                               adapters)) if cache is None else cache)
     if rounding is not None:
@@ -474,22 +475,19 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     last = jnp.max(jnp.where(real, jnp.arange(width)[None, :], -1), axis=1)
     rows, slot = jnp.arange(batch), jnp.maximum(last, 0)
     scored = (inputs.tokens, slot) if selective else (inputs.tokens,)
-    # Its counts its request's (`generate`'s, a served request's), admitted at its drafter's floor
-    # (`passes_floor`).
-    with counts_admitted():
-        answer, updated = model.apply(
-            {**params, "cache": held},
-            *scored,
-            decode=True,
-            mutable=["cache", "embeddings", *(["prediction_inputs"] if ops.record is not None else [])],
-            rngs=None,
-            method=("states_and_logits_at" if selective else "states_and_logits" if exposed else None),
-            capture_intermediates=False,
-            **inputs.kwargs(),
-            **progressed(model, progress),
-            **counted(passes),
-            **adapter_field(adapters),
-        )
+    answer, updated = model.apply(
+        {**params, "cache": held},
+        *scored,
+        decode=True,
+        mutable=["cache", "embeddings", *(["prediction_inputs"] if ops.record is not None else [])],
+        rngs=None,
+        method=("states_and_logits_at" if selective else "states_and_logits" if exposed else None),
+        capture_intermediates=False,
+        **inputs.kwargs(),
+        **progressed(model, progress),
+        **counted(passes),
+        **adapter_field(adapters),
+    )
     states, logits = answer if exposed or selective else (None, answer)
     if ops.record is not None:
         states = _context(model, params, updated, adapters)
@@ -595,10 +593,10 @@ def prediction_depths(model: nn.Module) -> int:
 class CountField(TypedDict, total=False):
     """A forward's keyword for the count of a looped model's passes it runs (`counted`)."""
 
-    loop_passes: int | jax.Array
+    loop_passes: int | jax.Array | CheckedPasses
 
 
-def counted(loop_passes: int | jax.Array | None) -> CountField:
+def counted(loop_passes: int | jax.Array | CheckedPasses | None) -> CountField:
     """The keyword a call of a looped model takes for a count of its passes (`loop_passes`), none for every
     pass."""
     return {} if loop_passes is None else {"loop_passes": loop_passes}
@@ -611,7 +609,6 @@ def passes_floor(model: nn.Module, strategy: Strategy | None) -> tuple[int, str 
     drafts with a block drafter recording the target's visits, the fewest passes recording every visit its
     taps name (`BlockDrafting.drafted_passes`, `block_draft.VISITS_SKIPPED`), as the forward refuses."""
     from dew.nn.backbones.looping import count_refusal
-    from dew.nn.block_draft import VISITS_SKIPPED
 
     assert isinstance(model, Looped) and model.loop is not None, "a count of passes is a looped model's"
     refusal = count_refusal(model.loop)
@@ -733,9 +730,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         count = counted(state.passes if passes is None else passes)
 
         def append(valid):
-            # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`);
-            # its rows' counts as their requests were admitted (`passes_floor`).
-            with staged() if staging else contextlib.nullcontext(), counts_admitted():
+            # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).
+            with staged() if staging else contextlib.nullcontext():
                 return model.apply(
                     {**params, "cache": state.cache}, jnp.where(valid, tokens, pad_id), decode=True,
                     coordinates=layout(valid), mutable=["cache", *recorded, *([STAGED] if staging else [])],
@@ -896,14 +892,12 @@ def _rebuilt(model: nn.Module, params: Variables, ops: DecodeOps, state: Decoder
     real = jnp.arange(width)[None, :] < following[:, None]
     fresh = empty_cache(model, params, batch, ops.depths, drafter, state.adapters)
     empty = with_rounding_keys_of(offloaded_like(model, fresh), state.cache)
-    # Its rows' counts as their requests were admitted (`passes_floor`).
-    with counts_admitted():
-        answer, updated = model.apply(
-            {**params, 'cache': empty}, history, coordinates=laid_out(history.shape, valid=real), decode=True,
-            mutable=['cache', *(['embeddings'] if ops.depths else []),
-                     *(['prediction_inputs'] if drafter else [])],
-            method='states_and_logits' if exposed else None, **progressed(model, progress),
-            **counted(state.passes), **adapter_field(state.adapters))
+    answer, updated = model.apply(
+        {**params, 'cache': empty}, history, coordinates=laid_out(history.shape, valid=real), decode=True,
+        mutable=['cache', *(['embeddings'] if ops.depths else []),
+                 *(['prediction_inputs'] if drafter else [])],
+        method='states_and_logits' if exposed else None, **progressed(model, progress),
+        **counted(state.passes), **adapter_field(state.adapters))
     states = answer[0] if exposed else None
     reseeded = dataclasses.replace(state, cache=updated['cache'])
     context = None
@@ -978,7 +972,7 @@ def _block_drafting(model: nn.Module, params: Variables):
 def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax.Array,
               trips: int, budget: jax.Array, pad_id: int, n: int,
               transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-              strategy: Strategy, progress: Progress = END, loop_passes: jax.Array | None = None,
+              strategy: Strategy, progress: Progress = END, loop_passes: CheckedPasses | None = None,
               head: int = 0) -> Generation:
     """One fixed compiled loop of `trips` draws; finished rows do not mutate
     their cache state. `budget` is the tokens the request may draw, at most
@@ -1146,14 +1140,15 @@ def _counted_check(model: nn.Module, checked: tuple, inputs: ModelInputs, loop_p
 
 
 def _given_passes(model: nn.Module, loop_passes, prompts: int,
-                  strategy: Strategy | None) -> np.ndarray | None:
+                  strategy: Strategy | None) -> CheckedPasses | None:
     """`generate`'s `loop_passes` as each of `prompts`' count of `model`'s loop's passes: one for every prompt
     or one each, whole numbers from one to the loop's passes; else refused, as for a model that loops none of
     its layers (row 17291's review: a count of none ran the first pass, one past the loop's ran its passes,
     and a fraction was cut to a whole one). A count fewer than a decode under `strategy` runs
-    (`passes_floor`) is refused here, where every process of a pool refuses together, and where it runs
-    none fewer than its loop's own, every pass asked is none: the loop's own program, as every process runs
-    it (row 17291's review: its every pass was refused as a count)."""
+    (`passes_floor`) is refused here, where every process of a pool refuses together, the rest carrying the
+    floor they were checked at (`CheckedPasses`); where it runs none fewer than its loop's own, every pass
+    asked is none: the loop's own program, as every process runs it (row 17291's review: its every pass was
+    refused as a count)."""
     loop = model.loop if isinstance(model, Looped) else None
     if loop is None:
         raise ValueError(f"loop_passes={loop_passes!r} runs no count of passes: the model loops none of its "
@@ -1170,7 +1165,7 @@ def _given_passes(model: nn.Module, loop_passes, prompts: int,
     if np.any(counts < floor):
         raise ValueError(f"loop_passes={loop_passes!r} runs fewer than {floor} of the loop's {loop.steps} "
                          f"passes: {refusal}")
-    return None if floor == loop.steps else counts
+    return None if floor == loop.steps else CheckedPasses(counts, floor)
 
 
 def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tokens: int, trips: int,
@@ -1210,7 +1205,7 @@ def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tok
 def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax.Array,
              budget: jax.Array, trips: int, pad_id: int, n: int,
              transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-             strategy: Strategy, progress: Progress, loop_passes: jax.Array | None,
+             strategy: Strategy, progress: Progress, loop_passes: CheckedPasses | None,
              packing: tuple[ProjectionGroup, ...] = (), head: int = 0) -> tuple[checkify.Error, Generation]:
     """`_generate` with its device checks discharged into a returned error.
 
