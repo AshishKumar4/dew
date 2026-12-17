@@ -878,9 +878,11 @@ class CausalSelfAttention(nn.Module):
     @nn.nowrap
     def _indexed(self) -> tuple[tuple[str, SlotLeaf], ...]:
         """QSA's own leaves of its slots, kept as the cache keeps its keys (`KVSpec.slot_leaves`, paged on its
-        rows' tables where it is paged): its indexer's raw keys and their rotary places, and where a query
-        may discard a window, each slot's document's first slot and each window's key and first slot, an
-        entry a run of `indexer_compress_ratio` slots; none for a layer of no QSA."""
+        rows' tables where it is paged): its indexer's raw keys and their rotary places, each slot's
+        document's first slot, and each window's key and first slot, an entry a run of
+        `indexer_compress_ratio` slots, at every capacity (one whose queries see all their windows too: a
+        server's prompt, prefilled at its own width, merges its rows into its resident cache,
+        `serving_kernel._placed`, with the windows it closed); none for a layer of no QSA."""
         if self.qsa is None:
             return ()
         capacity, ratio = self.ctx.max_seq_len, self.qsa.indexer_compress_ratio
@@ -888,10 +890,8 @@ class CausalSelfAttention(nn.Module):
         axes = ((3,) if self.mrope_section is not None else
                 (len(self.rotary_axes),) if self.rotary_axes is not None else ())
         dtype = compute_dtype(self, self.ctx.dtype)
-        leaves = ((INDEX_KEYS, SlotLeaf((width,), dtype)), (INDEX_PLACES, SlotLeaf(axes, jnp.int32)))
-        if capacity // ratio <= self.qsa.blocks:
-            return leaves
-        return (*leaves, (INDEX_STARTS, SlotLeaf((), jnp.int32)),
+        return ((INDEX_KEYS, SlotLeaf((width,), dtype)), (INDEX_PLACES, SlotLeaf(axes, jnp.int32)),
+                (INDEX_STARTS, SlotLeaf((), jnp.int32)),
                 (INDEX_WINDOWS, SlotLeaf((width,), dtype, per=ratio)),
                 (INDEX_FIRSTS, SlotLeaf((), jnp.int32, -1, per=ratio)))
 
@@ -1463,22 +1463,22 @@ class CausalSelfAttention(nn.Module):
                              "a partial_rotary_factor within it or a wider indexer_head_dim builds")
         all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
         traced = self._norm_traced
+        if store is None:
+            turn = self._window_turn(lambda first: jnp.take_along_axis(
+                key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1), reach)
+        else:
+            turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES), reach)
+            # The cache keeps the windows its keys' documents close, whatever this call sees or observes,
+            # and however few its capacity holds (`_indexed`).
+            starts = self._starts_written(store, append.positions)
+            self._windows_closed(store, append.positions, starts, turn)
         if all_visible and not traced:
             if self.is_initializing():
                 self.indexer.pooled(keys[:, :1])
             return masking
 
         query = rotate(query, cos, sin)
-        if store is None:
-            turn = self._window_turn(lambda first: jnp.take_along_axis(
-                key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1), reach)
-        else:
-            turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES), reach)
-
-        if store is not None and INDEX_WINDOWS in dict(store.slot_leaves):
-            # The cache keeps the windows its keys' documents close, whatever this call sees or observes.
-            starts = self._starts_written(store, append.positions)
-            self._windows_closed(store, append.positions, starts, turn)
+        if store is not None:
             if gathers and self._gathers_each(masking, S):
                 return self._gathered(masking, query, store, starts, append,
                                       self._windows_read(store, turn, traced))
@@ -1784,7 +1784,7 @@ class CausalSelfAttention(nn.Module):
         if self.qsa is not None:
             indexed = self._indexed_written(store, x, key_input, rotary_positions, positions, token_rows)
             # Where no window is discarded, a query reads every key it sees, as any layer's does.
-            if INDEX_WINDOWS in dict(store.slot_leaves):
+            if self.ctx.max_seq_len // self.qsa.indexer_compress_ratio > self.qsa.blocks:
                 return self._qsa_mixed(store, query, indexed, positions, index.value, admitted, width)
         # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
         # the work list's spans, each its query's slot, do not state: its keys by the mask below.

@@ -45,7 +45,9 @@ SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa
          "qsa blocked decode, gated and paged": 16, "qsa blocked decode of eight, packed": 16,
          "served qsa": 16, "served qsa, paged": 16, "served qsa, paged in pieces": 16,
          "served qsa, paged, its prefixes shared and spilled": 16,
-         "served qsa, paged in threes, its prefixes shared and spilled": 16}
+         "served qsa, paged in threes, its prefixes shared and spilled": 16,
+         "served qsa, prompts within its budget": 16,
+         "served qsa, paged, a prefix shared off its second row": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -197,8 +199,8 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
     four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_gathered`:
     `[B, 4, K]` gathered, where the call masked `[B, 4, 32]` and scored every slot), its output gated or not,
     its cache dense or in pages of 8, or by calls of eight, whose kept keys outnumber a row's slots, each
-    query's selection packed as bits over the row's keys (`_bits_kept`): on par with its full passes (check 1),
-    its queries discarding windows from six keys on."""
+    query's selection packed as bits over the row's keys (`_bits_kept`): on par with its full passes (check
+    1), its queries discarding windows from six keys on."""
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32,
                     kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
                     output_gate="gated" in label)
@@ -224,7 +226,9 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
 @attending("reference")
 @pytest.mark.parametrize("label", ["served qsa", "served qsa, paged", "served qsa, paged in pieces",
                                    "served qsa, paged, its prefixes shared and spilled",
-                                   "served qsa, paged in threes, its prefixes shared and spilled"])
+                                   "served qsa, paged in threes, its prefixes shared and spilled",
+                                   "served qsa, prompts within its budget",
+                                   "served qsa, paged, a prefix shared off its second row"])
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
     """A server of four rows over a QSA decoder, its prompts admitted in the step its rows decode in (a mixed
     step: its decoding rows each reading the keys it keeps, its prompts' queries their selections as bits),
@@ -232,10 +236,27 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
     cache dense or a pool of pages of 4 its rows share; or two rows whose pool of pages of 4, or of 3 that
     windows of two span, shares full pages of their prompts' (`prefix_cache`) and spills pages to a host
     tier, a repeated prompt's indexer keys, places, starts and windows read off the pages it shares as its
-    keys are (`POOLED`), each window in the page its last key closes it in: every request draws what it
-    draws alone, its likelihoods on par with a full forward (check 1, `assert_served_as_exact`)."""
-    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=64)
+    keys are (`POOLED`), each window in the page its last key closes it in, whichever row first held the
+    prefix (a second row's, two prompts served together and a third repeating the second's after them);
+    or prompts within a budget of 16
+    keys, prefilled over a cache at their own width whose queries see all its windows, which carries the
+    windows they close into the resident cache of 64 slots their rows draw past the budget in (`_indexed`):
+    every request draws what it draws alone, its likelihoods on par with a full forward (check 1,
+    `assert_served_as_exact`)."""
+    within = "within" in label
+    fields = {**QSA_FIELDS, "indexer_budget": 16} if within else QSA_FIELDS
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=64)
     task = TextGeneration(model, initialized(model))
+    if within:
+        assert_served_as_exact(task, (Served(12), Served(9)), label, serving={"slots": 4, "capacity": 64},
+                               seeds=(SEEDS[label],) * 2, budget=12)
+        return
+    if "second row" in label:
+        serving = {"slots": 2, "capacity": 32,
+                   "cache": PagedKV(page_size=4, pages=20, prefix_cache=True, host_pages=8)}
+        assert_served_as_exact(task, (Served(9), Served(12), Served(12)), label, serving=serving,
+                               rounds=(2, 1), seeds=(SEEDS[label],) * 2, budget=8)
+        return
     if "prefixes" in label:
         # A repeat shares its prompt's full pages before its last token's: eight tokens of pages of 4, nine
         # of pages of 3; the flipped tenth token's prompt as many.
@@ -263,7 +284,8 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     reads them (where each step ran a running maximum over the cache's documents, and a maximum over its
     row's), and its windows wait normed and turned (`window_keys`), so no root or rotary angle is taken over
     the 48 (where each step normed and turned every window again), and a dense row's windows are its own, so
-    no division of their first slots checks whose they are (a paged pool's reader's check, `_windows_read`)."""
+    no division of their first slots checks whose they are (a paged pool's reader's check,
+    `_windows_read`)."""
     from jax._src.interpreters import partial_eval
 
     capacity = 96
@@ -294,11 +316,12 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
 
 def test_a_qsa_cached_call_past_its_rows_slots_scores_its_caches_windows_and_keeps_its_named_attention():
     """A QSA decoder's cached call of 24 queries over 96 slots (48 windows), its kept keys (24 queries of
-    five) past a row's slots: its selections packed as bits over the row's keys (`_bits_kept`: `piece_bits`), the
-    cache's windows scored as it keeps them, normalized and turned for the twelve its call closes alone (where
-    it pooled, normalized and turned the cache's 48 again from its raw keys); and its cached call of four,
-    each a decode row over its kept keys (`_gathered`), under `generation.chosen(attention="reference")`,
-    runs the reference its caller names, forced (where its compact call took the decode selector's pick)."""
+    five) past a row's slots: its selections packed as bits over the row's keys (`_bits_kept`: `piece_bits`),
+    the cache's windows scored as it keeps them, normalized and turned for the twelve its call closes alone
+    (where it pooled, normalized and turned the cache's 48 again from its raw keys); and its cached call of
+    four, each a decode row over its kept keys (`_gathered`), under `generation.chosen(attention=
+    "reference")`, runs the reference its caller names, forced (where its compact call took the decode
+    selector's pick)."""
     from jax._src.interpreters import partial_eval
 
     from dew.nn.kernels import generation

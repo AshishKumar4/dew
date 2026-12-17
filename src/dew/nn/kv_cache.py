@@ -688,6 +688,13 @@ def from_words(words: jax.Array, dtype: jnp.dtype) -> jax.Array:
     return unpacked.reshape(*words.shape[:-1], words.shape[-1] * unpacked.shape[-1])
 
 
+def _entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Array]:
+    """The page column and in-page offset of each entry (a run of `per` slots) of a paged slot leaf in pages
+    of `size` slots: its owning slot's, the run's last (`SlotLeaf`)."""
+    owning = entries * per + per - 1
+    return owning // size, (owning % size) // per
+
+
 def filled_slots(cursor: jax.Array, capacity: int) -> jax.Array:
     """Which of `capacity` slots hold a token, `[rows, capacity]`, for per-row cursors `[rows]`."""
     return jnp.arange(capacity)[None, :] < cursor[:, None]
@@ -923,7 +930,7 @@ class SlotLeaf:
     for each slot or for each run of `per` slots (entry `slot // per`): each entry `shape` in `dtype`, `fill`
     before any write, stored as the keys are, a dense cache's `[rows, capacity // per, *shape]` (the runs its
     capacity holds whole) and a paged pool's `[1, pages, ceil(page_size / per), *shape]` on the rows' own
-    tables, each entry in the page of its run's last slot, which closes it (`KVStore._entry_at`), whatever
+    tables, each entry in the page of its run's last slot, which closes it (`_entry_at`), whatever
     pages a run spans: a page's entries are of runs its own tokens close, so a prefix's shared pages hold
     those of its runs alone, and a paged store's entries take its live pages alone. Read and written by
     entry (`KVStore.put_entries`, `KVStore.entries`)."""
@@ -1230,11 +1237,12 @@ class KVStore:
             return
         ids = jnp.arange(entries.shape[0]) if rows is None else rows
         ids = jnp.broadcast_to(ids[:, None], entries.shape)
-        per = dict(self.slot_leaves)[name].per
+        per, size = dict(self.slot_leaves)[name].per, self.layout.page_size
+        assert size is not None
         groups = self.layout.groups if rows is None else 1
         owning = jnp.where(entries >= 0, entries * per + per - 1, -1)
-        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, owning,
-                                                         self.layout.page_size, groups, layer, per=per))
+        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, owning, size, groups,
+                                                         layer, per=per))
 
     def entries(self, name: str, at: jax.Array | None = None, rows: jax.Array | None = None
                 ) -> jax.Array:
@@ -1255,14 +1263,8 @@ class KVStore:
             count = self._get(TABLE).shape[1] * size // per
             at = jnp.broadcast_to(jnp.arange(count, dtype=jnp.int32),
                                   (self.rows if rows is None else rows.shape[0], count))
-        page, offset = self._entry_at(at, per)
+        page, offset = _entry_at(at, per, size)
         return held[0, jnp.take_along_axis(self._tables(rows), page, axis=1), offset]
-
-    def _entry_at(self, entries: jax.Array, per: int) -> tuple[jax.Array, jax.Array]:
-        """The page column and in-page offset of each entry (a run of `per` slots) of a paged slot leaf: its
-        owning slot's, the run's last (`SlotLeaf`)."""
-        owning, size = entries * per + per - 1, self.layout.page_size
-        return owning // size, (owning % size) // per
 
     def gather(self, slots: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
         """The keys and values at each row's `slots` `[rows, K]`, of `rows` `[rows]` where given, else of
