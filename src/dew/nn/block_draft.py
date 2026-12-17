@@ -19,9 +19,11 @@ scores the corrected states, the head being linear in them.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -29,6 +31,8 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
+from dew import _cache
+from dew._records import scoped
 from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
 from dew.nn.attention import Products, reference_attention
@@ -61,6 +65,28 @@ VISITS_SKIPPED = ("a count of passes given per call fewer than its block drafter
 """Why a forward recording a Markov block drafter's context runs no fewer passes than its taps' last tapped
 visit of a looped layer runs in (`looping._refuse_count`), and a decode drafting with one refuses such a
 request as it is asked (`dew.sampling.text.passes_floor`)."""
+
+_ADMITTED = _cache.outside_pricing(
+    contextvars.ContextVar("dew.nn.block_draft: counts admitted", default=False))
+"""Whether the traced counts of passes a forward recording a block drafter's context runs were each admitted
+no fewer than its taps reach (`counts_admitted`). Held in the trace's key and read by no kernel's price
+(`_cache.outside_pricing`)."""
+
+
+@contextlib.contextmanager
+def counts_admitted() -> Iterator[None]:
+    """Within the block, a traced count of a looped target's passes a forward recording its block drafter's
+    context runs is one a request admitted no fewer than the drafter's taps reach (`fewest_passes`), as a
+    decode's is (`dew.sampling.text.passes_floor`): a forward elsewhere refuses one, its values unknown as
+    it traces, which a row below the floor would record a skipped pass's visit under (row 17499's review)."""
+    with scoped(_ADMITTED, True):
+        yield
+
+
+def admitted() -> bool:
+    """Whether a forward's traced counts of passes were admitted at its block drafter's floor
+    (`counts_admitted`)."""
+    return _ADMITTED.get()
 
 
 class Draft(NamedTuple):

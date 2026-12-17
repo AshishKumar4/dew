@@ -59,7 +59,7 @@ from dew.nn.inspection import INSPECTED
 
 from .. import programs
 from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
-from ..block_draft import VISITS_SKIPPED
+from ..block_draft import VISITS_SKIPPED, admitted
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
@@ -995,9 +995,9 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
     if (refusal := count_refusal(loop, known=known)) is not None:
         raise ValueError(refusal)
-    # A decode's traced count its request held to the drafter's fewest (`text.passes_floor`); a step's, none.
+    # A traced count records a drafter's taps where a decode's request admitted it (`counts_admitted`).
     fewest = model.drafted_passes if model.is_mutable_collection('prediction_inputs') else 1
-    if (passes < fewest) if known else (not decode and fewest > 1):
+    if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and admitted())):
         raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
     if known or (not loop.walk.latest and type(passes) is int):

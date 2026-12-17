@@ -51,6 +51,7 @@ from dew.layout import (
     valid_order,
     with_validity,
 )
+from dew.nn.block_draft import counts_admitted
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (
@@ -473,19 +474,22 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     last = jnp.max(jnp.where(real, jnp.arange(width)[None, :], -1), axis=1)
     rows, slot = jnp.arange(batch), jnp.maximum(last, 0)
     scored = (inputs.tokens, slot) if selective else (inputs.tokens,)
-    answer, updated = model.apply(
-        {**params, "cache": held},
-        *scored,
-        decode=True,
-        mutable=["cache", "embeddings", *(["prediction_inputs"] if ops.record is not None else [])],
-        rngs=None,
-        method=("states_and_logits_at" if selective else "states_and_logits" if exposed else None),
-        capture_intermediates=False,
-        **inputs.kwargs(),
-        **progressed(model, progress),
-        **counted(passes),
-        **adapter_field(adapters),
-    )
+    # Its counts its request's (`generate`'s, a served request's), admitted at its drafter's floor
+    # (`passes_floor`).
+    with counts_admitted():
+        answer, updated = model.apply(
+            {**params, "cache": held},
+            *scored,
+            decode=True,
+            mutable=["cache", "embeddings", *(["prediction_inputs"] if ops.record is not None else [])],
+            rngs=None,
+            method=("states_and_logits_at" if selective else "states_and_logits" if exposed else None),
+            capture_intermediates=False,
+            **inputs.kwargs(),
+            **progressed(model, progress),
+            **counted(passes),
+            **adapter_field(adapters),
+        )
     states, logits = answer if exposed or selective else (None, answer)
     if ops.record is not None:
         states = _context(model, params, updated, adapters)
@@ -729,8 +733,9 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         count = counted(state.passes if passes is None else passes)
 
         def append(valid):
-            # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).
-            with staged() if staging else contextlib.nullcontext():
+            # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`);
+            # its rows' counts as their requests were admitted (`passes_floor`).
+            with staged() if staging else contextlib.nullcontext(), counts_admitted():
                 return model.apply(
                     {**params, "cache": state.cache}, jnp.where(valid, tokens, pad_id), decode=True,
                     coordinates=layout(valid), mutable=["cache", *recorded, *([STAGED] if staging else [])],
@@ -891,12 +896,14 @@ def _rebuilt(model: nn.Module, params: Variables, ops: DecodeOps, state: Decoder
     real = jnp.arange(width)[None, :] < following[:, None]
     fresh = empty_cache(model, params, batch, ops.depths, drafter, state.adapters)
     empty = with_rounding_keys_of(offloaded_like(model, fresh), state.cache)
-    answer, updated = model.apply(
-        {**params, 'cache': empty}, history, coordinates=laid_out(history.shape, valid=real), decode=True,
-        mutable=['cache', *(['embeddings'] if ops.depths else []),
-                 *(['prediction_inputs'] if drafter else [])],
-        method='states_and_logits' if exposed else None, **progressed(model, progress),
-        **counted(state.passes), **adapter_field(state.adapters))
+    # Its rows' counts as their requests were admitted (`passes_floor`).
+    with counts_admitted():
+        answer, updated = model.apply(
+            {**params, 'cache': empty}, history, coordinates=laid_out(history.shape, valid=real), decode=True,
+            mutable=['cache', *(['embeddings'] if ops.depths else []),
+                     *(['prediction_inputs'] if drafter else [])],
+            method='states_and_logits' if exposed else None, **progressed(model, progress),
+            **counted(state.passes), **adapter_field(state.adapters))
     states = answer[0] if exposed else None
     reseeded = dataclasses.replace(state, cache=updated['cache'])
     context = None
