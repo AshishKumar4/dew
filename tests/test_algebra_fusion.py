@@ -1546,9 +1546,13 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
     streams themselves (each pair of them a product over their columns) stays XLA's product, its result the
     hook's side: a contraction over a row's columns no hook forms (`parted.unrolls`). A mix whose product is
     bf16 accumulates in fp32 and rounds once, as a GPU's product does (its partial sums past bf16's
-    digits); one stating TF32's products stays XLA's (`precision.exact_products`)."""
+    digits); one stating TF32's products stays XLA's (`precision.exact_products`). A comb of the streams
+    zeroes most rows of the mix, where the step stores the reverse's own cotangent, whose row sums a hooked
+    launch's narrower tiles order apart from a plain one's: that step holds check 1 against the step as
+    written."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
+    from reference_error import assert_as_exact
 
     import dew
     from dew.mesh import DEFAULT_RULES
@@ -1557,53 +1561,58 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    def step(streams, pre, scale, mixing, following):
-        # The comb given, or formed of two of the streams' values over their columns.
-        if mix == "comb of the streams":
-            mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=f32)
-        outputs, pull = jax.vjp(lambda each: _collapsed_read(each, pre, scale), streams)
-        (dstreams,) = pull(outputs)
-        if mix == "tf32 product":
-            residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(f32),
-                                  preferred_element_type=f32,
-                                  precision=jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
-        else:
-            wide = {} if mix == "bf16 product" else {"preferred_element_type": f32}
-            residual = jnp.einsum("bsjk,bskd->bsjd", mixing.astype(bf16), following, **wide)
-        return (dstreams.astype(f32) + residual.astype(bf16).astype(f32)).astype(bf16)
+    def reading(read):
+        def step(streams, pre, scale, mixing, following):
+            # The comb given, or formed of two of the streams' values over their columns.
+            if mix == "comb of the streams":
+                mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=f32)
+            outputs, pull = jax.vjp(lambda each: read(each, pre, scale), streams)
+            (dstreams,) = pull(outputs)
+            if mix == "tf32 product":
+                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(f32),
+                                      preferred_element_type=f32,
+                                      precision=jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
+            else:
+                wide = {} if mix == "bf16 product" else {"preferred_element_type": f32}
+                residual = jnp.einsum("bsjk,bskd->bsjd", mixing.astype(bf16), following, **wide)
+            return (dstreams.astype(f32) + residual.astype(bf16).astype(f32)).astype(bf16)
+
+        return step
+
+    step = reading(_collapsed_read)
 
     def halves(key, shape, low, high):
         # Halves, so the mix's every product and sum is exact in fp32 whatever order sums it, and in bf16.
         return jax.random.randint(key, shape, low, high).astype(f32) / 2
 
     streamed = (2, 4, 4, 256)
-    keys = jax.random.split(jax.random.key(15739), 6)
-    # Of the streams: one-hot rows over a few columns, so each pair's product is 0 or 1, exact. A bf16
-    # product's next cotangents whole and up to 2^7, so its partial sums pass bf16's digits, its sum exact
-    # in fp32.
-    mixing = (tuple(jax.nn.one_hot(jax.random.randint(key, streamed[:3], 0, 8), streamed[3], dtype=bf16)
-                    for key in jax.random.split(keys[5])) if mix == "comb of the streams"
-              else halves(keys[3], (*streamed[:3], 4), 0, 5))
-    following = (jax.random.randint(keys[4], streamed, -128, 128).astype(bf16) if mix == "bf16 product"
-                 else halves(keys[4], streamed, -16, 16).astype(bf16))
-    operands = (jax.random.normal(keys[0], streamed).astype(bf16),
-                jax.nn.sigmoid(jax.random.normal(keys[1], streamed[:3])),
-                0.7 + 0.2 * jax.random.normal(keys[2], streamed[3:]), mixing, following)
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
-    if mesh is not None:
-        operands = jax.device_put(operands, NamedSharding(mesh, P()))
+
+    def drawn(seed):
+        keys = jax.random.split(jax.random.key(15739 + seed), 6)
+        # Of the streams: one-hot rows over a few columns, so each pair's product is 0 or 1, exact. A bf16
+        # product's next cotangents whole and up to 2^7, so its partial sums pass bf16's digits, its sum
+        # exact in fp32.
+        mixing = (tuple(jax.nn.one_hot(jax.random.randint(key, streamed[:3], 0, 8), streamed[3], dtype=bf16)
+                        for key in jax.random.split(keys[5])) if mix == "comb of the streams"
+                  else halves(keys[3], (*streamed[:3], 4), 0, 5))
+        following = (jax.random.randint(keys[4], streamed, -128, 128).astype(bf16) if mix == "bf16 product"
+                     else halves(keys[4], streamed, -16, 16).astype(bf16))
+        operands = (jax.random.normal(keys[0], streamed).astype(bf16),
+                    jax.nn.sigmoid(jax.random.normal(keys[1], streamed[:3])),
+                    0.7 + 0.2 * jax.random.normal(keys[2], streamed[3:]), mixing, following)
+        return operands if mesh is None else jax.device_put(operands, NamedSharding(mesh, P()))
+
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         with tuning.seen() as launches:
-            dew.jit(step).trace(*operands)
-        # A TF32 product no CPU runs: its program alone. A comb of the streams' columns zeroes most rows of
-        # the mix, where the step stores the reverse's own cotangent, which a hooked launch's row sums order
-        # apart from a plain one's: within one bf16 rounding of it there.
+            dew.jit(step).trace(*drawn(0))
+        # A TF32 product no CPU runs: its program alone.
         if mix == "comb of the streams":
-            hooked, written = (np.asarray(each(step)(*operands), np.float32) for each in (dew.jit, jax.jit))
-            np.testing.assert_allclose(hooked, written, rtol=2.0**-7, atol=0)
+            assert_as_exact(dew.jit(step), jax.jit(step), drawn, "a hooked reverse's mix of the streams",
+                            seeds=8, truth_fn=reading(_portable_read))
         elif mix != "tf32 product":
-            assert_equal(dew.jit(step)(*operands), jax.jit(step)(*operands))
+            assert_equal(dew.jit(step)(*drawn(0)), jax.jit(step)(*drawn(0)))
     # Where its hook forms the mix, the reverse reads the comb a pair of streams at a time and the next
     # streams' cotangent a row's streams (`norm_swiglu`'s parted roles), never the mix; a TF32 mix, the mix.
     sides = {tuple(sorted(each.arguments.arguments["side_parts"])) for each in launches
