@@ -1829,7 +1829,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
     and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_counted, _parts_launched, product_dtype
+    from dew.nn.kernels.gemm_route import in_bf16, parts_route, product_parts
 
     held = _held(group_sizes)
 
@@ -1839,8 +1839,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # An fp32 product above the default precision runs as its operands' bf16 parts: whole where its launch
         # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
         # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
-        holds = product_dtype(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
-        counts = _parts_counted(rows_dtype, lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
+        counts = product_parts(lhs, rhs, precision, rows_dtype)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
         own = functools.partial(
@@ -1848,17 +1847,16 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             epilogue_arrays, epilogue_axes, dtypes, several=several, transpose_rhs=transpose_rhs,
             interpret=interpret, precision=precision, dense=dense, paired=paired, first=first, gather=gather,
             scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained)
-        formed = counts is not None and _parts_launched(*own(formed=True), whole=whole)
-        if (counts is not None and not formed and prologue is None and paired is None and scatter is None
-                and not several and not chained and _parts_launched(*_gemm_call(
-                    # A user's epilogue runs on the last part alone, handed its whole output there where
-                    # no fragment computes it (`grouped_matmul._output_launch`): the parts launch as the
-                    # product's own.
-                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
-                    *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)),
-                    dtypes, several=False, transpose_rhs=transpose_rhs,
-                    interpret=interpret, precision=precision, dense=dense, paired=None, first=first,
-                    gather=gather, scatter=None, summed_as=summed_as), whole=whole)):
+        # A user's epilogue runs on the last part alone, handed its whole output there where no fragment
+        # computes it (`grouped_matmul._output_launch`): the parts launch as the product's own.
+        parts = None if (prologue is not None or paired is not None or scatter is not None or several
+                         or chained) else functools.partial(
+            in_bf16, lhs, rhs, group_sizes, None, (), (),
+            *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)), dtypes,
+            several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
+            paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as)
+        formed, apart = parts_route(own, counts, whole, parts)
+        if apart is not None:
             def part(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes):
                 visible = visible_epilogue and epilogue is not None and epilogue is not _added
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
@@ -1866,7 +1864,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
                              gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
             rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
-            return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes,
+            return _in_parts(part, lhs, rhs, apart, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                              depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
         call, product = own(formed=formed)
         # A call no launch takes (a TPU's widths its blocks do not divide) runs XLA's program; a paired one,
