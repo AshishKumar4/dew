@@ -424,20 +424,105 @@ impl DtypeInfo {
         }
     }
 
+    /// Exact finite minimum value (`jnp.finfo(dtype).min`) for floating dtypes.
+    pub const fn finfo_min(&self) -> Option<f64> {
+        let Some(max) = self.finfo_max() else {
+            return None;
+        };
+        if self.is_signed {
+            Some(-max)
+        } else if self.bits == 8 && self.minexp == -127 && self.nmant == 0 {
+            // Exact 2^-127 for unsigned `float8_e8m0fnu`.
+            Some(5.877_471_754_111_438e-39)
+        } else {
+            Some(0.0)
+        }
+    }
+
+    /// Real component dtype of a complex dtype (`complex64 -> float32`, `complex128 -> float64`).
+    pub const fn complex_component(&self) -> Option<Self> {
+        if !self.is_complex() {
+            return None;
+        }
+        if self.bits == 64 {
+            Some(Self::F32)
+        } else if self.bits == 128 {
+            Some(Self::F64)
+        } else {
+            None
+        }
+    }
+
     /// Power of two bounding every integer of this dtype (`2^(bits - 1)` signed, `2^bits` unsigned).
     pub const fn integer_range(&self) -> i64 {
         self.bits as i64 - if self.is_signed { 1 } else { 0 }
     }
 
-    /// Whether converting from `self` to `target` preserves every finite floating value losslessly.
+    /// Whether converting from floating `self` to floating `target` preserves every finite value
+    /// (normal and subnormal, including finite extrema) losslessly.
     pub const fn lossless_float_in(&self, target: &Self) -> bool {
-        self.is_floating
-            && target.is_floating
-            && (!self.is_signed || target.is_signed)
-            && target.nmant >= self.nmant
+        if !self.is_floating || !target.is_floating {
+            return false;
+        }
+        if self.is_signed && !target.is_signed {
+            return false;
+        }
+        let (Some(src_min), Some(src_max), Some(dst_min), Some(dst_max)) = (
+            self.finfo_min(),
+            self.finfo_max(),
+            target.finfo_min(),
+            target.finfo_max(),
+        ) else {
+            return false;
+        };
+        let src_sub = self.minexp - (self.nmant as i32);
+        let dst_sub = target.minexp - (target.nmant as i32);
+        target.nmant >= self.nmant
             && target.minexp <= self.minexp
+            && src_sub >= dst_sub
             && target.maxexp >= self.maxexp
+            && src_min >= dst_min
+            && src_max <= dst_max
     }
+
+    /// Single-source-of-truth lossless finite value containment matching
+    /// `dew.nn.precision_values.dtype_lossless_in`: identical dtypes, floating widening (checking
+    /// significand bits, normal exponent range, least subnormal, and finite extrema), and explicit
+    /// complex component lifting.
+    pub const fn lossless_in(&self, target: &Self) -> bool {
+        if self.is_floating == target.is_floating
+            && self.is_integer == target.is_integer
+            && self.is_signed == target.is_signed
+            && self.is_bool == target.is_bool
+            && self.itemsize == target.itemsize
+            && self.bits == target.bits
+            && self.minexp == target.minexp
+            && self.maxexp == target.maxexp
+            && self.nmant == target.nmant
+        {
+            return true;
+        }
+        if let Some(dst_comp) = target.complex_component() {
+            let src = match self.complex_component() {
+                Some(src_comp) => src_comp,
+                None => *self,
+            };
+            return src.lossless_in(&dst_comp);
+        }
+        self.lossless_float_in(target)
+    }
+}
+
+/// Single-source-of-truth lossless finite value containment by canonical JAX/NumPy dtype name.
+pub fn dtype_lossless_in(src_name: &str, dst_name: &str) -> bool {
+    if src_name == dst_name {
+        return true;
+    }
+    let (Some(src), Some(dst)) = (DtypeInfo::from_name(src_name), DtypeInfo::from_name(dst_name))
+    else {
+        return false;
+    };
+    src.lossless_in(&dst)
 }
 
 /// Float format metadata `(nexp, nmant)` for `reduce_precision` pricing.
@@ -1127,6 +1212,17 @@ mod tests {
         assert_eq!(DtypeInfo::F6_E3M2FN.finfo_max(), Some(28.0));
         assert!(DtypeInfo::F6_E2M3FN.lossless_float_in(&DtypeInfo::F32));
         assert!(DtypeInfo::F6_E3M2FN.lossless_float_in(&DtypeInfo::F32));
+        assert!(dtype_lossless_in("bfloat16", "float32"));
+        assert!(dtype_lossless_in("float32", "complex64"));
+        assert!(dtype_lossless_in("complex64", "complex128"));
+        assert!(!dtype_lossless_in("complex64", "float64"));
+        assert!(!dtype_lossless_in("float64", "complex64"));
+        assert!(!dtype_lossless_in("int32", "float32"));
+        assert!(dtype_lossless_in("int32", "int32"));
+        assert!(!dtype_lossless_in("float8_e8m0fnu", "float32"));
+        assert!(dtype_lossless_in("float8_e8m0fnu", "float64"));
+        assert!(!dtype_lossless_in("float8_e4m3fn", "float8_e4m3fnuz"));
+        assert!(!dtype_lossless_in("float8_e4m3fnuz", "float8_e4m3fn"));
         assert_eq!(dtype_itemsize("float4_e2m1fn"), Some(1));
         assert_eq!(dtype_itemsize("bogus_dtype"), None);
     }

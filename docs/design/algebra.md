@@ -51,11 +51,14 @@ traces each surrogate's written bodies, not its pilot's generated functions.
 
 ### 1.2 Language, leaves and regions
 
-- **E-graphs:** [egglog](https://github.com/egraphs-good/egglog), used through its Python bindings, not forked.
-  Saturation stops at limits derived from the input's size (§6.6), never at a wall-clock limit, so the same input
-  gives the same output in any process. Dew writes one piece itself: extraction that prices shared values once (a
-  DAG cost), since a reduction read once and used twice costs one pass. Extraction under that cost is egglog's
-  greedy DAG extractor by default; Dew's exact extractor is its oracle (§6.5).
+- **E-graphs:** Rime's native `#![forbid(unsafe_code)]` Rust typed relational e-graph (`rime-algebra`),
+  compiling typed AST rules directly into static integer-indexed join plans with semi-naive matching,
+  congruence closure, and concrete proof-forest recording. Saturation stops at limits derived from the
+  input's size (§6.6), never at a wall-clock limit, so the same input gives the same output in any process.
+  Extraction prices shared values once (a DAG cost), since a reduction read once and used twice costs one
+  pass: greedy DAG extraction runs by default, exact branch-and-bound + in-process Rust HiGHS MILP
+  extraction (`rime-highs`) serves as the exact oracle (§6.5), and every extracted DAG crosses a typed
+  `CheckedDag` boundary validator before returning to Python.
 - **Language:** the arithmetic core of a jaxpr:
   - elementwise operations, casts, broadcasts, reshapes and transposes;
   - reductions (sum, max, min), `dot_general` and select;
@@ -573,10 +576,10 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
 
 ## 6. Interface
 
-Draft, 2026-11-01. Every part of the work builds against this section, so a change to it is a change to the design.
-The engine runs egglog 14.0.0 (MIT; wheels for CPython 3.12–3.14 on Linux, macOS and Windows; on Linux Dew's
-own build of that release from its package index, the post release pyproject.toml pins), pinned exactly,
-because its Python API is still marked as subject to change.
+Draft, 2026-11-01 (updated for native Rime e-graph cutover). Every part of the work builds against this
+section, so a change to it is a change to the design. The engine runs Rime's native Rust typed relational
+e-graph (`_rime` / `rime-algebra`) and in-process static HiGHS MILP oracle (`rime-highs`), built into the
+`dewml` wheel for CPython 3.12+ with zero Python `egglog` runtime dependency.
 
 ### 6.1 Modules
 

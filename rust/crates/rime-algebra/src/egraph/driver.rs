@@ -7,9 +7,6 @@
 //!  -> B&B / MilpSession + MilpOracle -> reconstruct_native_checked_dag -> CheckedDag`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use rayon::prelude::*;
 
 use crate::egraph::NativeEGraph;
 use crate::egraph::bridge::{
@@ -467,53 +464,6 @@ pub fn native_saturate_and_extract_region_full(
 }
 
 /// One self-contained parallel region extraction job with optional runtime rulesets.
-#[derive(Debug, Clone)]
-pub struct NativeBatchRegionJob {
-    pub job: TypedRegionJob,
-    pub extra_rulesets: Vec<(String, Arc<CompiledRuleset>)>,
-    pub price_spec: RegionPriceSpec,
-    pub root_name: Option<String>,
-    pub compute_before: bool,
-    pub also_extract_stable: bool,
-    pub exact: bool,
-    pub exact_if_fired: Option<String>,
-    pub checked: bool,
-    pub exact_step_budget: usize,
-    pub max_variants: usize,
-    pub per_root_variants: usize,
-}
-
-/// Parallel `rayon` batch saturation + extraction over independent typed region jobs.
-pub fn native_saturate_and_extract_regions_parallel(
-    jobs: &[NativeBatchRegionJob],
-    oracle_cfg: NativeOracleConfig<'_>,
-) -> Vec<Result<NativeExtractedRegion, AlgebraError>> {
-    jobs.par_iter()
-        .map(|entry| {
-            let extra_refs: Vec<(&str, &CompiledRuleset)> = entry
-                .extra_rulesets
-                .iter()
-                .map(|(n, rs)| (n.as_str(), rs.as_ref()))
-                .collect();
-            native_saturate_and_extract_region_full(
-                &entry.job,
-                &extra_refs,
-                &entry.price_spec,
-                entry.root_name.as_deref(),
-                entry.compute_before,
-                entry.also_extract_stable,
-                entry.exact,
-                entry.exact_if_fired.as_deref(),
-                entry.checked,
-                entry.exact_step_budget,
-                entry.max_variants,
-                entry.per_root_variants,
-                oracle_cfg,
-            )
-        })
-        .collect()
-}
-
 /// Native multi-root saturation + extraction (replaces `saturate_and_extract_multi_roots` for `carry.py`).
 pub fn native_saturate_and_extract_multi_roots(
     job: &TypedRegionJob,

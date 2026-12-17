@@ -1681,6 +1681,11 @@ fn facts_is_free_primitive(prim_name: &str) -> bool {
 }
 
 #[pyfunction]
+fn facts_dtype_lossless_in(src_name: &str, dst_name: &str) -> bool {
+    op_work::dtype_lossless_in(src_name, dst_name)
+}
+
+#[pyfunction]
 fn reconcile_nvgpu_lean_facts<'py>(
     py: Python<'py>,
     json_text: &str,
@@ -2230,6 +2235,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
     m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_dtype_lossless_in, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_nvgpu_lean_facts, m)?)?;
     m.add_function(wrap_pyfunction!(facts_followed, m)?)?;
     m.add_function(wrap_pyfunction!(facts_repeated, m)?)?;

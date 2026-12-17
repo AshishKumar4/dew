@@ -10,11 +10,10 @@ use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use rime_algebra::egraph::compile::CompiledRuleset;
 use rime_algebra::egraph::driver::{
-    MultiRootExtractionSpec, NativeBatchRegionJob, NativeChunkDeriveResult,
-    NativeDerivationPlanResult, NativeExtractedRegion, NativeOracleConfig,
-    native_check_equivalences, native_derive_scan_chunk, native_derive_scan_token,
-    native_price_traced_region, native_saturate_and_extract_multi_roots,
-    native_saturate_and_extract_region_full, native_saturate_and_extract_regions_parallel,
+    MultiRootExtractionSpec, NativeChunkDeriveResult, NativeDerivationPlanResult,
+    NativeExtractedRegion, NativeOracleConfig, native_check_equivalences,
+    native_derive_scan_chunk, native_derive_scan_token, native_price_traced_region,
+    native_saturate_and_extract_multi_roots, native_saturate_and_extract_region_full,
 };
 use rime_algebra::egraph::session::{NativeSession, TypedNodeDef, TypedRegionJob, TypedSeed};
 use rime_algebra::engine::{DEFAULT_SATURATION, Saturation};
@@ -759,180 +758,6 @@ fn native_algebra_saturate_and_extract<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (
-    jobs,
-    oracle_options=None,
-    verdict_writable_dir=None,
-    verdict_fallback_dirs=vec![],
-))]
-fn native_algebra_saturate_and_extract_batch<'py>(
-    py: Python<'py>,
-    jobs: &Bound<'_, PyList>,
-    oracle_options: Option<&Bound<'_, PyList>>,
-    verdict_writable_dir: Option<String>,
-    verdict_fallback_dirs: Vec<String>,
-) -> PyResult<Bound<'py, PyList>> {
-    let parsed_opts = parse_milp_options(oracle_options)?;
-    let cache = build_verdict_cache(verdict_writable_dir, verdict_fallback_dirs);
-    let mut batch = Vec::with_capacity(jobs.len());
-    for item in jobs.iter() {
-        let d = item.downcast::<PyDict>()?;
-        let nodes_obj = d
-            .get_item("nodes")?
-            .ok_or_else(|| val_err("batch job missing 'nodes'"))?;
-        let seeds_obj = d
-            .get_item("seeds")?
-            .ok_or_else(|| val_err("batch job missing 'seeds'"))?;
-        let roots: Vec<(String, usize)> = d
-            .get_item("roots")?
-            .ok_or_else(|| val_err("batch job missing 'roots'"))?
-            .extract()?;
-        let equations: usize = d
-            .get_item("equations")?
-            .ok_or_else(|| val_err("batch job missing 'equations'"))?
-            .extract()?;
-        let depth: usize = d
-            .get_item("depth")?
-            .ok_or_else(|| val_err("batch job missing 'depth'"))?
-            .extract()?;
-        let admitted_rulesets: Vec<String> = d
-            .get_item("admitted_rulesets")?
-            .ok_or_else(|| val_err("batch job missing 'admitted_rulesets'"))?
-            .extract()?;
-        let target = d
-            .get_item("target")?
-            .ok_or_else(|| val_err("batch job missing 'target'"))?;
-        let schedule: String = d
-            .get_item("schedule")?
-            .ok_or_else(|| val_err("batch job missing 'schedule'"))?
-            .extract()?;
-        let leaves_obj = d
-            .get_item("leaves")?
-            .ok_or_else(|| val_err("batch job missing 'leaves'"))?;
-        let params_obj = d
-            .get_item("params")?
-            .ok_or_else(|| val_err("batch job missing 'params'"))?;
-        let growth: usize = match d.get_item("growth")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => DEFAULT_SATURATION.growth,
-        };
-        let iter_depth: usize = match d.get_item("iter_depth")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => DEFAULT_SATURATION.depth,
-        };
-        let stable: bool = match d.get_item("stable")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => false,
-        };
-        let forbid_derivation_markers: bool = match d.get_item("forbid_derivation_markers")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => false,
-        };
-        let forms_kind: Option<String> = match d.get_item("forms_kind")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
-            _ => None,
-        };
-        let exact: bool = match d.get_item("exact")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => false,
-        };
-        let exact_if_fired: Option<String> = match d.get_item("exact_if_fired")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
-            _ => None,
-        };
-        let checked: bool = match d.get_item("checked")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => false,
-        };
-        let exact_step_budget: usize = match d.get_item("exact_step_budget")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => 50_000,
-        };
-        let max_variants: usize = match d.get_item("max_variants")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => 1,
-        };
-        let root_name: Option<String> = match d.get_item("root_name")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
-            _ => None,
-        };
-        let compute_before: bool = match d.get_item("compute_before")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => false,
-        };
-        let also_extract_stable: bool = match d.get_item("also_extract_stable")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => false,
-        };
-        let per_root_variants: usize = match d.get_item("per_root_variants")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => 0,
-        };
-        let literals: Option<Vec<(Vec<usize>, String)>> = match d.get_item("literals")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
-            _ => None,
-        };
-        let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
-            match d.get_item("expected_roots")? {
-                Some(v) if !v.is_none() => Some(v.extract()?),
-                _ => None,
-            };
-        let extra_rulesets = match d.get_item("extra_rulesets")? {
-            Some(v) if !v.is_none() => parse_extra_rulesets(Some(v.downcast::<PyList>()?))?,
-            _ => Vec::new(),
-        };
-        let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
-        let price_spec = build_price_spec(
-            &target,
-            &schedule,
-            stable,
-            forbid_derivation_markers,
-            forms_kind.as_deref(),
-            leaves_obj.downcast::<PyDict>()?,
-            params_obj.downcast::<PyList>()?,
-            literals,
-            expected_roots,
-        )?;
-        batch.push(NativeBatchRegionJob {
-            job: TypedRegionJob {
-                nodes: parse_typed_nodes(nodes_obj.downcast::<PyList>()?)?,
-                roots,
-                seeds: parse_typed_seeds(seeds_obj.downcast::<PyList>()?)?,
-                equations,
-                depth,
-                admitted_rulesets,
-                saturation: sat,
-            },
-            extra_rulesets,
-            price_spec,
-            root_name,
-            compute_before,
-            also_extract_stable,
-            exact,
-            exact_if_fired,
-            checked,
-            exact_step_budget,
-            max_variants,
-            per_root_variants,
-        });
-    }
-    let results = py.allow_threads(move || {
-        let oracle_cfg = NativeOracleConfig {
-            oracle: active_milp_oracle(),
-            options: &parsed_opts,
-            cache: cache.as_ref().map(|c| c as &(dyn VerdictCache + Sync)),
-        };
-        native_saturate_and_extract_regions_parallel(&batch, oracle_cfg)
-    });
-    let out = PyList::empty(py);
-    for res in results {
-        let extracted = res.map_err(alg_err)?;
-        out.append(native_extracted_to_py(py, extracted)?)?;
-    }
-    Ok(out)
-}
-
-#[pyfunction]
-#[pyo3(signature = (
     nodes,
     seeds,
     roots,
@@ -940,7 +765,11 @@ fn native_algebra_saturate_and_extract_batch<'py>(
     depth,
     fact_rulesets,
     step_rulesets,
+    target,
+    leaves,
+    params,
     extractions,
+    literals=None,
     extra_rulesets=None,
     growth=DEFAULT_SATURATION.growth,
     iter_depth=DEFAULT_SATURATION.depth,
@@ -958,7 +787,11 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     depth: usize,
     fact_rulesets: Vec<String>,
     step_rulesets: Vec<String>,
+    target: &Bound<'_, PyAny>,
+    leaves: &Bound<'_, PyDict>,
+    params: &Bound<'_, PyList>,
     extractions: &Bound<'_, PyList>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
     extra_rulesets: Option<&Bound<'_, PyList>>,
     growth: usize,
     iter_depth: usize,
@@ -979,6 +812,18 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     let parsed_extras = parse_extra_rulesets(extra_rulesets)?;
     let parsed_opts = parse_milp_options(oracle_options)?;
     let cache = build_verdict_cache(verdict_writable_dir, verdict_fallback_dirs);
+    // Parse shared target, leaves, params, and literals tables ONCE across all root extractions.
+    let shared_spec = build_price_spec(
+        target,
+        "fused",
+        false,
+        false,
+        None,
+        leaves,
+        params,
+        literals,
+        None,
+    )?;
     let mut parsed_ext = Vec::with_capacity(extractions.len());
     for item in extractions.iter() {
         let d = item.downcast::<PyDict>()?;
@@ -986,19 +831,10 @@ fn native_algebra_saturate_and_extract_multi<'py>(
             .get_item("root_name")?
             .ok_or_else(|| val_err("extraction missing 'root_name'"))?
             .extract()?;
-        let target = d
-            .get_item("target")?
-            .ok_or_else(|| val_err("extraction missing 'target'"))?;
         let schedule: String = d
             .get_item("schedule")?
             .ok_or_else(|| val_err("extraction missing 'schedule'"))?
             .extract()?;
-        let leaves_obj = d
-            .get_item("leaves")?
-            .ok_or_else(|| val_err("extraction missing 'leaves'"))?;
-        let params_obj = d
-            .get_item("params")?
-            .ok_or_else(|| val_err("extraction missing 'params'"))?;
         let stable: bool = match d.get_item("stable")? {
             Some(v) if !v.is_none() => v.extract()?,
             _ => false,
@@ -1027,26 +863,17 @@ fn native_algebra_saturate_and_extract_multi<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => 50_000,
         };
-        let literals: Option<Vec<(Vec<usize>, String)>> = match d.get_item("literals")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
-            _ => None,
-        };
         let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
             match d.get_item("expected_roots")? {
                 Some(v) if !v.is_none() => Some(v.extract()?),
                 _ => None,
             };
-        let price_spec = build_price_spec(
-            &target,
-            &schedule,
-            stable,
-            forbid_derivation_markers,
-            forms_kind.as_deref(),
-            leaves_obj.downcast::<PyDict>()?,
-            params_obj.downcast::<PyList>()?,
-            literals,
-            expected_roots,
-        )?;
+        let mut price_spec = shared_spec.clone();
+        price_spec.schedule = parse_schedule(&schedule)?;
+        price_spec.stable = stable;
+        price_spec.forbid_derivation_markers = forbid_derivation_markers;
+        price_spec.forms_kind = forms_kind;
+        price_spec.expected_roots = expected_roots;
         parsed_ext.push(MultiRootExtractionSpec {
             root_name,
             price_spec,
@@ -1448,10 +1275,6 @@ pub fn register_native_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_schema_ids, m)?)?;
     m.add_function(wrap_pyfunction!(native_algebra_oracle_identity, m)?)?;
     m.add_function(wrap_pyfunction!(native_algebra_saturate_and_extract, m)?)?;
-    m.add_function(wrap_pyfunction!(
-        native_algebra_saturate_and_extract_batch,
-        m
-    )?)?;
     m.add_function(wrap_pyfunction!(
         native_algebra_saturate_and_extract_multi,
         m
