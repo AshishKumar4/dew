@@ -20,14 +20,43 @@ from dew._rime.facts import (
     SETMAXNREG,
     SHARED_BUDGET,
     Architecture,
-    Clocked,
     Control,
-    Measured,
     Multiprocessor,
     RegisterRaises,
     capability,
     family_for as family,
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class Measured:
+    """Measured deployment telemetry for one GPU model, round-tripped by field name with Rust."""
+
+    fixed: float | None = None
+    bytes_per_second: float | None = None
+    launch: float | None = None
+    handoff: float | None = None
+    loaded_clock: float | None = None
+    l2_bytes_per_second: float | None = None
+    copy: tuple[float, float] | None = None
+    summed_walks: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class Clocked:
+    """Clocked per-die instruction and transfer latencies, round-tripped by field name with Rust."""
+
+    step: float | None = None
+    kernel_step: float | None = None
+    product: tuple[float, float] | None = None
+    barrier: float | None = None
+    copy: tuple[float, float] | None = None
+    mma: tuple[float, float] | None = None
+    fence: tuple[float, float] | None = None
+    store: tuple[float, float] | None = None
+    store_reduce: tuple[float, float] | None = None
+    gather: tuple[float, float] | None = None
+
 
 UNCLOCKED = Clocked()
 
@@ -119,15 +148,19 @@ class GpuTarget:
         object.__setattr__(made, "memory", handle.memory)
         object.__setattr__(made, "l2_bytes", handle.l2_bytes)
         object.__setattr__(made, "l2_partitions", handle.l2_partitions)
-        object.__setattr__(made, "measured", _frozen(handle.measured))
-        object.__setattr__(made, "clocked", _frozen(handle.clocked))
+        object.__setattr__(
+            made, "measured", _frozen({k: Measured(**v) for k, v in handle.measured.items()})
+        )
+        object.__setattr__(
+            made, "clocked", _frozen({k: Clocked(**v) for k, v in handle.clocked.items()})
+        )
         object.__setattr__(made, "int8_triton_gemm", handle.int8_triton_gemm)
         object.__setattr__(made, "triton_gemm_fusions", handle.triton_gemm_fusions)
         object.__setattr__(made, "dot_merger", handle.dot_merger)
         object.__setattr__(made, "vmem_rate", handle.vmem_rate)
         object.__setattr__(made, "compile_topology", handle.compile_topology)
         object.__setattr__(made, "host_links", _frozen(handle.host_links))
-        object.__setattr__(made, "clocks", handle.clocks())
+        object.__setattr__(made, "clocks", Clocked(**handle.clocks()))
         return made
 
     def __post_init__(self) -> None:
@@ -135,7 +168,7 @@ class GpuTarget:
         object.__setattr__(self, "measured", _frozen(self.measured))
         object.__setattr__(self, "clocked", _frozen(self.clocked))
         object.__setattr__(self, "host_links", _frozen(self.host_links))
-        object.__setattr__(self, "clocks", self._rime_handle.clocks())
+        object.__setattr__(self, "clocks", Clocked(**self._rime_handle.clocks()))
 
     def __getstate__(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if k != "_native_target"}
@@ -160,8 +193,8 @@ class GpuTarget:
             self.memory,
             self.l2_bytes,
             self.l2_partitions,
-            dict(self.measured),
-            dict(self.clocked),
+            self.measured,
+            self.clocked,
             self.int8_triton_gemm,
             self.triton_gemm_fusions,
             self.dot_merger,
@@ -241,7 +274,8 @@ class GpuTarget:
 
     @property
     def part(self) -> Measured | None:
-        return self._rime_handle.part()
+        raw = self._rime_handle.part()
+        return None if raw is None else Measured(**raw)
 
     @property
     def memory_rate(self) -> float | None:

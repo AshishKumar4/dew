@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Literal, TypedDict
+from typing import Literal, Protocol, TypedDict
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -418,7 +418,7 @@ class Serial:
     def hidden(self, tensor: float, issue: float) -> float: ...
     def replace(self, **kwargs: int | float) -> Serial: ...
 
-class Measured:
+class MeasuredDict(TypedDict):
     fixed: float | None
     bytes_per_second: float | None
     launch: float | None
@@ -427,19 +427,26 @@ class Measured:
     l2_bytes_per_second: float | None
     copy: tuple[float, float] | None
     summed_walks: bool
-    def __init__(
-        self,
-        fixed: float | None = None,
-        bytes_per_second: float | None = None,
-        launch: float | None = None,
-        handoff: float | None = None,
-        loaded_clock: float | None = None,
-        l2_bytes_per_second: float | None = None,
-        copy: tuple[float, float] | None = None,
-        summed_walks: bool = False,
-    ) -> None: ...
 
-class Clocked:
+class MeasuredLike(Protocol):
+    @property
+    def fixed(self) -> float | None: ...
+    @property
+    def bytes_per_second(self) -> float | None: ...
+    @property
+    def launch(self) -> float | None: ...
+    @property
+    def handoff(self) -> float | None: ...
+    @property
+    def loaded_clock(self) -> float | None: ...
+    @property
+    def l2_bytes_per_second(self) -> float | None: ...
+    @property
+    def copy(self) -> tuple[float, float] | None: ...
+    @property
+    def summed_walks(self) -> bool: ...
+
+class ClockedDict(TypedDict):
     step: float | None
     kernel_step: float | None
     product: tuple[float, float] | None
@@ -450,19 +457,28 @@ class Clocked:
     store: tuple[float, float] | None
     store_reduce: tuple[float, float] | None
     gather: tuple[float, float] | None
-    def __init__(
-        self,
-        step: float | None = None,
-        kernel_step: float | None = None,
-        product: tuple[float, float] | None = None,
-        barrier: float | None = None,
-        copy: tuple[float, float] | None = None,
-        mma: tuple[float, float] | None = None,
-        fence: tuple[float, float] | None = None,
-        store: tuple[float, float] | None = None,
-        store_reduce: tuple[float, float] | None = None,
-        gather: tuple[float, float] | None = None,
-    ) -> None: ...
+
+class ClockedLike(Protocol):
+    @property
+    def step(self) -> float | None: ...
+    @property
+    def kernel_step(self) -> float | None: ...
+    @property
+    def product(self) -> tuple[float, float] | None: ...
+    @property
+    def barrier(self) -> float | None: ...
+    @property
+    def copy(self) -> tuple[float, float] | None: ...
+    @property
+    def mma(self) -> tuple[float, float] | None: ...
+    @property
+    def fence(self) -> tuple[float, float] | None: ...
+    @property
+    def store(self) -> tuple[float, float] | None: ...
+    @property
+    def store_reduce(self) -> tuple[float, float] | None: ...
+    @property
+    def gather(self) -> tuple[float, float] | None: ...
 
 class Architecture:
     issuers: tuple[str, ...]
@@ -574,8 +590,8 @@ class TargetHandle:
     memory: int | None
     l2_bytes: int | None
     l2_partitions: int | None
-    measured: dict[str, Measured]
-    clocked: dict[str, Clocked]
+    measured: dict[str, MeasuredDict]
+    clocked: dict[str, ClockedDict]
     int8_triton_gemm: bool
     triton_gemm_fusions: bool
     dot_merger: bool
@@ -596,8 +612,8 @@ class TargetHandle:
         memory: int | None = None,
         l2_bytes: int | None = None,
         l2_partitions: int | None = None,
-        measured: Mapping[str, Measured] = ...,
-        clocked: Mapping[str, Clocked] = ...,
+        measured: Mapping[str, MeasuredDict | MeasuredLike] | None = None,
+        clocked: Mapping[str, ClockedDict | ClockedLike] | None = None,
         int8_triton_gemm: bool = False,
         triton_gemm_fusions: bool = True,
         dot_merger: bool = False,
@@ -606,8 +622,8 @@ class TargetHandle:
         host_links: Mapping[str, float] = ...,
     ) -> None: ...
     def architecture(self) -> Architecture: ...
-    def clocks(self) -> Clocked: ...
-    def part(self) -> Measured | None: ...
+    def clocks(self) -> ClockedDict: ...
+    def part(self) -> MeasuredDict | None: ...
     def measured_key(self) -> str | None: ...
     def clocked_key(self) -> str | None: ...
     def peaks_key(self) -> str | None: ...

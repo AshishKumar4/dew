@@ -112,15 +112,129 @@ fn extract_rate_map(obj: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, i64>> {
     Ok(out)
 }
 
-fn hash_opt_pair(h: &mut impl Hasher, v: Option<(f64, f64)>) {
-    match v {
-        None => 0u8.hash(h),
-        Some((a, b)) => {
-            1u8.hash(h);
-            hash_f64(h, a);
-            hash_f64(h, b);
+fn read_named_field<'py, T: FromPyObject<'py>>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        match dict.get_item(name)? {
+            Some(val) => val.extract(),
+            None => Err(PyValueError::new_err(format!("missing field {name:?}"))),
+        }
+    } else {
+        obj.getattr(name)?.extract()
+    }
+}
+
+fn check_allowed_dict_keys(obj: &Bound<'_, PyAny>, allowed: &[&str], kind: &str) -> PyResult<()> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        for (k, _) in dict.iter() {
+            let name: String = k.extract()?;
+            if !allowed.contains(&name.as_str()) {
+                return Err(PyTypeError::new_err(format!(
+                    "{kind} got unexpected field {name:?}"
+                )));
+            }
         }
     }
+    Ok(())
+}
+
+fn extract_named_map<T>(
+    obj: Option<&Bound<'_, PyAny>>,
+    parse: impl Fn(&Bound<'_, PyAny>) -> PyResult<T>,
+) -> PyResult<BTreeMap<String, T>> {
+    let mut out = BTreeMap::new();
+    let Some(mapping) = obj else {
+        return Ok(out);
+    };
+    for pair in mapping.call_method0("items")?.try_iter()? {
+        let (k, v): (String, Bound<'_, PyAny>) = pair?.extract()?;
+        out.insert(k, parse(&v)?);
+    }
+    Ok(out)
+}
+
+const MEASURED_FIELDS: &[&str] = &[
+    "fixed",
+    "bytes_per_second",
+    "launch",
+    "handoff",
+    "loaded_clock",
+    "l2_bytes_per_second",
+    "copy",
+    "summed_walks",
+];
+
+fn measured_to_pydict<'py>(py: Python<'py>, m: &Measured) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("fixed", m.fixed)?;
+    d.set_item("bytes_per_second", m.bytes_per_second)?;
+    d.set_item("launch", m.launch)?;
+    d.set_item("handoff", m.handoff)?;
+    d.set_item("loaded_clock", m.loaded_clock)?;
+    d.set_item("l2_bytes_per_second", m.l2_bytes_per_second)?;
+    d.set_item("copy", m.copy)?;
+    d.set_item("summed_walks", m.summed_walks)?;
+    Ok(d)
+}
+
+fn extract_measured(obj: &Bound<'_, PyAny>) -> PyResult<Measured> {
+    check_allowed_dict_keys(obj, MEASURED_FIELDS, "Measured")?;
+    Ok(Measured {
+        fixed: read_named_field(obj, "fixed")?,
+        bytes_per_second: read_named_field(obj, "bytes_per_second")?,
+        launch: read_named_field(obj, "launch")?,
+        handoff: read_named_field(obj, "handoff")?,
+        loaded_clock: read_named_field(obj, "loaded_clock")?,
+        l2_bytes_per_second: read_named_field(obj, "l2_bytes_per_second")?,
+        copy: read_named_field(obj, "copy")?,
+        summed_walks: read_named_field(obj, "summed_walks")?,
+    })
+}
+
+const CLOCKED_FIELDS: &[&str] = &[
+    "step",
+    "kernel_step",
+    "product",
+    "barrier",
+    "copy",
+    "mma",
+    "fence",
+    "store",
+    "store_reduce",
+    "gather",
+];
+
+fn clocked_to_pydict<'py>(py: Python<'py>, c: &Clocked) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("step", c.step)?;
+    d.set_item("kernel_step", c.kernel_step)?;
+    d.set_item("product", c.product)?;
+    d.set_item("barrier", c.barrier)?;
+    d.set_item("copy", c.copy)?;
+    d.set_item("mma", c.mma)?;
+    d.set_item("fence", c.fence)?;
+    d.set_item("store", c.store)?;
+    d.set_item("store_reduce", c.store_reduce)?;
+    d.set_item("gather", c.gather)?;
+    Ok(d)
+}
+
+fn extract_clocked(obj: &Bound<'_, PyAny>) -> PyResult<Clocked> {
+    check_allowed_dict_keys(obj, CLOCKED_FIELDS, "Clocked")?;
+    Ok(Clocked {
+        step: read_named_field(obj, "step")?,
+        kernel_step: read_named_field(obj, "kernel_step")?,
+        product: read_named_field(obj, "product")?,
+        barrier: read_named_field(obj, "barrier")?,
+        copy: read_named_field(obj, "copy")?,
+        mma: read_named_field(obj, "mma")?,
+        fence: read_named_field(obj, "fence")?,
+        store: read_named_field(obj, "store")?,
+        store_reduce: read_named_field(obj, "store_reduce")?,
+        gather: read_named_field(obj, "gather")?,
+    })
 }
 
 fn val_err(msg: impl ToString) -> PyErr {
@@ -1372,188 +1486,6 @@ impl PySerial {
     }
 }
 
-#[pyclass(name = "Measured", module = "_rime", frozen)]
-#[derive(Clone, Copy)]
-pub struct PyMeasured {
-    pub inner: Measured,
-}
-
-#[pymethods]
-impl PyMeasured {
-    #[new]
-    #[pyo3(signature = (*args, **kwargs))]
-    fn new(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        const FIELDS: &[&str] = &[
-            "fixed",
-            "bytes_per_second",
-            "launch",
-            "handoff",
-            "loaded_clock",
-            "l2_bytes_per_second",
-            "copy",
-            "summed_walks",
-        ];
-        let mut r = ArgReader::new("Measured", args, kwargs, FIELDS.len())?;
-        let inner = Measured {
-            fixed: r.next_or("fixed", None)?,
-            bytes_per_second: r.next_or("bytes_per_second", None)?,
-            launch: r.next_or("launch", None)?,
-            handoff: r.next_or("handoff", None)?,
-            loaded_clock: r.next_or("loaded_clock", None)?,
-            l2_bytes_per_second: r.next_or("l2_bytes_per_second", None)?,
-            copy: r.next_or("copy", None)?,
-            summed_walks: r.next_or("summed_walks", false)?,
-        };
-        r.finish(FIELDS)?;
-        Ok(Self { inner })
-    }
-
-    #[getter] fn fixed(&self) -> Option<f64> { self.inner.fixed }
-    #[getter] fn bytes_per_second(&self) -> Option<f64> { self.inner.bytes_per_second }
-    #[getter] fn launch(&self) -> Option<f64> { self.inner.launch }
-    #[getter] fn handoff(&self) -> Option<f64> { self.inner.handoff }
-    #[getter] fn loaded_clock(&self) -> Option<f64> { self.inner.loaded_clock }
-    #[getter] fn l2_bytes_per_second(&self) -> Option<f64> { self.inner.l2_bytes_per_second }
-    #[getter] fn copy(&self) -> Option<(f64, f64)> { self.inner.copy }
-    #[getter] fn summed_walks(&self) -> bool { self.inner.summed_walks }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyMeasured>>()
-            .is_ok_and(|o| self.inner == o.inner)
-    }
-
-    fn __hash__(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let m = self.inner;
-        hash_opt_f64(&mut h, m.fixed);
-        hash_opt_f64(&mut h, m.bytes_per_second);
-        hash_opt_f64(&mut h, m.launch);
-        hash_opt_f64(&mut h, m.handoff);
-        hash_opt_f64(&mut h, m.loaded_clock);
-        hash_opt_f64(&mut h, m.l2_bytes_per_second);
-        hash_opt_pair(&mut h, m.copy);
-        m.summed_walks.hash(&mut h);
-        h.finish()
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let cls = py.get_type::<PyMeasured>();
-        let m = self.inner;
-        let args = (
-            m.fixed,
-            m.bytes_per_second,
-            m.launch,
-            m.handoff,
-            m.loaded_clock,
-            m.l2_bytes_per_second,
-            m.copy,
-            m.summed_walks,
-        );
-        (cls, args).into_pyobject(py)
-    }
-}
-
-#[pyclass(name = "Clocked", module = "_rime", frozen)]
-#[derive(Clone, Copy)]
-pub struct PyClocked {
-    pub inner: Clocked,
-}
-
-#[pymethods]
-impl PyClocked {
-    #[new]
-    #[pyo3(signature = (*args, **kwargs))]
-    fn new(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        const FIELDS: &[&str] = &[
-            "step",
-            "kernel_step",
-            "product",
-            "barrier",
-            "copy",
-            "mma",
-            "fence",
-            "store",
-            "store_reduce",
-            "gather",
-        ];
-        let mut r = ArgReader::new("Clocked", args, kwargs, FIELDS.len())?;
-        let inner = Clocked {
-            step: r.next_or("step", None)?,
-            kernel_step: r.next_or("kernel_step", None)?,
-            product: r.next_or("product", None)?,
-            barrier: r.next_or("barrier", None)?,
-            copy: r.next_or("copy", None)?,
-            mma: r.next_or("mma", None)?,
-            fence: r.next_or("fence", None)?,
-            store: r.next_or("store", None)?,
-            store_reduce: r.next_or("store_reduce", None)?,
-            gather: r.next_or("gather", None)?,
-        };
-        r.finish(FIELDS)?;
-        Ok(Self { inner })
-    }
-
-    #[getter] fn step(&self) -> Option<f64> { self.inner.step }
-    #[getter] fn kernel_step(&self) -> Option<f64> { self.inner.kernel_step }
-    #[getter] fn product(&self) -> Option<(f64, f64)> { self.inner.product }
-    #[getter] fn barrier(&self) -> Option<f64> { self.inner.barrier }
-    #[getter] fn copy(&self) -> Option<(f64, f64)> { self.inner.copy }
-    #[getter] fn mma(&self) -> Option<(f64, f64)> { self.inner.mma }
-    #[getter] fn fence(&self) -> Option<(f64, f64)> { self.inner.fence }
-    #[getter] fn store(&self) -> Option<(f64, f64)> { self.inner.store }
-    #[getter] fn store_reduce(&self) -> Option<(f64, f64)> { self.inner.store_reduce }
-    #[getter] fn gather(&self) -> Option<(f64, f64)> { self.inner.gather }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyClocked>>()
-            .is_ok_and(|o| self.inner == o.inner)
-    }
-
-    fn __hash__(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let c = self.inner;
-        hash_opt_f64(&mut h, c.step);
-        hash_opt_f64(&mut h, c.kernel_step);
-        hash_opt_pair(&mut h, c.product);
-        hash_opt_f64(&mut h, c.barrier);
-        hash_opt_pair(&mut h, c.copy);
-        hash_opt_pair(&mut h, c.mma);
-        hash_opt_pair(&mut h, c.fence);
-        hash_opt_pair(&mut h, c.store);
-        hash_opt_pair(&mut h, c.store_reduce);
-        hash_opt_pair(&mut h, c.gather);
-        h.finish()
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let cls = py.get_type::<PyClocked>();
-        let c = self.inner;
-        let args = (
-            c.step,
-            c.kernel_step,
-            c.product,
-            c.barrier,
-            c.copy,
-            c.mma,
-            c.fence,
-            c.store,
-            c.store_reduce,
-            c.gather,
-        );
-        (cls, args).into_pyobject(py)
-    }
-}
-
 #[pyclass(name = "Architecture", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyArchitecture {
@@ -1965,8 +1897,8 @@ impl PyTargetHandle {
         memory=None,
         l2_bytes=None,
         l2_partitions=None,
-        measured=BTreeMap::new(),
-        clocked=BTreeMap::new(),
+        measured=None,
+        clocked=None,
         int8_triton_gemm=false,
         triton_gemm_fusions=true,
         dot_merger=false,
@@ -1986,8 +1918,8 @@ impl PyTargetHandle {
         memory: Option<i64>,
         l2_bytes: Option<i64>,
         l2_partitions: Option<i64>,
-        measured: BTreeMap<String, PyMeasured>,
-        clocked: BTreeMap<String, PyClocked>,
+        measured: Option<&Bound<'_, PyAny>>,
+        clocked: Option<&Bound<'_, PyAny>>,
         int8_triton_gemm: bool,
         triton_gemm_fusions: bool,
         dot_merger: bool,
@@ -1995,14 +1927,8 @@ impl PyTargetHandle {
         compile_topology: Option<String>,
         host_links: BTreeMap<String, f64>,
     ) -> PyResult<Self> {
-        let measured_map = measured
-            .into_iter()
-            .map(|(k, m)| (k, m.inner))
-            .collect();
-        let clocked_map = clocked
-            .into_iter()
-            .map(|(k, c)| (k, c.inner))
-            .collect();
+        let measured_map = extract_named_map(measured, extract_measured)?;
+        let clocked_map = extract_named_map(clocked, extract_clocked)?;
         let spec = TargetSpec {
             generation,
             device_kind,
@@ -2054,16 +1980,16 @@ impl PyTargetHandle {
     #[getter]
     fn measured<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
-        for (k, &m) in &self.priced.spec().measured {
-            out.set_item(k, PyMeasured { inner: m })?;
+        for (k, m) in &self.priced.spec().measured {
+            out.set_item(k, measured_to_pydict(py, m)?)?;
         }
         Ok(out)
     }
     #[getter]
     fn clocked<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
-        for (k, &c) in &self.priced.spec().clocked {
-            out.set_item(k, PyClocked { inner: c })?;
+        for (k, c) in &self.priced.spec().clocked {
+            out.set_item(k, clocked_to_pydict(py, c)?)?;
         }
         Ok(out)
     }
@@ -2101,14 +2027,16 @@ impl PyTargetHandle {
         }
     }
 
-    fn clocks(&self) -> PyClocked {
-        PyClocked {
-            inner: self.priced.spec().clocks(),
-        }
+    fn clocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        clocked_to_pydict(py, &self.priced.spec().clocks())
     }
 
-    fn part(&self) -> Option<PyMeasured> {
-        self.priced.spec().part().map(|inner| PyMeasured { inner })
+    fn part<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.priced
+            .spec()
+            .part()
+            .map(|m| measured_to_pydict(py, &m))
+            .transpose()
     }
 
     fn measured_key(&self) -> Option<&str> {
@@ -2901,8 +2829,6 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRegisterRaises>()?;
     m.add_class::<PyControl>()?;
     m.add_class::<PyMultiprocessor>()?;
-    m.add_class::<PyMeasured>()?;
-    m.add_class::<PyClocked>()?;
     m.add_class::<PyArchitecture>()?;
     m.add_class::<PyResidualEstimate>()?;
     m.add_class::<PyResidualCalibrator>()?;

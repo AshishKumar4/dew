@@ -7,9 +7,20 @@
 
 use std::collections::BTreeMap;
 
+use thiserror::Error;
+
 use crate::catalog::pinned_facts_for;
 use crate::nvgpu_lean::NvgpuLeanFacts;
 use crate::FactsError;
+
+/// Error returned by exact roofline/chain bounds or residual calibration.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum BoundsError {
+    #[error(transparent)]
+    Facts(#[from] FactsError),
+    #[error("invalid bounds or residual model: {0}")]
+    InvalidModel(String),
+}
 
 /// Exact ceiling division `ceil(a / b)` without overflow on `a + b - 1`.
 #[inline]
@@ -347,22 +358,22 @@ fn positive_i64_u128(v: Option<i64>) -> Option<u128> {
 
 impl SkuBounds {
     /// Constructs exact `NV.Bounds` capacities directly from parsed `nvgpu-lean` facts.
-    pub fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, FactsError> {
+    pub fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
         let sms = facts
             .sms
             .map(std::num::NonZeroU32::get)
-            .ok_or_else(|| FactsError::InvalidModel(format!("facts for {:?} missing sms", facts.part)))?;
+            .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing sms", facts.part)))?;
         let smsps = facts
             .smsps
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
-            .ok_or_else(|| FactsError::InvalidModel(format!("facts for {:?} missing smsps", facts.part)))?;
+            .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing smsps", facts.part)))?;
         let clock_mhz = facts
             .clock_mhz
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.round() as u64)
             .filter(|&v| v > 0)
-            .ok_or_else(|| FactsError::InvalidModel(format!("facts for {:?} missing clockMHz", facts.part)))?;
+            .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing clockMHz", facts.part)))?;
 
         let clock_u = u128::from(clock_mhz);
         let sms_u = u128::from(sms);
@@ -488,7 +499,7 @@ impl SkuBounds {
     }
 
     /// Loads exact bounds directly from the pinned `nvgpu-lean` SKU facts bundle.
-    pub fn for_sku(sku: &str) -> Result<Self, FactsError> {
+    pub fn for_sku(sku: &str) -> Result<Self, BoundsError> {
         let facts =
             pinned_facts_for(sku).ok_or_else(|| FactsError::UnknownTarget(sku.to_string()))?;
         Self::from_facts(facts)
@@ -500,14 +511,14 @@ impl SkuBounds {
     }
 
     /// Evaluates a workload's multi-resource lower bound (`Bound`).
-    pub fn roofline_bound(&self, spec: &str, workload: &WorkloadDemands) -> Result<Bound, FactsError> {
+    pub fn roofline_bound(&self, spec: &str, workload: &WorkloadDemands) -> Result<Bound, BoundsError> {
         let mut terms = Vec::new();
-        let mut push_rated = |res: Option<&RatedResource>, work: u128, label: &str| -> Result<(), FactsError> {
+        let mut push_rated = |res: Option<&RatedResource>, work: u128, label: &str| -> Result<(), BoundsError> {
             if work == 0 {
                 return Ok(());
             }
             let r = res.ok_or_else(|| {
-                FactsError::InvalidModel(format!("SKU {:?} has no {label} resource", self.sku))
+                BoundsError::InvalidModel(format!("SKU {:?} has no {label} resource", self.sku))
             })?;
             terms.push(BoundTerm {
                 resource: r.name.clone(),
@@ -542,7 +553,7 @@ impl SkuBounds {
                 continue;
             }
             let pipe = self.pipes.get(op).ok_or_else(|| {
-                FactsError::InvalidModel(format!("SKU {:?} has no pipe fact for opcode {op:?}", self.sku))
+                BoundsError::InvalidModel(format!("SKU {:?} has no pipe fact for opcode {op:?}", self.sku))
             })?;
             terms.push(BoundTerm {
                 resource: pipe.name.clone(),
@@ -606,7 +617,7 @@ pub struct ResidualCalibrator {
     pub posterior_cov: Vec<f64>,
 }
 
-fn invert_spd_or_pivoted(mut a: Vec<f64>, n: usize) -> Result<Vec<f64>, FactsError> {
+fn invert_spd_or_pivoted(mut a: Vec<f64>, n: usize) -> Result<Vec<f64>, BoundsError> {
     let mut inv = vec![0.0; n * n];
     for i in 0..n {
         inv[i * n + i] = 1.0;
@@ -622,7 +633,7 @@ fn invert_spd_or_pivoted(mut a: Vec<f64>, n: usize) -> Result<Vec<f64>, FactsErr
             }
         }
         if !pivot_abs.is_finite() || pivot_abs <= 1e-15 {
-            return Err(FactsError::InvalidModel(
+            return Err(BoundsError::InvalidModel(
                 "singular normal equations while fitting residual calibrator".into(),
             ));
         }
@@ -675,10 +686,10 @@ impl ResidualCalibrator {
         weights: Vec<f64>,
         noise_var: f64,
         posterior_cov: Vec<f64>,
-    ) -> Result<Self, FactsError> {
+    ) -> Result<Self, BoundsError> {
         let d = weights.len();
         if feature_means.len() != d || feature_scales.len() != d {
-            return Err(FactsError::InvalidModel(format!(
+            return Err(BoundsError::InvalidModel(format!(
                 "feature normalization lengths ({}, {}) must match weights length {d}",
                 feature_means.len(),
                 feature_scales.len()
@@ -686,7 +697,7 @@ impl ResidualCalibrator {
         }
         let dim = d + 1;
         if posterior_cov.len() != dim * dim {
-            return Err(FactsError::InvalidModel(format!(
+            return Err(BoundsError::InvalidModel(format!(
                 "posterior_cov length {} must equal {}x{}",
                 posterior_cov.len(),
                 dim,
@@ -701,7 +712,7 @@ impl ResidualCalibrator {
             || weights.iter().any(|v| !v.is_finite())
             || posterior_cov.iter().any(|v| !v.is_finite())
         {
-            return Err(FactsError::InvalidModel(
+            return Err(BoundsError::InvalidModel(
                 "residual calibrator parameters must be finite with positive scales and non-negative variance".into(),
             ));
         }
@@ -721,14 +732,14 @@ impl ResidualCalibrator {
     /// computes exact effective degrees of freedom `tr(H)`, unbiased residual variance `noise_var`,
     /// and posterior covariance `noise_var * (X^T X + Lambda)^{-1}` so predictive `sigma_seconds`
     /// widens automatically on out-of-distribution shapes.
-    pub fn fit_ridge(samples: &[ResidualSample], ridge_lambda: f64) -> Result<Self, FactsError> {
+    pub fn fit_ridge(samples: &[ResidualSample], ridge_lambda: f64) -> Result<Self, BoundsError> {
         if samples.is_empty() {
-            return Err(FactsError::InvalidModel(
+            return Err(BoundsError::InvalidModel(
                 "residual calibration requires at least one sample".into(),
             ));
         }
         if !ridge_lambda.is_finite() || ridge_lambda <= 0.0 {
-            return Err(FactsError::InvalidModel(
+            return Err(BoundsError::InvalidModel(
                 "ridge_lambda must be strictly positive and finite".into(),
             ));
         }
@@ -737,7 +748,7 @@ impl ResidualCalibrator {
         let mut residuals = Vec::with_capacity(n);
         for (idx, s) in samples.iter().enumerate() {
             if s.features.len() != d {
-                return Err(FactsError::InvalidModel(format!(
+                return Err(BoundsError::InvalidModel(format!(
                     "sample {idx} has {} features, expected {d}",
                     s.features.len()
                 )));
@@ -748,7 +759,7 @@ impl ResidualCalibrator {
                 || s.observed_seconds <= 0.0
                 || s.features.iter().any(|v| !v.is_finite())
             {
-                return Err(FactsError::InvalidModel(format!(
+                return Err(BoundsError::InvalidModel(format!(
                     "sample {idx} must have positive finite timings and finite features"
                 )));
             }
@@ -845,21 +856,21 @@ impl ResidualCalibrator {
 
     /// Evaluates calibrated `(mu_seconds, sigma_seconds)` for a physics runtime estimate and
     /// feature vector.
-    pub fn predict(&self, physics_seconds: f64, features: &[f64]) -> Result<ResidualEstimate, FactsError> {
+    pub fn predict(&self, physics_seconds: f64, features: &[f64]) -> Result<ResidualEstimate, BoundsError> {
         if !physics_seconds.is_finite() || physics_seconds <= 0.0 {
-            return Err(FactsError::InvalidModel(
+            return Err(BoundsError::InvalidModel(
                 "physics_seconds must be strictly positive and finite".into(),
             ));
         }
         let d = self.weights.len();
         if features.len() != d {
-            return Err(FactsError::InvalidModel(format!(
+            return Err(BoundsError::InvalidModel(format!(
                 "expected {d} residual features, got {}",
                 features.len()
             )));
         }
         if features.iter().any(|v| !v.is_finite()) {
-            return Err(FactsError::InvalidModel(
+            return Err(BoundsError::InvalidModel(
                 "residual features must be finite".into(),
             ));
         }
@@ -883,7 +894,7 @@ impl ResidualCalibrator {
         let pred_var = (self.noise_var + leverage.max(0.0)).max(0.0);
         let log_sigma = pred_var.sqrt();
         let log_mu = physics_seconds.ln() + delta;
-        let mu_seconds = (log_mu + 0.5 * pred_var).exp();
+        let mu_seconds = physics_seconds * (delta + 0.5 * pred_var).exp();
         let sigma_seconds = if pred_var == 0.0 {
             0.0
         } else {

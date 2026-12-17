@@ -30,8 +30,6 @@ ISSUED_UNITS: tuple[str, ...] = tuple(_rime.ISSUED_UNITS)
 RegisterRaises = _rime.RegisterRaises
 Control = _rime.Control
 Multiprocessor = _rime.Multiprocessor
-Measured = _rime.Measured
-Clocked = _rime.Clocked
 Architecture = _rime.Architecture
 ResidualEstimate = _rime.ResidualEstimate
 ResidualCalibrator = _rime.ResidualCalibrator
@@ -46,8 +44,6 @@ VALUE_TYPES: tuple[type, ...] = (
     RegisterRaises,
     Control,
     Multiprocessor,
-    Measured,
-    Clocked,
     Architecture,
     ResidualCalibrator,
     Chain,

@@ -452,7 +452,8 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
 
     # Exercise real TPU `MxuIssuer.row_shifted` (`pltpu.roll`) for both shifted values and zero-cost
     # emitted pricing under `v5e`.
-    tpu_family = bundles.of("v5e", jnp.bfloat16)
+    tpu_family = bundles.of("v5e", jnp.bfloat16, tpu=True)
+    assert tpu_family is not None
     tile = np.arange(32 * 8, dtype=np.float32).reshape(32, 8)
     with generation.assumed("v5e"):
         traced_shift = jax.make_jaxpr(
@@ -516,3 +517,36 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     zero_limit = dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
+
+    # Named Rust codec round-trip for Measured/Clocked preserves dataclass replace semantics
+    # without positional tuple swaps across identically typed Option<(f64, f64)> suffixes.
+    b200 = generation.gpu_target("NVIDIA B200")
+    assert set(targets.Measured.__dataclass_fields__) == set(handle.measured[h100.device_kind])
+    assert set(targets.Clocked.__dataclass_fields__) == set(b200._rime_handle.clocked[b200.device_kind])
+    assert h100.part is not None
+    no_l2 = dataclasses.replace(
+        h100,
+        measured={
+            **h100.measured,
+            h100.device_kind: dataclasses.replace(
+                h100.part, copy=(1000e-9, 0.0), l2_bytes_per_second=None
+            ),
+        },
+    )
+    assert no_l2.copy_latency == (1000e-9, 0.0) and no_l2.l2_rate is None
+    retimed_clocks = dataclasses.replace(
+        b200.clocks,
+        store=(1.2e-7, 3.0e-12),
+        store_reduce=(1.5e-7, 4.0e-12),
+        gather=(2.0e-7, 5.0e-12),
+    )
+    retimed_b200 = dataclasses.replace(
+        b200, clocked={**b200.clocked, b200.device_kind: retimed_clocks}
+    )
+    assert retimed_b200.store_latency == (1.2e-7, 3.0e-12)
+    assert retimed_b200.store_reduce_latency == (1.5e-7, 4.0e-12)
+    assert retimed_b200.gather_latency == (2.0e-7, 5.0e-12)
+    copy_chain = facts.Work(chains=(facts.Chain(copies=1, copy_bytes=4096, stages=2),))
+    assert facts.chained(copy_chain, no_l2) == pytest.approx(1000e-9)
+    store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))
+    assert facts.chained(store_chain, retimed_b200) == pytest.approx(1.2e-7 + 3.0e-9)

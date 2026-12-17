@@ -64,8 +64,6 @@ pub enum FactsError {
     UnrepresentableRate { rate: &'static str },
     #[error("invalid facts JSON: {0}")]
     InvalidJson(String),
-    #[error("invalid bounds or residual model: {0}")]
-    InvalidModel(String),
     #[error("unknown Work field {0:?}")]
     UnknownWorkField(String),
     #[error("facts SKU/ISA mismatch: expected ({expected_sku}, {expected_isa}), got ({actual_sku}, {actual_isa})")]

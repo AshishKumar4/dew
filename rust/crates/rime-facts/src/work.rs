@@ -1289,19 +1289,6 @@ impl UnitSeconds {
     }
 }
 
-/// Slice ranges `(from, to)` partitioning `unit_items` into the 9 `UnitSeconds` buckets.
-pub const UNIT_ITEM_RANGES: [(usize, usize); 9] = [
-    (0, 5),
-    (5, 8),
-    (8, 9),
-    (9, 11),
-    (11, 13),
-    (13, 14),
-    (14, 20),
-    (20, 21),
-    (21, 22),
-];
-
 /// Each unit's amounts and their rates, unit by unit (`UNIT_ITEM_RANGES`): the one table read by
 /// canonical pricing (`units_seconds_scalars`), unpriced reporting (`units`), and MILP lower bounds.
 /// `quad_reductions` and `unpriced_operations` price at no rate.
@@ -2220,6 +2207,19 @@ pub fn mode_work_field(mode: &str) -> &'static str {
         _ => "unpriced_operations",
     }
 }
+
+/// Slice ranges `(from, to)` partitioning `unit_items` into the 9 `UnitSeconds` buckets.
+pub const UNIT_ITEM_RANGES: [(usize, usize); 9] = [
+    (0, 5),
+    (5, 8),
+    (8, 9),
+    (9, 11),
+    (11, 13),
+    (13, 14),
+    (14, 20),
+    (20, 21),
+    (21, 22),
+];
 
 #[cfg(test)]
 mod tests {
