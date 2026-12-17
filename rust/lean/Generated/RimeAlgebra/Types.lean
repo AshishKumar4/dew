@@ -3,6 +3,7 @@
 module
 public import Aeneas
 public import Rime.Float.Model
+public import RimeAlgebra.TypesExternal
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -22,6 +23,56 @@ set_option maxRecDepth 2048
 namespace rime_algebra
 variable [Division]
 set_option linter.concreteInstances false
+
+/-- [rime_algebra::validate::choice::ChoiceProblem]
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 20:0-32:1
+    Visibility: public -/
+structure validate.choice.ChoiceProblem where
+  num_classes : Std.Usize
+  node_owner : alloc.vec.Vec Std.Usize
+  child_indptr : alloc.vec.Vec Std.Usize
+  child_classes : alloc.vec.Vec Std.Usize
+  roots : alloc.vec.Vec Std.Usize
+  cut_indptr : alloc.vec.Vec Std.Usize
+  cut_nodes : alloc.vec.Vec Std.Usize
+  sum_width : Std.Usize
+  sums : alloc.vec.Vec (alloc.vec.Vec F64)
+  max_width : Std.Usize
+  maxes : alloc.vec.Vec (alloc.vec.Vec F64)
+
+/-- [rime_algebra::validate::choice::Choice]
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 37:0-40:1
+    Visibility: public -/
+structure validate.choice.Choice where
+  chosen : alloc.vec.Vec (Option Std.Usize)
+  rank : alloc.vec.Vec Std.Usize
+
+/-- [rime_algebra::validate::choice::Price]
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 46:0-49:1
+    Visibility: public -/
+structure validate.choice.Price where
+  sums : alloc.vec.Vec F64
+  maxes : alloc.vec.Vec F64
+
+/-- [rime_algebra::validate::choice::ChoiceFault]
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 53:0-68:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.choice.ChoiceFault where
+| Layout : validate.choice.ChoiceFault
+| Owner : validate.choice.ChoiceFault
+| Price : validate.choice.ChoiceFault
+| Closure : validate.choice.ChoiceFault
+| Order : validate.choice.ChoiceFault
+| Root : validate.choice.ChoiceFault
+| Cut : validate.choice.ChoiceFault
+
+/-- [rime_algebra::validate::choice::ChoiceRejected]
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 72:0-75:1
+    Visibility: public -/
+structure validate.choice.ChoiceRejected where
+  «at» : Std.Usize
+  fault : validate.choice.ChoiceFault
 
 /-- [rime_algebra::validate::kernel::DtypeKind]
     Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 316:0-324:1

@@ -4,6 +4,7 @@ module
 public import Aeneas
 public import Rime.Float.Model
 public import RimeAlgebra.Types
+public import RimeAlgebra.FunsExternal
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -20,9 +21,814 @@ set_option maxHeartbeats 1000000
 /- You can set the `maxRecDepth` value with the `-max-recdepth` CLI option -/
 set_option maxRecDepth 2048
 
+/- You can remove the following line by using the CLI option `-all-computable`: -/
+noncomputable section
+
 namespace rime_algebra
 variable [Division]
 set_option linter.concreteInstances false
+
+/-- [rime_algebra::validate::choice::rows_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 80:4-82:5 -/
+@[rust_loop_body]
+def validate.choice.rows_of_loop.body
+  (rows : Slice (alloc.vec.Vec F64)) (width : Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len rows
+  if k < i
+  then
+    let v ← Slice.index_usize rows k
+    let i1 := alloc.vec.Vec.len v
+    if i1 = width
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::choice::rows_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 80:4-82:5 -/
+@[rust_loop]
+def validate.choice.rows_of_loop
+  (rows : Slice (alloc.vec.Vec F64)) (width : Std.Usize) (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.choice.rows_of_loop.body rows width k1)
+    k
+
+/-- [rime_algebra::validate::choice::rows_of]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 78:0-84:1 -/
+def validate.choice.rows_of
+  (rows : Slice (alloc.vec.Vec F64)) (width : Std.Usize) : Result Bool := do
+  let k ← validate.choice.rows_of_loop rows width 0#usize
+  let i := Slice.len rows
+  ok (k = i)
+
+/-- [rime_algebra::validate::choice::nonneg]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 89:4-91:5 -/
+@[rust_loop_body]
+def validate.choice.nonneg_loop.body
+  (xs : Slice F64) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len xs
+  if k < i
+  then
+    let fl ← Slice.index_usize xs k
+    if fl >= (F64.ofBits 0#64)
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::choice::nonneg]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 89:4-91:5 -/
+@[rust_loop]
+def validate.choice.nonneg_loop
+  (xs : Slice F64) (k : Std.Usize) : Result Std.Usize := do
+  loop
+    (fun k1 => validate.choice.nonneg_loop.body xs k1)
+    k
+
+/-- [rime_algebra::validate::choice::nonneg]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 87:0-93:1 -/
+def validate.choice.nonneg (xs : Slice F64) : Result Bool := do
+  let k ← validate.choice.nonneg_loop xs 0#usize
+  let i := Slice.len xs
+  ok (k = i)
+
+/-- [rime_algebra::validate::replay::all_below]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
+@[rust_loop_body]
+def validate.replay.all_below_loop.body
+  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len xs
+  if k < i
+  then
+    let i1 ← Slice.index_usize xs k
+    if i1 < n
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::replay::all_below]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
+@[rust_loop]
+def validate.replay.all_below_loop
+  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.replay.all_below_loop.body xs n k1)
+    k
+
+/-- [rime_algebra::validate::replay::all_below]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 972:0-978:1 -/
+def validate.replay.all_below
+  (xs : Slice Std.Usize) (n : Std.Usize) : Result Bool := do
+  let k ← validate.replay.all_below_loop xs n 0#usize
+  let i := Slice.len xs
+  ok (k = i)
+
+/-- [rime_algebra::validate::kernel::spans_ok]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
+@[rust_loop_body]
+def validate.kernel.spans_ok_loop.body
+  (indptr : Slice Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len indptr
+  if k < i
+  then
+    let i1 ← k - 1#usize
+    let i2 ← Slice.index_usize indptr i1
+    let i3 ← Slice.index_usize indptr k
+    if i2 <= i3
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::kernel::spans_ok]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
+@[rust_loop]
+def validate.kernel.spans_ok_loop
+  (indptr : Slice Std.Usize) (k : Std.Usize) : Result Std.Usize := do
+  loop
+    (fun k1 => validate.kernel.spans_ok_loop.body indptr k1)
+    k
+
+/-- [rime_algebra::validate::kernel::spans_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 643:0-652:1 -/
+def validate.kernel.spans_ok
+  (indptr : Slice Std.Usize) (len : Std.Usize) : Result Bool := do
+  let b ← core.slice.Slice.is_empty indptr
+  if b
+  then ok false
+  else
+    let i ← Slice.index_usize indptr 0#usize
+    if i != 0#usize
+    then ok false
+    else
+      let i1 := Slice.len indptr
+      let i2 ← i1 - 1#usize
+      let i3 ← Slice.index_usize indptr i2
+      if i3 != len
+      then ok false
+      else
+        let k ← validate.kernel.spans_ok_loop indptr 1#usize
+        let i4 := Slice.len indptr
+        ok (k = i4)
+
+/-- [rime_algebra::validate::choice::laid_out]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 96:0-111:1 -/
+def validate.choice.laid_out
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Bool
+  := do
+  let nodes := alloc.vec.Vec.len p.node_owner
+  let i := alloc.vec.Vec.len c.chosen
+  if i = p.num_classes
+  then
+    let i1 := alloc.vec.Vec.len c.rank
+    if i1 = p.num_classes
+    then
+      let s := alloc.vec.Vec.deref p.node_owner
+      let b ← validate.replay.all_below s p.num_classes
+      if b
+      then
+        let s1 := alloc.vec.Vec.deref p.child_indptr
+        let i2 := alloc.vec.Vec.len p.child_classes
+        let b1 ← validate.kernel.spans_ok s1 i2
+        if b1
+        then
+          let i3 := alloc.vec.Vec.len p.child_indptr
+          let i4 ← i3 - 1#usize
+          if i4 = nodes
+          then
+            let s2 := alloc.vec.Vec.deref p.child_classes
+            let b2 ← validate.replay.all_below s2 p.num_classes
+            if b2
+            then
+              let s3 := alloc.vec.Vec.deref p.roots
+              let b3 ← validate.replay.all_below s3 p.num_classes
+              if b3
+              then
+                let s4 := alloc.vec.Vec.deref p.cut_indptr
+                let i5 := alloc.vec.Vec.len p.cut_nodes
+                let b4 ← validate.kernel.spans_ok s4 i5
+                if b4
+                then
+                  let s5 := alloc.vec.Vec.deref p.cut_nodes
+                  let b5 ← validate.replay.all_below s5 nodes
+                  if b5
+                  then
+                    let i6 := alloc.vec.Vec.len p.sums
+                    if i6 = nodes
+                    then
+                      let s6 := alloc.vec.Vec.deref p.sums
+                      let b6 ← validate.choice.rows_of s6 p.sum_width
+                      if b6
+                      then
+                        let i7 := alloc.vec.Vec.len p.maxes
+                        if i7 = nodes
+                        then
+                          let s7 := alloc.vec.Vec.deref p.maxes
+                          validate.choice.rows_of s7 p.max_width
+                        else ok false
+                      else ok false
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [rime_algebra::validate::choice::chosen_fault]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 124:4-126:5 -/
+@[rust_loop_body]
+def validate.choice.chosen_fault_loop.body
+  (c : validate.choice.Choice) (k : Std.Usize) (kids : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (ControlFlow Std.Usize (validate.choice.Choice × Std.Usize))
+  := do
+  let i := Slice.len kids
+  if j < i
+  then
+    let i1 ← Slice.index_usize kids j
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i1
+    let b := core.option.Option.is_some o
+    if b
+    then
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          c.rank i1
+      let i3 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          c.rank k
+      if i2 < i3
+      then let j1 ← j + 1#usize
+           ok (cont j1)
+      else ok (done (c, j))
+    else ok (done (c, j))
+  else ok (done (c, j))
+
+/-- [rime_algebra::validate::choice::chosen_fault]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 124:4-126:5 -/
+@[rust_loop]
+def validate.choice.chosen_fault_loop
+  (c : validate.choice.Choice) (k : Std.Usize) (kids : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (validate.choice.Choice × Std.Usize)
+  := do
+  loop
+    (fun j1 => validate.choice.chosen_fault_loop.body c k kids j1)
+    j
+
+/-- [rime_algebra::validate::choice::chosen_fault]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 115:0-134:1 -/
+def validate.choice.chosen_fault
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) (m : Std.Usize) :
+  Result (Option validate.choice.ChoiceFault)
+  := do
+  let i := alloc.vec.Vec.len p.node_owner
+  if m >= i
+  then ok (some validate.choice.ChoiceFault.Owner)
+  else
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        p.node_owner m
+    if i1 != k
+    then ok (some validate.choice.ChoiceFault.Owner)
+    else
+      let v ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec F64)) p.sums m
+      let s := alloc.vec.Vec.deref v
+      let b ← validate.choice.nonneg s
+      if b
+      then
+        let v1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec F64)) p.maxes m
+        let s1 := alloc.vec.Vec.deref v1
+        let b1 ← validate.choice.nonneg s1
+        if b1
+        then
+          let i2 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              Std.Usize) p.child_indptr m
+          let i3 ← m + 1#usize
+          let i4 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              Std.Usize) p.child_indptr i3
+          let kids ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+              Std.Usize) p.child_classes { start := i2, «end» := i4 }
+          let (c1, j) ← validate.choice.chosen_fault_loop c k kids 0#usize
+          let i5 := Slice.len kids
+          if j = i5
+          then ok none
+          else
+            let i6 ← Slice.index_usize kids j
+            let o ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                (Option Std.Usize)) c1.chosen i6
+            let b2 := core.option.Option.is_none o
+            if b2
+            then ok (some validate.choice.ChoiceFault.Closure)
+            else ok (some validate.choice.ChoiceFault.Order)
+        else ok (some validate.choice.ChoiceFault.Price)
+      else ok (some validate.choice.ChoiceFault.Price)
+
+/-- [rime_algebra::validate::choice::takes]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 137:0-142:1 -/
+def validate.choice.takes
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (m : Std.Usize) :
+  Result Bool
+  := do
+  let i ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      p.node_owner m
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+      Std.Usize)) c.chosen i
+  match o with
+  | none => ok false
+  | some x => ok (x = m)
+
+/-- [rime_algebra::validate::choice::takes_cut]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 148:4-150:5 -/
+@[rust_loop_body]
+def validate.choice.takes_cut_loop.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (nodes : Slice Std.Usize) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i3 := Slice.len nodes
+  if j < i3
+  then
+    let i4 ← Slice.index_usize nodes j
+    let b ←
+      validate.choice.takes
+        {
+          num_classes := i,
+          node_owner := v,
+          child_indptr := v1,
+          child_classes := v2,
+          roots := v3,
+          cut_indptr := v4,
+          cut_nodes := v5,
+          sum_width := i1,
+          sums := v6,
+          max_width := i2,
+          maxes := v7
+        } c i4
+    if b
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::choice::takes_cut]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 148:4-150:5 -/
+@[rust_loop]
+def validate.choice.takes_cut_loop
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (nodes : Slice Std.Usize) (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.choice.takes_cut_loop.body i v v1 v2 v3 v4 v5 i1 v6 i2
+      v7 c nodes j1)
+    j
+
+/-- [rime_algebra::validate::choice::takes_cut]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 145:0-152:1 -/
+def validate.choice.takes_cut
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (q : Std.Usize) :
+  Result Bool
+  := do
+  let i ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      p.cut_indptr q
+  let i1 ← q + 1#usize
+  let i2 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      p.cut_indptr i1
+  let nodes ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize)
+      p.cut_nodes { start := i, «end» := i2 }
+  let j ←
+    validate.choice.takes_cut_loop p.num_classes p.node_owner p.child_indptr
+      p.child_classes p.roots p.cut_indptr p.cut_nodes p.sum_width p.sums
+      p.max_width p.maxes c nodes 0#usize
+  let i3 := Slice.len nodes
+  ok (j = i3)
+
+/-- [rime_algebra::validate::choice::summed]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 158:4-163:5 -/
+@[rust_loop_body]
+def validate.choice.summed_loop.body
+  (c : validate.choice.Choice) (k : Std.Usize)
+  (p : validate.choice.ChoiceProblem) (acc : rime_facts.exact.ExactSum)
+  (i : Std.Usize) :
+  Result (ControlFlow (validate.choice.ChoiceProblem ×
+    rime_facts.exact.ExactSum × Std.Usize) rime_facts.exact.ExactSum)
+  := do
+  let i1 := alloc.vec.Vec.len c.chosen
+  if i < i1
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i
+    let (p1, acc1) ←
+      match o with
+      | none => ok (p, acc)
+      | some m =>
+        do
+        let v ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec F64)) p.sums m
+        let fl ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice F64) v k
+        let acc2 ← rime_facts.exact.ExactSum.add acc fl
+        ok (p, acc2)
+    let i2 ← i + 1#usize
+    ok (cont (p1, acc1, i2))
+  else ok (done acc)
+
+/-- [rime_algebra::validate::choice::summed]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 158:4-163:5 -/
+@[rust_loop]
+def validate.choice.summed_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) (acc : rime_facts.exact.ExactSum) (i : Std.Usize) :
+  Result rime_facts.exact.ExactSum
+  := do
+  loop
+    (fun (p1, acc1, i1) => validate.choice.summed_loop.body c k p1 acc1 i1)
+    (p, acc, i)
+
+/-- [rime_algebra::validate::choice::summed]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 155:0-165:1 -/
+def validate.choice.summed
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) :
+  Result F64
+  := do
+  let acc ← rime_facts.exact.ExactSum.new
+  let acc1 ← validate.choice.summed_loop p c k acc 0#usize
+  rime_facts.exact.ExactSum.finish acc1
+
+/-- [rime_algebra::validate::choice::largest]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 171:4-179:5 -/
+@[rust_loop_body]
+def validate.choice.largest_loop.body
+  (c : validate.choice.Choice) (k : Std.Usize)
+  (p : validate.choice.ChoiceProblem) (best : F64) (i : Std.Usize) :
+  Result (ControlFlow (validate.choice.ChoiceProblem × F64 × Std.Usize) F64)
+  := do
+  let i1 := alloc.vec.Vec.len c.chosen
+  if i < i1
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i
+    let (p1, best1) ←
+      match o with
+      | none => ok (p, best)
+      | some m =>
+        do
+        let v ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec F64)) p.maxes m
+        let v1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice F64) v k
+        let fl ← if v1 > best
+                   then ok v1
+                   else ok best
+        ok (p, fl)
+    let i2 ← i + 1#usize
+    ok (cont (p1, best1, i2))
+  else ok (done best)
+
+/-- [rime_algebra::validate::choice::largest]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 171:4-179:5 -/
+@[rust_loop]
+def validate.choice.largest_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) (best : F64) (i : Std.Usize) :
+  Result F64
+  := do
+  loop
+    (fun (p1, best1, i1) => validate.choice.largest_loop.body c k p1 best1 i1)
+    (p, best, i)
+
+/-- [rime_algebra::validate::choice::largest]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 168:0-181:1 -/
+@[reducible]
+def validate.choice.largest
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) :
+  Result F64
+  := do
+  validate.choice.largest_loop p c k (F64.ofBits 0#64) 0#usize
+
+/-- [rime_algebra::validate::choice::class_fault]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 187:4-195:5 -/
+@[rust_loop_body]
+def validate.choice.class_fault_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (fault : Option validate.choice.ChoiceFault) (k : Std.Usize) :
+  Result (ControlFlow ((Option validate.choice.ChoiceFault) × Std.Usize)
+    ((Option validate.choice.ChoiceFault) × Std.Usize))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    if k < p.num_classes
+    then
+      let o ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+          Std.Usize)) c.chosen k
+      match o with
+      | none => let k1 ← k + 1#usize
+                ok (cont (fault, k1))
+      | some m =>
+        let o1 ← validate.choice.chosen_fault p c k m
+        match o1 with
+        | none => let k1 ← k + 1#usize
+                  ok (cont (fault, k1))
+        | some _ => ok (cont (o1, k))
+    else ok (done (fault, k))
+  else ok (done (fault, k))
+
+/-- [rime_algebra::validate::choice::class_fault]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 187:4-195:5 -/
+@[rust_loop]
+def validate.choice.class_fault_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (fault : Option validate.choice.ChoiceFault) (k : Std.Usize) :
+  Result ((Option validate.choice.ChoiceFault) × Std.Usize)
+  := do
+  loop
+    (fun (fault1, k1) => validate.choice.class_fault_loop.body p c fault1 k1)
+    (fault, k)
+
+/-- [rime_algebra::validate::choice::class_fault]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 184:0-197:1 -/
+@[reducible]
+def validate.choice.class_fault
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result ((Option validate.choice.ChoiceFault) × Std.Usize)
+  := do
+  validate.choice.class_fault_loop p c none 0#usize
+
+/-- [rime_algebra::validate::choice::untaken_root]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 202:4-204:5 -/
+@[rust_loop_body]
+def validate.choice.untaken_root_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (r : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := alloc.vec.Vec.len p.roots
+  if r < i
+  then
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        p.roots r
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i1
+    let b := core.option.Option.is_some o
+    if b
+    then let r1 ← r + 1#usize
+         ok (cont r1)
+    else ok (done r)
+  else ok (done r)
+
+/-- [rime_algebra::validate::choice::untaken_root]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 202:4-204:5 -/
+@[rust_loop]
+def validate.choice.untaken_root_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (r : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun r1 => validate.choice.untaken_root_loop.body p c r1)
+    r
+
+/-- [rime_algebra::validate::choice::untaken_root]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 200:0-206:1 -/
+@[reducible]
+def validate.choice.untaken_root
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Std.Usize
+  := do
+  validate.choice.untaken_root_loop p c 0#usize
+
+/-- [rime_algebra::validate::choice::whole_cut]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 212:4-214:5 -/
+@[rust_loop_body]
+def validate.choice.whole_cut_loop.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (cuts : Std.Usize) (q : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if q < cuts
+  then
+    let b ←
+      validate.choice.takes_cut
+        {
+          num_classes := i,
+          node_owner := v,
+          child_indptr := v1,
+          child_classes := v2,
+          roots := v3,
+          cut_indptr := v4,
+          cut_nodes := v5,
+          sum_width := i1,
+          sums := v6,
+          max_width := i2,
+          maxes := v7
+        } c q
+    if b
+    then ok (done q)
+    else let q1 ← q + 1#usize
+         ok (cont q1)
+  else ok (done q)
+
+/-- [rime_algebra::validate::choice::whole_cut]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 212:4-214:5 -/
+@[rust_loop]
+def validate.choice.whole_cut_loop
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (cuts : Std.Usize) (q : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun q1 => validate.choice.whole_cut_loop.body i v v1 v2 v3 v4 v5 i1 v6 i2
+      v7 c cuts q1)
+    q
+
+/-- [rime_algebra::validate::choice::whole_cut]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 209:0-216:1 -/
+def validate.choice.whole_cut
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Std.Usize
+  := do
+  let i := alloc.vec.Vec.len p.cut_indptr
+  let cuts ← i - 1#usize
+  validate.choice.whole_cut_loop p.num_classes p.node_owner p.child_indptr
+    p.child_classes p.roots p.cut_indptr p.cut_nodes p.sum_width p.sums
+    p.max_width p.maxes c cuts 0#usize
+
+/-- [rime_algebra::validate::choice::sums_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 222:4-225:5 -/
+@[rust_loop_body]
+def validate.choice.sums_of_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (sums : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  if k < p.sum_width
+  then
+    let fl ← validate.choice.summed p c k
+    let sums1 ← alloc.vec.Vec.push sums fl
+    let k1 ← k + 1#usize
+    ok (cont (sums1, k1))
+  else ok (done sums)
+
+/-- [rime_algebra::validate::choice::sums_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 222:4-225:5 -/
+@[rust_loop]
+def validate.choice.sums_of_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (sums : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (sums1, k1) => validate.choice.sums_of_loop.body p c sums1 k1)
+    (sums, k)
+
+/-- [rime_algebra::validate::choice::sums_of]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 219:0-227:1 -/
+@[reducible]
+def validate.choice.sums_of
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (alloc.vec.Vec F64)
+  := do
+  validate.choice.sums_of_loop p c (alloc.vec.Vec.new F64) 0#usize
+
+/-- [rime_algebra::validate::choice::maxes_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 233:4-236:5 -/
+@[rust_loop_body]
+def validate.choice.maxes_of_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (maxes : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  if k < p.max_width
+  then
+    let fl ← validate.choice.largest p c k
+    let maxes1 ← alloc.vec.Vec.push maxes fl
+    let k1 ← k + 1#usize
+    ok (cont (maxes1, k1))
+  else ok (done maxes)
+
+/-- [rime_algebra::validate::choice::maxes_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 233:4-236:5 -/
+@[rust_loop]
+def validate.choice.maxes_of_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (maxes : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (maxes1, k1) => validate.choice.maxes_of_loop.body p c maxes1 k1)
+    (maxes, k)
+
+/-- [rime_algebra::validate::choice::maxes_of]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 230:0-238:1 -/
+@[reducible]
+def validate.choice.maxes_of
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (alloc.vec.Vec F64)
+  := do
+  validate.choice.maxes_of_loop p c (alloc.vec.Vec.new F64) 0#usize
+
+/-- [rime_algebra::validate::choice::check_choice]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 243:0-272:1
+    Visibility: public -/
+def validate.choice.check_choice
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (core.result.Result validate.choice.Price
+    validate.choice.ChoiceRejected)
+  := do
+  let b ← validate.choice.laid_out p c
+  if b
+  then
+    let (fault, k) ← validate.choice.class_fault p c
+    match fault with
+    | none =>
+      let r ← validate.choice.untaken_root p c
+      let i := alloc.vec.Vec.len p.roots
+      if r < i
+      then
+        let i1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            p.roots r
+        ok (core.result.Result.Err
+          { «at» := i1, fault := validate.choice.ChoiceFault.Root })
+      else
+        let q ← validate.choice.whole_cut p c
+        let i1 := alloc.vec.Vec.len p.cut_indptr
+        let i2 ← i1 - 1#usize
+        if q < i2
+        then
+          ok (core.result.Result.Err
+            { «at» := q, fault := validate.choice.ChoiceFault.Cut })
+        else
+          let v ← validate.choice.sums_of p c
+          let v1 ← validate.choice.maxes_of p c
+          ok (core.result.Result.Ok { sums := v, maxes := v1 })
+    | some fault1 =>
+      ok (core.result.Result.Err { «at» := k, fault := fault1 })
+  else
+    ok (core.result.Result.Err
+      { «at» := 0#usize, fault := validate.choice.ChoiceFault.Layout })
 
 /-- [rime_algebra::validate::kernel::copy_dims]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 13:4-16:5 -/
@@ -835,56 +1641,6 @@ def validate.kernel.dot_shape
               ok (some out1)
             else ok none
           else ok none
-
-/-- [rime_algebra::validate::kernel::spans_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
-@[rust_loop_body]
-def validate.kernel.spans_ok_loop.body
-  (indptr : Slice Std.Usize) (k : Std.Usize) :
-  Result (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i := Slice.len indptr
-  if k < i
-  then
-    let i1 ← k - 1#usize
-    let i2 ← Slice.index_usize indptr i1
-    let i3 ← Slice.index_usize indptr k
-    if i2 <= i3
-    then let k1 ← k + 1#usize
-         ok (cont k1)
-    else ok (done k)
-  else ok (done k)
-
-/-- [rime_algebra::validate::kernel::spans_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
-@[rust_loop]
-def validate.kernel.spans_ok_loop
-  (indptr : Slice Std.Usize) (k : Std.Usize) : Result Std.Usize := do
-  loop
-    (fun k1 => validate.kernel.spans_ok_loop.body indptr k1)
-    k
-
-/-- [rime_algebra::validate::kernel::spans_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 643:0-652:1 -/
-def validate.kernel.spans_ok
-  (indptr : Slice Std.Usize) (len : Std.Usize) : Result Bool := do
-  let b ← core.slice.Slice.is_empty indptr
-  if b
-  then ok false
-  else
-    let i ← Slice.index_usize indptr 0#usize
-    if i != 0#usize
-    then ok false
-    else
-      let i1 := Slice.len indptr
-      let i2 ← i1 - 1#usize
-      let i3 ← Slice.index_usize indptr i2
-      if i3 != len
-      then ok false
-      else
-        let k ← validate.kernel.spans_ok_loop indptr 1#usize
-        let i4 := Slice.len indptr
-        ok (k = i4)
 
 /-- [rime_algebra::validate::kernel::children_before]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 657:4-659:5 -/
@@ -11196,42 +11952,6 @@ def validate.replay.step
   | validate.replay.CertStep.Seed f => validate.replay.seed stmt replay f
   | validate.replay.CertStep.FactCong s =>
     validate.replay.fact_cong cert table replay i s
-
-/-- [rime_algebra::validate::replay::all_below]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
-@[rust_loop_body]
-def validate.replay.all_below_loop.body
-  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
-  Result (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i := Slice.len xs
-  if k < i
-  then
-    let i1 ← Slice.index_usize xs k
-    if i1 < n
-    then let k1 ← k + 1#usize
-         ok (cont k1)
-    else ok (done k)
-  else ok (done k)
-
-/-- [rime_algebra::validate::replay::all_below]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
-@[rust_loop]
-def validate.replay.all_below_loop
-  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
-  Result Std.Usize
-  := do
-  loop
-    (fun k1 => validate.replay.all_below_loop.body xs n k1)
-    k
-
-/-- [rime_algebra::validate::replay::all_below]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 972:0-978:1 -/
-def validate.replay.all_below
-  (xs : Slice Std.Usize) (n : Std.Usize) : Result Bool := do
-  let k ← validate.replay.all_below_loop xs n 0#usize
-  let i := Slice.len xs
-  ok (k = i)
 
 /-- [rime_algebra::validate::replay::pat_strs_named]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/replay.rs', lines 984:4-989:5 -/

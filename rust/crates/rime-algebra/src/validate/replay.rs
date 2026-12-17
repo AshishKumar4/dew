@@ -969,7 +969,7 @@ fn step(
 }
 
 /// Whether every index in `xs` is below `n`.
-fn all_below(xs: &[usize], n: usize) -> bool {
+pub(crate) fn all_below(xs: &[usize], n: usize) -> bool {
     let mut k = 0;
     while k < xs.len() && xs[k] < n {
         k += 1;

@@ -6,6 +6,7 @@ import Rime.Facts.Agree
 import Rime.Facts.Exact
 import Rime.Algebra.Phase
 import Rime.Algebra.Replay
+import Rime.Algebra.Choice
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -311,6 +312,14 @@ def guarantees : List Guarantee := [
       terms agree at the level reported (Reorders lifted only through operands read for their \
       real value; at Bounded the rewriting alone, which only the final candidate's measured error \
       admits)" },
+  -- The solver boundary's extraction choices: an accepted choice is feasible and priced exactly.
+  { entry := `rime_algebra.validate.choice.check_choice, proof := `Rime.Algebra.check_choice_sound
+    domain := "every extraction problem and solver choice: accepted only where every root is \
+      taken, every taken class's node is its own, priced at nothing below zero nor NaN and \
+      reading only taken classes ranked below its own (so no cycle), and no no-good cut is \
+      taken whole; priced at each sum's exact value over the chosen nodes rounded once and each \
+      max the largest of +0 and theirs"
+    trusts := [`core.f64.F64.to_bits] },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"
