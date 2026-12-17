@@ -1026,7 +1026,8 @@ class RunConfig:
         return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
-    def _saved_record(directory: str, timing: Callable[[], str] | None = None) -> Mapping[str, object] | None:
+    def _saved_record(directory: str, timing: Callable[[], str | None] | None = None
+                      ) -> Mapping[str, object] | None:
         """The record of the saved run in its checkpoints' `directory` (`run_record`), its memory's residual
         reads stating no timing, as a record written before the timing was recorded holds them, read at the
         one `timing` gives (its step's stored tables, `Checkpoints.memory_timing`; row 17554); None where none
@@ -1184,8 +1185,9 @@ class RunConfig:
         `paths`), as `prepare` does before it builds them, each class it names, its model's and its
         objective's, with every argument it leaves unstated as the saved run recorded it
         (`_defaulted_as`), so a default changed since resumes the run as it trained (row 2938); an
-        objective built already is compared as built (`check_resume`). Its other fields as they are where
-        it resumes no run (`TrainerConfig.resumes`)."""
+        objective built already is compared as built (`check_resume`); a residual read of memory lanes its
+        classes state no timing of, at the one the step it resumes stored its tables at, on whichever tier
+        (`_timed_as`). Its other fields as they are where it resumes no run (`TrainerConfig.resumes`)."""
         trainer = self.trainer
         built = self.BUILT if paths is None else paths
         unset = [path for path in built if _holds(self, path) and _recorded_at(self, path) is None]
@@ -1196,6 +1198,7 @@ class RunConfig:
         if (unset or defaulting) and trainer.name is not None and trainer.resume != "never":
             with trainer._reading(trainer.name) as read:
                 saved = read.record
+                run = run if saved is None else run._timed_as(read)
             recorded = None if saved is None else self._saved_as(saved)
             # A field of a record the saved run held none of (a teacher it had not) takes nothing.
             if recorded is not None:
@@ -1210,6 +1213,28 @@ class RunConfig:
                 trainer.data_resume == "relaxed")):
             run = dataclasses.replace(run, data_plan_version=PLAN_VERSIONS[-1])
         return run
+
+    def _timed_as(self, read: ResumeRead) -> Self:
+        """This run, each class it binds (`Bound`: its model, its objective) stating a residual read of memory
+        lanes that states no timing (a run read from a record written before the timing was recorded, whose
+        committed steps held none to read it by, `RunConfig.load`: its step a local copy alone) stating the
+        one the step its resume selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`,
+        row 17554); as it is where none states one, a timing it states kept."""
+        from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+        untimed = {field.name: held for field in dataclasses.fields(self)
+                   if isinstance(held := getattr(self, field.name), Bound)
+                   and record_needs_memory_timing(held.field_records)}
+        if not untimed or (timing := read.memory_timing()) is None:
+            return self
+        timed = {}
+        for name, held in untimed.items():
+            records = held.field_records
+            match with_record_memory_timing(records, timing):
+                case dict() as stated:
+                    timed[name] = held.with_fields(**{key: value for key, value in stated.items()
+                                                      if value is not records.get(key)})
+        return dataclasses.replace(self, **timed)
 
     def _defaulted_as(self, recorded: Self) -> Self:
         """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the

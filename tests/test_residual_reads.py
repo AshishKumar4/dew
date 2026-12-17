@@ -642,9 +642,10 @@ def _timings(value: Mapping[str, object]) -> set[object]:
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("timing", ["reader", "writer"])
+@pytest.mark.parametrize(("timing", "local"), [("reader", False), ("writer", False), ("writer", True)],
+                         ids=["reader", "writer", "writer, its step a local copy alone"])
 def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
-        tmp_path, monkeypatch, timing):
+        tmp_path, monkeypatch, timing, local):
     """A language model run whose loop memory ran at `timing` (`ResidualReads.memory_timing`), trained by
     Muon and saved as a Dew before the timing was recorded saved it: its `run.json` and its step's inference
     declaration stating none, a writer's tables under the names that Dew gave them (`_earlier`). Every reader
@@ -655,7 +656,9 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     not; a fit in Python of the trainer the run builds, refused at the other timing as another computation
     and resumed at its own (`Checkpoints.artifact`, the one boundary resume and serving share); and a resume
     as `dew train run.json` reads it, whose next Muon step is bit for bit the step of the run trained on
-    without a stop. Row 17554: such a run read as the reader's, so a writer's resumed under another
+    without a stop. A run whose step is its local copy alone (its persistent save never landed) loads its
+    record with the timing unresolved, which its resume reads off the local step it selects
+    (`RunConfig._timed_as`). Row 17554: such a run read as the reader's, so a writer's resumed under another
     recurrence and served another model, a `run.json` loaded by its file read its loop at the reader's
     timing while its resume read the writer's, and a fit compared a declaration stating no timing and
     resumed under any."""
@@ -673,65 +676,82 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     tokens = write_token_files(tmp_path / "tokens", 1280, 256)
     other = "writer" if timing == "reader" else "reader"
 
-    def configured(timing: str, name: str, steps: int) -> LMRunConfig:
+    def configured(timing: str, name: str, steps: int, *tiers: str) -> LMRunConfig:
         # A two-layer decoder whose loop memory runs at `timing`, trained by Muon, under `name`.
         config = run_config(tokens, "--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens",
-                            "0", "--trainer.eval-every", "None",
+                            "0", "--trainer.eval-every", "None", *tiers,
                             model='{"emb_features": 16, "num_layers": 2, "num_heads": 2}')
         rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2, memory_timing=timing)
         return dataclasses.replace(config, optim=OptimConfig(optimizer=Muon(), lr=5e-2),
                                    model=config.model.with_fields(loop=Loop(3, step_norm=False, rule=rule)))
 
-    saving = Checkpoints.save
+    saving, staging = Checkpoints.save, Checkpoints._stage_item
 
     def earlier(self, step, state, *args, artifact: JSON = None, **kwargs):
-        # A step as a Dew before the timing was recorded wrote it.
+        # A step as a Dew before the timing was recorded wrote it, on each tier.
         return saving(self, step, _earlier(state) if timing == "writer" else state, *args,
                       artifact=_untimed(artifact), **kwargs)
 
+    def staged(self, step, state, *args, **kwargs):
+        return staging(self, step, _earlier(state) if timing == "writer" else state, *args, **kwargs)
+
+    tiers = (("--trainer.local-directory", str(tmp_path / "local"), "--trainer.local-every", "1") if local
+             else ())
     with monkeypatch.context() as patched:
         patched.setattr(Checkpoints, "save", earlier)
-        first = configured(timing, "earlier", 1).run()
+        patched.setattr(Checkpoints, "_stage_item", staged)
+        first = configured(timing, "earlier", 1, *tiers).run()
     directory = tmp_path / "runs" / "earlier"
     record = directory / "run.json"
     record.write_text(json.dumps(_untimed(json.loads(record.read_text()))))
     assert record_needs_memory_timing(json.loads(record.read_text()))
-
-    # Its record, by its directory and by its file.
+    if local:
+        # Its persistent save never landed, its local copy alone left.
+        shutil.rmtree(directory / "1")
     named = run_named(str(record), ())
-    assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
+    if local:
+        # Its record read with the timing unresolved, as no step beside it says one, until its resume
+        # selects its local copy.
+        assert _timings(named.record()) == set()
+    else:
+        # Its record, by its directory and by its file.
+        assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
 
-    # Its saved run: the run's model's logits and gradient at its weights, which the other timing's are not.
-    saved = SavedRun.pinned(str(directory))
-    assert _timings(saved.record) == {timing}
-    variables = saved.variables(ema=False)
-    assert_leaves_equal(variables["params"], first.variables["params"], "saved")
-    built = {each: configured(each, "apart", 2).prepare() for each in ("reader", "writer")}
-    tokens_in = ids()
+        # Its saved run: the run's model's logits and gradient at its weights, which the other timing's are
+        # not.
+        saved = SavedRun.pinned(str(directory))
+        assert _timings(saved.record) == {timing}
+        variables = saved.variables(ema=False)
+        assert_leaves_equal(variables["params"], first.variables["params"], "saved")
+        built = {each: configured(each, "apart", 2).prepare() for each in ("reader", "writer")}
+        tokens_in = ids()
 
-    def computed(model):
-        def loss(params):
-            logits = model.apply({**variables, "params": params}, tokens_in)
-            return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
-        return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
+        def computed(model):
+            def loss(params):
+                logits = model.apply({**variables, "params": params}, tokens_in)
+                return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
+            return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
 
-    run, rebuilt = computed(built[timing].objective.model), computed(saved_model(saved.record, None).build())
-    assert_leaves_equal(rebuilt, run, "saved against the run's model")
-    assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
+        run = computed(built[timing].objective.model)
+        rebuilt = computed(saved_model(saved.record, None).build())
+        assert_leaves_equal(rebuilt, run, "saved against the run's model")
+        assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
 
-    # The trainer the run builds, fit in Python over a copy of it: refused at the other timing, which trained
-    # another computation, and resumed at its own.
-    copied = tmp_path / "copied"
-    shutil.copytree(directory, copied)
-    for each in (other, timing):
-        prepared = built[each]
-        with Checkpoints(str(copied)) as checkpoints:
-            trainer = prepared.run.built(prepared.objective, MeshSpec(), None, checkpoints=checkpoints)
-            if each == other:
-                with pytest.raises(ValueError):
-                    trainer.fit(prepared.dataset, steps=2)
-            else:
-                assert int(trainer.fit(prepared.dataset, steps=2).step) == 2
+        # The trainer the run builds, fit in Python over a copy of it: refused at the other timing, which
+        # trained another computation, and resumed at its own.
+        copied = tmp_path / "copied"
+        shutil.copytree(directory, copied)
+        for each in (other, timing):
+            prepared = built[each]
+            with Checkpoints(str(copied)) as checkpoints:
+                trainer = prepared.run.built(prepared.objective, MeshSpec(), None, checkpoints=checkpoints)
+                if each == other:
+                    with pytest.raises(ValueError):
+                        trainer.fit(prepared.dataset, steps=2)
+                else:
+                    assert int(trainer.fit(prepared.dataset, steps=2).step) == 2
+        with Checkpoints(str(directory)) as checkpoints:
+            assert checkpoints.memory_timing(1) == timing
 
     # Resumed as `dew train run.json` reads it: its next Muon step the step of the run trained on unstopped.
     resumed = dataclasses.replace(named, trainer=dataclasses.replace(named.trainer, steps=2)).run()
@@ -739,9 +759,6 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     assert int(resumed.step) == int(straight.step) == 2
     for tree in ("variables", "opt_state"):
         assert_leaves_equal(getattr(resumed, tree), getattr(straight, tree), tree)
-    # The timing its earlier step's tables say, which each reader above read.
-    with Checkpoints(str(directory)) as checkpoints:
-        assert checkpoints.memory_timing(1) == timing
 
 
 def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):
