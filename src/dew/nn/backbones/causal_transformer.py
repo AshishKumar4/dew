@@ -204,8 +204,8 @@ class CausalTransformer(LinearProducts):
     take none."""
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
     resident_seq_len: int | None = None
-    """The capacity of the cache a narrower clone's cache merges into (`with_cache_capacity`), None for the
-    model's own (`MixerContext.resident_seq_len`)."""
+    """The capacity of the cache a narrower clone's cache merges into (`MixerContext.resident_seq_len`):
+    None by default, set by `with_cache_capacity` alone and by no config."""
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
     None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is the decode cache it
