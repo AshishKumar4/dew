@@ -1080,11 +1080,13 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
 @pytest.mark.mesh(devices=2)
 def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_whole_vjps():
     """Row 16796: a prologue scaling its operand by its mesh's fsdp extent (`jax.sharding.get_abstract_mesh`),
-    and one branching on its rows' own Explicit split (their type's), pulled back on the rows' launch
-    (`pulled.launched`) over two Explicit fsdp devices splitting its rows: its whole program traced in its
-    caller's mesh on the operands' own abstract values (`RowProgram.placed`), the value-preserving
-    placements alone set aside for its tiles (`locality._preserves`), so each gradient is the whole VJP's,
-    where a program traced on no mesh scaled by one and one on unplaced operands took the unsplit branch."""
+    one branching on its rows' own Explicit split (their type's), and one branching on the axes a checked
+    map's body varies its rows over (their manual axis type), pulled back on the rows' launch
+    (`pulled.launched`) over two Explicit fsdp devices splitting its rows, the last within the map: its whole
+    program traced in its caller's mesh on the operands' own abstract values (`RowProgram.placed`,
+    `forms.typed`), the payload-preserving placements alone set aside for its tiles (`locality._preserves`),
+    so each gradient is the whole VJP's, where a program traced on no mesh scaled by one and one on unplaced
+    or invariant operands took the other branch."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.templates.gemm import pulled
@@ -1101,12 +1103,23 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
         split = tuple(jax.typeof(rows).sharding.spec)[:1] == ("fsdp",)
         return (rows.astype(jnp.float32) * (2.0 if split else 1.0)).astype(rows.dtype)
 
+    def varied(rows):
+        # A branch on the axes a map's body varies the rows over, tripling them where they vary.
+        varying = "fsdp" in jax.typeof(rows).manual_axis_type.varying
+        return (rows.astype(jnp.float32) * (3.0 if varying else 1.0)).astype(rows.dtype)
+
+    def mapped(d, x):
+        return pulled.launched(varied, jnp.bfloat16, d, x, (), None), jax.vjp(varied, x)[1](d)
+
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
     with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh), generation.routes() as routes:
         rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
         x, d = (jax.device_put(each, rows) for each in (x, d))
         pulls = [(jax.jit(lambda d, x, fn=fn: pulled.launched(fn, jnp.bfloat16, d, x, (), None))(d, x),
                   jax.jit(lambda x, d, fn=fn: jax.vjp(fn, x)[1](d))(x, d)[0]) for fn in (shared, placed)]
+        split = PartitionSpec("fsdp", None)
+        found, expected = jax.jit(jax.shard_map(mapped, in_specs=(split, split), out_specs=split))(d, x)
+        pulls.append((found, expected[0]))
     taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
     assert taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
     for found, expected in pulls:

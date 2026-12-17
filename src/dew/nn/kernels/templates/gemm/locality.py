@@ -104,13 +104,15 @@ def _unplaced(jaxpr: core.Jaxpr) -> core.Jaxpr:
 
 def _preserves(eqn: core.JaxprEqn) -> bool:
     """Whether `eqn` hands its operands on as they are (`programs.MOVES`: a name, a reshard, a sharding
-    constraint, a mesh cast, a device put, a varying mark): one for one, no result holding fewer of its
-    operand's unreduced axes (a reshard of an unreduced operand to a reduced placement sums its partials)."""
+    constraint, a mesh cast, a device put, a varying mark): one for one, each result unreduced over its
+    operand's axes alone. A placement that removes unreduced axes sums its partials, and one that adds them
+    zero-fills the replicas past their owner (the pinned JAX's reshard lowering), so neither keeps a value's
+    payload."""
     def unreduced(atom) -> frozenset:
         return frozenset(atom.aval.sharding.spec.unreduced)
 
     return (eqn.primitive.name in programs.MOVES and len(eqn.invars) == len(eqn.outvars)
-            and all(unreduced(out) >= unreduced(given)
+            and all(unreduced(out) == unreduced(given)
                     for given, out in zip(eqn.invars, eqn.outvars, strict=True)))
 
 
@@ -123,8 +125,9 @@ class RowProgram(FieldHook):
     axes: tuple
     unit: int
     placed: tuple = ()
-    """The operands' own abstract values, their placements kept (an Explicit split's), which the whole
-    program is traced on so its branches read them as its caller's does (`whole`); `inputs` where none."""
+    """The operands' own abstract values (`forms.typed`: their placements, an Explicit split's, the axes a
+    map's body varies them over, their weak types), which the whole program is traced on so its branches read
+    them as its caller's do (`whole`); `inputs` where none."""
 
     def __reduce__(self):
         return type(self), (self.function, self.inputs, self.axes, self.unit, self.placed)

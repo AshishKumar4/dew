@@ -64,6 +64,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from the rows' launch where its
     selector takes it (`PULLED`): each in its operand's dtype, a grouped call's unrouted rows (past
     `group_sizes`' sum) zeros; None where XLA's pullback runs."""
+    from dew.algebra import forms
     from dew.nn.kernels import routed
     from dew.nn.kernels.templates import rows
 
@@ -72,30 +73,24 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
     spec = None if whole else _shared_spec(floating)
     grouped = group_sizes is not None
-    # The fused epilogue's arithmetic, a grouped call's unrouted rows zeros by its row mask (a value a row),
-    # as one program of the whole operands, each tile its restriction.
-    masks = (jax.ShapeDtypeStruct((lhs.shape[0], 1), jnp.int32),) if grouped else ()
-    # The program traced on the operands' own abstract values (their placements its branches may read, a
-    # row mask placed on the rows as the rows are), restricted to each tile as unplaced ones.
-    held = jax.typeof(lhs).sharding
-    placed = (*(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=jax.typeof(each).sharding)
-                for each in floating),
-              *(jax.ShapeDtypeStruct(mask.shape, mask.dtype, sharding=jax.sharding.NamedSharding(
-                  held.mesh, jax.sharding.PartitionSpec(held.spec[0] if held.spec else None, None)))
-                for mask in masks))
+    # A grouped call's unrouted rows zeros by its row mask, a value a row (`rows.Scalars`, spread along its
+    # row by the launch).
+    active = (routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32)[:, None],) if grouped else ()
+    # The fused epilogue's arithmetic as one program of the whole operands, traced on their own abstract
+    # values (their placements, the axes a map's body varies them over, their weak types: `forms.typed`, as
+    # the algebra binds a region's inputs), so its branches read them as its caller's do; each tile its
+    # restriction, on unplaced ones.
     program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
                                         emit_operand=False),
-                         (*(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in floating), *masks),
-                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1, placed)
+                         tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (*floating, *active)),
+                         ((0, 1),) * len(floating) + ((0, None),) * len(active), 1,
+                         tuple(forms.typed(each, weak=True) for each in (*floating, *active)))
     case = PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
                       frozenset(jnp.dtype(each.dtype) for each in floating), program)
     if select(PULLED, case).kernel != 'pallas':
         return None
-    active = (routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32),) if grouped else ()
 
     def launch(*operands):
-        # A row's mask a value a row (`rows.Scalars`), spread along its row by the launch.
-        operands = (*operands[:len(floating)], *(each[:, None] for each in operands[len(floating):]))
         return _pulled(*operands, transform=program,
                        parts=(1,) * len(floating) + (rows.Scalars(1),) * len(active),
                        output_parts=(1,) * (1 + len(sides)),
