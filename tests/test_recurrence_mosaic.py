@@ -1374,7 +1374,7 @@ def test_a_refusal_under_the_remat_rung_reaches_the_route():
                        if call.kind == 'mosaic_gpu' and call.launched is not None}
         # The run's launch bound as the run binds it, its identity the lowering's.
         bound = template.MOSAIC.bind(*operands, None, None, firsts=None, skip=None, recomputed=True,
-                                     **options)
+                                     descending=mainloop_backward.descending_sums(), **options)
         assert report._identity(template.MOSAIC, bound, generation.gpu_target()) == identity
         # Each derived tiles refused with every rung of its ladder at once (`Mosaic.rungs`): refused a rung a
         # derivation, the walk derived hundreds of times (rows 6551, 6855).
