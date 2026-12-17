@@ -1273,7 +1273,9 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
                                   mlp_features=128, max_seq_len=SEQ, dtype=ahead)
         trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                           mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
-        with steps:
+        # At the precision a run's products take by default, a bf16 head's its own (the suite runs at the
+        # highest, whose head product reads fp32 and takes no template).
+        with steps, jax.default_matmul_precision("default"):
             compile_ahead(trainer, token_rows(128, 2, SEQ + 1))
     else:
         trainer = lm(objective=objective)
