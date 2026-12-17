@@ -232,6 +232,7 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     (`compiling.settled_reads`); compiled stating none, none reads ahead (row 17550: the engine stated none,
     so no launch read ahead)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
 
     from dew.inference import serving_kernel
     from dew.nn.kernels import generation
@@ -245,7 +246,8 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
                           jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
     server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
                               capacity=64)
-    on_gpu = NamedSharding(Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",)), PartitionSpec())
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), tree)
@@ -256,8 +258,9 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4, 12))
 
     def settled_reads(settled: bool) -> int:
-        # The launches the compiled step declares reading an operand ahead of their waits, each checked.
-        with generation.assumed("sm90"):
+        # The launches the compiled step declares reading an operand ahead of their waits, each checked, its
+        # kernels lowered as on the compile-only GPU (`compiling_for`).
+        with compiling_for("sm90", mesh):
             compiled = step.trace(*arguments, settled).lower().compile()
         compiling.settled_reads(compiled)
         (module,) = hlo.compiled_modules(compiled)
