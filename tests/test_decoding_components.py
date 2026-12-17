@@ -186,12 +186,19 @@ def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_
     ranking of their own values; and a row keeping a NaN or an infinity, whose nucleus `TopP` finds none of,
     keeps it for a later transform to repair (`RemoveInvalidValues`) (row 17288's review: the fused filter
     left out the coalesced entries by top-k's order, and filtered the NaN, which the repair then read as the
-    float floor rather than zero)."""
+    float floor rather than zero); and ties at the cutoff whose share of the mass rounds to none, a cold
+    row's, left out as their cumulative sum of zero leaves them, under a top-p of one too (row 17384's
+    review: their count was read as zero over zero)."""
     with jax.enable_x64():
         logits = jnp.asarray([[1.0, 1.0, 1.00000001]], jnp.float64)
         chained = decoding.chain((decoding.TopK(2), decoding.as_pytree(decoding.TopP(0.25))))
         np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)),
                                       np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, 2, 0.25)))
+    cold = jnp.asarray([[0.0, -120.0, -120.0, -130.0], [-120.0, 0.0, -120.0, -120.0]], jnp.float32)
+    for p in (1.0, 0.9):
+        chained = decoding.chain((decoding.TopK(3), decoding.as_pytree(decoding.TopP(p))))
+        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, cold)),
+                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(cold, 3, p)))
     drawn = np.random.default_rng(17288).normal(scale=2.0, size=(2, 31))
     drawn[0, 5], drawn[1, 3] = np.nan, np.inf
     logits = jnp.asarray(drawn, jnp.float32)

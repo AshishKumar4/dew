@@ -324,10 +324,12 @@ def nucleus_tail(ascending: jax.Array, excluded_mass, tied: tuple[jax.Array, jax
     total = group + jnp.sum(weights, axis=-1, keepdims=True)
     mass = group / total + jnp.cumsum(weights / total, axis=-1)
     tail = (mass <= excluded_mass).at[..., -1].set(False)
-    # The tied scores' tail: those whose cumulative mass, each one's share of the total, is at most the bound.
+    # The tied scores' tail: those whose cumulative mass, each one's share of the total, is at most the bound;
+    # every one where their share rounds to none, whose mass a cumulative sum of them leaves at zero.
     alone = jnp.max(ascending, axis=-1, keepdims=True) == -jnp.inf
-    shed = jnp.clip(jnp.floor(excluded_mass / (jnp.exp(score - top) / total)), 0, count - alone)
-    return tail, shed[..., 0].astype(jnp.int32)
+    share = jnp.exp(score - top) / total
+    shed = jnp.where(share > 0, jnp.floor(excluded_mass / jnp.where(share > 0, share, 1)), count)
+    return tail, jnp.clip(shed, 0, count - alone)[..., 0].astype(jnp.int32)
 
 
 def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
