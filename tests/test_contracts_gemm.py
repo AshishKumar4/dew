@@ -1430,12 +1430,12 @@ def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their
 
 @pytest.mark.mesh(devices=4)
 def test_an_expert_exchange_holds_every_order():
-    """`moe._exchanged`, an exchange over the expert axis bound with its reverse over the runs each device
-    holds, its runs cut into updates: its operand's and its output's, whose rows it writes are zeros, as each
-    round's are."""
+    """`expert_exchange._exchanged`, an exchange over the expert axis bound with its reverse over the runs
+    each device holds, its runs cut into updates: its operand's and its output's, whose rows it writes are
+    zeros, as each round's are."""
     from jax.sharding import PartitionSpec as P
 
-    from dew.nn import moe
+    from dew.nn import expert_exchange
 
     table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
     share, width = 3, 2
@@ -1445,9 +1445,9 @@ def test_an_expert_exchange_holds_every_order():
     def shard(operand, output):
         me = jax.lax.axis_index("expert")
         starts = jnp.cumsum(table, axis=1) - table
-        sent = moe.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
-        received = moe.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        return moe._exchanged(operand, output, sent, received, updates=2)
+        sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
+        received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
+        return expert_exchange._exchanged(operand, output, sent, received, updates=2)
 
     def exchanged(operand, output):
         return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand, output)
@@ -1462,12 +1462,13 @@ def test_an_expert_exchange_holds_every_order():
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
 def test_a_wired_expert_exchange_holds_every_reverse_order(recipe):
-    """`moe._exchanged` of rows moved as a recipe's quantization of them (`moe.Wired`), bound with the reverse
-    of the rows' own exchange (a surrogate, straight through its rounding): no forward order, a reverse law
-    having none; its operand's and its output's, whose rows it writes are zeros."""
+    """`expert_exchange._exchanged` of rows moved as a recipe's quantization of them
+    (`expert_exchange.Wired`), bound with the reverse of the rows' own exchange (a surrogate, straight through
+    its rounding): no forward order, a reverse law having none; its operand's and its output's, whose rows it
+    writes are zeros."""
     from jax.sharding import PartitionSpec as P
 
-    from dew.nn import moe
+    from dew.nn import expert_exchange
 
     table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
     share, width = 3, 128
@@ -1477,10 +1478,10 @@ def test_a_wired_expert_exchange_holds_every_reverse_order(recipe):
     def shard(operand, output, *, wired: bool):
         me = jax.lax.axis_index("expert")
         starts = jnp.cumsum(table, axis=1) - table
-        sent = moe.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
-        received = moe.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        held = moe.wired_rows(recipe, operand) if wired else None
-        return moe._exchanged(operand, output, sent, received, updates=2, wired=held)
+        sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
+        received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
+        held = expert_exchange.wired_rows(recipe, operand) if wired else None
+        return expert_exchange._exchanged(operand, output, sent, received, updates=2, wired=held)
 
     def exchanged(operand, output, *, wired: bool = True):
         return jax.shard_map(functools.partial(shard, wired=wired), mesh=mesh, in_specs=P("expert"),

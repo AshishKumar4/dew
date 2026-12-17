@@ -139,17 +139,17 @@ def _exchange_mesh():
 @pytest.mark.parametrize("pieces", [1, 2])
 @pytest.mark.parametrize("routing", ["balanced", "skewed"])
 def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_it(routing, pieces):
-    """An exchange whose runs are cut into updates (`moe._exchanged`, as many as a GPU's multiprocessors take
-    over the runs, `exchange_updates`), or moved as one block a peer (a CPU's, `moe._blocked`), lands every
-    row where XLA's ragged all-to-all of the whole runs lands it, and its reverse, the exchange back over the
-    runs each device holds (no exchange of their offsets, no mask of the rows written), returns every
-    cotangent as JAX's own transpose of that all-to-all does, bit for bit, over an Explicit expert axis: runs
-    of a balanced routing, and of one skewed onto a shard, some empty, others shorter than the updates; one
-    run a peer, or each cut in two pieces landing grouped piece by piece, sender by sender within a piece,
-    as an exchange's pieces land by expert (`moe._landed`)."""
+    """An exchange whose runs are cut into updates (`expert_exchange._exchanged`, as many as a GPU's
+    multiprocessors take over the runs, `exchange_updates`), or moved as one block a peer (a CPU's,
+    `expert_exchange._blocked`), lands every row where XLA's ragged all-to-all of the whole runs lands it, and
+    its reverse, the exchange back over the runs each device holds (no exchange of their offsets, no mask of
+    the rows written), returns every cotangent as JAX's own transpose of that all-to-all does, bit for bit,
+    over an Explicit expert axis: runs of a balanced routing, and of one skewed onto a shard, some empty,
+    others shorter than the updates; one run a peer, or each cut in two pieces landing grouped piece by piece,
+    sender by sender within a piece, as an exchange's pieces land by expert (`expert_exchange._landed`)."""
     from jax.sharding import PartitionSpec as P
 
-    from dew.nn.moe import Runs, _exchanged
+    from dew.nn.expert_exchange import Runs, _exchanged
 
     table = (np.full((4, 4), 3) if routing == "balanced"
              else np.array([[7, 0, 1, 0], [5, 2, 0, 0], [6, 0, 0, 1], [1, 0, 0, 0]]))
@@ -260,13 +260,13 @@ def test_a_dispatchs_tokens_sum_their_slots_after_an_initial_term_placed_apart(d
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("routing", sorted(EXCHANGE_ROUTINGS))
 def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(routing):
-    """A routing whose run from one device to one shard is a token past the balanced share (its slots over
-    the shards, `exchange_share`) takes a second round of exchanges and projections; one whose runs outlast a
+    """A routing whose run from one device to one shard is a token past the balanced share (its slots over the
+    shards, `exchange_share`) takes a second round of exchanges and projections; one whose runs outlast a
     round takes a second, each shorter run's update in it starting at that run's end. Every slot lands where
     the per-slot projection puts it, and the rounds' gradients of the tokens, the experts' scales and the
     routing weights are the per-slot projection's, exactly (small integers, whose float32 sums are exact in
-    any order): each round's exchange reversed over its own runs (`moe._exchanged`), each reordering by its
-    inverse's gather (`moe._permute`)."""
+    any order): each round's exchange reversed over its own runs (`expert_exchange._exchanged`), each
+    reordering by its inverse's gather (`moe._permute`)."""
     from jax.sharding import PartitionSpec as P
 
     mesh = _exchange_mesh()
@@ -359,14 +359,14 @@ def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
 def test_a_wired_exchange_lands_rows_its_recipes_projection_reads_as_it_reads_them_unwired(recipe):
-    """A combined exchange under a recipe whose quantization of a row is its own (`moe.WIRES`), its tokens'
-    rows moved as their codes and scales (`moe.Wired`, about half their bf16 bytes) and decoded where they
-    land: the experts' recipe projection of the landed rows is the one of the rows moved as they are, bit for
-    bit, as are the tokens' gradients (their cotangents back in bf16, straight through the rounding), and the
-    experts' gradients are those of the rows the wire landed (DeepSeek-V3's FP8 dispatch). Each edge of a
-    landed row's quantization again: a 1 x 128 tile whose largest code rounds to 224, quantized again at
-    half its scale and its codes doubled, and a 32-wide block whose largest saturates at 448, its scale
-    the same."""
+    """A combined exchange under a recipe whose quantization of a row is its own (`expert_exchange.WIRES`),
+    its tokens' rows moved as their codes and scales (`expert_exchange.Wired`, about half their bf16 bytes)
+    and decoded where they land: the experts' recipe projection of the landed rows is the one of the rows
+    moved as they are, bit for bit, as are the tokens' gradients (their cotangents back in bf16, straight
+    through the rounding), and the experts' gradients are those of the rows the wire landed (DeepSeek-V3's FP8
+    dispatch). Each edge of a landed row's quantization again: a 1 x 128 tile whose largest code rounds to
+    224, quantized again at half its scale and its codes doubled, and a 32-wide block whose largest saturates
+    at 448, its scale the same."""
     import functools
 
     from jax.sharding import PartitionSpec as P
@@ -464,15 +464,15 @@ def test_an_exchanges_rounds_sum_a_16_bit_matrixs_gradient_wide_and_round_it_onc
 
 def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
     """`moe._exchange_shard` over bf16 tokens lowered for four H100s. Its forward gathers the tokens' rows as
-    they are, no fp32 copy of them (`moe._routes`), and reorders rows twice, the slots sorted by
-    expert and then back in their own order: a round's rows land on their shard grouped by expert
-    (`moe._landed`), projected as they lie. Its gradient: every exchange, each round's and its reverse's, cuts
-    its runs into more updates than the shards (`exchange_updates`, two blocks on every multiprocessor) and
-    moves back over the runs each device holds, with no all-to-all of their offsets (`moe._exchanged`); its
-    one sort orders the slots by expert under an unsigned key (`moe.expert_order`); and every reordering of
-    the rows reverses by its inverse's gather (`moe._permute`), as does the tokens' gather into their routes,
-    each token's routes summed in fp32 at their slots (`moe._routes`): no scatter of float rows, none an
-    atomic add (rows 16616, 16639, 16826)."""
+    they are, no fp32 copy of them (`moe._routes`), and reorders rows twice, the slots sorted by expert and
+    then back in their own order: a round's rows land on their shard grouped by expert
+    (`expert_exchange._landed`), projected as they lie. Its gradient: every exchange, each round's and its
+    reverse's, cuts its runs into more updates than the shards (`exchange_updates`, two blocks on every
+    multiprocessor) and moves back over the runs each device holds, with no all-to-all of their offsets
+    (`expert_exchange._exchanged`); its one sort orders the slots by expert under an unsigned key
+    (`moe.expert_order`); and every reordering of the rows reverses by its inverse's gather (`moe._permute`),
+    as does the tokens' gather into their routes, each token's routes summed in fp32 at their slots
+    (`moe._routes`): no scatter of float rows, none an atomic add (rows 16616, 16639, 16826)."""
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
     from moe_support import exchange_read
