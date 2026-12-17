@@ -926,6 +926,18 @@ def _summed_across(kernel: str, at: int, operands) -> tuple | None:
         total.shape[-1] + lanes.shape[0]
 
 
+def test_a_wide_models_pre_norm_seams_take_the_fused_norm_by_default():
+    """Row 17527: a bf16 model 12288 features wide (a `CausalTransformer(emb_features=12288)`'s pre-norm
+    seams, its stream and its branch) takes the fused norm by default on an H100 as a narrower one does
+    (`NormCase.received`), a row wider than a program's register tile walking its columns in steps, where a
+    cap on the width left its seams to XLA's."""
+    x, branch = (jnp.zeros((2, 64, 12288), jnp.bfloat16) for _ in range(2))
+    with generation.assumed("sm90"):
+        taken = norm_swiglu.rms_kernel("auto", x, jnp.ones((12288,), jnp.float32), jnp.bfloat16, True,
+                                       branch=branch)
+    assert taken == "pallas", taken
+
+
 def test_a_collapsed_norms_wide_rows_are_read_once_staged():
     """A hyper-connected 8192-wide model's read and its norm at the four-warp row config, lowered for an
     H100 (row 17026): its forward stages each row's four streams, side by side as they lie (`1 x 4 * 8192`

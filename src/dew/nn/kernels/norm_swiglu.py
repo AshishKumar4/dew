@@ -92,8 +92,6 @@ from .templates.hooks import Hook
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-NARROW_WIDTH = 8192
-"""The widest row the kernels hold in one register tile; a wider one walks its columns in steps (row 820)."""
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
 ROW_BLOCKS = 12
@@ -478,11 +476,13 @@ class NormCase:
 
     @property
     def received(self) -> bool:
-        """Whether a receipt measured the fused norm faster or on par over rows like these (`NORM`): bf16 or
-        fp16 rows that fit the register tile (`NARROW_WIDTH`), a residual branch joining them or not (the
-        pre-norm seam, an injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and
-        its composed step ran every hyper-connection seam in XLA's for want of the route, row 16793)."""
-        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH
+        """Whether the fused norm is the default over rows like these (`NORM`): bf16 or fp16 rows, which a
+        receipt measured faster or on par, a residual branch joining them or not (the pre-norm seam, an
+        injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and its composed step
+        ran every hyper-connection seam in XLA's for want of the route, row 16793), at every width: a row
+        wider than a program's register tile walks its columns in steps (row 820), where a cap on the width
+        left a 12288-wide model's H100 seams to XLA's (row 17527)."""
+        return jnp.dtype(self.dtypes[0]) in RECEIVED
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -557,8 +557,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
 )
 """The fused norms' requirements: a plain, stream and gated RMSNorm over fp32 or bf16 rows, with fp32
-statistics, a vector weight, and operands placed as the kernel reads them; rows past `NARROW_WIDTH` features
-walk their columns in steps."""
+statistics, a vector weight, and operands placed as the kernel reads them; a row wider than a program's
+register tile walks its columns in steps."""
 
 RECEIVED = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The dtypes whose rows the fused norm and SiLU product measured faster than XLA's fusions of the same math,
