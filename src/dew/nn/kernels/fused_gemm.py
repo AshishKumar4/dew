@@ -85,7 +85,6 @@ from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.sharding import computed_from
 
-
 FUSION_ROW = 'ledger 1295'
 """The fusion analysis's limits."""
 
