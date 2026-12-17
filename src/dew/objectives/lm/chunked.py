@@ -1540,14 +1540,14 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
     its products read it where nothing gathers it, and gathered from its stored shards in the dtype they
     read it in, its gradient summed over the ranks at the stored width (`_Table`, `narrowly`)."""
     sums = column_logits is None and reference is None
-    table, narrow = held.stored, held.narrow
+    table = held.read
     operands = (hidden, table, targets, excluded, cap, columns, *(() if reference is None else (reference,)))
     spec = token_spec(jax.tree.leaves(targets)[0].shape)
     # Each of `targets` split as the tokens are, but a scalar one (a distillation's temperature), whole.
     read = jax.tree.map(lambda each: spec if jnp.ndim(each) else P(), targets)
     axes = spec_axes(spec)
     if not axes:
-        return head(hidden, held.read, *operands[2:])
+        return head(*operands)
     # The head arrives in its own shards on the token axes and is gathered
     # whole inside, so its gradient leaves reduce-scattered onto them rather
     # than summed whole. Unchecked, the transpose sums the cotangents of
@@ -1586,7 +1586,16 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
     # A whole row is what a reference's head reads (`head_distillation`), so its heads are never split.
     split = not sums and reference is None and bool(group) and (hidden.size // math.prod(
         mesh.shape[axis] for axis in axes) * size * hidden.dtype.itemsize
-        < table.size * jnp.dtype(narrow or table.dtype).itemsize)
+        < table.size * table.dtype.itemsize)
+    # A table its map moves is gathered from its stored shards, its read's bits moved (`narrowly`); one it
+    # moves not (its vocabulary split over the rows, its features whole; or whole on every device) is read
+    # as its products read it, through the step's copy (row 17397's review).
+    moved = widths if split else (*widths, *group)
+    if moved:
+        table, narrow = held.stored, held.narrow
+        operands = (hidden, table, *operands[2:])
+    else:
+        narrow = None
 
     def local(hidden, table, targets, excluded, cap, columns, *gathered):
         if split:
