@@ -70,9 +70,9 @@ dest.mkdir(parents=True, exist_ok=True)
 found = []
 with zipfile.ZipFile(whl) as zf:
     for info in zf.infolist():
-        if info.is_dir() or not info.filename.startswith("clang/native/"):
+        if info.is_dir() or "clang/native/" not in info.filename:
             continue
-        rel = info.filename.removeprefix("clang/native/")
+        rel = info.filename.split("clang/native/", 1)[1]
         if not rel or rel.startswith("/") or ".." in Path(rel).parts:
             continue
         out = dest / rel
