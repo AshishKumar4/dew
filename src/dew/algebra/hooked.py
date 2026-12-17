@@ -12,10 +12,16 @@ hook, each side split as the dimensions of dx it spans are. A hook the launch ca
 as written.
 
 A side of a collapsed norm's reverse (a hyper-connection's, its cotangent `[..., parts, width]`) made by a
-row-local region its hook alone reads (`_forming`: the write's mix transposed, each stream's residual
+row-local region its hook alone reads (`parted.forming`: the write's mix transposed, each stream's residual
 cotangent the comb's sum of the next streams' cotangents) is formed in the hook instead (`parted.prologue`,
 the hook's sides the region's, each by the axes it follows), its value never written: the hook then runs once
-a tile of the rows over every part (`_parted_hook`)."""
+a tile of the rows over every part (`_parted_hook`).
+
+A pullback span stating its call with its first operand formed in its pass (`Realization.formed`,
+`KernelGlue.formed`: a collapsed norm's reverse reading the streams a recomputed write mixes again) takes
+the row-local region making that operand where nothing else reads it (`parted.forming`: the write from the
+streams it mixes, its comb, its post and the layer's output) as a program its launch runs on each tile of
+their rows, the operand never written; with its hook too where both are."""
 
 from __future__ import annotations
 
@@ -65,8 +71,9 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
     equations `held`, its first result's consumers in its hook (`_hooked`), where the program lowers as
     rewritten (`LOWERED_AS_REWRITTEN`: the hook's call states no derivative of its own) and the launch lays
     the hook (`fusion._held_trace`, a `KernelRefused` keeping the program as written); with `products`, only
-    those whose hook forms a side from a product (`_formed`), which the pass takes before XLA's products
-    (`xla_dots.written`, whose dot written to the side's dtype would leave the hook its result to read)."""
+    those forming a side of the hook (`_formed`) or the pullback's operand (`_operand`) from a product, which
+    the pass takes before XLA's products (`xla_dots.written`, whose dot written to the value's dtype would
+    leave the launch its result to read)."""
     from dew.algebra import fusion
     from dew.nn.kernels.selection import KernelRefused
 
@@ -75,7 +82,7 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
     found = []
     for place in range(len(index.jaxpr.eqns)):
         # Its sides formed in its hook where its launch lays that; else read as the program makes them.
-        for forming in (True,) if products else (True, False):
+        for forming in (True, False):
             if place in held or (region := _hooked(index, place, held, forming=forming)) is None or (
                     products and not any(index.jaxpr.eqns[at].primitive in fusion.PRODUCTS
                                          for at in region.places)):
@@ -96,17 +103,22 @@ def anchored(jaxpr: jcore.Jaxpr) -> bool:
 
 
 class _Reached(NamedTuple):
-    """A pullback stating its call with a hook as an equation of a body runs it (`_reached`): the equation's
-    result that is its first, its other results in their order (`rest`), the values the equation reads
-    (`inputs`), its call with a hook (`call(chain, first, sides, outputs, formed, *inputs, *side values,
-    *formed sides' values)`: the hook's outputs, then `rest`'s; `formed` the plan of the sides its hook
-    forms, `_Parted`, None for none), and what keys that call beside the region's structure (`identity`)."""
+    """A pullback stating its call with a hook or a formed operand as an equation of a body runs it
+    (`_reached`): the equation's result that is its first, its other results in their order (`rest`), the
+    values the equation reads (`inputs`), its call (`call(chain, first, sides, outputs, formed, operand,
+    *inputs, *side values, *formed sides' values, *operand's sides' values)`: the hook's outputs, then
+    `rest`'s; `formed` the plan of the sides its hook forms, `_Parted`, None for none; `operand` its formed
+    first operand's region, `parted.Forming`, which `inputs` then omit, None for none), what keys that call
+    beside the region's structure (`identity`), whether it takes a hook (`hooked`) and the value it may form
+    in its pass (`formed`, its first operand, None for none)."""
 
     first: jcore.Var
     rest: tuple[jcore.Var, ...]
     inputs: tuple[jcore.Var, ...]
     call: Callable
     identity: Hashable
+    hooked: bool = True
+    formed: jcore.Var | None = None
 
 
 def _reached(equation: jcore.JaxprEqn) -> _Reached | None:
@@ -142,7 +154,8 @@ def _spanned_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
         return None
     span, operands, places = found
     kind = span.params["kind"]
-    if not isinstance(kind, KernelGlue) or kind.hooked is None or kind.layout is None:
+    if (not isinstance(kind, KernelGlue) or (kind.hooked is None and kind.formed is None)
+            or kind.layout is None):
         return None
     variables = tuple(var for var in operands if isinstance(var, jcore.Var))
     given = kind.given([forms.aval(var) for var in variables])
@@ -167,9 +180,24 @@ def _spanned_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
     handed = set(variables)
     unread = tuple(dict.fromkeys(var for var in equation.invars
                                  if isinstance(var, jcore.Var) and var not in handed))
-    call = functools.partial(_call, kind, tuple(place for _, place in rest), given, len(unread))
+    formed = None if kind.formed is None else _formed_place(kind)
+    call = functools.partial(_call, kind, tuple(place for _, place in rest), given, len(unread), formed)
     return _Reached(first[0], tuple(var for var, _ in rest), (*variables, *unread), call,
-                    ("spanned", kind.hooked, given))
+                    ("spanned", kind.hooked, kind.formed, given), kind.hooked is not None,
+                    variables[given.index(formed)] if formed in given else None)
+
+
+def _formed_place(kind: KernelGlue) -> int | None:
+    """The place among the arrays a pullback span was bound over of its first operand (`operands[0]` of
+    `pulled(saved, operands, cotangent, live)`), read off its layout over those places; None where that
+    operand is no one array of them."""
+    from jax.custom_derivatives import CustomVJPPrimal
+
+    if kind.layout is None:
+        return None
+    leaf = kind.layout(lambda saved, operands, *rest: operands[0], *range(len(kind.operands)))
+    leaf = leaf.value if isinstance(leaf, CustomVJPPrimal) else leaf  # A forward's primal held so.
+    return leaf if isinstance(leaf, int) else None
 
 
 _FOUND: weakref.WeakKeyDictionary[jcore.Jaxpr, tuple[tuple[int, _Reached], ...]] = weakref.WeakKeyDictionary()
@@ -199,8 +227,27 @@ def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> _Reached | No
     if len(out) != 1 or any(last in each.invars for each in body.eqns):
         return None
     rest = tuple(var for index, var in enumerate(equation.outvars) if index != out[0])
-    call = functools.partial(_held_call, equation, body, place, inner, path, out[0])
-    return _Reached(equation.outvars[out[0]], rest, inputs, call, ("held", inner.identity, out[0]))
+    formed = _formed_at(equation, body, place, inner.formed)
+    call = functools.partial(_held_call, equation, body, place, inner, path, out[0], formed)
+    return _Reached(equation.outvars[out[0]], rest, inputs, call, ("held", inner.identity, out[0], formed),
+                    inner.hooked, None if formed is None else inputs[formed])
+
+
+def _formed_at(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int,
+               formed: jcore.Var | None) -> int | None:
+    """The place among the call's operands (`equation`'s, of `body`) of the pullback's at `place` its launch
+    may form (`formed`): one of the body's operands, read by that pullback alone, and of a manual mesh's map
+    split along its rows alone (`[*rows, parts, columns]`), each device forming its own; None otherwise."""
+    from jax._src import shard_map
+
+    if formed is None or body.invars.count(formed) != 1 or formed in body.outvars:
+        return None
+    if any(formed in each.invars for at, each in enumerate(body.eqns) if at != place):
+        return None
+    at = body.invars.index(formed)
+    past = tuple(equation.params["in_specs"][at])[len(shape_of(formed)) - 2:] if (
+        equation.primitive is shard_map.shard_map_p) else ()
+    return None if any(entry is not None for entry in past) else at
 
 
 def _passed(equation: jcore.JaxprEqn, body: jcore.Jaxpr, first: jcore.Var
@@ -232,7 +279,8 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
     otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`), as many of them in
     order as the region can be written before any reader of what it makes outside it (`_region`: a later
     consumer's side made from the pullback's other results waits for them); with `forming`, only where a
-    side of them its hook forms (`_formed`); None where none is."""
+    side of them its hook forms (`_formed`); and the region making its first operand where its launch forms
+    that (`_operand`), then none of them where none is. None where no region is."""
     jaxpr = index.jaxpr
     pullback = _reached(jaxpr.eqns[place])
     if pullback is None:
@@ -242,9 +290,14 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
     # The pullback's other results, which its launch makes only as it stores the hook's: none a side of it.
     others = set(pullback.rest)
     made, chain = {first}, []
-    for at in range(place + 1, len(jaxpr.eqns)):
+    for at in range(place + 1, len(jaxpr.eqns)) if pullback.hooked else ():
         equation = jaxpr.eqns[at]
         if at in held or not any(isinstance(var, jcore.Var) and var in made for var in equation.invars):
+            continue
+        if _summed(equation, shape) is not None and equation.invars[0] in made:
+            # A sum along a row of a value it makes (the write's reverse: its output's cotangent over the
+            # parts, its weights' along the columns): an output of the hook, read by nothing past it.
+            chain.append((at, ()))
             continue
         read = [None if var in others else _side(index, var, shape) for var in equation.invars
                 if isinstance(var, jcore.Var) and var not in made]
@@ -254,65 +307,87 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
             continue
         chain.append((at, tuple(laid)))
         made.update(equation.outvars)
-    for count in range(len(chain), 0, -1):
-        formed = _formed(index, place, pullback, chain[:count], held) if forming else None
-        if forming and formed is None:
+    operand = _operand(index, place, pullback, held)
+    # Its first operand formed in its pass where its launch can (`_operand`), else read; its consumers as
+    # many as the region takes, none where it forms its operand alone.
+    for count in range(len(chain), -1 if operand is not None else 0, -1):
+        formed = _formed(index, place, pullback, chain[:count], held) if forming and count else None
+        # A sum along a row the named hook alone takes, every part's tile at once (`_parted_hook`).
+        if (forming and formed is None) or (formed is None and _sums(jaxpr, chain[:count], shape)):
             continue
-        if (region := _region(index, place, pullback, chain[:count], formed)) is not None:
-            return region
+        for each in dict.fromkeys((operand, None) if count else (operand,)):
+            if (region := _region(index, place, pullback, chain[:count], formed, each)) is not None:
+                return region
     return None
 
 
+def _summed(equation: jcore.JaxprEqn, shape: tuple[int, ...]):
+    """How `equation` sums a collapsed cotangent's value (`[*rows, parts, columns]`, of `shape`) along a
+    row: `formed_rows.Row` over its parts, `formed_rows.RowSums` along its columns, as the launch stores such
+    a hook output; None for any other equation."""
+    if (equation.primitive is not jax.lax.reduce_sum_p or len(shape) < 3 or not equation.invars
+            or shape_of(equation.invars[0]) != shape):
+        return None
+    from dew.nn.kernels import formed_rows
+
+    axes = tuple(equation.params["axes"])
+    return {(len(shape) - 2,): formed_rows.Row, (len(shape) - 1,): formed_rows.RowSums}.get(axes)
+
+
+def _sums(jaxpr: jcore.Jaxpr, chain: Sequence[tuple[int, tuple[_Side, ...]]], shape: tuple[int, ...]) -> bool:
+    """Whether `chain` holds a sum along a row (`_summed`)."""
+    return any(_summed(jaxpr.eqns[at], shape) is not None for at, _ in chain)
+
+
+def _operand(index: Index, place: int, pullback: _Reached, held: set[int]) -> parted.Forming | None:
+    """The region making the first operand (`[*rows, parts, columns]`) of the pullback at `place` its launch
+    forms in its pass (`_Reached.formed`, `parted.forming`: read by the pullback alone), None where it forms
+    none."""
+    shape = () if pullback.formed is None else shape_of(pullback.formed)
+    if len(shape) < 3:
+        return None
+    return parted.forming(index, pullback.formed, {place}, len(shape) - 2, *shape[-2:], held)
+
+
 def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[int, tuple[_Side, ...]]],
-            formed: _Parted | None) -> Written | None:
-    """The pullback at `place` with the consumers `chain` (each its place and its sides) in its hook, and
-    the regions forming the sides `formed` plans (`_Parted`) in it too, written where its every input is
-    made and before any reader of what it makes outside it; None where no such place is."""
+            formed: _Parted | None, operand: parted.Forming | None) -> Written | None:
+    """The pullback at `place` with the consumers `chain` (each its place and its sides) in its hook, the
+    regions forming the sides `formed` plans (`_Parted`) in it too, and `operand`'s making its first operand
+    (None for none), written where its every input is made and before any reader of what it makes outside
+    it; None where no such place is."""
     jaxpr, first = index.jaxpr, pullback.first
     forming = () if formed is None else formed.formed
-    places = tuple(sorted({place, *(at for at, _ in chain), *(at for each in forming for at in each.places)}))
+    owned = () if operand is None else operand.places
+    places = tuple(sorted({place, *(at for at, _ in chain), *(at for each in forming for at in each.places),
+                           *owned}))
     outputs = tuple(var for var in (first, *(out for at, _ in chain for out in jaxpr.eqns[at].outvars))
                     if var in index.escaping or not index.readers.get(var, set()) <= set(places))
     readers = [reader for var in (*outputs, *pullback.rest) for reader in index.readers.get(var, ())
                if reader not in places]
     sided = (tuple({side.read: side for _, laid in chain for side in laid}.values()) if formed is None
              else tuple(side for side, _ in formed.named))
-    leaves = tuple(var for each in forming for var in each.sides)
-    inputs = (*pullback.inputs, *(side.value for side in sided), *leaves)
+    leaves = (*(var for each in forming for var in each.sides), *(() if operand is None else operand.sides))
+    read = tuple(var for var in pullback.inputs if operand is None or var is not pullback.formed)
+    inputs = (*read, *(side.value for side in sided), *leaves)
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
     call = functools.partial(pullback.call, tuple(jaxpr.eqns[at] for at, _ in chain), first, sided, outputs,
-                             formed)
+                             formed, operand)
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
     # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
-    bounded = (*pullback.inputs, *(side.read for side in sided), *leaves)
+    bounded = (*read, *(side.read for side in sided), *leaves)
     key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.spans) for side in sided),
-           tuple((each.read, each.rows) for each in forming),
+           tuple((each.read, each.rows) for each in (*forming, *(() if operand is None else (operand,)))),
            index.structure(bounded, places, (*outputs, *pullback.rest)))
     return Written(places, inputs, (*outputs, *pullback.rest), at, call, key)
-
-
-class _Forming(NamedTuple):
-    """A side of a hook its launch forms in the hook (`_formed`): the value it forms (`read`), its region's
-    equations' places in order, the values the region reads from elsewhere (`sides`, in their first reads'
-    order) and the axes each follows by name (`axes`, `parted.ROLES`'), the count of the side's
-    (`[*rows, parts, columns]`) leading dimensions its rows are, and the program making its tiles a part
-    each from its sides' reads (`parted.prologue`)."""
-
-    read: jcore.Var
-    places: tuple[int, ...]
-    sides: tuple[jcore.Var, ...]
-    axes: tuple[tuple[str, ...], ...]
-    rows: int
-    program: Callable
 
 
 class _Parted(NamedTuple):
     """A hook with sides formed in it (`_formed`): the regions forming them (`formed`) and each other side
     of the hook beside the axes it follows by name (`named`, `_named`'s), in the order the hook reads them."""
 
-    formed: tuple[_Forming, ...]
+    formed: tuple[parted.Forming, ...]
     named: tuple[tuple[_Side, tuple[str, ...]], ...]
 
 
@@ -330,61 +405,16 @@ def _formed(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
     readers = {at for at, _ in chain}
     sides = {side.read: side for _, laid in chain for side in laid}
     pulled = {pullback.first, *pullback.rest}
-    found = tuple(forming for side in sides.values()
-                  if side.value is side.read and shape_of(side.read) == shape
-                  and (forming := _forming(index, side.read, readers, rows, parts, columns, held, pulled)))
+    plain = [side.read for side in sides.values() if side.value is side.read and shape_of(side.read) == shape]
+    found = tuple(forming for read in plain
+                  if (forming := parted.forming(index, read, readers, rows, parts, columns, held, pulled)))
     made, named = {forming.read for forming in found}, []
     for side in sides.values():
         if side.read not in made:
             if (axes := _named(side, rows)) is None:
                 return None
             named.append((side, axes))
-    return _Parted(found, tuple(named)) if found else None
-
-
-def _forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts: int, columns: int,
-             held: set[int], pulled: set[jcore.Var]) -> _Forming | None:
-    """The region making `read` that its hook may form (`_Forming`): `read` made by an equation `parted`
-    binds, read by `readers` alone, and every equation before it of such making a value the region and
-    `readers` alone read; the values it reads from elsewhere its sides, each led by `read`'s rows and holding
-    past them a row's parts, a pair of them, its columns or nothing (`parted.ROLES`), none of the pullback's
-    results (`pulled`); None where no such region is."""
-    jaxpr, shape = index.jaxpr, shape_of(read)
-    if read in index.escaping or not index.readers.get(read, set()) <= readers or read not in index.producer:
-        return None
-
-    def bound(at: int) -> bool:
-        equation = jaxpr.eqns[at]
-        return (at not in held and len(equation.outvars) == 1
-                and parted.unrolls([equation], rows, parts, columns))
-
-    # Every equation `parted` binds before the side's, then those making a value read outside them.
-    region, pending = set(), [index.producer[read]]
-    while pending:
-        at = pending.pop()
-        if at in region or not bound(at):
-            continue
-        region.add(at)
-        pending += [index.producer[var] for var in jaxpr.eqns[at].invars
-                    if isinstance(var, jcore.Var) and var in index.producer]
-    while read_out := {at for at in region for var in jaxpr.eqns[at].outvars
-                       if var in index.escaping or not index.readers.get(var, set()) <= region | readers}:
-        region -= read_out
-    if index.producer[read] not in region:
-        return None
-    places = tuple(sorted(region))
-    made = {var for at in places for var in jaxpr.eqns[at].outvars}
-    sides = tuple(dict.fromkeys(var for at in places for var in jaxpr.eqns[at].invars
-                                if isinstance(var, jcore.Var) and var not in made))
-    axes = []
-    for var in sides:
-        roles = parted.roles(shape_of(var), rows, parts, columns)
-        named = None if roles is None else parted.ROLES.get(tuple(role for role in roles if role is not None))
-        if var in pulled or shape_of(var)[:rows] != shape[:rows] or named is None:
-            return None
-        axes.append(named)
-    return _Forming(read, places, sides, tuple(axes), rows,
-                    parted.prologue([jaxpr.eqns[at] for at in places], sides, read, rows, parts, columns))
+    return _Parted(found, tuple(named)) if found or _sums(index.jaxpr, chain, shape) else None
 
 
 def _named(side: _Side, rows: int) -> tuple[str, ...] | None:
@@ -424,16 +454,19 @@ def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
     return equation if equation is not None and equation.primitive is primitive else None
 
 
-def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: int,
+def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: int, formed_place: int | None,
           chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
-          outputs: Sequence[jcore.Var], formed: _Parted | None, *values):
+          outputs: Sequence[jcore.Var], formed: _Parted | None, operand: parted.Forming | None, *values):
     """The span's pullback with its hook (`KernelGlue.hooked`): the hook the chain's equations bound over a
     tile of the result rounded to its own dtype as the program stores it, and of each side spread over it
     (`fusion.stages_bound`), its outputs `outputs` in their dtypes; then the span's other kept results. Over
     the arrays its span was bound over, each it no longer reads (`given`, `KernelGlue.read`) a zero of its
     type: its body never read it, its hooked call takes its type alone (a reverse typed as its operand); the
     `unread` operands its equation handed it after them, none read. With sides `formed` in the hook, the
-    hook over every part a tile (`_parted_hook`), their regions' sides the last of `values`."""
+    hook over every part a tile (`_parted_hook`), their regions' sides after the plain sides' values. With
+    `operand`, its first operand (at `formed_place` among the arrays) formed in its pass
+    (`KernelGlue.formed`), a zero handed for it, its region's sides the last of `values`; with no chain, its
+    pullback's results as `pulled` returns them, the first among them."""
     from jax._src import ad_util
 
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -444,20 +477,37 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
                              tile.shape)
         return tuple(bound[var] for var in outputs)
 
-    stored = tuple(str(forms.aval(var).dtype) for var in outputs)
-    read = dict(zip(given, values[:len(given)], strict=True))
+    stored = _stored(chain, first, outputs)
+    taken = tuple(place for place in given if operand is None or place != formed_place)
+    read = dict(zip(taken, values[:len(taken)], strict=True))
     arrays = [read[place] if place in read else ad_util.zeros_like_aval(aval)
               for place, aval in enumerate(kind.operands)]
-    start = len(given) + unread
+    start = len(taken) + unread
     plain, leaves = values[start:start + len(sides)], values[start + len(sides):]
+    owned = len(operand.sides) if operand is not None else 0
+    leaves, made = (leaves[:len(leaves) - owned], leaves[len(leaves) - owned:]) if owned else (leaves, ())
+    hooked, layout, pulled = kind.hooked, kind.layout, kind.formed
+    if layout is None or (chain and hooked is None) or (operand is not None and pulled is None):
+        raise ValueError("a hooked region's span states its call with a hook or a formed operand and its "
+                         "layout (`_spanned_pullback`)")
+    forming = {} if operand is None else {"formed": Hook(operand.program, operand.laid(made))}
+    if not chain:
+        results = layout(functools.partial(pulled, **forming), *arrays)
+        return (results[0], *(results[place] for place in kept))
     laid = (_parted_hook(chain, first, outputs, formed, plain, leaves) if formed is not None else Hook(
         hook, tuple(Side(side.laid(value), side.dims) for value, side in zip(plain, sides, strict=True))))
-    hooked, layout = kind.hooked, kind.layout
-    if hooked is None or layout is None:
-        raise ValueError("a hooked region's span states its call with a hook and its layout "
-                         "(`_spanned_pullback`)")
-    fused, rest = layout(functools.partial(hooked, hook=laid, stored_as=stored), *arrays)
+    fused, rest = layout(functools.partial(hooked, hook=laid, stored_as=stored, **forming), *arrays)
     return (*fused, *(rest[place - 1] for place in kept))
+
+
+def _stored(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Sequence[jcore.Var]) -> tuple:
+    """How the launch stores each of a hook's `outputs`: its dtype's name, a tile a part; a sum along a row
+    (`_summed`) that sum's (`formed_rows.Row`, `formed_rows.RowSums`), rounded once to its dtype."""
+    shape = shape_of(first)
+    summed = {equation.outvars[0]: kind for equation in chain
+              if (kind := _summed(equation, shape)) is not None}
+    return tuple(summed[var](str(forms.aval(var).dtype)) if var in summed else str(forms.aval(var).dtype)
+                 for var in outputs)
 
 
 def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Sequence[jcore.Var],
@@ -465,12 +515,16 @@ def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Seq
     """The hook of `chain` on a collapsed cotangent (`[*rows, parts, columns]`) with the sides `formed` plans
     formed in it: its other sides each by the axes it follows by name (`plain`'s values), each formed side's
     region's after them (`leaves`); called once a tile of the rows over every part
-    (`fn(cotangent_parts, *reads)`), it forms each formed side's parts (`_Forming.program`) and binds the
-    chain a part at a time over the cotangent's part and each side's (a value's or a row's columns' the same
-    at every part), each output's parts its result."""
+    (`fn(cotangent_parts, *reads)`), it forms each formed side's parts (`parted.Forming.program`) and binds
+    the chain a part at a time over the cotangent's part and each side's (a value's or a row's columns' the
+    same at every part), each output's parts its result; a sum along a row (`_summed`) its summands a part
+    each, which the launch sums as it stores them (`formed_rows.Row`, `formed_rows.RowSums`)."""
     from dew.nn.kernels.templates.hooks import Hook, Side
 
-    rows = formed.formed[0].rows
+    shape = shape_of(first)
+    summands = {equation.outvars[0]: equation.invars[0] for equation in chain
+                if _summed(equation, shape) is not None}
+    bound_chain = [equation for equation in chain if equation.outvars[0] not in summands]
 
     def fn(cotangent_parts, *reads):
         given, rest = reads[:len(formed.named)], reads[len(formed.named):]
@@ -484,39 +538,40 @@ def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Seq
             for (side, axes), each in zip(formed.named, given, strict=True):
                 laid = each[part] if "parts" in axes else each
                 values[side.read] = jnp.broadcast_to(laid, tile.shape)
-            bound = stages_bound(chain, values, tile.shape)
+            bound = stages_bound(bound_chain, values, tile.shape)
             for at, var in enumerate(outputs):
-                made[at].append(bound[var])
+                made[at].append(bound[summands.get(var, var)])
         return tuple(tuple(each) for each in made)
 
     laid = [Side(side.laid(value), axes) for (side, axes), value in zip(formed.named, plain, strict=True)]
-    held = ((var, axes) for each in formed.formed for var, axes in zip(each.sides, each.axes, strict=True))
-    for (var, axes), value in zip(held, leaves, strict=True):
-        kept = tuple(extent for extent in shape_of(var)[rows:] if extent != 1)
-        # Its rows as handed: a map's device's own.
-        laid.append(Side(value.reshape((*jnp.shape(value)[:rows], *kept)), axes))
+    for each in formed.formed:
+        laid += each.laid(leaves[:len(each.sides)])
+        leaves = leaves[len(each.sides):]
     return Hook(fn, tuple(laid))
 
 
 def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached,
-               path: Sequence[jcore.JaxprEqn], out: int, chain: Sequence[jcore.JaxprEqn], first: jcore.Var,
-               sides: Sequence[_Side], outputs: Sequence[jcore.Var], formed: _Parted | None, *values):
+               path: Sequence[jcore.JaxprEqn], out: int, formed_at: int | None,
+               chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
+               outputs: Sequence[jcore.Var], formed: _Parted | None, operand: parted.Forming | None, *values):
     """A call (`equation`, of `body`) with the pullback at `place` of its body (`inner`) called with its
     hook (`_Reached.call`): the body as written, the pullback's first result (the call's at `out`, through
     `path`'s sums over unit axes, `_passed`) never made, its hook's outputs the call's first, each through
-    `path` as that result went; then the call's other results. A manual mesh's map runs it on
-    each device's rows, its hook's outputs split as that result is and each side as the result's dimensions
-    it spans are; any other call's body runs where the call stood (no derivative is taken past it,
+    `path` as that result went; then the call's other results. With `operand`, the call's operand at
+    `formed_at` (the pullback's first, `_formed_at`) formed in the pullback's pass from `operand`'s sides,
+    the operand never handed. A manual mesh's map runs it on each device's rows, its hook's outputs split
+    as that result is, each side as the result's dimensions it spans are and each formed region's sides by
+    their rows; any other call's body runs where the call stood (no derivative is taken past it,
     `LOWERED_AS_REWRITTEN`)."""
     from jax._src import shard_map
 
-    count = len(body.invars)
+    taken = [var for at, var in enumerate(body.invars) if operand is None or at != formed_at]
 
     def local(*arrays):
-        values = dict(zip(body.invars, arrays[:count], strict=True))
+        values = dict(zip(taken, arrays[:len(taken)], strict=True))
         stages_bound(body.eqns[:place], values)
-        made = inner.call(chain, first, sides, outputs, formed, *(values[var] for var in inner.inputs),
-                          *arrays[count:])
+        handed = (values[var] for var in inner.inputs if operand is None or var is not inner.formed)
+        made = inner.call(chain, first, sides, outputs, formed, operand, *handed, *arrays[len(taken):])
         values.update(zip(inner.rest, made[len(outputs):], strict=True))
         stages_bound([each for each in body.eqns[place + 1:] if not any(each is step for step in path)],
                      values)
@@ -537,10 +592,18 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     others = tuple(each for index, each in enumerate(params["out_specs"]) if index != out)
     split = tuple(PartitionSpec(*(None if dim is None else entries[dim] for dim in side.spans))
                   for side in sides)
-    # A formed side's region's sides split by their rows, as the result's are.
+    # A formed side's region's sides split by their rows, as the result's are; the formed operand's as it was.
     split += tuple(PartitionSpec(*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
                    for forming in (() if formed is None else formed.formed) for var in forming.sides)
+    specs = list(params["in_specs"])
+    if operand is not None:
+        rows = (*specs.pop(formed_at), *(None,) * operand.rows)[:operand.rows]
+        split += tuple(PartitionSpec(*rows, *(None,) * (len(shape_of(var)) - operand.rows))
+                       for var in operand.sides)
+    # A sum along a row (`_summed`) split by its rows alone, as the result's are.
+    led = PartitionSpec(*entries[:len(shape_of(first)) - 2])
+    stored = tuple(spec if shape_of(var) == shape_of(first) else led for var in outputs)
     mapped = jax.shard_map(local, mesh=params["mesh"], check_vma=params["check_vma"],
                            axis_names=set(params["newly_manual_axes"]),
-                           in_specs=(*params["in_specs"], *split), out_specs=(spec,) * len(outputs) + others)
+                           in_specs=(*specs, *split), out_specs=stored + others)
     return mapped(*values)

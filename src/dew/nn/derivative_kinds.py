@@ -121,6 +121,10 @@ class KernelGlue:
     hooked: Callable | None = dataclasses.field(default=None, compare=False)
     """A launch's pullback span's call with a hook on its first result before its store
     (`dew.nn.derivatives.Realization.hooked`), which the algebra pass fills; None for any other span."""
+    formed: Callable | None = dataclasses.field(default=None, compare=False)
+    """A launch's pullback span's call with its first operand formed in its pass from the values a row-local
+    program reads (`dew.nn.derivatives.Realization.formed`), which the algebra pass fills; None for any
+    other span."""
 
     def given(self, types: Sequence) -> tuple[int, ...] | None:
         """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:

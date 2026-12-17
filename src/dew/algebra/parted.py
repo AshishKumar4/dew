@@ -12,15 +12,19 @@ its portable form (`prologue`).
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable, Sequence
-from typing import NamedTuple
+from collections.abc import Callable, Collection, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax.extend import core as jcore
 
 from dew.algebra import forms
+from dew.nn.kernels.templates.placements import PLACEMENTS
 from dew.nn.programs import entrywise, shape_of
+
+if TYPE_CHECKING:
+    from dew.algebra.fusion import Index
 
 PARTS, COLUMNS = "parts", "columns"
 """A dimension past the rows: a row's parts, or its columns; None for a unit one."""
@@ -32,7 +36,8 @@ ROLES = {(PARTS, COLUMNS): ("rows", "parts", "columns"), (PARTS,): ("rows", "par
 pair of parts (the first part's index the outer), a row's own columns, a value a row."""
 
 _LAYOUTS = frozenset({jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.transpose_p,
-                      jax.lax.dot_general_p, jax.lax.reduce_sum_p})
+                      jax.lax.dot_general_p, jax.lax.reduce_sum_p, *PLACEMENTS})
+_CONTRACTIONS = (jax.lax.dot_general_p, jax.lax.reduce_sum_p)
 
 
 class _Unrolled(NamedTuple):
@@ -130,6 +135,81 @@ def prologue(equations: Sequence[jcore.JaxprEqn], sides: Sequence[jcore.Var], fo
     return run
 
 
+class Forming(NamedTuple):
+    """A value a launch forms on its tiles (`forming`): the value (`read`), its region's equations' places in
+    order, the values the region reads from elsewhere (`sides`, in their first reads' order) and the axes
+    each follows by name (`axes`, `ROLES`'), the count of the value's (`[*rows, parts, columns]`) leading
+    dimensions its rows are, and the program making its tiles a part each from its sides' reads
+    (`prologue`)."""
+
+    read: jcore.Var
+    places: tuple[int, ...]
+    sides: tuple[jcore.Var, ...]
+    axes: tuple[tuple[str, ...], ...]
+    rows: int
+    program: Callable
+
+    def laid(self, values: Sequence) -> tuple:
+        """Its sides' `values` as its launch reads them (`templates.hooks.Side`): each by the axes it follows
+        (`axes`), its unit dimensions past its rows dropped, its rows as handed (a map's device's own)."""
+        from dew.nn.kernels.templates.hooks import Side
+
+        return tuple(Side(jnp.reshape(value, (*jnp.shape(value)[:self.rows], *(
+            extent for extent in jnp.shape(value)[self.rows:] if extent != 1))), axes)
+            for value, axes in zip(values, self.axes, strict=True))
+
+    def contracts(self, jaxpr: jcore.Jaxpr) -> bool:
+        """Whether its region sums over a row's parts (a mix's product): what forming it in a launch saves,
+        a value XLA writes for its reader alone (XLA fuses none into a product's consumer)."""
+        return any(jaxpr.eqns[at].primitive in _CONTRACTIONS for at in self.places)
+
+
+def forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts: int, columns: int,
+            held: set[int], pulled: Collection[jcore.Var] = (), *, written: bool = False) -> Forming | None:
+    """The region making `read` that a launch may form on its tiles (`Forming`): `read` made by an equation
+    `prologue` binds (`unrolls`), none of them `held`, read by `readers` alone (any reader where the launch
+    writes it, `written`), and every equation before it of such making a value the region and `readers`
+    alone read; the values it reads from elsewhere its sides, each led by `read`'s rows and holding past
+    them a row's parts, a pair of them, its columns or nothing (`ROLES`), none of `pulled`; None where no
+    such region is."""
+    jaxpr, shape = index.jaxpr, shape_of(read)
+    if read not in index.producer or not written and (
+            read in index.escaping or not index.readers.get(read, set()) <= readers):
+        return None
+
+    def bound(at: int) -> bool:
+        equation = jaxpr.eqns[at]
+        return at not in held and len(equation.outvars) == 1 and unrolls([equation], rows, parts, columns)
+
+    # Every equation `prologue` binds before the value's, then those making a value read outside them.
+    region, pending = set(), [index.producer[read]]
+    while pending:
+        at = pending.pop()
+        if at in region or not bound(at):
+            continue
+        region.add(at)
+        pending += [index.producer[var] for var in jaxpr.eqns[at].invars
+                    if isinstance(var, jcore.Var) and var in index.producer]
+    while read_out := {at for at in region for var in jaxpr.eqns[at].outvars if not (written and var is read)
+                       and (var in index.escaping or not index.readers.get(var, set()) <= region | readers)}:
+        region -= read_out
+    if index.producer[read] not in region:
+        return None
+    places = tuple(sorted(region))
+    made = {var for at in places for var in jaxpr.eqns[at].outvars}
+    sides = tuple(dict.fromkeys(var for at in places for var in jaxpr.eqns[at].invars
+                                if isinstance(var, jcore.Var) and var not in made))
+    axes = []
+    for var in sides:
+        own = roles(shape_of(var), rows, parts, columns)
+        named = None if own is None else ROLES.get(tuple(role for role in own if role is not None))
+        if var in pulled or shape_of(var)[:rows] != shape[:rows] or named is None:
+            return None
+        axes.append(named)
+    return Forming(read, places, sides, tuple(axes), rows,
+                   prologue([jaxpr.eqns[at] for at in places], sides, read, rows, parts, columns))
+
+
 def _given(own: tuple[str | None, ...], value, parts: int) -> _Unrolled:
     """A side's tiles as its launch hands them (`ROLES`), placed by index over its parts dimensions."""
     counted = sum(role == PARTS for role in own)
@@ -205,7 +285,8 @@ def _bound(equation: jcore.JaxprEqn, operands: Sequence[_Unrolled], rows: int, p
                 tile = jnp.broadcast_to(tile[:, None], (tile.shape[0], columns))
             tiles[index] = tile
         return _Unrolled(made, tiles)
-    if primitive in (jax.lax.reshape_p, jax.lax.squeeze_p):
+    if primitive in (jax.lax.reshape_p, jax.lax.squeeze_p, *PLACEMENTS):
+        # A tile is placed already (`PLACEMENTS`), and laid by its parts alone.
         (operand,) = operands
         return _Unrolled(made, dict(operand.tiles))
     # Entrywise: each index's tiles, every operand of the result's roles or a scalar.

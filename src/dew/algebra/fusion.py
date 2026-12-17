@@ -131,7 +131,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
-    from dew.algebra import hooked, leaves, recognize, region_names, xla_dots
+    from dew.algebra import hooked, leaves, recognize, region_names, statistics, xla_dots
     from dew.nn.kernels import launches
 
     # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
@@ -155,15 +155,15 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
-    # A launch's pullback and its first result's consumers in its hook (`hooked.written`): first each forming
-    # a side from a product XLA would write (`xla_dots.written`), then, after XLA's products, every other.
-    outside = launches.interpreting() is None
-    hooks = hooked.written(index, held, base, products=True) if outside else []
-    dots = xla_dots.written(index, held) if outside else []
-    held.update(place for region in dots for place in region.places)
-    hooks += hooked.written(index, held, base) if outside else []
-    # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
-    # one launch over them all (`leaves.leaf_maps`).
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`) and a row's sum of
+    # squares beside its value (`statistics.written`), first each forming a value from a mix XLA would write
+    # (`xla_dots.written`), then, after XLA's products, every other hook.
+    out = launches.interpreting() is None
+    hooks = (hooked.written(index, held, base, products=True) + statistics.written(index, held, base)
+             if out else [])
+    dots = xla_dots.written(index, held) if out else []
+    hooks += hooked.written(index, held, base) if out else []
+    # The entrywise maps alike over leaves of their own shapes, one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
     held.update(place for region in maps for place in region.places)
     # Each equation of a region weighed and left as written in a scope naming why (`region_names`).

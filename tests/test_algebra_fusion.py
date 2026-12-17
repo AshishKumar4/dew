@@ -1606,6 +1606,158 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
     assert sides == {("rows",) if mix == "tf32 product" else ("rows", *("values",) * 4)}, sides
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", ["one device", "tokens split"])
+def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch(placed):
+    """A hyper-connection's write (`hyper_connections.mix_streams`: each stream the comb's mix of the streams
+    plus its weight of the sublayer's output) read by the next site's mapping (`stream_mixes`: each token's
+    streams widened, squared and summed, then the learned map of them), through its compile point
+    (`dew.jit`, an H100's launches interpreted): the streams formed from what the mix and the write read,
+    written and their squares summed by one launch (`statistics.written`, `norm_swiglu.formed_statistics`),
+    and the step computing as written (`jax.jit`), bit for bit; on two devices splitting the tokens
+    (`sharding.on_shards`), each device's own rows."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(streams, comb, post, output, fn):
+        written = hyper_connections.mix_streams(post, comb, output, streams)
+        return written, hyper_connections.stream_mixes(written, fn, 1e-6)
+
+    def quarters(key, shape, low, high):
+        # Quarters: each product, sum and square of the step exact in bf16 or fp32 in any order of its sums.
+        return jax.random.randint(key, shape, low, high).astype(f32) / 4
+
+    streamed = (2, 8, 4, 64)
+    keys = jax.random.split(jax.random.key(16230), 5)
+    operands = (quarters(keys[0], streamed, -8, 8).astype(bf16), quarters(keys[1], (*streamed[:3], 4), 0, 4),
+                quarters(keys[2], streamed[:3], 0, 8),
+                quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16),
+                quarters(keys[4], (24, math.prod(streamed[2:])), -4, 4))
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
+    if mesh is not None:
+        operands = jax.device_put(operands, NamedSharding(mesh, P()))
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
+        with tuning.seen() as launches:
+            written = dew.jit(step)(*operands)
+        assert_equal(written, jax.jit(step)(*operands))
+    statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
+    assert len(statistics) == 1, launches
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", ["one device", "tokens split"])
+def test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone(placed):
+    """A hyper-connection's write (each new stream its comb's mix of the previous streams and its post's
+    share of the layer's output, rounded to bf16) read by its norm (`norm_swiglu.collapsed_rms_norm`, as an
+    H100 runs it, interpreted), differentiated through its compile point (`dew.jit`) under a remat saving
+    the norm's launch alone: the write the remat forms again for the norm's reverse alone runs in that
+    launch's pass (`hooked._operand`, `Realization.formed`), the streams never written, and the step computes
+    as written (`jax.jit`, the streams read whole), bit for bit; on two devices splitting the tokens
+    (`sharding.on_shards`) each device forms its own rows from its rows of each side."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.derivative_kinds import marked_call_p
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def layer(previous, comb, post, output, pre, scale):
+        mixed = jnp.einsum("btjk,btkd->btjd", comb, previous.astype(f32))
+        return _collapsed_read((mixed + post[..., None] * output.astype(f32)[..., None, :]).astype(bf16), pre,
+                               scale)
+
+    remat = jax.checkpoint(layer, policy=lambda primitive, *_, **__: primitive is marked_call_p)
+
+    def step(*operands):
+        outputs, pull = jax.vjp(remat, *operands)
+        return pull(outputs)
+
+    def eighths(key, shape, low, high):
+        # Eighths, so the write's every product and sum is exact in fp32 whatever order sums it.
+        return jax.random.randint(key, shape, low, high).astype(f32) / 8
+
+    keys = jax.random.split(jax.random.key(15739), 6)
+    operands = (eighths(keys[0], (2, 4, 4, 256), -32, 32).astype(bf16), eighths(keys[1], (2, 4, 4, 4), 0, 8),
+                eighths(keys[2], (2, 4, 4), 0, 8), eighths(keys[3], (2, 4, 256), -32, 32).astype(bf16),
+                jax.nn.sigmoid(jax.random.normal(keys[4], (2, 4, 4))),
+                0.7 + 0.2 * jax.random.normal(keys[5], (256,)))
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
+    if mesh is not None:
+        operands = tuple(jax.device_put(each, NamedSharding(mesh, P())) for each in operands)
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
+        with tuning.seen() as launches:
+            formed = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    assert any(isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("formed")
+               is not None for each in launches), launches
+    assert_equal(formed, written)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", ["one device", "tokens split"])
+def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_reverse(placed):
+    """A hyper-connection's write (`hyper_connections.mix_streams`) read by its norm
+    (`norm_swiglu.collapsed_rms_norm`, as an H100 runs it, interpreted), differentiated through its compile
+    point (`dew.jit`) for the write's weights and the sublayer's output: the norm's reverse sums the streams'
+    cotangent times each weight over the streams (the output's cotangent, `formed_rows.Row`) and times the
+    output along each stream (each weight's, `formed_rows.RowSums`) as it stores them, in its hook
+    (`hooked._summed`), the streams' cotangent never read back; and holds check 1 against the step as
+    written (`jax.jit`); on two devices splitting the tokens each device's own rows."""
+    from contract_support import normal_draw
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from reference_error import assert_as_exact
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import formed_rows, norm_swiglu, tuning
+    from dew.training import MeshSpec
+
+    bf16 = jnp.bfloat16
+    streamed = (2, 4, 4, 256)
+
+    def step(streams, comb, post, output, pre, scale):
+        def layer(post, output):
+            return _collapsed_read(hyper_connections.mix_streams(post, comb, output, streams), pre, scale)
+
+        outputs, pull = jax.vjp(layer, post, output)
+        return pull(outputs)
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
+
+    def draw(seed):
+        streams, comb, post, output, pre, scale = normal_draw(
+            [15739, seed], streamed, (*streamed[:3], 4), streamed[:3], (*streamed[:2], streamed[3]),
+            streamed[:3], streamed[3:])
+        drawn = (streams.astype(bf16), comb, post, output.astype(bf16), jax.nn.sigmoid(pre),
+                 0.7 + 0.2 * scale)
+        return drawn if mesh is None else jax.device_put(drawn, NamedSharding(mesh, P()))
+
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
+        with tuning.seen() as launches:
+            dew.jit(step).trace(*draw(0))
+        assert_as_exact(dew.jit(step), jax.jit(step), draw, "a write's reverse summed in the read's", seeds=8)
+    stored = [kind for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
+              for kind in each.arguments.arguments.get("stored_as", ())]
+    assert {type(kind) for kind in stored} >= {formed_rows.Row, formed_rows.RowSums}, stored
+
+
 def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
     """A pre-norm seam (`norms.stream_rms_normalized`, its kernel's, a residual branch beside its stream) of
     one token's features, differentiated through its compile point (`dew.jit`) for its weight alone on a

@@ -985,9 +985,10 @@ def _typed(backward, parameters: int = 0):
     stored dtype, a per-shard partial before its sum, so an input's cotangent waits on no cross-device sum, as
     a projection's per-shard reverse mode ties its own. Given a hook on the first operand's cotangent
     (`hooked`'s `hook` and `stored_as`, `_realized`), `backward` returns its fused outputs beside the
-    cotangents, passed on as they are."""
+    cotangents, passed on as they are; a `formed` first operand (`_realized`'s) it is handed alike."""
     def typed(saved, operands, cotangents, **hooked):
         made = backward(saved, operands, cotangents, **hooked)
+        hooked = {name: value for name, value in hooked.items() if name != "formed"}
         gradients, fused = (made[0], made[1]) if hooked else (made, None)
         # The first cotangent as its consumers read it: its own, or theirs where the launch stores only
         # theirs (a collapsed norm's).
@@ -1013,7 +1014,7 @@ def _typed(backward, parameters: int = 0):
     return typed
 
 
-def _realized(forward, backward, *, hooking: bool = False) -> Realization:
+def _realized(forward, backward, *, hooking: bool = False, forming: bool = False) -> Realization:
     """A fused kernel's launch as the binder takes it (`derivatives.Realization`): its value and what its
     reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
     (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
@@ -1021,16 +1022,19 @@ def _realized(forward, backward, *, hooking: bool = False) -> Realization:
     meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
     (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue). With
     `hooking`, its pullback hooked too (`Realization.hooked`): `backward` takes a hook on its first operand's
-    cotangent, whose consumers the algebra pass fuses into the reverse launch."""
-    def pulled(saved, operands, cotangents, live):
-        leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents), operands,
-                                                        strict=True) if operand is not None]
+    cotangent, whose consumers the algebra pass fuses into the reverse launch. With `forming`, its pullback
+    with its first operand formed in the launch (`Realization.formed`): `backward` takes `formed`, a `Hook`
+    making that operand's tiles from its sides, which the algebra pass fills with the program making it, the
+    operand itself handed as a zero never read."""
+    def pulled(saved, operands, cotangents, live, **formed):
+        leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents, **formed),
+                                                        operands, strict=True) if operand is not None]
         return tuple(leaves[index] for index in live)
 
-    def hooked(saved, operands, cotangents, live, *, hook, stored_as):
+    def hooked(saved, operands, cotangents, live, *, hook, stored_as, **formed):
         # The pullback with its first operand's cotangent's consumers fused (`_rms_backward_call`'s hook):
         # their outputs, then `pulled`'s other results, its first dropped (`Realization.hooked`).
-        gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as)
+        gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as, **formed)
         leaves = [gradient for gradient, operand in zip(gradients, operands, strict=True)
                   if operand is not None]
         return fused, tuple(leaves[index] for index in live if index)
@@ -1039,7 +1043,7 @@ def _realized(forward, backward, *, hooking: bool = False) -> Realization:
         return forward(*operands)[0]
 
     return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value,
-                       hooked=hooked if hooking else None)
+                       hooked=hooked if hooking else None, formed=pulled if forming else None)
 
 
 class _Norm(NamedTuple):
@@ -1553,17 +1557,18 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
         outputs, mean_square = _collapsed_with_mean_square(streams, pre, scale, norm)
         return outputs, (mean_square,)
 
-    def backward(saved, operands, cotangents, **hooked):
+    def backward(saved, operands, cotangents, formed=None, **hooked):
+        # Its streams formed in the launch (`_realized`'s `forming`): the zero handed for them never read.
         (mean_square,) = saved
         streams, pre, scale = operands
         dread, dy = map(_cotangent, cotangents)
-        *gradients, fused = _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm,
-                                                     **hooked)
+        *gradients, fused = _collapsed_backward_call(None if formed is not None else streams, pre, scale,
+                                                     mean_square, dy, dread, norm, formed=formed, **hooked)
         return (tuple(gradients), fused) if hooked else tuple(gradients)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_Stored(portable, norm, 2, collapsed=True)),
-                 _realized(forward, _typed(backward, parameters=1), hooking=True))
+                 _realized(forward, _typed(backward, parameters=1), hooking=True, forming=True))
     return _per_shard(local, _parted_axes(axes), (streams, pre, scale), (False, False, True), 2, kept=1)
 
 
