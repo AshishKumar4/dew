@@ -1708,7 +1708,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     from dew.nn.precision import FP32_SUMS
     from dew.training import MeshSpec
 
-    bf16, f32 = jnp.bfloat16, jnp.float32
+    bf16 = jnp.bfloat16
 
     def step(streams, fn, cotangent):
         _, pull = jax.vjp(lambda each, table: hyper_connections.stream_mixes(each, table, 1e-6), streams, fn)
