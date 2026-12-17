@@ -476,7 +476,7 @@ def _enveloped(position: bytes, key: str) -> dict | None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         # Bytes that are not JSON take the same path as JSON that is not this
         # envelope, which is the one `decode` promises.
-        return None
+        stored = None
     if not isinstance(stored, dict) or key not in stored:
         return None
     return dict(record(stored[key], f"the saved data position's {key}"))
