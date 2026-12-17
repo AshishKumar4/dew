@@ -1235,6 +1235,13 @@ def projected_with_its_matrix(x, w, term):
     return (product + w.reshape(product.shape).astype(jnp.float32)).astype(jnp.bfloat16)
 
 
+def projected_by_a_scale(x, w, scale):
+    """`projected_with_a_float32_term` whose term scales its product: a float32 scale of each example or each
+    position (`[B, 1, 1]`, `[1, S, 1]`), spread over the rows' other axis."""
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product * scale).astype(jnp.bfloat16)
+
+
 def projected_flat_rows_with_a_column_bias(x, w, bias):
     """A projection of rows held in one axis (a flattened batch's), a column's bias added in float32 and the
     sum narrowed to bf16."""
@@ -1249,6 +1256,8 @@ def projected_flat_rows_with_a_column_bias(x, w, bias):
                                                  ("Sequence", "rows"), ("Sequence", "flat"),
                                                  ("Sequence", "flat batch"),
                                                  ("Explicit sequence", "rows"),
+                                                 ("Explicit sequence", "example scale"),
+                                                 ("Explicit sequence", "position scale"),
                                                  ("Auto", "permuted"), ("Auto", "its matrix"),
                                                  ("Auto", "column bias"), ("Auto", "scalar"),
                                                  ("Auto", "widened rows"), ("Auto", "widened 8-bit rows")])
@@ -1299,6 +1308,7 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
              "scalar": projected_over_a_scalar, "column bias": projected_with_a_column_bias,
              "widened rows": projected_from_widened_rows, "widened 8-bit rows": projected_from_widened_rows,
              "rows in one axis": projected_flat_rows_with_a_column_bias,
+             "example scale": projected_by_a_scale, "position scale": projected_by_a_scale,
              "unit row bias": projected_flat_rows_with_a_column_bias}.get(term, projected_with_a_float32_term)
     added = drawn.astype(jnp.float32)
     if term in ("rows", "flat", "flat batch"):
@@ -1317,6 +1327,12 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     if term in ("rows in one axis", "unit row bias"):
         bias = draw()[2]
         operands = (jax.device_put(x, rows), w, bias if term == "rows in one axis" else bias[None])
+    if term.endswith("scale"):
+        # Each example's scale placed as its batch is, each position's as its sequence is.
+        example = term == "example scale"
+        scale = added[:2, 0].reshape(2, 1, 1) if example else added[0, :128].reshape(1, 128, 1)
+        operands = (operands[0], w, jax.device_put(scale, NamedSharding(
+            mesh, P("data") if example else P(None, "sequence"))))
     # Widened rows on a B300, whose launches multiply an fp32 product as its operands' bf16 parts.
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed("sm103" if term.startswith("widened") else "sm90"),
@@ -1346,9 +1362,10 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         assert {rows for rows, _ in tokens} == {128}, tokens
         assert sum(depth for _, depth in tokens) == 3 * x.shape[-1], tokens
     if term in ("rows", "flat", "flat batch", "permuted", "column bias", "scalar", "widened rows",
-                "widened 8-bit rows", "rows in one axis", "unit row bias"):
+                "widened 8-bit rows", "rows in one axis", "unit row bias", "example scale", "position scale"):
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
-    if term in ("rows", "flat", "flat batch", "permuted", "column bias", "rows in one axis", "unit row bias"):
+    if term in ("rows", "flat", "flat batch", "permuted", "column bias", "rows in one axis", "unit row bias",
+                "example scale", "position scale"):
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
                      if "tokens" in observed.arguments.arguments}
@@ -1868,6 +1885,49 @@ def test_a_declined_regions_equations_are_named_by_the_decision_that_left_them()
                           if equation.primitive in (jax.lax.add_p, jax.lax.convert_element_type_p)]
                 assert scopes and all(("region[epilogue.xla]" in scope) == named for scope in scopes), (
                     named, scopes)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_gated_sites_narrowed_read_runs_on_each_devices_rows():
+    """A bf16 gated site's read on four H100s at the compile point (four streams of 512 read through a rank
+    of 256), its streams' batch split by an Explicit data axis and their sequence by an Explicit sequence
+    one: its narrowed read (`fusion._narrowed_call`, `wide.Narrowed`) runs on each device's rows
+    (`algebra.shards`: one map, its matrix whole, its rows and its streams' sides split as held, each
+    stage bound at a device's rows, its outputs laid back as placed), its read placed as written."""
+    from jax.extend.core import jaxpr_as_fun
+    from jax.sharding import NamedSharding
+
+    from dew.algebra import forms
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.programs import equations
+    from dew.training import MeshSpec
+
+    hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
+    spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
+    site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
+    mesh = MeshSpec(sequence=2, explicit=("data", "sequence")).build(jax.devices()[:4])
+
+    def read(variables, streams):
+        out = site.apply(variables, streams)
+        assert isinstance(out, hyper_connections.GatedRead), out
+        return out.read
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        streams = jax.ShapeDtypeStruct((2, 128, hc, width), bf16, sharding=NamedSharding(mesh, P("data",
+                                                                                               "sequence")))
+        variables = jax.eval_shape(site.init, jax.random.key(0), streams)
+        # The read as its layers trace it on split rows (each projection XLA's there), then the pass.
+        closed = jax.make_jaxpr(read)(variables, streams)
+        with generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            program = algebra.rewritten_program(closed)
+        jax.eval_shape(jaxpr_as_fun(program), *jax.tree.leaves((variables, streams)))  # It traces as written.
+    assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+        getattr(form, "narrowed", 0) for form in
+        getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or ()) for each in seen), seen
+    made, written = ([forms.aval(var) for var in each.jaxpr.outvars] for each in (program, closed))
+    assert made == written and written[0].sharding.spec == P("data", "sequence", None), (made, written)
 
 
 @lowers("sm90")
