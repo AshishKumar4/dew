@@ -4,6 +4,7 @@ import Rime.Facts.Target
 import Rime.Facts.Pricing
 import Rime.Facts.Agree
 import Rime.Facts.Exact
+import Rime.Algebra.Kernel
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -63,7 +64,7 @@ structure Guarantee where
   trusts : List Name := []
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
-def extracted : List Name := [`RimeFacts, `RimeCanon, `Rime.Models.Std]
+def extracted : List Name := [`RimeFacts, `RimeCanon, `RimeAlgebra, `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
@@ -265,6 +266,29 @@ def guarantees : List Guarantee := [
     domain := "fewer than 2^77 finite non-negative summands from new(): a sub-multiset of them, \
       in any order, finishes no larger"
     trusts := [`core.f64.F64.to_bits] },
+  -- The solver boundary's shape rules (`rime-algebra`): JAX's own, `none` exactly where JAX raises.
+  { entry := `rime_algebra.validate.kernel.broadcast2, proof := `Rime.Algebra.broadcast2_spec
+    domain := "every two shapes: broadcasting_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.select_shape, proof := `Rime.Algebra.select_shape_spec
+    domain := "every predicate and two case shapes: _select_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.clamp_shape, proof := `Rime.Algebra.clamp_shape_spec
+    domain := "every bound and operand shapes: _clamp_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.reduce_shape, proof := `Rime.Algebra.reduce_shape_spec
+    domain := "every shape and axes: _reduce_op_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.transpose_shape,
+    proof := `Rime.Algebra.transpose_shape_spec
+    domain := "every shape and permutation: _transpose_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.squeeze_shape, proof := `Rime.Algebra.squeeze_shape_spec
+    domain := "every shape and axes: _compute_squeeze_shape" },
+  { entry := `rime_algebra.validate.kernel.broadcast_in_dim_shape,
+    proof := `Rime.Algebra.broadcast_in_dim_shape_spec
+    domain := "every operand and target shapes and axes: _broadcast_in_dim_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.reshape_shape, proof := `Rime.Algebra.reshape_shape_spec
+    domain := "every two shapes of fewer than 2^128 elements and permutation: reshape's rule; \
+      none where either shape has more" },
+  { entry := `rime_algebra.validate.kernel.dot_shape, proof := `Rime.Algebra.dot_shape_spec
+    domain := "every two operands whose ranks fit in a usize together and dimension numbers: \
+      _dot_general_shape_computation with its rule's checks" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"
