@@ -933,8 +933,8 @@ def test_a_wide_models_pre_norm_seams_take_the_fused_norm_by_default():
     cap on the width left its seams to XLA's."""
     x, branch = (jnp.zeros((2, 64, 12288), jnp.bfloat16) for _ in range(2))
     with generation.assumed("sm90"):
-        taken = norm_swiglu.rms_kernel("auto", x, jnp.ones((12288,), jnp.float32), jnp.bfloat16, True,
-                                       branch=branch)
+        taken = norm_swiglu.rms_kernel("auto", x, jnp.ones((12288,), jnp.float32), jnp.bfloat16,
+                                       fp32_statistics=True, branch=branch)
     assert taken == "pallas", taken
 
 
