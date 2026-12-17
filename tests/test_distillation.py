@@ -31,7 +31,7 @@ from dew.batch import TEXT_KEY
 from dew.data.dataset import Loader, replayed
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives import DistillationObjective
-from dew.objectives.base import Ratio, Step
+from dew.objectives.base import Step
 from dew.objectives.distillation import PROJECTIONS, TEACHER
 from dew.objectives.lm import LMObjective
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -351,10 +351,9 @@ def test_a_looped_teacher_distills_at_its_own_depth_whatever_count_its_student_d
     tokens = jax.random.randint(jax.random.key(1), (2, 9), 1, 64, jnp.int32)
     metrics = [objective.loss(params, batch, step_at())[1].metrics for objective, batch in (
         (drawn, {TEXT_KEY: tokens, LOOP_PASSES: jnp.int32(1)}), (built, {TEXT_KEY: tokens}))]
-    held, expected = (metric["distill/teacher_loss"] for metric in metrics)
-    assert isinstance(held, Ratio) and isinstance(expected, Ratio)
+    held, expected = (float(np.asarray(metric["distill/teacher_loss"])) for metric in metrics)
     # The one teacher's forward in both, the same products in the same order: equal.
-    assert float(held.total) == float(expected.total) and float(held.mass) == float(expected.mass)
+    assert held == expected
 
 
 def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another_computation():
