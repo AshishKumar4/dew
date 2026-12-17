@@ -179,7 +179,8 @@ def stored_through(epilogue, sums: jax.Array, dtype, epilogue_sides: tuple = (()
     if epilogue is None:
         return sums.astype(dtype)
     arrays, axes_of = epilogue_sides
-    return epilogue(sums, *sides.gradient_whole(arrays, axes_of, sums.shape)).astype(dtype)
+    groups, depth, width = sums.shape
+    return epilogue(sums, *sides.gradient_whole(arrays, axes_of, (groups, depth, width))).astype(dtype)
 
 
 @dataclasses.dataclass(frozen=True)
