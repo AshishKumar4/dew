@@ -259,20 +259,25 @@ def test_a_qsa_verify_of_four_tokens_reads_alike_with_its_rows_on_an_explicit_ax
 
 @pytest.mark.parametrize("named", ["reference", None])
 def test_a_qsa_decode_step_over_its_kept_keys_takes_the_attention_its_caller_names(named):
-    """A QSA decoder over 32 slots past its budget (windows of two, a budget of four), its decode step reading
-    its kept keys alone (`_gathered`), traced for an H100: under `dew.kernels.use(attention="reference")` the
-    step's attention the named reference, as every other call's; unnamed, the decode route's own, where the
-    kept keys' call dropped the name and took the decode route whatever its caller named."""
+    """A bf16 QSA decoder over 32 slots past its budget (windows of two, a budget of four), its decode step
+    reading its kept keys alone (`_gathered`) and carrying its row's coordinates as a generation's step does,
+    traced for an H100: under `dew.kernels.use(attention="reference")` the step's attention the named
+    reference; unnamed, the decode route's template, where the kept keys' call took the decode route whatever
+    its caller named, or the mask's own route (XLA's) once the mask was gone."""
     from dew import kernels
     from dew.nn.kernels import generation
 
-    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32)
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32, dtype=jnp.bfloat16)
     ids = jnp.zeros((1, 10), jnp.int32)
     params = model.init(jax.random.key(0), ids[:, :1])
+    laid = coordinates(segments=jnp.ones((1, 1), jnp.int32), valid=jnp.ones((1, 1), bool), max_segments=1)
 
     def prefilled(params, ids):
         cache = allocated_cache(model, params, 1)
         return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[1]
+
+    def stepped(params, cache, ids):
+        return model.apply({**params, **cache}, ids, decode=True, coordinates=laid, mutable=["cache"])[0]
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(generation.assumed("sm90"))
@@ -280,11 +285,12 @@ def test_a_qsa_decode_step_over_its_kept_keys_takes_the_attention_its_caller_nam
             stack.enter_context(kernels.use(attention=named))
         held = jax.eval_shape(prefilled, params, ids[:, :9])
         routes = stack.enter_context(generation.routes())
-        jax.eval_shape(lambda p, cache, i: model.apply({**p, **cache}, i, decode=True, mutable=["cache"])[0],
-                       params, held, ids[:, 9:])
-    taken = {route.kernel for route in routes if route.choice == "attention"}
+        jax.eval_shape(stepped, params, held, ids[:, 9:])
+    taken = {route.kernel for route in routes if route.choice in ("attention", "decode")}
     assert taken, [(route.choice, route.kernel) for route in routes]
-    assert (taken == {named}) if named else (named not in taken and "reference" not in taken), taken
+    # Named, the reference alone; unnamed, a kernel of the decode route, not the mask's XLA nor the reference.
+    assert (taken == {named}) if named else not taken & {"xla", "reference"}, [
+        (route.choice, route.kernel) for route in routes]
 
 
 SERVED = {

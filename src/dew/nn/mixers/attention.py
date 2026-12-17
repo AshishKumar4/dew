@@ -1664,9 +1664,8 @@ class CausalSelfAttention(nn.Module):
             keys, values = (x.reshape(B * S, *x.shape[2:]) for x in (key, value))
             # A query's own sinks (`projected_sinks`, `[B, S, heads]`) its row's; a head's every row's.
             sunk = sinks if sinks is None or sinks.ndim < 3 else apart(sinks)
-            # The attention its caller names, as every other call's (`dew.kernels.use`'s `attention`).
             attention = self._decode_attention(apart(query), keys, values, reads.reshape(-1), None, sunk,
-                                               gate=apart(gate), implementation=implementation)
+                                               gate=apart(gate))
             return attention.reshape(B, S, *attention.shape[2:])
         B, S = query.shape[:2]
         blocks, images = groups.block_groups, groups.image_groups
@@ -1920,12 +1919,12 @@ class CausalSelfAttention(nn.Module):
                 "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
                 "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
 
-    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None,
-                          implementation: AttentionImpl = 'auto'):
+    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None):
         """One query per row over compact cache slots `[0..reads)` from optional `starts`, gated by `gate`
-        (`_gated_hook`) where given, by the attention `implementation` names ('auto' the route's)."""
+        (`_gated_hook`) where given, by the attention its caller names (`chosen_attention`, 'auto' the decode
+        route's): no mask's route, which a compact read has none of."""
         attention = scaled_dot_product_attention(query, key, value, route=route,
-                                                 implementation=implementation,
+                                                 implementation=chosen_attention(),
                                                  output_hook=self._gated_hook(gate),
                                                  **self._decode_call(reads, starts, sinks))
         return checkpoint_name(attention, Residual.CONTEXT)
