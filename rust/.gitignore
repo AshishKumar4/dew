@@ -1,0 +1,4 @@
+# Kani and Miri build in target/ (tools/kani.sh, tools/miri.sh), and Kani lists a crate's harnesses in a
+# directory of the call's own in the crate's (tools/rust_gates.py): never part of the tree.
+/target/
+/crates/*/.kani-list-*/
