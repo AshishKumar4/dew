@@ -1629,20 +1629,23 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     """A hyper-connection's write (`hyper_connections.mix_streams`: each stream the comb's mix of the streams
     plus its weight of the sublayer's output) read by the next site's mapping (`stream_mixes`: each token's
     streams widened, squared and summed, then the learned map of them), through its compile point
-    (`dew.jit`, an H100's launches interpreted): the streams formed from what the mix and the write read,
-    written, their squares summed and their product with the map's table summed by one launch
+    (`dew.jit`): on an H100 (compile-only, its launches seen) the streams formed from what the mix and the
+    write read, written, their squares summed and their product with the map's table summed by one launch
     (`statistics.written`, `norm_swiglu.formed_statistics` with its `table`: the map product's read of the
-    streams gone), and the step computing as written (`jax.jit`), bit for bit; on two devices splitting the
-    tokens (`sharding.on_shards`), each device's own rows. Its float32 products summed in float32
+    streams gone), and the region the pass writes computing as written (`jax.jit`), bit for bit, on a CPU
+    (XLA's arm of it: the fused norm's kernels lower for a GPU alone); on two devices splitting the tokens
+    (`sharding.on_shards`), each device's own rows. Its float32 products summed in float32
     (`precision.FP32_SUMS`), as an accelerator sums them: the map's product one contraction, as a GPU's
     step traces it, not a CPU's float64 sum of it (`precision.accumulated`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
 
     import dew
     from dew.mesh import DEFAULT_RULES
     from dew.nn import hyper_connections
     from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.precision import FP32_SUMS
     from dew.training import MeshSpec
 
@@ -1662,17 +1665,22 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
                 quarters(keys[2], streamed[:3], 0, 8),
                 quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16),
                 quarters(keys[4], (24, math.prod(streamed[2:])), -4, 4))
-    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
+    split = placed == "tokens split"
+    hopper = MeshSpec(fsdp=2 if split else 1).build(compile_only_gpus("sm90", 2 if split else 1))
+    typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
+                  for each in operands)
+    with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS), tuning.seen() as launches):
+        dew.jit(step).trace(*typed)
+    statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
+    assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is not None, launches
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if split else None
     if mesh is not None:
         operands = jax.device_put(operands, NamedSharding(mesh, P()))
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
           jax.default_matmul_precision(FP32_SUMS),
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
-        with tuning.seen() as launches:
-            written = dew.jit(step)(*operands)
-        assert_equal(written, jax.jit(step)(*operands))
-    statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
-    assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is not None, launches
+        assert_equal(dew.jit(step)(*operands), jax.jit(step)(*operands))
 
 
 def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_statistic_launch():
