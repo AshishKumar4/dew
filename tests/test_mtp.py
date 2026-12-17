@@ -86,8 +86,9 @@ def test_a_gated_depth_recorded_before_its_own_norm_reads_back_as_its_trunk_norm
     gated = HyperConnections(hc_mult=2, hc_lowrank=8, head="gated")
 
     def recorded(**fields):
+        # A gated head's streams norm in their read: no pre norms, as Qwen4-Exp's trunk holds none.
         model = functools.partial(CausalTransformer, vocab_size=VOCAB, **TINY_DECODER, final_norm=False,
-                                  num_nextn_predict_layers=1, **fields)
+                                  num_nextn_predict_layers=1, pre_norms=not fields, **fields)
         return json.loads(json.dumps(to_record(ModelConfig(model), ModelConfig)))
 
     def earlier(record):

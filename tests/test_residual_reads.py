@@ -679,53 +679,63 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
     under the writer's, from the first pass's total, each evaluation's moved toward its own total at its own
     row once written, as a memory trained before the reader's timing moved them (row 17554: such a memory
     read the reader's lanes, half its own at two passes). A one-lane memory at its drawn rate of a half,
-    each total 2: the writer's reads 2 at every pass, the reader's 1 at two passes and 1.984375 at eight."""
-    steps, cut = TIMED_WALKS[walked]
-    reads = ResidualReads(1, TimeReads(3), memory_lanes=2, memory_timing=timing)
-    loop = Loop(steps, step_norm=False, sampler="exp", backprop_steps=cut, rule=reads)
-    looped = decoder(loop)
-    tokens = ids()
-    variables = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
-    _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    first, estimates = (state[REFINEMENT][name][0] for name in ("first", "estimates"))
-    assert isinstance(first, MemoryBank) and isinstance(estimates, MemoryBank)
-    memory = CrossPassMemory(reads.read_at.rows, reads.memory_rows, reads.memory_lanes, looped.emb_features,
-                             looped.norm_eps, mixed=reads.memory_mixed)
+    each total 2: the writer's reads 2 at every pass, the reader's 1 at two passes and 1.984375 at eight. In
+    float64, the walk's passes compiled as its scan fuses them and the recursion's as each op runs, alike to
+    2^-30 of the lanes, where a pass a row apart moves them by their whole update."""
+    from arm_arithmetic import on_float64_device
 
-    def moved(lanes, total, tau, tables=variables["params"]["loop_memory"], memory=memory):
-        weights = reads.memory_weights(reads.row_weights(tau=jnp.float32(tau)))
-        return memory.apply({"params": tables}, lanes, total, weights, method=CrossPassMemory.update)
+    with jax.enable_x64(new_val=True), on_float64_device():
+        steps, cut = TIMED_WALKS[walked]
+        reads = ResidualReads(1, TimeReads(3), memory_lanes=2, memory_timing=timing)
+        loop = Loop(steps, step_norm=False, sampler="exp", backprop_steps=cut, rule=reads)
+        looped = decoder(loop).clone(dtype=jnp.float64)
+        tokens = ids()
+        drawn = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
+        variables = jax.tree.map(
+            lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
+            drawn)
+        _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
+        first, estimates = (state[REFINEMENT][name][0] for name in ("first", "estimates"))
+        assert isinstance(first, MemoryBank) and isinstance(estimates, MemoryBank)
+        memory = CrossPassMemory(reads.read_at.rows, reads.memory_rows, reads.memory_lanes,
+                                 looped.emb_features, looped.norm_eps, mixed=reads.memory_mixed)
 
-    written, dtype = timing == "writer", first.lanes.dtype
+        def moved(lanes, total, tau, tables=variables["params"]["loop_memory"], memory=memory):
+            weights = reads.memory_weights(reads.row_weights(tau=jnp.float32(tau)))
+            return memory.apply({"params": tables}, lanes, total, weights, method=CrossPassMemory.update)
 
-    def walk(pending, totals, taus, *, count: int, moved=moved):
-        # The lanes the first pass leaves and those each evaluation after it leaves, from its `pending`
-        # total, by the timing's recursion.
-        lanes = jnp.broadcast_to(pending.astype(dtype) if written else jnp.zeros(pending.shape, dtype),
-                                 (count, *pending.shape[1:]))
-        left, pending = [lanes], pending[0]
-        for total, tau in zip(totals, taus, strict=True):
-            lanes = moved(lanes, total if written else pending, tau)
-            left.append(lanes)
-            pending = total
-        return jnp.stack(left)
+        written, dtype = timing == "writer", first.lanes.dtype
 
-    taus = [row.tau for row in evaluation_plan(loop.sampler, loop.steps, loop.horizon)]
-    totals = [estimates.pending[index][0] for index in range(len(taus))]
-    lanes = walk(first.pending, totals, taus, count=reads.memory_lanes)
-    np.testing.assert_array_equal(np.asarray(first.lanes), np.asarray(lanes[0]))
-    np.testing.assert_array_equal(np.asarray(estimates.lanes), np.asarray(lanes[1:]))
-    # One lane at its drawn rate, a half, its totals each 2.
-    single = CrossPassMemory(1, 1, 1, 4)
-    tables = single.init(jax.random.key(0), jnp.zeros((1, 4)), jnp.ones((1,)), method=CrossPassMemory.read)
+        def walk(pending, totals, taus, *, count: int, moved=moved):
+            # The lanes the first pass leaves and those each evaluation after it leaves, from its `pending`
+            # total, by the timing's recursion.
+            lanes = jnp.broadcast_to(pending.astype(dtype) if written else jnp.zeros(pending.shape, dtype),
+                                     (count, *pending.shape[1:]))
+            left, pending = [lanes], pending[0]
+            for total, tau in zip(totals, taus, strict=True):
+                lanes = moved(lanes, total if written else pending, tau)
+                left.append(lanes)
+                pending = total
+            return jnp.stack(left)
 
-    def halved(lanes, total, tau, tables=tables):
-        return single.apply(tables, lanes, total, jnp.ones((1,)), method=CrossPassMemory.update)
+        taus = [row.tau for row in evaluation_plan(loop.sampler, loop.steps, loop.horizon)]
+        totals = [estimates.pending[index][0] for index in range(len(taus))]
+        lanes = np.asarray(walk(first.pending, totals, taus, count=reads.memory_lanes))
+        np.testing.assert_array_equal(np.asarray(first.lanes), lanes[0])
+        found = np.asarray(estimates.lanes)
+        assert np.max(np.abs(found - lanes[1:])) <= 2.0 ** -30 * np.max(np.abs(lanes)), timing
+        # One lane at its drawn rate, a half, its totals each 2.
+        single = CrossPassMemory(1, 1, 1, 4)
+        tables = single.init(jax.random.key(0), jnp.zeros((1, 4)), jnp.ones((1,)),
+                             method=CrossPassMemory.read)
 
-    two = jnp.full((1, 4), 2.0)
-    for passes, read in ((2, 1.0), (8, 1.984375)):
-        lanes = walk(two, [two[0]] * (passes - 1), [0.0] * (passes - 1), count=1, moved=halved)
-        np.testing.assert_array_equal(np.asarray(lanes[-1]), np.full((1, 4), 2.0 if written else read))
+        def halved(lanes, total, tau, tables=tables):
+            return single.apply(tables, lanes, total, jnp.ones((1,)), method=CrossPassMemory.update)
+
+        two = jnp.full((1, 4), 2.0)
+        for passes, read in ((2, 1.0), (8, 1.984375)):
+            lanes = walk(two, [two[0]] * (passes - 1), [0.0] * (passes - 1), count=1, moved=halved)
+            np.testing.assert_array_equal(np.asarray(lanes[-1]), np.full((1, 4), 2.0 if written else read))
 
 
 @pytest.mark.parametrize("timing", ["reader", "writer"])
@@ -735,7 +745,8 @@ def test_a_memorys_update_tables_train_at_the_rows_its_timing_reads(steps, timin
     away from their starts: under the reader's timing every table it holds takes a gradient (row 17116);
     under the writer's (`ResidualReads.memory_timing`), the last later pass's update moves lanes no pass
     reads, so its row's rate and mixing tables take none, nor, at two passes, the queries of an update no
-    pass reads, and every other table one (row 17554: the tables a writer's checkpoint trained)."""
+    pass reads; its first row's mixing mixes lanes alike (each the first pass's total), which no mixing
+    moves, and every other table takes one (row 17554: the tables a writer's checkpoint trained)."""
     reads = ResidualReads(1, PassReads(steps), memory_lanes=2, memory_timing=timing)
     looped = decoder(Loop(steps, step_norm=False, rule=reads))
     tokens = ids()
@@ -748,7 +759,7 @@ def test_a_memorys_update_tables_train_at_the_rows_its_timing_reads(steps, timin
     still = {name for name, leaf in grads.items() if not np.any(np.asarray(leaf))}
     assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in grads.values())
     last = steps - 2
-    unread = ({f"update_rate_{last}", *(f"update_mix_{last}_{lane}" for lane in range(2))}
+    unread = ({f"update_rate_{last}", *(f"update_mix_{row}_{lane}" for row in (0, last) for lane in range(2))}
               if timing == "writer" else set())
     if timing == "writer" and steps == 2:
         unread |= {name for name in grads if name.startswith(("q_beta_", "q_mix_"))}
