@@ -734,9 +734,12 @@ class EpisodeCollector:
             # one process keeps it in memory alone and a notebook's function, which has none, draws (the
             # models review).
             stated = jax.process_count() > 1 or self.journal is not None
+            # The count of a looped model's passes the cohort draws at among what names it, so a journal keeps
+            # a cohort of another count apart (`Snapshot.loop_passes`).
             signature = (ids.size, samples, self.max_turns, self.max_prompt_tokens, self.max_new_tokens,
                          policy_identity(sampling) if stated else None, sampling.pad, sampling.stop,
-                         snapshot.step, snapshot.updates, key_words, self.journal is not None)
+                         snapshot.step, snapshot.updates, key_words, self.journal is not None,
+                         snapshot.loop_passes)
             return ids, policy, sampling, repr(signature)
         try:
             ids, policy, sampling, described = agreed("episode preparation", prepare)

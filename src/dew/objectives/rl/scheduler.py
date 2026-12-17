@@ -1016,10 +1016,11 @@ class RolloutScheduler:
             raise RuntimeError(f"no group of batch {home.serial} completed: every one was abandoned")
         return home.complete[:self._target(home)]
 
-    def draws_passes(self, draw: Callable[[int], int]) -> None:
-        """Draw each batch at the run's count of a looped model's passes at the step it trains at (`draw`,
+    def draws_passes(self, draw: Callable[[int], int] | None) -> None:
+        """Draw each batch at the fit's count of a looped model's passes at the step it trains at (`draw`,
         `dew.training.rollout.PassDrawing`): every group of it, a batch drawn further for it among them, and
-        its rows' scoring, the rescoring and the step's microbatches at that count (`LOOP_PASSES`)."""
+        its rows' scoring, the rescoring and the step's microbatches at that count (`LOOP_PASSES`); at every
+        pass where None, a fit that draws none."""
         self._draw = draw
 
     def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:

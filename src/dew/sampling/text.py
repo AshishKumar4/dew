@@ -1105,6 +1105,17 @@ def _digest(components: Components) -> tuple[str, str]:
     return (_stable(components, arrays), payload.hexdigest())
 
 
+def _counted_check(checked: tuple, inputs: ModelInputs, loop_passes) -> tuple:
+    """`_check`'s request with its count of a looped model's passes (`generate`'s `loop_passes`) refused
+    unless it is one for every prompt or one each of this process's, and whether it gives one among the
+    controls a pool compares, so every process runs one program."""
+    prepared, controls, components = checked
+    if loop_passes is not None and np.ndim(loop_passes) and np.shape(loop_passes) != inputs.tokens.shape[:1]:
+        raise ValueError(f"loop_passes gives a count for every prompt or one for each of the "
+                         f"{inputs.tokens.shape[0]} prompts, not {np.shape(loop_passes)}")
+    return prepared, (*controls, loop_passes is not None), components
+
+
 def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tokens: int, trips: int,
            sampling: Sampling, n: int, prefix: int | Literal["prompt"] | None,
            pooled: bool) -> tuple[ModelInputs, tuple, Components]:
@@ -1244,8 +1255,9 @@ def generate(model: nn.Module, params: Variables,
     scanned = max_new_tokens if trips is None else trips
     request, components = Request.prepare(
         inputs, key, mesh_of(params),
-        lambda canonical, pooled: _check(model, params, canonical, max_new_tokens, scanned, sampling, n,
-                                         prefix, pooled),
+        lambda canonical, pooled: _counted_check(
+            _check(model, params, canonical, max_new_tokens, scanned, sampling, n, prefix, pooled),
+            canonical, loop_passes),
         phase="generation")
     plan = request.plan
     capacity = model.max_seq_len if isinstance(model, Bounded) else None
@@ -1268,10 +1280,10 @@ def generate(model: nn.Module, params: Variables,
     storage, packing = decoding_storage(model, params), pending(model, params)
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
-        # A count of a looped model's passes a row's own, traced: one program for every count, each row's
-        # laid out on the host, as the request's other inputs are.
-        passes = (None if loop_passes is None
-                  else np.broadcast_to(np.asarray(loop_passes, np.int32), rows.tokens.shape[:1]))
+        # A count of a looped model's passes a row's own, traced: one program for every count, this process's
+        # rows' padded and placed as their prompts are (`RowPlan`).
+        passes = (None if loop_passes is None else plan.place(plan.pad(
+            np.broadcast_to(np.asarray(loop_passes, np.int32), (plan.rows,)))))
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
                                    progress, passes, packing, sampling.head)
     # The error's flags are the one read a request waits on.

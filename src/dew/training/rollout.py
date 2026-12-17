@@ -114,15 +114,16 @@ class PassDrawing(Protocol):
     microbatch of the batch then trains at: its batch holds the count (`dew.batch.LOOP_PASSES`), which the
     run's drawing step keeps (`dew.training.compiler.DrawingStep`). `draws_passes(draw)`, which the trainer
     calls once a fit, before its first step, hands it the run's count at a global position
-    (`PhasePasses.draw`), which it reads at the step a batch trains at, so a resume draws alike."""
+    (`PhasePasses.draw`), which it reads at the step a batch trains at, so a resume draws alike; None for a
+    fit that draws none, whose batches it draws at every pass."""
 
-    def draws_passes(self, draw: Callable[[int], int]) -> None: ...
+    def draws_passes(self, draw: Callable[[int], int] | None) -> None: ...
 
 
 def passes_drawn(rollout: Rollout | None, draw: Callable[[int], int] | None) -> None:
-    """Hand `rollout` the run's count of a looped model's passes at a global position (`PassDrawing`) where
-    the run draws one (`draw`) and the rollout draws its batches at it."""
-    if draw is not None and isinstance(rollout, PassDrawing):
+    """Hand `rollout` this fit's count of a looped model's passes at a global position (`PassDrawing`), None
+    where the fit draws none: a rollout an earlier fit handed a draw draws no batch of this one at it."""
+    if isinstance(rollout, PassDrawing):
         rollout.draws_passes(draw)
 
 
