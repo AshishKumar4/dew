@@ -731,15 +731,17 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
                 root_name="main", literals=[], expected_roots=bad_expected,
             )
 
-    # 3. Valid mixed-dtype lax.pow(f32, dynamic i32) -> f32 prices cleanly through `program.priced`.
+
+def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
+    """`CheckedDag` accepts JAX mixed-dtype `lax.pow(f32, i32)` and bool/int `TermSelect` while
+    rejecting param/op mismatches, unregistered primitives, float predicates, and unbound `TermState`."""
+    target = setting.target("sm90")
     closed_pow = jax.make_jaxpr(lambda x, n: jax.lax.pow(x, n))(
         ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32)
     )
     priced_pow = program.priced(closed_pow, target)
     assert np.isfinite(priced_pow.value)
 
-    # 4. Param/op-identity mismatch, unregistered foreign op, float32 select predicate, and unbound
-    #    TermState nested inside TermSelect are rejected; bool/int32 select predicates pass.
     typed_leaves = {
         0: {"shape": [16, 8], "dtype": "float32"},
         1: {"shape": [16, 8], "dtype": "bool"},
