@@ -357,22 +357,26 @@ def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("exchange", ["rows", "combined"])
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
-def test_a_wired_exchange_lands_rows_its_recipes_projection_reads_as_it_reads_them_unwired(recipe):
-    """A combined exchange under a recipe whose quantization of a row is its own (`expert_exchange.WIRES`),
-    its tokens' rows moved as their codes and scales (`expert_exchange.Wired`, about half their bf16 bytes)
-    and decoded where they land: the experts' recipe projection of the landed rows is the one of the rows
-    moved as they are, bit for bit, as are the tokens' gradients (their cotangents back in bf16, straight
-    through the rounding), and the experts' gradients are those of the rows the wire landed (DeepSeek-V3's FP8
-    dispatch). Each edge of a landed row's quantization again: a 1 x 128 tile whose largest code rounds to
-    224, quantized again at half its scale and its codes doubled, and a 32-wide block whose largest saturates
-    at 448, its scale the same."""
+def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(recipe, exchange):
+    """An exchange, of rows or combined, under a recipe whose quantization of a row is its own
+    (`expert_exchange.WIRES`): where no derivative is taken, its tokens' rows move as their codes and scales
+    (`expert_exchange.Wired`, about half their bf16 bytes) and land decoded, and the experts' recipe
+    projection of them is the one of the rows moved as they are, bit for bit; where one is, the rows move as
+    they are, so its output and the gradients of its tokens and its experts are the unwired exchange's, bit
+    for bit, the recipe's weight gradient quantizing the rows themselves along the tokens (row 17329's EP
+    review: the experts' gradients read the decoded codes, a second rounding the recipe never takes). Each
+    edge of a landed row's quantization again: a 1 x 128 tile whose largest code rounds to 224, quantized
+    again at half its scale and its codes doubled, and a 32-wide block whose largest saturates at 448, its
+    scale the same."""
     import functools
 
     from jax.sharding import PartitionSpec as P
 
     from dew.nn.kernels import formats, generation, projections
-    from dew.nn.moe import _exchange_combined
+    from dew.nn.kernels.lowered import read_operations, typed
+    from dew.nn.moe import _exchange_combined, _exchange_shard
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
     mesh = _exchange_mesh()
@@ -394,8 +398,10 @@ def test_a_wired_exchange_lands_rows_its_recipes_projection_reads_as_it_reads_th
     landed = landed.astype(jnp.bfloat16)
     banks = jnp.asarray(rng.normal(size=(8, 128, 128)) * 0.1, jnp.bfloat16)
     indices = jnp.asarray(np.tile(np.asarray(COMBINED_ROUTINGS["shared shards"][0], np.int32), (4, 1)))
+    # Weights of one or two, which scale a row's quantization by its power of two (a row exchange's inputs).
     weights = jnp.asarray(rng.integers(1, 3, (32, 2)), jnp.float32)
-    cotangent = jnp.asarray(rng.normal(size=(32, 128)), jnp.bfloat16)
+    cotangent = jnp.asarray(rng.normal(size=(32, 2, 128)), jnp.bfloat16)
+    cotangent = cotangent if exchange == "rows" else cotangent[:, 0]
 
     def project(rows, sizes, ids, banks):
         with projection_role("experts"):
@@ -403,9 +409,15 @@ def test_a_wired_exchange_lands_rows_its_recipes_projection_reads_as_it_reads_th
         assert out is not None, "the recipe takes the experts"
         return out, ()
 
-    def combined(x, indices, banks, weights, *, wire):
-        return _exchange_combined(project, x, indices, banks, weights, num_experts=8, shards=4,
-                                  output_dtype=x.dtype, capacity=None, wire=wire)[0]
+    def dispatched(x, indices, banks, weights, *, wire):
+        common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": None, "wire": wire}
+        if exchange == "rows":
+            return _exchange_shard(project, x, indices, banks, weights.astype(x.dtype), **common)[0]
+        return _exchange_combined(project, x, indices, banks, weights, **common)[0]
+
+    def moved(operation):
+        # Each array's element type a CPU's exchange moves (`expert_exchange._blocked`'s all-to-all).
+        return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
 
     placed = jax.sharding.NamedSharding(mesh, P("expert"))
     given = [jax.device_put(value, placed) for value in (indices, weights, cotangent)]
@@ -413,19 +425,27 @@ def test_a_wired_exchange_lands_rows_its_recipes_projection_reads_as_it_reads_th
                         low_precision=LowPrecision(recipe=recipe, roles=("experts",)))
     found = {}
     with generation.run_precision(numerics):
-        for name, wire, rows in (("wired", recipe, x), ("as they are", None, x), ("landed", None, landed)):
-            mapped = jax.jit(jax.shard_map(functools.partial(combined, wire=wire), mesh=mesh,
+        for name, wire, values in (("wired", recipe, x), ("as they are", None, x), ("landed", None, landed)):
+            mapped = jax.jit(jax.shard_map(functools.partial(dispatched, wire=wire), mesh=mesh,
                                            in_specs=P("expert"), out_specs=P("expert"), check_vma=False))
-            out, pulled = jax.vjp(lambda rows, banks, mapped=mapped: mapped(rows, given[0], banks, given[1]),
-                                  jax.device_put(rows, placed), jax.device_put(banks, placed))
-            found[name] = (out, *pulled(given[2]))
+            operands = (jax.device_put(values, placed), jax.device_put(banks, placed))
+
+            def call(rows, banks, mapped=mapped):
+                return mapped(rows, given[0], banks, given[1])
+
+            out, pulled = jax.vjp(call, *operands)
+            found[name] = (call(*operands), out, *pulled(given[2]))
+            if wire is not None:
+                assert "ui8" in read_operations(jax.jit(call).lower(*operands), moved), name
+                gradient = jax.jit(jax.grad(lambda *operands: jnp.sum(call(*operands).astype(jnp.float32)),
+                                            argnums=(0, 1)))
+                assert "ui8" not in read_operations(gradient.lower(*operands), moved), name
     for name in ("as they are", "landed"):
         np.testing.assert_array_equal(np.asarray(found["wired"][0], np.float32),
                                       np.asarray(found[name][0], np.float32), err_msg=name)
-    np.testing.assert_array_equal(np.asarray(found["wired"][1], np.float32),
-                                  np.asarray(found["as they are"][1], np.float32), err_msg="tokens")
-    np.testing.assert_array_equal(np.asarray(found["wired"][2], np.float32),
-                                  np.asarray(found["landed"][2], np.float32), err_msg="experts")
+    for index, name in enumerate(("output", "tokens", "experts"), 1):
+        np.testing.assert_array_equal(np.asarray(found["wired"][index], np.float32),
+                                      np.asarray(found["as they are"][index], np.float32), err_msg=name)
 
 
 @pytest.mark.mesh(devices=4)
@@ -510,6 +530,50 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     assert [key for kind, *key in found if kind == "sort"] == [["ui16"]], found
     assert not [entry for entry in found if entry[0] == "float scatter"], found
     assert not [entry for entry in found if entry[0] == "all-to-all"], found
+
+
+def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_round():
+    """`moe._exchange_combined` over eight H100s at a top-2 (more shards than a token's slots), its step
+    compiled: no array of rows, forward or back, holds more than a round's (its tokens' `shards * share`,
+    each landed row's slots, `[shards * share, 2]`, and its slots' `shards * (share + 1)`) or the device's
+    own slots, never a row of every shard for every token (`[shards * tokens]`, which at an EP of 64 over
+    4,096 tokens a device made a 7,168 wide bf16 landing 3.5 GiB beside a 7 GiB fp32 sum, its reverse as tall
+    each round; row 17329's EP review). Shapes the routing never moves: a skewed routing takes more rounds of
+    the same arrays."""
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.moe import _exchange_combined
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    shards, count, top_k, width = 8, 32, 2, 24
+    slots = count * top_k
+    share = -(-slots // shards)
+
+    def project(rows, sizes, ids, scales):
+        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None].astype(rows.dtype), ()
+
+    def combined(x, indices, scales, weights):
+        return _exchange_combined(project, x, indices, scales, weights, num_experts=2 * shards, shards=shards,
+                                  output_dtype=x.dtype, capacity=None)[0]
+
+    mapped = jax.shard_map(combined, in_specs=P("expert"), out_specs=P("expert"))
+
+    def loss(x, indices, scales, weights):
+        out = mapped(x, indices, scales, weights).astype(jnp.float32)
+        return jnp.sum(out * out)
+
+    shapes = (jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16),
+              jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32),
+              jax.ShapeDtypeStruct((2 * shards,), jnp.float32),
+              jax.ShapeDtypeStruct((shards * count, top_k), jnp.float32))
+    placed = Expected((("expert", shards),), (P("expert"),) * 4, frozenset())
+    compiled = lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed).compile()
+    # Each float array of rows' rows, a slot's per row counted.
+    rows = {name: int(np.prod(each.dims[:-1])) for name, each in hlo_instructions(compiled).items()
+            if each.element in ("bf16", "f32") and len(each.dims) > 1 and each.dims[-1] == width}
+    bound = max(slots, shards * share * top_k, shards * (share + top_k - 1) + 1)
+    assert rows and max(rows.values()) <= bound, sorted(rows.items(), key=lambda item: -item[1])[:4]
 
 
 def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():

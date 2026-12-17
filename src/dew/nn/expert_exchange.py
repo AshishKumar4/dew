@@ -1,8 +1,9 @@
 """Dew: a mixture of experts' exchange over its expert axis, each device's rows moved to the shards holding
 their experts and back in XLA's ragged all-to-all (`_exchanged`, each run cut into the updates a GPU's
 multiprocessors take, `exchange_updates`), each round of at most a balanced share a pair of devices
-(`exchange_share`), landing grouped by expert (`_landed`), and, under a recipe quantizing each row on its
-own, the rows moved as their codes and scales (`Wired`); `dew.nn.moe`'s exchange dispatch runs them."""
+(`exchange_share`), landing grouped by expert (`_landed`), a combined exchange's by its tokens' pairs with
+the shards they reach (`_paired`), and, under a recipe quantizing each row on its own, the rows a call takes
+no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s exchange dispatch runs them."""
 
 import functools
 import math
@@ -18,6 +19,7 @@ from dew.mesh import EXPERT_AXIS
 
 from .derivative_kinds import Surrogate
 from .derivatives import Realization, Reverse, Statement, bind
+from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
 
 
@@ -59,10 +61,11 @@ class Runs(NamedTuple):
 
 WIRES = ('blockwise_fp8', 'mxfp8')
 """The low-precision recipes whose quantization of a row is the row's own (blockwise FP8's 1 x 128 tiles at
-power-of-two scales, MXFP8's 1 x 32 blocks at E8M0 scales), so an exchange moves an expert layer's rows as
-their codes and scales (`Wired`), which its projection quantizing the landed rows again reads exactly: a
-row's codes times its scales quantize to the same values (a 1 x 128 tile's largest code 224 at half its
-scale, its codes doubled). NVFP4's tensor scale is every row's together, its rows moved as they are."""
+power-of-two scales, MXFP8's 1 x 32 blocks at E8M0 scales), so an exchange a call takes no derivative of
+moves an expert layer's rows as their codes and scales (`Wired`), which its projection quantizing the landed
+rows again reads exactly: a row's codes times its scales quantize to the same values (a 1 x 128 tile's
+largest code 224 at half its scale, its codes doubled). NVFP4's tensor scale is every row's together, its
+rows moved as they are."""
 
 
 class Wired(NamedTuple):
@@ -109,9 +112,9 @@ def _exchanged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs
     writes hold zeros in `output` (a fresh buffer, or one an earlier round of the exchange wrote elsewhere),
     so it is `output` plus the exchange into zeros (the meaning, `_exchange`): its reverse sends the
     cotangent's received runs back as they came over the held runs alone, with no exchange of their offsets
-    and no mask of the rows written, and passes the cotangent to `output` whole. With `wired`, the operand's
-    rows move as their recipe's quantization (`Wired`, its bytes a row about half a bf16 row's) and land
-    decoded (`_wired_exchange`), the reverse the operand's own exchange's."""
+    and no mask of the rows written, and passes the cotangent to `output` whole. With `wired`, a call taking
+    no derivative of it moves the operand's rows as their recipe's quantization (`Wired`, its bytes a row
+    about half a bf16 row's), landing decoded; one differentiating it, as they are (`_wired_exchange`)."""
     if wired is None:
         return _exchange(updates)(operand, output, *sent, *received)
     return _wired_exchange(updates, wired.recipe)(operand, wired.payload, output, *sent, *received)
@@ -144,10 +147,14 @@ def _exchange(updates: int | None) -> Callable:
 @functools.cache
 def _wired_exchange(updates: int | None, recipe: str) -> Callable:
     """`_exchanged` of rows moved as `recipe`'s quantization of them (`Wired`), `updates` updates a run,
-    bound with its reverse (a surrogate's, `bind`'s reverse law): its value the operand's quantized rows'
-    bytes exchanged and decoded where they land (`wire_decoded`), its reverse the operand's own exchange's,
-    the cotangent's received runs sent back over the held runs in the rows' own dtype, straight through the
-    rounding, as the recipe's product takes its rows' cotangent through its own quantization."""
+    bound with its reverse (a surrogate's, `bind`'s reverse law): its value, where no derivative is taken,
+    the operand's quantized rows' bytes exchanged and decoded where they land (`wire_decoded`); where one
+    is, the operand's own rows exchanged as they are, its reverse the operand's own exchange's (the
+    cotangent's received runs sent back over the held runs in the rows' own dtype). A recipe's weight
+    gradient reads its product's rows as they are, quantized along the tokens
+    (`projections.recipe_projection`), which no row's codes along its depth hold, so a differentiated
+    exchange's every gradient is the unwired one's; its forward is as well, the recipe quantizing the landed
+    rows to the codes the wire would move (`WIRES`)."""
     def value(operand, payload, output, *runs):
         del operand
         sent, received = Runs(*runs[:3]), Runs(*runs[3:])
@@ -156,8 +163,11 @@ def _wired_exchange(updates: int | None, recipe: str) -> Callable:
         return output + wire_decoded(recipe, landed, output.shape[-1], output.dtype)
 
     def forward(operand, payload, output, *runs):
-        # The operand's rows and dtype alone (no width), and the runs, for the reverse.
-        return value(operand, payload, output, *runs), (operand[:, :0], runs)
+        # The rows as they are, the codes and scales unread; the operand's rows and dtype alone (no width),
+        # and the runs, for the reverse.
+        del payload
+        moved = _ragged(operand, output, Runs(*runs[:3]), Runs(*runs[3:]), updates=updates)
+        return moved, (operand[:, :0], runs)
 
     def backward(saved, cotangent):
         held, runs = saved
@@ -236,13 +246,14 @@ class Landed(NamedTuple):
     grouped: jax.Array
 
 
-def _landed(counts: jax.Array, start, share: int) -> Landed:
+def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None) -> Landed:
     """Where a round of `_exchange_shard` moves its rows, from the exchange's counts alone (`counts`,
     `[sender, expert]`, the slots each device holds for each expert): each sender's run to each shard sorted
     by the shard's experts, the round's window of `share` rows of it from `start`, cut into one piece an
-    expert. A piece lands on its shard where its rows stand grouped by expert, sender by sender within an
-    expert, so the shard's projection reads its received rows as they lie, the padding past them; it comes
-    back where it was sent from."""
+    expert, the runs from each sender's `base` in its buffer where given (`[sender]`: a combined exchange's
+    round's counts, its slots past those of earlier rounds). A piece lands on its shard where its rows stand
+    grouped by expert, sender by sender within an expert, so the shard's projection reads its received rows
+    as they lie, the padding past them; it comes back where it was sent from."""
     shards = counts.shape[0]
     pieces = counts.reshape(shards, shards, -1)
     ends = jnp.cumsum(pieces, axis=-1)
@@ -255,6 +266,8 @@ def _landed(counts: jax.Array, start, share: int) -> Landed:
     # lands on its receiver: after the receiver's earlier experts' groups and the expert's earlier senders.
     table = pieces.sum(-1)
     here = (jnp.cumsum(table, axis=1) - table)[..., None] + lows
+    if base is not None:
+        here = here + base[:, None, None]
     groups = taken.sum(0)
     there = (jnp.cumsum(groups, axis=-1) - groups)[None] + jnp.cumsum(taken, axis=0) - taken
     me = jax.lax.axis_index(EXPERT_AXIS)
@@ -264,3 +277,58 @@ def _landed(counts: jax.Array, start, share: int) -> Landed:
     at = jnp.arange(shards * share, dtype=jnp.int32)
     grouped = jnp.searchsorted(jnp.cumsum(mine), at, side='right').astype(jnp.int32)
     return Landed(sent, received, mine, grouped)
+
+
+class Paired(NamedTuple):
+    """A combined exchange's pairs on one device (`_paired`), each a token's slots on one shard, which its
+    row reaches once and which are summed there into one row: `order` the slots sorted with each pair's lead
+    (the token's first slot on the shard) first, peer by peer and in token order within a peer, every other
+    slot past them, and `inverse` its inverse; at each sorted place, its pair's `peer` (the shards' count
+    past the pairs), its place in the peer's run (`index`) and its `round`; where each peer's run starts
+    (`base`); each slot's round, its pair's (`slot_round`, `[tokens, top_k]`), and its pair's place
+    (`placed`); which slots lead their pairs (`lead`); and the rounds the device's pairs take (`taken`). A
+    place past the pairs, and a dropped slot, are of the round past every one (`_paired`'s `rounds`)."""
+
+    order: jax.Array
+    inverse: jax.Array
+    peer: jax.Array
+    index: jax.Array
+    round: jax.Array
+    base: jax.Array
+    slot_round: jax.Array
+    placed: jax.Array
+    lead: jax.Array
+    taken: jax.Array
+
+
+def _paired(experts: jax.Array, per_shard: int, shards: int, share: int, rounds: int) -> Paired:
+    """The pairs of a device's slots `experts` (`[tokens, top_k]`, a dropped slot's the sentinel past every
+    expert) over `shards` shards of `per_shard` experts (`Paired`), each in the round of its peer's slots in
+    the pairs before it over `share`: a pair moves whole in one round, and a round's pairs to one peer are at
+    most `share` tokens of at most `share` slots past the last one's first, in `rounds` rounds at most."""
+    count, top_k = experts.shape
+    slots = count * top_k
+    # In 32 bits, a router's 16-bit ids times the tokens past 16.
+    shard = jnp.minimum(experts // per_shard, shards).astype(jnp.int32)
+    same = shard[:, :, None] == shard[:, None, :]
+    first = jnp.argmax(same, axis=-1).astype(jnp.int32)
+    lead = (first == jnp.arange(top_k, dtype=jnp.int32)) & (shard < shards)
+    token = jnp.arange(count, dtype=jnp.int32)[:, None]
+    places = jnp.arange(slots, dtype=jnp.int32)
+    order = expert_order(jnp.where(lead, shard * count + token, shards * count + places.reshape(count, top_k))
+                         .ravel(), shards * count + slots)
+    inverse = _inverted(order)
+    peer = jnp.where(lead, shard, shards).ravel()[order]
+    held = jnp.bincount(peer, length=shards + 1)[:shards].astype(jnp.int32)
+    base = jnp.cumsum(held) - held
+    kept = jnp.minimum(peer, shards - 1)
+    # Each pair's slots, and its peer's slots in the pairs before it: the peer's past its run's start.
+    many = jnp.where(lead, jnp.sum(same, axis=-1), 0).astype(jnp.int32).ravel()[order]
+    before = jnp.cumsum(many) - many
+    paired = peer < shards
+    start = before[jnp.minimum(base[kept], slots - 1)]
+    round_ = jnp.where(paired, (before - start) // share, rounds).astype(jnp.int32)
+    placed = inverse.reshape(count, top_k)[token, first]
+    return Paired(order, inverse, peer, places - base[kept], round_, base,
+                  jnp.where(shard < shards, round_[placed], rounds), placed, lead,
+                  jnp.max(jnp.where(paired, round_ + 1, 0)))
