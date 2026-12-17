@@ -1156,36 +1156,41 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_decoders_qk_maxima_under_a_key_split_pairwise_mask_on_an_explicit_sequence_mesh():
-    """A causal decoder's QK maxima (`mutable=["qk"]`, the QK-Clip probe) under a public pairwise mask `[B, Q,
-    K]` placed on its keys over a sequence axis of two, its tokens on that axis too, every axis Explicit: the
-    probe forms its visibility and logits of operands whole beside its queries (`whole_beside`), so its
-    maxima are the same devices' Auto mesh's within fp32 roundings, where its logits on the queries' shards
-    met the mask on the keys' and the probe refused to trace."""
-    from flax import linen as nn
-    from jax.sharding import NamedSharding
-    from test_causal_transformer import VOCAB, tiny
+def test_a_block_diffusion_step_clipped_by_qk_clip_trains_alike_on_an_explicit_sequence_mesh():
+    """A block-diffusion objective's first training step (`BlockDiffusionObjective`: its encoder reading its
+    prompt and canvases under a pairwise mask, `DiffusionGemma.encode`'s `attention_pairwise_mask`), clipped
+    by QK-Clip (`scale_by_qk_clip`, its maxima probed under that mask, `max_attention_logits`), on two
+    devices whose sequence axis of two is Explicit: the variables it trains those the same devices' Auto mesh
+    trains within fp32 roundings, the mask hiding the canvases ahead from the probe as from the attention,
+    where the probe's logits on the queries' shards met the mask on the keys' and the step refused to
+    trace."""
+    import optax
 
-    from dew.mesh import DEFAULT_RULES, MESH_AXES
-    from dew.training import MeshSpec
+    from dew.data.dataset import Loader
+    from dew.mesh import MESH_AXES
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.diffusion_gemma import DiffusionGemma
+    from dew.objectives.diffusion.block import BlockDiffusionObjective
+    from dew.optim import scale_by_qk_clip
+    from dew.training import MeshSpec, Trainer
 
-    model = tiny(qk_norm=False)
-    ids = jnp.asarray(np.random.default_rng(17460).integers(0, VOCAB, (2, 8)), jnp.int32)
-    params = model.init(jax.random.key(0), ids)
-    # Causal, each query past the first barred from the first key.
-    pairwise = jnp.broadcast_to(jnp.tril(jnp.ones((8, 8), bool)).at[1:, 0].set(False), (2, 8, 8))
+    canvas, prompt, length = 4, 8, 16
+    rows = 2 * jax.device_count()
+    text = jnp.asarray(np.random.default_rng(17460).integers(0, 256, (rows, length + 1)), jnp.int32)
+    optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0))
 
-    def maxima(spec: MeshSpec) -> list[np.ndarray]:
-        mesh = spec.build(jax.devices()[:2])
-        # Under the logical rules a run's step traces under (`Trainer`), as the training witness's.
-        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            tokens = jax.device_put(ids, NamedSharding(mesh, PartitionSpec(None, "sequence")))
-            mask = jax.device_put(pairwise, NamedSharding(mesh, PartitionSpec(None, None, "sequence")))
-            _, held = jax.jit(lambda p, t, m: model.apply(p, t, attention_pairwise_mask=m, mutable=["qk"]))(
-                params, tokens, mask)
-        return [np.asarray(leaf) for leaf in jax.tree.leaves(held["qk"])]
+    def trained(mesh: MeshSpec) -> list[np.ndarray]:
+        # A clip bounds the logits of queries and keys no norm divides its scale back out of.
+        text_model = CausalTransformer(vocab_size=260, emb_features=16, num_layers=1, num_heads=2,
+                                       mlp_features=32, max_seq_len=32, layer_scalar="frozen", qk_norm=False)
+        canvases = (length + 1 - prompt) // canvas
+        objective = BlockDiffusionObjective(DiffusionGemma(text=text_model, canvas_length=canvas),
+                                            prompt_length=prompt, num_canvases=canvases, canvas_size=canvas)
+        trainer = Trainer(objective, optimizer, key=jax.random.key(0), mesh=mesh)
+        state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
+                                   batch=rows), steps=1)
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
 
-    explicit, auto = maxima(MeshSpec(sequence=2, explicit=MESH_AXES)), maxima(MeshSpec(sequence=2))
+    explicit, auto = trained(MeshSpec(sequence=2, explicit=MESH_AXES)), trained(MeshSpec(sequence=2))
     for each, other in zip(explicit, auto, strict=True):
         assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
-
