@@ -51,7 +51,7 @@ from dew._files import Publisher, is_uri, publisher
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 from dew.algebra.terms import opaque, parameter_key
-from dew.nn import programs
+from dew.nn import derivatives, programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import owned_program
 from dew.telemetry.instrumentation import LAUNCH
@@ -592,13 +592,17 @@ class KernelOp(tokamax.Op):
         if awaiting is None and not hooked:
             return walk(args, kwargs) if walk is not None else self._fwd(*args, config=config, **kwargs)[0]
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
+        # The call's settled arrays, settled again as the trace's fresh tracers of them: a settled launch
+        # traces as the call reads it (row 17550: its capture traced it unsettled).
+        places = derivatives.settled_places(arrays)
 
         def renamed(only: Callable | None) -> tuple:
             def call(*xs):
                 args, kwargs = fill(xs)
-                if only is not None:
-                    return only(args, kwargs)
-                return self._fwd(*args, config=config, **kwargs)[0]
+                with derivatives.settled_again(xs, places):
+                    if only is not None:
+                        return only(args, kwargs)
+                    return self._fwd(*args, config=config, **kwargs)[0]
 
             closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
             return closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr)), shapes
@@ -882,17 +886,21 @@ class KernelOp(tokamax.Op):
         dynamic, fill = programs.holes((ba.args, ba.kwargs),
                                        lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
         walk = None if config is None else self.certified_walk(ba, config)
+        # The call's settled arrays, settled again as the lowering's fresh tracers of them: a settled launch
+        # lowers as the call's reads it (row 17550: a certification lowered it unsettled).
+        places = derivatives.settled_places(dynamic)
 
         def fn(*arrays):
             args, kwargs = fill(arrays)
             if "interpret" in kwargs:
                 kwargs = {**kwargs, "interpret": False}
-            if config is None:
-                return self(*args, **kwargs)
-            # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
-            # launch's register models (`refusals.Launch.kernels`).
-            with launch_names.launching(self, ba, config) as hooks:
-                return self._captured(config, args, kwargs, hooks, walk)
+            with derivatives.settled_again(arrays, places):
+                if config is None:
+                    return self(*args, **kwargs)
+                # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
+                # launch's register models (`refusals.Launch.kernels`).
+                with launch_names.launching(self, ba, config) as hooks:
+                    return self._captured(config, args, kwargs, hooks, walk)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
         return fn, tuple(programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
