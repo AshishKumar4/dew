@@ -1063,9 +1063,11 @@ class _Reduction:
         lo, hi = (rank * (steps // 2), (rank + 1) * (steps // 2)) if self.paired else (0, steps)
         held_from = lo * self.columns
 
-        # A row of one tile reads its weight's once, its program's every row its own.
+        # A forward's row of one tile reads its weight's once, its program's every row its own (a reverse's
+        # registers hold its gradient's partial row beside it instead: held across its rows, the weight
+        # spilled a 2048-wide gated norm's reverse at its 128).
         weights = None
-        if scale is not None and steps == 1:
+        if scale is not None and steps == 1 and saved is None:
             weights = self.span(0).load(scale, None if len(scale.shape) == 1 else residue).astype(jnp.float32)
 
         def step(i, accumulated):
