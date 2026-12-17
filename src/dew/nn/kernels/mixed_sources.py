@@ -1,0 +1,459 @@
+"""A depth read's score and mixture of its sources in one pass over them (`mixed_sources`): each source's
+row scored by a query against its normalized row, the scores' shares, and the sources weighed by them, each
+source read once a pass on a GPU (`rows.column_walk`), where XLA's own lowering read every source a kernel a
+term (a LoopRes read's 46 kernels, its traffic ten times the sources', row 17566).
+
+A read's `kind`:
+
+- `anchored`: the departure `Σ_s ((ω_s + β_s) α_s - ω_s) v_s` from the stream that gives each source the
+  weight `starts` (`ω`), `α = n softmax_s(score_s)` over the sources it reads, `β` its bias, a row a source a
+  table row (`attention_residuals.anchored_departure`);
+- `mixture`: the softmax mixture replacing that stream, `Σ_s (softmax_s(score_s) - ω_s) v_s`;
+- `softmax`: the softmax mixture `Σ_s softmax_s(score_s) u_s` (`attention_residuals.depth_attended`);
+- `rectified`: `Σ_s relu(score_s + b_s) u_s`, `b` a bias a feature a source (`depth_rectified`);
+
+`score_s = q · v_s rms(v_s) (/ √D) + q_known · k_s`, `q` the read's query rows weighed by `at`, `u_s` the
+source (its normalized row where `normalize_values`). Every value in float32; the sources' cotangents in
+their dtype."""
+
+import dataclasses
+import functools
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jax import custom_derivatives
+
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import rows
+
+KINDS = ("anchored", "mixture", "softmax", "rectified")
+"""The reads a call takes (`mixed_sources`' `kind`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Read:
+    """A read's static facts: its kind, sources, query rows, width, row weights' period (`per`: rows a weight
+    row serves), epsilon, whether its scores are over the root of the width, its mixture sums normalized
+    sources, it returns the stream its starts weigh, and its sources lie stacked (`[R, n * D]`)."""
+
+    kind: str
+    n: int
+    r: int
+    width: int
+    per: int
+    eps: float
+    scaled: bool
+    normalize_values: bool
+    stream: bool
+    stacked: bool
+    interpret: object = None
+
+    @property
+    def factor(self) -> float:
+        return self.width ** -0.5 if self.scaled else 1.0
+
+    @property
+    def starts(self) -> bool:
+        return self.kind in ("anchored", "mixture")
+
+
+class _Operands(NamedTuple):
+    sources: tuple
+    at: jax.Array
+    queries: jax.Array
+    starts: jax.Array | None
+    bias: jax.Array | None
+    known: jax.Array | None
+    valid: jax.Array | None
+
+
+def mixed_sources(values, at, queries, *, kind: str, starts=None, bias=None, known=None, valid=None,
+                  norm_eps: float, scaled: bool, normalize_values: bool = False, stream: bool = False,
+                  interpret=None):
+    """A read's mixture of its sources (`KINDS`), float32 `[..., D]`, and where `stream`, beside it the stream
+    `Σ_s ω_s v_s` its starts weigh (the adapters' input), from the same pass.
+
+    `values`: a tuple of `n` sources `[..., D]`, or one `[..., n, D]` holding them stacked. `at`: the read's
+    row weights, `[r]` (every row's) or `[..., r]` over the sources' leading axes (a unit axis where a weight
+    row serves every row along it, `pass_rules.over_streams`), read where a row is, never spread per row;
+    its tangent is refused, not dropped. `queries` `[r, D]`; `starts` `[n]` (`anchored`, `mixture`); `bias`
+    `[r, n, D]` (`anchored`) or `[n, D]` (`rectified`); `known` `[r, n]`, each row's identity query against
+    each source's key, weighed by `at` into the scores; `valid` `[n]`, one where the read reads a source,
+    whose score it masks out where zero."""
+    if kind not in KINDS:
+        raise ValueError(f"a read is one of {KINDS}, not {kind!r}")
+    if (kind == "anchored") != (bias is not None and bias.ndim == 3) and kind != "rectified":
+        raise ValueError("an anchored read takes a bias a row a source `[r, n, D]`, any other none")
+    if kind == "rectified" and (bias is None or bias.ndim != 2):
+        raise ValueError("a rectified read takes a bias a source `[n, D]`")
+    stacked = not isinstance(values, tuple | list)
+    lead = values.shape[:-2] if stacked else values[0].shape[:-1]
+    width = values.shape[-1] if stacked else values[0].shape[-1]
+    n = values.shape[-2] if stacked else len(values)
+    size = 1
+    for extent in lead:
+        size *= extent
+    sources = ((values.reshape(size, n * width),) if stacked
+               else tuple(value.reshape(size, width) for value in values))
+    weights, per = _row_weights(at, lead, queries.shape[0])
+    if (kind in ("anchored", "mixture")) != (starts is not None):
+        raise ValueError(f"a{'n' if kind[0] in 'aeiou' else ''} {kind} read takes starts only where it "
+                         "departs from a stream")
+    read = _Read(kind, n, queries.shape[0], width, per, norm_eps, scaled, normalize_values, stream, stacked,
+                 interpret)
+    operands = _Operands(sources, weights, _wide(queries),
+                         None if starts is None else _wide(jnp.asarray(starts)).reshape(1, n),
+                         None if bias is None else _wide(bias).reshape(-1, width),
+                         None if known is None else _wide(known),
+                         None if valid is None else _wide(jnp.asarray(valid)))
+    walked = interpret is not None or generation.backend() == "gpu"
+    out = (_walked(read, *operands) if walked else _reference(read, *operands))
+    if stream:
+        mixed, flowing = out
+        return mixed.reshape(*lead, width), flowing.reshape(*lead, width)
+    return out[0].reshape(*lead, width)
+
+
+def _wide(x) -> jax.Array:
+    """`x` in at least float32 (a float64 truth's own)."""
+    return x.astype(jnp.promote_types(x.dtype, jnp.float32))
+
+
+def _row_weights(at, lead: tuple, r: int) -> tuple[jax.Array, int]:
+    """`at` as `[R_a, r]` rows, each serving `per` of the sources' rows in turn: its leading axes the
+    sources' first ones and units past them (a token's, a batch row's, every row's), else spread to a row's
+    own (`r` values a row: never a width's)."""
+    at = _wide(jnp.asarray(at))
+    if at.ndim == 1:
+        return at.reshape(1, r), max(1, _count(lead))
+    leading = at.shape[:-1]
+    if len(leading) > len(lead):
+        raise ValueError(f"row weights {at.shape} have more leading axes than the sources' {lead}")
+    padded = (*leading, *(1,) * (len(lead) - len(leading)))
+    kept = len(padded)
+    while kept and padded[kept - 1] == 1:
+        kept -= 1
+    if all(have in (1, want) for have, want in zip(padded, lead, strict=True)) and tuple(
+            padded[:kept]) == tuple(lead[:kept]):
+        return at.reshape(-1, r), _count(lead[kept:])
+    return jnp.broadcast_to(at.reshape(*padded, r), (*lead, r)).reshape(-1, r), 1
+
+
+def _count(shape) -> int:
+    total = 1
+    for extent in shape:
+        total *= extent
+    return total
+
+
+def _expanded(read: _Read, values: jax.Array) -> jax.Array:
+    """A value a weight row (`[R_a, k]`) as a value a row (`[R, k]`)."""
+    return jnp.repeat(values, read.per, axis=0) if read.per > 1 else values
+
+
+def _parts(read: _Read, sources: tuple) -> list[jax.Array]:
+    """The read's sources `[R, D]` each."""
+    if read.stacked:
+        (whole,) = sources
+        return [whole[:, s * read.width:(s + 1) * read.width] for s in range(read.n)]
+    return list(sources)
+
+
+def _shares(read: _Read, scores: jax.Array, valid: jax.Array | None) -> jax.Array:
+    """Each row's shares of its sources' scores `[R, n]`: `anchored`'s `n softmax` over those it reads (its
+    exponents over their mean), every other kind's softmax; masked sources none."""
+    if valid is not None:
+        scores = jnp.where(valid[None, :] > 0, scores, -jnp.inf)
+    shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
+    total = jnp.sum(shares, axis=-1, keepdims=True)
+    if read.kind == "anchored":
+        count = read.n if valid is None else jnp.sum(valid)
+        return shares / (total / count)
+    return shares / total
+
+
+def _scores(read: _Read, dots, squares, weights, known) -> tuple[jax.Array, jax.Array]:
+    """Each row's sources' scores `[R, n]` and their inverse root means of squares, from the sources' sums."""
+    inverse = jax.lax.rsqrt(squares / read.width + read.eps)
+    scores = dots * inverse * read.factor
+    if known is not None:
+        scores = scores + _expanded(read, weights @ known)
+    return scores, inverse
+
+
+def _reference(read: _Read, sources, weights, queries, starts, bias, known, valid):
+    """The read on XLA's arithmetic, float32: a CPU's or a TPU's, and every test's measure."""
+    values = [_wide(part) for part in _parts(read, sources)]
+    query = _expanded(read, weights @ queries)
+    squares = jnp.stack([jnp.sum(v * v, axis=-1) for v in values], axis=-1)
+    dots = jnp.stack([jnp.sum(v * query, axis=-1) for v in values], axis=-1)
+    scores, inverse = _scores(read, dots, squares, weights, known)
+    used = [v * inverse[:, s, None] for s, v in enumerate(values)] if read.normalize_values else values
+    out = jnp.zeros_like(values[0])
+    if read.kind == "rectified":
+        for s, u in enumerate(used):
+            out = out + jax.nn.relu(scores[:, s, None] + bias[s][None, :]) * u
+        return (out,)
+    shares = _shares(read, scores, valid)
+    for s, u in enumerate(used):
+        share = shares[:, s, None]
+        if read.kind == "anchored":
+            beta = _expanded(read, weights @ bias.reshape(read.r, read.n, read.width)[:, s])
+            share = share * (starts[0, s] + beta) - starts[0, s]
+        elif read.kind == "mixture":
+            share = share - starts[0, s]
+        out = out + share * u
+    if not read.stream:
+        return (out,)
+    return out, sum(starts[0, s] * v for s, v in enumerate(values))
+
+
+# -- the walked read: its forward and reverse, each column walks and a row's arithmetic between them --
+
+
+def _flat(parts_read) -> list:
+    return [tile for operand in parts_read for tile in operand]
+
+
+def _query(weights_row, tables) -> jax.Array:
+    """A row's query tile: its weights' sum of the query rows' tiles."""
+    return sum(weight * tile for weight, tile in zip(weights_row, tables, strict=True))
+
+
+def _beta(read: _Read, weights_row, bias_tiles, s: int) -> jax.Array:
+    """A row's bias tile of source `s`: its weights' sum of the bias rows' tiles."""
+    return sum(weights_row[i] * bias_tiles[i * read.n + s] for i in range(read.r))
+
+
+def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tables: tuple, count: int,
+          terms) -> jax.Array:
+    """Each row's sums `[R, count]` over its sources (`rows.column_walk`'s, summed along its column tiles):
+    `terms(values, rest, held, weights_row, query, tables)`'s summands of a row's tiles: its sources'
+    `values`, each of `rest` (`[R, D]` operands)'s tile, each of `held` (`[R, k]` values a row)'s values."""
+    parts = (read.n,) if read.stacked else (1,) * read.n
+
+    def body(parts_read, scalars, table_tiles):
+        values = _flat(parts_read[:len(sources)])
+        rest_tiles = [operand[0] for operand in parts_read[len(sources):]]
+        weights_row = scalars[0]
+        query = _query(weights_row, table_tiles[0])
+        return (), terms(values, rest_tiles, scalars[1:], weights_row, query, table_tiles[1:]), ()
+
+    walk = rows.Walk(rowed=(*parts, *(1 for _ in rest)), scalars=(read.r, *(h.shape[1] for h in held)),
+                     tables=(read.r, *(t.shape[0] for t in tables)), outputs=(), sums=count, accumulated=())
+    (sums,) = rows.column_walk((*sources, *rest), (weights, *held), (queries, *tables), body, walk,
+                               width=read.width, name=f"mixed_{read.kind}_sums", interpret=read.interpret)
+    return jnp.sum(sums, axis=1)
+
+
+def _squares_and_dots(values, query) -> list:
+    return [v * v for v in values] + [v * query for v in values]
+
+
+def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
+    sums = _sums(read, sources, (), (), weights, queries, (), 2 * read.n,
+                 lambda values, rest, held, weights_row, query, tables: _squares_and_dots(values, query))
+    squares, dots = sums[:, :read.n], sums[:, read.n:]
+    scores, inverse = _scores(read, dots, squares, weights, known)
+    if read.kind == "rectified":
+        row = jnp.concatenate([scores, inverse], axis=-1)
+    else:
+        shares = _shares(read, scores, valid)
+        row = shares * inverse if read.kind == "softmax" and read.normalize_values else shares
+    tables = (bias,) if read.kind in ("anchored", "rectified") else ()
+    held = (weights, row, *(() if starts is None else (starts,)))
+
+    def body(parts_read, scalars, table_tiles):
+        values = _flat(parts_read)
+        weights_row, per_row = scalars[0], scalars[1]
+        omega = scalars[2] if starts is not None else None
+        out = 0.0
+        for s, v in enumerate(values):
+            if read.kind == "rectified":
+                u = v * per_row[read.n + s] if read.normalize_values else v
+                out = out + jnp.maximum(per_row[s] + table_tiles[0][s], 0.0) * u
+                continue
+            if read.kind == "anchored":
+                coefficient = per_row[s] * (omega[s] + _beta(read, weights_row, table_tiles[0], s)) - omega[s]
+            elif read.kind == "mixture":
+                coefficient = per_row[s] - omega[s]
+            else:
+                coefficient = per_row[s]
+            out = out + coefficient * v
+        if read.stream:
+            return ((out,), (sum(omega[s] * v for s, v in enumerate(values)),)), (), ()
+        return ((out,),), (), ()
+
+    parts = (read.n,) if read.stacked else (1,) * read.n
+    outputs = ((1, jnp.float32),) * (2 if read.stream else 1)
+    walk = rows.Walk(rowed=parts, scalars=(read.r, row.shape[1], *(() if starts is None else (read.n,))),
+                     tables=tuple(t.shape[0] for t in tables), outputs=outputs, sums=0, accumulated=())
+    *mixed, _ = rows.column_walk(sources, held, tables, body, walk, width=read.width,
+                                 name=f"mixed_{read.kind}", interpret=read.interpret)
+    return tuple(mixed)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
+def _walked(read: _Read, sources, weights, queries, starts, bias, known, valid):
+    return _walked_forward(read, sources, weights, queries, starts, bias, known, valid)
+
+
+def _walked_fwd(read: _Read, *primals):
+    """The forward, its row weights' and valid sources' tangents refused (its reverse forms none, where a
+    hard zero would break a bound read's meaning); its residuals its operands, the reverse summing again."""
+    _, weights, *_, valid = primals
+    for name, primal in (("row weights", weights), ("valid sources", valid)):
+        if primal is not None and primal.perturbed:
+            raise ValueError(f"a mixed read's {name} take no tangent: its reverse forms none "
+                             f"({read.kind}, {read.n} sources)")
+    given = jax.tree.map(lambda primal: primal.value, primals,
+                         is_leaf=lambda leaf: isinstance(leaf, custom_derivatives.CustomVJPPrimal))
+    return _walked_forward(read, *given), given
+
+
+def _zeroed(cotangent, shape) -> jax.Array:
+    if isinstance(cotangent, custom_derivatives.SymbolicZero):
+        return jnp.zeros(shape, jnp.float32)
+    return cotangent.astype(jnp.float32)
+
+
+def _walked_bwd(read: _Read, residuals, cotangents):
+    sources, weights, queries, starts, bias, known, valid = residuals
+    n, shape = read.n, (sources[0].shape[0], read.width)
+    mixed_bar = _zeroed(cotangents[0], shape)
+    stream_bar = _zeroed(cotangents[1], shape) if read.stream else None
+    rests = (mixed_bar, *(() if stream_bar is None else (stream_bar,)))
+    anchored = read.kind == "anchored"
+
+    def terms(values, rest, held, weights_row, query, tables):
+        found = _squares_and_dots(values, query) + [v * rest[0] for v in values]
+        if anchored:
+            found += [_beta(read, weights_row, tables[0], s) * v * rest[0] for s, v in enumerate(values)]
+        if stream_bar is not None:
+            found += [v * rest[1] for v in values]
+        return found
+
+    count = n * (3 + anchored + (stream_bar is not None))
+    sums = _sums(read, sources, rests, (), weights, queries, (bias,) if anchored else (), count, terms)
+    squares, dots, against = sums[:, :n], sums[:, n:2 * n], sums[:, 2 * n:3 * n]
+    biased = sums[:, 3 * n:4 * n] if anchored else None
+    streamed = sums[:, (3 + anchored) * n:] if stream_bar is not None else 0.0
+    scores, inverse = _scores(read, dots, squares, weights, known)
+    omega_bar = None
+    if read.kind == "rectified":
+        rectified = _rectified_sums(read, sources, scores, inverse, bias, mixed_bar, weights, queries)
+        score_bar, inverse_extra = rectified[:, :n], rectified[:, n:] if read.normalize_values else 0.0
+        coefficient = jnp.concatenate([scores, inverse], axis=-1)
+    else:
+        shares = _shares(read, scores, valid)
+        if anchored:
+            gained = starts * against + biased
+            omega_bar = (shares - 1.0) * against + streamed
+            coefficient = shares
+        elif read.kind == "mixture":
+            gained = against
+            omega_bar = -against + streamed
+            coefficient = shares - starts
+        else:
+            gained = against * inverse if read.normalize_values else against
+            coefficient = shares * inverse if read.normalize_values else shares
+        mean = jnp.sum(shares * gained, axis=-1, keepdims=True) / jnp.sum(shares, axis=-1, keepdims=True)
+        score_bar = shares * (gained - mean)
+        inverse_extra = shares * against if read.kind == "softmax" and read.normalize_values else 0.0
+    if valid is not None:
+        score_bar = jnp.where(valid[None, :] > 0, score_bar, 0.0)
+    scaled_bar = score_bar * read.factor
+    dot_bar = scaled_bar * inverse
+    inverse_bar = scaled_bar * dots + inverse_extra
+    rooted = -inverse_bar * inverse ** 3 / read.width
+    known_bar = None if known is None else weights.T @ score_bar.reshape(-1, read.per, n).sum(axis=1)
+    starts_bar = None if omega_bar is None else jnp.sum(omega_bar, axis=0).reshape(1, n)
+    source_bars, queries_bar, bias_bar = _reverse_walk(read, sources, weights, queries, starts, bias, rests,
+                                                       coefficient, dot_bar, rooted)
+    return source_bars, None, queries_bar, starts_bar, bias_bar, known_bar, None
+
+
+def _rectified_sums(read: _Read, sources, scores, inverse, bias, mixed_bar, weights, queries) -> jax.Array:
+    """A rectified read's reverse sums a row `[R, n or 2n]`: each source's score's cotangent (its active
+    features' sum of the mixed cotangent against its summed row) and, where it sums normalized rows, the
+    cotangent of its inverse root mean square (its weights' sum against its raw row)."""
+    n = read.n
+    held = (jnp.concatenate([scores, inverse], axis=-1),)
+
+    def terms(values, rest, held_rows, weights_row, query, tables):
+        (row,) = held_rows
+        found, extra = [], []
+        for s, v in enumerate(values):
+            pre = row[s] + tables[0][s]
+            u = v * row[n + s] if read.normalize_values else v
+            found.append(jnp.where(pre > 0, u * rest[0], 0.0))
+            extra.append(jnp.maximum(pre, 0.0) * v * rest[0])
+        return found + (extra if read.normalize_values else [])
+
+    count = n * (2 if read.normalize_values else 1)
+    return _sums(read, sources, (mixed_bar,), held, weights, queries, (bias,), count, terms)
+
+
+def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, coefficient, dot_bar, rooted):
+    """Each source's cotangent, in its dtype, and the queries' and bias's, from a row's coefficients: its
+    mixed cotangent's coefficient a source (`coefficient`, a rectified read's scores and inverse roots), its
+    dot's cotangent (`dot_bar`) and its square sum's over the root (`rooted`)."""
+    n, anchored, rectified = read.n, read.kind == "anchored", read.kind == "rectified"
+    row = jnp.concatenate([coefficient, dot_bar, rooted], axis=-1)
+    span = coefficient.shape[1]
+    held = (weights, row, *(() if starts is None else (starts,)))
+    tables = (queries, *((bias,) if anchored or rectified else ()))
+    stream = len(rests) > 1
+
+    def body(parts_read, scalars, table_tiles):
+        values = _flat(parts_read[:len(sources)])
+        out_bar = parts_read[len(sources)][0]
+        stream_bar = parts_read[len(sources) + 1][0] if stream else None
+        weights_row, per_row = scalars[0], scalars[1]
+        omega = scalars[2] if starts is not None else None
+        query = _query(weights_row, table_tiles[0])
+        bars, query_bar, bias_contributions = [], 0.0, []
+        for s, v in enumerate(values):
+            coefficient_s, dot_s, rooted_s = per_row[s], per_row[span + s], per_row[span + n + s]
+            if anchored:
+                beta = _beta(read, weights_row, table_tiles[1], s)
+                term = (coefficient_s * (omega[s] + beta) - omega[s]) * out_bar
+                bias_contributions.append(coefficient_s * v * out_bar)
+            elif rectified:
+                pre = coefficient_s + table_tiles[1][s]
+                scale = per_row[n + s] if read.normalize_values else 1.0
+                term = jnp.maximum(pre, 0.0) * scale * out_bar
+                bias_contributions.append(jnp.where(pre > 0, v * scale * out_bar, 0.0))
+            else:
+                term = coefficient_s * out_bar
+            if stream_bar is not None:
+                term = term + omega[s] * stream_bar
+            bars.append(term + dot_s * query + rooted_s * v)
+            query_bar = query_bar + dot_s * v
+        contributions = [tuple(weights_row[i] * query_bar for i in range(read.r))]
+        if anchored:
+            contributions.append(tuple(weights_row[i] * bias_contributions[s]
+                                       for i in range(read.r) for s in range(n)))
+        elif rectified:
+            contributions.append(tuple(bias_contributions))
+        outs = (tuple(bars),) if read.stacked else tuple((bar,) for bar in bars)
+        return outs, (), tuple(contributions)
+
+    parts = (n,) if read.stacked else (1,) * n
+    dtypes = ((n, sources[0].dtype),) if read.stacked else tuple((1, source.dtype) for source in sources)
+    accumulated = (read.r, *((read.r * n,) if anchored else (n,) if rectified else ()))
+    walk = rows.Walk(rowed=(*parts, *(1 for _ in rests)),
+                     scalars=(read.r, row.shape[1], *(() if starts is None else (n,))),
+                     tables=tuple(t.shape[0] for t in tables), outputs=dtypes, sums=0,
+                     accumulated=accumulated)
+    results = rows.column_walk((*sources, *rests), held, tables, body, walk, width=read.width,
+                               name=f"mixed_{read.kind}_reverse", interpret=read.interpret)
+    source_bars = tuple(results[:len(dtypes)])
+    partials = results[len(dtypes) + 1:]
+    queries_bar = jnp.sum(partials[0], axis=0)
+    bias_bar = jnp.sum(partials[1], axis=0) if len(partials) > 1 else None
+    return source_bars, queries_bar, bias_bar
+
+
+_walked.defvjp(_walked_fwd, _walked_bwd, symbolic_zeros=True)

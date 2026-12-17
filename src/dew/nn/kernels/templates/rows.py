@@ -1143,3 +1143,156 @@ class _Reduction:
         values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
         if initial is not None:
             self.write(extra, index, 0, values if self.direct else values.sum(axis=0))
+
+
+@dataclasses.dataclass(frozen=True)
+class Walk:
+    """What a column walk's body reads and gives (`column_walk`): its `rowed` operands' parts, a row's tiles
+    each (`[R, parts * width]`, its parts side by side); its `scalars`' values, a row's own (`[R_a, k]`,
+    each of its rows serving `R // R_a` rows in turn); its `tables`' rows, each a column tile the program
+    reads once (`[t, width]`); its outputs' parts (`outputs`, `[R, parts * width]` in their dtypes); its
+    `sums`, each a value a row a column tile summed from the body's summands; and its `accumulated` tables'
+    rows (`[t, width]` each), each the program's sum over its rows of the body's contributions."""
+
+    rowed: tuple[int, ...]
+    scalars: tuple[int, ...]
+    tables: tuple[int, ...]
+    outputs: tuple[tuple[int, Any], ...]
+    sums: int
+    accumulated: tuple[int, ...]
+
+    @property
+    def live(self) -> int:
+        """The tiles a row's step holds at once, each a column tile of fp32: its rowed parts, its tables'
+        rows, its accumulators' rows and its outputs' parts, and the body's two of its own."""
+        return (sum(self.rowed) + sum(self.tables) + sum(self.accumulated)
+                + sum(parts for parts, _ in self.outputs) + 2)
+
+
+def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, walk: Walk, *, width: int,
+                name: str, interpret, mosaic: bool = True):
+    """A row pass whose programs each own one column tile of a row's `width` and walk their share of the
+    rows (every `G`-th row from their own), so a table's column tile (a row of `tables`) is read once a
+    program and an accumulated table's tile summed in its registers across every row it walks.
+
+    `body(rows, scalars, tables)` takes a row's tiles (a tuple of its parts' tiles an operand), its scalars'
+    values (a tuple of `k` values an operand, each spread along the tile) and the tables' tiles (a tuple of
+    a tile a row an operand), and gives its outputs' tiles (a tuple of its parts' tiles an output), its
+    `walk.sums` summands (tiles, each summed along the program's columns to a value a row) and each
+    accumulated table's contributions (a tuple of a tile a row), all in fp32. On Mosaic GPU's warpgroups
+    a step is a row, a tile `[columns]` and a value a scalar; on the masked launch, a block of rows,
+    `[rows, columns]` and `[rows, 1]`.
+
+    Returns the outputs, the row sums `[R, tiles, sums]` (fp32, a column tile's each: the caller sums them
+    along their tiles) and each accumulated table's partials `[G, t, width]` (fp32, a program's each)."""
+    reference = rowed[0]
+    size = reference.shape[0]
+    target = _target()
+    capacity = _capacity(target, walk.live)
+    columns = max(scan.THREADS, min(pl.next_power_of_2(width), capacity))
+    tiles = pl.cdiv(width, columns)
+    wanted = max(1, (target.multiprocessors or 1) * 4 // tiles)
+    direct = warpgroups(target, mosaic) and width % columns == 0 and size > 0
+    height = 1 if direct else max(1, min(32, capacity // columns))
+    blocks = pl.cdiv(size, height)
+    programs = min(wanted, blocks)
+    if direct:
+        # Every program walks as many rows: the rows' count a multiple of the programs'.
+        while size % programs:
+            programs -= 1
+    trips = pl.cdiv(blocks, programs)
+    m = outputs.axis(reference, 0)
+    out_type = (*(outputs.output(dtype, m, outputs.axis(reference, 1).sized(parts * width))
+                  for parts, dtype in walk.outputs),
+                outputs.output(jnp.float32, m, tiles, walk.sums),
+                *(outputs.output(jnp.float32, programs, rows, width) for rows in walk.accumulated))
+    pers = tuple(size // array.shape[0] for array in scalars)
+
+    def entry(*refs):
+        given = len(rowed) + len(scalars) + len(tables)
+        sources, held, read = (refs[:len(rowed)], refs[len(rowed):len(rowed) + len(scalars)],
+                               refs[len(rowed) + len(scalars):given])
+        written = refs[given:given + len(walk.outputs)]
+        sums_ref, accumulators = refs[given + len(walk.outputs)], refs[given + len(walk.outputs) + 1:]
+        program = lax.axis_index("rows") if direct else pl.program_id(0)
+        tile = lax.axis_index("columns") if direct else pl.program_id(1)
+        start = tile * columns
+        cols = start + jnp.arange(columns)
+        inside = cols < width
+
+        def load_row(ref, row, column):
+            if direct:
+                return gpu.load(ref.at[row, pl.ds(column, columns)], layout=scan.blocked(columns),
+                                optimized=False).astype(jnp.float32)
+            place = row[:, None], (column - start + cols)[None, :]
+            return triton.load(ref.at[place], mask=(row < size)[:, None] & inside[None, :],
+                               other=0).astype(jnp.float32)
+
+        def load_table(ref, t):
+            if direct:
+                return gpu.load(ref.at[t, pl.ds(start, columns)], layout=scan.blocked(columns),
+                                optimized=False).astype(jnp.float32)
+            return triton.load(ref.at[t, cols], mask=inside, other=0).astype(jnp.float32)[None, :]
+
+        def load_scalar(ref, per, row, k):
+            if direct:
+                return ref[row // per, k].astype(jnp.float32)
+            return triton.load(ref.at[row // per, k], mask=row < size, other=0).astype(jnp.float32)[:, None]
+
+        table_tiles = tuple(tuple(load_table(ref, t) for t in range(rows))
+                            for ref, rows in zip(read, walk.tables, strict=True))
+
+        def step(i, accumulated):
+            block = i * programs + program
+            row = block if direct else block * height + jnp.arange(height)
+            parts_read = tuple(tuple(load_row(ref, row, part * width + start) for part in range(parts))
+                               for ref, parts in zip(sources, walk.rowed, strict=True))
+            values = tuple(tuple(load_scalar(ref, per, row, k) for k in range(count))
+                           for ref, per, count in zip(held, pers, walk.scalars, strict=True))
+            outs, summands, contributions = body(parts_read, values, table_tiles)
+            for ref, (parts, _), tiles_out in zip(written, walk.outputs, outs, strict=True):
+                for part, value in zip(range(parts), tiles_out, strict=True):
+                    if direct:
+                        gpu.store(ref.at[row, pl.ds(part * width + start, columns)], value.astype(ref.dtype),
+                                  optimized=False)
+                    else:
+                        place = row[:, None], (part * width + cols)[None, :]
+                        triton.store(ref.at[place], value.astype(ref.dtype),
+                                     mask=(row < size)[:, None] & inside[None, :])
+            for k, summand in enumerate(summands):
+                if direct:
+                    sums_ref[row, tile, k] = jnp.sum(summand)
+                else:
+                    total = jnp.sum(jnp.where(inside[None, :], summand, 0), axis=1)
+                    triton.store(sums_ref.at[row, tile, k], total, mask=row < size)
+            flat = [each for group in contributions for each in group]
+            if direct:
+                return tuple(a + c for a, c in zip(accumulated, flat, strict=True))
+            within = (row < size)[:, None]
+            return tuple(a + jnp.sum(jnp.where(within, c, 0), axis=0)
+                         for a, c in zip(accumulated, flat, strict=True))
+
+        zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
+                else jnp.zeros((columns,), jnp.float32))
+        initial = tuple(zero for rows in walk.accumulated for _ in range(rows))
+        if direct:
+            final = lax.fori_loop(0, trips, step, initial)
+        else:
+            def guarded(i, accumulated):
+                return lax.cond(i * programs + program < blocks, lambda: step(i, accumulated),
+                                lambda: accumulated)
+            final = lax.fori_loop(0, trips, guarded, initial)
+        flat_refs = [(ref, t) for ref, rows in zip(accumulators, walk.accumulated, strict=True)
+                     for t in range(rows)]
+        for (ref, t), value in zip(flat_refs, final, strict=True):
+            if direct:
+                gpu.store(ref.at[program, t, pl.ds(start, columns)], value, optimized=False)
+            else:
+                triton.store(ref.at[program, t, cols], value, mask=inside)
+
+    operands = (*rowed, *scalars, *tables)
+    grid = (programs, tiles)
+    if direct:
+        return _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns, vectors=walk.live,
+                          interpret=interpret)
+    return _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(), interpret=interpret)
