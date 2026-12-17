@@ -218,8 +218,8 @@ fn any_below(limbs: &[u64; SUM_LIMBS], at: usize) -> bool {
 /// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
 /// counts the summands and `limbs[1..]` keep their bits in order, so a harness reads the summands
 /// an accumulator was fed without the model checker reasoning about the sum; and a finish that
-/// returns any value of any class, noting which accumulator it finished and the value, so a
-/// harness checks how the value reaches its output.
+/// returns the value a harness chose for it (any value of any class), noting which accumulator it
+/// finished, so a harness checks how the value reaches its output.
 #[cfg(kani)]
 impl ExactSum {
     pub fn kani_record(&mut self, x: f64) {
@@ -233,14 +233,17 @@ impl ExactSum {
         self.limbs[i]
     }
 
-    pub fn kani_finish_any(&self) -> f64 {
+    /// Sets the value finish `n` returns.
+    pub fn kani_will_finish(n: usize, value: f64) {
+        kani_finishes::BITS[n].store(value.to_bits(), core::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn kani_finish_noted(&self) -> f64 {
         use core::sync::atomic::Ordering::Relaxed;
-        let v: f64 = kani::any();
         let n = kani_finishes::COUNT.fetch_add(1, Relaxed);
         assert!(n < kani_finishes::NOTED);
         kani_finishes::FROM[n].store(self as *const Self as usize, Relaxed);
-        kani_finishes::BITS[n].store(v.to_bits(), Relaxed);
-        v
+        f64::from_bits(kani_finishes::BITS[n].load(Relaxed))
     }
 
     /// How many finishes there were.
@@ -248,7 +251,7 @@ impl ExactSum {
         kani_finishes::COUNT.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Finish `n`'s accumulator address and value.
+    /// Finish `n`'s accumulator address and the value it returned.
     pub fn kani_finished(n: usize) -> (usize, f64) {
         use core::sync::atomic::Ordering::Relaxed;
         (
@@ -258,7 +261,8 @@ impl ExactSum {
     }
 }
 
-/// What `kani_finish_any` noted, of the harnesses' at most `NOTED` finishes.
+/// The values `kani_finish_noted` returns and the accumulators it finished, of the harnesses' at most
+/// `NOTED` finishes.
 #[cfg(kani)]
 mod kani_finishes {
     use core::sync::atomic::{AtomicU64, AtomicUsize};

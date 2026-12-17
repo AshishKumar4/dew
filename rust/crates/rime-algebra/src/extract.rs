@@ -2584,7 +2584,7 @@ mod kani_proofs {
     /// as `Level::valued` composes it.
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
-    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_any)]
+    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_noted)]
     #[kani::unwind(35)]
     fn kani_flat_graph_costs_price_vals_feeds_raw_values() {
         let raw: [f64; 6] = kani::any();
@@ -2602,6 +2602,8 @@ mod kani_proofs {
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
         scratch.summed_acc[0].add(1.5);
+        let value: f64 = kani::any();
+        ExactSum::kani_will_finish(0, value);
 
         let k: usize = kani::any();
         let n0: usize = kani::any();
@@ -2622,18 +2624,19 @@ mod kani_proofs {
             i += 1;
         }
         assert!(ExactSum::kani_finishes() == 1);
-        let (finished, value) = ExactSum::kani_finished(0);
-        assert!(finished == acc as *const ExactSum as usize);
+        assert!(ExactSum::kani_finished(0).0 == acc as *const ExactSum as usize);
         assert!(agrees(out[0], valued_oracle(&[value], 0.0)));
     }
 
     /// `FlatGraphCosts::price_vals_into` composes a level as `Level::valued` does — the largest of
     /// zero, the chosen nodes' peaks and its finished summed piece (a NaN among them winning), plus
     /// its finished added sum — for any peaks and any finishes of any class, every chosen sequence
-    /// of length `1..=3` over three nodes, against an oracle written apart from its loop.
+    /// of length `1..=3` over three nodes, against an oracle written apart from its loop. The one
+    /// pair left out is a `+inf` candidate and a `-inf` added sum: the level is then their IEEE
+    /// sum, a NaN made by addition, which Kani's NaN check stops.
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
-    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_any)]
+    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_noted)]
     #[kani::unwind(35)]
     fn kani_flat_graph_costs_price_vals_composes_levels() {
         let peak: [f64; 3] = kani::any();
@@ -2653,21 +2656,20 @@ mod kani_proofs {
         let seq: [usize; 3] = kani::any();
         kani::assume(k >= 1 && k <= 3);
         kani::assume(seq[0] < 3 && seq[1] < 3 && seq[2] < 3);
+        let (piece, sum): (f64, f64) = kani::any();
+        ExactSum::kani_will_finish(0, piece);
+        ExactSum::kani_will_finish(1, sum);
+        let infinite = |v: f64| v == f64::INFINITY;
+        let peaked = infinite(peak[seq[0]])
+            || (k > 1 && infinite(peak[seq[1]]))
+            || (k > 2 && infinite(peak[seq[2]]));
+        kani::assume(!(sum == f64::NEG_INFINITY && (infinite(piece) || peaked)));
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
 
         assert!(ExactSum::kani_finishes() == 2);
-        let summed_at = &scratch.summed_acc[0] as *const ExactSum as usize;
-        let added_at = &scratch.added_acc[0] as *const ExactSum as usize;
-        let (first, v0) = ExactSum::kani_finished(0);
-        let (second, v1) = ExactSum::kani_finished(1);
-        let (piece, sum) = if first == summed_at {
-            assert!(second == added_at);
-            (v0, v1)
-        } else {
-            assert!(first == added_at && second == summed_at);
-            (v1, v0)
-        };
+        assert!(ExactSum::kani_finished(0).0 == &scratch.summed_acc[0] as *const ExactSum as usize);
+        assert!(ExactSum::kani_finished(1).0 == &scratch.added_acc[0] as *const ExactSum as usize);
         let mut cands = [piece; 4];
         let mut i = 0usize;
         while i < k {
