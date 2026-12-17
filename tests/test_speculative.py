@@ -582,10 +582,10 @@ def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_w
     it walks a token at a time at that count (`generate`'s `loop_passes`, a server's request's), at zero
     temperature its shortened target's walk; a fewer count is refused as it is asked (row 17499: every count
     fewer than the loop's was refused as skipping the visits the drafter reads). A cached forward at traced
-    counts checked no fewer than the floor (`CheckedPasses`) records each row's drafter context as one at
-    that row's count does; one program traced so refuses a raw count, or one checked at a lower floor, where a
-    row's could skip a tapped visit (its review: a row below the floor recorded a skipped pass's visit as
-    its own, a raw count trusted as checked)."""
+    counts checked no fewer than the floor (`CheckedPasses`) records each row's drafter context as one of
+    every row at that row's count does; one program traced so refuses a raw count, or one checked at a
+    lower floor, where a row's could skip a tapped visit (its review: a row below the floor recorded a
+    skipped pass's visit as its own, a raw count trusted as checked)."""
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
     from dew.nn.backbones.decoder_stack import Loop
@@ -609,8 +609,9 @@ def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_w
     mixed, traced = jnp.asarray([fewest, 3], jnp.int32), jax.jit(recorded)
     held = np.asarray(traced(CheckedPasses(mixed, fewest)))
     for row, count in enumerate((fewest, 3)):
-        np.testing.assert_allclose(held[row], np.asarray(recorded(count))[row], rtol=1e-5, atol=1e-5,
-                                   err_msg=str(count))
+        # The row's context as the one program records it for rows all at its count, bit for bit.
+        alone = np.asarray(traced(CheckedPasses(jnp.full((2,), count, jnp.int32), fewest)))
+        np.testing.assert_array_equal(held[row], alone[row], err_msg=str(count))
     if fewest > 1:
         with pytest.raises(ValueError):
             recorded(fewest - 1)
