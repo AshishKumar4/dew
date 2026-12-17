@@ -1183,8 +1183,9 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     a step is a row, a tile `[columns]` and a value a scalar; on the masked launch, a block of rows,
     `[rows, columns]` and `[rows, 1]`.
 
-    Returns the outputs, the row sums `[R, tiles, sums]` (fp32, a column tile's each: the caller sums them
-    along their tiles) and each accumulated table's partials `[G, t, width]` (fp32, a program's each)."""
+    Returns the outputs (a tuple), the row sums `[R, tiles, sums]` (fp32, a column tile's each: the caller
+    sums them along their tiles; None where it sums none) and each accumulated table's partials
+    `[G, t, width]` (fp32, a program's each; a tuple)."""
     reference = rowed[0]
     size = reference.shape[0]
     target = _target()
@@ -1204,7 +1205,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     m = outputs.axis(reference, 0)
     out_type = (*(outputs.output(dtype, m, outputs.axis(reference, 1).sized(parts * width))
                   for parts, dtype in walk.outputs),
-                outputs.output(jnp.float32, m, tiles, walk.sums),
+                *((outputs.output(jnp.float32, m, tiles, walk.sums),) if walk.sums else ()),
                 *(outputs.output(jnp.float32, programs, rows, width) for rows in walk.accumulated))
     pers = tuple(size // array.shape[0] for array in scalars)
 
@@ -1213,7 +1214,9 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         sources, held, read = (refs[:len(rowed)], refs[len(rowed):len(rowed) + len(scalars)],
                                refs[len(rowed) + len(scalars):given])
         written = refs[given:given + len(walk.outputs)]
-        sums_ref, accumulators = refs[given + len(walk.outputs)], refs[given + len(walk.outputs) + 1:]
+        summing = given + len(walk.outputs)
+        sums_ref = refs[summing] if walk.sums else None
+        accumulators = refs[summing + bool(walk.sums):]
         program = lax.axis_index("rows") if direct else pl.program_id(0)
         tile = lax.axis_index("columns") if direct else pl.program_id(1)
         start = tile * columns
@@ -1293,6 +1296,11 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     operands = (*rowed, *scalars, *tables)
     grid = (programs, tiles)
     if direct:
-        return _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns, vectors=walk.live,
+        results = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
+                             vectors=walk.live, interpret=interpret)
+    else:
+        results = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
                           interpret=interpret)
-    return _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(), interpret=interpret)
+    made = len(walk.outputs)
+    return (tuple(results[:made]), results[made] if walk.sums else None,
+            tuple(results[made + bool(walk.sums):]))

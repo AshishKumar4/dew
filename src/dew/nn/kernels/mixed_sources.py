@@ -242,8 +242,8 @@ def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tabl
 
     walk = rows.Walk(rowed=(*parts, *(1 for _ in rest)), scalars=(read.r, *(h.shape[1] for h in held)),
                      tables=(read.r, *(t.shape[0] for t in tables)), outputs=(), sums=count, accumulated=())
-    (sums,) = rows.column_walk((*sources, *rest), (weights, *held), (queries, *tables), body, walk,
-                               width=read.width, name=f"mixed_{read.kind}_sums", interpret=read.interpret)
+    _, sums, _ = rows.column_walk((*sources, *rest), (weights, *held), (queries, *tables), body, walk,
+                                  width=read.width, name=f"mixed_{read.kind}_sums", interpret=read.interpret)
     return jnp.sum(sums, axis=1)
 
 
@@ -289,9 +289,9 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
     outputs = ((1, jnp.float32),) * (2 if read.stream else 1)
     walk = rows.Walk(rowed=parts, scalars=(read.r, row.shape[1], *(() if starts is None else (read.n,))),
                      tables=tuple(t.shape[0] for t in tables), outputs=outputs, sums=0, accumulated=())
-    *mixed, _ = rows.column_walk(sources, held, tables, body, walk, width=read.width,
-                                 name=f"mixed_{read.kind}", interpret=read.interpret)
-    return tuple(mixed)
+    mixed, _, _ = rows.column_walk(sources, held, tables, body, walk, width=read.width,
+                                   name=f"mixed_{read.kind}", interpret=read.interpret)
+    return mixed
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
@@ -447,10 +447,9 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
                      scalars=(read.r, row.shape[1], *(() if starts is None else (n,))),
                      tables=tuple(t.shape[0] for t in tables), outputs=dtypes, sums=0,
                      accumulated=accumulated)
-    results = rows.column_walk((*sources, *rests), held, tables, body, walk, width=read.width,
-                               name=f"mixed_{read.kind}_reverse", interpret=read.interpret)
-    source_bars = tuple(results[:len(dtypes)])
-    partials = results[len(dtypes) + 1:]
+    source_bars, _, partials = rows.column_walk((*sources, *rests), held, tables, body, walk,
+                                                width=read.width, name=f"mixed_{read.kind}_reverse",
+                                                interpret=read.interpret)
     queries_bar = jnp.sum(partials[0], axis=0)
     bias_bar = jnp.sum(partials[1], axis=0) if len(partials) > 1 else None
     return source_bars, queries_bar, bias_bar
