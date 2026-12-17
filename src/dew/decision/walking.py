@@ -145,7 +145,7 @@ def _publishing():
     except CommunicatorRoom as room:
         error, capacity = room, True
     except jax.errors.JaxRuntimeError as rejected:
-        error, capacity = rejected, refused_for_memory(rejected.error_code_string, str(rejected))
+        error, capacity = rejected, refused_for_memory(rejected.error_code_string, rejected.payloads)
     except BaseException as failure:
         error = failure
 

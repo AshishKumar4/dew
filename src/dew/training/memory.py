@@ -263,43 +263,28 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
         return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
     except jax.errors.JaxRuntimeError as error:
-        if not refused_for_memory(error.error_code_string, str(error)):
+        if not refused_for_memory(error.error_code_string, error.payloads):
             raise
         _log.info("XLA refused the step for memory: %s", error)
         refusals.append(error)
         return None
 
 
-AUTOTUNED_FAILURES = re.compile(r"^Failures \((\d+)\):$", re.MULTILINE)
-"""The head of a GPU GEMM autotuner's list of what failed (XLA's `PickBestConfig`, config_selector.cc): every
-config's failure (`ConfigRunner::Failure::ToString`, config_runner.cc: `EXECUTION FAILED`, `COMPILATION
-FAILED`, `REDZONE CHECK FAILED` or `WRONG RESULTS`, then its status) and every excluded backend's line, one
-a line, as many as the head counts."""
-
-EXECUTED_OUT_OF_MEMORY = re.compile(r"^EXECUTION FAILED: RESOURCE_EXHAUSTED: ", re.MULTILINE)
-
-UNSERIALIZED = "Failed to serialize message"
-"""What protobuf's serializer says where a message passes its 2 GiB ceiling, an executable's proto among them
-(`GpuExecutableProto`), which XLA raises as RESOURCE_EXHAUSTED: a program too large to serialize, which holds
-no less device memory at a rung that holds less."""
-
-
-def refused_for_memory(code: str, message: str) -> bool:
-    """Whether XLA refused a program it compiled for memory, by its error's status `code` and `message`:
-    RESOURCE_EXHAUSTED but a message too large to serialize (`UNSERIALIZED`), or on a GPU its GEMM autotuner
-    finding no config it could profile (NOT_FOUND) where each of the failures it lists (`AUTOTUNED_FAILURES`)
-    is a config's execution out of device memory. One that failed to compile, failed its redzone check or gave
-    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. A GPU
-    left a fraction of its memory for a decoder's step refuses it so at the whole head's GEMM, every config
-    short of room: the step at a rung that holds less compiles. What a compile's audits raise once XLA has
-    compiled the program (`compiling.compiled`'s) is theirs, never a refusal (row 16010)."""
-    if code == 'RESOURCE_EXHAUSTED':
-        return UNSERIALIZED not in message
-    failures = AUTOTUNED_FAILURES.search(message)
-    if code != 'NOT_FOUND' or failures is None:
-        return False
-    count = int(failures.group(1))
-    return count > 0 and len(EXECUTED_OUT_OF_MEMORY.findall(message, failures.end())) == count
+def refused_for_memory(code: str, payloads: Mapping[str, bytes]) -> bool:
+    """Whether XLA refused a program it compiled for memory, by its error's status `code` and the causes it
+    states beside its message (`payloads`, `JaxRuntimeError.payloads`): RESOURCE_EXHAUSTED, but for a kernel
+    asking more of a block than its GPU holds (its `KernelResourceExceeded` payload), which no rung holding
+    less memory changes; or on a GPU its GEMM autotuner finding no config it could profile (NOT_FOUND) where
+    every config it tried ran out of device memory as it ran (`compiling.autotuned_out_of_memory`). Any
+    other failure is no memory refusal, and the error is raised. A GPU left a fraction of its memory for a
+    decoder's step refuses it so at the whole head's GEMM, every config short of room: the step at a rung
+    that holds less compiles. XLA:TPU's refusal of a program past its HBM states no cause but its status,
+    and XLA writes an executable or a module past protobuf's 2 GiB in records, raising nothing. What a
+    compile's audits raise once XLA has compiled the program is theirs, never a refusal (row 16010:
+    `report.Uninspected`)."""
+    if code == "RESOURCE_EXHAUSTED":
+        return compiling.KERNEL_RESOURCE_EXCEEDED not in payloads
+    return code == "NOT_FOUND" and compiling.autotuned_out_of_memory(payloads)
 
 
 def split_share(params: Variables) -> float:
