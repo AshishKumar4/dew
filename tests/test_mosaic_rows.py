@@ -283,7 +283,7 @@ def _totaled_and_summed(x):
         return (value + total[:, None], None), total, (value,)
 
     y, _, summed, stats = rows.reduce_rows((x,), terms, finish, name="total", interpret=False,
-                                           dtypes=(x.dtype, None), along=1)
+                                           dtypes=(x.dtype, None), along=(rows.Along(),))
     return y, summed, stats
 
 
