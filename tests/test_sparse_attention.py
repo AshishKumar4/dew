@@ -435,26 +435,54 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
 
 
 @COMPILES_ON_CPU
-def test_a_single_querys_indexer_scores_read_no_padded_rows():
+def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
-    the Triton launch read 64 query rows a head, 63 of them masked): its launch's products take 16 rows, an
-    mma.sync tile's, on an A100 and a B200 alike."""
-    from jax.core import ShapedArray
+    the Triton launch took 64 query rows a head, 63 of them masked), compiled for an A100 and a B200: its
+    launch holds and stages what the launch of 16 queries does (an mma.sync tile's rows: the same registers
+    and shared bytes), none past the launch of 64 queries; its scores on par with the written ones
+    (`test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted`, one query)."""
+    import kernel_compile
+
+    from dew.nn.kernels.templates import assembled, compiling
+    from dew.nn.sparse_selection import summed_agreements
+
+    def launched(target: str, queries: int) -> tuple[int, int | None]:
+        args = (jax.ShapeDtypeStruct((2, queries, 8, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16))
+        lowered = kernel_compile.lowered_for(lambda query, keys: summed_agreements(query, keys, 128 ** -0.5),
+                                             args, target)
+        (binary,) = [binary for binary in assembled.binaries(compiling.xla_compiled(lowered, None))
+                     if "indexer_scores" in binary.kernel]
+        return binary.registers, binary.shared
+
+    for target in ("sm80", "sm100"):
+        one, tile, whole = (launched(target, queries) for queries in (1, 16, 64))
+        assert one == tile != whole, (target, one, tile, whole)
+        assert one[0] <= whole[0] and (one[1] or 0) <= (whole[1] or 0), (target, one, whole)
+
+
+def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
+    """A language-model objective's draw of a bf16 QSA decoder's variables (its `init` under
+    `generation.drawing`, as a trainer draws them), its 32 tokens past its two kept windows of two, so its
+    selection is read as its keys' bits (the indexer's scores, `summed_agreements`, and their packing,
+    `selected_bits`), for an assumed H100: its program holds no Pallas call, each selector taking XLA's
+    program in a draw (`INDEXER_SCORES`, `SELECTED_BITS`), where both staged Pallas Triton's launches at a
+    batch no step runs."""
+    from test_causal_transformer import tiny as decoder
 
     from dew.nn import programs
     from dew.nn.kernels import generation
-    from dew.nn.sparse_selection import summed_agreements
+    from dew.objectives.lm import LMObjective
+    from dew.registry import mixers
 
-    args = (jax.ShapeDtypeStruct((2, 1, 8, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16))
-    scored = jax.jit(lambda query, keys: summed_agreements(query, keys, 128 ** -0.5))
-    for target in ("sm80", "sm100"):
-        with generation.assumed(target):
-            traced = jax.make_jaxpr(scored)(*args)
-        rows = {inner.invars[0].aval.shape[0] for eq in programs.equations(traced.jaxpr)
-                if eq.primitive.name == "pallas_call" for inner in programs.equations(eq.params["jaxpr"])
-                if inner.primitive is jax.lax.dot_general_p and isinstance(inner.invars[0].aval, ShapedArray)}
-        assert rows == {16}, (target, rows)
+    mixer = mixers.build("qsa_attention", indexer_n_heads=2, indexer_head_dim=16, indexer_budget=4,
+                         indexer_compress_ratio=2)
+    objective = LMObjective(decoder(mixer=mixer, max_seq_len=32, dtype="bfloat16"), 32)
+    with generation.assumed("sm90"), generation.drawing():
+        traced = jax.make_jaxpr(objective.init)(jax.random.key(0))
+    launches = [str(eq.params.get("name_and_src_info")) for eq in programs.equations(traced.jaxpr)
+                if eq.primitive.name == "pallas_call"]
+    assert not launches, launches
 
 
 @COMPILES_ON_CPU

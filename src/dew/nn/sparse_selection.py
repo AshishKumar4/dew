@@ -53,16 +53,52 @@ def index_agreements(query, keys, precision=None):
     return float32_einsum(shared, query.astype(wide), keys.astype(wide), precision=precision)
 
 
+@dataclasses.dataclass(frozen=True)
+class LaunchCase:
+    """A selection's launch as its selector reads it (`INDEXER_SCORES`, `SELECTED_BITS`): whether the
+    operands it reads are of the widths it takes (`narrow`: 16-bit queries and keys, the indexer's) and
+    whether there is anything to launch over (`entries`: a selection of no entries packs nothing)."""
+
+    narrow: bool = True
+    entries: bool = True
+
+
+_TRITON_LAUNCH: tuple[Requirement[LaunchCase], ...] = (
+    Requirement('capability', lambda case: generation.triton_runs(),
+                "the launch needs a Pallas Triton lowering: a GPU of sm80 or later", row=INHERENT),
+    Requirement('entries', lambda case: case.entries, "a selection of no entries: nothing to launch over",
+                row=INHERENT, kind='handoff'),
+)
+"""What a selection's Pallas Triton launch needs: a GPU whose Triton lowering runs, and some entries."""
+
+INDEXER_SCORES: Op[LaunchCase] = Op(Choice.INDEXER_SCORES, (
+    Kernel('triton', (*_TRITON_LAUNCH, Requirement(
+        'dtypes', lambda case: case.narrow, "the launch reads 16-bit queries and keys; others' agreements "
+        "are summed in XLA's program (`index_agreements`, `index_scores`)", row=INHERENT, kind='handoff'))),
+    Kernel('xla', (), generic=True)))
+"""The summed agreements' selector (`summed_agreements`): Pallas Triton's launch (`indexer_scores`) of 16-bit
+operands on a GPU, its heads' agreements never in memory; else, and in a model's draw of its variables
+(`generation.drawing`, `selection.select`), XLA's program of them."""
+
+SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (Kernel('triton', _TRITON_LAUNCH),
+                                                          Kernel('xla', (), generic=True)))
+"""The selected keys' packing's selector (`selected_bits`): Pallas Triton's launch (`packed_bits`) on a GPU;
+else, and in a model's draw of its variables (`generation.drawing`, `selection.select`), XLA's, each row by
+its own."""
+
+
 def summed_agreements(query, keys, scale: float) -> jax.Array | None:
     """`sum_h relu(q_h . k) * scale` `[B, S, T]` of `query` `[B, S, H, D]` against the keys every query
-    shares, `keys` `[B, T, D]`, in a launch of its own (`indexer_scores`) where a GPU's Pallas Triton runs and
-    both are 16-bit, its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
-    automatic axes are active (`sharding.rows_on_mesh`), the keys whole on each. None elsewhere, the
-    agreements `index_agreements`' to sum. A score no derivative reads (a selection's, its mask integers):
-    its operands' tangents stop before the launch, which has no rule for them."""
+    shares, `keys` `[B, T, D]`, in a launch of its own (`indexer_scores`) where its selector takes it
+    (`INDEXER_SCORES`: a GPU's Pallas Triton, both 16-bit), its heads' agreements never in memory: on each
+    shard of the queries' rows where a mesh's automatic axes are active (`sharding.rows_on_mesh`), the keys
+    whole on each. None elsewhere, the agreements `index_agreements`' to sum. A score no derivative reads (a
+    selection's, its mask integers): its operands' tangents stop before the launch, which has no rule for
+    them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
-    if not (generation.triton_runs() and all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))):
+    narrow = all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))
+    if select(INDEXER_SCORES, LaunchCase(narrow=narrow)).kernel != 'triton':
         return None
     operands = (jax.lax.stop_gradient(query), jax.lax.stop_gradient(keys))
 
@@ -364,10 +400,11 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     trip).
     `documents`, the queries' and keys' ids `([B, Q], [B, K])` where given, the call's own documents and
     validity (`KeyBits.documented`): a key's bit set for the queries of its id alone, a key of id 0 none's.
-    On a GPU whose Pallas Triton runs, a launch of its own on each shard of the selection's rows, the one map
-    over them (`_packed_on_shards`); elsewhere XLA's, each row by its own (`row_shards`). No gradient."""
+    Where its selector takes it (`SELECTED_BITS`: a GPU's Pallas Triton), a launch of its own on each shard of
+    the selection's rows, the one map over them (`_packed_on_shards`); elsewhere XLA's, each row by its own
+    (`row_shards`). No gradient."""
     documented = documents is not None
-    if chosen.shape[-1] and generation.triton_runs():
+    if select(SELECTED_BITS, LaunchCase(entries=bool(chosen.shape[-1]))).kernel == 'triton':
         return KeyBits(jax.lax.stop_gradient(_packed_on_shards(chosen, groups, own, documents)),
                        documented=documented)
     held = (chosen, groups) if own is None else (chosen, groups, own)
