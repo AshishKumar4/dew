@@ -812,9 +812,6 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         return _piece(model, x, piece, driven, inputs)
     if refining is not None:
         _refuse_refining(model, decode=decode, driven=driven)
-    if loop is not None and not loop.walk.latest and passes is not None:
-        raise ValueError(f"the {loop.sampler!r} sampler walks every evaluation its steps plan "
-                         "(`pass_rules.evaluation_plan`), which a count given per call would cut short")
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
@@ -993,7 +990,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
     if known:  # Its first passes run as every pass does (`_Passes.fixed`, `sampled`), no scan of them all.
         return
-    if residual_reads(loop) is not None and not loop.walk.latest and type(passes) is not int:
+    if not loop.walk.latest and type(passes) is not int:
         raise ValueError(f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
                          "evaluations, a count it knows as it traces (`_Passes.sampled`)")
     if captures_any_method(model):
