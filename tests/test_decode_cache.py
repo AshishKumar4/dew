@@ -279,8 +279,8 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
     for shared in (False, True):
         loop = Loop(3, layers=(0, 2), step_norm=False, shared_cache=shared)
-        model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
-                                  loop=loop)
+        model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3},
+                                  dtype="float32", loop=loop)
         params = jax.jit(model.init)(jax.random.key(0), prompts)
         for asked in (0, 4, 2.0, jnp.float32(2.0), [1, 0], [1.5, 2]):
             with pytest.raises(ValueError):
