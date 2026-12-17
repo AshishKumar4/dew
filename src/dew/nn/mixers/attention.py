@@ -1975,9 +1975,6 @@ class QSAAttentionMixer(AttentionMixer):
     indexer_budget: int = 2048
     indexer_compress_ratio: int = 4
 
-    # Its indexer picks a query's keys over the whole cache, its documents unread.
-    packed_cache = False
-
     def build(self, ctx: MixerContext) -> Callable[..., nn.Module]:
         own = {field.name for field in dataclasses.fields(QSA)}
         kind = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)

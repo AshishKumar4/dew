@@ -15,14 +15,17 @@ PACKED_VOCAB = 29
 
 
 @attending("xla")
-@pytest.mark.parametrize("kind", ["full", "window"])
+@pytest.mark.parametrize("kind", ["full", "window", "qsa"])
 def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
     """A causal decoder prefilled with a packed prompt, documents A then B (`coordinates`' segments), then
     continued with no segments, as generation continues a prompt: two decode steps on the greedy tokens and
     a two-token call (a speculative replay) read B's keys alone, so their logits, the generated tokens'
     likelihoods among them, are the same bits whatever A holds (the cache's own document identity,
-    `KVCache.documents`), under full attention and under a window the prompt fits."""
-    kinds = {"sliding_attention": {"window": 12}} if kind == "window" else {"full_attention": {}}
+    `KVCache.documents`), under full attention, under a window the prompt fits, and under QSA keeping two
+    windows of two keys (B's windows from its own first slot, its steps' kept keys B's alone)."""
+    kinds = {"window": {"sliding_attention": {"window": 12}},
+             "qsa": {"qsa_attention": {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
+                                       "indexer_compress_ratio": 2}}}.get(kind, {"full_attention": {}})
     types = tuple(kinds) * TINY_DECODER["num_layers"]
     decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **TINY_DECODER, num_kv_heads=2, dtype="float32",
                                 layer_types=types, kinds=kinds)
