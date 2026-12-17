@@ -1613,13 +1613,15 @@ def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> 
         for at, read in zip(scalar, values, strict=True):
             reads[at] = read if kinds[at] != "value" else read[0]
         written = tuple(_round(each, out, interpret) for each in made(*reads))
+        # The written values summed in fp32, each exact there.
+        wide = tuple(each.astype(jnp.float32) for each in written)
 
         def summands():
             # Each made as the walk sums it: no mix's product held beside the others'.
-            yield functools.reduce(jnp.add, map(jnp.square, written))
+            yield functools.reduce(jnp.add, map(jnp.square, wide))
             for k in range(mixes):
                 yield functools.reduce(jnp.add, (table_tiles[0][k * parts + p] * tile
-                                                 for p, tile in enumerate(written)))
+                                                 for p, tile in enumerate(wide)))
 
         return ((written,), summands(), ())
 
