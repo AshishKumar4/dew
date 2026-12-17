@@ -88,31 +88,33 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     squared = jaxpr.eqns[square].outvars[0]
     alone = squared not in index.escaping and index.readers.get(squared, set()) == {place}
     tabled = _tabled(index, widened, square, held)
-    product, table, major = (None, None, False) if tabled is None else tabled
+    product, table, laid = (None, None, None) if tabled is None else tabled
     places = tuple(sorted({*formed.places, place, *((square,) if alone else ()),
-                           *(() if product is None else (product,))}))
+                           *(step for step in (product, laid) if step is not None)}))
     outputs = (value, summed.outvars[0], *(() if product is None else jaxpr.eqns[product].outvars))
     inputs = (*formed.sides, *(() if table is None else (table,)))
     at = max((index.producer[var] + 1 for var in inputs if var in index.producer), default=0)
     if any(reader < at for var in outputs for reader in index.readers.get(var, ()) if reader not in places):
         return None
     call = functools.partial(_call, formed, forms.aval(value).dtype, split,
-                             None if product is None else jaxpr.eqns[product], major)
+                             None if product is None else jaxpr.eqns[product], laid is not None)
     # Its identity: the forming region and the statistic's whole chain over the region's sides, the value's
     # widening (and its flattening) kept as written where another reads it.
     chain = {*formed.places,
-             *(step for step in (flattened, widened, square, place, product) if step is not None)}
+             *(step for step in (flattened, widened, square, place, product, laid)
+               if step is not None)}
     return Written(places, inputs, outputs, at, call,
                    ("statistics", index.structure(inputs, tuple(sorted(chain)), outputs)))
 
 
-def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[int, jcore.Var, bool] | None:
+def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[int, jcore.Var, int | None] | None:
     """The product of the widened row (`widened`'s, `[*rows, parts * columns]`) with a table (`stream_mixes`'
     learned map, `[parts * columns, mixes]` as the product reads it) the launch runs beside the squares: a
     float32 product over the row's whole width of no batch, its row read by it and the square alone; its
-    place, its table and whether that is laid `[mixes, parts * columns]` as the launch takes it: the map
-    itself where the product reads its transpose (`stream_mixes`' `fn.T`, traced after the row's statistic,
-    which the launch then waits for no transpose to precede). None where the row has no such reader."""
+    place, its table, and the place of the transpose the product alone reads it through where it does
+    (`stream_mixes`' `fn.T`, traced after the row's statistic): the region's too, its table the map itself,
+    laid `[mixes, parts * columns]` as the launch takes it, which no transpose then precedes. None where the
+    row has no such reader."""
     jaxpr = index.jaxpr
     row = jaxpr.eqns[widened].outvars[0]
     readers = index.readers.get(row, set()) - {square}
@@ -130,11 +132,12 @@ def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[in
             or forms.aval(table).dtype != jnp.float32):
         return None
     laid = _producer(index, table)
-    if (laid is not None and jaxpr.eqns[laid].primitive is jax.lax.transpose_p
+    if (laid is not None and laid not in held and jaxpr.eqns[laid].primitive is jax.lax.transpose_p
             and tuple(jaxpr.eqns[laid].params["permutation"]) == (1, 0)
+            and table not in index.escaping and index.readers.get(table, set()) == {at}
             and isinstance(mapped := jaxpr.eqns[laid].invars[0], jcore.Var)):
-        return at, mapped, True
-    return at, table, False
+        return at, mapped, laid
+    return at, table, None
 
 
 def _producer(index: Index, atom) -> int | None:
