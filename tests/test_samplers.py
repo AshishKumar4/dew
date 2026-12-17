@@ -787,3 +787,29 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
     _, moved = jax.jvp(functools.partial(broadcast_pulled, step, x, pixels=(1.0, 3.0)), (t_next,),
                        (jnp.full((1,), 0.5, jnp.float32),))
     np.testing.assert_array_equal(np.asarray(moved), np.full((1, 1), -2.0, np.float32))
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_solved_steps_sums_round_as_the_references_float32_walks_do_under_the_fast_forms(forms):
+    """A solved step's sums by the run's forms (BIBLE 6): under the fast forms (the default) a tabled step's
+    weighted sum (`common._weighted`) and a near Euler step's value (`sigma._flowed_value`) round as the
+    references' float32 walks do, each sum as formed: 1 + 2^-24 + 2^-24 sums to 1, and 1 + (2 + 2^-23)
+    times -1/2, its difference rounded to 2, to 0; under the accurate forms, exactly: 1 + 2^-23 and -2^-24
+    (row 17519: every step of a default run paid the compensated sums)."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import ACCURATE, Numerics
+    from dew.sampling.solvers.common import _weighted
+    from dew.sampling.solvers.sigma import _flowed_value
+
+    def step():
+        one, half_ulp = jnp.ones((1,), jnp.float32), jnp.full((1,), 2.0 ** -24, jnp.float32)
+        row = jnp.asarray([[1.0, 0.0, 0.0]] * 3, jnp.float32)
+        summed = _weighted(row, [one, half_ulp, half_ulp])
+        stepped = _flowed_value(one, jnp.float32(1.0), jnp.full((1,), -(1 + 2.0 ** -23), jnp.float32),
+                                jnp.float32(-0.5), jnp.float32(1.0))
+        return summed, stepped
+
+    with run_precision(ACCURATE if forms == "accurate" else Numerics()):
+        summed, stepped = jax.jit(step)()
+    expected = {"fast": (1.0, 0.0), "accurate": (1 + 2.0 ** -23, -(2.0 ** -24))}[forms]
+    assert (float(summed[0]), float(stepped[0])) == expected

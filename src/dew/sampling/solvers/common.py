@@ -16,9 +16,9 @@ from typing_extensions import TypeVar
 
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
-from dew.nn.aligned import aligned_sum
+from dew.nn.aligned import Powers, aligned_sum
 from dew.nn.derivatives import straight_through
-from dew.nn.kernels.generation import linear_map
+from dew.nn.kernels.generation import linear_map, numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import on_host
 from dew.nn.sharding import broadcast_axes, placed_like, varying
@@ -192,6 +192,30 @@ def _split(weights: np.ndarray, dtype) -> np.ndarray:
     return np.stack([high, (scaled - high.astype(np.float64)).astype(dtype), powers.astype(dtype)], axis=-1)
 
 
+def _added(terms: Sequence[Sequence[jax.Array]], powers: Powers, axis: tuple[int, ...] | None = None,
+           pooled: tuple[str, ...] = ()) -> jax.Array:
+    """The sum of `terms`, each its factors' product under its power of two (`powers`), summed over `axis`
+    (kept) and the manual axes `pooled` too, in float32 or wider, as a solved step weighs its terms: under
+    the run's accurate forms, `aligned.aligned_sum`'s compensated form (exact products, every rounding
+    carried apart, range-safe); under the fast forms (the default), the backend's own float arithmetic,
+    each term's weight, its first factor, scaled by its power and the products summed as formed, as the
+    references' float32 walks sum theirs, at their speed (BIBLE 6): a weight past the float's range is
+    then the float's, as a reference's rounded weight is."""
+    if numerics().forms == "accurate":
+        return aligned_sum(terms, axis=axis, pooled=pooled, powers=powers, compensated=True)
+    dtype = at_least_fp32(jnp.result_type(*(factor for factors in terms for factor in factors)))
+
+    def product(index: int, factors: Sequence[jax.Array]) -> jax.Array:
+        weight, *rest = (jnp.asarray(factor, dtype) for factor in factors)
+        power = None if powers is None else powers[index]
+        weight = weight if power is None else jnp.ldexp(weight, power)
+        return functools.reduce(jnp.multiply, rest, weight)
+
+    total = functools.reduce(jnp.add, [product(index, factors) for index, factors in enumerate(terms)])
+    total = total if axis is None else jnp.sum(total, axis=axis, keepdims=True)
+    return lax.psum(total, pooled) if pooled else total
+
+
 def _summed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
             residuals: Sequence[tuple[int, jax.Array]] = ()) -> jax.Array:
     """Sum the products under each split weight's exponent. Only the primal carries residuals
@@ -209,7 +233,7 @@ def _summed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
             weighed(index, part, (sign * row[index, 0], sign * row[index, 1]))
     for index, residual in residuals:
         weighed(index, residual, (row[index, 0],))
-    return aligned_sum(terms, powers=powers, compensated=True)
+    return _added(terms, powers)
 
 
 def _sum(row: jax.Array, terms: Sequence[jax.Array | None], residuals: Sequence[tuple[int, jax.Array]] = ()
@@ -232,21 +256,21 @@ def _spread_to(cotangent: jax.Array, weights: Sequence[jax.Array], like: jax.Sha
                power: jax.Array | None = None) -> jax.Array:
     """`weights`, each times `cotangent` (under `power` where given), summed to the type `like` over the axes
     a term of it was broadcast across and the manual axes the cotangent varies over and it does not, as one
-    aligned sum (`aligned.aligned_sum`, compensated), placed as `like` is."""
+    sum (`_added`), placed as `like` is."""
     axes = broadcast_axes(like.shape, cotangent.shape)
     # Pooled over the manual axes its products vary over, a weight's or its power's among them, and the
     # operand does not (one weight a device over a replicated cotangent pools them too).
     pooled = varying(cotangent, *weights, *(() if power is None else (power,))) - varying(jax.typeof(like))
-    summed = aligned_sum([(weight, cotangent) for weight in weights], axis=axes or None,
-                         pooled=tuple(sorted(pooled)),
-                         powers=None if power is None else [power] * len(weights), compensated=True)
+    powers = None if power is None else [power] * len(weights)
+    summed = _added([(weight, cotangent) for weight in weights], powers, axes or None, tuple(sorted(pooled)))
     return placed_like(summed.reshape(like.shape).astype(like.dtype), like)
 
 
 class Moved(NamedTuple):
     """A shifted difference x - shift m (`_moved`) as `_weighted` weighs it beside its partner m: `whole` as
     the walk takes it, rounded, and `low`, what its product's and its difference's rounding dropped
-    (`two_product`, `two_sum`), weighed beside it, so a
+    (`two_product`, `two_sum`), weighed beside it under the run's accurate forms (none under the fast ones,
+    whose sums carry no rounding, `_added`), so a
     shift that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26); both zero where the
     difference is past the float's range though x and m are not (`over`, `finite`), there taken unshifted, a
     x + b m, x weighed by the difference's weight and m by its own unshifted weight (`_shifted`'s b) where its
@@ -254,7 +278,7 @@ class Moved(NamedTuple):
     in its row (`kept`)."""
 
     whole: jax.Array
-    low: jax.Array
+    low: jax.Array | None
     x: jax.Array
     over: jax.Array
     finite: jax.Array
@@ -314,7 +338,8 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     the step's derivatives in them are theirs, at every order."""
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`).
     total = _sum(row, [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms],
-                 [(index, term.low) for index, term in enumerate(terms) if isinstance(term, Moved)])
+                 [(index, term.low) for index, term in enumerate(terms)
+                  if isinstance(term, Moved) and term.low is not None])
     # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
     # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
@@ -417,21 +442,23 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     """x - shift output (`_shifted`; `shift` its row's column) as `_weighted` weighs it, beside `output` as
     the step's term `partner`, whose unshifted weight is the row's column `kept`: taken whole, as the walk
     takes it, the difference of x and the shift's high part times output rounded once, what that rounding
-    left carried beside it (`aligned.aligned_sum`'s compensated form: exact products, range-safe), so a shift
-    that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26); unshifted where the whole is past the
+    left carried beside it under the run's accurate forms (`aligned.aligned_sum`'s compensated form: exact
+    products, range-safe), so a shift that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26), and none
+    under the fast ones, which sum as the references do (`_added`); unshifted where the whole is past the
     float's range though x and output are not (2^127 less -2^127 is past float32's, while the step itself
     need not be), or where a difference of unequal values reads as zero, a subnormal a device flushes."""
     weight = row[shift]
     power = weight[2].astype(jnp.int32)
     terms, powers = [(x,), (-weight[0], output)], [None, power]
-    whole = aligned_sum(terms, powers=powers, compensated=True)
-    low = aligned_sum([*terms, (-whole,)], powers=[*powers, None], compensated=True)
-    moving = aligned_sum([(weight[0], output)], powers=[power], compensated=True)
+    whole = _added(terms, powers)
+    low = (aligned_sum([*terms, (-whole,)], powers=[*powers, None], compensated=True)
+           if numerics().forms == "accurate" else None)
+    moving = _added([(weight[0], output)], [power])
     finite = jnp.isfinite(x) & jnp.isfinite(output)
-    over = (~jnp.isfinite(whole) | ~jnp.isfinite(low) | ((whole == 0) & (x != moving))) & finite
-    held = ~over & jnp.isfinite(low)
-    return Moved(jnp.where(over, jnp.zeros_like(whole), whole), jnp.where(held, low, jnp.zeros_like(low)), x,
-                 over, finite, shift, partner, kept)
+    lost = ~jnp.isfinite(whole) | ((whole == 0) & (x != moving))
+    over = (lost if low is None else lost | ~jnp.isfinite(low)) & finite
+    held = None if low is None else jnp.where(~over & jnp.isfinite(low), low, jnp.zeros_like(low))
+    return Moved(jnp.where(over, jnp.zeros_like(whole), whole), held, x, over, finite, shift, partner, kept)
 
 
 def _history_gaps(orders: Sequence[int]) -> list[tuple[int, int]]:

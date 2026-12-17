@@ -9,7 +9,7 @@ from jax import lax
 from dew.diffusion.schedules import RectifiedFlow, expand
 from dew.diffusion.schedules.common import ancestral_step
 from dew.nn.derivatives import straight_through
-from dew.nn.kernels.generation import linear_map
+from dew.nn.kernels.generation import linear_map, numerics
 from dew.nn.precision import summed_once, two_sum
 from dew.nn.programs import on_host
 from dew.nn.sharding import summed_like
@@ -27,7 +27,12 @@ from .common import (
 
 
 def _flowed_value(x, coefficient, denoised, dt, sigma_t):
-    """x + (dt / sigma_t) (x - coefficient denoised), its rounding held (`_flowed`)."""
+    """x + (dt / sigma_t) (x - coefficient denoised) (`_flowed`): under the run's fast forms (the default) as
+    the source takes it, at its speed (BIBLE 6), the step's fraction of its level rounded once; under the
+    accurate ones its rounding held."""
+    fraction = dt / sigma_t
+    if numerics().forms != "accurate":
+        return x + (x - coefficient * denoised) * fraction
     # The source's x + derivative dt, its difference taken at half scale where x or x_0 nears the float's
     # range (their difference past it, the step finite as DDIM's form is, `_euler_step`; a normal value halved
     # would flush to zero on a device that flushes subnormals, 2^-126 less -2^-126 then 2^-126, not 0),
@@ -49,13 +54,13 @@ def _flowed_value(x, coefficient, denoised, dt, sigma_t):
                       jnp.where(magnitude < 2.0 ** (float_format.minexp + float_format.nmant + 1), up,
                                 jnp.asarray(1.0, x.dtype)))
     high, low = two_sum(scale * x, -(scale * coefficient) * denoised)
-    fraction = dt / sigma_t
     return (scale * x + high * fraction + low * fraction) / scale
 
 
 def _flowed(x, coefficient, denoised, dt, sigma_t):
     """A near Euler update (a rectified flow's, a variance-exploding walk's high steps), x + (D / sigma_t) dt
-    of its operands' difference D = x - c x_0, its value compensated (`_flowed_value`) and its derivatives the
+    of its operands' difference D = x - c x_0, its value as the run's forms take it (`_flowed_value`: the
+    source's under the fast ones, compensated under the accurate ones) and its derivatives the
     update's at every order (`straight_through`): a map linear in x and x_0 at the level's c, dt and sigma_t
     (`linear_map`), each of its tangents formed in the source's own order, D over the level and then the
     interval, so no fraction dt / sigma_t is formed nor its tangent (a target level's tangent of 2^115 at
