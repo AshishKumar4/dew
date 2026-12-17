@@ -206,8 +206,8 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
             or len(matrices) != 1 or {jnp.dtype(lhs.dtype), jnp.dtype(d.dtype)} != {dtype}
             or not _entrywise(lhs, prologue, arrays, axes_of, {**options, 'gather': None})):
         return None
-    pulled = PulledCombined(_meaning_of(prologue), dtype, False, not options['dense'], True,
-                            gradients=1 + len(arrays), block=block)
+    pulled = PulledCombined(_meaning_of(prologue), dtype, prior=False, grouped=not options['dense'],
+                            emit_operand=True, gradients=1 + len(arrays), block=block)
     outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype,
             jnp.dtype(jnp.float32))
     found = _pulled_launch(prologue, pulled, (lhs, *arrays, combine.scales),

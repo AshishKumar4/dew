@@ -844,24 +844,35 @@ def _combined_down(seed: int) -> tuple:
     return order, table, gate, up, down, weights, cotangent
 
 
+COMBINED_SIZES = (5, 6, 5)
+"""`_combined_loss`'s experts' slots, groups starting mid-tile."""
+
+
+def _combined_loss(order, table, cotangent):
+    """`_combined_down`'s down projection of a gated product its prologue (`activations.gated_hook`, the up
+    its side) over three experts' 5, 6 and 5 slots (`COMBINED_SIZES`), its rows weighed and summed into their
+    tokens (`combined.Combined`), against `cotangent`: a function of the gate, up, matrices and weights."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    def loss(gate, up, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        out = gemm.gemm(gate, down, jnp.asarray(COMBINED_SIZES, jnp.int32), prologue=prologue,
+                        out_dtype=jnp.bfloat16, scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    return loss
+
+
 def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch_as_xla_does():
     """Row 16796: a mixture's down projection of a gated product its prologue (`activations.gated_hook`, the
     up its side), its rows weighed and summed into their tokens (`combined.Combined`, whose reverse pulls the
     prologue back apart, `gemm._prologue_cotangents`), differentiated: the prologue's pullback on the rows'
     launch (`pulled.PULLED`, the fused epilogue's arithmetic, `hooks.PulledPrologue`) gives every gradient
     bitwise as XLA's fusion of the same VJP does, the gate's, the up's, the matrices' and the weights'."""
-    from dew.nn.activations import gated_hook
-    from dew.nn.kernels.combined import Combined
-
-    sizes = jnp.asarray([5, 6, 5], jnp.int32)
     order, table, gate, up, down, weights, cotangent = _combined_down(16796)
-
-    def loss(gate, up, down, weights):
-        scales = jax.lax.stop_gradient(weights.ravel()[order])
-        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
-        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
-                        scatter=Combined(order, table, weights, scales))
-        return jnp.sum(out.astype(jnp.float32) * cotangent)
+    loss = _combined_loss(order, table, cotangent)
 
     found = {}
     for named in ("pallas", "xla"):
@@ -886,17 +897,9 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     from reference_error import assert_fp32_reduction_bound
 
     from dew.nn.activations import gated_hook
-    from dew.nn.kernels.combined import Combined
 
-    sizes = jnp.asarray([5, 6, 5], jnp.int32)
     order, table, gate, up, down, weights, cotangent = _combined_down(16796)
-
-    def loss(gate, up, down, weights):
-        scales = jax.lax.stop_gradient(weights.ravel()[order])
-        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
-        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
-                        scatter=Combined(order, table, weights, scales))
-        return jnp.sum(out.astype(jnp.float32) * cotangent)
+    loss = _combined_loss(order, table, cotangent)
 
     with generation.assumed("sm90", interpreted=True):
         with tuning.seen() as launches:
@@ -909,7 +912,7 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     for ours, theirs in zip(fused[:3], apart[:3], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
     # Each route's weight's terms: its slot's row of the input gradient's product against the gated product.
-    experts = np.repeat(np.arange(down.shape[0]), np.asarray(sizes))
+    experts = np.repeat(np.arange(down.shape[0]), COMBINED_SIZES)
     rows = np.asarray(cotangent.astype(jnp.bfloat16), np.float64)[np.asarray(order) // table.shape[1]]
     product = np.einsum("rw,rhw->rh", rows, np.asarray(down, np.float64)[experts])
     hidden = np.asarray(gated_hook("swiglu")(gate, up), np.float64)
