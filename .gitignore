@@ -44,3 +44,5 @@ build/
 /.scratch/
 # rust/'s Python extension, built or copied in by tools/build_rust.sh
 /src/_rime.abi3.so
+# Kani and Miri build in rust/target (tools/kani.sh, tools/miri.sh), never part of the tree
+/rust/target/
