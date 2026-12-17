@@ -15,14 +15,15 @@ PACKED_VOCAB = 29
 
 
 @attending("xla")
-@pytest.mark.parametrize("kind", ["full", "window", "qsa"])
+@pytest.mark.parametrize("kind", ["full", "window", "qsa", "full, padded"])
 def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
     """A causal decoder prefilled with a packed prompt, documents A then B (`coordinates`' segments), then
     continued with no segments, as generation continues a prompt: two decode steps on the greedy tokens and
     a two-token call (a speculative replay) read B's keys alone, so their logits, the generated tokens'
     likelihoods among them, are the same bits whatever A holds (the cache's own document identity,
-    `KVCache.documents`), under full attention, under a window the prompt fits, and under QSA keeping two
-    windows of two keys (B's windows from its own first slot, its steps' kept keys B's alone)."""
+    `KVCache.documents`), under full attention, under a window the prompt fits, under QSA keeping two
+    windows of two keys (B's windows from its own first slot, its steps' kept keys B's alone), and with the
+    prompt padded by tokens of no document (segment 0, no other mask), which the cache keeps none of."""
     kinds = {"window": {"sliding_attention": {"window": 12}},
              "qsa": {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
                  "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
@@ -30,8 +31,9 @@ def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
     types = tuple(kinds) * TINY_DECODER["num_layers"]
     decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **TINY_DECODER, num_kv_heads=2, dtype="float32",
                                 layer_types=types, kinds=kinds)
-    segments = jnp.asarray([[1] * 4 + [2] * 3])
-    b = jax.random.randint(jax.random.key(1), (1, 3), 0, PACKED_VOCAB)
+    padding = 2 if "padded" in kind else 0
+    segments = jnp.asarray([[1] * 4 + [2] * 3 + [0] * padding])
+    b = jax.random.randint(jax.random.key(1), (1, 3 + padding), 0, PACKED_VOCAB)
     params = decoder.init(jax.random.key(0), jnp.zeros((1, 7), jnp.int32))
 
     def continued(a):

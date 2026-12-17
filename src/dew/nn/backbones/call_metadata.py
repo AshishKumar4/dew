@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
-from dew.layout import Coordinates
+from dew.layout import Coordinates, coordinates
 
 from ..inputs import AttentionMetadata, CrossContext, coordinates_of, numbered_blocks
 from ..progress import Progress
@@ -18,6 +18,18 @@ from . import decoder_refusals
 
 if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
+
+
+def _cached_tokens(laid: Coordinates) -> Coordinates:
+    """A cached call's layout holding its real tokens alone: a token of no document (segment 0) pads as one
+    its `valid` leaves out does, so no layer caches it, every cursor counts the same tokens, a fork's slots
+    skip it, and a later call's predecessor slot holds its row's last document (`kv_cache.Append.documents`,
+    which reads that one slot)."""
+    assert laid.segments is not None
+    real = laid.segments != 0
+    held = coordinates(segments=laid.segments, valid=real if laid.valid is None else real & laid.valid,
+                       positions=laid.positions, max_segments=laid.max_segments, right_padded=laid.right_padded)
+    return dataclasses.replace(held, forks=laid.forks, finals=laid.finals)
 
 
 def call_metadata(model: CausalTransformer, tokens, decode: bool, image_groups, block_groups,
@@ -53,6 +65,8 @@ def call_metadata(model: CausalTransformer, tokens, decode: bool, image_groups, 
                          "visibility; pass one")
     if model.engram is None and (model.mixture is None or not model.mixture.media_bias):
         media_mask = None
+    if decode and coordinates is not None and coordinates.segments is not None:
+        coordinates = _cached_tokens(coordinates)
     # A call over forks reads its documents by their forks on every layer, never by its cache's documents.
     if decode and coordinates is not None and coordinates.max_segments > 1 and coordinates.forks is None and (
             refusal := decoder_refusals.packed_cache(model)) is not None:

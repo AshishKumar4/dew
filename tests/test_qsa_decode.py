@@ -24,7 +24,7 @@ from dew.nn.qsa import (
     QSA,
     QSAIndexer,
     call_starts,
-    closed_windows,
+    closed_windows_compact,
     decode_slots,
     qsa_selection,
     window_means,
@@ -64,7 +64,7 @@ def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots):
     at = call_starts(slots, jnp.take_along_axis(documents, jnp.maximum(slots, 0), axis=1),
                      jnp.take_along_axis(documents, jnp.maximum(slots - 1, 0), axis=1),
                      jnp.take_along_axis(starts, jnp.clip(first - 1, 0, total - 1), axis=1))
-    closing = closed_windows(spec, slots, at)
+    closing = closed_windows_compact(spec, slots, at)
     raw = jnp.take_along_axis(keys, window_slots(spec, closing)[..., None], axis=1)
     written = window_means(spec, raw.reshape(*closing.shape, ratio, -1))
     entries = jnp.where(closing >= 0, closing // ratio, -1)
@@ -193,6 +193,26 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
     assert not scans, scans
+
+
+def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():
+    """A QSA decoder's cached prefill of 12 tokens over 96 slots, windows of two: its window writes gather the
+    raw keys of the six windows it closes, 12 rows a row (`closed_windows_compact`), where they gathered a
+    window for every key it writes (24)."""
+    capacity, length = 96, 12
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    ids = jnp.zeros((2, length), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+
+    def prefill(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    traced = jax.make_jaxpr(prefill)(params, cache, ids)
+    raw = (2, capacity, QSA_FIELDS["indexer_head_dim"])
+    pooled = [eq.outvars[0].aval.shape[1] for eq in programs.equations(traced.jaxpr)
+              if eq.primitive.name == "gather" and tuple(eq.invars[0].aval.shape) == raw]
+    assert pooled and max(pooled) == length, pooled
 
 
 SCANS = {"cumsum", "cummax", "cummin", "cumprod", "cumlogsumexp", "sort", "top_k", "argmax", "argmin",

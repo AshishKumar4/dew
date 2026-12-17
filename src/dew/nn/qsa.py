@@ -314,6 +314,21 @@ def closed_windows(spec: QSA, slots, starts) -> jax.Array:
     return jnp.where((slots >= 0) & ((slots - starts + 1) % ratio == 0), slots - ratio + 1, -1)
 
 
+def closed_windows_compact(spec: QSA, slots, starts) -> jax.Array:
+    """The first slots `[B, ceil(S / ratio)]` of the windows the keys a call writes at `slots` `[B, S]` close
+    (`closed_windows`), -1 past them: a row's closures lie at least `ratio` slots apart (each window's own
+    keys after the one before it closed or its document opened), so each takes the place its slot's
+    distance from the call's first over the ratio names, and a call pools its windows alone, no window per
+    key it writes (`window_means`)."""
+    ratio = spec.indexer_compress_ratio
+    closing = closed_windows(spec, slots, starts)
+    count = -(-slots.shape[1] // ratio)
+    first = jnp.min(jnp.where(slots >= 0, slots, jnp.iinfo(jnp.int32).max), axis=1, keepdims=True)
+    place = jnp.where(closing >= 0, (slots - first) // ratio, count)
+    rows = jnp.arange(slots.shape[0])[:, None]
+    return jnp.full((slots.shape[0], count), -1, jnp.int32).at[rows, place].set(closing, mode='drop')
+
+
 def window_means(spec: QSA, keys) -> jax.Array:
     """The means `[B, S, width]` of windows of raw keys `keys` `[B, S, ratio, width]` (the slots from each's
     first, `window_slots`), in fp32 rounded to the keys' dtype, as `qsa_bits` pools a document's windows:

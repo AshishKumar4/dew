@@ -101,7 +101,7 @@ from dew.nn.qsa import (
     QSA,
     QSAIndexer,
     call_starts,
-    closed_windows,
+    closed_windows_compact,
     decode_slots,
     piece_bits,
     qsa_bits,
@@ -1499,7 +1499,7 @@ class CausalSelfAttention(nn.Module):
         entries, their first slots over the ratio, of `rows` where given."""
         assert self.qsa is not None
         ratio = self.qsa.indexer_compress_ratio
-        closing = closed_windows(self.qsa, slots, starts)
+        closing = closed_windows_compact(self.qsa, slots, starts)
         raw = store.entries(INDEX_KEYS, window_slots(self.qsa, closing), rows)
         entries = jnp.where(closing >= 0, closing // ratio, -1)
         store.put_entries(INDEX_WINDOWS, window_means(self.qsa, raw.reshape(*closing.shape, ratio, -1)),
