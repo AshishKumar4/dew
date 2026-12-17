@@ -51,7 +51,6 @@ import hashlib
 import inspect
 import json
 import logging
-import math
 import os
 import re
 import sys
@@ -288,12 +287,13 @@ def entry(path: str | os.PathLike) -> bool:
 
 def _store_key(name: str) -> str:
     """Domain-separated 32-byte BLAKE3 key hex binding `RIMEDER1` frames to `name`."""
-    return _rime.blake3_domain_bytes("dew.algebra.stored.v1", name.encode("utf-8"))
+    return _rime.algebra_store_key_hex(name)
 
 
 def _decode_payload(payload: bytes, layout: int = FORMAT) -> dict:
     record = json.loads(payload.decode("utf-8"))
-    if not isinstance(record, dict) or record.get("format") != layout:
+    fmt = record.get("format") if isinstance(record, dict) else None
+    if not isinstance(record, dict) or type(fmt) is not int or fmt != layout:
         raise ValueError("an entry of another layout")
     return record
 
@@ -410,7 +410,7 @@ VERDICTS = "verdicts"
 (`dew.algebra.extract._Program._least`), named by the program, its solver's identity and the code that
 writes and reads it (`verdict_code`)."""
 
-VERDICT_FORMAT = 2
+VERDICT_FORMAT = _rime.ALGEBRA_VERDICT_FORMAT
 """The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual
 bound."""
 
@@ -430,28 +430,20 @@ def verdict(name: str, width: int) -> Verdict:
     and whether a file its read found was refused: all of one read, so a verdict another process keeps after
     it found none never reads as refused (row 15830)."""
     try:
-        payload = _rime.algebra_store_read_file(_verdict_path(name), _store_key(name))
+        parsed = _rime.algebra_store_read_verdict_file(name, _verdict_path(name))
     except _rime.StoreTornError as error:
         _log.debug("the oracle's verdict %s is torn: %s", name, error)
         return Verdict(None, refused=True)
     except OSError as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return Verdict(None, refused=True)
-    if payload is None:
+    if parsed is None:
         return Verdict(None, refused=False)
-    try:
-        record = _decode_payload(payload, VERDICT_FORMAT)
-        optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
-        raw_db = record.get("dual_bound")
-        dual_bound = None if raw_db is None else float(raw_db)
-    except (ValueError, TypeError, KeyError, RecursionError) as error:
-        _log.debug("the oracle's verdict %s not read: %s", name, error)
+    optimum, raw_chosen, dual_bound = parsed
+    if len(raw_chosen) != width:
+        _log.debug("the oracle's verdict %s is of another program's width", name)
         return Verdict(None, refused=True)
-    if (chosen.shape != (width,) or not math.isfinite(optimum)
-            or (dual_bound is not None and not math.isfinite(dual_bound))):
-        _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
-        return Verdict(None, refused=True)
-    return Verdict((optimum, chosen), refused=False, dual_bound=dual_bound)
+    return Verdict((optimum, np.asarray(raw_chosen, float)), refused=False, dual_bound=dual_bound)
 
 
 def keep_verdict(
@@ -462,6 +454,8 @@ def keep_verdict(
     `verdict`); none where it is the read-only store or cannot be written, the program solved again where
     next asked."""
     try:
+        if _one_directory(directory(), shipped()):
+            raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
         record: dict[str, object] = {
             "format": VERDICT_FORMAT,
             "optimum": float(optimum),
@@ -469,8 +463,14 @@ def keep_verdict(
         }
         if dual_bound is not None:
             record["dual_bound"] = float(dual_bound)
-        _write_framed(_verdict_path(name), name, record)
-    except (OSError, Unstated) as error:
+        body = json.dumps(record, sort_keys=True).encode("utf-8")
+        if not _rime.algebra_store_write_verdict_file(name, _verdict_path(name), body):
+            _log.debug(
+                "the oracle's verdict %s exceeds %d bytes; not kept",
+                name,
+                _rime.ALGEBRA_MAX_VERDICT_BYTES,
+            )
+    except (_rime.StoreTornError, OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
 

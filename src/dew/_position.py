@@ -189,6 +189,23 @@ def replicated(position: bytes) -> Mapping[str, object] | None:
     return _enveloped(position, REPLICATED)
 
 
+def share_parts(held: Mapping[str, object]) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """A per-share or elastic read's saved position's data plan record (`PLAN`) and Grain iterator, each
+    refused where it is no record: the one parse its reader restores by (`dew.data.readers`), by which an
+    elastic read's position is told whole from a damaged one (`elastic_read`)."""
+    return record(held.get(PLAN), "saved data plan"), record(held.get("iterator"), "saved Grain iterator")
+
+
+def elastic_read(position: bytes) -> Mapping[str, object] | None:
+    """The elastic read's position `position` holds (`replicated`), whole (`share_parts`): None for any other
+    kind, one whose plan or iterator is damaged refused, which a read of another kind takes for no other
+    lowering's (row 17437)."""
+    held = replicated(position)
+    if held is not None:
+        share_parts(held)
+    return held
+
+
 RAMPED = "dew_ramped_position"
 """The key a batch ramp over an elastic read writes its position under (`dew.data.ramp.RampedStream`):
 the read's own position where the ramp last read (`source`, an elastic read's, `REPLICATED`), the
@@ -249,8 +266,13 @@ def ramped(position: bytes) -> Ramped | None:
     held = _enveloped(position, RAMPED)
     if held is None:
         return None
-    return Ramped(json.dumps(record(held["source"], "ramped read's position")).encode(),
-                  integer(held["skip"], "records skipped"), integer(held["records"], "records handed over"),
+    source = json.dumps(record(held.get("source"), "ramped read's position")).encode()
+    # Its read's position an elastic read's, whole (`elastic_read`): a damaged one refused here, where a
+    # read of another kind would take it for another lowering's (row 17437).
+    if elastic_read(source) is None:
+        raise ValueError("the saved ramp's position holds no elastic read's position as its read's")
+    return Ramped(source, integer(held.get("skip"), "records skipped"),
+                  integer(held.get("records"), "records handed over"),
                   integer(held.get("origin", 0), "the run's record the read's first is"))
 
 

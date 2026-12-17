@@ -285,11 +285,44 @@ theorem heapsort_spec {K : Type} [Inhabited K] (inst : cert.SortKey K) (hk : Cou
 
 /-! ## The two sort keys -/
 
+/-- The lexicographic order of two lists of numbers, a proper prefix first. -/
+def lexLt : List ℕ → List ℕ → Bool
+  | [], [] => false
+  | [], _ :: _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => decide (x < y) || (decide (x = y) && lexLt xs ys)
+
+/-- Two lists of numbers in three-way order: `-1` below, `0` equal, `1` above. -/
+def ord3 (xs ys : List ℕ) : Std.I8 := if lexLt xs ys then (-1)#i8 else if xs = ys then 0#i8 else 1#i8
+
+theorem u64_eq_val {a b : Std.U64} : a = b ↔ a.val = b.val :=
+  ⟨fun h => by rw [h], fun h => Rime.Canon.scalar_eq_of_val h⟩
+
+theorem u32_eq_val {a b : Std.U32} : a = b ↔ a.val = b.val :=
+  ⟨fun h => by rw [h], fun h => Rime.Canon.scalar_eq_of_val h⟩
+
+/-- One word of a four-word comparison decides, or passes the comparison on. -/
+theorem ord3_cons (x y : ℕ) (xs ys : List ℕ) :
+    ord3 (x :: xs) (y :: ys) = if x < y then (-1)#i8 else if x = y then ord3 xs ys else 1#i8 := by
+  unfold ord3
+  by_cases h1 : x < y
+  · simp [lexLt, h1]
+  by_cases h2 : x = y
+  · subst h2
+    simp [lexLt]
+  · have h3 : ¬ (x :: xs = y :: ys) := fun e => h2 (List.cons.inj e).1
+    simp [lexLt, h1, h2, h3]
+
 @[step]
 theorem words4_cmp_spec (a0 a1 a2 a3 b0 b1 b2 b3 : Std.U64) :
-    cert.words4_cmp a0 a1 a2 a3 b0 b1 b2 b3 ⦃ _ => True ⦄ := by
+    cert.words4_cmp a0 a1 a2 a3 b0 b1 b2 b3 ⦃ r =>
+      r = ord3 [a0.val, a1.val, a2.val, a3.val] [b0.val, b1.val, b2.val, b3.val] ⦄ := by
   unfold cert.words4_cmp
-  split_ifs <;> simp
+  rw [ord3_cons, ord3_cons, ord3_cons, ord3_cons]
+  have hnil : ord3 [] [] = 0#i8 := by simp [ord3, lexLt]
+  rw [hnil]
+  simp only [bne_iff_ne, ne_eq, u64_eq_val, UScalar.lt_equiv]
+  split_ifs <;> simp_all
 
 @[step]
 theorem bytes32_to_be_words_spec (a : Std.Array Std.U8 32#usize) :
@@ -309,11 +342,113 @@ theorem digest_counts : Counts ArrayU832.Insts.Rime_canonCertSortKey := by
   simp only [ArrayU832.Insts.Rime_canonCertSortKey.less]
   step*
 
+theorem lexLt_irrefl (xs : List ℕ) : lexLt xs xs = false := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [lexLt, ih]
+
+/-- Lists compare by their first parts of one length, then by the rest. -/
+theorem lexLt_append (xs ys us vs : List ℕ) (h : xs.length = us.length) :
+    lexLt (xs ++ ys) (us ++ vs) = (lexLt xs us || (decide (xs = us) && lexLt ys vs)) := by
+  induction xs generalizing us with
+  | nil =>
+    cases us with
+    | nil => simp [lexLt]
+    | cons u us => simp at h
+  | cons x xs ih =>
+    cases us with
+    | nil => simp at h
+    | cons u us =>
+      simp only [List.cons_append, lexLt, ih us (by simpa using h), List.cons.injEq]
+      by_cases hlt : x < u
+      · simp [hlt]
+      by_cases hxu : x = u
+      · subst hxu
+        simp
+      · simp [hlt, hxu]
+
+theorem ord3_zero_iff (xs ys : List ℕ) : ord3 xs ys = 0#i8 ↔ xs = ys := by
+  unfold ord3
+  by_cases h : xs = ys
+  · subst h
+    simp [lexLt_irrefl]
+  · by_cases hl : lexLt xs ys <;> simp [hl, h]
+
+/-- Of two different lists, the first is below exactly where the three-way order is negative. -/
+theorem ord3_neg (xs ys : List ℕ) (h : xs ≠ ys) : decide (ord3 xs ys < 0#i8) = lexLt xs ys := by
+  unfold ord3
+  by_cases hl : lexLt xs ys <;> simp [hl, h]
+
+/-- A sort key's fields in the order its comparison reads them: rank, primary digest, secondary
+digest, extra degree, own digest, then original position. -/
+def edgeKey (k : cert.EdgeSortKey) : List ℕ :=
+  [k.sort_rank.val, k.p0.val, k.p1.val, k.p2.val, k.p3.val, k.s0.val, k.s1.val, k.s2.val, k.s3.val,
+    k.extra_deg.val, k.o0.val, k.o1.val, k.o2.val, k.o3.val, k.orig_pos.val]
+
+/-- `edge_key_less(a, b)`: whether `a`'s fields come lexicographically before `b`'s, one comparison
+counted. -/
+theorem edge_key_less_spec (a b : cert.EdgeSortKey) (c : Std.Usize) (hc : c.val + 1 ≤ Usize.max) :
+    cert.edge_key_less a b c ⦃ r => r.1 = lexLt (edgeKey a) (edgeKey b) ∧ r.2.val = c.val + 1 ⦄ := by
+  unfold cert.edge_key_less
+  step as ⟨c1, hc1⟩
+  have hk : ∀ k : cert.EdgeSortKey, edgeKey k = k.sort_rank.val ::
+      ([k.p0.val, k.p1.val, k.p2.val, k.p3.val] ++ ([k.s0.val, k.s1.val, k.s2.val, k.s3.val] ++
+        (k.extra_deg.val :: ([k.o0.val, k.o1.val, k.o2.val, k.o3.val] ++ [k.orig_pos.val])))) :=
+    fun _ => rfl
+  rw [hk a, hk b]
+  simp only [lexLt]
+  by_cases hr : a.sort_rank = b.sort_rank
+  swap
+  · rw [if_pos' (bne_iff_ne.mpr hr)]
+    have hr' : ¬ a.sort_rank.val = b.sort_rank.val := fun e => hr (u32_eq_val.mpr e)
+    simp only [WP.spec_ok, hc1, and_true, hr', decide_false, Bool.false_and, Bool.or_false,
+      UScalar.lt_equiv]
+  rw [if_neg' (by simp [hr])]
+  have hr' : a.sort_rank.val = b.sort_rank.val := u32_eq_val.mp hr
+  simp only [hr', lt_irrefl, decide_false, decide_true, Bool.false_or, Bool.true_and]
+  rw [lexLt_append _ _ _ _ (by simp)]
+  step with words4_cmp_spec as ⟨k1, hk1⟩
+  by_cases hp : [a.p0.val, a.p1.val, a.p2.val, a.p3.val] = [b.p0.val, b.p1.val, b.p2.val, b.p3.val]
+  swap
+  · rw [if_pos' (by rw [hk1, bne_iff_ne, ne_eq, ord3_zero_iff]; exact hp)]
+    simp only [WP.spec_ok, hc1, and_true, hk1, ord3_neg _ _ hp, hp, decide_false,
+      Bool.false_and, Bool.or_false]
+  rw [if_neg' (by rw [hk1, bne_iff_ne, ne_eq, not_not, ord3_zero_iff]; exact hp)]
+  simp only [hp, lexLt_irrefl, decide_true, Bool.true_and, Bool.false_or]
+  rw [lexLt_append _ _ _ _ (by simp)]
+  step with words4_cmp_spec as ⟨k2, hk2⟩
+  by_cases hs : [a.s0.val, a.s1.val, a.s2.val, a.s3.val] = [b.s0.val, b.s1.val, b.s2.val, b.s3.val]
+  swap
+  · rw [if_pos' (by rw [hk2, bne_iff_ne, ne_eq, ord3_zero_iff]; exact hs)]
+    simp only [WP.spec_ok, hc1, and_true, hk2, ord3_neg _ _ hs, hs, decide_false,
+      Bool.false_and, Bool.or_false]
+  rw [if_neg' (by rw [hk2, bne_iff_ne, ne_eq, not_not, ord3_zero_iff]; exact hs)]
+  simp only [hs, lexLt_irrefl, decide_true, Bool.true_and, Bool.false_or]
+  by_cases hd : a.extra_deg = b.extra_deg
+  swap
+  · rw [if_pos' (bne_iff_ne.mpr hd)]
+    have hd' : ¬ a.extra_deg.val = b.extra_deg.val := fun e => hd (u32_eq_val.mpr e)
+    simp only [WP.spec_ok, hc1, and_true, lexLt, hd', decide_false, Bool.false_and,
+      Bool.or_false, UScalar.lt_equiv]
+  rw [if_neg' (by simp [hd])]
+  have hd' : a.extra_deg.val = b.extra_deg.val := u32_eq_val.mp hd
+  simp only [lexLt, hd', lt_irrefl, decide_false, decide_true, Bool.false_or, Bool.true_and]
+  rw [lexLt_append _ _ _ _ (by simp)]
+  step with words4_cmp_spec as ⟨k3, hk3⟩
+  by_cases ho : [a.o0.val, a.o1.val, a.o2.val, a.o3.val] = [b.o0.val, b.o1.val, b.o2.val, b.o3.val]
+  swap
+  · rw [if_pos' (by rw [hk3, bne_iff_ne, ne_eq, ord3_zero_iff]; exact ho)]
+    simp only [WP.spec_ok, hc1, and_true, hk3, ord3_neg _ _ ho, ho, decide_false,
+      Bool.false_and, Bool.or_false]
+  rw [if_neg' (by rw [hk3, bne_iff_ne, ne_eq, not_not, ord3_zero_iff]; exact ho)]
+  rw [ho, lexLt_irrefl]
+  simp only [decide_true, Bool.true_and, Bool.false_or, WP.spec_ok, hc1, and_true, lexLt,
+    Bool.and_false, Bool.or_false, UScalar.lt_equiv]
+
 /-- Sort keys compare by `edge_key_less`, one comparison counted. -/
 theorem edge_key_counts : Counts cert.EdgeSortKey.Insts.Rime_canonCertSortKey := by
   intro a b c hc
   simp only [cert.EdgeSortKey.Insts.Rime_canonCertSortKey.less]
-  unfold cert.edge_key_less
-  step*
+  exact WP.spec_mono (edge_key_less_spec a b c hc) (fun r h => h.2)
 
 end Rime.Canon

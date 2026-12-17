@@ -33,7 +33,6 @@ import apart_records
 import compile_evidence
 import compile_records
 import jax
-import jax.experimental.topologies as topologies
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.mosaic.gpu import SharedMemoryExceeded, core as mgpu_core
@@ -1413,8 +1412,9 @@ libtpu describes a host's chips, of which a case takes one device."""
 @functools.cache
 def _tpu_device(generation: str) -> Mesh:
     """A one-device mesh of a compile-only TPU of `generation`."""
-    topology = topologies.get_topology_desc(TPU_TOPOLOGIES[generation], "tpu")
-    return Mesh(np.array(topology.devices[:1]), ("data",))
+    from dew.nn.kernels.generation import compile_only_tpus
+
+    return Mesh(np.array(compile_only_tpus(TPU_TOPOLOGIES[generation])[:1]), ("data",))
 
 
 def lower_tpu_case(fn, args, generation: str):

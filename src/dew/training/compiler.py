@@ -286,7 +286,7 @@ class Building:
                                           handed)(state.variables))
                 jax.block_until_ready(made[-1])
             except jax.errors.JaxRuntimeError as error:
-                if error.error_code_string != "RESOURCE_EXHAUSTED":
+                if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
                     raise
                 return None
             return made[-1], *allocation(made[-1])
