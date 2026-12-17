@@ -59,6 +59,46 @@ RECEIPT_CELLS = {"routed gate forward": grouped_cells.ROUTED_GATE,
 GH200 timed the template's walk at, as a model's call takes it unnamed (`gemm.BLOCKWISE_FP8`)."""
 
 
+@INTERPRETS
+@pytest.mark.parametrize("per", [1, 128], ids=["column scales", "weight blocks"])
+def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per):
+    """Row 17541: `gemm.blockwise_fp8_product` interpreted as a B200's runs the template's step-scaled walk on
+    tcgen05 (`MosaicStepScaledGmm`): each 128-deep window's partial scaled by its rows' and columns' fp32
+    scales as the epilogue promotes it, the epilogue loading them a few windows at a time
+    (`step_scales.persisted`: twenty windows, four loads), a scale a column or a weight block's; three
+    groups, one empty. Values powers of two over three binades and scales three times a power of two, so
+    every partial, scaling and sum is exact: bitwise XLA's arm (`xla_products.step_scaled`)."""
+    from dew.nn.kernels import tuning
+
+    rng = np.random.default_rng(17541)
+    rows, depth, width, steps = 384, 2560, 256, 20
+    sizes = jnp.asarray([128, 0, 256], jnp.int32)
+
+    def codes(shape):
+        return jnp.asarray(rng.choice([-1, 1], shape) * np.exp2(rng.integers(0, 3, shape)), jnp.float8_e4m3fn)
+
+    def scales(shape):
+        return jnp.asarray(0.75 * np.exp2(rng.integers(0, 2, shape)), jnp.float32)
+
+    operands = (codes((rows, depth)), codes((3, width, depth)), sizes, scales((steps, rows)),
+                scales((3, steps, width // per)))
+
+    def product(kernel):
+        with (generation.assumed("sm100"), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+              generation.routes() as routes):
+            out = jax.jit(lambda *each: gemm.blockwise_fp8_product(*each, out_dtype=jnp.float32,
+                                                                   interpret_on_cpu=True))(*operands)
+        launched = [each.config for each in seen
+                    if isinstance(each.op, grouped_quantized.MosaicStepScaledGmm)]
+        return np.asarray(out), launched, {(route.choice, route.kernel) for route in routes}
+
+    (native, configs, native_routes), (portable, _, xla_routes) = product("mosaic"), product("xla")
+    assert [config.family for config in configs] == ["tcgen05"], configs
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
+    np.testing.assert_array_equal(native, portable)
+
+
 def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:
     """`_shares_hold_check_1` against cuBLASLt's FP8 GEMM at extents a receipt timed on Hopper, as a
     model's call reaches it unnamed, through the template's walk (`gemm.BLOCKWISE_FP8`)."""

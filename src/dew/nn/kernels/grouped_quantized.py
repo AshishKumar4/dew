@@ -275,7 +275,8 @@ class MosaicStepScaledGmm(_ScaledGmm):
     """`MosaicGmm` of a blockwise-scaled FP8 product (`gemm.blockwise_fp8_product`, row 4518), planned on the
     call it is: each exactly summed `SCALE_DEPTH`-deep step's partial times its rows' and
     columns' scales before its add (`mosaic_gpu.gmm`'s `step_scales`), its rows' scales streamed beside its
-    ring (`gmm_allocations`' `step_scaled`), a column tile within one weight block's columns, and no split,
+    ring (`gmm_allocations`' `step_scaled`), or on tcgen05 each window's scaled as its epilogue promotes it
+    (`step_scales.persisted`, row 17541), a column tile within one weight block's columns, and no split,
     swap, prologue or pair (an epilogue reads its sums)."""
 
     STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)
@@ -291,7 +292,20 @@ class MosaicStepScaledGmm(_ScaledGmm):
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         within = SCALE_DEPTH % config.block_n == 0
-        return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
+        # An epilogue that scales its windows loads its own CTA's scales (`step_scales.persisted`): no pair.
+        alone = config.cluster == 1 or not self._windowed(ba, config, target)
+        return (config.splits == 1 and not config.swapped and within and alone
+                and super().candidate(ba, config, target))
+
+    def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
+        # An epilogue that scales its windows walks each tile's steps from its first: no tail parts them.
+        return None if self._windowed(ran, config, target) else super()._tail_plan(ba, ran, config, target)
+
+    def _windowed(self, ba, config: tiling.Tiles, target) -> bool:
+        """Whether its epilogue loads and applies its scales at `config` (`step_scales.windowed`)."""
+        from .templates.gemm import pricing, step_scales
+
+        return step_scales.windowed(pricing.family_of(config, self._operand_dtype(ba), target))
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         # Beside the exact product's live set, a step's column scales.
@@ -375,8 +389,9 @@ class MosaicStepScaledTgmm(_ScaledTgmm):
     FP8: ClassVar[bool] = True
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
-        # Its operands lie rows-contiguous, as Hopper's FP8 tensor cores read both.
-        return (jnp.dtype(dtype) in family.fp8_formats
+        # Its operands lie rows-contiguous, as Hopper's FP8 tensor cores read both; its walk scales each step,
+        # which a family whose persist promotes its windows walks plainly (`mosaic_tgmm`'s `exact_sums`).
+        return (jnp.dtype(dtype) in family.fp8_formats and not family.sums_in_persist
                 and ba.arguments['hooks'] == NO_HOOKS and bool(ba.arguments.get('exact_sums')))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:

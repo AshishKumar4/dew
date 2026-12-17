@@ -183,7 +183,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
     follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
     parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
-    (`formed_streams`)."""
+    (`formed_streams`). `step_scaled`, a step's rows' and columns' scales streamed beside its rings, or
+    staged for its epilogue where it scales each window (`step_scales.windowed`, `window_buffers`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -192,6 +193,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     extent = {'rows': block_m, 'depth': block_k}
     rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
     lhs_block = (block_k, block_m) if transpose_lhs else (block_m, block_k)
+    windowed = step_scaled and scales_of.windowed(family)
 
     def words(across: int) -> dict:
         if packed_format is not None:
@@ -210,7 +212,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **({'paired': (rhs_block, rhs_dtype)} if paired else {}),
               **dict.fromkeys(formed_streams(formed), (rhs_block, rhs_dtype)),
               **({JOINED: (lhs_block, dtype)} if joined else {}),
-              **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
+              **(scales_of.blocks(block_m, block_n) if step_scaled and not windowed else {}),
               # A block-scaled product's rows' and matrix's scales, a step's tiles of each (`gmm`'s
               # `mx_scales`), four scales a tile's row (`product.block_format`): the matrix's for every column
               # its accumulators hold (a CTA pair's both, `mosaic_sm100.PairedScaleRing`).
@@ -239,8 +241,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
         blocks = {**blocks, 'matrix': ((block_k, parts[0]), rhs_dtype),
                   MATRIX_TAIL: ((block_k, parts[1]), rhs_dtype)}
         accumulators = tuple(((part[0], width), jnp.float32) for width in parts)
+    windows = scales_of.window_buffers(family, tiles, block_n) if windowed else []
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
-                                held['fixed_barriers'], decoded),
+                                held['fixed_barriers'], decoded, windows),
                        quantized.outputs(part, dtypes, forms), accumulators,
                        tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
                              if name in blocks),

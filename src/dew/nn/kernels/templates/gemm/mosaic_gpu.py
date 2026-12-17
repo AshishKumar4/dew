@@ -533,14 +533,12 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   rows: int | None = None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
-    one MMA a step (CUTLASS's cooperative split at two), its prologue rewriting its share of the rows' slot,
-    its epilogue taking its share of each side tile. `lhs` is padded; `table` is `tile_groups`' at the pair's
-    rows (`gmm`). At `tiles.cluster` 2 a pair of multiprocessors runs two row tiles of one group, loading its
-    matrix block once (`Family.streams`' multicast); products spanning the pair take its blocks
-    (`_gmm_views`). A `paired` matrix streams beside the first into a second accumulator, times the same rows
-    (or `joined` rows); `formed` bf16 parts into the first (`formed_count`). A balanced `tail` (a dense
-    product's) shares the steps of the tiles past the whole waves over the programs, the last to arrive at a
-    tile adding the partials and storing it (`tail.Tail`, `mosaic.Family.fixed_up`); `chained`, a replay's."""
+    one MMA a step, its prologue rewriting its share of the rows' slot, its epilogue its share of each side
+    tile (and of a window's scales, `step_scales.persisted`). `lhs` is padded; `table` is `tile_groups`' at
+    the pair's rows. A pair of multiprocessors shares its matrix block (`Family.streams`' multicast) or its
+    products (`_gmm_views`). A `paired` matrix (or `joined` rows) streams into a second accumulator; `formed`
+    bf16 parts into the first (`formed_count`). A balanced `tail` shares the last wave's steps, the last
+    program at a tile adding the partials (`tail.Tail`, `mosaic.Family.fixed_up`); `chained`, a replay's."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -582,7 +580,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             mx=tables[1] is not None, packed_rows=packed_rows, packed_format=packed_format, dense=dense,
             chosen=bounded, scaled=(tables[0] is not None, scale_per, block_n), exact_sums=exact_sums,
             held=prefetch_held(tiles, k, dtype, generation.gpu_target()), formed=tables[4])
-        def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, *, streams):
+        def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, windows, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
             awaits = _SideAwaits(family, sides, tailed=tail is not None)
             def issue(wg, tile, walk, *, active):
@@ -615,6 +613,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
                            **_summed(family, tiles, exact_sums, allocations.held), producer=producer,
+                           **scales_of.persisted(family, windows, scale_gmems, tiles=tiles, steps=walk.steps,
+                                                 per=scale_per, interpret=bool(interpret)),
                            whole=allocations.whole, **_persisted(tiles),
                            chunks=tiles.stated(allocations.outputs, family), exchanged=allocations.exchanged,
                            **_prologue_rewrite(rewritten, family, prologue, (prologue_axes, prologue_gmems),
@@ -742,7 +742,8 @@ def _gmm_stepped_at(wg, tile, *, family: mosaic.Family, tiles: Tiles, dtype, pro
         _gmm_step, family=step_family, prologue=hook, prologue_axes=hook_axes, mine_rows=rows, idle=idle,
         transpose_rhs=transpose_rhs, matrices=matrices, interpret=interpret, first=tile[3],
         transpose_lhs=transpose_lhs, block_scaled=mx, packed_rows=packed_rows, packed_format=packed_format,
-        block_k=tiles.block_k, scaling=scales_of.scaling(scaled[0], scaled[1], scaled[2], tile[2], rows),
+        block_k=tiles.block_k, scaling=scales_of.scaling(
+            scaled[0] and not scales_of.windowed(family), scaled[1], scaled[2], tile[2], rows),
         chosen=chosen, formed=None if formed is None else 1 + len(formed), **refs)
     prefetching = idle is None and prefetches(
         family, matrices=len(matrices), prologue=hook, scaled=refs.get('decoded') is not None or mx,
@@ -1780,7 +1781,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         words = matrices.pop('matrix')[0]
         matrices |= {f'words_{q}': (words, lambda j, q=q: (0, groups_of * (first + j) + q))
                      for q in range(groups_of)}
-    if scale_gmems is not None:
+    if scale_gmems is not None and not scales_of.windowed(family):
         # Its rows' scales and its matrix's columns', a step's row of each (`step_scales`): the rows' at the
         row_scales, column_scales = scale_gmems
         block, _ = scales_of.column_block(column_tile, tiles.block_n, scale_per)
