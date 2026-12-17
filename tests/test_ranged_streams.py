@@ -17,10 +17,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from model_support import attending
 from reference_error import assert_as_exact
 
-from dew.interop import Pretrained
+from dew.interop import Pretrained, PretrainedDecoder
 from dew.nn.backbones.decoder_stack import Loop
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
@@ -606,3 +607,121 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     narrowed = [forms for forms in stored
                 if any(getattr(form, "narrowed", 0) == wide.run_columns(hc) for form in forms or ())]
     assert len(narrowed) == 1, (up, stored)
+
+
+RELEASED_MTP = (
+    "fc_embedding.weight", "fc_hidden.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight",
+    *(f"hyper_connection_mixer.{name}.weight" for name in ("hc_norm", "input_mix_weight_down",
+                                                          "input_mix_weight_up")),
+    *(f"layers.0.{site}_hyper_connection.{name}.weight" for site in ("attn", "mlp")
+      for name in ("block_inject_weight", "hc_norm", "input_mix_weight_down", "input_mix_weight_up")),
+    "layers.0.mlp.experts.down_proj", "layers.0.mlp.experts.gate_up_proj", "layers.0.mlp.gate.weight",
+    *(f"layers.0.mlp.shared_expert.{name}.weight" for name in ("down_proj", "gate_proj", "up_proj")),
+    "layers.0.mlp.shared_expert_gate.weight",
+    *(f"layers.0.self_attn.{name}.weight" for name in (
+        "indexer.index_qk_proj", "indexer.k_layernorm", "indexer.q_layernorm", "k_norm", "k_proj", "o_proj",
+        "q_norm", "q_proj", "v_proj")))
+"""The release's prediction layer's tensors below `mtp.`, all 31 (Qwen/Qwen3.8-Flash-Next's
+`model.safetensors.index.json`)."""
+
+
+@pytest.mark.parametrize(("kind", "indexer"), [("sliding_attention", {}),
+                                              ("full_attention", {"indexer_kv_heads": 2})],
+                         ids=["a kind no layer of the family is",
+                              "a full attention depth of two indexer heads"])
+def test_a_qwen4_exp_release_refuses_a_prediction_layer_its_layers_could_not_be(kind, indexer):
+    """A Qwen4-Exp release config over delta nets alone whose prediction layer (`mtp.layer_types`) is of a
+    kind no layer of the family is, or of full attention, whose QSA indexer the release states with two key
+    heads, is refused as such a layer is (`translate_config`; row 17290's review: the family checked its
+    layers' kinds and its indexer against the trunk's layers alone, and the depth fell back to the default
+    mixer, or kept an indexer its QSA depth does not run)."""
+    import json
+
+    from dew.interop.hf_decoders import translate_config
+
+    config = json.loads((FIXTURES / "qwen4-exp-tiny" / "config.json").read_text())
+    config |= {"layer_types": ["linear_attention"] * len(config["layer_types"]), "mtp_num_hidden_layers": 1,
+               "mtp": {"hybrid": True, "layer_types": [kind], "mtp_use_hidden_state_from_layer": None,
+                       "num_hidden_layers": 1}, **indexer}
+    with pytest.raises(ValueError):
+        translate_config(config)
+
+
+@pytest.mark.parametrize(("trunk", "kind"), [("qwen_sparse_attention", "linear_attention"),
+                                             ("linear_attention", "full_attention")],
+                         ids=["a delta net depth over full attention",
+                              "a full attention depth over delta nets"])
+def test_a_qwen4_exp_release_of_one_layer_kind_reads_its_prediction_layer_of_the_other(trunk, kind):
+    """A Qwen4-Exp release config whose layers are of one kind and whose prediction layer is of the other
+    (`mtp.layer_types`) reads its depth as that kind, its mixer the kind's as the release states it
+    (`translate_config`): a delta net's beside full attention alone, a full attention's beside delta nets
+    alone (row 17290's review: the depth's kind was read after the kinds' mixers, which read no field of a
+    kind no layer held, and a full attention depth was left unstated, which over delta nets alone builds
+    their kind)."""
+    import json
+
+    from dew.interop.hf_decoders import translate_config
+
+    config = json.loads((FIXTURES / "qwen4-exp-tiny" / "config.json").read_text())
+    config |= {"layer_types": [trunk] * len(config["layer_types"]), "mtp_num_hidden_layers": 1,
+               "mtp": {"hybrid": True, "layer_types": [kind], "mtp_use_hidden_state_from_layer": None,
+                       "num_hidden_layers": 1}}
+    fields = translate_config(config)
+    assert fields["mtp_layer_type"] == kind
+    mixer = {"linear_attention": "gated_delta_net", "full_attention": "qsa_attention"}[kind]
+    assert fields["kinds"][kind]["mixer"]["class"] == mixer
+
+
+@pytest.mark.parametrize(("trunk", "kind"), [(None, "full_attention"), (None, "linear_attention"),
+                                             ("linear_attention", "full_attention")],
+                         ids=["the release's", "a delta net depth", "a full attention depth over delta nets"])
+def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_back(tmp_path, trunk, kind):
+    """Qwen4-Exp's prediction layer, drawn beside the fixture's trunk (one depth over its streams, its gated
+    head and grouped hidden norm, no final norm: `MTPBlock`), saved in the family's layout holds the
+    release's prediction tensors (`RELEASED_MTP`) and nothing else below `mtp.`, and read back is the same
+    decoder, its trunk's and its depth's logits its own exactly, its depth drafting a speculative decode that
+    emits the greedy walk (row 17290: the release's prediction layer was left unread); a depth of the delta
+    net's kind (`mtp_layer_type`) reads back as its own (its review: the depth's `layer_types` were left
+    unwritten), a full attention depth over a trunk of delta nets alone reads back as its own (its next
+    review: it was left unstated, which over delta nets alone builds their kind), and a load keeping no depth
+    reads the release as the trunk alone (`prediction_depths=0`: the nested count was left at one)."""
+    from safetensors import safe_open
+
+    from dew.sampling import Sample, Sampling, Speculative, generate
+
+    loaded = _loaded("qwen4-exp-tiny")
+    # The fixture's hybrid trunk, its weights the release's, or a trunk of one kind, drawn whole.
+    layers = loaded.model.layer_types if trunk is None else (trunk,) * loaded.model.num_layers
+    model = loaded.model.clone(num_nextn_predict_layers=1, layer_types=layers,
+                               mtp_hyper_connections=loaded.model.hyper_connections,
+                               mtp_layer_type=None if (trunk, kind) == (None, "full_attention") else kind)
+    ids = jnp.asarray(np.random.default_rng(17290).integers(0, model.vocab_size, (2, 12)), jnp.int32)
+    drawn = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
+    held_weights = loaded.variables if trunk is None else {}
+    variables = {**drawn, **held_weights, "params": {**drawn["params"], **held_weights.get("params", {})}}
+    PretrainedDecoder.from_model(model, variables).save(tmp_path / "saved")
+    held = set()
+    for shard in (tmp_path / "saved").glob("*.safetensors"):
+        with safe_open(shard, "np") as tensors:
+            names = list(tensors.keys())
+            held.update(name.removeprefix("mtp.") for name in names if name.startswith("mtp."))
+    back = Pretrained.load(tmp_path / "saved", dtype="float32")
+    assert back.model == model
+    if (trunk, kind) == (None, "full_attention"):
+        assert sorted(held) == sorted(RELEASED_MTP)
+        alone = Pretrained.load(tmp_path / "saved", dtype="float32", prediction_depths=0).model
+        assert alone == model.clone(num_nextn_predict_layers=0, mtp_hyper_connections=None)
+
+    def logits(model, variables):
+        # The trunk's logits, and its depth's from the streams it reads (`hidden_and_mtp_inputs`).
+        _, streams = model.apply(variables, ids, method="hidden_and_mtp_inputs")
+        return model.apply(variables, ids), model.apply(variables, streams, ids, method="mtp_logits")[0]
+
+    for ours, theirs in zip(jax.tree.leaves(logits(back.model, back.variables)),
+                            jax.tree.leaves(logits(model, variables)), strict=True):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+    # Its depth drafts a speculative decode, which at zero temperature emits the greedy walk.
+    walked, speculated = (generate(back.model, back.variables, ids, 6, key=jax.random.key(0),
+                                   sampling=Sampling(temperature=0, strategy=strategy))
+                          for strategy in (Sample(), Speculative(block=3)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))

@@ -288,6 +288,32 @@ def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span):
     np.testing.assert_array_equal(np.asarray(native), np.asarray(product("xla")[0]))
 
 
+def test_an_mx_products_spanned_scales_are_its_banks_matrices_from_its_first():
+    """Row 17455: an MXFP8 product of two 128-row groups over a bank of eight 128-column matrices from its
+    second (`first`), every matrix's blocks scaled its own way, pinned on tcgen05 at a scale span of two
+    steps (`Tiles.scale_span`): each group's spanned matrix scales its own matrix's, the bank's stride of
+    column tiles a matrix (`mosaic_gpu._matrix_scales`), where its call's two groups set the stride and read
+    the fifth matrix's and past the bank. Interpreted as a B200's: bitwise each group's decoded product,
+    integers each quantized exactly and every sum exact."""
+    rng = np.random.default_rng(17455)
+    rows, depth, bank, first = 256, 512, 8, 1
+    # A block's exponent on a period of three blocks, offset by its matrix, so no two matrices' scales match.
+    exponent = 2.0 ** (np.arange(depth) // 32 % 3 - 1)
+    x = jnp.asarray(rng.integers(-3, 4, (rows, depth)) * exponent, jnp.float32)
+    w = jnp.asarray(rng.integers(-3, 4, (bank, depth, 128)) * exponent[None, :, None]
+                    * 2.0 ** (np.arange(bank) % 4)[:, None, None], jnp.float32)
+    rows_q = formats.MxFp8.quantized(x, tiled=True)
+    matrices = formats.MxFp8.quantized(w, transpose=True, tiled=True)
+    sizes = jnp.asarray([128, 128], jnp.int32)
+    tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=2)
+    with generation.assumed("sm100"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
+        native = jax.jit(lambda: grouped_quantized.MosaicMxGmm()(
+            rows_q.codes, matrices.codes, sizes, (), (), None, jnp.int32(first), out_dtype="float32",
+            trans_rhs=True, interpret=True, scales=(rows_q.scales, matrices.scales)))()
+    expected = jnp.concatenate([x[:128] @ w[first], x[128:] @ w[first + 1]])
+    np.testing.assert_array_equal(np.asarray(native), np.asarray(expected))
+
+
 @pytest.mark.parametrize("span", [2, 3, 16])
 def test_a_scale_span_is_whole_spans_of_a_block_scaled_products_unsplit_steps(span):
     """Row 16429: a tile whose scale rings hold `span` steps a slot (`Tiles.scale_span`) launches a

@@ -1781,69 +1781,150 @@ mod kani_proofs {
         ]
     }
 
+    /// A two-node graph of ordered kinds: node 0's edge to `dst0` and node 1's to `dst1`, or both
+    /// nodes sharing both edges.
+    struct TwoNodes {
+        edges: [u32; 2],
+        edge_starts: [usize; 2],
+        edge_ends: [usize; 2],
+        edge_count: usize,
+    }
+
+    impl TwoNodes {
+        fn new(dst0: u32, dst1: u32, shared: bool) -> Self {
+            TwoNodes {
+                edges: [dst0, dst1],
+                edge_starts: if shared { [0, 0] } else { [0, 1] },
+                edge_ends: if shared { [2, 2] } else { [1, 2] },
+                edge_count: if shared { 4 } else { 2 },
+            }
+        }
+
+        fn view(&self) -> GraphView<'_> {
+            GraphView {
+                kinds: &[1, 2],
+                payload_starts: &[0, 0],
+                payload_ends: &[0, 0],
+                payloads: &[],
+                edge_starts: &self.edge_starts,
+                edge_ends: &self.edge_ends,
+                edges: &self.edges,
+            }
+        }
+
+        /// Tarjan's component of each node and which components reach a cycle, checking that
+        /// Tarjan visits both nodes and every edge and that both nodes' components reach a cycle
+        /// (each node has an edge, so each reaches a cycle in a finite graph).
+        fn components(&self) -> ([u32; 2], [bool; 2]) {
+            let g = self.view();
+            assert!(arena_valid(g).is_ok());
+            let mut index = [u32::MAX; 2];
+            let mut lowlink = [0u32; 2];
+            let mut on_stack = [false; 2];
+            let mut tarjan_stack = [0usize; 2];
+            let mut call_node = [0usize; 2];
+            let mut call_edge = [0usize; 2];
+            let mut scc_offsets = [0usize; 3];
+            let mut scc_members = [0usize; 2];
+            let mut node_scc = [u32::MAX; 2];
+            let (scc_count, members_len, visited_nodes, visited_edges) = tarjan_multi_root_core(
+                g,
+                &[0, 1],
+                &mut index,
+                &mut lowlink,
+                &mut on_stack,
+                &mut tarjan_stack,
+                &mut call_node,
+                &mut call_edge,
+                &mut scc_offsets,
+                &mut scc_members,
+                &mut node_scc,
+            );
+            assert!(scc_count >= 1 && scc_count <= 2);
+            assert_eq!(members_len, 2);
+            assert_eq!(visited_nodes, 2);
+            assert_eq!(visited_edges, self.edge_count);
+            let mut reaches = [false; 2];
+            compute_reaches_cycle_core(
+                g,
+                scc_count,
+                &scc_offsets,
+                &scc_members,
+                &node_scc,
+                &mut reaches,
+            );
+            assert!(reaches[node_scc[0] as usize]);
+            assert!(reaches[node_scc[1] as usize]);
+            (node_scc, reaches)
+        }
+    }
+
+    /// On every two-node graph of ordered kinds: Tarjan visits both nodes and every edge, and both
+    /// nodes' components reach a cycle.
     #[kani::proof]
     #[kani::unwind(8)]
     fn verify_tarjan_and_reaches_cycle_no_panic_2nodes() {
-        let kinds = [1u8, 2u8];
-        let payload_starts = [0usize, 0];
-        let payload_ends = [0usize, 0];
-        let payloads: [u8; 0] = [];
         let dst0: u32 = kani::any();
         let dst1: u32 = kani::any();
         kani::assume(dst0 < 2 && dst1 < 2);
-        let shared: bool = kani::any();
-        let edges = [dst0, dst1];
-        let edge_starts = if shared { [0usize, 0] } else { [0usize, 1] };
-        let edge_ends = if shared { [2usize, 2] } else { [1usize, 2] };
-        let expected_edges = if shared { 4usize } else { 2usize };
-        let g = GraphView {
-            kinds: &kinds,
-            payload_starts: &payload_starts,
-            payload_ends: &payload_ends,
-            payloads: &payloads,
-            edge_starts: &edge_starts,
-            edge_ends: &edge_ends,
-            edges: &edges,
-        };
-        assert!(arena_valid(g).is_ok());
-        let mut index = [u32::MAX; 2];
-        let mut lowlink = [0u32; 2];
-        let mut on_stack = [false; 2];
-        let mut tarjan_stack = [0usize; 2];
-        let mut call_node = [0usize; 2];
-        let mut call_edge = [0usize; 2];
-        let mut scc_offsets = [0usize; 3];
-        let mut scc_members = [0usize; 2];
-        let mut node_scc = [u32::MAX; 2];
-        let (scc_count, members_len, visited_nodes, visited_edges) = tarjan_multi_root_core(
-            g,
-            &[0, 1],
-            &mut index,
-            &mut lowlink,
-            &mut on_stack,
-            &mut tarjan_stack,
-            &mut call_node,
-            &mut call_edge,
-            &mut scc_offsets,
-            &mut scc_members,
-            &mut node_scc,
-        );
-        assert!(scc_count >= 1 && scc_count <= 2);
-        assert_eq!(members_len, 2);
-        assert_eq!(visited_nodes, 2);
-        assert_eq!(visited_edges, expected_edges);
-        let mut reaches = [false; 2];
-        compute_reaches_cycle_core(
-            g,
-            scc_count,
-            &scc_offsets,
-            &scc_members,
-            &node_scc,
-            &mut reaches,
-        );
-        // Every vertex has out-degree >= 1 in a finite 2-node graph, so every root reaches a cycle.
-        assert!(reaches[node_scc[0] as usize]);
-        assert!(reaches[node_scc[1] as usize]);
+        TwoNodes::new(dst0, dst1, kani::any()).components();
+    }
+
+    /// On each of the eight two-node graphs of ordered kinds, one after another: the cyclic
+    /// preorder from both roots numbers both nodes (each ordinal below two), counting both nodes
+    /// and every edge once. The graphs are enumerated rather than chosen symbolically, which keeps
+    /// the model checker's formula to each graph's own run.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_cyclic_preorder_numbers_both_2nodes() {
+        for dst0 in [0u32, 1] {
+            for dst1 in [0u32, 1] {
+                for shared in [false, true] {
+                    let two = TwoNodes::new(dst0, dst1, shared);
+                    let (node_scc, reaches) = two.components();
+                    let mut local_ord = [u32::MAX; 2];
+                    let mut order_buf = [0usize; 2];
+                    let mut cached_unordered: Vec<Vec<u32>> = Vec::with_capacity(2);
+                    let mut call_node = [0usize; 2];
+                    let mut call_edge = [0usize; 2];
+                    let dag_hashes = [[0u8; 32]; 2];
+                    let mut shallow_computed = [false; 2];
+                    let mut shallow_cache = [[0u8; 32]; 2];
+                    let mut disc_computed = [false; 2];
+                    let mut disc_cache = [[0u8; 32]; 2];
+                    let mut work_nodes = 0usize;
+                    let mut work_edges = 0usize;
+                    let mut encoded_bytes = 0u64;
+                    let mut sort_comparisons = 0usize;
+                    let mut tie = false;
+                    let order_len = cyclic_preorder(
+                        two.view(),
+                        &[0, 1],
+                        &node_scc,
+                        &reaches,
+                        &dag_hashes,
+                        &mut shallow_computed,
+                        &mut shallow_cache,
+                        &mut disc_computed,
+                        &mut disc_cache,
+                        &mut local_ord,
+                        &mut order_buf,
+                        &mut cached_unordered,
+                        &mut call_node,
+                        &mut call_edge,
+                        &mut work_nodes,
+                        &mut work_edges,
+                        &mut encoded_bytes,
+                        &mut sort_comparisons,
+                        &mut tie,
+                    );
+                    assert_eq!(order_len, 2);
+                    assert_eq!(work_nodes, 2);
+                    assert_eq!(work_edges, two.edge_count);
+                    assert!(local_ord[0] < 2 && local_ord[1] < 2);
+                }
+            }
+        }
     }
 
     #[kani::proof]

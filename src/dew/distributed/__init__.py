@@ -7,6 +7,7 @@ Dew's own layers read the same engine (`dew._coordination`). Where a run's array
 (`MeshSpec`) and its layout over it (`Layout`), is `dew.distributed.placement`'s."""
 
 from dew._coordination import (
+    PeerCancelled,
     PeerFailure,
     agree_process_phase,
     agreed,
@@ -18,5 +19,6 @@ from dew._coordination import (
 from dew.collective import collective_host
 from dew.distributed.placement import Layout, MeshSpec
 
-__all__ = ["Layout", "MeshSpec", "PeerFailure", "agree_process_phase", "agreed", "agreed_same",
-           "agreement_patience", "broadcast_from_process_zero", "collective_host", "from_every_process"]
+__all__ = ["Layout", "MeshSpec", "PeerCancelled", "PeerFailure", "agree_process_phase", "agreed",
+           "agreed_same", "agreement_patience", "broadcast_from_process_zero", "collective_host",
+           "from_every_process"]

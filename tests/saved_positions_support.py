@@ -5,7 +5,8 @@ before this Dew's, phases on their own streams, a bounded mixture laid out and s
 through a configured step taken to a bound, streamed and read into memory, and a seeded mix of two named
 corpora; before the condition encoders moved to dew.interop (row 5996), phases and a mix whose steps depend
 on one (`Conditioned`); under plan 15, phases whose first runs a step with a field no repr shows (`Hidden`),
-which plan 16 on describes."""
+which plan 16 on describes; and before an elastic ramped read moved its batches as they come, one whose
+shuffle moves them (`elastic_ramped_moved`)."""
 
 import dataclasses
 
@@ -105,10 +106,31 @@ def conditioned_mixture():
                    loading=READ)
 
 
+def kept_whole(row) -> bool:
+    """Every row kept: a filter, which each reader of an elastic read runs over its whole order."""
+    return True
+
+
+def elastic_ramped_moved():
+    """64 rows of uneven work read elastically, its filter read per share, balanced eight a batch and ramped
+    from 4 records a step, its batches shuffled two at a time after its batch with no count held there: its
+    batches moved whole (`dew.data.balance._delivered_stream`)."""
+    from dew.data import WorkBalance
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    rows = [{"id": np.int32(index), "text": np.ones(8, np.int32),
+             "text_segment_ids": np.asarray([1] * (1 + index % 8) + [0] * (7 - index % 8), np.int32)}
+            for index in range(64)]
+    chain = (Pipeline(Memory(rows)).repeat().filter(kept_whole, identity="saved-kept@1")
+             .batch(8, balance=WorkBalance(steps=1)).shuffle(9, window=2).elastic())
+    return ramped(compile(chain, loading=READ), Ramp(start=4, increment=4, samples=8))
+
+
 SAVED = {"step_phases": (step_phases, 2), "step_phases_later": (step_phases, 5),
          "bounded_mixture_strided": (lambda: bounded_mixture("strided"), 2),
          "bounded_mixture_held": (lambda: bounded_mixture("held"), 3), "taken": (taken, 3),
          "taken_in_memory": (lambda: taken(read="memory"), 3), "mixture": (mixture, 3),
          "conditioned_phases": (conditioned_phases, 5), "conditioned_mixture": (conditioned_mixture, 3),
-         "hidden_phases": (hidden_phases, 5)}
+         "hidden_phases": (hidden_phases, 5), "elastic_ramped_moved": (elastic_ramped_moved, 3)}
 """Each saved position's loader and the steps read before it was saved."""
