@@ -141,9 +141,9 @@ def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stor
     """A hooked launch's outputs in `stored_as`' order: each written one as it is (`written`), each
     `RowSums`' its parts' sums along the row (`summed`, `parts` of them an output) side by side, `[rows,
     parts]`, rounded once to its dtype."""
-    written, sums = iter(written), iter(summed)
+    outputs, sums = iter(written), iter(summed)
     return tuple(jnp.stack([next(sums) for _ in range(parts)], axis=-1).astype(layout.dtype)
-                 if isinstance(layout, RowSums) else next(written) for layout in stored_as)
+                 if isinstance(layout, RowSums) else next(outputs) for layout in stored_as)
 
 
 @dataclasses.dataclass(frozen=True)
