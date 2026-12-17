@@ -9,9 +9,14 @@ it and none at the end; its attention layers read the keys their QSA indexer pic
 an n-gram per-layer embedding to the streams first (`Engram.ple_conv_kernel_size`, `PLELayer`). The
 release stores each n-gram table in `split_ngram_parts` equal row shards, which a load stacks into one
 leaf and an export writes back shard by shard (`ShardedTable`); its buffers, the multipliers and the
-primes' layout, are checked against the ones Dew derives from the config and written back as stored, as
-is the prediction layer (`mtp.*`) transformers leaves out (`_keys_to_ignore_on_load_unexpected`,
-modeling_qwen4_exp.py:1535) and builds and runs none of.
+primes' layout, are checked against the ones Dew derives from the config and written back as stored.
+Its prediction layer (`mtp.*`), which transformers leaves out (`_keys_to_ignore_on_load_unexpected`,
+modeling_qwen4_exp.py:1535) and builds and runs none of, is one depth over the trunk's streams
+(`MTPBlock` under the trunk's gated sites): the embedding and each stream projected apart
+(`fc_embedding`, `fc_hidden`, after `pre_fc_norm_embedding` and the streams' grouped
+`pre_fc_norm_hidden`), one hybrid layer of the trunk's QSA attention and experts, its streams read by
+its own gated head (`hyper_connection_mixer`), and no final norm, as the trunk has none: the release's 31
+`mtp.*` tensors (Qwen/Qwen3.8-Flash-Next's `model.safetensors.index.json` and its shards' headers).
 """
 
 from __future__ import annotations
@@ -23,13 +28,15 @@ import numpy as np
 
 from dew import _records
 from dew.interop.config_records import NativeFields
-from dew.interop.decoder_config import DecoderSpelling, integer, kind_mixer
+from dew.interop.decoder_config import DecoderSpelling, inert, integer, kind_mixer, single_depth
 from dew.interop.decoder_parts import (
     DELTA_NET_ROUTES,
     DecoderFamily,
     DecoderFields,
     Renames,
+    declared_depths,
     in_layer,
+    prediction_routes,
     refuse,
     spelled,
 )
@@ -39,6 +46,7 @@ from dew.interop.families.qwen import (
     FUSED_EXPERTS,
     qwen_experts,
     qwen_hybrid,
+    qwen_mtp_depth,
 )
 from dew.interop.layouts import ConfigLayout, ConfigPart, Nested, Route, Slot, Table, constant, one_of, unread
 from dew.interop.unread import Stored, equal
@@ -176,16 +184,53 @@ QWEN4_EXP_CONFIG = ConfigLayout(
            lambda model: model.hyper_connections),
     qwen_experts(count=512, top_k=10, width=512, shared=512, normalized=True, scheduled=False),
     ConfigPart(_engram, _engram_written),
-    # The prediction layer's fields, which transformers reads nowhere (the module doc), the cache's slot
-    # count it derives from the PLE (configuration_qwen4_exp.py:172), and the delta net's state dtype,
-    # Dew's fp32 already (as Qwen3.5's, `QWEN35_TEXT`).
-    ConfigPart(lambda hf_config, used, record: record, lambda model: {'mtp_num_hidden_layers': 0}),
-    unread('mtp', 'mtp_num_hidden_layers', 'mtp_use_dedicated_embeddings', 'number_of_conv_states',
-           'mamba_ssm_dtype'),
+    # The prediction layer (the module doc), over the streams; the cache's slot count transformers derives
+    # from the PLE (configuration_qwen4_exp.py:172), and the delta net's state dtype, Dew's fp32 already (as
+    # Qwen3.5's, `QWEN35_TEXT`).
+    single_depth('mtp_num_hidden_layers'),
+    ConfigPart(_prediction, _prediction_written, keys=('mtp',)),
+    inert('mtp_use_dedicated_embeddings', 'the released prediction layer shares embeddings and head',
+          neutral=False),
+    unread('number_of_conv_states', 'mamba_ssm_dtype'),
     # Its streams carry the residual with no norms around them and none at the end.
     constant('pre_norms', value=False), constant('final_norm', value=False))
 """Qwen4-Exp's config, both ways: the hybrid Qwen block under its streams, its QSA indexer, its experts
 on every layer and its n-gram lookups."""
+
+
+def _prediction(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+    """The prediction layer's own config (`mtp`), both ways with `_prediction_written`: its count the depth
+    `mtp_num_hidden_layers` states, reading the trunk's last streams (`mtp_use_hidden_state_from_layer`
+    null); its streams the trunk's where it has a depth (`mtp_hyper_connections`)."""
+    used.add('mtp')
+    own = _records.record(hf_config.get('mtp') or {}, 'mtp')
+    depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
+    if own.get('mtp_use_hidden_state_from_layer') is not None:
+        refuse(f"mtp.mtp_use_hidden_state_from_layer={own['mtp_use_hidden_state_from_layer']!r}",
+               "the prediction layer reads the trunk's last streams")
+    if _records.integer(own.get('num_hidden_layers', depth), 'mtp.num_hidden_layers') != depth:
+        refuse(f"mtp.num_hidden_layers={own['num_hidden_layers']!r}",
+               f'it counts the prediction layers mtp_num_hidden_layers does, {depth}')
+    if depth:
+        record['mtp_hyper_connections'] = record['hyper_connections'].copy()
+    return record
+
+
+def _prediction_written(model: CausalTransformer) -> Mapping[str, object]:
+    return {'mtp': {'mtp_use_hidden_state_from_layer': None,
+                    'num_hidden_layers': model.num_nextn_predict_layers}}
+
+
+_MTP_LEAVES = {
+    'fc_embedding.weight': ('e_proj', 'kernel'),
+    'fc_hidden.weight': ('h_proj', 'kernel'),
+    'pre_fc_norm_embedding.weight': ('enorm', 'scale'),
+    'pre_fc_norm_hidden.weight': ('hnorm', 'scale'),
+    **{f'hyper_connection_mixer.{name}.weight': ('hc_head', name, 'kernel')
+       for name in ('input_mix_weight_down', 'input_mix_weight_up')},
+    'hyper_connection_mixer.hc_norm.weight': ('hc_head', 'hc_norm', 'scale'),
+}
+"""The prediction layer's own tensors below `mtp.` (the module doc), its head the trunk's kind (`_HEAD`)."""
 
 
 def _lookups(config: Mapping[str, object]) -> dict[str, np.ndarray]:
@@ -225,17 +270,21 @@ def _buffer(name: str) -> bool:
     return '.ple.ple_embedding.' in name and name.rsplit('.', 1)[-1] in _BUFFERS
 
 
+_BLOCK = Table(*DELTA_NET_ROUTES, spelled(_NAMES, leaves=_HEAD, layer_leaves=_LEAVES))
+"""A layer's names, the prediction layer's block's too: the hybrid Qwen block's and its streams'."""
+
 _ROUTES = Table(
-    # The prediction layer, which transformers reads nowhere, and the tables' buffers (`_lookups`): no
-    # leaf, written back as stored.
+    # The prediction layer's, where the record declares it (`declared_depths`); one a record declares none of
+    # no leaf, written back as stored, as the tables' buffers (`_lookups`).
+    prediction_routes('mtp.', 'mtp', _MTP_LEAVES, _BLOCK, block_stored='mtp.layers.0.',
+                      when=declared_depths()),
     Route('mtp.{rest}', None, MappingProxyType({'rest': Slot(r'.+')})),
     in_layer('ple.ple_embedding.{buffer}', None, {'buffer': one_of(*_BUFFERS)}),
     # A table's row shard, its slice of the stacked table (`ShardedTable`).
     in_layer('ple.ple_embedding.ngram_embedding.shard_{index}.weight',
              'engram/shards/{index}/embed/embedding'),
     # Its hyper-connected linear layers hold a delta net, under the delta net's names.
-    *DELTA_NET_ROUTES,
-    spelled(_NAMES, leaves=_HEAD, layer_leaves=_LEAVES))
+    _BLOCK)
 """Qwen4-Exp's names: the hybrid Qwen block's, its streams' and its n-gram tables' (`_LEAVES`, `_HEAD`)."""
 
 
@@ -258,6 +307,7 @@ QWEN4_EXP_TEXT = DecoderFamily(
     derived=_lookups,
     constants=_qwen4_exp_constants,
     packed=FUSED_EXPERTS,
+    prediction_depth=qwen_mtp_depth,
     prediction_counts=('mtp_num_hidden_layers',),
     preserve_source_layout=True,
     padding_idx=True,

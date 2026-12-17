@@ -17,10 +17,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from model_support import attending
 from reference_error import assert_as_exact
 
-from dew.interop import Pretrained
+from dew.interop import Pretrained, PretrainedDecoder
 from dew.nn.backbones.decoder_stack import Loop
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
@@ -606,3 +607,59 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     narrowed = [forms for forms in stored
                 if any(getattr(form, "narrowed", 0) == wide.run_columns(hc) for form in forms or ())]
     assert len(narrowed) == 1, (up, stored)
+
+
+RELEASED_MTP = (
+    "fc_embedding.weight", "fc_hidden.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight",
+    *(f"hyper_connection_mixer.{name}.weight" for name in ("hc_norm", "input_mix_weight_down",
+                                                          "input_mix_weight_up")),
+    *(f"layers.0.{site}_hyper_connection.{name}.weight" for site in ("attn", "mlp")
+      for name in ("block_inject_weight", "hc_norm", "input_mix_weight_down", "input_mix_weight_up")),
+    "layers.0.mlp.experts.down_proj", "layers.0.mlp.experts.gate_up_proj", "layers.0.mlp.gate.weight",
+    *(f"layers.0.mlp.shared_expert.{name}.weight" for name in ("down_proj", "gate_proj", "up_proj")),
+    "layers.0.mlp.shared_expert_gate.weight",
+    *(f"layers.0.self_attn.{name}.weight" for name in (
+        "indexer.index_qk_proj", "indexer.k_layernorm", "indexer.q_layernorm", "k_norm", "k_proj", "o_proj",
+        "q_norm", "q_proj", "v_proj")))
+"""The release's prediction layer's tensors below `mtp.`, all 31 (Qwen/Qwen3.8-Flash-Next's
+`model.safetensors.index.json`)."""
+
+
+def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_back(tmp_path):
+    """Qwen4-Exp's prediction layer, drawn beside the fixture's trunk (one depth over its streams, its gated
+    head and grouped hidden norm, no final norm: `MTPBlock`), saved in the family's layout holds the
+    release's prediction tensors (`RELEASED_MTP`) and nothing else below `mtp.`, and read back is the same
+    decoder, its trunk's and its depth's logits its own exactly, its depth drafting a speculative decode that
+    emits the greedy walk (row 17290: the release's prediction layer was left unread)."""
+    from safetensors import safe_open
+
+    from dew.sampling import Sample, Sampling, Speculative, generate
+
+    loaded = _loaded("qwen4-exp-tiny")
+    model = loaded.model.clone(num_nextn_predict_layers=1,
+                               mtp_hyper_connections=loaded.model.hyper_connections)
+    ids = jnp.asarray(np.random.default_rng(17290).integers(0, model.vocab_size, (2, 12)), jnp.int32)
+    drawn = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
+    variables = {**drawn, **loaded.variables, "params": {**drawn["params"], **loaded.variables["params"]}}
+    PretrainedDecoder.from_model(model, variables).save(tmp_path / "saved")
+    held = set()
+    for shard in (tmp_path / "saved").glob("*.safetensors"):
+        with safe_open(shard, "np") as tensors:
+            held.update(name.removeprefix("mtp.") for name in tensors.keys() if name.startswith("mtp."))
+    assert sorted(held) == sorted(RELEASED_MTP)
+    back = Pretrained.load(tmp_path / "saved", dtype="float32")
+    assert back.model == model
+
+    def logits(model, variables):
+        # The trunk's logits, and its depth's from the streams it reads (`hidden_and_mtp_inputs`).
+        _, streams = model.apply(variables, ids, method="hidden_and_mtp_inputs")
+        return model.apply(variables, ids), model.apply(variables, streams, ids, method="mtp_logits")[0]
+
+    for ours, theirs in zip(jax.tree.leaves(logits(back.model, back.variables)),
+                            jax.tree.leaves(logits(model, variables)), strict=True):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+    # Its depth drafts a speculative decode, which at zero temperature emits the greedy walk.
+    walked, speculated = (generate(back.model, back.variables, ids, 6, key=jax.random.key(0),
+                                   sampling=Sampling(temperature=0, strategy=strategy))
+                          for strategy in (Sample(), Speculative(block=3)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))

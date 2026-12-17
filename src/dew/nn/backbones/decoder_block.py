@@ -46,7 +46,6 @@ from ..hyper_connections import (
     GatedResidual,
     HyperConnection,
     HyperConnections,
-    HyperHead,
     carried_parts,
     collapse_streams,
     enter_streams,
@@ -1918,8 +1917,13 @@ class MTPBlock(nn.Module):
     model width, and passed through one decoder block. The released MTP
     weights were trained with this composition. With `hyper_connections`, the
     embedding and the raw residual streams are projected separately
-    (`e_proj`, `h_proj`) and summed. Prediction steps may use a KV cache that
-    is allocated separately from the trunk's.
+    (`e_proj`, `h_proj`) and summed, the block's streams collapsed after it by
+    the trunk's kind of head (`stream_head`: V4's learned one, Qwen4-Exp's
+    gated read), the streams normed each by its own scale where the head is
+    gated (`RMSNorm(groups=hc_mult)`, as Qwen4-Exp's sites norm them). It ends
+    in a final norm where its model's trunk does (`normed`: Qwen4-Exp's none).
+    Prediction steps may use a KV cache that is allocated separately from the
+    trunk's.
     """
     # The composition of vLLM's deepseek_mtp.py, glm4_moe_mtp.py and qwen3_5_mtp.py.
     mixer: Callable[..., nn.Module]
@@ -1927,6 +1931,7 @@ class MTPBlock(nn.Module):
     emb_features: int
     wiring: BlockWiring
     hyper_connections: HyperConnections | None = None
+    normed: bool = True
     norm_eps: float = 1e-5
     scale_offset: bool = False
     scale_after_cast: bool = False
@@ -1957,7 +1962,8 @@ class MTPBlock(nn.Module):
         count = sum(projection_flops(lengths, *shape) for shape in maps.values())
         if self.hyper_connections is not None:
             count += (self.hyper_connections.hc_mult - 1) * projection_flops(lengths, *maps['h_proj'])
-            count += HyperHead(self.hyper_connections, self.emb_features, parent=None).model_flops(lengths)
+            count += stream_head(self.hyper_connections, self.emb_features, self.norm_eps,
+                                 parent=None).model_flops(lengths)
         return count + counter(self._decoder(parent=None), lengths)
 
     def _decoder(self, **scope):
@@ -1972,7 +1978,10 @@ class MTPBlock(nn.Module):
             RMSNorm, epsilon=self.norm_eps, scale_offset=self.scale_offset,
             scale_after_cast=self.scale_after_cast, dtype=self.dtype)
         self.enorm = norm(name='enorm')
-        self.hnorm = norm(name='hnorm')
+        # A gated head's streams normed each by its own scale, as its sites norm them (`GatedResidual`).
+        spec = self.hyper_connections
+        self.hnorm = norm(name='hnorm', groups=spec.hc_mult) if spec is not None and spec.gated else norm(
+            name='hnorm')
         maps = self.projections()
         def dense(name):
             return Dense(maps[name][1], use_bias=False, dtype=self.dtype, kernel_axes=(None, "embed"),
@@ -1985,10 +1994,10 @@ class MTPBlock(nn.Module):
             # residual streams; the trunk's collapsed/normed state is not read.
             self.e_proj = dense('e_proj')
             self.h_proj = dense('h_proj')
-            self.hc_head = HyperHead(spec=self.hyper_connections, emb_features=self.emb_features,
-                                     norm_eps=self.norm_eps, name='hc_head')
+            self.hc_head = stream_head(self.hyper_connections, self.emb_features, self.norm_eps,
+                                       dtype=self.dtype, precision=self.precision, name='hc_head')
         self.block = self._decoder(name='block')
-        self.final_norm = norm(name='final_norm')
+        self.final_norm = norm(name='final_norm') if self.normed else None
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
@@ -2014,15 +2023,23 @@ class MTPBlock(nn.Module):
         else:
             if hidden.ndim != 4 or hidden.shape[-2] != self.hyper_connections.hc_mult:
                 raise ValueError("mHC prediction needs the trunk's uncollapsed residual streams")
-            fused = self.e_proj(self.enorm(embeds))[:, :, None, :] + self.h_proj(self.hnorm(hidden))
+            fused = self.e_proj(self.enorm(embeds))[:, :, None, :] + self.h_proj(self._streams_normed(hidden))
         predicted = self.block(
             fused, train=train, attention_metadata=attention_metadata, decode=decode,
             prediction_phase=prediction_phase)
         streams = predicted
         if self.hyper_connections is not None:
-            predicted = self.hc_head(predicted)
-        normalized = residual_normed(self.final_norm, predicted)
+            predicted = collapse_streams(predicted, self.hc_head)
+        normalized = predicted if self.final_norm is None else residual_normed(self.final_norm, predicted)
         return normalized, normalized if self.hyper_connections is None else streams
+
+    def _streams_normed(self, hidden):
+        """The trunk's streams `[B, S, hc_mult, D]` normed (`hnorm`): each stream alike, or each by its own
+        scale under a gated head, its norm over the streams side by side."""
+        spec = self.hyper_connections
+        if spec is None or not spec.gated:
+            return self.hnorm(hidden)
+        return self.hnorm(hidden.reshape(*hidden.shape[:-2], -1)).reshape(hidden.shape)
 
 
 __all__ = ["DECODER_REMAT", "BlockWiring", "DecoderBlock", "MTPBlock", "Mixture", "RematPolicy",
