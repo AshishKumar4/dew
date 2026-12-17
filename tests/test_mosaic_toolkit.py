@@ -717,10 +717,11 @@ STORED_TILE = (64, 128)
 """A tile `_stored_tiles` stores, bf16, staged at the 128-byte swizzle."""
 
 
-def _stored_tiles(parts: int, *, apart: bool, interpret=False):
+def _stored_tiles(parts: int, *, apart: bool, interpret=False, pending: int | None = None):
     """A launch storing `parts` bf16 tiles (`STORED_TILE`, the first all ones, the next all twos) by a
     B200's family (`RingFamily.stored`) to the consecutive rows of its output, through one staging tile in
-    turn or, `apart`, a tile each (`stores.stored`'s tuple)."""
+    turn or, `apart`, a tile each (`stores.stored`'s tuple); with `pending`, deferred (`wait=False`) behind
+    its own wait for at most that many stores in flight, the launch's last wait its own."""
     from dew.nn.kernels.templates import mosaic_sm100, swizzling
 
     rows, columns = STORED_TILE
@@ -732,7 +733,10 @@ def _stored_tiles(parts: int, *, apart: bool, interpret=False):
                   for part in range(parts)]
         views = [o_ref.at[pl.ds(part * rows, rows)] for part in range(parts)]
         if parts:
-            mosaic_sm100.RINGS.stored(values, views, smem=tuple(tiles[:parts]) if apart else tiles[0])
+            mosaic_sm100.RINGS.stored(values, views, smem=tuple(tiles[:parts]) if apart else tiles[0],
+                                      wait=pending is None, pending=pending)
+        if pending is not None:
+            mosaic_sm100.RINGS.store_wait(0)
 
     out = jax.ShapeDtypeStruct((2 * rows, columns), jnp.bfloat16)
     return plgpu.kernel(body, out_type=out, scratch_types=[staging, staging], interpret=interpret or None)()
@@ -746,11 +750,13 @@ def test_a_stores_writes_meet_no_barrier_of_their_own_and_parts_apart_share_one_
     before and after a store (`stores.written`'s `ordered`), which met a GDN states walk's chunk 18 times a
     chunk (row 16802). Two parts through one tile meet a commit's and a wait's more, the second part's; two
     through a tile each (`smem` a tuple) as many as one: both written before one fence, copied as one store
-    group."""
+    group. A deferred store stating the stores it leaves in flight (`pending`) meets its own wait's barrier
+    and its commit's, the wait after it the launch's own: no barrier past a wait its caller made apart."""
     from dew.nn.kernels.templates import assembled, sass
 
-    def barriers(parts: int, *, apart: bool = False) -> int:
-        executable = lowered_for(lambda: _stored_tiles(parts, apart=apart), (), "sm100").compile()
+    def barriers(parts: int, *, apart: bool = False, pending: int | None = None) -> int:
+        executable = lowered_for(lambda: _stored_tiles(parts, apart=apart, pending=pending), (),
+                                 "sm100").compile()
         elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
             executable)) if entry.kind == "mosaic_gpu")
         listing = sass.sass_listing(elf)
@@ -759,6 +765,7 @@ def test_a_stores_writes_meet_no_barrier_of_their_own_and_parts_apart_share_one_
 
     none, one = barriers(0), barriers(1)
     assert (one - none, barriers(2) - one, barriers(2, apart=True) - one) == (3, 2, 0)
+    assert barriers(1, pending=0) - barriers(0, pending=0) == 2
 
 
 @COMPILES_ON_CPU
