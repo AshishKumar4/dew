@@ -8,21 +8,20 @@ boundaries, GELU `±FLT_MAX` finite tails, and complete elimination of Python `e
 from __future__ import annotations
 
 import hashlib
-import shutil
-import subprocess
 import sys
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import z3
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from reference_error import assert_as_exact
 
 import _rime
 from dew import algebra
-from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
+from dew._rime.algebra import FactCall, ProgramBuilder, Term, eq, rewrite, var
 from dew.algebra import (
     carry,
     cost,
@@ -239,108 +238,107 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     assert isinstance(carry.CARRIED.ruleset, str)
 
 
-def test_algebra_smt_audit_and_mandatory_z3_proofs():
-    """All compiler and runtime rule actions are accounted for and proven unsat by Z3."""
+def _z3_answer(script: str) -> z3.CheckSatResult:
+    """Z3's answer to an SMT-LIB2 refutation script."""
+    solver = z3.Solver()
+    solver.from_string(script)
+    return solver.check()
+
+
+def _divisors(rule: dict) -> dict[str, bool]:
+    """Each divisor a rule's facts bind through `log2_floor` (its existence means `|y| >= 2^floor`,
+    so `y != 0`), and whether a fact `0 <= floor` also bounds it to `|y| >= 1`."""
+    facts = rule.get("facts", rule.get("when", []))
+    floors = {}
+    for fact in facts:
+        if fact["kind"] == "eq":
+            for floor, call in ((fact["lhs"], fact["rhs"]), (fact["rhs"], fact["lhs"])):
+                if (floor["kind"] == "var" and call["kind"] == "call" and call["op"] == "log2_floor"
+                        and call["args"][0]["kind"] == "var"):
+                    floors[floor["name"]] = call["args"][0]["name"]
+    bounds = [fact["expr"]["args"] for fact in facts
+              if fact["kind"] == "expr" and fact["expr"]["kind"] == "call" and fact["expr"]["op"] == "<="]
+    return {
+        divisor: [{"kind": "int", "value": 0}, {"kind": "var", "name": floor}] in bounds
+        for floor, divisor in floors.items()
+    }
+
+
+def _consts(expr: z3.ExprRef, out: dict[str, z3.ExprRef]) -> dict[str, z3.ExprRef]:
+    """The free constants of a Z3 expression, by name."""
+    if z3.is_const(expr) and expr.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+        out[str(expr)] = expr
+    for child in expr.children():
+        _consts(child, out)
+    return out
+
+
+def _check_divisors(ob: dict, rule: dict) -> set[bool]:
+    """Checks with Z3 that an obligation's discharged facts about each divisor its rule's facts
+    bind are equivalent to what those facts state, `y != 0` or `|y| >= 1`; returns the kinds of
+    statement it checked."""
+    names: dict[str, z3.ExprRef] = {}
+    for assertion in z3.parse_smt2_string(ob["smtlib2"]):
+        _consts(assertion, names)
+    guards = [z3.parse_smt2_string(f"(assert {fact})", decls=names)[0] for fact in ob["discharged_facts"]]
+    checked = set()
+    for divisor, at_least_one in _divisors(rule).items():
+        if divisor not in names:
+            continue
+        y = names[divisor]
+        own = [guard for guard in guards if set(_consts(guard, {})) == {divisor}]
+        stated = z3.Or(y >= 1, y <= -1) if at_least_one else y != 0
+        solver = z3.Solver()
+        solver.add(z3.Xor(z3.And(*own), stated))
+        assert solver.check() == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}] on {divisor}"
+        checked.add(at_least_one)
+    return checked
+
+
+def test_z3_proves_every_audited_rewrite_and_admits_each_divisor_its_rule_states():
+    """Z3 proves every real-arithmetic obligation the audit draws from the compiler's rulesets and
+    from runtime rules, and finds a model for a wrong rewrite through the same pipeline. A division
+    becomes an obligation only under its rule's own divisor facts, whose guards admit exactly the
+    divisors those facts state, in the compiler's reciprocal rules as in runtime ones."""
     audit = _rime.algebra_smt_audit()
-    obligations = audit["obligations"]
-    classified = audit["classified_non_smt"]
-    audited_sets = set(audit["rulesets_audited"])
-    assert {
-        "facts",
-        "identities",
-        "contracted",
-        "stable",
-        "linear",
-        "reuse",
-        "joined",
-        "summed",
-        "undifferentiated extrema",
-        "carrying",
-        "carried",
-        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
-        "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
-        "a scan's chunk [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-        "chunk shapes [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
-    } <= audited_sets
-    # 24 fixed compiler rulesets + all 104 legal structural ChunkSpec flag combinations × 2 = 232.
-    assert len(audit["rulesets_audited"]) == 232
-    assert len(obligations) + len(classified) == int(audit["total_union_actions"])
-    # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
-    assert len(obligations) == 16
-
-    # Also audit a runtime-declared ruleset through the exact same Rust SMT-LIB2 pipeline.
-    x_var, p_var = var("x", Term), var("p", int)
-    rt_rule = rewrite(x_var.unary("neg", p_var).unary("neg", p_var)).to(x_var)
-    rt_audit = _rime.algebra_smt_audit_runtime(
-        "runtime_double_neg", [{"name": "double neg", "rules": [rt_rule.to_ast_dict()]}]
-    )
-    assert len(rt_audit["obligations"]) == 1
-    assert len(rt_audit["classified_non_smt"]) == 0
-    assert int(rt_audit["total_union_actions"]) == 1
-    all_obligations = [*obligations, *rt_audit["obligations"]]
-
-    # Contracted FMA marker-only rules (`x*y+z`, `x*y-z`) are explicitly classified as marker erasure,
-    # never vacuous `(assert (not (= E E)))` obligations, and match actual lowering semantics.
-    marker_entries = [
-        entry
-        for entry in classified
-        if entry["ruleset"] == "contracted" and entry["reason"] == "marker_erasure_identity"
+    x, y, z, p, floor = var("x"), var("y"), var("z"), var("p", int), var("floor", int)
+    quotient = x.binary("mul", y, p).binary("div", z, p)
+    regrouped = x.binary("mul", y.binary("div", z, p), p)
+    divisor = eq(floor).to(FactCall("log2_floor", (z,)))
+    rules = [
+        rewrite(x.unary("neg", p).unary("neg", p)).to(x),
+        rewrite(x.unary("neg", p)).to(x),
+        rewrite(x.binary("fmul", y, p).binary("fadd", z, p)).to(x.binary("mul", y, p).binary("add", z, p)),
+        rewrite(quotient).to(regrouped),
+        rewrite(quotient).to(regrouped, divisor),
+        rewrite(quotient).to(regrouped, divisor, FactCall("<=", (0, floor))),
     ]
-    assert len(marker_entries) == 2
-    assert {ob["ruleset"] for ob in obligations} == {"identities", "contracted", "stable", "linear", "reuse"}
+    asts = [rule.to_ast_dict() for rule in rules]
+    runtime = _rime.algebra_smt_audit_runtime("runtime", [{"name": "witnesses", "rules": asts}])
+    held = {ob["rule_index"]: ob for ob in runtime["obligations"]}
+    classified = {entry["rule_index"]: entry["reason"] for entry in runtime["classified_non_smt"]}
+    assert set(held) == {0, 1, 4, 5}
+    assert classified == {2: "marker_erasure_identity", 3: "unproven_divisor_domain"}
+    assert _z3_answer(held[1]["smtlib2"]) == z3.sat
 
-    # Stable unguarded division rules MUST NOT receive invented nonzero guards.
-    unproven_divs = [
-        entry
-        for entry in classified
-        if entry["ruleset"] == "stable" and entry["reason"] == "unproven_divisor_domain"
-    ]
-    assert len(unproven_divs) == 2
-
-    # Reuse rules discharge `(not (= y 0.0))` strictly from `log2_floor(y)` with distinct guard sets.
-    reuse_obs = [ob for ob in obligations if ob["ruleset"] == "reuse"]
-    assert len(reuse_obs) == 2
-    assert all("(not (= y 0.0))" in ob["discharged_facts"] for ob in reuse_obs)
-    assert reuse_obs[0]["discharged_facts"] != reuse_obs[1]["discharged_facts"]
-
-    # Mandatory real Z3 execution (fail loudly if no Z3 solver is installed).
-    z3_bin = shutil.which("z3")
-    z3_mod = None
-    if z3_bin is None:
-        try:
-            import z3 as z3_pkg
-
-            z3_mod = z3_pkg
-        except ImportError:
-            pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
-
-    for ob in all_obligations:
+    for ob in [*audit["obligations"], held[0], held[4], held[5]]:
         assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
-        script = str(ob["smtlib2"])
-        assert "(set-logic QF_NRA)" in script and "(check-sat)" in script
-        if z3_bin is not None:
-            proc = subprocess.run(
-                [z3_bin, "-smt2", "-in"],
-                input=script,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            assert proc.returncode == 0, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stderr}"
-            assert proc.stdout.strip().splitlines()[-1] == "unsat", (
-                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stdout}\n{script}"
-            )
-        else:
-            assert z3_mod is not None
-            solver = z3_mod.Solver()
-            solver.from_string(script)
-            assert solver.check() == z3_mod.unsat, (
-                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {solver.check()}\n{script}"
-            )
+        assert _z3_answer(ob["smtlib2"]) == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]"
+
+    compiled = {
+        (rs["name"], family["name"], index): rule
+        for rs in _rime.algebra_rulesets_ast()
+        for family in rs["families"]
+        for index, rule in enumerate(family["rules"])
+    }
+    stated = {at_least_one for rule in compiled.values() for at_least_one in _divisors(rule).values()}
+    proven = set()
+    for ob in audit["obligations"]:
+        if (rule := compiled.get((ob["ruleset"], ob["family"], ob["rule_index"]))) is not None:
+            proven |= _check_divisors(ob, rule)
+    assert proven == stated
+    assert _check_divisors(held[4], asts[4]) == {False}
+    assert _check_divisors(held[5], asts[5]) == {True}
 
 
 def test_proofs_nan_guard_norm_track_and_primitive_identity():
@@ -807,3 +805,149 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
             root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
         )
         assert ok_res["status"] == "complete"
+
+
+def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]},
+        {"format": True, "optimum": 1.0, "chosen": [1.0]},
+        {"format": fmt, "optimum": True, "chosen": [1.0]},
+        {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
+        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]},
+        {"format": fmt, "optimum": 1.0, "chosen": [False]},
+        {"format": fmt, "optimum": 1.0, "chosen": "x"},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
+    )
+
+
+def _assert_linked_verdicts_dir_refused(tmp_path, monkeypatch, good_name: str, good_raw: bytes):
+    """Verifies symlinked `verdicts/` refuses valid reads/CLI and `keep_verdict` leaves its target intact."""
+    sentinel_dir = tmp_path / "external_target"
+    sentinel_dir.mkdir()
+    sentinel_file = sentinel_dir / f"{good_name}.json"
+    sentinel_file.write_bytes(good_raw)
+    linked_root = tmp_path / "linked_root"
+    linked_root.mkdir()
+    (linked_root / stored.VERDICTS).symlink_to(sentinel_dir)
+    linked_path = linked_root / stored.VERDICTS / f"{good_name}.json"
+    with monkeypatch.context() as mp:
+        mp.setenv("DEW_DERIVED_DIR", str(linked_root))
+        stored.keep_verdict(good_name, 9.5, np.asarray([1.0, 2.0]), dual_bound=9.0)
+        assert stored.verdict(good_name, 2) == stored.Verdict(None, refused=True)
+    assert sentinel_file.read_bytes() == good_raw
+    assert sorted(p.name for p in sentinel_dir.iterdir()) == [f"{good_name}.json"]
+    with pytest.raises(_rime.StoreTornError):
+        _rime.algebra_store_write_verdict_file(good_name, str(linked_path), b"{}")
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(linked_path))
+    return linked_path
+
+
+def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
+    """`_rime` verifies `RIMEDER1` verdict bytes/files and `python -m _rime_store verify` runs
+    without importing `jax`, `numpy`, or `dew` in a fresh interpreter."""
+    import json
+    import os
+    import subprocess
+
+    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    probe_code = (
+        "import _rime_store, sys; "
+        "assert not [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; print('ok')"
+    )
+    probe = subprocess.run(
+        [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
+    )
+    assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+    good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
+    stored.keep_verdict(good_name, 1.5, np.asarray([0.0, 1.0]), dual_bound=1.25)
+    good_path = tmp_path / stored.VERDICTS / f"{good_name}.json"
+    good_raw = good_path.read_bytes()
+    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
+    assert not _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw)
+    assert not _rime.algebra_store_verify_verdict_file("f" * 40, str(good_path))
+    tampered = bytearray(good_raw)
+    tampered[-1] ^= 0x01
+    assert not _rime.algebra_store_verify_verdict_bytes(good_name, bytes(tampered))
+    float_fmt_id = "c" * 40
+    float_fmt_path = tmp_path / stored.VERDICTS / f"{float_fmt_id}.json"
+    float_fmt_raw = stored._framed(float_fmt_id, {"format": float(fmt), "optimum": 1.0, "chosen": [1.0]})
+    float_fmt_path.write_bytes(float_fmt_raw)
+    assert stored.verdict(good_name, 2).held is not None
+    assert stored.verdict(float_fmt_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw)
+    assert not _rime.algebra_store_verify_verdict_file(float_fmt_id, str(float_fmt_path))
+    for idx, rec in enumerate(_bad_verdict_records(fmt)):
+        bad_id = f"{idx:040x}"
+        assert not _rime.algebra_store_verify_verdict_bytes(bad_id, stored._framed(bad_id, rec)), rec
+    legacy_body = json.dumps({"format": 2, "optimum": 1.0, "chosen": [1.0]}, sort_keys=True)
+    legacy_sum = hashlib.blake2b(f"{good_name}\n{legacy_body}".encode(), digest_size=20).hexdigest()
+    assert not _rime.algebra_store_verify_verdict_bytes(good_name, f"{legacy_sum}\n{legacy_body}".encode())
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(tmp_path / stored.VERDICTS))
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(tmp_path / "missing.json"))
+    sym_id, sym_target = "d" * 40, tmp_path / "real_verdict.json"
+    sym_target.write_bytes(stored._framed(sym_id, {"format": fmt, "optimum": 1.0, "chosen": [1.0]}))
+    sym_path = tmp_path / stored.VERDICTS / f"{sym_id}.json"
+    sym_path.symlink_to(sym_target)
+    linked_dir_verdict = _assert_linked_verdicts_dir_refused(tmp_path, monkeypatch, good_name, good_raw)
+    assert not _rime.algebra_store_verify_verdict_file(sym_id, str(sym_path))
+    assert stored.verdict(sym_id, 1) == stored.Verdict(None, refused=True)
+    oversized_id = "e" * 40
+    oversized_payload = (
+        f'{{"format":{fmt},"optimum":1.0,"chosen":[1.0]' + (" " * _rime.ALGEBRA_MAX_VERDICT_BYTES) + "}"
+    ).encode()
+    oversized_raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(oversized_id), oversized_payload)
+    oversized_path = tmp_path / stored.VERDICTS / f"{oversized_id}.json"
+    oversized_path.write_bytes(oversized_raw)
+    assert not _rime.algebra_store_verify_verdict_bytes(oversized_id, oversized_raw)
+    assert not _rime.algebra_store_verify_verdict_file(oversized_id, str(oversized_path))
+    assert stored.verdict(oversized_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_write_verdict_file(
+        "f" * 40, str(tmp_path / stored.VERDICTS / f"{'f' * 40}.json"), oversized_payload
+    )
+    bad_ver_id = "9" * 40
+    bad_ver_path = tmp_path / stored.VERDICTS / f"{bad_ver_id}.json"
+    bad_ver_body = (
+        b"RIMEDER1" + (99).to_bytes(4, "little") + bytes.fromhex(_rime.algebra_store_key_hex(bad_ver_id))
+        + (2).to_bytes(8, "little") + b"{}"
+    )
+    bad_ver_path.write_bytes(bad_ver_body)
+    bad_ver_path.write_bytes(bad_ver_body + bytes.fromhex(_rime.blake3_file(str(bad_ver_path))))
+    assert stored.verdict(bad_ver_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_verify_verdict_file(bad_ver_id, str(bad_ver_path))
+    bad_path = tmp_path / stored.VERDICTS / f"{'a' * 40}.json"
+    bad_path.write_bytes(bytes(tampered))
+    derived_file, short_file = tmp_path / f"{good_name}.json", tmp_path / stored.VERDICTS / "short.json"
+    derived_file.write_bytes(good_raw)
+    short_file.write_bytes(good_raw)
+    missing_verdict = tmp_path / stored.VERDICTS / f"{'b' * 40}.json"
+    batch = [
+        str(oversized_path), str(sym_path), str(linked_dir_verdict), str(bad_ver_path),
+        str(float_fmt_path), str(good_path), str(bad_path), str(derived_file),
+        str(short_file), str(missing_verdict),
+    ]
+    cli = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "-z"],
+        input=b"\0".join(p.encode() for p in batch) + b"\0", capture_output=True, check=False, env=env,
+    )
+    assert cli.returncode == 0, cli.stderr.decode(errors="replace")
+    assert cli.stdout.decode().splitlines() == [
+        f"bad\t{oversized_path}\tinvalid verdict", f"bad\t{sym_path}\tinvalid verdict",
+        f"bad\t{linked_dir_verdict}\tinvalid verdict", f"bad\t{bad_ver_path}\tinvalid verdict",
+        f"bad\t{float_fmt_path}\tinvalid verdict", f"ok\t{good_path}",
+        f"bad\t{bad_path}\tinvalid verdict", f"bad\t{derived_file}\tnot a verdict",
+        f"bad\t{short_file}\tnot a verdict", f"bad\t{missing_verdict}\tinvalid verdict",
+    ]
+    pos = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", str(good_path), str(bad_path)],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert pos.returncode == 0 and pos.stdout.splitlines() == [
+        f"ok\t{good_path}", f"bad\t{bad_path}\tinvalid verdict",
+    ], pos.stderr
+    assert subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
+        capture_output=True, text=True, check=False, env=env,
+    ).returncode != 0

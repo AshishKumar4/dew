@@ -189,8 +189,21 @@ its value: the kernel as its compile names it, and each resource it needs, reque
 JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`, `resource_asked`)."""
 
 
+MEMORY_ALLOCATION_FAILURE = "tf-allocator-allocation-error"
+"""The payload XLA's RESOURCE_EXHAUSTED carries where an allocation failed for want of memory
+(`kMemoryAllocationFailurePayloadKey`; error_payloads.proto's `MemoryAllocationFailure`, its value: the
+device, the bytes asked, whether the memory was the host's, and the allocator), the CUDA driver's out of
+memory among them."""
+
+AUTOTUNE_EXHAUSTED = "https://openxla.org/gpu/autotune_exhausted/"
+"""The payload XLA's NOT_FOUND carries where a GPU autotuner found no config to pick
+(`kAutotuneExhaustedPayloadKey`; error_payloads.proto's `AutotuneExhausted`, its value: each config it tried,
+the outcome of its profiling and whether that ran out of device memory, and each backend excluded beside
+them)."""
+
+
 @functools.cache
-def _payload_message(key: str) -> type:
+def payload_type(key: str) -> type:
     """The message class of the payload XLA keys `key`, from the schema its bindings state
     (`error_payloads_descriptor`, `error_payload_messages`)."""
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -202,13 +215,37 @@ def _payload_message(key: str) -> type:
     return message_factory.GetMessageClass(pool.FindMessageTypeByName(bindings.error_payload_messages[key]))
 
 
+def _payload(payloads: Mapping[str, bytes], key: str):
+    """The payload XLA keyed `key` among an error's `payloads` (`JaxRuntimeError.payloads`), read as its
+    message (`payload_type`); None where the error carries none: what XLA states of a failure beside its
+    message, read instead of the message's text."""
+    return payload_type(key).FromString(payloads[key]) if key in payloads else None
+
+
+def out_of_device_memory(code: str, payloads: Mapping[str, bytes], *, backend: str | None = None) -> bool:
+    """Whether a refusal, by its status `code` and the causes it states beside its message (`payloads`,
+    `JaxRuntimeError.payloads`), is the device's memory run out: an allocation failure of the device
+    (`MEMORY_ALLOCATION_FAILURE`, not the host's), wherever XLA met it, the CUDA driver's among them; a GPU
+    autotuner that found no config to pick (NOT_FOUND, `AUTOTUNE_EXHAUSTED`) where it tried configs and every
+    one ran out of the device's memory as it ran; or on a TPU (`backend`, the running one's where unnamed),
+    whose runtime states no cause, its status RESOURCE_EXHAUSTED. A kernel's refusal for registers or for a
+    block's resources states none, and is no memory refusal; nor is an autotuner's config that failed to
+    compile, failed its redzone check or gave wrong results, or a backend excluded beside them."""
+    if (failure := _payload(payloads, MEMORY_ALLOCATION_FAILURE)) is not None:
+        return not failure.host
+    if code == "NOT_FOUND" and (exhausted := _payload(payloads, AUTOTUNE_EXHAUSTED)) is not None:
+        return bool(exhausted.candidates) and all(
+            candidate.outcome == exhausted.EXECUTION_FAILED and candidate.out_of_memory
+            for candidate in exhausted.candidates)
+    return code == "RESOURCE_EXHAUSTED" and (backend or generation.backend()) == "tpu"
+
+
 def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
     """What a kernel of the program XLA refused asked of `resource` (a `KernelResourceExceeded` need's, by
     its name: 'SHARED_MEMORY_BYTES', 'TENSOR_MEMORY_COLUMNS') past a block's, read from the refusal's
     payload among its error's `payloads` (`KERNEL_RESOURCE_EXCEEDED`); None where none states it."""
-    if KERNEL_RESOURCE_EXCEEDED not in payloads:
+    if (exceeded := _payload(payloads, KERNEL_RESOURCE_EXCEEDED)) is None:
         return None
-    exceeded = _payload_message(KERNEL_RESOURCE_EXCEEDED).FromString(payloads[KERNEL_RESOURCE_EXCEEDED])
     return next((need.requested for need in exceeded.needs
                  if need.DESCRIPTOR.fields_by_name["resource"].enum_type.values_by_number[need.resource].name
                  == resource), None)

@@ -2345,8 +2345,19 @@ class DecoderFamily:
         stated = {**self.defaults, **config}
         counts = {*self.prediction_counts,
                   *(alias for alias, name in self.aliases.items() if name in self.prediction_counts)}
-        changed = {name: kept for name in counts
-                   if type(count := stated.get(name)) is int and count > kept}
+        changed: dict = {}
+        # A nested count, by its dotted path, rewritten in its block, the block's other fields kept.
+        for name in sorted(counts):
+            *parents, field = name.split('.')
+            block = changed.get(parents[0], stated.get(parents[0])) if parents else stated
+            if not isinstance(block, Mapping):
+                continue
+            held = _at_path(block, parents[1:])
+            if held is not None and type(count := held.get(field)) is int and count > kept:
+                if parents:
+                    changed[parents[0]] = _with_path(block, [*parents[1:], field], kept)
+                else:
+                    changed[field] = kept
         return changed if self.whole_drafter is None else {**changed, **self.whole_drafter(stated, kept)}
 
     def readings(self, tensors: Mapping[str, Stored],
@@ -2443,3 +2454,18 @@ def decoder_axes(model) -> dict[tuple[str, ...], tuple[str | None, ...]]:
     shapes alone over one row of token ids (`boxed_axes`): the table a loaded tree of it is placed by,
     as a run's objective holds its own (`Objective.parameter_axes`)."""
     return drawn_axes(model.init, np.zeros((1, 2), np.int32))
+
+
+def _at_path(node: Mapping[str, object] | None, path: Sequence[str]) -> Mapping[str, object] | None:
+    """`node`'s mapping at the keys `path` names in turn, None where one holds none."""
+    for key in path:
+        held = node.get(key) if node is not None else None
+        node = held if isinstance(held, Mapping) else None
+    return node
+
+
+def _with_path(node: Mapping[str, object], path: Sequence[str], value: int) -> dict:
+    """`node` with its count at the keys `path` names in turn `value`, every other entry as it stands."""
+    head, *rest = path
+    return {**node, head: value if not rest else _with_path(_records.record(node.get(head) or {}, head), rest,
+                                                             value)}

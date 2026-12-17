@@ -31,7 +31,7 @@ from benchmark_cases import checkpoint_fields
 from dew import _cache
 from dew.interop import sources
 from dew.nn.backbones import CausalTransformer
-from dew.nn.kernels import generation, tuning_run
+from dew.nn.kernels import generation, pick_store, tuning_run
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer, TrainerAdvanced
 from dew.training._lowering import Lowered
@@ -87,7 +87,7 @@ def main() -> None:
     # A store exists once a launch has been measured on this GPU model: a step with no Pallas launch
     # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none, read as none (a bucket's too).
     path = _cache.kernel_picks_path(jax.devices()[0].device_kind)
-    stored, _ = tuning_run._read(path)
+    stored, _ = pick_store._read(path)
     for ba, _, timings in stored.values():
         if timings:
             config = timings.fastest_config

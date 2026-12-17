@@ -574,6 +574,16 @@ def prediction_depths(model: nn.Module) -> int:
     return model.num_nextn_predict_layers if isinstance(model, Predicting) else 0
 
 
+def drafting_depths(model: nn.Module, strategy: Strategy | None) -> int | None:
+    """The prediction depths a decode under `strategy` keeps state for (`decode_ops`' `depths`): the
+    model's where it drafts with them or its block drafter (a speculation, a tree's), none where it draws
+    its own tokens or drafts with its loop's first passes (`Speculative.draft_passes`)."""
+    looping = isinstance(strategy, Speculative) and strategy.draft_passes is not None
+    if not isinstance(strategy, Speculative | strategies.TreeSpeculative) or looping:
+        return None
+    return prediction_depths(model)
+
+
 def rebuild_position(model: nn.Module) -> int | None:
     """The position past which the model's cached keys go stale, so a row
     crossing it recomputes its prefix (LongRoPE's switch of factors), or
@@ -663,10 +673,11 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     capacity = model.max_seq_len if isinstance(model, Bounded) else None
 
     def run(state: DecoderState, tokens: jax.Array, valid: jax.Array, *, rebuilds: bool = True,
-            tree: TreeBlock | None = None, staging: bool = False
+            tree: TreeBlock | None = None, staging: bool = False, passes: int | None = None
             ) -> tuple[DecoderState, jax.Array, jax.Array | None]:
         width = tokens.shape[1]
         layout = _step_layout(state, width, tree)
+        counted = {} if passes is None else {"loop_passes": passes}  # `DecodeOps.shallow`'s first passes
 
         def append(valid):
             # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).
@@ -675,7 +686,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
                     {**params, "cache": state.cache}, jnp.where(valid, tokens, pad_id), decode=True,
                     coordinates=layout(valid), mutable=["cache", *recorded, *([STAGED] if staging else [])],
                     rngs=None, method="states_and_logits" if exposed else None, capture_intermediates=False,
-                    **at, **adapter_field(state.adapters))
+                    **at, **counted, **adapter_field(state.adapters))
 
         history, lengths, drafts, rebuilt = state.tokens, state.lengths, state.drafts, None
         if original is not None and history is not None and lengths is not None:
@@ -726,16 +737,19 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     def advance(state: DecoderState, token: jax.Array, active: jax.Array) -> DecoderState:
         return run(state, token[:, None], active[:, None])[0]
 
+
     def reindex(state: DecoderState, rows: jax.Array) -> DecoderState:
         return _reindexed(state, rows)
 
+    loop = model.loop if isinstance(model, Looped) else None
     regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None,
-                                  looped=isinstance(model, Looped) and model.loop is not None)
+                                  looped=loop is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
     ops = functools.partial(DecodeOps, advance, reindex, run, crosses=crossed, capacity=capacity,
-                            regrouped=regrouped, commit=_commit)
+                            regrouped=regrouped, commit=_commit,
+                            shallow=None if loop is None else functools.partial(_shallow, run, loop.steps))
     if blocks is not None:
         made = ops(record=blocks[0], draft=blocks[1])
     elif not depths or not exposed:
@@ -744,6 +758,19 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         made = ops(*_drafting(model, params, pad_id), depths)
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
+
+
+def _shallow(run: Callable[..., tuple[DecoderState, jax.Array, jax.Array | None]], steps: int,
+             state: DecoderState, token: jax.Array, active: jax.Array,
+             passes: int) -> tuple[DecoderState, jax.Array]:
+    """`DecodeOps.shallow`: `token` fed through the first `passes` of a loop's `steps` passes by `run`
+    (`decode_ops`' call), its state and logits, over a cache no verify reads after it: no rebuild, the full
+    loop's verify holding the one a block takes."""
+    if not 1 <= passes < steps:
+        raise ValueError(f"a draft runs fewer of the loop's passes than its {steps}, one at least: "
+                         f"draft_passes={passes}")
+    drafted, logits, _ = run(state, token[:, None], active[:, None], rebuilds=False, passes=passes)
+    return drafted, logits[:, -1]
 
 
 def _commit(before: DecoderState, after: DecoderState, kept: jax.Array) -> DecoderState:
@@ -913,8 +940,7 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
         empty = jnp.zeros((batch * n, 0), jnp.float32)
         return Generation(prompt, jnp.zeros(batch * n, jnp.int32),
                           jnp.zeros(batch * n, bool), empty, empty)
-    drafting = isinstance(strategy, Speculative | strategies.TreeSpeculative)
-    ops = decode_ops(model, params, pad_id, prediction_depths(model) if drafting else None, progress)
+    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress)
     state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress)
     start = StepState(
         tokens=jnp.concatenate([inputs.tokens, jnp.zeros((batch, trips), jnp.int32)], axis=1),

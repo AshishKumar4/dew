@@ -183,6 +183,28 @@ class SpanWalks(NamedTuple):
     stated: tuple[int, ...] | None
     total: int
     walks: int
+
+    def boxes(self, span: int) -> int:
+        """The block-scale copies a stream of the tile takes at `span` steps a box, each walk's boxes its own
+        (its last read whole): a stated walk of `s` steps `ceil(s / span)` (a dense gradient's two steps one
+        box at a span of two, row 16429 review); walks of unstated lengths their most over their total
+        steps, each nonempty walk at most one box partly filled, `(total + n (span - 1)) // span` of its
+        `n` nonempty walks at most (96 steps over 48 walks take at most 72 two-step boxes, row 17456), never
+        more than its steps."""
+        if self.stated is not None:
+            return sum(-(-each // span) for each in self.stated)
+        walking = min(self.walks, self.total)
+        return (self.total + walking * (span - 1)) // span
+
+    def spans(self, widest: int) -> tuple[int, ...]:
+        """The spans a tile whose walks' slots are each their own takes (`mosaic.ScaleSpans.ragged`), widest
+        first, up to `widest` (a tensor map's box) and its longest walk: each the least span copying its
+        number of boxes (`boxes`), as a wider one of as many reads more steps' scales past the walks (walks
+        of 3 and 3 steps copy 2 boxes at a span of 3, where the powers of two copied 4 at 2, row 17457)."""
+        longest = min(widest, max(self.stated, default=0) if self.stated is not None else self.total)
+        found = [span for span in range(1, longest + 1)
+                 if span == 1 or self.boxes(span) < self.boxes(span - 1)]
+        return tuple(reversed(found)) or (1,)
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
 
 class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
@@ -368,7 +390,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def launch_family(self, ba, config: tiling.Tiles, target) -> mosaic.Family:
         """The family its launch at `config` runs on `target`, at the dtype its products multiply in
-        (`_operand_dtype`, `pricing.family_of`)."""
+        (`_operand_dtype`, `pricing.family_of`), its scale spans' mode its launch's (`mosaic.ScaleSpans`:
+        whole spans of every tile's stated steps; a kernel gradient's walks' each its own, `MosaicTgmm`): the
+        one resolution its legality, resources, price and schedule read."""
         from .templates.gemm import pricing
 
         return pricing.family_of(config, self._operand_dtype(ba), target)
@@ -391,7 +415,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates.gemm.hooks import column_local
 
         dtype = ba.arguments['tokens'].dtype
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
+        family = self.launch_family(ba, config, target)
         columns = pricing.tile_columns(config, family)
         block = (config.block_m, columns, config.block_k)
         if not family.budgets_registers or targets.tpu(target):
@@ -695,11 +719,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return tile
         walks = self._span_walks(ba, tile, steps, target)
         best, least = tile, self._span_seconds(ba, tile, walks, target)
-        for span in (span for span in self._scale_spans(ba, steps) if span > 1):
+        for span in (span for span in self._scale_spans(ba, walks) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
             if not self._admits(ba, spanned, target):  # its span the launch's (`_span_refuses`) among them
                 continue
-            family = self._span_family(ba, spanned, target)
+            family = self.launch_family(ba, spanned, target)
             planned = resources.plan([self.launch_of(ba, spanned, target)], family, target,
                                      programs=spanned.programs)
             if (planned is not None and planned[0].stages >= tile.stages
@@ -715,13 +739,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         _, depth, _ = self._generated_extents(ran)
         return None if depth is None or depth % tile.block_k else depth // tile.block_k
 
-    def _scale_spans(self, ba, steps: int) -> tuple[int, ...]:
-        """The scale spans the call `ba`'s walks of `steps` steps take, widest first
-        (`mosaic_sm100.scale_spans`): a product's whole divisors of them, every tile's walk alike."""
+    def _scale_spans(self, ba, walks: SpanWalks) -> tuple[int, ...]:
+        """The scale spans the call `ba`'s tile's `walks` take, widest first (`mosaic_sm100.scale_spans`): a
+        product's whole divisors of its one walk's steps, every tile's walk alike."""
         from .templates.mosaic_sm100 import scale_spans
 
         del ba
-        return scale_spans(steps)
+        return scale_spans(walks.total)
 
     def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs as its epilogue reads them out: a column-local hook
@@ -1112,14 +1136,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """`legal`'s judgment with `candidate` its candidate rule: the call as `config` runs it (`_ran`), a
         candidate whose ring and registers the planner holds."""
         from .templates import resources
-        from .templates.gemm import pricing
 
         if not self.tiled_hooks(ba):
             return False
         ran, tile = self._ran(ba, config, target)
         if not candidate(ran, tile, target):
             return False
-        family = pricing.family_of(tile, self._operand_dtype(ran), target)
+        family = self.launch_family(ran, tile, target)
         registers, plan = self._tail(ba, config, target, (ran, tile))
         launched = self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
         launch = dataclasses.replace(launched, floor=tile.stages, most=tile.stages)
@@ -1154,7 +1177,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates import resources
         from .templates.gemm import mosaic_gpu, pricing
 
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
+        family = self.launch_family(ba, config, target)
         steps = self._steps(ba, config, family, tailed=tailed)
         scope = self._scope(ba, config, family, steps, target)
         shared = resources.program_shared(targets.shared_budget(target), config.programs)
@@ -1324,13 +1347,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return config.pingpong and (not family.takes_pingpong or (self.STAGED_ROWS and not self.unstaged(ba))
                                     or self._scaled or config.swapped)
 
-    def _span_family(self, ba, tile: tiling.Tiles, target) -> mosaic.Family:
-        """The family its launch at `tile` runs, its scale spans' mode its launch's (`mosaic.ScaleSpans`:
-        whole spans of every tile's stated steps; a kernel gradient's walks' each its own, `MosaicTgmm`)."""
-        from .templates.gemm import pricing
-
-        return pricing.family_of(tile, self._operand_dtype(ba), target)
-
     def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
         """The walks a tile of its launch takes (`SpanWalks`), the same at every span its price compares: a
         product's one of its `steps` (`_spanned_steps`), stated (a kernel gradient's its groups',
@@ -1343,7 +1359,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         pin's or a pick's as a derived tile's."""
         from .templates.gemm import mosaic_gpu
 
-        ragged = self._span_family(ba, config, target).scale_spans.ragged
+        ragged = self.launch_family(ba, config, target).scale_spans.ragged
         return config.scale_span > 1 and mosaic_gpu.span_refusal(
             config, self._spanned_steps(ba, config, target), scaled=self.BLOCK_SCALED,
             ragged=ragged) is not None
@@ -1353,29 +1369,21 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         the target's measured fixed seconds and seconds a byte (`copy_latency`): each stream a copy a slot of
         its span (`mosaic.Family.scale_spans`; a stream of several tiles of rows a step a slot,
         `Tcgen05Rings.spanned`), its box that many steps of its scale tiles, each walk its own slots, its
-        last box read whole. A stated walk of `s` steps copies `ceil(s / span)` boxes (a dense gradient's
-        two steps one box at a span of two, row 16429 review); walks of unstated lengths are priced at
-        their most over their total steps: a copy and `span - 1` steps' scales more a walk (eight walks of 57
-        and seven of one step at a span of eight copy 15 boxes for 64 steps, and read 120 steps' scales)."""
+        last box read whole: the walks' boxes (`SpanWalks.boxes`), each a span of steps' scales read."""
         from .templates import mosaic_sm100
         from .templates.gemm import pricing
         from .templates.product import block_format
 
-        family = self._span_family(ba, tile, target)
-        (stated, total, count), (fixed, per_byte) = walks, target.copy_latency
+        family = self.launch_family(ba, tile, target)
+        fixed, per_byte = target.copy_latency
         _, per = block_format(self._operand_dtype(ba))
         # A step's scale bytes a tile of rows: its scale tiles, a byte a scale (E8M0's, E4M3's).
         step = tile.block_k // per // mosaic_sm100.SCALES_A_ROW * math.prod(mosaic_sm100.SCALE_TILE)
         seconds = 0.0
         for span, extent in zip((family.scale_spans.a_scales, family.scale_spans.b_scales),
                                 (tile.block_m, pricing.tile_columns(tile, family)), strict=True):
-            if stated is not None:
-                copies = sum(-(-each // span) for each in stated)
-                read = copies * span
-            else:
-                copies, read = ((-(-total // span) + count, total + count * (span - 1)) if span > 1
-                                else (total, total))
-            seconds += copies * fixed + read * extent // mosaic_sm100.SCALE_ROWS * step * per_byte
+            copies = walks.boxes(span)
+            seconds += copies * fixed + copies * span * extent // mosaic_sm100.SCALE_ROWS * step * per_byte
         return seconds
 
     def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
@@ -1537,11 +1545,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # shared memory; persistent rings and output staging live together. `planned` and `tailed`, the call
         # as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
         from .templates import resources
-        from .templates.gemm import pricing
 
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
+        family = self.launch_family(ba, config, target)
         ran, tile = planned
-        ran_family = pricing.family_of(tile, self._operand_dtype(ran), target)
+        ran_family = self.launch_family(ran, tile, target)
         steps = self._steps(ran, tile, ran_family, tailed=tailed)
         scope = self._scope(ran, tile, ran_family, steps, target)
         return resources.shared_bytes(family, scope(config.stages))
