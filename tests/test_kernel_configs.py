@@ -1664,8 +1664,8 @@ def test_records_a_failed_process_of_their_own_wrote_are_refused():
 
 
 def _scratch_estimate(size=1024):
-    """A body's scratch as its lowering states it (`lowered_reads.MosaicLaunch`): `size` shared bytes, no tensor
-    memory."""
+    """A body's scratch as its lowering states it (`lowered_reads.MosaicLaunch`): `size` shared bytes, no
+    tensor memory."""
     return size, 0
 
 
