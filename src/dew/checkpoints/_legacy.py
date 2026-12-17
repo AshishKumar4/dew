@@ -23,15 +23,26 @@ from dew.checkpoints._packed import _names
 Path = tuple[str, ...]
 
 
+class Rows(NamedTuple):
+    """How a step holds a leaf's rows it holds more of than the template (`Migration.rows`)."""
+
+    kept: tuple[int, ...]
+    """The step's rows the template keeps, in its order."""
+    count: int
+    """The step's count of them."""
+    axis: int
+    """The leaf's axis they sit on: past the axes a tree stacks the parameters' leaf over (a DiLoCo group's
+    state, each group's along its first), the first of the parameters' own."""
+
+
 class Migration(NamedTuple):
     """How a step an earlier Dew wrote holds a template's leaves (`migration`)."""
 
     renames: Mapping[Path, Mapping[str, str]]
     """Each mapping of the template by its path's names (`_packed._names`), with its keys the step holds
     otherwise: each by the name the step holds it under."""
-    rows: Mapping[Path, tuple[tuple[int, ...], int]]
-    """Each leaf of the template, by its path's names, stacked over rows the step holds more of: the step's
-    rows it keeps, and the step's count."""
+    rows: Mapping[Path, Rows]
+    """Each leaf of the template, by its path's names, stacked over rows the step holds more of (`Rows`)."""
     dropped: Mapping[Path, frozenset[str]]
     """Each mapping's keys, as the step holds them, that hold no leaf of the template (a shortcut's jump
     rows, a knot no count reaches), which a read of the step's every leaf leaves out."""
@@ -66,11 +77,15 @@ def migration(template, stored) -> Migration:
         # step may hold both (a message loop's memory before row 17119 of every knot of its clock).
         source = sources.get(path, path)
         clocked, kept, unread = legacy_clock_rows(own[source], held.get(source, {}))
+        # Each kept table's rows on the axis past those this tree stacks the parameters' leaf over.
+        axes = {name: len(names.get(name, ())) - len(own[source][name]) for name in kept}
         if source != path:
-            # The parameters' rows, renames and leaves left out, of the leaves this mirror holds alike.
+            # The parameters' rows, renames and leaves left out, of the leaves this mirror holds alike: its
+            # stacking axes as the step's, its rows the parameters' there.
             clocked = {name: held_as for name, held_as in clocked.items() if name in names}
-            kept = {name: taken for name, taken in kept.items() if names.get(name, ())[:1] == (len(taken),)
-                    and written.get(name, ())[:1] == held[source].get(name, ())[:1]}
+            kept = {name: taken for name, taken in kept.items() if axes[name] >= 0
+                    and names[name][:axes[name] + 1] == (*written.get(name, ())[:axes[name]], len(taken))
+                    and written.get(name, ())[axes[name]:axes[name] + 1] == held[source][name][:1]}
             unread = frozenset(name for name in unread if name in written)
         renamed = {**legacy_tables(names, written), **clocked}
         if renamed:
@@ -80,7 +95,8 @@ def migration(template, stored) -> Migration:
                        if name not in targets and (name not in names or name in renamed)}
         if unread:
             dropped[path] = frozenset(unread)
-        rows.update({(*path, name): (taken, written[name][0]) for name, taken in kept.items()})
+        rows.update({(*path, name): Rows(taken, written[name][axes[name]], axes[name])
+                     for name, taken in kept.items()})
     return Migration(renames, rows, dropped)
 
 
@@ -108,7 +124,8 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
     asked in the step's shape, placed as the template places it over the axes `recorded` (Orbax's metadata
     of a local step's leaves, by path: the placement its read is held to, `_check_placement`) states the
     step's leaf was written over, else whole along its rows (`row_free`), which a template's placement of
-    fewer rows need not divide; and each mapping keyed by the step's names."""
+    fewer rows need not divide, every other axis (a DiLoCo group's) as the template's; and each mapping keyed
+    by the step's names."""
     def widened(path, leaf):
         names = _names(path)
         found = held.rows.get(names)
@@ -116,27 +133,30 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
             return leaf
         *parent, name = names
         written = (*parent, held.renames.get(tuple(parent), {}).get(name, name))
-        placed = getattr(leaf, "sharding", None)
-        return jax.ShapeDtypeStruct((found[1], *leaf.shape[1:]), leaf.dtype, sharding=_written_placement(
-            placed, None if recorded is None else recorded.get(written), leaf.ndim))
+        shape = (*leaf.shape[:found.axis], found.count, *leaf.shape[found.axis + 1:])
+        return jax.ShapeDtypeStruct(shape, leaf.dtype, sharding=_written_placement(
+            getattr(leaf, "sharding", None), None if recorded is None else recorded.get(written), leaf.ndim,
+            found.axis))
 
     return _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
 
 
-def _written_placement(placement, written, rank: int):
+def _written_placement(placement, written, rank: int, axis: int):
     """`placement` (a template's leaf's) over the axes a step records it wrote its leaf over (`written`,
-    Orbax's metadata of it, an average's byte planes' leading axis left out), else whole along its rows
-    (`row_free`)."""
+    Orbax's metadata of it: its partition spec as recorded, no mesh of the writer's rebuilt; an average's
+    byte planes' leading axis left out), else whole along its rows on `axis` (`row_free`). The admitted
+    mesh's check of the step (`_check_placement`) holds the read to it."""
     sharding = getattr(written, "sharding", None)
     if not (isinstance(placement, jax.sharding.NamedSharding)
             and isinstance(sharding, ocp.metadata.NamedShardingMetadata)):
-        return row_free(placement)
-    spec = tuple(sharding.to_jax_sharding().spec)[len(written.shape) - rank:]
-    named = {axis for entry in spec if entry is not None for axis in (entry if isinstance(entry, tuple)
-                                                                      else (entry,))}
+        return row_free(placement, axis)
+    spec = tuple(entry if entry is None or isinstance(entry, str) else tuple(entry)
+                 for entry in sharding.partition_spec)[len(written.shape) - rank:]
+    named = {name for entry in spec if entry is not None
+             for name in (entry if isinstance(entry, tuple) else (entry,))}
     if not named <= set(placement.mesh.axis_names):
         # Written over another mesh, which the step's placement check refuses, naming it.
-        return row_free(placement)
+        return row_free(placement, axis)
     return jax.sharding.NamedSharding(placement.mesh, jax.sharding.PartitionSpec(*spec),
                                       memory_kind=placement.memory_kind)
 
@@ -144,10 +164,10 @@ def _written_placement(placement, written, rank: int):
 def migrated(tree, held: Migration, placed=None):
     """`tree`, read as the step holds it, as the template holds it (`migration`): each mapping keyed by the
     template's names, the keys holding none of its leaves left out, and each stacked leaf its rows the
-    template keeps, placed where `placed` (a tree as the template holds it: shardings, or leaves holding
-    one) places the template's leaf, its placement derived on the rows the template holds and not on the
-    step's (rows 17181, 17320), else whole along its rows (`row_free`): a device array put there, a shape
-    or a placement's leaf carrying it, a host array's rows taken."""
+    template keeps on its rows' axis (`Rows.axis`), placed where `placed` (a tree as the template holds it:
+    shardings, or leaves holding one) places the template's leaf, its placement derived on the rows the
+    template holds and not on the step's (rows 17181, 17320), else whole along its rows (`row_free`): a
+    device array put there, a shape or a placement's leaf carrying it, a host array's rows taken."""
     back = {path: {stored: own for own, stored in names.items()} for path, names in held.renames.items()}
     named = _rekeyed(tree, back, dropped=held.dropped)
     if not held.rows:
@@ -158,25 +178,27 @@ def migrated(tree, held: Migration, placed=None):
     def kept(path, leaf):
         found = held.rows.get(_names(path))
         if found is None or isinstance(leaf, np.ndarray):
-            return leaf if found is None else np.take(leaf, np.asarray(found[0]), axis=0)
-        rows = np.asarray(found[0])
-        target = targets.get(_names(path)) or row_free(getattr(leaf, "sharding", leaf))
+            return leaf if found is None else np.take(leaf, np.asarray(found.kept), axis=found.axis)
+        rows = np.asarray(found.kept)
+        target = targets.get(_names(path)) or row_free(getattr(leaf, "sharding", leaf), found.axis)
         if isinstance(leaf, jax.ShapeDtypeStruct):
-            return jax.ShapeDtypeStruct((len(rows), *leaf.shape[1:]), leaf.dtype, sharding=target)
+            shape = (*leaf.shape[:found.axis], len(rows), *leaf.shape[found.axis + 1:])
+            return jax.ShapeDtypeStruct(shape, leaf.dtype, sharding=target)
         if isinstance(leaf, jax.Array):
-            return jax.device_put(jnp.take(leaf, rows, axis=0), target)
+            return jax.device_put(jnp.take(leaf, rows, axis=found.axis), target)
         return target
 
     return jax.tree_util.tree_map_with_path(kept, named)
 
 
-def row_free(placement):
-    """`placement` (a sharding, or None) whole along its leaf's first axis, its other axes placed as it
+def row_free(placement, axis: int = 0):
+    """`placement` (a sharding, or None) whole along its leaf's rows on `axis`, its other axes placed as it
     places them: a leaf whose rows a migration takes (`migrated`) read in the step's count of them, which
     no placement of the template's count need divide, and none derived for its own."""
-    if not isinstance(placement, jax.sharding.NamedSharding) or not placement.spec:
+    if not isinstance(placement, jax.sharding.NamedSharding) or len(placement.spec) <= axis:
         return placement
-    return jax.sharding.NamedSharding(placement.mesh, jax.sharding.PartitionSpec(None, *placement.spec[1:]),
+    spec = (*placement.spec[:axis], None, *placement.spec[axis + 1:])
+    return jax.sharding.NamedSharding(placement.mesh, jax.sharding.PartitionSpec(*spec),
                                       memory_kind=placement.memory_kind)
 
 
