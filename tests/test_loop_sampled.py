@@ -1,6 +1,7 @@
 """A looped model's pass count drawn per microbatch from a bounded law
 (`dew.training.phase_passes.SampledPasses`, row 7660)."""
 
+import dataclasses
 import math
 
 import flax
@@ -50,8 +51,10 @@ def probabilities(law: SampledPasses) -> np.ndarray:
     probability integrated over the log-normal rate (scipy's adaptive quadrature in float64), each count's
     integrand about its own mode (scipy's root of its log's derivative) scaled by its peak, over `SPAN` of
     the log rate's deviations either side; conditioned on the cap."""
-    location = math.log(law.mean - 1) - law.dispersion ** 2 / 2
-    if law.dispersion == 0:
+    mean, dispersion = law.mean, law.dispersion
+    assert mean is not None and dispersion is not None, "a log-normal Poisson law holds both"
+    location = math.log(mean - 1) - dispersion ** 2 / 2
+    if dispersion == 0:
         logs = stats.poisson.logpmf(np.arange(law.cap), math.exp(location))
     else:
         logs = []
@@ -59,18 +62,18 @@ def probabilities(law: SampledPasses) -> np.ndarray:
             # A rate past float64's range is a probability of 0 at every count, as the largest rate's is.
             def log_integrand(x, n=n):
                 return (n * x - math.exp(min(x, 709.0)) - special.gammaln(n + 1)
-                        - ((x - location) / law.dispersion) ** 2 / 2)
+                        - ((x - location) / dispersion) ** 2 / 2)
 
             def slope(x, n=n):
-                return n - math.exp(min(x, 709.0)) - (x - location) / law.dispersion ** 2
+                return n - math.exp(min(x, 709.0)) - (x - location) / dispersion ** 2
 
-            reach = SPAN * law.dispersion
+            reach = SPAN * dispersion
             mode = optimize.brentq(slope, min(location, math.log(max(n, 1))) - reach,
                                    max(location, math.log(max(n, 1))) + reach, xtol=1e-15)
             peak = log_integrand(mode)
             # Breakpoints a peak's width apart near it, and doubling out to the span below it, so the
             # quadrature samples a peak far narrower than the span.
-            width = 1 / math.sqrt(math.exp(mode) + law.dispersion ** -2)
+            width = 1 / math.sqrt(math.exp(mode) + dispersion ** -2)
             points = sorted({mode + step * width for step in range(-60, 61)}
                             | {mode - 2.0 ** power * width for power in range(6, 64)
                                if 2.0 ** power * width < reach})
@@ -123,6 +126,52 @@ def counted_gradient(objective, batch):
                                          Step(jnp.asarray(0), jax.random.key(0), None))[0]
         return jax.value_and_grad(loss)(variables["params"])
     return run
+
+
+DISCRETE = SampledPasses(cap=4, law="discrete", choices=(1, 2, 4), weights=(0.5, 0.25, 0.25))
+"""A discrete law over a loop of 4 passes: one, two or four, never three (row 17375)."""
+
+
+def test_a_discrete_pass_law_draws_each_choice_at_its_weight_and_no_other_count():
+    """A discrete law draws each of its choices at its weight over their sum, as a fair sampler would over
+    `SEEDS` keys of `DRAWS` microbatches each, and never a count it names no weight for (row 17375)."""
+    from sampling_gate import assert_draws_as_declared
+
+    def counts_of(seed: int) -> list[int]:
+        drawn = [DISCRETE.count([0, seed], position) for position in range(DRAWS)]
+        assert set(drawn) <= set(DISCRETE.choices), sorted(set(drawn))
+        return [drawn.count(choice) for choice in DISCRETE.choices]
+
+    chances = np.asarray(DISCRETE.weights) / sum(DISCRETE.weights)
+    assert_draws_as_declared(counts_of, chances, "a discrete pass law", seeds=SEEDS)
+
+
+def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisson_record_reads_alike():
+    """A run's training record holds a discrete law's choices and weights, so a resume under other weights or
+    choices differs from its checkpoint as another computation, which an exact resume refuses, and under
+    its own does not; each law records the parameters it draws by alone, a log-normal Poisson law what it
+    recorded before the discrete law, so its checkpoints resume alike; and a law given another's parameters,
+    or that would draw no count, is refused as it is stated; a log-normal law reads as written before it, its
+    mean, dispersion and cap in their places (row 17375)."""
+    from dew.training.startup import training_differs
+
+    def record(law: SampledPasses) -> dict:
+        return {"sampled_passes": law.record()}
+
+    reweighed = dataclasses.replace(DISCRETE, weights=(0.25, 0.25, 0.5))
+    rechosen = dataclasses.replace(DISCRETE, choices=(1, 3, 4))
+    assert training_differs(record(DISCRETE), record(reweighed))
+    assert training_differs(record(DISCRETE), record(rechosen))
+    assert not training_differs(record(DISCRETE), record(DISCRETE))
+    assert set(LAWS[0].record()) == {"mean", "dispersion", "cap", "law"}
+    assert SampledPasses(2.0, 0.5, 4) == LAWS[0]
+    assert set(DISCRETE.record()) == {"cap", "law", "choices", "weights"}
+    for stated in ({"law": "lognormal-poisson", "mean": 2.0, "dispersion": 0.5},
+                   {"mean": 2.0}, {"dispersion": 0.5},
+                   {"choices": (1, 5), "weights": (1.0, 1.0)}, {"choices": (1, 2), "weights": (1.0, -1.0)},
+                   {"choices": (1, 2), "weights": (0.0, 0.0)}, {"choices": (1, 2), "weights": (1.0,)}):
+        with pytest.raises(ValueError):
+            SampledPasses(**{**dataclasses.asdict(DISCRETE), **stated})
 
 
 def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built():
