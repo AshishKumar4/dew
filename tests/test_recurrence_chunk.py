@@ -962,18 +962,21 @@ def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
 
 UNDELTA_HEADS = 8
 """The value heads of the no-delta gradient check's draws: a skip's gradient a value of each head, two of them
-left a site unresolved at 512 draws, eight at 64 (`seeds_for`, paired)."""
+left a site unresolved at 512 draws; at eight the decay's and skip's sites resolve at 8 (`seeds_for`, paired,
+over one sequence and packed), declared twice that."""
 
 
 # The forms without the delta rule the template's fast backward takes, a decay a head or none, each site's
-# seeds sized by `seeds_for` (paired, at `UNDELTA_HEADS`): a write gate's with and without a skip, Mamba2's
-# step gates over one sequence, and lightning attention's. Over packed documents the step gates', and the
-# rated scan's (its step's per-head rate), need past 512 draws interpreted, a head's gradient a sum of every
-# token's at fp32's rounding in either arm: the stability suite holds the rated scan's gradient natively
-# under the accurate forms (tests/test_recurrence_template_stability.py, `forms_of`). A form under an epilogue
-# reading the output, whose gradient is fp32, the template refuses (`mainloop_backward.fast_backward_form`).
-# A site's setup (its arms' interpreted programs compiled) is most of a cold map task, a draw little of it,
-# so each takes its first wave in one or a few tasks: eight draws in one, 64 or 128 sixteen a task.
+# seeds sized by `seeds_for` (paired, at `UNDELTA_HEADS`): a write gate's with neither a decay nor a skip and
+# with both (each apart from the other in its launches: a decay's pair terms in the scores' backward,
+# `Call.decayed`, the skip's in the values' gradient), Mamba2's step gates over one sequence, and lightning
+# attention's. Over packed documents the step gates', and the rated scan's (its step's per-head rate), need
+# past 512 draws interpreted, a head's gradient a sum of every token's at fp32's rounding in either arm: the
+# stability suite holds the rated scan's gradient under the accurate forms (`forms_of`). A form under an
+# epilogue reading the output, whose gradient is fp32, the template refuses
+# (`mainloop_backward.fast_backward_form`). A site's setup (its arms' interpreted programs compiled) is most
+# of a cold map task, a draw little of it, so each takes its first wave in one or a few tasks: eight or
+# sixteen draws in one, 128 sixteen a task.
 def _gradient_arms(hooks, starts, **shape):
     """Each draw changes only the differentiable operands. Both routes and the token oracle see
     the same fixed document starts."""
@@ -993,18 +996,10 @@ def _gradient_arms(hooks, starts, **shape):
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[2], 'unbounded', 8, id='write-packed',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
-    pytest.param(HOOKS[6], False, 8, id='decayed-write-one',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
-    pytest.param(HOOKS[6], True, 8, id='decayed-write-packed',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
-    pytest.param(HOOKS[3], False, 64, id='write-skip-one',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
-    pytest.param(HOOKS[3], True, 64, id='write-skip-packed',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
-    pytest.param(HOOKS[7], False, 64, id='decayed-write-skip-one',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
-    pytest.param(HOOKS[7], True, 64, id='decayed-write-skip-packed',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
+    pytest.param(HOOKS[7], False, 16, id='decayed-write-skip-one',
+                 marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
+    pytest.param(HOOKS[7], True, 16, id='decayed-write-skip-packed',
+                 marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
     pytest.param(FORMED[1], False, 128, id='step-gates-one',
                  marks=pytest.mark.check1_shards(seeds=128, per_task=16)),
     pytest.param(FORMED[8], False, 8, id='lightning-one',

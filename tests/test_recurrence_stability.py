@@ -259,30 +259,32 @@ def floor(regime: str) -> float:
 
 
 def stressed(hooks, regime: str, seed: int, *, value_heads: int = VALUE_HEADS,
-             normal: Callable | None = None) -> tuple[Chunk]:
+             normal: Callable | None = None, shape: dict | None = None) -> tuple[Chunk]:
     """Draw `seed`'s operands for `hooks` under `regime` over `value_heads` value heads, a decay per key
     dimension no steeper than the regime's floor (`FLOORS`): its normals `normal(shape)`'s where given (a
-    recorded site's, the same on every host, `recorded_inputs.normals`), else NumPy's."""
+    recorded site's, the same on every host, `recorded_inputs.normals`), else NumPy's; its rows and tokens
+    `shape`'s where given (`draw`'s `rows` and `length`), else the draw's and the regime's."""
     transform, length = REGIMES[regime]
+    shape = {**({} if length is None else {'length': length}), **(shape or {})}
     rng = np.random.default_rng([seed, 99])
     align_normal = normal or rng.standard_normal
     align = (lambda key: _aligned_key(key, align_normal)) if regime == 'aligned keys' else None
     (operands,) = draw(hooks, packed=False, seed=seed, value_heads=value_heads, normal=normal,
-                       align_key=align, **({} if length is None else {'length': length}))
+                       align_key=align, **shape)
     operands = transform(operands, hooks, rng, align_normal)
     if hooks.decay == 'vector':
         operands = dataclasses.replace(operands, log_decay=jnp.maximum(operands.log_decay, floor(regime)))
     return (operands,)
 
 
-def cotangents(hooks, regime: str, seed: int, *, normal: Callable | None = None
+def cotangents(hooks, regime: str, seed: int, *, normal: Callable | None = None, shape: dict | None = None
                ) -> tuple[Chunk, tuple[jax.Array, jax.Array]]:
-    """Draw `seed`'s operands under `regime` (`stressed`), their documents' starts taken out (`restarting`
-    puts them back: they are not differentiable), and fp32 cotangents of their output `[B, S, Hv, Dv]`
-    and final memory `[B, Hv, Dk, Dv]` from the seed's own key, which the float64 truth takes as they
-    are; every normal `normal(shape)`'s where given (`stressed`)."""
+    """Draw `seed`'s operands under `regime` (`stressed`, at `shape` where given), their documents' starts
+    taken out (`restarting` puts them back: they are not differentiable), and fp32 cotangents of their
+    output `[B, S, Hv, Dv]` and final memory `[B, Hv, Dk, Dv]` from the seed's own key, which the float64
+    truth takes as they are; every normal `normal(shape)`'s where given (`stressed`)."""
     (operands,) = stressed(hooks, regime, seed, value_heads=RATED_HEADS if hooks.rated else GRADIENT_HEADS,
-                           normal=normal)
+                           normal=normal, shape=shape)
     return dataclasses.replace(operands, starts=None), drawn_cotangents(operands, seed, normal=normal)
 
 
