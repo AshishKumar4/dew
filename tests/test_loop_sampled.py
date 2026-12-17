@@ -145,7 +145,8 @@ def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
     held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
     losses, drawn = [], []
     for _ in range(4):
-        _, loss, *_ = step(state, held)
+        # The step donates its state, its weights unmoved at a rate of zero.
+        state, loss, *_ = step(state, held)
         losses.append(float(loss))
         drawn.extend(step.counts)
     assert set(drawn) != {1}, drawn
