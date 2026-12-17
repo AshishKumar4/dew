@@ -1098,26 +1098,28 @@ def a_long_sequence_is_on_par_with_the_reference_path(length, dtype):
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_decoders_pass_on_a_mesh_of_explicit_axes_is_its_pass_on_auto_axes():
-    """A causal decoder's pass on two devices under a mesh whose every axis is Explicit
-    (`MeshSpec(explicit=MESH_AXES)`), its tokens typed on the data and sequence axes as a step's batch is: its
-    attention reads each query's keys whole along the sequence, so its logits are the bits of its pass on
-    the same devices' mesh of Auto axes, where its reference product of queries and keys each typed on the
-    sequence axis placed its scores there twice and the pass refused to trace."""
-    from jax.sharding import NamedSharding
+def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes():
+    """A causal decoder's first training step (`Trainer.fit`) on two devices under a mesh whose every axis is
+    Explicit (`MeshSpec(explicit=MESH_AXES)`: its rows typed on the data axis, its tokens on the sequence
+    axis): its attention reads each query's keys whole along the sequence, so the step trains the variables
+    the same devices' mesh of Auto axes trains, bit for bit, where its reference product of queries and keys
+    each typed on the sequence axis placed its scores there twice and the step refused to trace."""
+    import optax
     from test_causal_transformer import VOCAB, tiny
 
+    from dew.data.dataset import Loader
     from dew.mesh import MESH_AXES
-    from dew.training import MeshSpec
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
 
-    model = tiny()
-    ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (4, 8)), jnp.int32)
-    params = model.init(jax.random.key(0), ids)
+    rows = 2 * jax.device_count()
+    text = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (rows, 9)), jnp.int32)
 
-    def passed(spec: MeshSpec) -> np.ndarray:
-        mesh = spec.build(jax.devices()[:2])
-        with jax.set_mesh(mesh):
-            typed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data", "sequence")))
-            return np.asarray(jax.jit(model.apply)(params, typed))
+    def trained(mesh: MeshSpec) -> list[np.ndarray]:
+        trainer = Trainer(LMObjective(tiny(), 8), optax.sgd(0.1), key=jax.random.key(0), mesh=mesh)
+        state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
+                                   batch=rows), steps=1)
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
 
-    np.testing.assert_array_equal(passed(MeshSpec(explicit=MESH_AXES)), passed(MeshSpec()))
+    for explicit, auto in zip(trained(MeshSpec(explicit=MESH_AXES)), trained(MeshSpec()), strict=True):
+        np.testing.assert_array_equal(explicit, auto)
