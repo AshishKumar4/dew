@@ -30,8 +30,8 @@ once (the leaves laid side by side, `_flattened`), and the chunk's readouts one 
 A packed row, and a cached call, run token by token (`_stepped`), which is the definition. The state is
 the network's parameters, a traced carry. Each head's network is this layer's child (`head_0`, ...),
 whose parameters are its W_0, and every application runs that child at its own scope over the weights
-the step holds, read-only (`_substituted`), so the layer composes with a scanned layer stack and remat,
-and a method interceptor the model computes under finds each head's sites at their paths, as at any
+the step holds, read-only (`scoped.applied_in_scope`), so the layer composes with a scanned layer stack and
+remat, and a method interceptor the model computes under finds each head's sites at their paths, as at any
 child; the chunk's carry is named (`CARRY`) for a remat policy, and where the run's rung recomputes the
 chunks (`CHUNK`) it is all the scan keeps of a chunk for its derivative, which recomputes the chunk from it.
 The heads run one after another, each vectorized over its rows and tokens, and may hold different trees
@@ -88,11 +88,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn, traverse_util
-from flax.core import lift
-from flax.linen.transforms import lift_direct_transform
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import Coordinates, prefix_sum, valid_order
+from dew.layout import Coordinates, prefix_sum, valid_order
 from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
 from dew.nn import linear
 from dew.nn.activations import logistic
@@ -103,6 +101,7 @@ from dew.nn.kv_cache import ROUNDING_KEYS, AdmittedRows, Opened, admitted_rows, 
 from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
 from dew.nn.scatter import gather_positions
+from dew.nn.scoped import applied_in_scope
 from dew.nn.sharding import LOW_RANK_FACTORS, rows_like
 from dew.quantization import (
     LinearProducts,
@@ -800,7 +799,7 @@ class InContextMemory(LinearProducts):
                  wide: bool, use: int) -> jax.Array:
         """`head`'s network at its moving weights `fast` and the ones it holds over one token's vector
         `x`, at the state's precision where `wide` (the gradients) and else the layer's dtype (a
-        readout), run at its own scope (`_substituted`): so a method interceptor the model computes
+        readout), run at its own scope (`scoped.applied_in_scope`): so a method interceptor the model computes
         under finds its sites there, an adapter's branch and a quantization among them, each RNG stream
         drawing from the token's `keys` (key data, None without any) folded with this `use`."""
         params = _joined(head.held, fast)
@@ -814,7 +813,8 @@ class InContextMemory(LinearProducts):
         # The weights move from W_0 each call, so a serving quantization rounds their products as quantized
         # training does, no stored copy of them existing.
         with moving_weights():
-            out = _substituted(head.network, {**head.collections, "params": params}, rngs, x)
+            out = applied_in_scope(head.network, lambda apply: apply(
+                {**head.collections, "params": params}, rngs, x)[0], writes=False)
         if not isinstance(out, jax.Array):
             raise TypeError(f"an in-context memory's network maps a vector to one, got {type(out).__name__}")
         return out
@@ -1145,29 +1145,6 @@ class _Head(NamedTuple):
     held: dict
     collections: dict
     initial: dict
-
-
-def _substituted(network: nn.Module, variables: dict, rngs: dict[str, jax.Array], x: jax.Array) -> jax.Array:
-    """The bound `network` over `x` at its own scope, its variables `variables` and its RNG streams
-    `rngs` in place of the ones it stores, every collection read-only: one lifted transform on Flax's
-    `lift.pack`. A method interceptor finds the network at its path, as at any child. `nn.map_variables`
-    substitutes the variables alone: its `rngs` filters the enclosing scope's streams, whose keys Flax
-    draws by trace-time counters, so inside the memory's scans and vmaps every token and row would draw
-    one key; here each call's streams are the token's own (`InContextMemory._keys`)."""
-    def transform(fn, scopes, *args):
-        def run(scope_fn, repack, variable_groups, rng_groups, *args):
-            (group,) = variable_groups
-            if len(group) != 1:
-                raise ValueError("an in-context memory's network runs at its one scope, sharing no module")
-            inner = scope_fn(((variables,),), ((rngs,),), mutable_filter=False)
-            return fn(inner, *args), repack(inner)
-        return lift.pack(run, (True,), (False,), (True,), name="memory")(scopes, *args)
-
-    return lift_direct_transform(transform, (_call,), network, x)
-
-
-def _call(network: nn.Module, x: jax.Array) -> jax.Array:
-    return network(x)
 
 
 class _Steps(NamedTuple):

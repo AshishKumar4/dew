@@ -115,3 +115,22 @@ def test_a_programs_kernels_certified_aside_are_lowered_once(captured):
     assert captured["lowered"].get("hit") and not captured["lowered"].get("miss"), captured
 
 
+def test_a_launchs_trace_reads_the_gpu_it_lowers_for_inside_a_lowering():
+    """Inside a lowering (`mlir.lower_fun`: a merged decode's padded call), MLIR's insertion point's block is
+    detached. Whether a launch's trace lowers its kernels for a device (`report._traced_for`) reads the
+    trace's target, never that point (row 17282: Mosaic GPU's `get_arch` raised there, and a split decode
+    attention's launches never compiled)."""
+    from jax._src.interpreters import mlir as jax_mlir
+    from jax.extend.mlir import ir
+    from jax.extend.mlir.dialects import func
+    from kernel_compile import compile_only_gpus
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import report
+
+    sm90, sm100 = (compile_only_gpus(chip)[0] for chip in ("sm90", "sm100"))
+    with jax_mlir.make_ir_context(), ir.Location.unknown(), generation.assumed("sm90"):
+        detached = func.FuncOp("detached", ir.FunctionType.get([], []))
+        with ir.InsertionPoint(detached.add_entry_block()):
+            assert report._traced_for(sm90) and not report._traced_for(sm100)
+

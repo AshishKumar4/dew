@@ -532,6 +532,20 @@ def test_a_kernel_a_pricing_trace_named_keeps_its_identity_where_its_launch_name
     assert priced == [run] and report.kernel_identity(run) is not None
 
 
+def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_and_keyed():
+    """A launch's kernel named where launches read stored picks (`tuning.reading`: a tuned server's calls)
+    is named as outside such a run, its pick's config being part of its name already, and keyed for every
+    process (`report.kernel_identity`): with that state no price stated, no kernel named there was keyed,
+    and no lowering worker or stored lowering served it (row 17283)."""
+    launch = _HookedKernel()
+    bound = launch.bind(TILE, _Hooks(None, ()))
+    with report.launching(launch, bound, 1):
+        outside = report.named("read_kernel")
+    with tuning.reading(), report.launching(launch, bound, 1):
+        inside = report.named("read_kernel")
+    assert inside == outside and report.kernel_identity(inside) is not None
+
+
 def _scaled_hook(tile):
     """A module-level hook, as a template's prologue is."""
     return tile * 2

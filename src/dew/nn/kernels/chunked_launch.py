@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
-from dew.batch import document_firsts
+from dew.layout import document_firsts
 from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
 from dew.nn.kernels import generation, launches, targets, tuning

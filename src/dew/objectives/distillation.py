@@ -46,7 +46,7 @@ from typing_extensions import TypeVar
 
 from dew._records import UNREAD
 from dew.artifacts import Artifacts
-from dew.batch import Batch, Variables, without
+from dew.batch import LOOP_PASSES, Batch, Variables, without
 from dew.nn import categorical
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import OutputTable, StatesVocabulary, logits_width
@@ -272,21 +272,22 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         return {**record, UNREAD: [list(path) for path in NOT_STUDENT]}
 
     def program_key(self) -> tuple[ProgramModule, ...]:
-        """The student's modules, then the teacher's, which the step does not train. The step reads
-        both models' whole logits (`predict`), so no head of either is fused."""
-        teacher = (program._replace(trained=False) for program in self.teacher.program_key())
+        """The student's modules, then the teacher's, which the step does not train and which run their own
+        passes whatever count the run draws for the student (`ProgramModule.counted`). The step reads both
+        models' whole logits (`predict`), so no head of either is fused."""
+        teacher = (program._replace(trained=False, counted=False) for program in self.teacher.program_key())
         return tuple(program._replace(head_fused=False)
                      for program in (*self.student.program_key(), *teacher))
 
     @property
     def reads_pass_counts(self) -> bool:
-        """Its loss runs the student and a looped teacher at a microbatch's count, as each model's own loss
-        does (`predict`), the two holding one count as a phase's passes hold them (`PhasePasses`)."""
-        return self.student.reads_pass_counts and self.teacher.reads_pass_counts
+        """Its loss runs the student at a microbatch's count, as the student's own loss does (`predict`);
+        the frozen teacher runs its own passes (`ProgramModule.counted`)."""
+        return self.student.reads_pass_counts
 
     def counted_forward(self, module: nn.Module) -> str | None:
-        """The method the student's or the teacher's loss reads `module` by, which takes a call's count."""
-        return self.student.counted_forward(module) or self.teacher.counted_forward(module)
+        """The method the student's loss reads `module` by, which takes a call's count."""
+        return self.student.counted_forward(module)
 
     def substitute(self, modules: Sequence[nn.Module]) -> None:
         count = len(self.student.program_key())
@@ -308,7 +309,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     def _reads_heads(self) -> bool:
         """Whether the full KL reads both models' final states through their heads a slice of positions at a
-        time (`chunked.head_divergence`), the tile rung and the step reading this one answer: each predicts
+        time (`chunked.head_distillation`), the tile rung and the step reading this one answer: each predicts
         by its head (`Objective.predicts_by_head`) and computes it tiled, as one matrix (`head_tile_of`,
         which reads what a trace found of the head, `Objective.output_table`); else it reads their whole
         logits."""
@@ -341,7 +342,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         if inputs is None:
             raise ValueError("feature distillation requires the student's InputSpec")
         probe = {inputs.sample.key: jnp.zeros((1, *inputs.sample.shape), jnp.int32)}
-        _, _, student, teacher, _ = jax.eval_shape(
+        _, _, student, teacher = jax.eval_shape(
             self._predictions, tree, probe, Step(jnp.zeros((), jnp.int32), key, None))
         projections = dict(tree["params"].get(PROJECTIONS, {}))
         for index, (own, other) in enumerate(zip(student.hidden, teacher.hidden, strict=True)):
@@ -384,11 +385,14 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         return replace(step, ema=None if step.ema is None else self.student_variables(step.ema))
 
     def _predictions(self, params: Variables, batch: Batch, step: Step
-                     ) -> tuple[Loss, Aux[Effects], Prediction, Prediction, Heads | None]:
+                     ) -> tuple[Loss, Aux[Effects], Prediction, Prediction]:
         """Score the student in the step's mode and the frozen teacher in evaluation mode, each with its
         whole logits where the divergence reads every column (`full`) off them, and none where it reads the
-        sampled ids' likelihoods alone (`selected`), each loss scoring its head as it trains; with the two
-        heads the full KL reads the final states through instead."""
+        sampled ids' likelihoods alone (`selected`), each loss scoring its head as it trains; where the full
+        KL reads both heads (`_reads_heads`), both heads in one pass a slice of positions at a time
+        (`chunked.head_distillation`): the teacher's final states read without its head, and the student's
+        head scored with the teacher's beside it, its prediction holding the teacher's reading
+        (`Prediction.distilled`)."""
         # The full KL reads every column: a slice of positions at a time from the final states through
         # both heads where it reads them (`_reads_heads`), else the whole logits (an adapted model scores
         # through more than its head, row 10983). Each head is read whether or not, so what it is is known
@@ -400,20 +404,49 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             theirs = self.teacher.output_table(params[TEACHER])
             tables = None if own is None or theirs is None or not self._reads_heads() else (own, theirs)
         whole = self.divergence == "full" and tables is None
+        # The frozen teacher runs its own passes: the count a run drew for the student's microbatch
+        # (`LOOP_PASSES`) is the student's, which a teacher of no loop, or of another, never reads.
+        taught = {name: value for name, value in batch.items() if name != LOOP_PASSES}
+        layers = tuple(teacher_layer for teacher_layer, _ in self.features)
+        student_step, teacher_step = self._student_step(step), replace(step, ema=None, training=False)
+        student_layers = tuple(student_layer for _, student_layer in self.features)
+        if tables is None:
+            statistics, aux, student = self.student.predict(
+                student_variables, batch, student_step, train=step.training, layers=student_layers,
+                logits=whole)
+            _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
+                                                 layers=layers, logits=whole)
+            if (student.logits is not None and teacher.logits is not None
+                    and student.logits.shape[-1] != teacher.logits.shape[-1]):
+                raise ValueError(
+                    f"the KL compares the two distributions column by column, so the "
+                    f"teacher and the student share a tokenizer and a vocabulary; the "
+                    f"student scores {student.logits.shape[-1]} ids and the teacher "
+                    f"{teacher.logits.shape[-1]}")
+            return statistics, aux, student, teacher
+        # The language model's head, imported where a run reads it: a distillation's domain imports no
+        # language model's.
+        from dew.objectives.lm.chunked import head_distillation
+
+        final, states = self.teacher.final_states(params[TEACHER], taught, teacher_step, layers=layers)
+        # Where its final or a paired layer's states are not finite the teacher gives nothing there.
+        kept = functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(state), axis=-1) for state in states),
+                                jnp.all(jnp.isfinite(final), axis=-1))
+        tile = head_tile_of(self.student)
+        assert tile is not None
+        scheduled = _schedule(self.temperature)(step.step)
+
+        def terms(hidden: jax.Array, targets: jax.Array, weights: jax.Array, predict: bool):
+            temperature = jnp.asarray(scheduled, at_least_fp32(jnp.result_type(hidden, final)))
+            return head_distillation(hidden, tables[0], targets, weights, final, tables[1], kept, temperature,
+                                     tile=tile, predict=predict)
+
         statistics, aux, student = self.student.predict(
-            student_variables, batch, self._student_step(step), train=step.training,
-            layers=tuple(student_layer for _, student_layer in self.features), logits=whole)
-        _, _, teacher = self.teacher.predict(
-            params[TEACHER], batch, replace(step, ema=None, training=False), train=False,
-            layers=tuple(teacher_layer for teacher_layer, _ in self.features), logits=whole)
-        if (student.logits is not None and teacher.logits is not None
-                and student.logits.shape[-1] != teacher.logits.shape[-1]):
-            raise ValueError(
-                f"the KL compares the two distributions column by column, so the "
-                f"teacher and the student share a tokenizer and a vocabulary; the "
-                f"student scores {student.logits.shape[-1]} ids and the teacher "
-                f"{teacher.logits.shape[-1]}")
-        return statistics, aux, student, teacher, tables
+            student_variables, batch, student_step, train=step.training, layers=student_layers, logits=False,
+            terms=terms)
+        assert student.distilled is not None
+        teacher = Prediction(None, student.distilled.reference_losses, student.weights, states, final=final)
+        return statistics, aux, student, teacher
 
     def _distance(self, student: jax.Array, teacher: jax.Array) -> jax.Array:
         """The pair's per-position feature distance, `[B, S]`, in the pair's common dtype, at least fp32."""
@@ -428,7 +461,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """The student's own loss mixed with the teacher's soft targets over the student's token mass, the
         student's router terms (a mixture's balance and z-loss, `RoutedStatistics`) kept beside it as its own
         loss keeps them, each over its own count (`reduce_loss`; row 9071: refused)."""
-        routed, aux, student, teacher, tables = self._predictions(variables, batch, step)
+        routed, aux, student, teacher = self._predictions(variables, batch, step)
         statistics = prediction_of(routed)
         # The terms' dtype: the losses', at least fp32, so a float64 run keeps float64 throughout.
         dtype = at_least_fp32(jnp.result_type(student.losses, teacher.losses))
@@ -447,16 +480,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         for state in (*states, *(() if teacher.logits is None else (teacher.logits,))):
             finite = finite & jnp.all(jnp.isfinite(state), axis=-1)
         divergence = None
-        if tables is not None:
-            # The language model's head, imported where a run reads it: a distillation's domain imports no
-            # language model's. It reads the teacher's logits a slice at a time, and gives where they are
-            # finite beside, so a tiled head leaves out the positions the whole logits do (row 10984).
-            from dew.objectives.lm.chunked import head_divergence
-
-            tile = head_tile_of(self.student)
-            assert student.final is not None and teacher.final is not None and tile is not None
-            divergence, finite = head_divergence(student.final, tables[0], teacher.final, tables[1], finite,
-                                                 temperature, tile=tile)
+        if student.distilled is not None:
+            # Both heads read in one pass, which gives where the teacher's logits, its loss and its paired
+            # layers' states are finite, so a tiled head leaves out the positions the whole logits do (row
+            # 10984).
+            divergence, finite = student.distilled.divergence, student.distilled.finite
         teacher_losses = jnp.where(finite, teacher.losses, 0)
         scored = weights * finite
         if self.divergence == "full":

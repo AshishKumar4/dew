@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from dew.nn.autoencoders import AutoEncoder
     from dew.nn.backbones.decoder_stack import DecoderBank
     from dew.nn.protocols import LoopGathering
+    from dew.objectives.lm.chunked import Distilled, HeadRead
     from dew.sampling.guidance import Guidance
     from dew.state import TrainState
 
@@ -558,16 +559,15 @@ class Step:
 
     def sample(self, name: str, draw: Callable[..., jax.Array], shape: tuple[int, ...] | None = None, *,
                dtype=None, rows: int, documents: jax.Array | None = None) -> jax.Array:
-        """`draw(key, shape, dtype=dtype)` for each of `rows` examples, under the example's own key
-        folded with `name` (`stream`): `[rows, *shape]`, the same values an example draws on any layout,
-        as `jax.random`'s draws take them. `dtype` is the draw's own, never a model's, so a float64 twin
-        draws what the run drew; None leaves it out, and `shape` None calls `draw(key)`, a draw that fixes
-        both. The key is the example's place folded into `counter_key` of the update's key, or of the
-        attempt's outside a run. With `documents` (`[rows, slots, 2]`, `dew.batch.DOCUMENTS_FIELD`), one
-        draw a document its rows name, `[rows, slots, *shape]`, under the update's key folded with its
-        id's halves, the same however a run packs it (a slot of none draws under (-1, -1), which no
-        reader of a document reads). With a `tape` holding `name`, its rows for these examples instead,
-        at the draw's dtype."""
+        """`draw(key, shape, dtype=dtype)` for each of `rows` examples, under the example's own key folded
+        with `name` (`stream`): `[rows, *shape]`, the same values an example draws on any layout, as
+        `jax.random`'s draws take them. `dtype` is the draw's own, never a model's, so a float64 twin draws
+        what the run drew; None leaves it out, and `shape` None calls `draw(key)`, a draw that fixes both. The
+        key is the example's place folded into `counter_key` of the update's key, or of the attempt's outside
+        a run. With `documents` (`[rows, slots, 2]`, `dew.batch.DOCUMENTS_FIELD`), one draw a document its
+        rows name, `[rows, slots, *shape]`, under the update's key folded with its id's halves, the same
+        however a run packs it (a slot of none draws under (-1, -1), which no reader of a document reads).
+        With a `tape` holding `name`, its rows for these examples instead, at the draw's dtype."""
         examples = self.examples(rows)
         # Each half's bits as fold_in reads them, unsigned: the low half of an id past 2**31 included.
         halves = (None if documents is None
@@ -778,12 +778,15 @@ class Prediction:
       from its tokens), which a caller reading every column scores through the head the loss read
       (`Objective.output_table`) a slice at a time (a distillation's full KL), none where the objective
       states none.
+    - `distilled`: what a distillation's one pass over both heads read beside the losses
+      (`dew.objectives.lm.chunked.HeadRead`).
     """
     logits: jax.Array | None
     losses: jax.Array
     weights: jax.Array
     hidden: tuple[jax.Array, ...]
     final: jax.Array | None = None
+    distilled: Distilled | None = None
 
 
 TEACHER = "teacher"
@@ -793,10 +796,9 @@ TEACHER = "teacher"
 def projected_parts(params: Variables, owners: Mapping[str, ProjectsParameters | nn.Module | HiddenStates], *,
                     updated: bool) -> Variables:
     """`params` with each part `owners` names projected by its owner's constraint
-    (`dew.nn.protocols.ProjectsParameters`, which an objective's `projected` also
-    answers), where the tree holds that part and the owner declares one; the rest
-    as they are. The projection of an objective that nests several networks'
-    parameters under their names (`joined`)."""
+    (`dew.nn.protocols.ProjectsParameters`, which an objective's `projected` also answers), where the tree
+    holds that part and the owner declares one; the rest as they are. The projection of an objective that
+    nests several networks' parameters under their names (`joined`)."""
     projected = {}
     for name, tree in params.items():
         owner = owners.get(name)
@@ -945,17 +947,18 @@ class ProgramModule(NamedTuple):
     """Whether the step moves the module's parameters, so its backward runs:
     False for a frozen teacher or reference."""
     head_fused: bool = False
-    """Whether its tiled head takes its gradient in the forward
-    (`chunked.fused_head_loss`), which is faster than the tiled head's
-    backward but holds a chunk of the whole vocabulary's logits beside it,
-    more than a tile (`Objective.unfuse_head`)."""
+    """Whether its tiled head takes its gradient in the forward (`chunked.fused_head_loss`), which is faster
+    than the tiled head's backward but holds a chunk of the whole vocabulary's logits beside it, more than a
+    tile (`Objective.unfuse_head`)."""
+    counted: bool = True
+    """Whether the run's count of passes runs it (a phase's, or a microbatch's drawn count,
+    `dew.training.phase_passes`): False for a frozen teacher, which runs its own passes."""
 
 
 def head_tile_of[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> tuple[int, int] | None:
-    """The tile the vocabulary head the objective trains computes its
-    backward in (`ProgramModule.head_tile`), or None for a head that keeps
-    its whole logits or an objective that trains no head: what `tile_head`
-    moves and `restore_head` sets."""
+    """The tile the vocabulary head the objective trains computes its backward in (`ProgramModule.head_tile`),
+    or None for a head that keeps its whole logits or an objective that trains no head: what `tile_head` moves
+    and `restore_head` sets."""
     return next((entry.head_tile for entry in objective.program_key()
                  if entry.trained and entry.head_tile is not None), None)
 
@@ -1043,15 +1046,12 @@ class Objective(ABC, Generic[Loss, Effects]):
     bases'; an attribute no class names here enters the key."""
     saved_task: ClassVar[type[SavedTask] | None] = None
     settings: ClassVar[type[DataclassInstance] | None] = None
-    """The dataclass of what a saved run records beside its objective and model
-    (`task_settings`), the one list of those fields: the objective writes an
-    instance, its `saved_task` reads it back, and a record holding any other
-    field is refused (`dew.inference.tasks.SavedRun.pinned`). None records nothing
-    more."""
+    """The dataclass of what a saved run records beside its objective and model (`task_settings`), the one
+    list of those fields: the objective writes an instance, its `saved_task` reads it back, and a record
+    holding any other field is refused (`dew.inference.tasks.SavedRun.pinned`). None records nothing more."""
     """The task class a saved run of this objective loads as, which `dew.pipeline` builds from the run.
 
-    A subclass inherits its parent's. None means a saved run of this
-    objective loads as no task."""
+    A subclass inherits its parent's. None means a saved run of this objective loads as no task."""
     passes_progress: bool = False
     """Whether its training loss passes the run's progress (`progress`) to a model that reads it
     (`dew.nn.progress.ReadsProgress`); an objective that passes none refuses such a model, which would
@@ -1067,9 +1067,9 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its training loss reads a looped program module by (`program_key`), which takes the
-        count of passes a call runs where its loss reads counts (`reads_pass_counts`); None where it reads
-        none."""
+        count of passes a call runs where its loss reads counts (`reads_pass_counts`), else None."""
         return None
+
     resumable: ClassVar[tuple[str, ...]] = ()
     """The arguments that weigh how the objective learns rather than say what it trains, which a run resumed
     under its name may change (`dew.config.RunConfig.check_resume`, a direct resume's `training_record`), as
@@ -1082,9 +1082,8 @@ class Objective(ABC, Generic[Loss, Effects]):
     ema_is_reference: ClassVar[bool] = False
     """Whether the objective's average is the frozen reference its loss compares against (an RL
     policy's), which validation, `pipeline` and a saved run's loader never read as the trained weights."""
-    # The name an objective that trains other networks beside its model nests
-    # the model under in every collection, as PPO nests its policy beside the
-    # critic; None when the saved tree is the model's.
+    # The name an objective that trains other networks beside its model nests the model under in every
+    # collection, as PPO nests its policy beside the critic; None when the saved tree is the model's.
     _model_part: ClassVar[str | None] = None
     # The name the model's tree nests its recorded model (`recorded_model`) under, beside parts its record
     # leaves out, as a decision model nests its backbone beside its head; None when the model's tree is
@@ -1096,11 +1095,10 @@ class Objective(ABC, Generic[Loss, Effects]):
     An entry under `loss` covers the loss itself, for an objective where the
     trainer's default (lower is better) does not hold."""
     resolved: ClassVar[tuple[str, ...]] = ()
-    """The constructor arguments the objective resolves from what it is built
-    around when they are left out, each held as an attribute of that name.
-    A run records the value it resolved, which no default in the signature
-    can say: a diffusion objective samples with a loaded pipeline's own
-    guidance, else its fallback (`RunConfig.recorded`)."""
+    """The constructor arguments the objective resolves from what it is built around when they are left out,
+    each held as an attribute of that name. A run records the value it resolved, which no default in the
+    signature can say: a diffusion objective samples with a loaded pipeline's own guidance, else its fallback
+    (`RunConfig.recorded`)."""
 
     def optimizer(self, tx: optax.GradientTransformation) -> optax.GradientTransformation:
         """Return the optimizer the trainer steps this objective's `params` with, built from `tx`.
@@ -1183,10 +1181,9 @@ class Objective(ABC, Generic[Loss, Effects]):
     another's batches, a distillation's, counts as that one does."""
 
     def scored_tokens(self, batch: Batch) -> np.ndarray:
-        """Each row's tokens the loss scores, read before device placement: what a token budget
-        commits. By default every real input, each row's `real_lengths` summed; an objective that
-        scores fewer, a language model its shifted targets, counts those. The FLOP count reads the
-        inputs (`real_lengths`)."""
+        """Each row's tokens the loss scores, read before device placement: what a token budget commits. By
+        default every real input, each row's `real_lengths` summed; an objective that scores fewer, a language
+        model its shifted targets, counts those. The FLOP count reads the inputs (`real_lengths`)."""
         from dew.data.dataset import rows_of, take_batch
 
         return np.asarray([np.sum(self.real_lengths(take_batch(batch, np.array([index]))))
@@ -1670,10 +1667,9 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     @property
     def validation_loss_refusal(self) -> str | None:
-        """Why this objective defines no validation loss, None where `validation_loss` scores
-        held-out rows, which a validation pass then records whatever else reads it: the one
-        policy of whether an objective has a validation loss, which an objective that scores
-        held-out rows otherwise overrides."""
+        """Why this objective defines no validation loss, None where `validation_loss` scores held-out rows,
+        which a validation pass then records whatever else reads it: the one policy of whether an objective
+        has a validation loss, which an objective that scores held-out rows otherwise overrides."""
         return None
 
     @property
@@ -1739,10 +1735,9 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     @staticmethod
     def row_weights(batch: Batch, rows: int) -> jax.Array:
-        """Each of the batch's `rows` rows' weight, float32: 1 for a real row
-        and 0 for a repeat that fills an evaluation batch (`VALID_ROWS`), and 1
-        for every row of a training batch (`real_rows`). A rule an objective
-        computes itself weights its rows by this, as `row_mean` does."""
+        """Each of the batch's `rows` rows' weight, float32: 1 for a real row and 0 for a repeat that fills an
+        evaluation batch (`VALID_ROWS`), and 1 for every row of a training batch (`real_rows`). A rule an
+        objective computes itself weights its rows by this, as `row_mean` does."""
         return Objective.real_rows(batch, rows).astype(jnp.float32)
 
     @staticmethod
@@ -1944,7 +1939,8 @@ class Objective(ABC, Generic[Loss, Effects]):
         raise TypeError("deferred effects require Objective.apply_effects")
 
     def predict(self, params: Variables, batch: Batch, step: Step, *, train: bool,
-                layers: Sequence[int] = (), logits: bool = True) -> tuple[Loss, Aux[Effects], Prediction]:
+                layers: Sequence[int] = (), logits: bool = True, terms: HeadRead | None = None
+                ) -> tuple[Loss, Aux[Effects], Prediction]:
         """Return the loss over `batch` as `loss` computes it, together with the prediction behind it.
 
         The result holds the statistics, the `Aux` reports and a `Prediction`
@@ -1953,10 +1949,18 @@ class Objective(ABC, Generic[Loss, Effects]):
         count, which a distillation mixes its terms into over the same mass (`prediction_of`), or that
         `Ratio` beside terms of their own mass (a mixture's router terms, `RoutedStatistics`), which a
         distillation keeps as they are and its `reduce_loss` adds as the loss's does. `train` turns
-        dropout on, as `loss` has it; a frozen teacher scores with it off. Objectives that score no token
-        logits raise `TypeError`.
+        dropout on, as `loss` has it; a frozen teacher scores with it off. `terms` scores its head in its
+        own: a distillation's pass over both heads (`chunked.HeadRead`), whose reading `Prediction.distilled`
+        holds. Objectives that score no token logits raise `TypeError`.
         """
         raise TypeError(f"{type(self).__name__} scores no token logits")
+
+    def final_states(self, params: Variables, batch: Batch, step: Step, *, layers: Sequence[int] = ()
+                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+        """The final states its head scores `batch`'s targets from in evaluation mode at `step` and the states
+        of `layers`, no head applied: what a frozen teacher gives a distillation that scores both heads in one
+        pass (`terms`); for an objective that predicts by its head alone (`predicts_by_head`)."""
+        raise TypeError(f"{type(self).__name__} predicts by no head")
 
     @property
     def predicts_by_head(self) -> bool:
@@ -1985,19 +1989,15 @@ class Objective(ABC, Generic[Loss, Effects]):
         return self._compiled_scores(self.evaluation_variables(params, step), batch, replace(step, ema=None))
 
     _evaluation_scores: Callable[..., Artifacts] | None = None
-    """The per-token scores of one evaluation batch, a pure function of the
-    weights, the batch and the pass's step, whose draws are its examples'
-    (`Step.sample`), each pass's beside them where a loss weighs a looped
-    model's (`dew.objectives.passes.PassReports`), or None when the objective
-    scores no tokens."""
+    """The per-token scores of one evaluation batch, a pure function of the weights, the batch and the pass's
+    step, whose draws are its examples' (`Step.sample`), each pass's beside them where a loss weighs a looped
+    model's (`dew.objectives.passes.PassReports`), or None when the objective scores no tokens."""
 
     _validation_scores: Callable[..., tuple[Loss, Artifacts]] | None = None
-    """One validation batch's loss statistics and the artifacts `evaluate`
-    returns for it, from one scoring of the batch: a pure function of the
-    evaluation weights, the batch and the pass's step in evaluation mode. None
-    when the objective scores the two apart. An objective that declares it
-    returns what `validation_loss` and `evaluate` return, so a subclass that
-    changes either declares its own."""
+    """One validation batch's loss statistics and the artifacts `evaluate` returns for it, from one scoring of
+    the batch: a pure function of the evaluation weights, the batch and the pass's step in evaluation mode.
+    None when the objective scores the two apart. An objective that declares it returns what `validation_loss`
+    and `evaluate` return, so a subclass that changes either declares its own."""
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
                            evaluate: bool) -> tuple[Loss | None, Artifacts | None]:
@@ -2025,10 +2025,9 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     @property
     def _compiled_scores(self) -> Callable[..., Artifacts]:
-        """`_evaluation_scores` compiled for the current modules. Run op by op, the
-        model's forward would dispatch every operation of every validation
-        batch from the host, and jax's eager shard_map refuses the chunked
-        head's map over the data axis alone."""
+        """`_evaluation_scores` compiled for the current modules. Run op by op, the model's forward would
+        dispatch every operation of every validation batch from the host, and jax's eager shard_map refuses
+        the chunked head's map over the data axis alone."""
         assert self._evaluation_scores is not None
         return self.program('scores', self._evaluation_scores)
 

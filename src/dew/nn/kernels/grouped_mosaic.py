@@ -348,16 +348,30 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether a consumer thread's `registers` hold at `config`, the call as it runs (`_ran`), as its
         placement holds them (`resources.plan`): within its family's cap at its consumer roles and producer,
         at its residency."""
-        from .templates.gemm import mosaic_gpu, pricing
-
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        if registers is None or not family.budgets_registers:
+        if registers is None:
             return True
-        rewritten = self.rewritten(ba, family)
-        roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
-        producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
-        return (registers <= family.registers(roles, producer=producer)
-                and config.programs <= family.programs(roles, registers, producer))
+        family, _, raised, _, producer = self.launch_roles(ba, config, target)
+        if not family.budgets_registers:
+            return True
+        return (registers <= family.registers(raised, producer=producer)
+                and config.programs <= family.programs(raised, registers, producer))
+
+    def launch_family(self, ba, config: tiling.Tiles, target) -> mosaic.Family:
+        """The family its launch at `config` runs on `target`, at the dtype its products multiply in
+        (`_operand_dtype`, `pricing.family_of`)."""
+        from .templates.gemm import pricing
+
+        return pricing.family_of(config, self._operand_dtype(ba), target)
+
+    def launch_roles(self, ba, config: tiling.Tiles, target, family: mosaic.Family | None = None):
+        """The roles its launch at `config` runs on `target` (`mosaic_gpu.launch_roles`) on its family
+        (`launch_family`, where its caller holds none), its stage rewritten where its family's own role
+        rewrites it (`rewritten`), its producer at its tile's cap: what its residency (`_holds`), its plan
+        (`_launch`) and its producer's ladder (`producers`) read."""
+        from .templates.gemm import mosaic_gpu
+
+        family = self.launch_family(ba, config, target) if family is None else family
+        return mosaic_gpu.launch_roles(config, family, self.rewritten(ba, family), self.KERNEL)
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         # Consumer live set (`resources.tile_registers`) beside max non-overlapping phase (staged/prologue/
@@ -579,9 +593,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         bundle takes the call (`bundles.groups`, its kernels stating their tiles' accumulators,
         `mosaic_gpu.gmm`'s and `tgmm`'s; `_takes`), so a call tcgen05's bundle refuses runs on mma.sync's (row
         4727), a TPU core's its MXU's (`mosaic_tpu.MXU`); of that issuer's, each bundle that takes the call (a
-        tcgen05 pair's, which gathers and scatters no rows, `Transport.gathers_rows`, not for a routed call);
-        none where no issuer's does (a CPU interprets a GPU's or a TPU's only where `generation.assumed` names
-        it)."""
+        tcgen05 pair's among them for a routed call, each CTA gathering and storing its own rows,
+        `Transport.gathers_rows`); none where no issuer's does (a CPU interprets a GPU's or a TPU's only where
+        `generation.assumed` names it)."""
         return next(iter(self._groups(ba, target)), ())
 
     def _groups(self, ba, target) -> tuple[tuple[mosaic.Family, ...], ...]:
@@ -937,11 +951,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         single = (call.arguments.get('paired') is None and not call.arguments.get('beside')
                   and not call.arguments.get('chained'))
         turned = (lambda tile: self._walk_seconds(call, formed(tile), target)) if single else None
-        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
-        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken.
-        for tried in (tried for layouts in self._groups(ba, target)
-                      for tried in derivation.paired_first(layouts, rows)):
-            tile = derivation.derived(tried, rows=rows, depth=depth, width=width,
+
+        def derive(tried: tuple) -> tiling.Tiles | None:
+            return derivation.derived(tried, rows=rows, depth=depth, width=width,
                                       dtype=self._operand_dtype(ba),
                                       multiprocessors=_multiprocessors(target), target=target,
                                       candidate=lambda tile: (admitted(formed(tile))
@@ -959,8 +971,25 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       operands=self._priced_operands(ba) if operands is None else operands,
                                       walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
                                       turns_walk=turned, fits=fits, placed=placed)
-            if tile is not None:
-                return formed(tile)
+
+        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
+        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken; a gathered
+        # call's pair's and one CTA's tiles each, its pair's products' too (a fused gate and up's), the one
+        # its walk prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most
+        # 256 columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection
+        # priced 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie.
+        apart = call.arguments.get('beside') or call.arguments.get('chained')
+        ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
+                  if self._gathered(ba) is not None and not apart else None)
+        for layouts in self._groups(ba, target):
+            tiles = []
+            for tried in derivation.paired_first(layouts, rows):
+                if (tile := derive(tried)) is not None:
+                    tiles.append(tile)
+                    if ranked is None:
+                        break
+            if tiles:
+                return formed(tiles[0] if ranked is None else min(tiles, key=ranked))
         return None
 
     def _vector_units(self, ba, family: mosaic.Family) -> tuple[int, int, int]:
@@ -1082,13 +1111,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # A family fixing its rings' slots streams them whatever the stages (`mosaic.Transport.ring_slots`).
         most = family.ring_slots or most
         # A family rewriting the staged rows in a role of its own runs it beside the consumers
-        # (`mosaic_tgmm.tgmm`'s `roles`).
-        rewritten = self.rewritten(ba, family)
-        roles = config.warpgroups + mosaic_gpu.rewriters(family, rewritten)
-        # Its producer at the registers its tile states, as its kernel lowers it: a derived tile's its
-        # ladder's first rung (`producers.started`), a pin's as pinned, no fewer than a rewriting producer's.
-        producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
-        return resources.Launch(scope, roles, registers, most=most, producer=producer,
+        # (`mosaic_tgmm.tgmm`'s `roles`); its producer at the registers its tile states, as its kernel lowers
+        # it: a derived tile's its ladder's first rung (`producers.started`), a pin's as pinned, no fewer than
+        # a rewriting producer's (`mosaic_gpu.launch_roles`).
+        roles = mosaic_gpu.launch_roles(config, family, self.rewritten(ba, family), self.KERNEL)
+        return resources.Launch(scope, roles.raised, registers, most=most, producer=roles.producer,
                                 entry=pricing.entry_floor(config, family))
 
     def rewritten(self, ba, family: mosaic.Family) -> bool:
@@ -1251,13 +1278,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a pair's product refuses the call at `config` (`mosaic_gpu.pair_refuses`, the statement
-        `gmm`, `tgmm` refuse by): its prologue, scales, gathered rows, exact sums, rewritten stage."""
+        `gmm`, `tgmm` refuse by): its prologue, scales, a kernel gradient's gathered steps, exact sums,
+        rewritten stage."""
         from .templates.gemm import mosaic_gpu
 
         return mosaic_gpu.pair_refuses(config, family, transpose_lhs=False,
                                        exact_sums=bool(ba.arguments.get('exact_sums')),
                                        scaled=self._pair_scaled,
-                                       parts=(ba.arguments['hooks'].prologue, ba.arguments.get('gather')),
+                                       parts=(ba.arguments['hooks'].prologue,
+                                              ba.arguments.get('gather') if self.STAGED_ROWS else None),
                                        rewritten=self.rewritten(ba, family))
 
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:

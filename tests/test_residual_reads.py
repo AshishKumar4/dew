@@ -1,6 +1,7 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
 import dataclasses
+import functools
 import math
 import re
 import zlib
@@ -11,7 +12,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import TINY_DECODER, decode_steps, model_draw, prefixes_forward
+from model_support import (
+    TINY_DECODER,
+    assert_leaves_equal,
+    attending,
+    decode_steps,
+    model_draw,
+    prefixes_forward,
+)
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
@@ -184,22 +192,24 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
 
     with jax.enable_x64(new_val=True):
         initial, middle, four, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 4, 5))
-    np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
+    jax.tree.map(np.testing.assert_array_equal, initial["first"][0], initial["last"][0])
     # The midpoint's time is where the walk stands with it (row 16703): of a spread walk's times 0, 1/3, 2/3
     # and 1, at four passes the time the pass after it reads it at, never the first's 0; and a three-pass
     # Heun walk's midpoint, after its first stage, which moves no state, the state's own 0, never the 1
     # its trial point is read at.
     assert (four["mid_time"][0], end["mid_time"][0]) == (np.float32(1 / 3), np.float32(2 / 3))
-    assert not {"estimates", "lanes_history"} & end.keys()
+    assert "estimates" not in end
     three = looped.with_passes(3)
     heun = three.clone(loop=dataclasses.replace(three.loop, sampler="heun", horizon=None))
     stepped = heun.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
     assert (stepped["mid_step"][0], stepped["mid_time"][0]) == (1, np.float32(0))
     fixed = many.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
-    np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
-    np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
-    np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
-    start = MemoryBank(end["mid"][0], end["lanes_mid"][0], end["pending_mid"][0])
+    # Each point whole: its offsets, its memory's lanes and the total they move toward.
+    jax.tree.map(lambda mid, history: np.testing.assert_array_equal(mid, history[1]), fixed["mid"][0],
+                 fixed["estimates"][0])
+    jax.tree.map(np.testing.assert_array_equal, end["mid"][0], middle["last"][0])
+    start = end["mid"][0]
+    assert isinstance(start, MemoryBank)
 
     def query(step):
         updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
@@ -237,7 +247,8 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     anchor = jnp.asarray(walk["anchor"][0])
     assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
     assert jnp.shape(logits) == (*tokens.shape, VOCAB) and np.isfinite(np.asarray(logits)).all()
-    start = MemoryBank(walk["last"][0], walk["lanes_last"][0], walk["pending_last"][0])
+    start = walk["last"][0]
+    assert isinstance(start, MemoryBank)
 
     def query(tau) -> MemoryBank:
         updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
@@ -491,7 +502,34 @@ def test_a_loop_memorys_every_table_trains(case):
     assert not still, still
 
 
-@pytest.mark.parametrize("held", ["a mapping", "a train state"])
+def _earlier(node):
+    """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
+    them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its
+    jump row beside it."""
+    from dew.state import TrainState
+
+    if isinstance(node, Mapping):
+        held = {}
+        for key, value in node.items():
+            found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
+            if found is None:
+                held[key] = _earlier(value)
+                continue
+            kind, row, lane = found.groups()
+            name = "beta_bias" if kind == "rate" else "mix_bias"
+            held[f"{name}_{2 * int(row)}{lane or ''}"] = value
+            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
+        return held
+    if isinstance(node, tuple):
+        children = [_earlier(child) for child in node]
+        return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
+    if isinstance(node, TrainState):
+        return dataclasses.replace(node, variables=_earlier(node.variables),
+                                   opt_state=_earlier(node.opt_state), ema=_earlier(node.ema))
+    return node
+
+
+@pytest.mark.parametrize("held", ["a mapping", "a train state", "a train state, its tables frozen too"])
 @pytest.mark.parametrize("written", ["as a run writes it", "before the rename"])
 def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written, held):
     """A loop memory's tables (`pass_rules.CrossPassMemory`) and an optimizer's moments of them, saved as a
@@ -500,9 +538,12 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     row `2k`, its jump row beside it), restore through the run's template, each table and each moment of it
     the one the checkpoint holds for its knot (row 17119: a resume refused the earlier layout's tables, which
     the template no longer named). A train state's average of them too, which a save writes as byte planes of
-    its difference from the weights, read and decoded under the names the step holds them by."""
+    its difference from the weights, read and decoded under the names the step holds them by; and a frozen
+    collection of them (a LoRA run's base), which the store holds apart under its own record (row 17203: the
+    resume asked the store's collection by the template's names)."""
     import optax
 
+    from dew.batch import FROZEN
     from dew.checkpoints import Checkpoints
     from dew.state import TrainState
 
@@ -514,35 +555,14 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
     state = {"params": params, "opt_state": moments}
-    if held == "a train state":
+    if held != "a mapping":
         zero = jnp.zeros((), jnp.int32)
         average = {"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)}
+        weights = {"params": params, **({FROZEN: params} if held.endswith("frozen too") else {})}
         # At the step it is saved as.
-        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero,
-                           variables={"params": params}, opt_state=moments, ema=average,
-                           key=jax.random.key(0), scale=None, window_size=jnp.ones((), jnp.int32))
-
-    def earlier(node):
-        # As the earlier Dew named the tables: a knot's at its iterative row, its jump row beside it.
-        if isinstance(node, Mapping):
-            held = {}
-            for key, value in node.items():
-                found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
-                if found is None:
-                    held[key] = earlier(value)
-                    continue
-                kind, row, lane = found.groups()
-                name = "beta_bias" if kind == "rate" else "mix_bias"
-                held[f"{name}_{2 * int(row)}{lane or ''}"] = value
-                held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
-            return held
-        if isinstance(node, tuple):
-            children = [earlier(child) for child in node]
-            return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
-        if isinstance(node, TrainState):
-            return dataclasses.replace(node, variables=earlier(node.variables),
-                                       opt_state=earlier(node.opt_state), ema=earlier(node.ema))
-        return node
+        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero, variables=weights,
+                           opt_state=moments, ema=average, key=jax.random.key(0), scale=None,
+                           window_size=jnp.ones((), jnp.int32))
 
     def trees(state):
         # What a resume reads of the tables: the weights and the moments, and a train state's average.
@@ -553,7 +573,7 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     template = (jax.tree.map(jnp.zeros_like, state) if held == "a mapping" else jax.tree.map(
         lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state))
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        checkpoints.save(1, state if written == "as a run writes it" else earlier(state))
+        checkpoints.save(1, state if written == "as a run writes it" else _earlier(state))
         checkpoints.wait()
         restored, _ = checkpoints.restore(template)
     for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
@@ -561,19 +581,79 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
 
 
+def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):
+    """A saved run (`SavedRun`) whose step an earlier Dew wrote, its loop memory's tables under their earlier
+    names (`_earlier`), reads its model's variables, placed and on the host alike, under the names its model
+    gives them, as its resume restores them, so the decoder it rebuilds applies to them, and a task served
+    narrower than the run stored it, over a mesh, places its host weights by the step's placement named so
+    too (row 17204: both reads handed it the earlier names, `update_rate_0` missing, and the placement the
+    task places them by kept them)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
+    from dew.inference import TextGeneration
+    from dew.inference.tasks import SavedRun
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
+
+    rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
+    looped = decoder(Loop(3, step_norm=False, rule=rule))
+    tokens = ids()
+    rows = [{"text": np.asarray(np.concatenate([tokens[0], tokens[0][:1]]) + index) % looped.vocab_size}
+            for index in range(16)]
+    # A row a device of the eight.
+    data = compile(Memory(rows).repeat().batch(8), read="memory",
+                   loading=Loading(workers=0, threads=1, read_buffer=1))
+    class Earlier(Checkpoints):
+        # Its steps written as the earlier Dew wrote them.
+        def save(self, step, state, *args, **kwargs):
+            return super().save(step, _earlier(state), *args, **kwargs)
+
+    directory = str(tmp_path / "run")
+    state = Trainer(LMObjective(looped, seq_len=tokens.shape[1]), optax.sgd(0.1), key=0,
+                    checkpoints=Earlier(directory, keep=1), mesh=MeshSpec()).fit(
+        data, steps=1, checkpoint_every=1, log_every=100)
+    saved = SavedRun.pinned(directory)
+    for on_host in (False, True):
+        read = saved.variables(ema=False, on_host=on_host)
+        assert_leaves_equal(read["params"], state.variables["params"], f"on_host={on_host}")
+        assert np.isfinite(np.asarray(looped.apply(read, tokens))).all()
+    task = TextGeneration.from_saved(saved, ema=False, mesh=MeshSpec(), dtype=jnp.bfloat16)
+    placed = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(task.placed)]
+    assert any("update_rate_0" in path for path in placed), placed
+    assert not any("beta_bias" in path for path in placed), placed
+
+
+def test_a_leaf_an_earlier_memorys_name_names_elsewhere_is_kept_where_no_memory_migrates():
+    """A step holding a loop memory's tables under an earlier Dew's names (`pass_rules.legacy_tables`) beside
+    another module's own parameter that happens to bear such a name, read as the template holds it
+    (`checkpoints._legacy.migration`): the memory's tables renamed and its jump rows, which no table reads,
+    left out, the other module's parameter kept, its mapping migrating nothing (row 17204's review: every
+    leaf of an earlier name was left out, wherever it lay)."""
+    from dew.checkpoints._legacy import migrated, migration
+
+    template = {"loop_memory": {"update_rate_0": jnp.zeros(2)}, "custom": {"beta_bias_0": jnp.zeros(3)}}
+    stored = {"loop_memory": {"beta_bias_0": jnp.full(2, 1.0), "beta_bias_1": jnp.full(2, 4.0)},
+              "custom": {"beta_bias_0": jnp.arange(3.0)}}
+    read = migrated(stored, migration(template, stored))
+    assert jax.tree.structure(read) == jax.tree.structure(template)
+    np.testing.assert_array_equal(np.asarray(read["loop_memory"]["update_rate_0"]), np.full(2, 1.0))
+    np.testing.assert_array_equal(np.asarray(read["custom"]["beta_bias_0"]), np.arange(3.0))
+
+
 def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
     the total stays there, where a Sinkhorn of its one-entry mixing, each of its 21
-    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass. It holds its rate's
-    parameters alone."""
+    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass."""
     from dew.nn.pass_rules import CrossPassMemory
 
     memory = CrossPassMemory(rows=1, update_rows=1, lanes=1, features=64)
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
@@ -592,12 +672,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     variables = looped.init(jax.random.key(0), tokens)
     variables = moved_reads(variables, 2) if moved else variables
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    anchor, first, last, before, estimates = (jnp.asarray(state[REFINEMENT][name][0])
-                                              for name in ("anchor", "first", "last", "before", "estimates"))
+    anchor, first, last, estimates = (jnp.asarray(state[REFINEMENT][name][0])
+                                      for name in ("anchor", "first", "last", "estimates"))
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
     # The passes it ran, which an objective's continuation reads beside its ends however the walk ran.
     assert int(state[REFINEMENT]["total_passes"][0]) == 2
-    np.testing.assert_array_equal(before, first)
     np.testing.assert_array_equal(estimates, last[None])
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
     if not moved:
@@ -1157,3 +1236,200 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     out, sown = by_pass.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
     assert by_pass.refined_sites() == {}
+
+
+SPAN_SEEDS = 16
+"""Paired draws for a loop whose passes are recomputed, against the same loop keeping its spans' residuals."""
+
+
+@attending("reference")
+def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
+    """A training step of a residual-read loop whose layers draw dropout masks and whose passes are recomputed
+    (`Loop.remat`): each pass's span's reverse applies its sub-blocks again in the run's own scope
+    (`scoped.applied_in_scope`), drawing its forward's masks, so its logits and every gradient are those of
+    the same loop recomputing nothing, whose spans keep their sub-blocks' pullbacks (check 1, row 17115)."""
+    from model_support import with_logit_cotangent
+    from test_loop import VOCAB, _results, drawn, tiny
+
+    loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
+    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25, loop=loop)
+    recomputed = kept.clone(loop=dataclasses.replace(loop, remat=True))
+
+    def run(model):
+        return _results(functools.partial(model.apply, train=True, rngs={"dropout": jax.random.key(17115)}))
+
+    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x115)
+    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed residual-read loop's dropout masks",
+                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+
+
+@attending("reference")
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):
+    """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, its forward run inside
+    `jax.vjp` under a caller's Flax method interceptor scaling its layers' feed-forwards by a trainable
+    coefficient the loss is differentiated in, its pullback run after the interceptor's block closed: its
+    reverse recomputes each span's sub-blocks by the program its forward staged, intercepted, what that
+    program closes over (the coefficient) an operand of the span's rule (`spanned._staged`), so its logits,
+    every parameter's gradient and the coefficient's are those of the same loop keeping its forward's
+    residuals (check 1; row 17115's review: the reverse applied them under whatever was installed where it
+    ran, here none, and closed over the coefficient again, taking no cotangent of it)."""
+    from model_support import with_logit_cotangent
+    from test_loop import VOCAB, drawn, tiny
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
+    recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+
+    def run(model):
+        def results(variables, ids, cotangent, scale):
+            def forward(variables, scale):
+                def scaled(call, args, kwargs, context):
+                    out = call(*args, **kwargs)
+                    mlp = context.method_name == "__call__" and context.module.path[-1:] == ("mlp",)
+                    return scale.astype(out.dtype) * out if mlp else out
+
+                with nn.intercept_methods(scaled):
+                    return model.apply(variables, ids, train=True)
+            logits, pull = jax.vjp(forward, variables, scale)
+            gradients, d_scale = pull(cotangent.astype(logits.dtype))
+            return {"logits": logits, "gradients": gradients, "scale": d_scale}
+        return jax.jit(results)
+
+    plain = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
+
+    def draw(seed):
+        # The coefficient drawn beside the variables, widened with them for the truth.
+        return (*plain(seed), np.float32(1.25 + seed / 64))
+    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse, its forward intercepted",
+                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+
+
+@attending("reference")
+@pytest.mark.parametrize("wrapper", ["qwix", "dew"], ids=["Qwix alone", "Dew's quantization"])
+def test_a_recomputed_loop_quantized_takes_its_quantized_forwards_gradient_through_its_spans(wrapper):
+    """A float64 loop whose passes are recomputed (`Loop.remat`), quantized to int8, by Qwix's QAT provider
+    directly (`qwix.quantize_model`, which sets none of Dew's own quantization contexts and installs its hooks
+    for the model's call alone) or through Dew's own (`Quantization.apply`, under its interceptor and
+    quantized trace): each pass's run one span (`spanned.spanned_run`, its endpoints named in the step's
+    program), its reverse recomputing each sub-block by the program its forward staged, quantized
+    (`spanned._staged`), so every gradient is that of the same loop keeping its forward's residuals within a
+    float32 rounding, the two computing alike in float64 (row 17115's review: the reverse, run after the call
+    returned, recomputed its sub-blocks' products unquantized, a percent off; and a run under Dew's
+    quantization took no span, keeping every sub-block's offsets whole)."""
+    qwix = pytest.importorskip("qwix")
+    from arm_arithmetic import on_float64_device
+    from reference_error import assert_within_roundings
+    from test_loop import VOCAB, drawn, tiny
+
+    from dew.nn import programs
+    from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
+    from dew.quantization import Quantization
+
+    kept = tiny(num_layers=6, dtype="float64", loop=Loop(3, layers=(0, 6), step_norm=False))
+
+    def quantized(model):
+        if wrapper == "qwix":
+            rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+            return qwix.quantize_model(model, qwix.QtProvider(rules))
+        return Quantization(dtype="int8", patterns=(".*_proj",)).apply(model)
+
+    def gradients(model, variables, ids, cotangent):
+        applied = quantized(model)
+
+        def loss(params):
+            return jnp.sum(applied.apply({**variables, "params": params}, ids, train=True) * cotangent)
+        return jax.jit(jax.grad(loss)), jax.grad(loss)
+
+    def named(jaxpr) -> list[str]:
+        held = [str(each.params.get("name")) for each in jaxpr.eqns if each.primitive.name == "name"]
+        return held + [name for each in jaxpr.eqns for body in programs.bodies(each) for name in named(body)]
+
+    with jax.enable_x64(new_val=True), on_float64_device():
+        variables, ids = drawn(kept, 16, 8)(0)
+        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
+        cotangent = jnp.asarray(np.random.default_rng(17115).normal(size=(*ids.shape, VOCAB)), jnp.float64)
+        want = gradients(kept, variables, ids, cotangent)[0](variables["params"])
+        recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+        compiled, traced = gradients(recomputed, variables, ids, cotangent)
+        got = compiled(variables["params"])
+        assert SPANNED_ENDPOINTS in named(jax.make_jaxpr(traced)(variables["params"]).jaxpr)
+    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(want), jax.tree.leaves(got),
+                                   strict=True):
+        truth, ours = np.asarray(leaf), np.asarray(other)
+        np.testing.assert_array_equal(ours[truth == 0], 0, err_msg=jax.tree_util.keystr(path))
+        assert_within_roundings(ours[truth != 0], truth[truth != 0], roundings=1, dtype=jnp.float32)
+
+
+@pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
+    """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
+    (`spanned.spanned_run`), whose layers' feed-forwards a caller's Flax method interceptor takes by their
+    paths, or a watch names by path (`inspection.watching`): the interceptor meets each at the path it meets
+    where a caller's capture keeps the passes in the decoder's scope (an `intermediates` collection open),
+    and the watch reports every one it reports there. The spans applied each layer as a model of its own, at
+    paths no interceptor of the caller's named, and the watch's reports went missing (row 17115): its layers
+    now apply in the run's own scope (`scoped.applied_in_scope`)."""
+    from test_loop import tiny, tokens
+
+    from dew.nn.inspection import INSPECTED, watching
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    model = tiny(num_layers=6, dtype="float32",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
+    ids = tokens(jax.random.key(3), length=8)
+    variables = model.init(jax.random.key(0), ids)
+
+    def met(*collections) -> set:
+        if watcher == "a watch":
+            with watching(("layers_*/mlp",)):
+                sown = model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])[1]
+            return {jax.tree_util.keystr(path)
+                    for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
+        paths = set()
+
+        def seen(call, args, kwargs, context):
+            if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",):
+                paths.add(context.module.path)
+            return call(*args, **kwargs)
+
+        with nn.intercept_methods(seen):
+            model.apply(variables, ids, train=True, mutable=list(collections))
+        return paths
+
+    scoped = met("intermediates")
+    assert scoped and met() == scoped, (met(), scoped)
+
+
+def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
+    """A recomputed loop's bf16 training step reading its residuals three layers at a time, compiled for a
+    GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
+    (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
+    checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
+    more fusions than under the list alone (row 17115's review: the forward ran as no rung does, nine fusions
+    more; a replay staged apart, as no rung does, held one more)."""
+    from jax.sharding import Mesh
+    from test_loop import tiny
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry import hlo
+
+    listed = REMAT_POLICIES["minimal"]
+    ids = jnp.zeros((4, 128), jnp.int32)
+
+    def fusions(rung) -> int:
+        loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
+        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
+
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
+            compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
+        return sum(each.opcode == "fusion" for module in hlo.compiled_modules(compiled)
+                   for each in hlo.instructions(module))
+
+    assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)

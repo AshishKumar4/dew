@@ -26,7 +26,7 @@ from jax.sharding import Mesh
 
 import dew.nn.backbones
 import dew.nn.backbones.jepa  # noqa: F401  (registers the kind)
-from dew.batch import Coordinates, SegmentBound, Variables, coordinates
+from dew.batch import Variables
 from dew.data import Memory, preferences
 from dew.data.chat import ROLES_KEY, Role
 from dew.data.compile import compile as compile_data
@@ -39,6 +39,7 @@ from dew.diffusion.discrete import MDLM
 from dew.distributed.batches import DevicePrefetchIterator
 from dew.inputs import CharTable, Condition, Field, InputSpec
 from dew.inputs.condition import ConditionEncoder
+from dew.layout import Coordinates, SegmentBound, coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.flux import FluxTransformer
 from dew.nn.backbones.flux2 import Flux2Transformer

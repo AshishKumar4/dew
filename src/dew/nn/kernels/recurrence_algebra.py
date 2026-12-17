@@ -32,7 +32,7 @@ from dew.nn import derivatives, float_bits
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
-from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
+from dew.nn.kernels.templates.product import Blocks, Descending, Exact, Support, Transposed
 from dew.nn.precision import (
     accurate_exp,
     at_least_fp32,
@@ -1569,8 +1569,8 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
                     laid: tuple | Callable[[], tuple] | None = None,
                     column_scale: jax.Array | Callable[[], jax.Array] | None = None,
                     value_issue: Callable[..., jax.Array] | None = None,
-                    apart: int = 0, behind: int = 0,
-                    paired: bool = True, plain: bool = False) -> tuple[jax.Array, jax.Array | None]:
+                    apart: int = 0, behind: int = 0, paired: bool = True, plain: bool = False,
+                    scores_last: bool = False) -> tuple[jax.Array, jax.Array | None]:
     """A chunk and value head's scores' gradient under a decay a head, `ds = do v^T` over the value blocks
     `j` gated by its pairs' decays, causal and scaled, in `dtype` (which `memory_gradients`' `dq += ds k`
     and `dk += ds^T q` take), and the decay's pair terms `ds (q k^T)` (strictly lower, fp32,
@@ -1578,22 +1578,24 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     of the two sums over blocks issued into one accumulator (`summed`, the mainloop's: a list of `(name,
     left, right)`), not an accumulator a block, two at a time, which spills an fp32 call's two parts. The
     scores' sum first, ds's after it and then the pairs' decays, so no part of ds is live through the
-    scores' blocks (ds and its decays through them spill wide keys and values). `column_scale` `[C]`, where
-    given, scales each
-    value token's column in fp32 after the products: the write gate on the keys' side (`chunk_scores`'),
-    mamba_ssm's `dCB = (dout x^T) dt` (`_chunk_scan_bwd_dcb`). A readout `apart` from its token's own writes
-    keeps the
-    pairs of later tokens alone, as `chunk_scores`' (the pairs' terms of a token's own are zero either way:
-    within a token no decay). A block of the chunk's pairs (`mainloop.Call.pair`) takes its rows `behind`
-    rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
-    decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place. `prefix` is the
-    rows' prefix's limbs, `laid` the columns' (`chunk_scores`', `plain` as its); `laid` and `column_scale`
-    may be their reads (callables), read once the products are summed."""
-    scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
+    scores' blocks (ds and its decays through them spill wide keys and values); where `scores_last`, ds's
+    compensated sum first (`value_issue`), then the scores' (`mainloop_backward._values_first`).
+    `column_scale` `[C]`, where given, scales each value token's column in fp32 after the products: the write
+    gate on the keys' side (`chunk_scores`'), mamba_ssm's `dCB = (dout x^T) dt` (`_chunk_scan_bwd_dcb`). A
+    readout `apart` from its token's own writes keeps the pairs of later tokens alone, as `chunk_scores`' (the
+    pairs' terms of a token's own are zero either way: within a token no decay). A block of the chunk's pairs
+    (`mainloop.Call.pair`) takes its rows `behind` rows past its columns' first, as `chunk_scores`'. Without
+    `paired` no pair terms (a call taking no decay gradient, `mainloop.Call.decayed`): no scores' product,
+    None in their place. `prefix` is the rows' prefix's limbs, `laid` the columns' (`chunk_scores`', `plain`
+    as its); `laid` and `column_scale` may be their reads (callables), read once the products are summed."""
     # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
     # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
     # the earlier ones' sum lose their bits to a tensor core's truncation (row 15301), and a residual of the
     # blocks' cancelling products stays where float64 has none (row 15314).
+    def scored():
+        return summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
+
+    scores = None if scores_last else scored()
     ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
           else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
     # The columns' vectors read once the products are summed where a caller gives their reads (callables), so
@@ -1601,10 +1603,15 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     if column_scale is not None:
         ds = ds * (column_scale() if callable(column_scale) else column_scale)[None, :]
     columns_laid = prefix if laid is None else laid() if callable(laid) else laid
-    lag = _lags(ds.shape) + behind
-    kept = _later_groups(ds.shape, apart) if apart else lag >= 0
+    kept = _later_groups(ds.shape, apart) if apart else _lags(ds.shape) + behind >= 0
     ds = jnp.where(kept, ds * decayed(prefix, columns_laid, plain=plain), 0.0) * scale
-    return ds.astype(dtype), None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
+    if scores_last:
+        # The compensated sum's running total, carry and partial are three fp32 tiles, which the scores'
+        # accumulator beside them spilled (an A100's Mamba-3 training, row 17164); the lags formed again
+        # after its product, so no int32 tile is live through it.
+        scores = scored()
+    terms = None if scores is None else jnp.where(_lags(ds.shape) + behind > 0, ds * scores, 0.0)
+    return ds.astype(dtype), terms
 
 
 def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: TileLoad, out_grads: TileLoad,
@@ -1613,7 +1620,8 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
                      summed: Callable[[list], jax.Array], emit: Callable[[str, int, jax.Array], None],
                      row_scale=None, summed_all: Callable[[list], tuple] | None = None,
                      scored: tuple | None = None, ranged: bool = True,
-                     memory_scale=None, plain: bool = False) -> tuple[jax.Array | None, jax.Array | None]:
+                     memory_scale=None, plain: bool = False, descending: bool = False
+                     ) -> tuple[jax.Array | None, jax.Array | None]:
     """The queries', keys' and weights' gradients of a chunk and value head (fla's dqkwg's memory products)
     under a decay a head, given its scores' gradient `ds` (`scores_gradient`'s, a tile its products read as
     they are, in the operands' dtype): over the value blocks `j`, `dq = do S^T`, `dk = v dS^T` and
@@ -1636,7 +1644,10 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
     from its own on, `mainloop_backward._query_key`'s), each sum one accumulator's. Without `ranged` (no
     decay gradient, `mainloop.Call.decayed`) no range terms: `(None, None)`. `prefix` is the rows' prefix's
     limbs and `last` the chunk's last token's (`mainloop.Call.prefix_limbs`), each decay of them one fp32
-    exponent where `plain` (`raised_decay`, `range_decay`)."""
+    exponent where `plain` (`raised_decay`, `range_decay`). Where `descending` (the accurate forms'), `dk +=
+    ds^T q` sums its queries from the chunk's last to the pair's own (`product.Descending`; `scored`'s
+    blocks so given), its terms falling with their decay from the pair's own: summed from the pair's own,
+    each later term rounds at its size."""
     raised_rows = raised_decay(prefix, plain=plain)
     row_decay = (raised_rows if memory_scale is None else raised_rows * memory_scale)[:, None]
     gathered = summed_all or (lambda groups: tuple(functools.partial(summed, group) for group in groups))
@@ -1648,7 +1659,8 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
         if value_grads is not None:
             groups.append([("memory_dw", value_grads(j), entered(c, j).T) for j in range(blocks)])
         if ds is not None and scored is None:
-            groups += [[("scores_dq", ds, keys(c))], [("scores_dq", Transposed(ds), queries(c))]]
+            keyed = ("scores_dq", Transposed(ds), queries(c))
+            groups += [[("scores_dq", ds, keys(c))], [Descending(*keyed) if descending else keyed]]
         elif ds is not None and scored is not None:
             groups += [list(scored[0]), list(scored[1])]
         read_dq, read_dk, *reads = gathered(groups)

@@ -15,7 +15,7 @@ import pytest
 from process_support import running
 from test_process_support import gone_within
 
-from dew._cleanup import attempted, end_group, owned_group, start, stop
+from dew._cleanup import _ending, attempted, end_group, owned_group, start, stop
 
 LEAVES_A_CHILD = (
     "import os, time\n"
@@ -422,3 +422,21 @@ def test_a_run_unwinding_with_its_own_failure_keeps_it_and_notes_its_rollouts_fa
     _closed(None, primary, Rollout())
     notes = " ".join(primary.__notes__)
     assert "closing the rollout failed" in notes and "OSError('the engine')" in notes
+
+
+def test_a_process_ended_inside_its_callers_handler_raises_the_failure_its_own_ending_meets():
+    """A process its block runs to its end inside a handler of the caller's own failure, whose ending fails:
+    the ending's failure is the block's, raised, never noted on the caller's failure as on a failure of the
+    block's own (`_ending`: the block's own failure handed to its cleanup, never one an enclosing handler
+    holds)."""
+    def ended(process: subprocess.Popen) -> None:
+        process.wait()
+        raise OSError("an ending that fails")
+
+    with pytest.raises(OSError):
+        try:
+            raise LookupError("a failure the caller is handling")
+        except LookupError:
+            with _ending(lambda: subprocess.Popen([sys.executable, "-c", "pass"]), ended):
+                pass
+

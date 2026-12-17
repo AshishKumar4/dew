@@ -25,7 +25,7 @@ from kernel_matrix import AXES, matrix_cell
 from memory_support import GRADIENT_SEEDS, LENGTH, PADDED, ROWS, drawn, layer, with_cotangent
 from reference_error import assert_as_exact, with_gradients
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import KernelRefused

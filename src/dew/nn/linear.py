@@ -41,7 +41,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
 from dew.algebra.scan import RESET_DECAY
-from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
+from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, logical_spec, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
@@ -660,7 +660,7 @@ def forked_scan(convolved, rule, coordinates: Coordinates, start, *, named: bool
     # The table holds the start, then the stored: a root enters the start, a child its source's slot.
     entering = jnp.where(source > 0, 1 + jnp.take_along_axis(stored, jnp.maximum(source - 1, 0), axis=1), 1)
     # A call numbers its documents by their first slots in the row, the row's first slot beginning one
-    # whatever it holds (`dew.batch.document_firsts`): as many as the row has slots.
+    # whatever it holds (`dew.layout.document_firsts`): as many as the row has slots.
     called = min(count + 1, length)
     begun = begins.at[:, 0].set(True).astype(jnp.int32)
     slot = jnp.take_along_axis(jnp.cumsum(begun, axis=1) - begun, jnp.minimum(firsts, length - 1), axis=1)
@@ -1230,7 +1230,7 @@ class GatedDeltaNet(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`), each read from the memory and the conv history its parent leaves (`forked_conv`,
+    (`dew.layout.Forks`), each read from the memory and the conv history its parent leaves (`forked_conv`,
     `forked_scan`); no mask, runs or bias, which a recurrence reading every earlier token of its document
     has no way to narrow."""
 

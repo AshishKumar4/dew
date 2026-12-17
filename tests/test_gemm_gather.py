@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from gathered_walks import gathered_kernel
-from generation_support import INTERPRETS, cublas_compiled, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS, cublas_compiled, lowers
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from map_judge import marked_seeds
 from reference_error import assert_as_exact
@@ -519,6 +519,100 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
     assert gathered[2] > 1 and plain[2] > 1 and gathered[3] == 1, (gathered, plain)
 
 
+@COMPILES_ON_CPU
+@lowers("sm103")
+def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
+    """A 256-expert MoE layer's gathered gate and up (top-8 of 32768 tokens, 2048 -> 512, its SwiGLU in their
+    epilogue) on a B300: at the pair's 64 columns the epilogue holds both accumulators' read-outs past 255
+    registers, so no tile at the whole swizzle's widths holds on the pair. Its derivation takes the pair's
+    half-swizzle width, 32 columns, each CTA gathering half the rows, which its walk prices below one CTA's
+    tile (`derivation._derived_columns`' `halved`, a gathered call's pair and one CTA ranked by their
+    walks): 616 us a call against one CTA's 128 x 64 at 2035. Its kernel compiles within the B300's
+    resources as its model plans it, each CTA gathering its own rows by the pair's partitioned four-row
+    gathers (`cta_group::2`, JAX 0.12.2.post28)."""
+    from test_kernel_configs import _compile_tiles
+
+    from dew.nn import activations
+
+    bf16, experts, depth, width, tokens = jnp.bfloat16, 256, 2048, 512, 32768
+    sizes = np.full((experts,), 8 * tokens // experts, np.int32)
+    hook = activations.gated_hook("swiglu", None)
+
+    def fused(x, gate, up, table):
+        return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
+                         gather=table, epilogue=Hook(activations.rounded_gated(hook, bf16)),
+                         named=("gate", "up", None))
+
+    stack = jax.ShapeDtypeStruct((experts, depth, width), bf16)
+    table = jax.ShapeDtypeStruct((8 * tokens,), jnp.int32)
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), stack, stack, table)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(fused, *shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles), tile
+    assert (tile.family, tile.cluster, tile.block_n) == ("tcgen05.pair", 2, 32), tile
+    launch = mosaic_launches[0]
+    _compile_tiles("sm103", launch.op, launch.arguments, [("gathered gate and up on a pair", tile)])
+
+
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing_its_rows():
+    """A grouped down projection whose rows land at a permutation's slots (`scatter`) on a B200 takes its
+    pair's tile: each CTA stores its own rows from its row start through the permutation
+    (`stores.staged_rows`' scattered arm, `mosaic_gpu._gmm_scheduled`'s row start), no collective among
+    them, so no refusal holds it on one CTA; the launch compiles within its resources at that tile. Its
+    planner had derived the pair's tile, which its launch refused as it built."""
+    from test_kernel_configs import _compile_tiles
+
+    bf16, experts, depth, width, rows = jnp.bfloat16, 8, 512, 2048, 8192
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def down(x, w, slots):
+        return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(down, *shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles) and (tile.family, tile.cluster) == ("tcgen05.pair", 2), tile
+    launch = mosaic_launches[0]
+    _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
+
+
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
+    """Row 17374: a decode step's 63 tokens, top-8 of 16 experts (three empty), read through their table by a
+    B200's gathered tcgen05 launch. TMA's four-row gathers address the tokens by the source's own extents
+    (the kernel argument's descriptor, untiled), which hold any count of rows; the copy's 8-row tiling of
+    the source only checks a view of it, rounded down, where it refused the 63 rows 8 does not divide. Its
+    kernel compiles within the B200's resources."""
+    from test_kernel_configs import _compile_tiles
+
+    bf16, experts, depth, width, tokens = jnp.bfloat16, 16, 512, 512, 63
+    sizes = jnp.asarray(np.bincount(np.arange(8 * tokens) % 13, minlength=experts), jnp.int32)
+    table = jnp.arange(8 * tokens, dtype=jnp.int32) % tokens
+
+    def product(x, w):
+        return gemm.gemm(x, w, sizes, compute=bf16, out_dtype=bf16, gather=table)
+
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16),
+              jax.ShapeDtypeStruct((experts, depth, width), bf16))
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.make_jaxpr(product)(*shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles) and tile.family.startswith("tcgen05"), tile
+    launch = mosaic_launches[0]
+    held = launch.arguments.arguments["tokens"].shape
+    assert held[0] == tokens, held
+    _compile_tiles("sm100", launch.op, launch.arguments, [("gathered decode of 63 tokens", tile)])
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
@@ -544,6 +638,83 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
         report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
         first = next(producers.rungs(op, ba, tile, target))
         assert op.legal(ba, first, target), (needed, first.producers)
+
+
+def _gathered_launch(name: str) -> tuple[grouped_matmul.MosaicGmm, object]:
+    """A gathered product's launch on generation `name` and its bound call: 512 tokens read through a table
+    as 1024 rows of two groups, by `[512, 512]` matrices, into bf16."""
+    bf16 = jnp.bfloat16
+    sizes = jnp.asarray([512, 512], jnp.int32)
+    table = jnp.arange(1024, dtype=jnp.int32) % 512
+
+    def product(tokens, matrices):
+        return gemm.gemm(tokens, matrices, sizes, compute=bf16, out_dtype=bf16, gather=table)
+
+    shapes = (jax.ShapeDtypeStruct((512, 512), bf16), jax.ShapeDtypeStruct((2, 512, 512), bf16))
+    with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.make_jaxpr(product)(*shapes)
+    [ba] = [observed.arguments for observed in launches
+            if isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)]
+    return ba.op, ba
+
+
+def test_a_b200_gathered_tile_entering_its_roles_at_the_raise_ceiling_walks_no_producer_ladder():
+    """Row 17326: a B200's gathered tcgen05 tile of one consumer, one program a multiprocessor, whose every
+    role enters past the raise ceiling (`resources.role_moves`: its products issued by a warp of their own,
+    no register moves): its producer starts at no cap (`producers.started`) and a compile refusing it
+    spilling walks no setmaxnreg rung (`producers.rungs`), each of which compiled the same program again."""
+    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates.gemm import producers
+
+    op, ba = _gathered_launch("sm100")
+    with generation.assumed("sm100"), report.refusals():
+        target = generation.gpu_target()
+        tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
+        family = pricing.family_of(tile, jnp.bfloat16, target)
+        assert resources.entry_registers(family.warpgroups(1)) >= resources.raise_ceiling()
+        assert producers.started(op, ba, tile, target).producers.of(op.KERNEL) is None
+        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        assert not list(producers.rungs(op, ba, tile, target))
+
+
+@pytest.mark.parametrize("start", ["unstated", "stated-152", "stated-model"])
+def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_budget_does_not_hold(start):
+    """Rows 17326, 17348, 17364: an H100's gathered pair tile of two consumers a compile refused spilling, its
+    producer unstated, at a cap (152, its consumers' 176), or at the cap its consumers' model leaves it (a
+    fused gated pair read a chunk at a time, `ColumnLocal`, whose ladder jumps from that cap to its top):
+    no rung its ladder steps to gives its producer and its consumers no more registers than a budget the
+    walk took or was refused at, the refused tile's own among them (`resources.raised_registers`, the
+    setmaxnreg step of a producer each other step of theirs, `producers.rungs`)."""
+    from dew.nn.activations import gated_hook, rounded_gated
+    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates.gemm import producers
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    gated = rounded_gated(gated_hook("swiglu"), jnp.bfloat16)
+    modelled = start == "stated-model"
+    op, ba = _gathered_pair(Hook(ColumnLocal(gated, rows_local=True) if modelled else gated),
+                            2048 if modelled else 512)
+    with generation.assumed("sm90"), report.refusals():
+        target = generation.gpu_target()
+        derived = op.derived(ba, target)
+        assert derived is not None
+        tile = dataclasses.replace(derived, warpgroups=2, producers=resources.Producers(),
+                                   **({"block_n": 128, "stages": 3, "grid_block_n": 4} if modelled else {}))
+        identity = report._identity(op, ba, target)
+        if start != "unstated":
+            report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+            cap = 152 if start == "stated-152" else next(producers.rungs(op, ba, tile, target)).producers.of(
+                op.KERNEL)
+            tile = dataclasses.replace(tile, producers=resources.Producers().held({op.KERNEL: cap}))
+        report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+        family = pricing.family_of(tile, jnp.bfloat16, target)
+        raised = tile.warpgroups + mosaic_gpu.rewriters(family, op.rewritten(ba, family))
+        caps = [*([] if start == "unstated" else [tile.producers.of(op.KERNEL)]),
+                *(rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target))]
+        budgets = [(cap, resources.raised_registers(raised, tile.programs, producer=cap)) for cap in caps]
+    dominated = [(at, budget) for at, budget in enumerate(budgets)
+                 if any(budget[0] <= cap and budget[1] <= raised for cap, raised in budgets[:at])]
+    assert len(budgets) > 3 and not dominated, (budgets, dominated)
 
 
 def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_band():

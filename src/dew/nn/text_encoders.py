@@ -38,7 +38,7 @@ import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.attention_residuals import ResidualSite
 from dew.nn.backbones.decoder_block import BlockWiring, DecoderBlock
 from dew.nn.blocks import TokenEmbedding

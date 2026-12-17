@@ -83,7 +83,7 @@ def split_prefill(decoder: CausalTransformer) -> str | None:
 def packed_cache(decoder: CausalTransformer) -> str | None:
     """Why a cached call of several documents a row would read them together, or None: each layer reads its
     own document's keys over its cache (`MixerBase.packed_cache_refusal`, `dew.nn.kv_cache.DOCUMENTS`), a
-    call's documents numbered from 1, its first continuing its row's last (`dew.batch.Coordinates.starts`),
+    call's documents numbered from 1, its first continuing its row's last (`dew.layout.Coordinates.starts`),
     its padding cached never; a step naming none reads every key its row holds. Engram's cached lookback
     reads the n-grams before a token by place, across a document's start."""
     if decoder.engram is not None:
@@ -92,7 +92,7 @@ def packed_cache(decoder: CausalTransformer) -> str | None:
 
 
 def forked(decoder: CausalTransformer, train: bool = False, *, joint: bool = False) -> str | None:
-    """Why a call over forks (`dew.batch.Forks`) would not compute each document over its ancestors as its
+    """Why a call over forks (`dew.layout.Forks`) would not compute each document over its ancestors as its
     own row does, or None (`dew.nn.protocols.ForkedCalls`): a bidirectional decoder, whose shared prefix
     reads each branch's tokens; in training, dropout, which draws each row's masks apart where a shared
     prefix draws them once; its mixture's block routing or capacity (`Mixture.fork_refusal`), or a layer

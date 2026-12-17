@@ -421,26 +421,42 @@ class Released(pygrain.IterDataset):
         return shuffled.map(_Release(_tabled(spans, drawn), self._units)).__iter__()
 
 
+type Blocks = Callable[[int], tuple[int, int]]
+"""Where the block of an indexed order's places holding a place starts, and the places it holds: a block's
+places draw the units of its own (`HeldInPlace`)."""
+
+
+def evenly(block: int | None) -> Blocks | None:
+    """Blocks of `block` places each from an order's first (a window shuffle's, `PassWindows`); None, the
+    whole order one, where it is None."""
+    if block is None:
+        return None
+    return lambda place: (place // block * block, block)
+
+
 def released_in_place(rows: pygrain.MapDataset, order: Callable[[pygrain.MapDataset], pygrain.MapDataset],
-                      hold: Held, units: _Units = ROWS, *, block: int | None = None) -> pygrain.MapDataset:
+                      hold: Held, units: _Units = ROWS, *, blocks: Blocks | None = None
+                      ) -> pygrain.MapDataset:
     """`rows`, an indexed order of units (rows or batches, `units`), reordered by `order` (a shuffle by index,
-    a balance's blocks: a permutation that reads its rows' contents alone, each of its `block`s of places
-    drawing the units of its own, the whole order where None), each place with the counts released where it
-    is drawn, by index: the order stays indexed, so a share cuts it and a resume's offset seeks into it as
+    a balance's windows: a permutation that reads its rows' contents alone, each of its `blocks` of places
+    drawing the units of its own, the whole order one where None), each place with the counts released where
+    it is drawn, by index: the order stays indexed, so a share cuts it and a resume's offset seeks into it as
     into any (`HeldInPlace`)."""
-    return HeldInPlace(rows, order(pygrain.MapDataset.range(len(rows))), hold, units, block or len(rows))
+    size = len(rows)
+    return HeldInPlace(rows, order(pygrain.MapDataset.range(size)), hold, units,
+                       blocks or (lambda _: (0, size)))
 
 
 class HeldInPlace(IndexedRows[Batch]):
-    """`rows` at the places `drawn` (the unit each place draws, each block of `block` places drawing its
-    own), each with the counts its draw releases (`_tabled`): a unit's span (`Numbered`, by `hold`) runs back
-    within its block alone, the units of every block before it drawn first. A block's table is made as a
-    place of it is first asked and kept while its places are, so an endless order holds one block's."""
+    """`rows` at the places `drawn` (the unit each place draws, each of its `blocks` drawing its own), each
+    with the counts its draw releases (`_tabled`): a unit's span (`Numbered`, by `hold`) runs back within its
+    block alone, the units of every block before it drawn first. A block's table is made as a place of it is
+    first asked and kept while its places are, so an endless order holds one block's."""
 
     def __init__(self, rows: pygrain.MapDataset, drawn: pygrain.MapDataset, hold: Held, units: _Units,
-                 block: int):
+                 blocks: Blocks):
         super().__init__([rows, drawn])
-        self._rows, self._drawn, self._hold, self._units, self._block = rows, drawn, hold, units, block
+        self._rows, self._drawn, self._hold, self._units, self._blocks = rows, drawn, hold, units, blocks
         self._table: tuple[int, np.ndarray, _Table] | None = None
 
     def __len__(self) -> int:
@@ -451,16 +467,16 @@ class HeldInPlace(IndexedRows[Batch]):
         # as theirs: the epoch's blocks are its own, from its first place.
         size = len(self._rows)
         epoch, local = divmod(index, size) if size != sys.maxsize else (0, index)
-        block, place = divmod(local, self._block)
-        start = epoch * size + block * self._block
+        first, places = self._blocks(local)
+        start = epoch * size + first
         # One snapshot of a block's table: loading threads ask places of other blocks at once.
         held = self._table
         if held is None or held[0] != start:
-            count = self._block if size == sys.maxsize else min(self._block, size - block * self._block)
-            held = start, *self._tabled(start, block * self._block, count)
+            count = places if size == sys.maxsize else min(places, size - first)
+            held = start, *self._tabled(start, first, count)
             self._table = held
         _, drawn, table = held
-        unit = int(drawn[place])
+        unit = int(drawn[local - first])
         return table.on(unit, record(self._rows[start + unit], "a unit of an indexed order"), self._units)
 
     def _tabled(self, start: int, first: int, count: int) -> tuple[np.ndarray, _Table]:

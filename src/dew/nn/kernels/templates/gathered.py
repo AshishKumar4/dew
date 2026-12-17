@@ -25,6 +25,7 @@ from jax.extend.mlir.dialects import arith as mgpu_arith, memref as mgpu_memref,
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates import across, mosaic, rings, stores, swizzling
 from dew.nn.kernels.templates.mosaic import READ
+from dew.nn.kernels.templates.mosaic_sm100 import SINGLE, Topology
 
 
 @dataclasses.dataclass(frozen=True)
@@ -95,15 +96,26 @@ class Committed(Ring):
     `issued_by`: tile t the warp t mod their count's), each warp's first thread issuing its tiles' and the
     first warp's alone arriving once at the slot's load mbarrier, expecting every tile's bytes. Gathers stay
     spread over warps: each gather4 moves its row indices into uniform registers (R2UR), which like issue
-    slots are per warp, so one thread issuing every gather spills them and holds the step on that thread."""
+    slots are per warp, so one thread issuing every gather spills them and holds the step on that thread.
+    A pair's (`topology`, the ordinary rings' `mosaic_sm100.Topology`): each CTA's load warps gather its
+    own rows of the pair's tile, partitioned (`cta_group::2`, jax 0.12.2.post28's partitioned gather4), the
+    leader's first warp alone arriving at its load barrier, expecting every CTA's bytes, which the leader's
+    products read; the leader's commit gives each slot back on both CTAs (`mosaic_sm100.PairedRing`'s)."""
     entries: jax.Ref | None = None
     """Two steps' table entries (`ring`'s, int32 `[2, height]`), a step's at its counter's parity: written by
     the load warps' cp.async copies at the step before (`Gathers`), each warp its own tiles' rows."""
     share: tuple[int, int] = (0, 1)
     """This load warp's index among the producer's load warps, and their count (`issued_by`)."""
+    topology: Topology = SINGLE
+    """The CTAs its slots are each one's own rows of (`mosaic_sm100.PAIRED`: a pair's tile's)."""
 
     def issued_by(self, index: int, count: int) -> "Committed":
         return dataclasses.replace(self, share=(index, count))
+
+    def initialized(self) -> None:
+        # A pair's barriers published to the cluster before its other CTA's gathers reach them.
+        initialized = Initialized(self.stages, cluster=self.topology.paired)
+        plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(initialized)(self.full)
 
     def started(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
         """Where it reads a step's entries ahead (`ahead`), a tile's first step's own fill of them issued
@@ -144,12 +156,16 @@ class Committed(Ring):
         operands = (tokens, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)],
                     jnp.asarray(depth * width, jnp.int32), remaining)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat, splat)
+        if self.topology.paired:
+            # Whether this CTA leads its pair (its arrival the leader's alone, `Gathers.arrives`).
+            operands += (jnp.asarray(self.topology.leads(), jnp.int32),)
+            refs += (splat,)
         if ahead is not None:
             # This step's entries where its await left them (`awaited`): the step's parity (`Ahead.parity`).
             operands += (self.entries, jnp.asarray(ahead.parity, jnp.int32))
             refs += (plgpu.RefType(), splat)
-        plgpu.inline_mgpu(arg_types=refs)(Gathers(bytes_, self.share, ahead is not None, rows.slots))(
-            *operands)
+        plgpu.inline_mgpu(arg_types=refs)(
+            Gathers(bytes_, self.share, ahead is not None, rows.slots, topology=self.topology))(*operands)
         if ahead is not None:
             @pl.when(ahead.live)
             def _():
@@ -162,7 +178,8 @@ class Committed(Ring):
                     self.entries, next_rows, 1 - jnp.asarray(ahead.parity, jnp.int32), next_remaining)
 
     def release(self, turn: rings.Turn) -> None:
-        plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)])
+        # A pair's leader's commit arrives at the slot's release on both CTAs.
+        plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)], **self.topology.issued())
 
 
 def barrier_of(memref) -> mgpu_utils.BarrierRef:
@@ -185,11 +202,15 @@ class Initialized:
     """`Ring.initialized`'s body (`plgpu.inline_mgpu`'s): a ring's `stages` load mbarriers (shared `uint64`),
     each initialized to `arrivals` arrivals a phase by one thread of the block, the block meeting after so
     none is waited on or arrived at first. One a phase: the producer warpgroup's once its cp.async copies are
-    issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). Fields
-    read by the synchronization checker (tests/ring_protocol.py)."""
+    issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). A pair's
+    (`cluster`, `Committed`'s pair `topology`): the other CTA's partitioned gathers complete at the leader's
+    barriers, so their initialization is released to the cluster (`fence.mbarrier_init.release.cluster`)
+    and both CTAs meet at the cluster's barrier before either copies, as Mosaic GPU publishes its own
+    barriers before a kernel's body. Fields read by the synchronization checker (tests/ring_protocol.py)."""
 
     stages: int
     arrivals: int = 1
+    cluster: bool = False
 
     def __call__(self, ctx, barriers) -> None:
         del ctx
@@ -199,7 +220,13 @@ class Initialized:
         for stage in range(self.stages):
             mgpu_nvvm.mbarrier_init(mgpu_utils.getelementptr(base, [stage], i64),
                                     mgpu_utils.c(self.arrivals, i32), predicate=predicate)
-        mgpu_gpu.barrier()
+        if not self.cluster:
+            mgpu_gpu.barrier()
+            return
+        void = mgpu_ir.Type.parse("!llvm.void")
+        for ptx in ("fence.mbarrier_init.release.cluster;", "barrier.cluster.arrive.relaxed.aligned;",
+                    "barrier.cluster.wait.aligned;"):
+            mgpu_llvm.inline_asm(void, [], ptx, "", has_side_effects=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -469,7 +496,8 @@ class RowCopies:
 class Gathers:
     """`Committed.load`'s body: one producer load warp's copies (`share`: its index among them, their count):
     row `r` of `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes) row `rows[r]` of `source` (the
-    tokens, whole: TMA's descriptor is of a kernel argument) from `column`, each of its tiles (`tiles`) by
+    tokens, whole: TMA's descriptor is of a kernel argument, its extents the source's own, so any count of
+    rows, a decode step's 63 tokens too) from `column`, each of its tiles (`tiles`) by
     two four-row gathers (`LaunchContext.async_copy`'s gather, indices `TMA_INDICES_4_LAYOUT`: every thread
     holds them, the warp's first thread issues); the first warp's first thread arrives once at `barrier`
     expecting every warp's tiles' bytes (`expects`). Other warps' copies may land before it, the tx-count
@@ -481,37 +509,55 @@ class Gathers:
     copied into the other parity after its gathers by cp.async copies, an entry a lane (`Filled`, the load's
     next body). A lane's cp.async copy is visible to it alone once its group is awaited: the warp meets
     (`bar.warp.sync`) after the wait, before any lane reads another's entry, and before its lanes copy into
-    the parity they read the step before. Each warp's rows are its own tiles': no warp reads another's."""
+    the parity they read the step before. Each warp's rows are its own tiles': no warp reads another's.
+    `topology` (`Committed`'s): a pair's copies partitioned over it (`Topology.lane_copied`), each signalling
+    the leader's barrier, at which the leader's first warp alone arrives, expecting every CTA's bytes."""
 
     swizzle: int
     share: tuple[int, int]
     ahead: bool = False
     slots: int = 1
     """Each entry's row its quotient by them (`rings.Rows.slots`), taken as the entry is read."""
+    topology: Topology = SINGLE
 
     @property
     def expects(self) -> bool:
         """Whether the warp arrives at the slot's load barrier expecting every tile's bytes: the first's
-        alone."""
+        alone (a pair's leader's alone, `arrives`)."""
         return self.share[0] == 0
+
+    def arrives(self, leads):
+        """The predicate of the warp's arrival (`expects`): its first thread's, a pair's where its CTA leads
+        alone (`leads`, a splat int32 nonzero on the leader; None unpaired)."""
+        first = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
+        if leads is None:
+            return first
+        i32 = mgpu_ir.IntegerType.get_signless(32)
+        return mgpu_arith.andi(first, mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ne, splat_value(leads),
+                                                      mgpu_utils.c(0, i32)))
 
     def tiles(self, count: int) -> range:
         """The tiles of a step's `count` the warp issues (`warp_tiles`)."""
         return warp_tiles(self.share, count)
 
-    def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *ahead) -> None:
+    def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *rest) -> None:
+        # A pair's leader flag (`Committed.load`), then the step's entries where read ahead.
+        leads, ahead = (rest[0], rest[1:]) if self.topology.paired else (None, rest)
         i32 = mgpu_ir.IntegerType.get_signless(32)
         index = mgpu_ir.IndexType.get()
         shape = tuple(mgpu_ir.MemRefType(slot.type).shape)
         tile_rows, tile_columns = shape[2], shape[3]
         width = shape[1] * tile_columns
+        columns = mgpu_ir.MemRefType(source.type).shape[1]
+        if columns > tile_columns and columns % tile_columns:
+            raise ValueError(f"a gathered tile's {tile_columns} columns do not divide its source's {columns}")
         element = mgpu_ir.MemRefType(source.type).element_type
         tracked = barrier_of(barrier)
-        total = shape[0] * tile_rows * width * mgpu_utils.bitwidth(element) // 8
+        # A pair's leader expects every CTA's bytes.
+        total = shape[0] * tile_rows * width * mgpu_utils.bitwidth(element) // 8 * self.topology.ctas
         if self.expects:
             mgpu_nvvm.mbarrier_arrive_expect_tx(tracked.get_ptr(), mgpu_utils.c(total, i32),
-                                                predicate=mgpu_utils.single_thread_predicate(
-                                                    mgpu_utils.ThreadSubset.WARP))
+                                                predicate=self.arrives(leads))
         # The step's column as the warp holds it uniformly, as its rows' entries are (`_entries`).
         start = mgpu_arith.index_cast(index, across.lane_value(splat_value(column), 0))
         issuer = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
@@ -537,9 +583,14 @@ class Gathers:
         indices = mgpu_fragments.FragmentedArray(
             _registers=_registered(registers, layout, tile[0]), _layout=layout, _is_signed=False)
         start, width = columns
+        # The gather's descriptor is the untiled source's (`_prepare_tma`): its tiling of the source only
+        # checks a view of it, which a row count 8 does not divide rounds down (row 17374), the columns
+        # divided whole (`__call__`). A pair's CTA's rows partitioned over the pair, tracked at the leader's
+        # barrier.
+        tiled = mgpu_launch.TileTransform(tile, rounding=mgpu_launch.Rounding.DOWN)
         ctx.async_copy(src_ref=source, dst_ref=slot, gmem_slice=(indices, mgpu_utils.ds(start, width)),
-                       gmem_transform=mgpu_launch.TileTransform(tile), swizzle=self.swizzle, barrier=barrier,
-                       arrive=False, predicate=issuer)
+                       gmem_transform=tiled, swizzle=self.swizzle, barrier=barrier, arrive=False,
+                       predicate=issuer, **self.topology.lane_copied(0))
 
     def _entries(self, rows, positions: list, held: "Held | None", last) -> list:
         """The table entries of the warp's tiles (`rows`, a step's table in global memory: tile t's

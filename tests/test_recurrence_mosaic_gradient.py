@@ -252,7 +252,7 @@ def test_each_launch_issued_by_mma_sync_trains_as_on_wgmma_throughout_interprete
     assert tiles is not None
     own = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers())
     synchronous = bundles.groups('sm90', dtype, scoped=True)[1][0].name
-    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous))
+    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous, walks=synchronous))
 
     def on(at):
         common = {'tiles': at, 'family': bundles.of('sm90', dtype), 'interpret': True, 'delta': hooks.delta,
@@ -492,12 +492,13 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     hooks = TURNED if form == "turned" else SITES[form]
     documents = ((0, 24, 40), (10, 48))
     starts = marked(documents, LENGTH) if packed else None
-    # The many-draw packed cell (the rated scan's 128) bounded as a layer bounds its batch (`max_segments`,
-    # its most documents a row): unbounded, the template laid a slot a token, each dead one walked by the
-    # interpreter. The eight-draw packed cells
-    # stay unbounded, that layout's witnesses under the accurate forms' fast backward.
+    # Packed cells bounded as a layer bounds its batch (`max_segments`, its most documents a row): unbounded,
+    # the template laid a slot a token, each dead one walked by the interpreter (the turned cell's eight
+    # draws took 357 CPU-s a train). The delta rule's stays unbounded, that layout's witness under the
+    # accurate forms' fast backward with a system; without one test_recurrence_chunk's write is (a layout's
+    # slots are no form's).
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
-    bound = {"max_segments": most} if packed and form == "rated" else {}
+    bound = {"max_segments": most} if packed and not hooks.delta else {}
 
     def on(operands, starts=None):
         return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts), **bound)
