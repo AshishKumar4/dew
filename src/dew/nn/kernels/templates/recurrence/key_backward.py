@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     masks,
     product_fragments,
     product_results,
+    registers_fit,
     staging_tiles,
     stream_blocks,
     stream_tile,
@@ -360,9 +361,11 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
     held, given, grads, square = call.held, call.given, _value_grads(call), fp32_operand(call)
     # The widest whole number of 16 columns dividing `Call.value_block` whose register model fits a
     # consumer thread's (`mainloop.fitting_block`), a fed mma.sync's held registers among them
-    # (`bundles.MmaFed.HELD_ON`; row 10153).
-    vb = fitting_block(call, functools.partial(_key_values_held, call),
-                       functools.partial(_key_values_staged, call), call.value_block, 16)
+    # (`bundles.MmaFed.HELD_ON`; row 10153); a persistent launch's as it states them (`_key_values_fits`).
+    vb = (fitting_block(call, functools.partial(_key_values_held, call),
+                        functools.partial(_key_values_staged, call), call.value_block, 16)
+          if family.operands_in_registers else
+          next((block for block in whole_blocks(call.value_block, 16) if _key_values_fits(call, block)), 16))
     values = _key_values_walked(call, vb)
     steps, blocks = value_width // values, values // vb
     walked = steps > 1
@@ -430,6 +433,20 @@ def _carried_summed(call: Call, issue: Issuer, carried) -> Callable[..., jax.Arr
     if product_results(call) == "fragments":
         return functools.partial(issue.summed, into=carried)
     return lambda products, **given: carried + issue.summed(products, **given)
+
+
+def _key_values_fits(call: Call, vb: int) -> bool:
+    """Whether `_key_values_back`'s persistent launch at value block `vb` states registers a consumer thread
+    holds, laid as `launch_kernel` lays it at the columns a step it takes there (`_key_values_walked`): its
+    walk's carry where its chunks and heads are more tiles than its programs (`mainloop_backward.walk_laid`).
+    """
+    from dew.nn.kernels.templates.recurrence.mainloop_backward import walk_laid
+
+    values = _key_values_walked(call, vb)
+    held = _key_values_held(call, vb, walked=values < call.value_width)
+    _, laid = walk_laid(call, "recurrence_key_values_back", held, _key_values_streams(call, values),
+                        {"chunks": call.chunks, "heads": call.heads}, _key_values_staged(call, vb))
+    return registers_fit(call.family, laid.registers)
 
 
 def _key_values_walked(call: Call, vb: int) -> int:
