@@ -57,7 +57,8 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
     evaluations walked by Heun's sampler) holds no buffer of two passes' cache entries in its compiled
     program, each pass reading and writing its own entries where they lie, and traces its looped layers in
     their first pass and once for every later one, one program's calls (`looping._Passes.form`'s `once`,
-    `sampled`'s walk carrying its point and slope through them): the same count for either loop (row 17288:
+    `sampled`'s walk carrying its point and slope through them), a decoder whose training drops masks alike,
+    as its decode draws none (its review): the same count for each loop (row 17288:
     a scan of the passes stacked every pass's cache into one buffer and back each token, most of a decode
     step; its review: the sampled walk traced each evaluation apart)."""
     from flax import linen as nn
@@ -69,11 +70,12 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
     from dew.telemetry import hlo
 
     traced = {}
-    for name, loop in (("fixed", Loop(3, layers=(1, 3))),
-                       ("heun", Loop(5, layers=(1, 3), step_norm=False, sampler="heun",
-                                     rule=ResidualReads(1, TimeReads(3))))):
+    for name, loop, rates in (("fixed", Loop(3, layers=(1, 3)), {}),
+                              ("heun", Loop(5, layers=(1, 3), step_norm=False, sampler="heun",
+                                            rule=ResidualReads(1, TimeReads(3))), {}),
+                              ("dropout", Loop(3, layers=(1, 3)), {"dropout_rate": 0.1})):
         decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 4},
-                                    dtype="float32", tie_embeddings=False, loop=loop)
+                                    dtype="float32", tie_embeddings=False, loop=loop, **rates)
         # Three rows, so no row count reads as the two later passes a stack of them would hold.
         ids = jax.random.randint(jax.random.key(4), (3, 9), 0, PACKED_VOCAB)
         params = decoder.init(jax.random.key(0), ids)
@@ -93,7 +95,7 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
                    and tuple(each.proto.shape.dimensions[1:]) in held]
         assert held and not stacked, (name, stacked)
     counts = {name: sum(calls) for name, calls in traced.items()}
-    assert counts["fixed"] and counts["heun"] == counts["fixed"], counts
+    assert counts["fixed"] and counts["heun"] == counts["dropout"] == counts["fixed"], counts
 
 
 def _kernels_branched(jaxpr) -> tuple[int, int]:

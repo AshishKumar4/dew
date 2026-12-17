@@ -362,21 +362,35 @@ def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> j
     top, at = lax.top_k(values, min(k, values.shape[-1]))
     at = at + offset
     if vocab is not None:
-        # Each shard's candidates in the shards' order, a tied score's lowest place first (`lax.top_k`'s).
+        # Each shard's candidates in the shards' order, a tied score's lowest place first (`lax.top_k`'s), and
+        # the vocabulary's `k` of them.
         top, at = (lax.all_gather(each, vocab, axis=1, tiled=True) for each in (top, at))
-    top, chosen = lax.top_k(top, min(k, width))
-    at = jnp.take_along_axis(at, chosen, axis=1)
-    # Kept as `TopK` keeps them, at the scores' own dtype; weighed as `TopP` weighs them in float32, where a
-    # score above the cutoff may round to it and lie among the tied by its place.
-    kept = values >= top[:, -1:]
+        top, chosen = lax.top_k(top, min(k, width))
+        at = jnp.take_along_axis(at, chosen, axis=1)
+
+    def over_vocabulary(rows: jax.Array) -> jax.Array:
+        # A count a row's shards each hold of their own entries, summed over the vocabulary.
+        return rows if vocab is None else lax.psum(rows, vocab)
+
+    # Kept as `TopK` keeps them, every score not below the cutoff in the scores' own dtype, an unordered one
+    # (NaN) among them as its comparison keeps it; weighed as `TopP` weighs them in float32, where a score
+    # above the cutoff may round to it and lie among the tied by its place.
+    kept = ~(values < top[:, -1:])
     wide, cutoff = values.astype(jnp.float32), top[:, -1:].astype(jnp.float32)
     tied = kept & (wide == cutoff)
-    ties = jnp.sum(tied, axis=1, dtype=jnp.int32)
-    ties = ties if vocab is None else lax.psum(ties, vocab)
+    ties = over_vocabulary(jnp.sum(tied, axis=1, dtype=jnp.int32))
+    # A row keeping a score no order places (NaN, an infinity) is a row whose nucleus `TopP` finds none of,
+    # its mass undefined: it leaves out nothing of it, the score kept for a later transform to repair (row
+    # 17288's review).
+    unordered = over_vocabulary(jnp.sum(kept & ~(wide < jnp.inf), axis=1, dtype=jnp.int32)) > 0
+    # Scores the cast rounds onto the cutoff from above, which `lax.top_k` ranked in their own dtype, not by
+    # their places: the tied entries' places then rank them (`by_place`, row 17288's review).
+    coalesced = over_vocabulary(jnp.sum(tied & (values > top[:, -1:]), axis=1, dtype=jnp.int32)) > 0
     lifted = top.astype(jnp.float32)
     keys = jnp.where(lifted > cutoff, lifted, -jnp.inf)
     ascending, order = lax.sort((keys, at), dimension=1, num_keys=2)
     tail, shed = nucleus_tail(ascending, excluded_mass, (ties, cutoff[:, 0]))
+    tail, shed = tail & ~unordered[:, None], jnp.where(unordered, 0, shed)
     # Back to the entries: one above the cutoff by its own place, the tied by their places, the lowest out.
     rows, width_here = jnp.arange(values.shape[0])[:, None], values.shape[-1]
     local = order - offset
@@ -398,14 +412,14 @@ def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> j
             low, high = bounds
             middle = (low + high) // 2
             below = jnp.sum(tied & (places[None, :] < middle[:, None]), axis=1, dtype=jnp.int32)
-            enough = (below if vocab is None else lax.psum(below, vocab)) >= shed
+            enough = over_vocabulary(below) >= shed
             return jnp.where(enough, low, middle + 1), jnp.where(enough, middle, high)
 
         bounds = (jnp.zeros_like(shed), jnp.full_like(shed, width))
         return tied & (places[None, :] < lax.fori_loop(0, width.bit_length() + 1, halve, bounds)[1][:, None])
 
     held = jnp.sum(ascending == -jnp.inf, axis=1, dtype=jnp.int32)
-    dropped = lax.cond(jnp.any(shed > held), by_place, among_candidates)
+    dropped = lax.cond(jnp.any(shed > held) | jnp.any(coalesced), by_place, among_candidates)
     above = marked(tail & (ascending > -jnp.inf))
     return jnp.where(~kept | dropped | above, FILTER, wide)
 

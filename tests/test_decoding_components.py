@@ -180,6 +180,27 @@ def test_a_top_k_followed_by_a_top_p_filters_as_one_as_the_two_filter_in_turn(ti
     assert np.isneginf(odd[:, ::2]).all()
 
 
+def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_two_in_turn():
+    """The fused filter (`top_k_top_p_kept`) keeps what `TopK` then `TopP` keep in turn where float32 rounds
+    float64 scores onto the cutoff from above, the tied entries left out by their places, not by top-k's
+    ranking of their own values; and a row keeping a NaN or an infinity, whose nucleus `TopP` finds none of,
+    keeps it for a later transform to repair (`RemoveInvalidValues`) (row 17288's review: the fused filter
+    left out the coalesced entries by top-k's order, and filtered the NaN, which the repair then read as the
+    float floor rather than zero)."""
+    with jax.enable_x64(True):
+        logits = jnp.asarray([[1.0, 1.0, 1.00000001]], jnp.float64)
+        chained = decoding.chain((decoding.TopK(2), decoding.as_pytree(decoding.TopP(0.25))))
+        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)),
+                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, 2, 0.25)))
+    drawn = np.random.default_rng(17288).normal(scale=2.0, size=(2, 31))
+    drawn[0, 5], drawn[1, 3] = np.nan, np.inf
+    logits = jnp.asarray(drawn, jnp.float32)
+    repaired = decoding.RemoveInvalidValues()
+    chained = decoding.chain((decoding.TopK(4), decoding.as_pytree(decoding.TopP(0.6)), repaired))
+    in_turn = repaired(None, jax.jit(_in_turn, static_argnums=(1, 2))(logits, 4, 0.6))
+    np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)), np.asarray(in_turn))
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_where_it_lies():
     """A chain whose top-k a top-p follows (`top_k_top_p_kept`) over logits two Explicit axes split, a served

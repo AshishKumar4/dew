@@ -1951,9 +1951,11 @@ class _Passes:
             # rounding; a decode's exits write their codas' caches pass by pass; a capture of any method
             # keeps what no scan stacks (a method's non-array return).
             return "unrolled"
-        if self.decode and self.shared is None and not (dropped or self.draws or model.is_initializing()):
-            # Each pass's cache where it lies, no scan stacking it (row 17288); a call drawing a stream or
-            # its parameters keeps the scan, one program's call drawing from none (`once`, as below).
+        if (self.decode and self.shared is None
+                and not ((self.train and dropped) or self.draws or model.is_initializing())):
+            # Each pass's cache where it lies, no scan stacking it (row 17288); a call drawing a stream (a
+            # training call's masks; a decode under no training draws none, whatever its rates) or its
+            # parameters keeps the scan, one program's call drawing from none (`once`, as below).
             return "once"
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
