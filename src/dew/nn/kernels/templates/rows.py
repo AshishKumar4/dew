@@ -196,32 +196,31 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
 @dataclasses.dataclass(frozen=True)
 class Tiles:
     """A row's tiles as `map_row_tiles`' transform walks them: `count` tiles of `width` entries, each loaded
-    whole into the warpgroup's registers (`load`) and its output's written whole (`store`)."""
+    whole into the warpgroup's registers (`load`) and its output's written whole (`store`), at a tile index
+    a Python value or a runtime loop's (`lax.fori_loop`)."""
 
     source: Any
     destination: Any
     staged: Any
-    """The shared memory the row's tiles are kept in past their first load, or None: a row wider than a
+    """The shared memory the row's tiles are kept in past its first pass, or None: a row wider than a
     block's shared memory holds beside its scratch reloaded from global memory at each pass."""
     width: int
     count: int
-    kept: set = dataclasses.field(default_factory=set, compare=False, hash=False)
-    """The tiles `staged` holds already, as the transform's passes load them (each pass a Python loop)."""
 
-    def load(self, at: int):
-        """Tile `at`, `[width]` in `scan.blocked`'s layout: read from `staged` once it holds it, else from the
-        row, which stages it where the row is staged. Each thread reads and stages its own positions, so the
-        stage takes no barrier."""
-        if self.staged is not None and at in self.kept:
+    def load(self, at, *, staging: bool = False):
+        """Tile `at`, `[width]` in `scan.blocked`'s layout. The transform's first pass over the row reads it
+        from the row and stages it where the row is staged (`staging`, as `_Reduction.tile`'s first pass
+        does); every later pass reads the stage. Each thread reads and stages its own positions, so the stage
+        takes no barrier."""
+        if self.staged is not None and not staging:
             return gpu.load(self.staged.at[at], layout=scan.blocked(self.width), optimized=False)
         tile = gpu.load(self.source.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
                         optimized=False)
         if self.staged is not None:
             scan.owned_store(self.staged.at[at], tile)
-            self.kept.add(at)
         return tile
 
-    def store(self, at: int, value) -> None:
+    def store(self, at, value) -> None:
         """Write `value` `[width]` as tile `at` of the row's output."""
         gpu.store(self.destination.at[pl.ds(at * self.width, self.width)], value, optimized=False)
 
@@ -229,12 +228,13 @@ class Tiles:
 def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, ranked: int = 0,
                   held: int = 3):
     """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries (a width `holds` keeps `held` rows
-    of): `transform(row, tiles)` walks the row's tiles as many passes as it needs (`Tiles.load`, a tile at a
-    time in the registers) and writes its output's (`Tiles.store`), a row of any width, its padding past `T`
-    `pad`. The row is staged in shared memory where it fits a block's beside the scratch, so a pass past the
-    first reads no global memory; a wider row's passes read the row again (its L2's). With `ranked`, the bits
-    a rank decision takes (`Row.ranked`, `Row.counted`), the shared memory their counts exchange through. Its
-    output `out_dtype` `[R, T]`."""
+    of): `transform(row, tiles)` walks the row's tiles as many passes as it needs, each a runtime loop over
+    them (`Tiles.load`, a tile at a time in the registers, its first pass `staging`), and writes its
+    output's (`Tiles.store`), a row of any width, its padding past `T` `pad`. The row is staged in shared
+    memory where it fits a block's beside the scratch, so a pass past the first reads no global memory; a
+    wider row's passes read the row again (its L2's). With `ranked`, the bits a rank decision takes
+    (`Row.ranked`, `Row.counted`), the shared memory their counts exchange through. Its output `out_dtype`
+    `[R, T]`."""
     rows, size = x.shape
     count = pl.cdiv(size, tile)
     width = count * tile

@@ -597,8 +597,8 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("entries", "picked", "target"), [
-    (1024, 256, "sm90"), (8192, 256, "sm90"), (32768, 256, "sm90"), (16384, 8192, "sm90"),
-    (16384, 8192, "sm100"), (16384, 8192, "sm103")])
+    (1024, 256, "sm90"), (8192, 256, "sm90"), (32768, 256, "sm90"), (32768, 256, "sm100"),
+    (32768, 256, "sm103"), (16384, 8192, "sm90"), (16384, 8192, "sm100"), (16384, 8192, "sm103")])
 def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, picked, target):
     """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top `picked`; 8192 a
     32768-token call's 4-token blocks, 32768 a 131072-token one's, 16384 a 65536-token one's keeping 8192)
@@ -606,7 +606,8 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
     (`top_k_mask`, a row its threads' registers hold, or a wider one's tiles walked, whatever it keeps)
     spilling nothing, and no sort in the program. On B300s whose Auto data axis splits the rows, whose
     tensor axis splits a layer's heads (which the scores have summed), or of an Explicit tensor axis beside
-    Auto data replicas, the launch on each device's own rows."""
+    Auto data replicas, the launch on each device's own rows, a row its registers hold (8192) or its tiles
+    walked (32768)."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs
@@ -626,7 +627,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
     compiled = lowered_for(chosen, (scores, keep), target).compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
-    if entries == 8192:
+    if (entries, target) in ((8192, "sm90"), (32768, "sm103")):
         # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
@@ -663,6 +664,43 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
             mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(*given)
     np.testing.assert_array_equal(np.asarray(mask), np.asarray(alone))
     assert mask.sharding.is_equivalent_to(NamedSharding(mesh, rows), mask.ndim)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_selections_bits_are_placed_as_its_queries_on_an_explicit_data_and_sequence_mesh():
+    """`selected_bits` packed by XLA's program (`generation.chosen(selected_bits="xla")`) of a selection whose
+    rows an Explicit data axis splits and whose queries an Explicit sequence axis splits (a 2 x 2 mesh), with
+    each query's own run and its documents: its words are the same selection's unplaced, bit for bit, placed
+    as its queries are (`[B, W, Q]` on data and sequence, as the Triton launch's), where its packing
+    resharded each input to the rows and every shard's words to each of its sequence shards."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import selected_bits
+
+    rng = np.random.default_rng(17431)
+    rows, queries, entries, keys = 2, 8, 6, 40
+    chosen = rng.random((rows, queries, entries)) < 0.5
+    groups = rng.integers(-1, entries, (rows, keys)).astype(np.int32)
+    own = np.broadcast_to(np.stack([np.arange(queries), np.arange(queries) + 3], axis=-1),
+                          (rows, queries, 2)).astype(np.int32)
+    query_ids = rng.integers(1, 3, (rows, queries)).astype(np.int32)
+    key_ids = rng.integers(0, 3, (rows, keys)).astype(np.int32)
+
+    def packed(chosen, groups, own, query_ids, key_ids):
+        return selected_bits(chosen, groups, own, (query_ids, key_ids)).words
+
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    by_query = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    by_key = NamedSharding(mesh, PartitionSpec("data"))
+    with generation.chosen(selected_bits="xla"):
+        alone = packed(*map(jnp.asarray, (chosen, groups, own, query_ids, key_ids)))
+        with jax.set_mesh(mesh):
+            words = jax.jit(packed)(*(jax.device_put(array, placed) for array, placed in (
+                (chosen, by_query), (groups, by_key), (own, by_query), (query_ids, by_query),
+                (key_ids, by_key))))
+    np.testing.assert_array_equal(np.asarray(words), np.asarray(alone))
+    assert words.sharding.is_equivalent_to(NamedSharding(mesh, PartitionSpec("data", None, "sequence")), 3)
 
 
 @pytest.mark.mesh(devices=2)
