@@ -737,10 +737,6 @@ class Server:
     `reload` casts the weights it is handed.
     """
 
-    admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
-    """What a submission queues its request's rows under (`dew.inference.engine.Kind.admitting`): an engine's
-    fence where one serves the server, none otherwise."""
-
     def __init__(self, model: nn.Module, variables: Variables, processor: Processor | None, *,
                  sampling: Sampling, transforms: tuple[LogitsTransform, ...], stopping: Finishing,
                  grammar: Grammar | None, rows: Rows, slots: int, capacity: int, admission: int,
@@ -799,6 +795,10 @@ class Server:
         self.arrived: Callable[[], None] = _nothing
         """Called after each submission: an `Engine` serving this kind wakes to it
         (`dew.inference.engine.Kind`)."""
+        self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
+        """What a submission queues its request's rows under (`dew.inference.engine.Kind.admitting`): an
+        engine's fence where one serves the server, none otherwise; an instance's own, as a class's callable
+        would be bound as a method."""
         self._rows: dict[int, _Row] = {}
         self._pending: tuple[checkify.Error, Draws] | None = None
         self.rows = rows
