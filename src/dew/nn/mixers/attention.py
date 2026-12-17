@@ -1589,24 +1589,15 @@ class CausalSelfAttention(nn.Module):
         document holds no more windows than it keeps."""
         assert self.qsa is not None
         if queries == 1:
-            return masking.mask is masking.cursor and self._unrestricted(masking)
+            return masking.mask is masking.cursor
         kept = self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
         return self._ordinary(masking) and queries * kept <= self.ctx.max_seq_len
 
     @staticmethod
-    def _unrestricted(masking: _Masking) -> bool:
-        """Whether a cached call's keys are its row's filled slots alone: no runs, fork's ancestors or key
-        validity of its caller's (`attention_key_valid`), which the kept keys' selection (`decode_slots`,
-        `piece_bits`, reading the row's occupancy alone) would not hide; a call with any takes the
-        visibility-aware selection (`qsa_selection`)."""
-        return masking.runs is None and masking.query_slots is None and masking.valid is None
-
-    @classmethod
-    def _ordinary(cls, masking: _Masking) -> bool:
+    def _ordinary(masking: _Masking) -> bool:
         """Whether a cached call's queries see their own documents' keys alone (a speculative block, a
-        continuation), no mask among their keys and none otherwise restricted (`_unrestricted`; `_gathered`,
-        `_bits_kept`)."""
-        return masking.mask is None and cls._unrestricted(masking)
+        continuation), no mask, runs or fork's ancestors among their keys (`_gathered`, `_bits_kept`)."""
+        return masking.mask is None and masking.runs is None and masking.query_slots is None
 
     def _bits_kept(self, masking: _Masking, query, store: KVStore, append, windows) -> _Masking:
         """An ordinary cached call whose queries' kept keys outnumber a row's slots (`_gathers_each`): each
