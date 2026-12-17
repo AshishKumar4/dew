@@ -1202,9 +1202,10 @@ def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.Compi
             img_a.kernels[0].frame_bytes,
         )
 
-    # Real ptxas multi-function CUBIN (kernel entry + non-inlinable recursive device callee):
-    # accept the exported kernel entry (`STO_CUDA_ENTRY`) and reject its device-only callee at both
-    # install and bundle restore.
+def _assert_multi_function_cubin_entry_verification(tmp_path: Path) -> None:
+    """Real ptxas multi-function CUBINs (both whole-program ET_EXEC and separate-compilation
+    `.text.<callee>` layouts): accept the exported kernel entry (`STO_CUDA_ENTRY`) and reject its
+    device-only callee at both install and bundle restore."""
     ptxas_path, _ = _rime.resolve_cuda_tools()
     multi_ptx = """.version 8.0
 .target sm_90a
@@ -1228,46 +1229,52 @@ L_base:
     st.param.u32 [ret_val], 0;
     ret;
 }
-.visible .entry rime_entry_kernel_ (.param .u64 out_ptr) {
+.visible .entry rime_entry_kernel_ (.param .u64 out_ptr, .param .u32 n_in) {
     .reg .u64 %rd0;
-    .reg .u32 %r0;
+    .reg .u32 %r<2>;
     .param .u32 p_in;
     .param .u32 p_out;
     ld.param.u64 %rd0, [out_ptr];
-    st.param.u32 [p_in], 3;
+    ld.param.u32 %r1, [n_in];
+    st.param.u32 [p_in], %r1;
     call.uni (p_out), rime_device_callee, (p_in);
     ld.param.u32 %r0, [p_out];
     st.global.u32 [%rd0], %r0;
     ret;
 }
 """
-    assembled = _rime.assemble_and_inspect(
-        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), []
-    )
-    multi_cubin = assembled["cubin"]
-    by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(multi_cubin)["kernels"]}
-    assert by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
-    assert by_name["rime_device_callee"]["is_kernel_entry"] is False
-
-    multi_recipe = "22" * 32
-    multi_digest = _rime.install_verified_image(
-        multi_cubin, multi_recipe, "sm_90a", "rime_entry_kernel_", 0, 16, 0
-    )
-    multi_bundle = _rime.export_kernel_bundle([multi_digest])
-    assert _rime.install_kernel_bundle(multi_bundle) == 1
-
-    with pytest.raises(ValueError):
-        _rime.install_verified_image(
-            multi_cubin, multi_recipe, "sm_90a", "rime_device_callee", 0, 16, 0
+    for flags, callee_sym, recipe_hex in (
+        ([], "$rime_entry_kernel_$rime_device_callee", "22" * 32),
+        (["--compile-only"], "rime_device_callee", "33" * 32),
+    ):
+        assembled = _rime.assemble_and_inspect(
+            multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), flags
         )
-    # Same-length entry_symbol rewrite keeps bundle framing and image_digest intact so restore
-    # must reject specifically because `rime_device_callee` lacks `STO_CUDA_ENTRY`.
-    assert b"rime_entry_kernel_" in multi_bundle
-    callee_bundle = multi_bundle.replace(b"rime_entry_kernel_", b"rime_device_callee", 1)
-    with pytest.raises(ValueError):
-        _rime.install_kernel_bundle(callee_bundle)
-    with pytest.raises(ValueError):
-        _rime.install_bundle_refs(callee_bundle)
+        multi_cubin = assembled["cubin"]
+        by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(multi_cubin)["kernels"]}
+        assert by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+        assert by_name[callee_sym]["is_kernel_entry"] is False
+
+        multi_digest = _rime.install_verified_image(
+            multi_cubin, recipe_hex, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        multi_bundle = _rime.export_kernel_bundle([multi_digest])
+        assert _rime.install_kernel_bundle(multi_bundle) == 1
+
+        with pytest.raises(ValueError):
+            _rime.install_verified_image(
+                multi_cubin, recipe_hex, "sm_90a", callee_sym, 0, 16, 0
+            )
+        # Rewrite the u64-length-prefixed entry_symbol field so bundle framing and image_digest
+        # stay valid and restore must reject specifically for missing STO_CUDA_ENTRY.
+        old_field = len("rime_entry_kernel_").to_bytes(8, "little") + b"rime_entry_kernel_"
+        new_field = len(callee_sym).to_bytes(8, "little") + callee_sym.encode("ascii")
+        assert old_field in multi_bundle
+        callee_bundle = multi_bundle.replace(old_field, new_field, 1)
+        with pytest.raises(ValueError):
+            _rime.install_kernel_bundle(callee_bundle)
+        with pytest.raises(ValueError):
+            _rime.install_bundle_refs(callee_bundle)
 
 
 def _assert_bundle_and_legacy_abi_refusal(
@@ -1325,6 +1332,7 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     )
     assert img_a.image_digest != img_b.image_digest
     _assert_cache_boundary_and_symbol_refusal(tmp_path, img_a)
+    _assert_multi_function_cubin_entry_verification(tmp_path)
 
     valid_desc_hex = _rime.encode_launch_descriptor(
         img_a.image_digest,
