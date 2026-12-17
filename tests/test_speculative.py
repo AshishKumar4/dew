@@ -443,6 +443,29 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
                                        [(name, signature) for name, _, signature in staged])
 
 
+@pytest.mark.parametrize("layout", ["packed", "gapped"])
+def test_a_held_convs_history_after_each_token_is_the_one_its_tokens_up_to_it_leave(layout):
+    """A held convolution's history after each token of a staged call (`held_conv1d(each=True)`,
+    `stream_histories`) is the history the call's tokens up to it leave (`held_conv1d`'s), read off the
+    call's own stream: of a packed call, the token's own document's entries alone; of a call with gaps, its
+    real tokens', a padding token's the token's before (row 17421: a second stream, unpacked and padded its
+    own way, read them)."""
+    from dew.nn.linear import held_conv1d
+
+    rng = np.random.default_rng(17421)
+    x = jnp.asarray(rng.standard_normal((2, 5, 3)), jnp.float32)
+    held = jnp.asarray(rng.standard_normal((2, 3, 3)), jnp.float32)
+    taps = jnp.asarray(rng.standard_normal((3, 4)), jnp.float32)
+    valid, segments = {"packed": (None, jnp.asarray([[1, 1, 2, 2, 2], [1, 1, 1, 1, 2]], jnp.int32)),
+                       "gapped": (jnp.asarray([[1, 0, 1, 1, 0], [1, 1, 0, 1, 1]], bool), None)}[layout]
+    _, each = held_conv1d(x, taps, valid, held, segments=segments, each=True)
+    for token in range(x.shape[1]):
+        upto = slice(0, token + 1)
+        _, history = held_conv1d(x[:, upto], taps, None if valid is None else valid[:, upto], held,
+                                 segments=None if segments is None else segments[:, upto])
+        np.testing.assert_array_equal(np.asarray(each[token]), np.asarray(history))
+
+
 def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
     """Under a staged call (a speculative block's one verify, `kv_cache.staged`), a cache leaf written after
     the call's last token alone is refused, since a commit keeping fewer of its tokens would keep the
