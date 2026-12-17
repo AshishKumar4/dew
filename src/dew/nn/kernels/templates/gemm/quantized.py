@@ -121,17 +121,14 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.m
         yield reduce(span, axis=1)
 
 
-def written_registers(forms: tuple, share: int, chunk: int, sliced: int) -> int:
-    """The fp32 registers a consumer thread holds past its chunk's values while a reduced or summed output's
-    write reads its blocks (`BlockRows`, of `forms`), at a `share` of rows by `chunk` columns staged at once:
-    a block filling no whole slices of its accumulator (`block_spans`) masks the slices its columns touch, a
-    tile of their columns the writer forms, where a block of whole slices reads its registers as they are."""
-    from dew.nn.kernels.templates import resources
+def written_registers(outputs: tuple, share: int, chunk: int) -> int:
+    """The fp32 registers a consumer thread holds past its chunk's values while its staged `outputs`
+    (`outputs`'s) are written, at a `share` of rows by `chunk` columns staged at once: the most any block
+    rows' writer forms (`BlockRows.registers`), none for another output."""
+    from dew.nn.kernels.templates import stores
 
-    masked = [high - low for form in _formed(forms) if form is not None and not (form.packed or form.narrowed)
-              for start, stop, low, high in block_spans(chunk, form.divisor, sliced)
-              if (low, high) != (start, stop)]
-    return -(-share * max(masked, default=0) // resources.THREADS)
+    return max((output.write.registers(share, chunk, output.divisor) for output in outputs
+                if isinstance(output, stores.Output) and isinstance(output.write, BlockRows)), default=0)
 
 
 def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
@@ -532,6 +529,17 @@ class BlockRows:
 
     summed: bool
     sliced: int
+
+    def registers(self, share: int, chunk: int, block: int) -> int:
+        """The fp32 registers a consumer thread holds past its chunk's values as it writes a `share` of rows
+        by `chunk` columns of `block`-column blocks: a block filling no whole slices (`block_spans`) masks
+        the slices its columns touch, a tile of their columns formed, where a block of whole slices reads
+        its registers as they are."""
+        from dew.nn.kernels.templates import resources
+
+        masked = [high - low for start, stop, low, high in block_spans(chunk, block, self.sliced)
+                  if (low, high) != (start, stop)]
+        return -(-share * max(masked, default=0) // resources.THREADS)
 
     def __call__(self, buffer, piece: jax.Array) -> None:
         fill, reduce = (jnp.float32(0), jnp.sum) if self.summed else (jnp.float32(-jnp.inf), jnp.max)
