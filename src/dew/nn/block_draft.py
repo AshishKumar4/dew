@@ -55,6 +55,12 @@ CARRIED = 'taps'
 """The drafter's cache leaf holding each row's mix of its last context token's taps (the Markov head's
 context, vLLM's `f_rnn`), under its holder (`Carried`)."""
 
+VISITS_SKIPPED = ("a count of passes given per call skips visits a block drafter's taps name in the loop's "
+                  "order (`CausalTransformer.visits`): record its context over every pass")
+"""Why a forward recording a Markov block drafter's context runs no count of passes given per call, its taps
+the target's visits in a forward's order (`looping._refuse_count`), and a decode drafting with one refuses
+such a request as it is asked (`dew.sampling.text.passes_refusal`)."""
+
 
 class Draft(NamedTuple):
     """A drafting pass's block: `tokens` `[B, K + 1]` the drawn token then the K drafted, `logits` `[B, K,

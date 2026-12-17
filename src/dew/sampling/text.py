@@ -603,19 +603,18 @@ def counted(loop_passes: int | jax.Array | None) -> CountField:
 def passes_refusal(model: nn.Module, strategy: Strategy | None) -> str | None:
     """Why a decode of looped `model` under `strategy` runs no count of its loop's passes given per call
     fewer than its own (`generate`'s and a served request's `loop_passes`), None where it does: the loop's
-    (`looping.count_refusal`), or a block drafter's, whose decode records the target's every visit in the
-    loop's order (`decode_ops`' `prediction_inputs`, `CausalTransformer.visits`), which fewer passes
-    skip."""
+    (`looping.count_refusal`), or, where the decode drafts with a Markov block drafter, whose taps name
+    the target's visits in a forward's order (`MarkovBlockDraft`, `CausalTransformer.visits`), the forward's
+    refusal of a count beside its record (`block_draft.VISITS_SKIPPED`); a DSpark drafter's taps are layers,
+    which no count skips."""
     from dew.nn.backbones.looping import count_refusal
+    from dew.nn.block_draft import VISITS_SKIPPED
 
     assert isinstance(model, Looped) and model.loop is not None, "a count of passes is a looped model's"
     refusal = count_refusal(model.loop)
-    records = (drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
-               and model.drafts_blocks)
-    if refusal is None and records:
-        return ("a block drafter records its target's every visit in the loop's order "
-                "(`CausalTransformer.visits`), which fewer passes skip")
-    return refusal
+    visits = (drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
+              and model.drafts_blocks and getattr(model, "block_draft", None) is not None)
+    return VISITS_SKIPPED if refusal is None and visits else refusal
 
 
 def drafting_depths(model: nn.Module, strategy: Strategy | None) -> int | None:

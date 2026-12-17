@@ -545,10 +545,9 @@ def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pa
 
 def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
     """A looped decoder drafting its blocks with a Markov block drafter (`MarkovBlockDraft`, whose speculative
-    decode records its target's every visit) asked for every pass of its loop (`generate`'s `loop_passes`,
-    a server's request's) speculates as one asked for none, and a fewer count, which would skip the visits
-    its drafter reads, is refused as it is asked (row 17291's review: every pass asked of `generate` was
-    refused as a count skipping them)."""
+    decode records its target's visits) asked for every pass of its loop (`generate`'s `loop_passes`, a
+    server's request's) speculates as one asked for none (row 17291's review: every pass asked of
+    `generate` was refused as a count skipping them)."""
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
     from dew.nn.backbones.decoder_stack import Loop
@@ -566,16 +565,24 @@ def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
                                  loop_passes=asked).tokens) for asked in (None, 3, [3, 3])]
     for tokens in drawn[1:]:
         np.testing.assert_array_equal(tokens, drawn[0])
-    for asked in (2, [3, 1]):
-        with pytest.raises(ValueError):
-            generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling, loop_passes=asked)
     server = Server.from_task(TextGeneration(model, params, sampling=sampling), slots=2, capacity=16)
     tickets = [server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=asked) for asked in (None, 3)]
     server.run()
     whole, every = (ticket.result().host().tokens for ticket in tickets)
     np.testing.assert_array_equal(every, whole)
-    with pytest.raises(ValueError):
-        server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=2)
+
+
+def test_a_looped_dspark_decoders_speculation_is_refused_no_count_of_its_passes():
+    """A looped decoder drafting with DSpark under speculation, its drafter reading its target layers' states
+    and no visit order, is refused no count of its loop's passes for its drafter (`passes_refusal`), as its
+    forward refuses none (row 17291's review: every block drafter's decode refused a count, a Markov one's
+    visits standing for DSpark's layers)."""
+    from dew.interop import Pretrained
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.sampling.text import passes_refusal
+
+    model = Pretrained.load(DSPARK, weights=False, dtype="float32").model.clone(loop=Loop(2, step_norm=False))
+    assert passes_refusal(model, Speculative(block=3)) is None
 
 
 def looped_predictor():

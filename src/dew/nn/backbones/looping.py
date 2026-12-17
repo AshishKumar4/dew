@@ -59,6 +59,7 @@ from dew.nn.inspection import INSPECTED
 
 from .. import programs
 from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
+from ..block_draft import VISITS_SKIPPED
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
@@ -996,8 +997,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     if refusal is not None:
         raise ValueError(refusal)
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
-        raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
-                         "loop's order (`CausalTransformer.visits`): record its context over every pass")
+        raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
     if known or (not loop.walk.latest and type(passes) is int):
         return
