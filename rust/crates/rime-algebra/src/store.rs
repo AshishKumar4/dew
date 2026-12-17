@@ -340,6 +340,9 @@ mod tests {
             ));
         }
         assert!(encode_bounded_entry(&derived, payload, 16).is_none());
+        let oversized_path = dir_a.join("oversized.bin");
+        assert!(!write_bounded_framed_file(&oversized_path, &derived, payload, 16).unwrap());
+        assert!(!oversized_path.exists());
         assert_eq!(
             encode_bounded_entry(&derived, payload, MAX_VERDICT_BYTES),
             Some(encode_entry(&derived, payload))

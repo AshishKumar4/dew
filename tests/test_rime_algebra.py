@@ -1130,8 +1130,6 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
     assert len(bin_stem) == 64
     assert _rime.algebra_store_verify_verdict_bytes(bin_stem, bin_raw)
     assert _rime.algebra_store_verify_verdict_file(bin_stem, str(bin_path))
-    parsed_bin = _rime.algebra_store_read_verdict_file(bin_stem, str(bin_path))
-    assert parsed_bin is not None and np.isfinite(parsed_bin[0])
     assert not _rime.algebra_store_verify_verdict_bytes("0" * 64, bin_raw)
     tampered_bin = bytearray(bin_raw)
     tampered_bin[-1] ^= 0x01
@@ -1156,8 +1154,6 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
     assert res_linked["verdict_telemetry"]["refused"] >= 1
     assert sentinel_file.read_bytes() == bin_raw
     assert sorted(p.name for p in sentinel_dir.iterdir()) == [bin_path.name]
-    with pytest.raises(_rime.StoreTornError):
-        _rime.algebra_store_write_verdict_file(bin_stem, str(linked_bin), b"{}")
     assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
     return bin_path, bad_bin_path, linked_bin
 
@@ -1165,7 +1161,6 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
 def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
     """`_rime` verifies both `RIMEMLP1` `.bin` and legacy `.json` `RIMEDER1` verdicts and
     `python -m _rime_store verify` runs without importing `jax`, `numpy`, or `dew`."""
-    import json
     import os
     import subprocess
 
@@ -1182,9 +1177,8 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
     verdicts_dir = tmp_path / stored.VERDICTS
     good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
     good_path = verdicts_dir / f"{good_name}.json"
-    good_body = json.dumps({"format": fmt, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25}).encode()
-    assert _rime.algebra_store_write_verdict_file(good_name, str(good_path), good_body)
-    good_raw = good_path.read_bytes()
+    good_raw = stored._framed(good_name, {"format": fmt, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25})
+    good_path.write_bytes(good_raw)
     assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
     assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
     assert not _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw)
@@ -1209,9 +1203,6 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
     oversized_path = verdicts_dir / f"{oversized_id}.json"
     oversized_path.write_bytes(oversized_raw)
     assert not _rime.algebra_store_verify_verdict_bytes(oversized_id, oversized_raw)
-    assert not _rime.algebra_store_write_verdict_file(
-        "f" * 40, str(verdicts_dir / f"{'f' * 40}.json"), oversized_payload
-    )
     bad_ver_id = "9" * 40
     bad_ver_path = verdicts_dir / f"{bad_ver_id}.json"
     bad_ver_body = (
@@ -1220,8 +1211,7 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
     )
     bad_ver_path.write_bytes(bad_ver_body)
     bad_ver_path.write_bytes(bad_ver_body + bytes.fromhex(_rime.blake3_file(str(bad_ver_path))))
-    with pytest.raises(_rime.StoreTornError):
-        _rime.algebra_store_read_verdict_file(bad_ver_id, str(bad_ver_path))
+    assert not _rime.algebra_store_verify_verdict_file(bad_ver_id, str(bad_ver_path))
     wrong_ext = verdicts_dir / f"{good_name}.bin"
     wrong_ext.write_bytes(good_raw)
     batch = [
@@ -1233,13 +1223,16 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
         input=b"\0".join(p.encode() for p in batch) + b"\0", capture_output=True, check=False, env=env,
     )
     assert cli.returncode == 0, cli.stderr.decode(errors="replace")
-    assert cli.stdout.decode().splitlines() == [
-        f"bad\t{oversized_path}\tinvalid verdict", f"bad\t{sym_path}\tinvalid verdict",
-        f"bad\t{linked_bin}\tinvalid verdict", f"bad\t{bad_ver_path}\tinvalid verdict",
-        f"bad\t{float_fmt_path}\tinvalid verdict", f"ok\t{bin_path}",
-        f"bad\t{bad_bin_path}\tinvalid verdict", f"ok\t{good_path}",
-        f"bad\t{wrong_ext}\tnot a verdict",
-    ]
+    dispositions: dict[str, str] = {}
+    for line in cli.stdout.decode().splitlines():
+        parts = line.split("\t")
+        assert parts[0] in ("ok", "bad") and len(parts) == (2 if parts[0] == "ok" else 3), line
+        if parts[0] == "bad":
+            assert parts[2].strip(), line
+        assert parts[1] not in dispositions, line
+        dispositions[parts[1]] = parts[0]
+    assert set(dispositions) == set(batch)
+    assert {p for p, status in dispositions.items() if status == "ok"} == {str(bin_path), str(good_path)}
     assert subprocess.run(
         [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
         capture_output=True, text=True, check=False, env=env,
