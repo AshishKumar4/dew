@@ -694,16 +694,20 @@ read while its layout or its held shuffle holds counts."""
 @pytest.mark.parametrize(("main", "saved"), [
     ("0c8cf2384", "step_phases"), ("0c8cf2384", "step_phases_later"),
     ("0c8cf2384", "bounded_mixture_strided"), ("0c8cf2384", "bounded_mixture_held"),
-    ("cdc45f8f9", "conditioned_phases"), ("cdc45f8f9", "conditioned_mixture")])
+    ("cdc45f8f9", "conditioned_phases"), ("cdc45f8f9", "conditioned_mixture"),
+    ("7c8274d55", "conditioned_phases")])
 def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(main, saved):
     """A position main saved under plan 14, which described its order's stages in place, of phases on their
     own streams, in the first or past it (its finished phase named by its plan's identity, which held 14's
     version, `saved_identity`), or of a bounded mixture read while its layout or its held shuffle holds
-    counts, resumes, and reads what a read of the same chain stopped where it stopped reads after it. Saved
-    at cdc45f8f9, before the condition encoders moved to dew.interop (row 5996), a phased read past its
-    first phase, its finished phase named by its parts' digests, and a mix keeping the member that holds
-    the step by its digest each hash the encoder's earlier path among the step's tokenizers, which this Dew
-    reads as that path and resumes (row 17385: a tokenizer's digest read its path as written)."""
+    counts, resumes, and reads what a read of the same chain stopped where it stopped reads after it. A
+    phased read past its first phase, its finished phase named by its parts' digests, and a mix keeping the
+    member that holds an encoder's step by its digest, each saved at cdc45f8f9, before the condition
+    encoders moved to dew.interop (row 5996), whose digests hash the encoder's earlier path among the step's
+    tokenizers, or the phased read at 7c8274d55, after, whose digests hash the path it has: this Dew reads
+    either form
+    (`dew.data.plan.PUBLISHED_FORMS`) and resumes (row 17385: the first was refused; row 17465: then the
+    second)."""
     from resumed_support import resumed_as_read
     from saved_positions_support import SAVED
 
