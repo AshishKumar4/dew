@@ -50,21 +50,29 @@ def test_a_journaled_cohort_asked_at_another_count_of_its_policys_passes_is_refu
 def test_a_journal_an_earlier_dew_wrote_recovers_its_cohort_as_collected(tmp_path):
     """A journal a Dew wrote before a cohort's count of a looped policy's passes named it (its one cohort of
     four turns, `fixtures/episode_journal`), collected at every pass: the same cohort asked again recovers
-    under the signature it recorded, a default cohort's controls stating no count, and reads back as a
-    collection of it afresh draws it (row 17568: a signature naming the unset count refused every journal
-    written before it)."""
+    under the signature it recorded, a default cohort's controls stating no count, and reads back the
+    episodes it recorded, adding no cohort (row 17568: a signature naming the unset count refused every
+    journal written before it)."""
+    import contextlib
+    import json
     import shutil
     import sqlite3
     from pathlib import Path
 
+    from dew.objectives.rl.records import episode_from_record
+
     journal = tmp_path / "journal"
     shutil.copytree(Path(__file__).with_name("fixtures") / "episode_journal", journal)
+
+    def read(query: str) -> list:
+        with contextlib.closing(sqlite3.connect(journal / "rank-0.sqlite")) as connection:
+            return connection.execute(query).fetchall()
+
+    recorded = tuple(episode_from_record(json.loads(episode))
+                     for (episode,) in read("SELECT episode FROM turns ORDER BY sample"))
     trainer, collector = build(environment(), journal=EpisodeJournal(str(journal)))
-    state = trainer.initial_state()
-    recovered = collect(collector, state)
-    assert recovered == collect(build(environment())[1], state)
-    with sqlite3.connect(journal / "rank-0.sqlite") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM cohorts").fetchone() == (1,)
+    assert collect(collector, trainer.initial_state()) == recorded
+    assert read("SELECT COUNT(*) FROM cohorts") == [(1,)]
 
 
 class _Drawn:
