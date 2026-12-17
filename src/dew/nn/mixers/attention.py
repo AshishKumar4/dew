@@ -1434,14 +1434,11 @@ class CausalSelfAttention(nn.Module):
             return masking
 
         query = rotate(query, cos, sin)
-        def turn(blocks, first):
-            if store is None:
-                at = first.reshape(*first.shape, *(1,) * (key_places.ndim - 2))
-                turned = jnp.take_along_axis(key_places, at, axis=1)
-            else:
-                turned = store.entries(INDEX_PLACES, first)
-            cos, sin = self._rotary_angles(turned, blocks)
-            return rotate(blocks, cos, sin)
+        if store is None:
+            turn = self._window_turn(lambda first: jnp.take_along_axis(
+                key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1))
+        else:
+            turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES))
 
         windowed = store is not None and INDEX_WINDOWS in dict(store.slot_leaves)
         if windowed:
@@ -1503,11 +1500,11 @@ class CausalSelfAttention(nn.Module):
         store.put_entries(INDEX_WINDOWS, written, entries, rows)
         store.put_entries(INDEX_FIRSTS, closing, entries, rows)
 
-    def _turned(self, store: KVStore, rows=None) -> Callable:
-        """Turn block keys `[B, G, width]` at their first slots `[B, G]` by the places the cache keeps there
-        (`INDEX_PLACES`), of `rows` where given (`dew.nn.qsa`'s `turn`)."""
+    def _window_turn(self, places: Callable) -> Callable:
+        """`dew.nn.qsa`'s `turn`: block keys `[B, G, width]` turned by the places `places(first)` reads at
+        their first slots `first` `[B, G]` (the call's own, or those the cache keeps, `INDEX_PLACES`)."""
         def turn(blocks, first):
-            cos, sin = self._rotary_angles(store.entries(INDEX_PLACES, first, rows), blocks)
+            cos, sin = self._rotary_angles(places(first), blocks)
             return rotate(blocks, cos, sin)
         return turn
 
@@ -1737,9 +1734,11 @@ class CausalSelfAttention(nn.Module):
         owners = jnp.where(admitted.slots < rows, admitted.slots, 0)
         decoding, prompt = positions[:rows, None], positions[rows:].reshape(pieces, width)
         started = self._starts_written(store, decoding)
-        self._windows_closed(store, decoding, started, self._turned(store))
+        self._windows_closed(store, decoding, started,
+                             self._window_turn(functools.partial(store.entries, INDEX_PLACES)))
         piece_starts = self._starts_written(store, prompt, owners)
-        self._windows_closed(store, prompt, piece_starts, self._turned(store, owners), owners)
+        self._windows_closed(store, prompt, piece_starts, self._window_turn(
+            lambda first: store.entries(INDEX_PLACES, first, owners)), owners)
         kept_keys = self._kept(store, indexed[:rows, None], started[:, 0], positions[:rows])
         decoded = self._decode_attention(query[0, :rows, None], *kept_keys, None, self.sinks)
         real = filled_slots(held[owners], capacity)
