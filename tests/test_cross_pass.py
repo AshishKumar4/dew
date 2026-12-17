@@ -647,12 +647,15 @@ def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repea
 def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     """A decoder passing messages drawn at one pass, which reads no bank, holds every merge a later pass
     reads (each core layer's sites', their depth mixtures' among them), so the same parameters, the tree
-    three passes draw, run it at three passes (row 17450: the test listed the merges' names)."""
+    three passes draw, run it at three passes; the layer before its block holds what it holds unlooped, no
+    merge (row 17450: the test listed the merges' names)."""
     once, thrice = decoder("clocked", steps=1), decoder("clocked", steps=3)
     ids = jnp.zeros((1, 6), jnp.int32)
     params = nn.unbox(once.init(jax.random.key(0), ids))["params"]
     drawn = nn.unbox(thrice.init(jax.random.key(0), ids))["params"]
+    unlooped = nn.unbox(decoder("clocked").init(jax.random.key(0), ids))["params"]
     assert jax.tree.structure(params) == jax.tree.structure(drawn)
+    assert jax.tree.structure(params["layers_0"]) == jax.tree.structure(unlooped["layers_0"])
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
 
 
@@ -749,7 +752,8 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
 
 @pytest.mark.mesh(devices=3)
 @pytest.mark.parametrize("tracked", ["every leaf", "the core read's biases", "two groups' every leaf"])
-def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path, tracked):
+def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(
+        tmp_path, monkeypatch, tracked):
     """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
     before row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>`
     of every knot, its merges' clocks and core read's queries and biases a row a knot, the average's as byte
@@ -765,7 +769,8 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     on the groups' axis). A run of one group loads as a public text task (`TextGeneration.from_run`),
     directly and placed over three devices, and draws what its model draws over its trained weights (row
     17434: the task's read of the step's paths ran a value migration over them, which dropped the leaves
-    it takes rows of)."""
+    it takes rows of); its stored shapes, read off the step's metadata, draw no key on a device (row 17434's
+    review: the model's shapes were drawn from a concrete key)."""
     import optax
 
     from dew.checkpoints import Checkpoints
@@ -815,6 +820,18 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     if groups == 1:
         from dew.inference import TextGeneration
         from dew.sampling import Sampling, generate
+
+        traced, made = [], jax.random.key
+
+        def key(seed):
+            drawn = made(seed)
+            traced.append(isinstance(drawn, jax.core.Tracer))
+            return drawn
+
+        with monkeypatch.context() as patched:
+            patched.setattr(jax.random, "key", key)
+            SavedRun.pinned(directory).stored(ema=False)
+        assert traced and all(traced), traced
 
         greedy, prompt = Sampling(temperature=0.0), np.arange(4, dtype=np.int32)[None] % VOCAB
         drawn = np.asarray(generate(model, jax.device_get(state.variables), jnp.asarray(prompt), 4,

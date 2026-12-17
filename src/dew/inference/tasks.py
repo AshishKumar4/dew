@@ -643,8 +643,12 @@ class SavedRun:
         if not holds_legacy(held):
             return _Legacy(Migration({}, {}, {}), {})
         model = saved_model(self.record, None).build()
-        shapes = jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0))
+        # Its key drawn inside the shapes' trace: a load reading metadata runs nothing on a device.
+        shapes = jax.eval_shape(lambda: initialized(model, jax.random.key(0)))
         found = migration(shapes, held)
+        if not found.rows:
+            # Renames and drops alone: no leaf it holds more rows of to find in the step.
+            return _Legacy(found, {})
         # Each model leaf's path in the step, carried through the model's projection of it and the migration's
         # paths alone (`migrated_paths`): no value migration runs over a path.
         where = migrated_paths(self.objective.model_tree(
