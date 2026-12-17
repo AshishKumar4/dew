@@ -189,6 +189,12 @@ its value: the kernel as its compile names it, and each resource it needs, reque
 JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`, `resource_asked`)."""
 
 
+MEMORY_ALLOCATION_FAILURE = "tf-allocator-allocation-error"
+"""The payload XLA's RESOURCE_EXHAUSTED carries where an allocation failed for want of memory
+(`kMemoryAllocationFailurePayloadKey`; error_payloads.proto's `MemoryAllocationFailure`, its value: the
+device, the bytes asked, whether the memory was the host's, and the allocator), the CUDA driver's out of
+memory among them."""
+
 AUTOTUNE_EXHAUSTED = "https://openxla.org/gpu/autotune_exhausted/"
 """The payload XLA's NOT_FOUND carries where a GPU autotuner found no config to pick
 (`kAutotuneExhaustedPayloadKey`; error_payloads.proto's `AutotuneExhausted`, its value: each config it tried,
@@ -216,15 +222,22 @@ def _payload(payloads: Mapping[str, bytes], key: str):
     return payload_type(key).FromString(payloads[key]) if key in payloads else None
 
 
-def autotuned_out_of_memory(payloads: Mapping[str, bytes]) -> bool:
-    """Whether a GPU autotuner that found no config to pick (`AUTOTUNE_EXHAUSTED` among its error's
-    `payloads`) tried configs and every one ran out of device memory as it ran: none failed to compile,
-    failed its redzone check or gave wrong results, and no backend was excluded beside them."""
-    if (exhausted := _payload(payloads, AUTOTUNE_EXHAUSTED)) is None:
-        return False
-    return bool(exhausted.candidates) and all(
-        candidate.outcome == exhausted.EXECUTION_FAILED and candidate.out_of_memory
-        for candidate in exhausted.candidates)
+def out_of_device_memory(code: str, payloads: Mapping[str, bytes], *, backend: str | None = None) -> bool:
+    """Whether a refusal, by its status `code` and the causes it states beside its message (`payloads`,
+    `JaxRuntimeError.payloads`), is the device's memory run out: an allocation failure of the device
+    (`MEMORY_ALLOCATION_FAILURE`, not the host's), wherever XLA met it, the CUDA driver's among them; a GPU
+    autotuner that found no config to pick (NOT_FOUND, `AUTOTUNE_EXHAUSTED`) where it tried configs and every
+    one ran out of the device's memory as it ran; or on a TPU (`backend`, the running one's where unnamed),
+    whose runtime states no cause, its status RESOURCE_EXHAUSTED. A kernel's refusal for registers or for a
+    block's resources states none, and is no memory refusal; nor is an autotuner's config that failed to
+    compile, failed its redzone check or gave wrong results, or a backend excluded beside them."""
+    if (failure := _payload(payloads, MEMORY_ALLOCATION_FAILURE)) is not None:
+        return not failure.host
+    if code == "NOT_FOUND" and (exhausted := _payload(payloads, AUTOTUNE_EXHAUSTED)) is not None:
+        return bool(exhausted.candidates) and all(
+            candidate.outcome == exhausted.EXECUTION_FAILED and candidate.out_of_memory
+            for candidate in exhausted.candidates)
+    return code == "RESOURCE_EXHAUSTED" and (backend or generation.backend()) == "tpu"
 
 
 def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:

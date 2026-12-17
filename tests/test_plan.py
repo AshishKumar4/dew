@@ -1522,6 +1522,16 @@ def autotuned(*candidates: tuple[str, bool]) -> dict[str, bytes]:
     return {compiling.AUTOTUNE_EXHAUSTED: exhausted.SerializeToString()}
 
 
+def allocation(*, host: bool) -> dict[str, bytes]:
+    """XLA's RESOURCE_EXHAUSTED payloads for an allocation that failed for want of the device's memory, or the
+    host's (`MemoryAllocationFailure`; the CUDA driver's out of memory states one of the device)."""
+    from dew.nn.kernels.templates import compiling
+
+    failure = compiling.payload_type(compiling.MEMORY_ALLOCATION_FAILURE)(
+        device_ordinal=-1, requested_bytes=0, host=host, allocator="CUDA driver")
+    return {compiling.MEMORY_ALLOCATION_FAILURE: failure.SerializeToString()}
+
+
 def block_exceeded() -> dict[str, bytes]:
     """XLA's RESOURCE_EXHAUSTED payloads for a kernel asking more shared memory than a block holds
     (`KernelResourceExceeded`)."""
@@ -1536,26 +1546,32 @@ OUT_OF_MEMORY = ("EXECUTION_FAILED", True)
 """A GPU GEMM autotuner's config that ran out of device memory as it ran."""
 
 
-@pytest.mark.parametrize("code, payloads, refused", [
-    ("RESOURCE_EXHAUSTED", {}, True),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
-    ("RESOURCE_EXHAUSTED", block_exceeded(), False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, ("COMPILATION_FAILED", False)), False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, ("BACKEND_EXCLUDED", False)), False),
-    ("NOT_FOUND", autotuned(), False),
-    ("NOT_FOUND", {}, False),
-], ids=["out of memory", "every autotuned config out of memory", "a kernel past a block",
+@pytest.mark.parametrize("backend, code, payloads, refused", [
+    ("gpu", "RESOURCE_EXHAUSTED", allocation(host=False), True),
+    ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
+    ("tpu", "RESOURCE_EXHAUSTED", {}, True),
+    ("gpu", "RESOURCE_EXHAUSTED", {}, False),
+    ("gpu", "RESOURCE_EXHAUSTED", allocation(host=True), False),
+    ("gpu", "RESOURCE_EXHAUSTED", block_exceeded(), False),
+    ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, ("COMPILATION_FAILED", False)), False),
+    ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, ("BACKEND_EXCLUDED", False)), False),
+    ("gpu", "NOT_FOUND", autotuned(), False),
+    ("gpu", "NOT_FOUND", {}, False),
+], ids=["the device's allocation", "every autotuned config out of memory", "a TPU past its HBM",
+        "a GPU kernel's registers", "the host's allocation", "a kernel past a block",
         "an autotuned config that failed to compile", "a backend excluded", "no config tried",
         "no autotuner's"])
-def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(code, payloads, refused):
-    """A fit candidate's compile XLA refuses for device memory (RESOURCE_EXHAUSTED, or a GPU GEMM autotuner
-    whose every config ran out of it) is a miss, which the search keeps and goes on from
-    (`compiled_if_it_fits`); any other failure is raised, a kernel asking more of a block than its GPU holds
-    among them, which no rung holding less memory changes. Each is read from the causes XLA states beside
-    its message (`JaxRuntimeError.payloads`), never the message."""
-    from dew.training.memory import refused_for_memory
+def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(
+        backend, code, payloads, refused):
+    """A fit candidate's compile XLA refuses for device memory is a miss, which the search keeps and goes on
+    from (`compiled_if_it_fits`): an allocation of the device that failed, a GPU GEMM autotuner whose every
+    config ran out of it, or a TPU's RESOURCE_EXHAUSTED, whose runtime states no cause. Any other failure is
+    raised: a GPU kernel's registers (RESOURCE_EXHAUSTED, no allocation stated), the host's allocation, a
+    kernel asking more of a block than its GPU holds. Each is read from the causes XLA states beside its
+    message (`JaxRuntimeError.payloads`), never the message."""
+    from dew.nn.kernels.templates import compiling
 
-    assert refused_for_memory(code, payloads) is refused
+    assert compiling.out_of_device_memory(code, payloads, backend=backend) is refused
 
 
 @pytest.mark.parametrize("width, between", [

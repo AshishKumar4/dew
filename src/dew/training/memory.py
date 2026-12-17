@@ -247,7 +247,8 @@ def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
 def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
                         refusals: list[Exception], *, relower: Callable[[], jax.stages.Lowered],
                         first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
-    """Return `program` compiled under `options`, or None if XLA refuses it for memory (`refused_for_memory`).
+    """Return `program` compiled under `options`, or None if XLA refuses it for device memory
+    (`compiling.out_of_device_memory`).
 
     It compiles through the kernel templates' reports (`compiling.compiled`): where a launch's kernel
     spills, its config is refused and the step lowered afresh (`relower`), its derivation taking the
@@ -255,36 +256,22 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     program's temporaries against HBM while it compiles and raises RESOURCE_EXHAUSTED instead of
     returning an executable whose memory `step_fits` could read, so the refusal means the step does
     not fit. For example, on a v6e, Qwen3-0.6B at 16 x 1024
-    tokens asked for 38.47G of temporaries next to 31.24G of HBM. A program its admission refuses is a miss
-    too (`admitted_or_missed`). Any other compile error is raised. `first` is its first compile where
-    another thread made it (`compiling.attempts`).
+    tokens asked for 38.47G of temporaries next to 31.24G of HBM. A GPU left a fraction of its memory for a
+    decoder's step refuses it at the whole head's GEMM, every autotuned config short of room: the step at a
+    rung that holds less compiles. A program its admission refuses is a miss too (`admitted_or_missed`). Any
+    other compile error is raised, what a compile's audits raise once XLA has compiled the program among
+    them (row 16010: `report.Uninspected`). `first` is its first compile where another thread made it
+    (`compiling.attempts`).
     """
     try:
         return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
     except jax.errors.JaxRuntimeError as error:
-        if not refused_for_memory(error.error_code_string, error.payloads):
+        if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
             raise
         _log.info("XLA refused the step for memory: %s", error)
         refusals.append(error)
         return None
-
-
-def refused_for_memory(code: str, payloads: Mapping[str, bytes]) -> bool:
-    """Whether XLA refused a program it compiled for memory, by its error's status `code` and the causes it
-    states beside its message (`payloads`, `JaxRuntimeError.payloads`): RESOURCE_EXHAUSTED, but for a kernel
-    asking more of a block than its GPU holds (its `KernelResourceExceeded` payload), which no rung holding
-    less memory changes; or on a GPU its GEMM autotuner finding no config it could profile (NOT_FOUND) where
-    every config it tried ran out of device memory as it ran (`compiling.autotuned_out_of_memory`). Any
-    other failure is no memory refusal, and the error is raised. A GPU left a fraction of its memory for a
-    decoder's step refuses it so at the whole head's GEMM, every config short of room: the step at a rung
-    that holds less compiles. XLA:TPU's refusal of a program past its HBM states no cause but its status,
-    and XLA writes an executable or a module past protobuf's 2 GiB in records, raising nothing. What a
-    compile's audits raise once XLA has compiled the program is theirs, never a refusal (row 16010:
-    `report.Uninspected`)."""
-    if code == "RESOURCE_EXHAUSTED":
-        return compiling.KERNEL_RESOURCE_EXCEEDED not in payloads
-    return code == "NOT_FOUND" and compiling.autotuned_out_of_memory(payloads)
 
 
 def split_share(params: Variables) -> float:
