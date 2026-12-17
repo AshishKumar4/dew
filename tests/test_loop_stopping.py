@@ -161,10 +161,10 @@ def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_al
     group's documents at once agreed on its condition across the devices at each document placed)."""
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
-    from sharded import collective
 
     from dew.nn.backbones.loop_stopping import device_groups, repacked, run_heads
     from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
 
     rows, length = 32, 136
 
