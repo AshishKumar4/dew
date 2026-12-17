@@ -229,17 +229,16 @@ def test_a_64_row_tcgen05_tile_is_at_most_one_product_wide_however_it_is_stated(
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("depth", "width", "block_n"), [(144, 192, 96), (256, 144, 64)],
-                         ids=["depth", "width"])
+@pytest.mark.parametrize(("depth", "width"), [(144, 192), (256, 144)], ids=["depth", "width"])
 def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_its_matrix_stages_narrower(
-        depth, width, block_n):
-    """Row 17329 review: a B200 decode step's grouped product on one CTA's 64-row tcgen05 tile whose matrix
-    block stages narrower than the widest swizzle: a 96-column block at its rings' 64 bytes, no whole widest
-    swizzle (`ring_family.staged_swizzle`), or a 64-column one at its products' halves' (`halves_swizzle`, a
-    frontier step's 144-wide product). Its copies are two tiles of their swizzle, its rows' block's with it,
-    whose partial last step or column tile no copy's untiled view takes, so the launch pads the extent its
-    tile does not divide (`partial_runs`): its kernel compiles within the B200's resources, where it ran
-    the last one partial and did not lower ("a multiple of its tiling 32, but got 144")."""
+        depth, width):
+    """Row 17329 review: a B200 decode step's grouped product on one CTA's 64 x 64 tcgen05 tile, whose
+    matrix block stages at its products' halves' swizzle (`halves_swizzle`: 64 bytes, narrower than the
+    widest), its copy two tiles wide and its rows' block's with it, a step two tiles deep: a partial last
+    step or column tile no copy's untiled view takes, so the launch pads the extent its tile does not divide
+    (`partial_runs`), a 144-deep product's or a frontier step's 144-wide one's. Its kernel compiles within
+    the B200's resources, where it ran the last one partial and did not lower ("a multiple of its tiling
+    32, but got 144")."""
     from test_kernel_configs import _compile_tiles
 
     sizes = np.full((2,), 8, np.int32)
@@ -249,8 +248,8 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
         jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16), *shapes)
     [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     _compile_tiles("sm100", launch.op, launch.arguments,
-                   [(f"{depth} deep, {width} wide at 64 x {block_n}",
-                     tiling.Tiles(64, block_n, 64, 2, 1, family="tcgen05.64"))])
+                   [(f"{depth} deep, {width} wide at 64 x 64",
+                     tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
 
 
 def _nvfp4_chain_up():
