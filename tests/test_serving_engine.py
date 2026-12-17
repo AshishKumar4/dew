@@ -5,6 +5,7 @@ a request's callback may reload from its own step, and a request that waits once
 answered."""
 
 import threading
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 import jax
@@ -138,12 +139,27 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
     assert outcome.get("refused") or outcome["answer"].result(timeout=10) == ("a", "a", "x", 1.0), outcome
 
 
+def _on_a_thread(function) -> Future:
+    """`function()` on a daemon thread of its own, its return or what it raised settling the future: a wait on
+    it bounded, and a failure on the thread raised where it is read."""
+    settled: Future = Future()
+
+    def run():
+        try:
+            settled.set_result(function())
+        except BaseException as failure:
+            settled.set_exception(failure)
+
+    threading.Thread(target=run, daemon=True).start()
+    return settled
+
+
 def test_a_close_racing_a_start_ends_the_thread_it_closed_and_the_start_serves_on():
     """A start (`Engine.start`) racing a close of the idle engine (`Engine.close`) between the close's mark
     and its wait for the serving thread: the close ends the thread it closed (none), the start's thread
-    serving on, which answers a request submitted beside it and ends at the next close (row 17494: the close
-    read the started thread and waited for it, which, its engine marked open again, served on and never
-    ended)."""
+    serving on, which answers a request submitted beside it and ends at the next close, each returning
+    (row 17494: the close read the started thread and waited for it, which, its engine marked open again,
+    served on and never ended)."""
     raced = threading.Event()
 
     class Racing(Engine):
@@ -151,30 +167,15 @@ def test_a_close_racing_a_start_ends_the_thread_it_closed_and_the_start_serves_o
             if not raced.is_set():
                 # The start's own thread beside the close, bounded: it waits on no lock the close holds.
                 raced.set()
-                starter = threading.Thread(target=self.start, daemon=True)
-                starter.start()
-                starter.join(timeout=30)
-                assert not starter.is_alive()
+                _on_a_thread(self.start).result(timeout=30)
             super()._ended(*thread)
 
     server = ScoringServer.from_task(Named("a"), weights(1.0))
     engine = Racing(server)
-    closer = threading.Thread(target=engine.close, daemon=True)
-    closer.start()
-    closer.join(timeout=60)
-    assert raced.is_set() and not closer.is_alive()
-    answers: list = []
-    def submitted():
-        answers.append(server.submit("x").result(timeout=30))
-
-    submitter = threading.Thread(target=submitted, daemon=True)
-    submitter.start()
-    submitter.join(timeout=60)
-    assert answers == [("a", "a", "x", 1.0)], answers
-    ender = threading.Thread(target=engine.close, daemon=True)
-    ender.start()
-    ender.join(timeout=60)
-    assert not ender.is_alive()
+    assert _on_a_thread(engine.close).result(timeout=60) is None and raced.is_set()
+    answer = _on_a_thread(lambda: server.submit("x").result(timeout=30)).result(timeout=60)
+    assert answer == ("a", "a", "x", 1.0), answer
+    assert _on_a_thread(engine.close).result(timeout=60) is None
 
 
 @dataclass(frozen=True)
