@@ -3,6 +3,7 @@
 
 import dataclasses
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -603,7 +604,7 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_raising_its_
         caps = [rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target)]
         raised = [resources.raised_registers(consumers, tile.programs, producer=cap) for cap in caps]
     steps = list(zip(caps, raised, strict=True))
-    descents = [(above, below) for above, below in zip(steps, steps[1:]) if below[0] < above[0]]
+    descents = [(above, below) for above, below in itertools.pairwise(steps) if below[0] < above[0]]
     assert len(descents) > 2 and all(below[1] > above[1] for above, below in descents), steps
 
 

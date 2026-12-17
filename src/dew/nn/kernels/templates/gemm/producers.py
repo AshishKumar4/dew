@@ -102,9 +102,9 @@ def rungs(op, ba, config: tiling.Tiles, target=None) -> Iterator[tiling.Tiles]:
             config = dataclasses.replace(config, producers=stepped)
             cap = stepped.of(op.KERNEL)
             raised = resources.raised_registers(consumers, config.programs, producer=cap)
-            if last is not None and cap < last[0] and raised <= last[1]:
+            if cap is not None and last is not None and cap < last[0] and raised <= last[1]:
                 continue
-            last = (cap, raised)
+            last = None if cap is None else (cap, raised)
             yield config
 
 
