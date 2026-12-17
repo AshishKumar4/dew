@@ -1473,7 +1473,9 @@ class CausalTransformer(LinearProducts):
         - `loop_passes`, a traced int32 scalar the same on every device, is
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
-          microbatch. None runs every pass.
+          microbatch. A cached call's is a Python int, the loop's first passes
+          a speculative draft runs (`Speculative.draft_passes`), every other
+          pass's cache as it stands. None runs every pass.
         - `loop_refining`, a time a token `[B, S]` (a row's `[B]` or one scalar)
           for a loop of residual reads by time, asks the forward the refined
           query at it after its walk, under the block's copy its passes read,

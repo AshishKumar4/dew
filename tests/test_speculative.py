@@ -509,3 +509,181 @@ def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
                 continue
             _, held = module.apply(cache, x, mutable=["cache", STAGED])
         assert (STAGED in held) == (written == "every token"), (written, held)
+
+
+def _drawn_away(params):
+    """`params` each drawn a little away from its init, where a residual read's gates and a block's output
+    projections are zero and its passes would compute alike."""
+    leaves, tree = jax.tree.flatten(params)
+    return jax.tree.unflatten(tree, [
+        leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
+        for leaf, key in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)), strict=True)])
+
+
+def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pass():
+    """A speculative draft through the first passes of an Euler loop (`Loop.euler`, each pass moving its state
+    a share of the loop's steps) runs those passes alone, the short walk it asks for: its step writes the
+    more of the cache the more passes it runs and less than a step of every pass, its logits other than
+    every pass's, and the blocks it drafts emit the greedy walk each verify of every pass checks (row 17290's
+    review: the draft was refused, as a count that would leave the block's output short)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling.text import decode_ops, prefill_state
+
+    model = predictor("attention", num_nextn_predict_layers=0, loop=Loop(4, step_norm=False, euler=True))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+    ops = decode_ops(model, params, 0, None)
+    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
+
+    def written(after) -> int:
+        pairs = zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True)
+        return sum(int(np.sum(np.asarray(new) != np.asarray(old))) for new, old in pairs)
+
+    drafts = [ops.shallow(state, token, active, passes) for passes in (1, 2, 3)]
+    full = ops.advance(state, token, active)
+    counts = [written(drafted) for drafted, _ in drafts]
+    assert 0 < counts[0] < counts[1] < counts[2] < written(full), counts
+    assert drafts[1][1].shape == full.logits.shape
+    assert not np.array_equal(np.asarray(drafts[1][1]), np.asarray(full.logits))
+    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
+                          sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=2)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
+                                  greedy_walk(model, params, prompts, 6))
+
+
+def looped_predictor():
+    """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
+    no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    return predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=Loop(3, step_norm=False))
+
+
+@pytest.mark.parametrize("passes", [1, 2])
+def test_a_loops_first_passes_draft_blocks_that_emit_the_greedy_walk(passes):
+    """A looped decoder drafting each block's candidates through its loop's first passes (LoopSpec,
+    `Speculative.draft_passes`: the model itself run through them and its head, `DecodeOps.shallow`) and
+    verifying them through every pass in one staged call, at zero temperature, emits the greedy walk of
+    every pass (row 17290)."""
+    model = looped_predictor()
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    plan = Speculative(block=3, draft_passes=passes)
+    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
+                          sampling=Sampling(temperature=0, strategy=plan))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
+                                  greedy_walk(model, params, prompts, 6))
+
+
+SAMPLED_DRAFT_SEEDS = 8
+
+
+@attending("reference")
+@pytest.mark.parametrize(("passes", "same"), [(3, 3), (2, 1)], ids=["a whole Heun step", "its first stage"])
+def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluations_alone(passes, same):
+    """A draft through the first passes of a residual-read loop walking by a sampler of its own (Heun's,
+    `Loop.sampler`) runs the first evaluations of the loop's plan alone, each at its own time
+    (`_Passes.sampled`), the head reading the walk where they leave it: its logits the loop's uncached
+    forward's at the count that walk stands at (check 1, over drawn prompts and tokens, its weights drawn
+    away from their init, and no coda, whose cache a prefill writes at every pass), a whole Heun step's at
+    its own, a first stage's, which moves no state, the first pass's alone; each later evaluation's cache
+    entries as the prefill left them and each earlier one's written, the first stage's among them (row
+    17290's review: the draft ran every evaluation of the plan, writing every later pass's cache, at the
+    cost of the whole model; and a first stage's raw output reached the layers after the block)."""
+    from reference_error import as_given, assert_as_exact, widened
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.sampling.text import decode_ops, prefill_state
+
+    loop = Loop(5, layers=(1, 4), step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3)))
+    model = predictor("attention", num_layers=4, num_nextn_predict_layers=0, loop=loop)
+    params = jax.jit(model.init)(jax.random.key(0), jnp.ones((2, 3), jnp.int32))
+    # Every weight drawn away from its init (the reads' gates zero there), so each evaluation's read of the
+    # walk moves what it computes.
+    params = _drawn_away(params)
+
+    @jax.jit
+    def drafted(prompts, token):
+        ops = decode_ops(model, params, 0, None)
+        state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+        return state, *ops.shallow(state, token, jnp.ones(token.shape[0], bool), passes)
+
+    def forward(model, params):
+        return lambda prompts, token: np.asarray(model.apply(
+            params, jnp.concatenate([jnp.asarray(prompts), jnp.asarray(token)[:, None]], axis=1),
+            loop_passes=same)[:, -1])
+
+    with jax.enable_x64(new_val=True):
+        wide = forward(model.clone(dtype=jnp.float64), widened(params))
+
+    @as_given
+    def truth(prompts, token):
+        with jax.enable_x64(new_val=True):
+            return wide(prompts, token)
+
+    def draw(seed):
+        rng = np.random.default_rng([0x1729, seed])
+        return (rng.integers(1, model.vocab_size, (2, 3)).astype(np.int32),
+                rng.integers(1, model.vocab_size, (2,)).astype(np.int32))
+
+    assert_as_exact(as_given(lambda prompts, token: np.asarray(drafted(prompts, token)[2])),
+                    as_given(forward(model, params)), draw, f"a Heun loop's draft through {passes} passes",
+                    seeds=SAMPLED_DRAFT_SEEDS, truth_fn=truth)
+
+    def by_layer(cache) -> dict[int, list[np.ndarray]]:
+        # Each layer's entries, a run's (`layers_4_7`) cut from its stack, whose leading axis its layers are.
+        held: dict[int, list[np.ndarray]] = {}
+        for name, entry in cache.items():
+            layers = group_layers(name) or ()
+            for leaf in jax.tree.leaves(entry):
+                for place, index in enumerate(layers):
+                    held.setdefault(index, []).append(np.asarray(leaf[place] if len(layers) > 1 else leaf))
+        return held
+
+    before, after = (by_layer(each.cache) for each in drafted(*draw(0))[:2])
+    # The block's later evaluations' layers after the trunk's four, three an evaluation: those the draft runs,
+    # and the plan's rest, which it does not reach.
+    ran, beyond = range(4, 4 + 3 * (passes - 1)), range(4 + 3 * (passes - 1), 4 + 3 * (loop.steps - 1))
+    assert set(ran) | set(beyond) <= set(before)
+    for index in ran:
+        assert any(not np.array_equal(new, old) for new, old in zip(after[index], before[index], strict=True))
+    for index in beyond:
+        assert all(np.array_equal(new, old) for new, old in zip(after[index], before[index], strict=True))
+
+
+def test_a_draft_of_a_loops_first_passes_writes_their_caches_alone():
+    """A draft's step through a loop's first passes (`DecodeOps.shallow`) hands back the cache tree of every
+    pass as the decode keeps it, each leaf of its shape, having written the more of it the more passes it
+    runs and less than a step of every pass: no later pass's cache read or written; one of every pass, a
+    model that loops none, and no pass at all are refused (row 17290)."""
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling.text import decode_ops, prefill_state
+
+    model = looped_predictor()
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    ops = decode_ops(model, params, 0, None)
+    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
+
+    def written(after) -> int:
+        assert jax.tree.structure(after.cache) == jax.tree.structure(state.cache)
+        pairs = list(zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True))
+        assert all(new.shape == old.shape for new, old in pairs)
+        return sum(int(np.sum(np.asarray(new) != np.asarray(old))) for new, old in pairs)
+
+    drafted = [written(ops.shallow(state, token, active, passes)[0]) for passes in (1, 2)]
+    assert 0 < drafted[0] < drafted[1] < written(ops.advance(state, token, active))
+    with pytest.raises(ValueError):
+        ops.shallow(state, token, active, 3)
+    with pytest.raises(ValueError):
+        Speculative(block=3, draft_passes=0)
+    plain = predictor("attention", num_nextn_predict_layers=0)
+    with pytest.raises(ValueError):
+        generate(plain, jax.jit(plain.init)(jax.random.key(0), prompts), prompts, 4, key=jax.random.key(0),
+                 sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=1)))

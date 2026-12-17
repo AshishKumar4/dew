@@ -344,8 +344,7 @@ def pass_entries(loop: Loop, layers: int, runs: Sequence[tuple[int, int]] | None
         (pass_offset(loop, layers, step) + start - first, start, count)
         for step in range(1, loop.steps) for start, count in block]
     if loop.exiting and loop.exit_at == "coda" and end < layers:
-        # A gate on the block's output runs a cached call's coda once, on the states it selects
-        # (`Loop.exit_at`): no exit's coda keeps a cache.
+        # A gate on the block's output runs a cached call's coda once (`Loop.exit_at`), no exit's caching.
         entries += [(exit_offset(loop, layers, step) + start - end, start, count)
                     for step in range(loop.steps - 1) if loop.exits_at(step) for start, count in coda]
     return tuple(entries)
@@ -633,8 +632,7 @@ def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     which a partitioner lowers to an all-to-all where the times and the tokens are placed apart. The times in
     at least float32, a wider time's own (a float64 twin's)."""
     if isinstance(tau, TimedStep):
-        # A shortcut already names tokens. Give row coordinates a singleton token
-        # axis before broadcasting a row time against a token step or vice versa.
+        # A shortcut names tokens: row coordinates take a singleton token axis before a row time broadcasts.
         def token(value):
             value = jnp.asarray(value)
             return value[:, None] if value.ndim == 1 else value
@@ -694,8 +692,7 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
         del store  # The block alone runs, reading no publication.
         point = offsets
         if held is not None:
-            # Each offset has the same token placement as the anchor. Replicating it
-            # like a scalar query time would copy the entire trajectory to every shard.
+            # Each offset lies as the anchor's tokens; replicated as a scalar time it copied every shard's.
             spec = jax.typeof(x).sharding.spec
             placed = jax.sharding.PartitionSpec(None, *spec.partitions)
             point = jax.tree.map(lambda leaf: jax.sharding.reshard(leaf, placed), offsets)
@@ -813,13 +810,10 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         return _piece(model, x, piece, driven, inputs)
     if refining is not None:
         _refuse_refining(model, decode=decode, driven=driven)
-    if loop is not None and not loop.walk.latest and passes is not None:
-        raise ValueError(f"the {loop.sampler!r} sampler walks every evaluation its steps plan "
-                         "(`pass_rules.evaluation_plan`), which a count given per call would cut short")
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
-        _refuse_count(model, decode=decode)
+        _refuse_count(model, passes, decode=decode)
     if loop.blocks is not None and (decode or driven is not None):
         raise ValueError("a loop over several blocks runs uncached and its blocks' own passes: a decode "
                          "cache keeps one block's passes (`pass_entries`), and a caller drives one block's")
@@ -974,20 +968,37 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     return x
 
 
-def _refuse_count(model, *, decode: bool) -> None:
-    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass the
-    loop allows cannot run them (`_Passes.counted_step`)."""
+def _integrates(plan) -> bool:
+    """Whether a walk of `plan`'s evaluations, any prefix of its loop's, moves an integration's state."""
+    return any(evaluation.moves != "estimate" for evaluation in plan)
+
+
+def _refuse_count(model, passes, *, decode: bool) -> None:
+    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
+    run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
     loop = model.loop
-    if loop.euler:
+    known = decode and type(passes) is int
+    if known and not 1 <= passes <= loop.steps:
+        raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
+    # A draft's first passes of an Euler loop are the short walk it asks, each a share of the loop's steps.
+    if loop.euler and not known:
         raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
-                         "which fewer passes given per call would leave short of the block's output")
+                         "which fewer passes given per call would leave short of the block's output: only a "
+                         "cached call's first passes (a draft's) take fewer")
     # A shared cache is a cached call's: an uncached call's passes keep none.
-    if decode or loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a loop runs a count of passes given per call uncached, over one block: not in "
+    if (decode and not known) or loop.exit_threshold is not None or loop.blocks is not None:
+        raise ValueError("a loop runs a count of passes given per call uncached, or cached as a count it "
+                         "knows as it traces (a speculative draft's), over one block: not a traced count in "
                          "decode, under an exit threshold or several blocks")
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
+    # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
+    if known or (not loop.walk.latest and type(passes) is int):
+        return
+    if not loop.walk.latest:
+        raise ValueError(f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
+                         "evaluations, a count it knows as it traces (`_Passes.sampled`)")
     if captures_any_method(model):
         raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
                          "method's non-array return: capture the modules' calls (capture_intermediates=True)")
@@ -1237,8 +1248,7 @@ def handed_copy(leaf: jax.Array, axes: Collection[str],
     stacked = stacked_axes(mesh, axes)
     placement = jax.sharding.PartitionSpec(stacked)
     if spec is not None:
-        # A query differentiates the gather. Its transpose must scatter partial sums
-        # back to the original shards. A window folds them itself at commit.
+        # A query differentiates the gather, whose transpose scatters partial sums; a window folds its own.
         return on_shards(lambda local: local[None], placement, (leaf,), gathered={0: spec})
     count = math.prod(mesh.shape[name] for name in stacked)
     stacked_spec = jax.sharding.NamedSharding(mesh, placement)
@@ -1657,9 +1667,10 @@ class _Passes:
             else:
                 self.mid_step = jnp.where(passes > 1, jnp.maximum(1, (passes - 1) // 2), 0)
         if reads is not None and not loop.walk.latest:
-            x, bank = self.sampled(module, x, bank)
-        elif passes is None:
-            x, bank = self.fixed(x, bank)
+            x, bank = self.sampled(module, x, bank, passes)
+        elif passes is None or self.decode:
+            # A cached call's count is one it knows as it traces (`_refuse_count`): its first passes alone.
+            x, bank = self.fixed(x, bank, passes)
         else:
             # A count given per call runs every later pass the loop's `steps` allow under one scan, each where
             # its step is below the count (`counted_step`): one program for every count, a scan a run of
@@ -1781,25 +1792,25 @@ class _Passes:
         _, estimate, _ = unwritten(module, anchor, (point, weights), **self.inputs)
         return bank_point(estimate)
 
-    def sampled(self, module, x, first):
-        """A residual-read loop's later evaluations by its sampler (`Loop.sampler`, `evaluation_plan`), its
+    def sampled(self, module, x, first, count: int | None = None):
+        """A residual-read loop's later evaluations by its sampler (`Loop.sampler`, `evaluation_plan`), the
+        plan's first `count - 1` at their own times where a call gives its passes' `count` (a draft's), its
         exit the pass before's where every pass exits: each evaluation's point formed from the walk
         (`walked_point`: the latest estimate, the chord toward it from the first pass's offsets `first`, an
         integration's state or a Heun step's trial point) and its weights at its time, and what it leaves
         moving the walk (`walked_moved`). An inference's evaluations run as `fixed` runs its passes
-        (`form`): under one scan of their collections, a row of the plan a step (`scanned`), but a last one
-        apart where the coda reads the last evaluation's publications or a shared cache's; a training step's,
-        and any other, each traced alone over its own (`own_view`), drawing every stream it reads (its
-        dropout's, its stochastic rounding's) as each pass alone does. The state the coda reads
-        (`integrated`)."""
+        (`form`): under one scan of their collections, a row of the plan a step (`scanned`), the last apart
+        where the coda reads its publications or a shared cache's; a training step's, and any other, each
+        traced alone over its own (`own_view`), drawing every stream it reads (its dropout's, its stochastic
+        rounding's) as each pass alone does. The state the coda reads (`integrated`)."""
         loop = self.loop
         reads = residual_reads(loop)
-        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)
+        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)[:None if count is None else count - 1]
         if not plan:
             # One evaluation, its first pass: no offsets formed where none are read or sown.
             return x, first
         assert reads is not None and first is not None
-        if loop.walk.integrates and len(plan) > 1 and _coda_reads_block(module, self.span):
+        if _integrates(plan) and _coda_reads_block(module, self.span):
             # Its coda reads the state its integration ends at, which no evaluation's layers published.
             raise ValueError(f"under the {loop.sampler!r} sampler the coda reads the integration's endpoint, "
                              "which no evaluation of the block published: a coda reading what the block's "
@@ -1814,7 +1825,7 @@ class _Passes:
         else:
             scanned = range(1, 1)
         if len(scanned) == len(plan):
-            return self.integrated(module, x, latest, len(plan))
+            return self.integrated(module, x, latest, plan)
         # A decode's evaluations each a call of one program over its own collections (`form`'s `once`).
         once, programs = not self.train and self.form(range(1, len(plan) + 1)) == "once", {}
 
@@ -1837,15 +1848,14 @@ class _Passes:
         # The walk finished before its state is read: each evaluation moves it (`evaluate`).
         latest = walk(plan, first, evaluate, start=len(scanned), walked=(latest, slope), rows=rows,
                       observe=self.remember if self.mid is not None else None)
-        return self.integrated(module, x, latest, len(plan))
+        return self.integrated(module, x, latest, plan)
 
-    def integrated(self, module, x, latest, evaluations: int):
-        """The state the coda reads after a walk of `evaluations` later evaluations ending at `latest`
+    def integrated(self, module, x, latest, plan):
+        """The state the coda reads after a walk of `plan`'s later evaluations ending at `latest`
         (`sampled`): an estimating sampler's last evaluation's own `x`; an integration's, the block's input
         plus its endpoint's offsets (one Euler step's, its one evaluation's own, never rebuilt from its
         offsets)."""
-        loop = self.loop
-        if loop.walk.integrates and evaluations > 1:
+        if _integrates(plan):
             wide = at_least_fp32(x.dtype)
             assert self.injected is not None
             endpoint = self.injected.astype(wide) + jnp.sum(bank_point(latest), axis=0)
@@ -1890,9 +1900,10 @@ class _Passes:
                 runs.append((range(step, step + 1), exits))
         return runs
 
-    def fixed(self, x, bank):
+    def fixed(self, x, bank, count: int | None = None):
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
-        when it owns the shared cache or publishes values to the coda."""
+        when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
+        speculative draft's) runs the first passes alone, every other pass's cache as it stands."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
@@ -1904,8 +1915,9 @@ class _Passes:
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
         loop, last_apart = self.loop, self.last_apart
+        total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
-        scanned = range(1, loop.steps - last_apart)
+        scanned = range(1, total - last_apart)
         segments = ((scanned,) if cut is None or cut not in scanned else
                     (range(scanned.start, cut), range(cut, cut + 1), range(cut + 1, scanned.stop)))
         for steps, exits in (run for segment in segments for run in self.exit_runs(segment)):
@@ -1921,9 +1933,9 @@ class _Passes:
             else:
                 x, bank = self.scanned(x, bank, steps, exit_stop=exit_stop, enter_stop=enter_stop,
                                        exits=exits)
-        if last_apart and loop.steps > 1:
+        if last_apart and total > 1:
             # The last pass apart, cut as its segment of the scan would be.
-            last = loop.steps - 1
+            last = total - 1
             x, bank = self.unrolled(x, bank, last, self.own_view(last),
                                     exit_stop=cut is not None and last <= cut, enter_stop=last == cut)
         return x, bank
