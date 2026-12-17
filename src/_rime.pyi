@@ -901,9 +901,6 @@ class SmtNonSmtDict(TypedDict):
 
 class SmtAuditDict(TypedDict):
     rulesets_audited: list[str]
-    total_rules: int
-    total_fact_only_rules: int
-    total_union_actions: int
     obligations: list[SmtObligationDict]
     classified_non_smt: list[SmtNonSmtDict]
 
