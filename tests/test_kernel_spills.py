@@ -40,7 +40,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, grouped_matmul, tuning, verdict_store
 from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
-from dew.nn.kernels.templates import assembled, kernel_names, compiling, refusals, report, sass
+from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 from dew.nn.norms import stream_rms_normalized
 from dew.nn.numerics import Numerics

@@ -569,7 +569,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     from fla_gdn_support import KernelCase
 
     from dew import _devices
-    from dew.nn.kernels.templates import assembled, kernel_names, attention_mosaic_program, emission, sass
+    from dew.nn.kernels.templates import assembled, attention_mosaic_program, emission, kernel_names, sass
 
     native = tuple(_devices.cuda_builds())
     assert native

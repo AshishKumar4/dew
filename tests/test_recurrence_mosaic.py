@@ -68,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import kernel_names, emission, mosaic, product, refusals, report, resources
+from dew.nn.kernels.templates import emission, kernel_names, mosaic, product, refusals, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -2224,7 +2224,7 @@ from kernel_compile import _device, lowered_for
 
 from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, kernel_names, report, refusals
+from dew.nn.kernels.templates import assembled, kernel_names, refusals, report
 from dew.nn.kernels.templates.recurrence import template
 
 target = "sm90"

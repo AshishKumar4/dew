@@ -550,7 +550,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """`priced_seconds`' each launch's, by its kernel's name (`kernel_names.kernel_of`: a forward alone's
         apart, `mainloop.named`), a name's launches summed; None where its emission counts a launch's work in
         none."""
-        from dew.nn.kernels.templates import kernel_names, emission, report
+        from dew.nn.kernels.templates import emission, kernel_names, report
 
         joined = tiles.product(training)
         arrays, fill = programs.holes(dict(ba.arguments), lambda leaf: isinstance(leaf, _ARRAYS))

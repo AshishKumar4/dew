@@ -395,6 +395,13 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
+    # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
+    # branch the one a weighed inventory takes): XLA compiles every branch.
+    words = jax.eval_shape(packed, *args)
+    branched = lowered_for(jax.jit(lambda take, *operands: jax.lax.cond(
+        take, jax.jit(packed), lambda *_: jnp.zeros(words.shape, words.dtype), *operands)),
+        (jax.ShapeDtypeStruct((), jnp.bool_), *args), "sm103")
+    assert compiling.reads_binaries(branched)
     # One launch a device, each of the mixed meshes' on a device's one batch row.
     # The rows placed as the attention reads its words, the layout's batch axes in its order.
     launched = _launched_on_meshes(packed, selection, TRITON_TARGET)

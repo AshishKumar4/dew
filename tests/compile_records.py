@@ -40,7 +40,7 @@ import compile_evidence
 import jax
 import jaxlib
 
-from dew.nn.kernels.templates import assembled, kernel_names, compiling
+from dew.nn.kernels.templates import assembled, compiling, kernel_names
 
 SCHEMA = 3
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""

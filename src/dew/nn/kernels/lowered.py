@@ -20,7 +20,7 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import assembled, kernel_names, compiling
+from dew.nn.kernels.templates import assembled, compiling, kernel_names
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,

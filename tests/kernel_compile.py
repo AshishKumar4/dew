@@ -48,7 +48,7 @@ from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, kernel_names, compiling, refusals, report, resources, sass
+from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, resources, sass
 
 LOSSES = assembled.SERIALIZED | {assembled.IGNORED_RAISE}
 """ptxas's notes of a performance loss the gate fails a kernel for, as assembled.py states them: its
