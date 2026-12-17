@@ -586,20 +586,23 @@ def formed(config, out_forms: tuple | None):
     unit = _chunk_unit(out_forms)
     if unit is None or config.staging is not None:
         return config
-    staging = (_block_chunk(config.issued(bundles.named(config.family, jnp.bfloat16, None)), unit),
+    family = bundles.named(config.family, jnp.bfloat16, None)
+    issued = config.issued(family)
+    staging = (_block_chunk(issued, unit, family.specialized(config.share, issued[0]).sliced_columns),
                stores.OUTPUT_BUFFERS)
     if config.chunked_refusal(staging) is not None:
         return config
     return dataclasses.replace(config, staging=staging)
 
 
-def _block_chunk(issued: tuple[int, int], unit: int) -> int:
+def _block_chunk(issued: tuple[int, int], unit: int, sliced: int) -> int:
     """The columns a chunk of outputs in forms stages, its tile's `issued` columns and pieces
     (`Tiles.issued`): a piece its issuer reads out narrower than the tile, where whole `unit`s (tcgen05's 64
-    columns of tensor memory, four NVFP4 blocks), so no piece is sliced in registers; else one unit, a slice
-    of a register accumulator's (row 12721)."""
+    columns of tensor memory, four NVFP4 blocks), so no piece is sliced in registers; else the least whole
+    units a slice of a register accumulator takes whole (`sliced`, `Issuer.sliced_columns`: mma.sync's 32
+    columns at two row warps, an 8-column unit four of them; row 12721)."""
     columns, piece = issued
-    return piece if piece < columns and piece % unit == 0 else unit
+    return piece if piece < columns and piece % unit == 0 else math.lcm(unit, sliced)
 
 
 def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None:

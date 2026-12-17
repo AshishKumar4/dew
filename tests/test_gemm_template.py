@@ -12,7 +12,7 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, generations, lowers, runs
+from generation_support import COMPILES_ON_CPU, INTERPRETS, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import Mesh
 from kernel_compile import lowered_for
@@ -368,12 +368,14 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
 
 
 @INTERPRETS
-def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks():
+@pytest.mark.parametrize("generation_name", ["sm90", "sm80"])
+def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generation_name):
     """Row 17199: a grouped product of three 128-row groups (`np` sizes, known as it traces: a vmapped batch's
     groups of its sequence's length), each its own matrix, its epilogue's second output stored summed
     (`ROW_SUMMED`): its groups whole tiles (`row_tiles.whole_tiles`), each tile's shares store their whole
     rows as a dense call's do, so the launch takes its forms (`quantized.forms_refusal`'s `whole`); an sm90's
-    launch interpreted on par with each group's product summed whole (check 1) against float64."""
+    launch, and an sm80's staging its outputs in chunks copied through its registers (`stores.Registers`),
+    interpreted on par with each group's product summed whole (check 1) against float64."""
     rows, depth, width, groups = 384, 128, 256, 3
     sizes = np.full((groups,), rows // groups, np.int32)
 
@@ -383,7 +385,7 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks():
                 jnp.asarray(rng.normal(size=(groups, depth, width)) / np.sqrt(depth), jnp.bfloat16))
 
     def summed(x, w):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
             product, partials = gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
                                           out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
         assert partials.shape == (width // 64, rows), partials.shape
@@ -401,11 +403,41 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks():
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
     # Its capability read at the call's sizes (`gemm.epilogue_capable`'s `group_sizes`): groups starting
     # mid-tile decline.
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+    with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
         capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.bfloat16, epilogue=Hook(ROW_SUMMED),
                                          group_sizes=np.asarray(held, np.int32))
                    for held in (sizes, (100, 156, 128))]
     assert capable == [True, False], capable
+
+
+@COMPILES_ON_CPU
+@lowers("sm80")
+def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_registers():
+    """Row 17199 follow-up: an indexer's shape on an A100, two batches' 1024 windows of 128-deep keys by 512
+    query columns (`np` sizes of whole tiles), its epilogue's second output its rows' 64-column partial sums
+    stored transposed (`ROW_SUMMED`): mma.sync's launch takes the forms, its outputs staged in chunks
+    (`quantized.formed`, whole slices of its accumulator: `Issuer.sliced_columns`) each written in its form
+    and copied out through its registers (`stores.Registers`), where it staged each tile whole and the call
+    fell to XLA's f32 product of every column; its kernel compiles within the A100's resources."""
+    from test_kernel_configs import _compile_tiles
+
+    rows, depth, width, groups = 2048, 128, 512, 2
+    sizes = np.full((groups,), rows // groups, np.int32)
+
+    def summed(x, w):
+        return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
+                         out_dtypes=(jnp.bfloat16, jnp.float32))
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16))
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        jax.eval_shape(summed, *shapes)
+        capable = gemm.epilogue_capable(*shapes, out_dtype=jnp.bfloat16, epilogue=Hook(ROW_SUMMED),
+                                        group_sizes=sizes)
+    [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    tile = launch.config
+    assert capable and isinstance(tile, tiling.Tiles) and tile.staging is not None, (capable, tile)
+    _compile_tiles("sm80", launch.op, launch.arguments, [("indexer-shaped row sums", tile)])
 
 
 @pytest.mark.parametrize("name", ["sm90", "sm100"])

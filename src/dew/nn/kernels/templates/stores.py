@@ -14,7 +14,7 @@ from jax import numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import copies, swizzling
+from dew.nn.kernels.templates import copies, resources, swizzling
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.rings import Ref
@@ -42,6 +42,16 @@ conflicts at 128 bytes)."""
 OUTPUT_BUFFERS = 2
 """The chunk buffers a consumer stages an output tile through: one written while the last one's store
 reads it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Registers:
+    """A staged chunk's copy out through the warpgroup's registers where its GPU has no TMA store
+    (`mosaic_sm80.Mma`'s, `swizzling.copied`), each copy done as it returns: Mosaic GPU orders no thread's
+    shared-memory accesses against another's, so the warpgroup meets (`synced`, `mosaic.synced`) before a
+    buffer another thread may still read is written, and once it is written before any thread copies it."""
+
+    synced: Callable[[], None]
 
 
 
@@ -135,6 +145,19 @@ def output_staging(columns: int, dtypes, staging: tuple[int, int] | None = None,
     chunk, buffers = ((staged_columns(columns, dtypes, packed=packed, piece=piece), OUTPUT_BUFFERS)
                       if staging is None else staging)
     return chunk, min(columns // chunk, buffers)
+
+
+def chunk_staging(output: Output, consumers: int, staging: tuple[int, int] | None = None, *,
+                  piece: int | None = None):
+    """Each of `consumers`' chunk buffers of `output` (`output_staging`'s chunks and buffers, `staging`'s
+    where stated), not its whole tile: `[consumers, buffers, *block]`, a packed output's block its chunk's
+    stored columns (`Output.divisor`), a transposed one's `[columns, rows]` (`staged_chunks`' buffers)."""
+    rows, columns = output.shape
+    packed = (output,) if output.divisor > 1 or output.transposed else ()
+    chunk, count = output_staging(columns, (output.dtype,), staging, piece=piece, packed=packed)
+    stored = chunk // output.divisor
+    return plgpu.SMEM((consumers, count, *((stored, rows) if output.transposed else (rows, stored))),
+                      output.dtype)
 
 
 def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None, *,
@@ -334,7 +357,8 @@ def column_chunks(value: jax.Array, width: int) -> list[tuple[int, jax.Array]]:
 
 def staged_chunks(smem, value: jax.Array, ref, place: tuple, *, write: Callable = written,
                   waits: tuple[int, ...] | None = None, divisor: int = 1, transposed: bool = False,
-                  narrowed: bool = False, within: tuple[int, int] | None = None) -> None:
+                  narrowed: bool = False, within: tuple[int, int] | None = None,
+                  registers: Registers | None = None) -> None:
     """A consumer's share `value` of an output tile staged through its chunk buffers (`smem`, `[buffers,
     rows, columns]`) a buffer's columns at a time (`column_chunks`) and stored to `ref` at `place`
     (`(row_start, first, stored, column, *ladder)`, `staged_rows`), each chunk's buffer written once the
@@ -347,20 +371,24 @@ def staged_chunks(smem, value: jax.Array, ref, place: tuple, *, write: Callable 
     `narrowed` (`Output.narrowed`), its value and `place` already its stored columns, a buffer's at a time.
     `within` (the value's first column in its tile and the tile's columns, where an epilogue reads its tile
     out a part at a time, `hooks.ReadOut.columns`): its chunks the tile's from that column on, each in its
-    turn's buffer, waiting as the tile's whole sequence of chunks does."""
+    turn's buffer, waiting as the tile's whole sequence of chunks does. With `registers`, each chunk copied
+    out through the warpgroup's registers (`Registers`), not by TMA."""
     pl.when(place[2] > 0)(functools.partial(staged, smem, value, ref, place, write=write, waits=waits,
                                             divisor=divisor, transposed=transposed, narrowed=narrowed,
-                                            within=within))
+                                            within=within, registers=registers))
 
 
 def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = written,
            waits: tuple[int, ...] | None = None, divisor: int = 1, transposed: bool = False,
-           narrowed: bool = False, within: tuple[int, int] | None = None) -> None:
+           narrowed: bool = False, within: tuple[int, int] | None = None,
+           registers: Registers | None = None) -> None:
     """`staged_chunks`' chunks staged whatever rows `place` stores: each its buffer's wait, its write and
     its stores."""
     buffers, width = smem.shape[0], smem.shape[-2 if transposed else -1]
     row_start, first, stored, column, *ladder = place
     if isinstance(ref, Scattered):
+        if registers is not None:
+            raise ValueError("a scattered output's rows land through a table no copy through registers takes")
         if divisor > 1 or transposed:
             raise ValueError("a scattered output's rows land a row at a time as computed, none packed")
     elif transposed:
@@ -383,13 +411,19 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
         within[0] // (width * divisor), -(-within[1] // (width * divisor)))
     waits = buffer_waits(total, buffers)[offset:] if waits is None else waits
     for chunk, (start, piece) in enumerate(chunks):
-        plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
+        if registers is None:
+            plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
+        elif chunk == 0 or buffers == 1:
+            # The buffer's last copy (the tile before's, or the last chunk's) read by every thread; past the
+            # first, two buffers' last copy precedes the meeting after the chunk between.
+            registers.synced()
         at = column + start if narrowed else (column + start) // divisor
         buffer = smem.at[(offset + chunk) % buffers]
         if transposed:
-            transposed_rows(buffer, piece, ref, row_start, at, write=write)
+            transposed_rows(buffer, piece, ref, row_start, at, write=write, registers=registers)
             continue
-        staged_rows(buffer, piece, ref, row_start, first, stored, at, *ladder, write=write)
+        staged_rows(buffer, piece, ref, row_start, first, stored, at, *ladder, write=write,
+                    registers=registers)
 
 
 def _whole_shares(rows: int, columns: int, extent: int, first, stored) -> None:
@@ -464,21 +498,29 @@ def _aligned_ladder(row_bytes: int, first, stored, ladder: list) -> None:
                          f"{most} start a tensor copy at no {copies.SHARED_ALIGNMENT}-byte shared address")
 
 
-def transposed_rows(smem, value: jax.Array, o_gmem, row_start, column, *, write: Callable = written) -> None:
+def transposed_rows(smem, value: jax.Array, o_gmem, row_start, column, *, write: Callable = written,
+                    registers: Registers | None = None) -> None:
     """`value`, a chunk of a share's tile columns, written to the shared buffer `smem` (`[columns, rows]`,
     the share's rows contiguous, `write`'s packing: `Output.transposed`) and stored whole to `o_gmem`
     (`[columns, rows]`) at `column` and the share's first row `row_start`, one TMA copy its own store group:
     its rows its box's inner extent, which no partial ladder takes in whole 16-byte units, so a share stores
     all its rows, the tensor's bound clipping those past its last. Its caller (`staged`) refuses a share
     whose first row and rows are not the static 0 and the share's (a grouped tile's, a share ending
-    mid-tensor), so a dense call states each share whole, its last's rows past the tensor clipped."""
+    mid-tensor), so a dense call states each share whole, its last's rows past the tensor clipped. With
+    `registers`, copied through them (`Registers`): no bound clips it, so its tensor holds whole shares
+    (`gemm.tiling.Tiles.staging_refusal`)."""
     write(smem, value)
+    view = o_gmem.at[pl.ds(column, smem.shape[0]), pl.ds(row_start, smem.shape[1])]
+    if registers is not None:
+        registers.synced()
+        swizzling.copied(smem, view)
+        return
     plgpu.commit_smem()
-    plgpu.copy_smem_to_gmem(smem, o_gmem.at[pl.ds(column, smem.shape[0]), pl.ds(row_start, smem.shape[1])])
+    plgpu.copy_smem_to_gmem(smem, view)
 
 
 def staged_rows(smem, value: jax.Array, o_gmem, row_start, first, stored, column, most: int,
-                least: int = 1, *, write: Callable = written) -> None:
+                least: int = 1, *, write: Callable = written, registers: Registers | None = None) -> None:
     """`value` written to the shared buffer `smem` in its dtype (`write`: its issuer's, `Issuer.written`),
     made visible to TMA, and its rows `first` to `first + stored` stored to `o_gmem` at row
     `row_start + first` and `column` (`store_rows`), each copy its own TMA store group, as CUTLASS's
@@ -489,7 +531,9 @@ def staged_rows(smem, value: jax.Array, o_gmem, row_start, first, stored, column
     copies stay in flight (the caller waits before `smem` is written again). A
     `Scattered` output's rows each land where its table says, copied by the warpgroup's threads
     (`gathered.scattered_rows`), done when it returns, its value written unoptimized (no TMA copy reads the
-    buffer, whose plain layout has no optimized transfer from a warpgroup MMA's)."""
+    buffer, whose plain layout has no optimized transfer from a warpgroup MMA's). With `registers`, its rows
+    copied through them (`Registers`, `swizzling.copied`), at most a copy's rows at a time
+    (`resources.copied_rows`)."""
     if isinstance(o_gmem, Scattered):
         plgpu.store(smem, value.astype(smem.dtype), optimized=False)
         plgpu.commit_smem()
@@ -498,6 +542,11 @@ def staged_rows(smem, value: jax.Array, o_gmem, row_start, first, stored, column
         gathered.scattered_rows(smem, o_gmem, row_start, first, stored, column)
         return
     write(smem, value)
+    if registers is not None:
+        registers.synced()
+        store_rows(smem, o_gmem, row_start, first, stored, column, most, least, copy=swizzling.copied,
+                   widest=resources.copied_rows(smem.shape[1], smem.dtype))
+        return
     plgpu.commit_smem()
     store_rows(smem, o_gmem, row_start, first, stored, column, most, least)
 
