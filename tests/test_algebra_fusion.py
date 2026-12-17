@@ -1576,7 +1576,8 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
             if mix == "read raw and rounded":
                 residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
                                       preferred_element_type=wide)
-                return (dstreams.astype(wide) + residual + residual.astype(narrow).astype(wide)).astype(narrow)
+                rounded = residual.astype(narrow).astype(wide)
+                return (dstreams.astype(wide) + residual + rounded).astype(narrow)
             if mix == "tf32 product":
                 residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
                                       preferred_element_type=wide,
