@@ -646,19 +646,16 @@ def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repea
 @attending("reference")
 def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     """A decoder passing messages drawn at one pass, which reads no bank, holds every merge a later pass
-    reads (each core layer's sites', their depth mixtures' among them: a QSA layer's query, key and value
-    apart, a delta net's mixer whole), so the same parameters run it at three passes; the layers before its
-    block hold none."""
+    reads (each core layer's sites', their depth mixtures' among them), so the same parameters, the tree
+    three passes draw, run it at three passes; the layer before its block holds what it holds unlooped, no
+    merge (row 17450: the test listed the merges' names)."""
     once, thrice = decoder("clocked", steps=1), decoder("clocked", steps=3)
     ids = jnp.zeros((1, 6), jnp.int32)
     params = nn.unbox(once.init(jax.random.key(0), ids))["params"]
-    assert not any(name.startswith("cross_pass_") for name in params["layers_0"])
-    assert {name for name in params["layers_1"] if name.startswith("cross_pass_")} == {
-        "cross_pass_q", "cross_pass_k", "cross_pass_v", "cross_pass_mlp"}
-    assert {name for name in params["layers_2"] if name.startswith("cross_pass_")} == {
-        "cross_pass_mixer", "cross_pass_mlp"}
     drawn = nn.unbox(thrice.init(jax.random.key(0), ids))["params"]
+    unlooped = nn.unbox(decoder("clocked").init(jax.random.key(0), ids))["params"]
     assert jax.tree.structure(params) == jax.tree.structure(drawn)
+    assert jax.tree.structure(params["layers_0"]) == jax.tree.structure(unlooped["layers_0"])
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
 
 
@@ -755,7 +752,8 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
 
 @pytest.mark.mesh(devices=3)
 @pytest.mark.parametrize("tracked", ["every leaf", "the core read's biases", "two groups' every leaf"])
-def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path, tracked):
+def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(
+        tmp_path, monkeypatch, tracked):
     """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
     before row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>`
     of every knot, its merges' clocks and core read's queries and biases a row a knot, the average's as byte
@@ -768,7 +766,11 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     none of its queries, takes the rows its weights keep (row 17320's review: its rows were derived on the
     average's own leaves, which count none); a DiLoCo run of two groups resumes each group's weights and
     average, stacked on a first axis, their rows on the next (row 17203's review: its tables were matched
-    on the groups' axis)."""
+    on the groups' axis). A run of one group loads as a public text task (`TextGeneration.from_run`),
+    directly and placed over three devices, and draws what its model draws over its trained weights (row
+    17434: the task's read of the step's paths ran a value migration over them, which dropped the leaves
+    it takes rows of); its stored shapes, read off the step's metadata, draw no key on a device (row 17434's
+    review: the model's shapes were drawn from a concrete key)."""
     import optax
 
     from dew.checkpoints import Checkpoints
@@ -815,6 +817,32 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
                             (saved.placement(mesh=mesh, layout=layout).place(host), "placed from the host")):
             assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
             assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
+    if groups == 1:
+        from jax.core import Tracer
+
+        from dew.inference import TextGeneration
+        from dew.sampling import Sampling, generate
+
+        traced, made = [], jax.random.key
+
+        def key(seed):
+            drawn = made(seed)
+            traced.append(isinstance(drawn, Tracer))
+            return drawn
+
+        with monkeypatch.context() as patched:
+            patched.setattr(jax.random, "key", key)
+            SavedRun.pinned(directory).stored(ema=False)
+        assert traced and all(traced), traced
+
+        greedy, prompt = Sampling(temperature=0.0), np.arange(4, dtype=np.int32)[None] % VOCAB
+        drawn = np.asarray(generate(model, jax.device_get(state.variables), jnp.asarray(prompt), 4,
+                                    key=jax.random.key(0), sampling=greedy).tokens)
+        for placed in ({}, {"mesh": mesh, "layout": layout}):
+            task = TextGeneration.from_run(directory, ema=False, **placed)
+            # The request's own row, the task's bucket padding past it.
+            served = np.asarray(task(prompt, 4, key=0, sampling=greedy).tokens)[:prompt.shape[0]]
+            np.testing.assert_array_equal(served, drawn, err_msg=str(placed))
 
 
 @pytest.mark.usefixtures("scanned_stacks")

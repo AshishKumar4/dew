@@ -678,7 +678,7 @@ attention's q, k and v side by side on the pair, each step's block the column ti
 gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
 scales copied to both CTAs' tensor memory by the leader (row 16506); a hyper-connection's four streams read
 by its gates' product's epilogue, each stream a run of one side, at its derived tile (row 16710); a dense
-product's rows' partial sums stored a block a row of a transposed buffer (`quantized.summed_blocks`); a
+product's rows' partial sums stored a block a row of a transposed buffer (`quantized.BlockRows`); a
 mixture's down projection's input gradient through its gated pullback's two sides, staged a chunk at a time
 (row 16796)."""
 

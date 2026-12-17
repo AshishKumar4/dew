@@ -46,7 +46,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cgroups as cgroups, _pool, _position
-from dew._records import boolean, integer, json_value, listed, record, strings, text
+from dew._records import boolean, integer, json_value, listed, record, strings
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
@@ -2087,7 +2087,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2273,28 +2273,17 @@ class StepPhases(Forwarding):
         return self.get_state()
 
     def set_state(self, state: bytes) -> None:
-        saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
-                       "saved phases' position")
-        phase = integer(saved["phase"], "the saved phase")
-        ends = list(listed(saved["ends"], "saved phase ends", read=integer, what="a list of steps"))
         from dew.data.plan import saved_identity, saved_version
 
-        identities = [saved_identity(held) for held in strings(saved["identities"], "saved phase identities")]
-        # The phase's own reader's position, none for a phase the run had read nothing of (`get_state`).
-        own = (None if saved["position"] is None
-               else base64.b64decode(text(saved["position"], "the saved phase's position")))
+        saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
+                       "saved phases' position")
+        place = _position.phased(saved)
+        phase, ends, steps, tokens = place.phase, list(place.ends), place.steps, list(place.tokens)
+        own = place.position
+        identities = [saved_identity(held) for held in place.identities]
         # The plan version its phase's own reader recorded, which its identities describe their steps by; this
         # Dew's where it recorded none, as no reader of an unread phase did.
         version = None if own is None else saved_version(_position.saved_plan(own))
-        steps = integer(saved["steps"], "the saved steps")
-        tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
-                             what="a list of committed tokens"))
-        if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens)
-                                and steps == ends[-1]):
-            # No reader's position stands only for a phase on the committed-token clock the run had read
-            # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
-            raise _position.MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no "
-                                              "position of its reader: it was written by dew and is damaged")
         held = self._held_ends(ends, steps, tokens)
         if (phase >= len(self._make) or ends != held[:phase]
                 or not self._read_alike(identities, phase, version)):
@@ -2346,8 +2335,7 @@ class StepPhases(Forwarding):
             stream = self._stream(phase, carry=False)
             if not isinstance(stream, Checkpointable):
                 raise TypeError(f"phase {phase}'s stream keeps no position")
-            encoded = boolean(saved["encoded"], "the saved position's encoding")
-            stream.set_state(own if encoded else json.loads(own))
+            stream.set_state(own if place.encoded else json.loads(own))
         if self._staging is not None:
             # Staged by the rule it was saved under, once restored: an earlier Dew's where none
             # (`_position.STAGES`).
@@ -2378,11 +2366,12 @@ class StepPhases(Forwarding):
     def _read_alike(self, saved: Sequence[str], phase: int, version: int | None) -> bool:
         """Whether the phases before `phase` read what the `saved` identities say, their steps described as
         the plan `version` its phase's reader recorded described them (`dew.data.plan.described_under`),
-        this Dew's where it recorded none."""
-        from dew.data.plan import PLAN_VERSIONS, described_under
+        this Dew's where it recorded none, their digests in any form a position was published in
+        (`dew.data.plan.published`, row 17465), one save's identities all in one."""
+        from dew.data.plan import PLAN_VERSIONS, described_under, published
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
+            return list(saved[:phase]) in published(lambda: [self._identity(index) for index in range(phase)])
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
@@ -2392,9 +2381,9 @@ class StepPhases(Forwarding):
     def _statement(self, phase: int) -> tuple[str, Ends]:
         """Phase `phase`'s statement (`Loader.stated`), read once a field rule (`plan.rule_in_force`): a
         restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
-        from dew.data.plan import rule_in_force
+        from dew.data.plan import rule_in_force, tokenizers_in_force
 
-        key = (phase, rule_in_force())
+        key = (phase, rule_in_force(), tokenizers_in_force())
         if key not in self._stated:
             self._stated[key] = self._statements[phase]()
         return self._stated[key]

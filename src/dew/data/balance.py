@@ -33,7 +33,16 @@ from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Placed, Windowed, WindowOrder
-from dew.data.pipeline import CONSUMED, TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
+from dew.data.pipeline import (
+    CONSUMED,
+    TOKEN_FIELDS,
+    Native,
+    Pack,
+    PackedLayout,
+    Pipeline,
+    Shuffle,
+    WorkBalance,
+)
 from dew.data.staging import Stage
 from dew.layout import token_fields, token_layout
 
@@ -384,14 +393,18 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
     rows on and batched them again at that size (Grain's flat map of the batches under a batch of its rows,
     `LEGACY`: where the batches stood before the one it handed last and that batch's rows it handed, all or
     none), told apart by the live batches' iterators' own fields down their flat maps' parents (`_legacy`),
-    never a key's name alone, which the batches' may hold too (row 17393: that position was refused)."""
+    never a key's name alone, which the batches' may hold too (row 17393: that position was refused). That
+    reads only where Dew's and Grain's own iterators write every field it compares (`owned`): a chain's own
+    Grain stage before the batch (`Pipeline.grain`) may write a flat map's fields, or add one as it reads,
+    so an untagged position of a flat map's fields there is ambiguous, refused as no position this Dew can
+    read rather than moved on a guess (row 17497)."""
 
-    def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int):
+    def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int, *, owned: bool):
         super().__init__(parent)
-        self._batches, self._size = parent, size
+        self._batches, self._size, self._owned = parent, size, owned
 
     def __iter__(self) -> pygrain.DatasetIterator[list[Batch]]:
-        return _WholeBatchesIterator(self._batches.__iter__(), self._size)
+        return _WholeBatchesIterator(self._batches.__iter__(), self._size, owned=self._owned)
 
 
 BATCHES_TAG = "dew.delivered_batches"
@@ -419,22 +432,22 @@ def _spine(state: Mapping[str, object]) -> list[frozenset[str]]:
     return [frozenset(state)]
 
 
-def _legacy(state: Mapping[str, object], live: Mapping[str, object]) -> bool:
+def _legacy(state: Mapping[str, object], spine: list[frozenset[str]]) -> bool:
     """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
-    batches' own, `live` their position as the live read opened them: its fields `LEGACY`'s, then, down its
-    parent, the batches' own iterators' as `live`'s through the first that is no flat map's (`_spine`: a
-    batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there), never deeper,
-    where a stage's fields may grow as it reads."""
-    spine = _spine(live)
+    batches' own, `spine` the fields of their position as the live read opened them (`_spine`): its fields
+    `LEGACY`'s, then, down its parent, the batches' own iterators' as the spine's through the first that is
+    no flat map's (a batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there),
+    never deeper, where a stage's fields may grow as it reads."""
     return _fields(state, len(spine) + 1) == [LEGACY, *spine]
 
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
-    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int):
+    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int, *, owned: bool):
         super().__init__(parent)
         self._batches, self._size = parent, size
-        # The batches' position as the read opened them, which an untagged position is told by (`_legacy`).
-        self._opened = parent.get_state()
+        # The fields of the batches' position as the read opened them, which an untagged position is told by
+        # (`_legacy`), where the boundary owns them; none where a stage of the chain's own may write them.
+        self._opened = _spine(parent.get_state()) if owned else None
 
     def __next__(self) -> list[Batch]:
         return next(self._batches)
@@ -451,7 +464,12 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
                                  "them; resume it with the chain that saved it")
             self._batches.set_state(parent)
             return
-        if not _legacy(state, self._opened):
+        if set(state) == LEGACY and self._opened is None:
+            raise ValueError("the saved position at this read's delivered batches holds a flat map's fields, "
+                             "which a read that batched their rows again published around them and a Grain "
+                             "stage of the chain's own may write as its own: this Dew cannot tell which; "
+                             "resume it with the Dew that wrote it")
+        if self._opened is None or not _legacy(state, self._opened):
             # An earlier Dew's position of the batches' own, untagged: theirs to restore.
             self._batches.set_state(state)
             return
@@ -500,7 +518,10 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
         numbered = Numbered(gx.FlatMapIterDataset(placed, _Rows(size)), reach=hold.reach)
         placed = numbered.batch(size, batch_fn=list)
     else:
-        placed = _WholeBatches(placed, size)
+        # Every field the boundary reads of an earlier Dew's position Dew's or Grain's own where no Grain
+        # stage of the chain's own runs before its batch (`Native`, `Pipeline.grain`).
+        owned = not any(isinstance(stage, Native) for stage in pipeline.stages[:pipeline.batch_at])
+        placed = _WholeBatches(placed, size, owned=owned)
     for at in placing:
         placed = build.stage(placed, pipeline.stages[at], pipeline, over, at, counted=False)
     rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))

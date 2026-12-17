@@ -526,18 +526,20 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
     registers, so no tile at the whole swizzle's widths holds on the pair. Its derivation takes the pair's
     half-swizzle width, 32 columns, each CTA gathering half the rows, which its walk prices below one CTA's
     tile (`derivation._derived_columns`' `halved`, a gathered call's pair and one CTA ranked by their
-    walks): 616 us a call against one CTA's 128 x 64 at 2035. Its kernel compiles within the B300's
-    resources as its model plans it, each CTA gathering its own rows by the pair's partitioned four-row
-    gathers (`cta_group::2`, JAX 0.12.2.post28)."""
+    walks): 616 us a call against one CTA's 128 x 64 at 2035. Its groups' sizes are its router's, traced,
+    as a training step's are: groups whose sizes the call states as whole tiles of the pair's rows store as a
+    dense call's (`row_tiles.whole_tiles`), so the pair's 64 columns hold there, read out in chunks (row
+    17199). Each tile's kernel compiles within the B300's resources as its model plans it, each CTA gathering
+    its own rows by the pair's partitioned four-row gathers (`cta_group::2`, JAX 0.12.2.post28)."""
     from test_kernel_configs import _compile_tiles
 
     from dew.nn import activations
 
     bf16, experts, depth, width, tokens = jnp.bfloat16, 256, 2048, 512, 32768
-    sizes = np.full((experts,), 8 * tokens // experts, np.int32)
+    stated = np.full((experts,), 8 * tokens // experts, np.int32)
     hook = activations.gated_hook("swiglu", None)
 
-    def fused(x, gate, up, table):
+    def fused(x, gate, up, table, sizes):
         return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
                          gather=table, epilogue=Hook(activations.rounded_gated(hook, bf16)),
                          named=("gate", "up", None))
@@ -545,14 +547,23 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
     stack = jax.ShapeDtypeStruct((experts, depth, width), bf16)
     table = jax.ShapeDtypeStruct((8 * tokens,), jnp.int32)
     shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), stack, stack, table)
-    with generation.assumed("sm103"), tuning.seen() as launches:
-        jax.eval_shape(fused, *shapes)
-    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    [tile] = {each.config for each in mosaic_launches}
-    assert isinstance(tile, tiling.Tiles), tile
-    assert (tile.family, tile.cluster, tile.block_n) == ("tcgen05.pair", 2, 32), tile
-    launch = mosaic_launches[0]
-    _compile_tiles("sm103", launch.op, launch.arguments, [("gathered gate and up on a pair", tile)])
+    launched = {}
+    for label, sizes in (("routed", jax.ShapeDtypeStruct((experts,), jnp.int32)), ("stated", None)):
+        with generation.assumed("sm103"), tuning.seen() as launches:
+            if sizes is None:
+                jax.eval_shape(functools.partial(fused, sizes=stated), *shapes)
+            else:
+                jax.eval_shape(fused, *shapes, sizes)
+        [launch] = {each.config: each for each in launches
+                    if isinstance(each.op, grouped_matmul.MosaicGmm)}.values()
+        assert isinstance(launch.config, tiling.Tiles), launch.config
+        launched[label] = launch
+    routed, whole = launched["routed"].config, launched["stated"].config
+    assert (routed.family, routed.cluster, routed.block_n) == ("tcgen05.pair", 2, 32), routed
+    assert (whole.family, whole.cluster) == ("tcgen05.pair", 2) and whole.staging is not None, whole
+    for label, launch in launched.items():
+        _compile_tiles("sm103", launch.op, launch.arguments,
+                       [(f"gathered gate and up on a pair, {label} sizes", launch.config)])
 
 
 @COMPILES_ON_CPU

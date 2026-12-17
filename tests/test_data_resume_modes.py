@@ -93,6 +93,30 @@ def every(row) -> bool:
     return True
 
 
+def test_a_run_over_a_global_order_resumed_over_an_elastic_read_restarts_or_is_refused(tmp_path):
+    """A run over a corpus's global order, checkpointed at its first step, resumed over the same corpus read
+    elastically (`Pipeline.elastic`), with no ramp: its position is another lowering's, which a relaxed
+    resume starts the data again past, training on to its steps, and an exact one refuses (`PlanChanged`,
+    row 17475's review: the elastic read took the global position for a damaged share's)."""
+    import pytest
+
+    from dew.data.compile import compile
+    from dew.data.plan import PlanChanged
+
+    (x,) = records(0)
+
+    def fit(chain, steps: int, data_resume: str):
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
+                          advanced=TrainerAdvanced(data_resume=data_resume))
+        return trainer.fit(compile(chain, resume=data_resume), steps=steps, log_every=1, checkpoint_every=1)
+
+    fit(Pipeline(Memory({"x": x})).repeat().batch(32), 1, "relaxed")
+    elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
+    with pytest.raises(PlanChanged):
+        fit(elastic, 3, "exact")
+    assert int(fit(elastic, 3, "relaxed").step) == 3
+
+
 def test_a_ramped_run_over_an_elastic_read_resumed_over_a_global_order_restarts_or_is_refused(tmp_path):
     """A run whose ramp reads an elastic read (`Pipeline.elastic`), checkpointed at its first step, resumed
     with the same ramp over the corpus's global order: its position is another lowering's, which a relaxed

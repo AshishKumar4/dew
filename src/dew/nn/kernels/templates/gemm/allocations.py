@@ -11,7 +11,7 @@ import jax
 from jax import numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import axes, mosaic, mosaic_sm90, mosaic_sm100, resources, swizzling
+from dew.nn.kernels.templates import axes, mosaic, mosaic_sm90, mosaic_sm100, resources, stores, swizzling
 from dew.nn.kernels.templates.gemm import packed as packing, quantized, step_scales as scales_of
 from dew.nn.kernels.templates.gemm.pricing import tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -117,8 +117,12 @@ class Allocations:
         output staged as its family stages it (`mosaic.Family.output_staging`, the allocations `persist`
         makes), after the walks where the family scopes them apart, its pipeline's memory reused; with
         `rewritten`, its streams' slots rewritten by its family's own role (`persist`'s `prepared`), whose
-        publish barriers `persist` scopes too."""
+        publish barriers `persist` scopes too. A staged output whose write reduces each block of a row
+        (`stores.Output.reduces`) reserves its family's reduction scratch, as Mosaic GPU's lowering does at
+        any reduction, where its epilogue's own reductions do not already (`epilogue_scratch`)."""
         consumers = tiles.warpgroups
+        reduces = reduces or (not epilogue_scratch and any(stores.Output.of(output).reduces
+                                                            for output in self.outputs))
         staging = tuple(family.output_staging(self.outputs, consumers, tiles.staging, whole=self.whole))
         rewrites = tuple(tiles.stages for _ in self.blocks) if rewritten else ()
         # A claimed tile's launch scopes its claims and the launch control's answers (`Tiles.claimed`).
@@ -241,7 +245,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
         accumulators = tuple(((part[0], width), jnp.float32) for width in parts)
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
                                 held['fixed_barriers'], decoded),
-                       quantized.outputs(part, dtypes, forms), accumulators,
+                       quantized.outputs(part, dtypes, forms, family.sliced_columns), accumulators,
                        tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
                              if name in blocks),
                        () if interpret else gathered_streams(gathered, ranges),
