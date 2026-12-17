@@ -983,6 +983,7 @@ class RimeNativeSession:
         checked: bool = False,
         exact_step_budget: int = ...,
         literals: Sequence[tuple[Sequence[int], str]] | None = None,
+        expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
         states: Sequence[tuple[Sequence[int], str]] | None = None,
         rescaled_ops: Sequence[str] | None = None,
         oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,

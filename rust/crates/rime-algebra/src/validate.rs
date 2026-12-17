@@ -780,7 +780,7 @@ mod tests {
         assert_eq!(
             validate_checked_chunk_dag(&token_dag),
             Err(ValidationError::Kernel {
-                node: 0,
+                node: 2,
                 fault: Fault::Sort,
             })
         );
@@ -797,7 +797,7 @@ mod tests {
         assert_eq!(
             validate_checked_token_dag(&chunk_dag),
             Err(ValidationError::Kernel {
-                node: 1,
+                node: 0,
                 fault: Fault::Sort,
             })
         );
