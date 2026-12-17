@@ -569,10 +569,10 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
     real = jnp.concatenate([fed, valid.reshape(-1)])
     scored = jnp.concatenate([jnp.arange(rows), rows + jnp.arange(pieces) * width + width - 1])
     fields = admission.prompts.token_fields
-    # Each token at its row's count of a looped model's passes where the step runs them (`Dense.counted`):
-    # a fed row's its slot's, a piece's its request's.
-    counts = None if decoder.passes is None else jnp.concatenate(
-        [decoder.passes, jnp.repeat(admission.passes, width)])[None]
+    # Each row's count of a looped model's passes where the step runs them (`Dense.counted`), an admitted
+    # row's its request's: each token at its row's (`loop_window.counted_passes`).
+    counts = (None if decoder.passes is None
+              else decoder.passes.at[admission.slots].set(admission.passes, mode="drop"))
 
     def grouped(name: str) -> jax.Array | None:
         """The pieces' tokens' `name` groups (`kv_cache.GROUPS`, image or block) where they carry them, -1 at

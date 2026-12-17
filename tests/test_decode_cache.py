@@ -4,14 +4,26 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import TINY_DECODER, attending
+from model_support import TINY_DECODER, allocated_cache, attending
 
 from dew.layout import coordinates
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.pass_rules import ResidualReads, TimeReads
 
 PACKED_VOCAB = 29
 """The packed continuation's vocabulary."""
+
+COUNTED_LOOPS = {
+    "its own caches": (3, Loop(3, layers=(0, 2), step_norm=False), (3, 1, 2, (1, 3))),
+    "one cache its passes share": (3, Loop(3, layers=(0, 2), step_norm=False, shared_cache=True),
+                                   (3, 1, 2, (1, 3), (3, 2))),
+    "a Heun walk": (4, Loop(5, layers=(1, 3), step_norm=False, sampler="heun",
+                            rule=ResidualReads(1, TimeReads(3))), (5, 2, 3, (2, 5), (3, 1))),
+}
+"""Each looped decoder a count of passes given per call runs: its layers, its loop, and the counts it draws
+at, its loop's every pass first, a tuple a prompt's own."""
 
 
 @attending("xla")
@@ -117,28 +129,43 @@ def _kernels_branched(jaxpr) -> tuple[int, int]:
     return staged, branched
 
 
-def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program():
+@pytest.mark.parametrize("looped", COUNTED_LOOPS)
+def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(looped):
     """A looped decoder generating at a count of its loop's passes given per call (`generate`'s
     `loop_passes`, a traced count its prefill and every step run, each later pass switched on it and one
-    past it leaving its cache as it stands, `looping._Passes.counted_passes`) draws at each count the
-    greedy walk of its uncached forward at that count, every count on the one compiled program, a count a
-    prompt's own among them: a block of two layers before a coda, the coda reading the state of the last
-    pass the count reaches (row 17291)."""
+    past it leaving its cache as it stands, `loop_window.counted_passes`) draws at each count the greedy walk
+    at that count known as it traces, every count on the one compiled program, a count a prompt's own among
+    them: a block of layers before a coda over its passes' own caches, its coda reading the state of the last
+    pass the count reaches; over one cache its passes share, each row's last pass's entries the ones its next
+    call reads; and a residual-read loop walked by Heun's sampler, each count running its plan's first
+    evaluations at their own times, its coda reading the walk where they leave it (row 17291's review: the
+    shared cache and the sampled walk were refused a traced count)."""
     from steady_state import steady_state
 
-    from dew.nn.backbones.decoder_stack import Loop
     from dew.sampling import Sampling, generate
 
-    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
-                              loop=Loop(3, layers=(0, 2), step_norm=False))
+    layers, loop, (whole, *counts) = COUNTED_LOOPS[looped]
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": layers},
+                              dtype="float32", loop=loop)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompts)
+    # Every weight drawn away from its init (a residual read's gates zero there), so each evaluation's read of
+    # the walk moves what it computes.
+    leaves, tree = jax.tree.flatten(params)
+    params = jax.tree.unflatten(tree, [
+        leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
+        for leaf, key in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)), strict=True)])
 
     def walk(count: int) -> np.ndarray:
-        # The uncached forward at the count, its last logits' argmax a token at a time.
+        # The uncached forward's greedy walk at the count, a sampled walk's at a count it knows as it traces
+        # (its plan's first evaluations, `_Passes.sampled`); over a cache its passes share, its cached calls'
+        # at such a count (`run_loop`'s int `passes`, a draft's), each pass reading the keys the last pass of
+        # the calls before wrote, which no uncached forward reads.
+        if loop.shared_cache:
+            return _cached_walk(model, params, prompts, count)
         tokens = prompts
         for _ in range(4):
-            logits = model.apply(params, tokens, loop_passes=jnp.int32(count))
+            logits = model.apply(params, tokens, loop_passes=jnp.int32(count) if loop.walk.latest else count)
             tokens = jnp.concatenate([tokens, jnp.argmax(logits[:, -1], axis=-1)[:, None]], axis=1)
         return np.asarray(tokens)
 
@@ -146,12 +173,92 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program()
         return np.asarray(generate(model, params, prompts, 4, key=jax.random.key(0),
                                    sampling=Sampling(temperature=0), loop_passes=count).tokens)
 
-    np.testing.assert_array_equal(drawn(3), walk(3))
+    np.testing.assert_array_equal(drawn(whole), walk(whole))
     with steady_state(allow=("host_to_device", "device_to_host")):
-        later = [drawn(count) for count in (1, 2, [1, 3])]
-    for count, tokens in zip((1, 2), later[:2], strict=True):
-        np.testing.assert_array_equal(tokens, walk(count))
-    np.testing.assert_array_equal(later[-1], np.stack([walk(1)[0], walk(3)[1]]))
+        later = [drawn(list(count) if isinstance(count, tuple) else count) for count in counts]
+    for count, tokens in zip(counts, later, strict=True):
+        expected = (np.stack([walk(own)[row] for row, own in enumerate(count)]) if isinstance(count, tuple)
+                    else walk(count))
+        np.testing.assert_array_equal(tokens, expected, err_msg=f"loop_passes={count}")
+
+
+def _cached_walk(model, params, prompts, count: int, steps: int = 4) -> np.ndarray:
+    """`prompts` and `model`'s greedy continuation of `steps` tokens through its decode cache, every call at a
+    count of its loop's passes it knows as it traces (`run_loop`'s int `passes`, a draft's)."""
+    cache, fed, tokens = allocated_cache(model, params, prompts.shape[0]), prompts, prompts
+    for _ in range(steps):
+        logits, held = model.apply({**params, "cache": cache}, fed, decode=True, mutable=["cache"],
+                                   loop_passes=count)
+        cache, fed = held["cache"], jnp.argmax(logits[:, -1], axis=-1)[:, None].astype(jnp.int32)
+        tokens = jnp.concatenate([tokens, fed], axis=1)
+    return np.asarray(tokens)
+
+
+def test_a_looped_decoders_cached_call_at_a_traced_count_exits_as_at_the_count_it_knows():
+    """A looped decoder whose every pass exits (`Loop(exits=True)`, the coda run on each pass's state over
+    that pass's own coda cache) called through its cache at a traced count of its passes
+    (`loop_window.counted_passes`) exits each pass its count reaches as the call at that count known as it
+    traces does (`_Passes.unrolled`): the same tokens drawn, the same exit caches written, a prefill's and a
+    step's, each reached pass's exit sown, the step's drawing the tokens its static call's draw as it reads
+    the exits' caches the prefill wrote, and a pass past the count sown as not run (row 17291's review: a
+    traced count ran no exit, sowing none and writing no exit's cache)."""
+    from dew.nn.protocols import EXITS
+
+    loop = Loop(3, layers=(0, 2), step_norm=False, exits=True)
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                              loop=loop)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    empty = allocated_cache(model, params, prompts.shape[0])
+
+    def called(count):
+        # A prefill, then a step: each call's drawn tokens, its exits' (each sown exit's states through the
+        # head) and whether each ran; and the cache entries the calls wrote.
+        cache, calls = empty, []
+        for fed in (prompts, prompts[:, -1:]):
+            logits, held = model.apply({**params, "cache": cache}, fed, decode=True, mutable=["cache", EXITS],
+                                       loop_passes=count)
+            cache, exits = held["cache"], held[EXITS]
+            heads = [np.argmax(model.apply(params, state, method="logits_from_hidden"), axis=-1)
+                     for state in exits["states"]]
+            calls.append((np.argmax(logits, axis=-1), heads, [bool(ran) for ran in exits.get("ran", ())]))
+        written = jax.tree.map(lambda leaf, before: bool(np.any(np.asarray(leaf) != np.asarray(before))),
+                               cache, empty)
+        return written, calls
+
+    for count in range(1, loop.steps + 1):
+        (written, known), (traced_written, traced) = called(count), called(jnp.int32(count))
+        assert traced_written == written, count
+        for (tokens, heads, _), (traced_tokens, traced_heads, ran) in zip(known, traced, strict=True):
+            np.testing.assert_array_equal(traced_tokens, tokens)
+            assert ran == [step < count for step in range(1, loop.steps)], (count, ran)
+            assert len(heads) == count - 1 and len(traced_heads) == loop.steps - 1, (count, len(traced_heads))
+            for drawn, expected in zip(traced_heads, heads, strict=False):
+                np.testing.assert_array_equal(drawn, expected)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_looped_decoder_on_a_mesh_draws_each_prompt_at_its_count_over_its_padded_rows():
+    """A looped decoder generating three prompts each at its own count of its passes (`generate`'s
+    `loop_passes`) on a mesh of two devices, which pads the request's rows to four (`RowPlan`), draws each
+    prompt as it does off the mesh: the counts checked against the prompts, then padded and placed as they
+    are (row 17291's review: the counts were laid out against the padded rows, which three do not fill)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.sampling import Sampling, generate
+
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                              loop=Loop(3, layers=(0, 2), step_norm=False))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
+
+    def drawn(params) -> np.ndarray:
+        return np.asarray(generate(model, params, prompts, 4, key=jax.random.key(0),
+                                   sampling=Sampling(temperature=0), loop_passes=[1, 2, 3]).tokens)
+
+    np.testing.assert_array_equal(drawn(jax.device_put(params, NamedSharding(mesh, PartitionSpec()))),
+                                  drawn(params))
 
 
 @pytest.mark.parametrize("cache", ["dense", "paged"])

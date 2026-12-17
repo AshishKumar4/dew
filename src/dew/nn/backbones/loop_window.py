@@ -12,8 +12,8 @@ the coda, the norm and the gate: the held passes' entering states are kept, and 
 held scan under one scan of their own, outside it. Each scan's sows are stitched into one row a later pass,
 in pass order, as one scan of every pass sows them (`_published`).
 
-A cached call's traced count runs each later pass it may reach under a switch on it (`counted_passes`), a
-row's or a token's own count holding its tokens out of the passes past it.
+A cached call's traced count, and a sampled walk's, runs each later pass it may reach under a switch on it
+(`counted_passes`), a row's own count holding its tokens out of the passes past it.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 
 from dew import _cache
@@ -31,7 +32,18 @@ from dew.layout import coordinates as build_coordinates
 
 from ..dropout import adapter_dropout
 from ..inputs import AttentionMetadata
-from ..pass_rules import exit_buffers, exits_filled, gradient_taps, taps_read, taps_relayed, taps_stopped
+from ..kv_cache import AdmittedRows
+from ..pass_rules import (
+    bank_point,
+    exit_buffers,
+    exits_filled,
+    gradient_taps,
+    taps_read,
+    taps_relayed,
+    taps_stopped,
+    walked_moved,
+    walked_point,
+)
 from ..protocols import fixed_remat
 from ..sharding import explicit_placement
 from .loop_stopping import sown_switch
@@ -48,36 +60,110 @@ def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
     return jnp.where(step >= passes, 0, jnp.where(step < passes - backprop_steps, 1, 2)).astype(jnp.int32)
 
 
-def counted_passes(looped, x, bank, passes):
-    """Every later pass of `looped` (`looping._Passes`) a cached call's traced count `passes` may reach, one
-    for every row, a row's own `[B]` (`DecoderState.passes`) or a token's own `[B, S]` (a serving step's
-    one row of its slots' tokens and prompts, `serving_kernel._mixed_step`), each traced alone over its own
-    collections and run where a count reaches it, skipped past every count (`sown_switch`): the state, bank
-    and publications of the last pass each count reaches, every entry of a pass it does not as it stands, a
-    token past its own count taking no part in the pass; one program for every count (a cache its passes
-    share refused, `looping.count_refusal`)."""
+def counted_passes(looped, x, bank, passes, walk=None):
+    """Every later pass of `looped` (`looping._Passes`) a traced count `passes` may reach, one for every row
+    or a row's own `[B]` (`DecoderState.passes`; a cache row's under a serving step's mixed call, each token
+    at its row's: `_token_counts`), each traced alone over its own collections and run where a count reaches
+    it, skipped past every count (`sown_switch`): the exit of the pass before it first where every pass
+    exits (`exits_before`, as `_Passes.unrolled` runs it, from the state and publications the pass before
+    left, sown after the switch beside whether each token's count reached it), then the pass, entering a
+    cache its passes share as the first pass found it (`SharedPassView`, an operand of the switch); a token
+    past its count taking no part in either. The state, bank and publications of the last pass each count
+    reaches, every entry of a pass it does not as it stands, and of a shared cache each row's last pass's
+    (`_Passes.kept_rows`): one program for every count.
+
+    A sampled loop's walk (`walk`, `(first, plan, rows, reads)` of `_Passes.sampled`, `bank` its `(latest,
+    slope)`) runs the whole plan so, each evaluation at its own time reading its point of the walk and
+    moving it (`walked_point`, `walked_moved`), the walk carried through the switch; its coda reads an
+    integration's endpoint where a count's prefix of the plan integrates (`_Passes.integrated`), else the
+    last evaluation's own state."""
+    model, shared = looped.model, looped.shared
     own = jnp.ndim(passes) > 0
+    counts = _token_counts(looped.inputs, passes, x.shape[1]) if own else passes
+    kept = looped.block_cache(model) if shared is not None and own and looped.decode else None
+    entering = None if shared is None else shared.entering
 
     def skip(module, carry):
-        return carry
-    carry = (x, bank, looped.left)
+        return carry, None
+    carry = ((x, bank, looped.left), entering)
     for step in range(1, looped.loop.steps):
-        def run(module, carry, step=step):
-            reached = step < passes if own else None
-            given = None if reached is None else (_tokens_held(looped.inputs, reached, carry[0].shape[:2]),
-                                                  looped.prelude, looped.injected)
-            (x, bank), _, left = looped.stepped(module, carry[:2], step=step, view=looped.own_view(step),
-                                                operands=given, exits=False)
-            return (x, bank, left) if reached is None else _rows_kept(reached, (x, bank, left), carry)
-        carry = sown_switch(counted_branch(step, jnp.max(passes), None), (skip, run), looped.model, carry)
-    x, bank, looped.left = carry
-    return x, bank
+        reached = step < counts if own else None
+
+        def run(module, carry, step=step, reached=reached):
+            (held, entering), exited, normed = carry, None, None
+            x, bank, left = held
+            inputs = looped.inputs if reached is None else _tokens_held(looped.inputs, reached, x.shape[:2])
+            given = (inputs, looped.prelude, looped.injected)
+            if looped.exits_before(step):
+                _, output, gated = looped.exit_of(module, x, step - 1, stop=False, operands=given, left=left)
+                exited = (output, gated)
+                normed = output if looped.span[1] == module.num_layers and module.normed_output else None
+            point, theta = bank, None
+            if walk is not None:
+                first, plan, _, reads = walk
+                point = walked_point(_walk_row(walk, step), first, *bank)
+                theta = reads.row_weights(index=step - 1, tau=plan[step - 1].tau)
+            view = (looped.own_view(step) if entering is None
+                    else dataclasses.replace(shared, entering=entering))
+            (x, offsets), _, left = looped.stepped(module, (x, point), theta, step=step, view=view,
+                                                   normed=normed, operands=given, exits=False)
+            moved = offsets if walk is None else walked_moved(_walk_row(walk, step), walk[0], *bank, offsets)
+            if reached is not None:
+                (x, left), moved = (_rows_kept(reached, (x, left), (held[0], held[2])),
+                                    _rows_kept(reached, moved, held[1], axis=0 if walk is None else 1))
+            return ((x, moved, left), entering), exited
+
+        carry, exited = sown_switch(counted_branch(step, jnp.max(passes), None), (skip, run), model, carry)
+        if exited is not None:
+            looped.sown(model, *exited, ran=step < counts)
+        if kept is not None:
+            kept = looped.kept_rows(kept, looped.block_cache(model), passes <= step)
+        if walk is not None and looped.mid is not None:
+            # A shortcut query's midpoint, the walk where it stands at its step (`_Passes.remember`).
+            take = step == looped.mid_step
+            looped.mid = jax.tree.map(lambda new, old, take=take: jnp.where(take, new, old),
+                                      jax.lax.stop_gradient(carry[0][1][0]), looped.mid)
+    (x, bank, looped.left), _ = carry
+    for name, entries in (kept or {}).items():
+        model.put_variable('cache', name, entries)
+    if walk is None:
+        return x, bank
+    latest, _ = bank
+    moved, _ = looped.integrated(model, x, latest, walk[1])
+    return _rows_kept(_integrating(walk[1], counts), moved, x), latest
+
+
+def _token_counts(inputs: Mapping, passes: jax.Array, tokens: int) -> jax.Array:
+    """Each of a cached call's `tokens`' count of passes from a count given per row (`counted_passes`): a
+    call row's own `[B]`; under a serving step's mixed call (`dew.nn.inputs.Admitted`: its one row of every
+    cache row's token, then the admitted pieces), a cache row's `[rows]`, each token at its row's `[1,
+    tokens]`, a piece's at its slot's (`dew.nn.kv_cache.AdmittedRows`; a padding piece's, the last row's)."""
+    metadata = inputs.get("attention_metadata")
+    admitted = None if metadata is None else metadata.admitted
+    if admitted is None:
+        return passes
+    layout = AdmittedRows.of(admitted, passes.shape[0], tokens)
+    pieces = passes[jnp.minimum(admitted.slots, passes.shape[0] - 1)]
+    return layout.joined(passes[:, None], jnp.broadcast_to(pieces[:, None], (layout.pieces, layout.width)))
+
+
+def _walk_row(walk, step: int):
+    """Evaluation `step`'s row of a walk's plan (`counted_passes`'s `walk`, its `Steps`)."""
+    return jax.tree.map(lambda column: column[step - 1], walk[2])
+
+
+def _integrating(plan, counts) -> jax.Array:
+    """Whether a walk of each count's prefix of `plan` (`counts`, its first pass among them) moves an
+    integration's state, the coda reading its endpoint (`looping._integrates`): a count past an evaluation
+    that moves no estimate."""
+    moved = np.cumsum([evaluation.moves != "estimate" for evaluation in plan]) > 0
+    return jnp.asarray(np.concatenate([[False], moved]))[jnp.clip(counts, 1, len(plan) + 1) - 1]
 
 
 def _tokens_held(inputs: Mapping, reached: jax.Array, tokens: tuple[int, int]) -> dict:
     """A pass's call's `inputs` with each token whose count does not reach the pass (`reached`, `[B]` a row's
-    or `[B, S]` a token's) held out of it, invalid among its `tokens` `[B, S]` in the attention's metadata:
-    the pass writes none of its cache entries."""
+    or `[1, T]` a mixed call's tokens') held out of it, invalid among its `tokens` `[B, S]` in the attention's
+    metadata: the pass writes none of its cache entries."""
     metadata = inputs.get("attention_metadata") or AttentionMetadata()
     held = metadata.coordinates
     valid = jnp.ones(tokens, bool) if held is None or held.valid is None else held.valid
@@ -87,14 +173,16 @@ def _tokens_held(inputs: Mapping, reached: jax.Array, tokens: tuple[int, int]) -
     return {**inputs, "attention_metadata": dataclasses.replace(metadata, coordinates=coordinates)}
 
 
-def _rows_kept(reached: jax.Array, ran, before):
-    """`ran` where a count reaches the pass (`reached`, `[B]` a row's or `[B, S]` a token's), `before`
-    elsewhere, each leaf over its leading axes as they hold its rows (and tokens); a leaf held otherwise
-    `ran`, which a held token wrote nothing of (`_tokens_held`)."""
+def _rows_kept(reached: jax.Array, ran, before, axis: int = 0):
+    """`ran` where a count reaches the pass (`reached`, `[B]` a row's or `[1, T]` a mixed call's tokens'),
+    `before` elsewhere, each leaf over its axes from `axis` as they hold its rows (and tokens; a walk's
+    bank's after its blocks or lanes, `MemoryBank`); a leaf held otherwise `ran`, which a held token wrote
+    nothing of (`_tokens_held`)."""
     def kept(new, old):
-        if new.shape[:reached.ndim] != reached.shape:
+        if new.shape[axis:axis + reached.ndim] != reached.shape:
             return new
-        return jnp.where(reached.reshape(*reached.shape, *(1,) * (new.ndim - reached.ndim)), new, old)
+        laid = reached.reshape(*(1,) * axis, *reached.shape, *(1,) * (new.ndim - axis - reached.ndim))
+        return jnp.where(laid, new, old)
     return jax.tree.map(kept, ran, before)
 
 
