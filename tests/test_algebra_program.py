@@ -784,12 +784,14 @@ print(json.dumps({"before": before, "after": computed()}))
 def written_price(region: terms.Region, schedule) -> cost.Seconds:
     """`region`'s price as written under `schedule`: native Rust greedy extraction, no rule run."""
     builder = TypedJobBuilder()
-    engine.emit_bundle(builder, region)
+    _, resolved = engine.emit_bundle(builder, region)
     nodes, seeds, root_bindings = builder.build()
     leaves, params = cost.region_payload(region, schedule.facts)
+    literals_contract, expected_roots = cost.region_contract(region, roots=resolved)
     raw = _rime.native_algebra_saturate_and_extract(
         nodes, seeds, root_bindings, region.equations, region.depth, [],
         schedule.facts, cost.schedule_name(schedule), leaves, params,
+        literals=literals_contract, expected_roots=expected_roots,
     )
     _, _, total_work, _, total_extra = extract.resolve_native_outcome(raw)
     return cost.Seconds(total_work, schedule, total_extra)

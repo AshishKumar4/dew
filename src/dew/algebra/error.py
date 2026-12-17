@@ -164,7 +164,9 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
             continue
         seen.add(key)
         valued = _valued(region, closed.consts, dict(zip(map(terms.key, roots), chosen, strict=True)), tree)
-        candidates.append(_reprinted(name, _priced(region, chosen, facts), valued, operands, tree))
+        candidates.append(
+            _reprinted(name, _priced(region, chosen, facts, expected_roots=expected_roots), valued, operands, tree)
+        )
     for name, law in laws:
         # A law's form priced as its own program, each of its values once.
         stated = terms.region(jax.make_jaxpr(law)(*operands))
@@ -344,10 +346,18 @@ def _lowered(found: Sequence[jax.lax.DotAlgorithmPreset],
     return {preset: named[preset] for preset in found if preset in named}
 
 
-def _priced(region: terms.Region, chosen: list[terms.Term], target) -> float:
+def _priced(
+    region: terms.Region,
+    chosen: list[terms.Term],
+    target,
+    *,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+) -> float:
     """The price of `chosen` together on `target`, each shared value once: extracted from an unsaturated
     graph of `region`'s facts holding them, where no rule has made another form of theirs."""
-    return engine.price_fused_unsaturated(region, target, roots=chosen).value
+    return engine.price_fused_unsaturated(
+        region, target, roots=chosen, expected_roots=expected_roots
+    ).value
 
 
 def _valued(region: terms.Region, consts, chosen: dict[Hashable, terms.Term], tree) -> Callable:

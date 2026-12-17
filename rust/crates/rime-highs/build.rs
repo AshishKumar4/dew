@@ -250,11 +250,41 @@ int rime_highs_abi_check(void) {
         .compile("rime_highs_abi_check");
 }
 
+fn invalidate_stale_cmake_build(target: &str, out_dir: &Path) {
+    let target_us = target.replace('-', "_");
+    let env_keys = [
+        "CMAKE_TOOLCHAIN_FILE".to_owned(),
+        format!("CMAKE_TOOLCHAIN_FILE_{target}"),
+        format!("CMAKE_TOOLCHAIN_FILE_{target_us}"),
+        "CC".to_owned(),
+        "CXX".to_owned(),
+        format!("CC_{target_us}"),
+        format!("CXX_{target_us}"),
+    ];
+    let mut stamp = String::new();
+    for key in &env_keys {
+        println!("cargo:rerun-if-env-changed={key}");
+        let val = env::var(key).unwrap_or_default();
+        stamp.push_str(key);
+        stamp.push('=');
+        stamp.push_str(&val);
+        stamp.push('\n');
+    }
+    let stamp_path = out_dir.join("rime_highs_toolchain.stamp");
+    let prev = fs::read_to_string(&stamp_path).unwrap_or_default();
+    if prev != stamp {
+        let _ = fs::remove_dir_all(out_dir.join("build"));
+        let _ = fs::write(&stamp_path, stamp);
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
 
     let target = env::var("TARGET").expect("TARGET set");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
+    invalidate_stale_cmake_build(&target, &out_dir);
     let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
         .unwrap_or_default()
         .split(',')

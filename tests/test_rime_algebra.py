@@ -42,13 +42,13 @@ from dew.algebra import (
     extract,
     linear_scan,
     program,
+    records,
     rules,
     setting,
     stored,
     terms,
 )
 from dew.nn import activations
-from dew.nn.kernels.templates import report
 
 
 def test_algebra_runs_end_to_end_without_python_egglog():
@@ -64,9 +64,9 @@ def test_algebra_runs_end_to_end_without_python_egglog():
             jnp.asarray(rng.standard_normal((16, 64)) * 0.25, jnp.float32) for _ in range(3)
         )
 
-    with report.refusals():
+    with records.scope():
         jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct((16, 64), jnp.float32) for _ in range(3)))
-        assert any(made.spliced and made.after < made.before for made in report.rewrites())
+        assert any(made.spliced and made.after < made.before for made in records.rewrites())
 
     assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime native e-graph end-to-end", seeds=8)
     assert "egglog" not in sys.modules
@@ -600,7 +600,12 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
             session.check_rel(255, [leaf_id])
         target = setting.target("sm90")
         with pytest.raises(ValueError):
-            session.extract_priced(target, "fused", {}, [], root_name="missing_root")
+            session.lookup_i64(255, [leaf_id])
+        with pytest.raises(ValueError):
+            _rime.native_algebra_price_traced_region(
+                qn, qs, qr, target, "fused", {0: {"shape": [4], "dtype": "float32"}}, [],
+                root_name="missing_root",
+            )
 
 
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
@@ -1003,7 +1008,7 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
         target, "fused", ["default"], True, None, cn, cs, cr, 4,
     )
     assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
-    assert ch_res["critical_work"].flops > 0.0
+    assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
 
     # 5. Unified lossless dtype containment matches Rust `DtypeInfo::lossless_in` (incl. FP8/FP6/complex).
     assert dtype_lossless_in(jnp.bfloat16, jnp.float32) is True

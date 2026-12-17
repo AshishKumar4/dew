@@ -340,16 +340,21 @@ def price_fused_unsaturated(
     region: terms.Region,
     target: targets.GpuTarget,
     roots: Sequence[terms.Term] | None = None,
+    *,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
 ) -> cost.Seconds:
     """Prices `region` (or `roots`) on `target` under the fused schedule without running rewrite rules."""
     builder = TypedJobBuilder()
     _, resolved = emit_bundle(builder, region, roots=roots, root_name="main", include_summed=True)
     nodes, seeds, root_bindings = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, target)
-    literals_contract, expected_roots = cost.region_contract(region, roots=resolved)
+    literals_contract, inferred_roots = cost.region_contract(
+        region, roots=None if expected_roots is not None else resolved
+    )
     return price_traced_fused_native(
         nodes, seeds, root_bindings, target, leaves_payload, params_payload,
-        literals=literals_contract, expected_roots=expected_roots,
+        literals=literals_contract,
+        expected_roots=expected_roots if expected_roots is not None else inferred_roots,
     )
 
 
