@@ -1156,42 +1156,30 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_block_diffusion_step_clipped_by_qk_clip_trains_alike_on_an_explicit_sequence_mesh():
-    """A block-diffusion objective's first training step (`BlockDiffusionObjective`: its encoder reading its
-    prompt and canvases under a pairwise mask, `DiffusionGemma.encode`'s `attention_pairwise_mask`), clipped
-    by QK-Clip (`scale_by_qk_clip`, its maxima probed under that mask, `max_attention_logits`), on two
-    devices whose sequence axis of two is Explicit: the variables it trains those the same devices' Auto mesh
-    trains within fp32 roundings, the mask hiding the canvases ahead from the probe as from the attention,
-    where the probe's logits on the queries' shards met the mask on the keys' and the step refused to
-    trace."""
-    import optax
+def test_a_qk_maxima_probe_under_a_key_split_mask_reads_alike_on_an_explicit_sequence_mesh():
+    """The QK-Clip probe (`max_attention_logits`) of queries split over an Explicit sequence axis of two,
+    their keys split alike and a pairwise mask `[B, 1, Q, K]` split on its keys (as a call's visibility keeps
+    its mask's placement), the mask hiding each row's largest logit: its maxima those of the same operands
+    on one device, the hidden logit excluded, where its logits on the queries' shards met the mask on the
+    keys' and the probe refused to trace (`whole_beside`)."""
+    from jax.sharding import NamedSharding, PartitionSpec
 
-    from dew.data.dataset import Loader
     from dew.mesh import MESH_AXES
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.diffusion_gemma import DiffusionGemma
-    from dew.objectives.diffusion.block import BlockDiffusionObjective
-    from dew.optim import scale_by_qk_clip
-    from dew.training import MeshSpec, Trainer
+    from dew.nn.attention_masks import max_attention_logits
+    from dew.training import MeshSpec
 
-    canvas, prompt, canvases = 4, 8, 2
-    rows = 2 * jax.device_count()
-    # A row's prompt and its canvases, as the objective reads a text field.
-    text = jnp.asarray(np.random.default_rng(17460).integers(0, 256, (rows, prompt + canvases * canvas)),
-                       jnp.int32)
-    optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0))
-
-    def trained(mesh: MeshSpec) -> list[np.ndarray]:
-        # A clip bounds the logits of queries and keys no norm divides its scale back out of.
-        text_model = CausalTransformer(vocab_size=260, emb_features=16, num_layers=1, num_heads=2,
-                                       mlp_features=32, max_seq_len=32, layer_scalar="frozen", qk_norm=False)
-        objective = BlockDiffusionObjective(DiffusionGemma(text=text_model, canvas_length=canvas),
-                                            prompt_length=prompt, num_canvases=canvases, canvas_size=canvas)
-        trainer = Trainer(objective, optimizer, key=jax.random.key(0), mesh=mesh)
-        state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
-                                   batch=rows), steps=1)
-        return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
-
-    explicit, auto = trained(MeshSpec(sequence=2, explicit=MESH_AXES)), trained(MeshSpec(sequence=2))
-    for each, other in zip(explicit, auto, strict=True):
-        assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
+    rng = np.random.default_rng(17460)
+    query, key = (jnp.asarray(rng.standard_normal((2, 8, 2, 4)), jnp.float32) for _ in range(2))
+    logits = jnp.einsum("bqhd,bkhd->bhqk", query, key)
+    # Each row's largest logit hidden, so its maxima tell a mask read in place from one dropped.
+    largest = logits.max(axis=(1, 2, 3), keepdims=True)
+    mask = ~(logits == largest).any(axis=1, keepdims=True)
+    alone = jax.jit(lambda q, k, m: max_attention_logits(q, k, mask=m))(query, key, mask)
+    assert not np.array_equal(np.asarray(alone), np.asarray(jax.jit(max_attention_logits)(query, key)))
+    mesh = MeshSpec(sequence=2, explicit=MESH_AXES).build(jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        rows = NamedSharding(mesh, PartitionSpec(None, "sequence", None, None))
+        keyed = NamedSharding(mesh, PartitionSpec(None, None, None, "sequence"))
+        placed = jax.jit(lambda q, k, m: max_attention_logits(q, k, mask=m))(
+            jax.device_put(query, rows), jax.device_put(key, rows), jax.device_put(mask, keyed))
+    np.testing.assert_array_equal(np.asarray(placed), np.asarray(alone))
