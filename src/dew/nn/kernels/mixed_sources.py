@@ -20,7 +20,7 @@ share at a time (`_tiles`)."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -552,8 +552,8 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, bars, sh
                                              _tables(read, queries, bias, tile), body, walk_of(tile, dtypes),
                                              width=read.width, name=f"mixed_{read.kind}_reverse",
                                              interpret=read.interpret)
-        for j, bar in enumerate(made):
-            found.setdefault(tile.sources.start + j, []).append(bar)
+        for j, cotangent in enumerate(made):
+            found.setdefault(tile.sources.start + j, []).append(cotangent)
         if tile.sources.start == 0:
             queries_bar.append((tile.rows, []))
         queries_bar[-1][1].append(jnp.sum(partials[0], axis=0))
