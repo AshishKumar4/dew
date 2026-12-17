@@ -879,8 +879,7 @@ class KernelOp(tokamax.Op):
         compiled, not interpreted, where the launch takes `interpret`."""
         from dew.nn.kernels.templates import launch_names
 
-        dynamic, fill = programs.holes((ba.args, ba.kwargs),
-                                       lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
+        dynamic, fill = programs.holes((ba.args, ba.kwargs), traced_operand)
         walk = None if config is None else self.certified_walk(ba, config)
 
         def fn(*arrays):
@@ -1168,6 +1167,14 @@ class _StaticUse:
 
 
 _UNSET = object()
+
+
+def traced_operand(leaf) -> bool:
+    """Whether a launch's lowering takes `leaf` as one of its traced arrays (`KernelOp.lowering`, a lowering
+    worker's recipe): an array or its abstract value, but no host constant (a NumPy array: a call's stated
+    group sizes), whose values its launch reads as it traces (`row_tiles.whole_tiles`, its tables made on
+    the host) as the call's did."""
+    return hasattr(leaf, "shape") and hasattr(leaf, "dtype") and not isinstance(leaf, np.ndarray)
 
 
 def holdable(value: Hashable | jax.Array) -> bool:
