@@ -206,7 +206,11 @@ def _levels_above(query, key, value, g, weights, *, within):
         read = (jax.checkpoint(level_read) if recomputed_levels() else level_read)(
             memory, poisoned, before, emptied, prefix_spent, halves(weights[..., level])[:, :, :, 1], facts,
             halves(queries)[:, :, :, 1][:, :, :, :, None], local, local_spent, reset, nan_keyed, inf_keyed)
-        out = out + jnp.stack([jnp.zeros_like(read), read], axis=3).reshape(out.shape)
+        # Added into the right halves alone, in place: stacked beside zeros, every level's whole fp32 reads
+        # (a right half's and a left half's of zeros) crossed memory before one sum read them all.
+        halved = halves(out)
+        out = jax.lax.dynamic_update_slice_in_dim(halved, (halved[:, :, :, 1] + read)[:, :, :, None], 1,
+                                                  axis=3).reshape(out.shape)
         memory, poisoned = _joined(memory, poisoned, whole[:, :, 1::2, :, None, None])
         # A span's vanished token dominates a NaN gate in it: summed alone, `NaN + -inf` was NaN, the reset
         # lost and the NaN read past it.

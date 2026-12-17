@@ -161,26 +161,29 @@ def _arms(name: str, regime: str, product: str, forms: str) -> tuple:
     return mosaic, reference, exact, portable
 
 
-def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, product, forms):
+def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, product, forms, *,
+                                                                   shape: dict | None = None,
+                                                                   seeds: int | None = None):
     """Each form's 16-bit forward through the template, or its forward and gradient, under `forms`
     (`forms_of`), finite and on par with its reference arm's from float64 over every declared seed (check 1,
     which refuses any non-finite leaf on every draw using the prepared executables); a form or gradient it
-    refuses is checked refused and skipped."""
+    refuses is checked refused and skipped. Its draws' rows and tokens `shape`'s and its seeds `seeds` where
+    given (an interpreted site's smaller draws, `stressed`), else the draw's, the regime's and the form's."""
     hooks = SITES[name]
     # A form's draws under a regime its tokens and widths at every seed (`stressed`: a regime's tokens its
     # own, `LONG` or the draw's), so a prepare learns their shapes from the first seed's (`ShapedAlike`).
     if product == 'forward':
-        seeds = SEEDS[name, regime, forms]
+        seeds = seeds or SEEDS[name, regime, forms]
 
         @ShapedAlike
         def draws(seed):
-            return (bf16(stressed(hooks, regime, seed)[0], hooks),)
+            return (bf16(stressed(hooks, regime, seed, shape=shape)[0], hooks),)
     else:
-        seeds = GRADIENT_SEEDS[name, regime]
+        seeds = seeds or GRADIENT_SEEDS[name, regime]
 
         @ShapedAlike
         def draws(seed):
-            operands, (out, final) = cotangents(hooks, regime, seed)
+            operands, (out, final) = cotangents(hooks, regime, seed, shape=shape)
             return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
 
     import tier_wire
@@ -201,6 +204,7 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         # 12254).
         label = f'the template, {name} under {regime}, its {product}'
         label = label if forms is None else f'{label} ({forms} forms)'
+        label = label if shape is None else f"{label} at {', '.join(f'{v} {k}' for k, v in shape.items())}"
         # Check 1 (`assert_as_exact` and `the_template_is_as_exact_as_fla`) refuses any non-finite leaf on
         # every draw using the prepared executables; a duplicate `assert_finite` pre-pass outside check 1
         # compiled unprepared on held GPUs, minutes on an A100 and an H100. The distance against the portable
@@ -377,16 +381,25 @@ def test_kimis_faint_cross_terms_are_as_exact_as_fla_interpreted():
                                     'the template, Kimi delta attention under faint cross terms')
 
 
+CANCELLING = {'rows': 1, 'length': 38}
+"""The interpreted rated scan's accurate gradient's draws: a row of two chunks and a ragged one, its value
+heads the rated gradient's (`RATED_HEADS`: the rate, a head's leaf, binds its sizing). At the suite's two
+rows of 70 tokens a draw took 14 CPU-s interpreted, 128 seeds a site; here its paired sizing resolved at 32
+(one row of 70 tokens took 256, of 22 tokens 128), and with the scores' gradient rounded to bf16 (row 16686)
+a query row lay at 0.51 of its size against the reference's 3.0e-3."""
+
+
 @COMPILES_ON_CPU
-@pytest.mark.check1_shards(seeds=128, per_task=16)
+@pytest.mark.check1_shards(seeds=64, per_task=64)
 def test_the_rated_scans_accurate_gradient_holds_its_cancelling_queries_interpreted():
     """The rated scan's 16-bit gradient through the template under the accurate forms and aligned keys,
-    interpreted off a GPU, held as its native cell holds it (check 1 against the recurrence a token at a time
-    in fp32, `the_template_stays_finite_and_on_par_where_chunked_forms_break`): its scores' gradient passed to
-    the query/key launch rounded to bf16, a query row whose terms cancel lay at 0.94 of its size on an H100
-    and 0.73 interpreted, against the reference's 3.3e-3 (row 16686)."""
+    interpreted off a GPU at its own draws (`CANCELLING`), held as its native cell holds it (check 1 against
+    the recurrence a token at a time in fp32, `the_template_stays_finite_and_on_par_where_chunked_forms_
+    break`): its scores' gradient passed to the query/key launch rounded to bf16, a query row whose terms
+    cancel lay at 0.94 of its size on an H100 and 0.73 interpreted, against the reference's 3.3e-3 (row
+    16686)."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break('rated', 'aligned keys', 'gradient',
-                                                                   'accurate')
+                                                                   'accurate', shape=CANCELLING, seeds=64)
 
 
 @COMPILES_ON_CPU

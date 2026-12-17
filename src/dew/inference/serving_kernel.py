@@ -23,8 +23,9 @@ from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
-from dew.batch import Variables, coordinates, real_slots
+from dew.batch import Variables
 from dew.inference.tasks import cache_sized
+from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE

@@ -4,9 +4,9 @@ import Rime.Algebra.Sort
 /-!
 # The typing pass accepts exactly the DAGs JAX types
 
-`check_layout_spec`: the layout check accepts exactly the well laid out DAGs. `type_term_dag_spec`:
-the typing pass returns every node's type when the DAG is `TermTyped` (and then those types are
-the typing), and rejects it otherwise.
+`check_layout_spec`: the layout check accepts exactly the well laid out DAGs. `type_nodes_spec`:
+the typing pass returns every node's type when JAX's rules type the DAG and its root (and then
+those types are the typing), and rejects it otherwise; `Rime.Algebra.Phase` adds the phases.
 -/
 
 open Aeneas Aeneas.Std Result rime_algebra
@@ -574,9 +574,9 @@ def passRun (dag : CheckedDag)
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       (alloc.vec.Vec NodeType) (core.convert.FromSame Rejected) residual
 
-theorem type_term_dag_eq (dag : CheckedDag) (c : TermContract) :
-    type_term_dag dag c = passRun dag (term_node dag c) (root_ok c) := by
-  unfold type_term_dag passRun
+theorem type_nodes_eq (dag : CheckedDag) (c : TermContract) :
+    type_nodes dag c = passRun dag (term_node dag c) (root_ok c) := by
+  unfold type_nodes passRun
   rfl
 
 theorem sort_dag_eq (dag : CheckedDag) (lang : Language) :
@@ -756,11 +756,13 @@ theorem pass_run_spec (dag : CheckedDag) (rule : List Ty → CheckedOp → List 
 
 /-- The typing pass returns every node's type when the DAG is typed by JAX's rules (layout, every
 node, roots), and accepts every DAG that is. -/
-theorem type_term_dag_spec (dag : CheckedDag) (c : TermContract) :
-    type_term_dag dag c ⦃ r =>
-      (∀ ts, r = .Ok ts → TermTyped dag c (ts.val.map ty)) ∧
-      ((∃ tys, TermTyped dag c tys) → ∃ ts, r = .Ok ts) ⦄ := by
-  rw [type_term_dag_eq]
+theorem type_nodes_spec (dag : CheckedDag) (c : TermContract) :
+    type_nodes dag c ⦃ r =>
+      (∀ ts, r = .Ok ts → Passes dag (termRule c (dag.str_indptr.length - 1)) (ts.val.map ty) ∧
+        ∃ t, (ts.val.map ty)[dag.root.val]? = some t ∧ RootOk c t) ∧
+      ((∃ tys, Passes dag (termRule c (dag.str_indptr.length - 1)) tys ∧
+        ∃ t, tys[dag.root.val]? = some t ∧ RootOk c t) → ∃ ts, r = .Ok ts) ⦄ := by
+  rw [type_nodes_eq]
   apply WP.spec_mono (pass_run_spec dag _ (RootOk c) _ _
     (fun hs s op ch h => term_node_spec dag c s op ch h hs) (root_ok_spec c))
   exact fun r ⟨h1, h2⟩ => ⟨h1, fun ⟨tys, hp, t, ht, hrt⟩ => h2 tys hp t ht hrt⟩

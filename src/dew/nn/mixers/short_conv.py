@@ -41,7 +41,7 @@ class GatedShortConv(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`): a convolution reads the K-1 tokens before each token of its document, then of its
+    (`dew.layout.Forks`): a convolution reads the K-1 tokens before each token of its document, then of its
     chain of ancestors (`dew.nn.linear.forked_conv`)."""
 
     emb_features: int

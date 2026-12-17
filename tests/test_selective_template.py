@@ -35,7 +35,7 @@ from selective_support import mamba_selective_side, selective_draw, selective_xl
 from test_recurrence_chunk import ROUTES, against_the_portable_math, on_route
 from upstream_support import upstream_arm
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, recurrence_algebra, recurrence_selective, targets
 from dew.nn.kernels.chunked_launch import Forked

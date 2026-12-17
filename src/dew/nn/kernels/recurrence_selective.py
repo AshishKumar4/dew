@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
-from dew.batch import document_firsts
+from dew.layout import document_firsts
 from dew.nn.precision import at_least_fp32, exact_products
 from dew.nn.sharding import grouped_heads, manual_map, shard_shapes
 

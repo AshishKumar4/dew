@@ -523,21 +523,103 @@ impl PricingFailure {
     }
 }
 
+/// A candidate's latency chains, priced once per evaluation: on a walk whose node chains bound
+/// their merge (a fast walk), each node's own chain seconds; on any other walk, the chosen nodes'
+/// chains merged in parallel, node by node in ascending id, and priced on the target, a merge that
+/// fails recorded and the candidate unpayable; off a walk, none.
+struct ChainPricer {
+    node_secs: Vec<f64>,
+    fast_walk: bool,
+    slow_target: Option<TargetSpec>,
+    merged: Vec<Chain>,
+    sorted: Vec<usize>,
+    failed: PricingFailure,
+}
+
+impl ChainPricer {
+    /// The pricer of `works` (each node's work and extra) on `target` under `prepared`, and
+    /// whether the schedule's costs are monotone and certifiable (so pruning is sound).
+    fn new<'w>(
+        target: &TargetSpec,
+        prepared: &PreparedSchedule,
+        works: impl IntoIterator<Item = (&'w Work, f64)>,
+    ) -> (Self, bool) {
+        let is_walk = prepared.schedule == PriceSchedule::Walk;
+        let mut node_secs = Vec::new();
+        let cert = assess_schedule_certifiability(
+            target,
+            prepared,
+            works,
+            is_walk.then_some(&mut node_secs),
+        );
+        let pricer = Self {
+            node_secs,
+            fast_walk: is_walk && cert.chains_fast_monotone,
+            slow_target: (is_walk && !cert.chains_fast_monotone).then(|| target.clone()),
+            merged: Vec::new(),
+            sorted: Vec::new(),
+            failed: PricingFailure::default(),
+        };
+        (pricer, cert.monotone_and_certifiable)
+    }
+
+    /// Node `nid`'s own chain seconds on a fast walk, else none.
+    fn node_secs(&self, nid: usize) -> f64 {
+        if self.fast_walk {
+            self.node_secs.get(nid).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The chosen nodes' chain seconds: `fast` (what their `node_secs` gave) unless the walk's
+    /// chains must be merged, `chains_of(nid)` node `nid`'s chains.
+    fn secs<'w>(
+        &mut self,
+        chosen: &[usize],
+        fast: f64,
+        chains_of: impl Fn(usize) -> Option<&'w [Chain]>,
+    ) -> f64 {
+        let Some(target) = &self.slow_target else {
+            return fast;
+        };
+        self.sorted.clear();
+        self.sorted.extend_from_slice(chosen);
+        self.sorted.sort_unstable();
+        self.sorted.dedup();
+        self.merged.clear();
+        for &nid in &self.sorted {
+            if let Some(chains) = chains_of(nid)
+                && !chains.is_empty()
+            {
+                match parallel_chains(&self.merged, chains) {
+                    Ok(chains) => self.merged = chains,
+                    Err(e) => {
+                        self.failed.record(e);
+                        return f64::INFINITY;
+                    }
+                }
+            }
+        }
+        eval_canonical_chains_secs(target, &mut self.merged)
+    }
+
+    /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
+    fn failure(&self) -> Result<(), FactsError> {
+        self.failed.checked()
+    }
+}
+
 /// Zero-allocation production B&B objective evaluator for `Region` e-graphs (`Fused`, `Walk`,
 /// and `Carry` schedules). Precomputes hardware rates and per-node chain latencies once and
 /// reuses caller-owned `ExactWorkAcc` scratch across every candidate evaluation.
 pub struct RegionRawWorkEvaluator<'a> {
     prepared: PreparedSchedule,
     node_works: &'a [(Work, bool, f64)],
-    node_chain_secs: Vec<f64>,
-    chains_fast_monotone: bool,
-    non_monotone_target: Option<TargetSpec>,
-    chains_scratch: Vec<Chain>,
-    sorted_nodes_scratch: Vec<usize>,
+    chains: ChainPricer,
     can_prune: bool,
     main_acc: ExactWorkAcc,
     seq_acc: ExactWorkAcc,
-    failed: PricingFailure,
 }
 
 impl<'a> RegionRawWorkEvaluator<'a> {
@@ -545,37 +627,24 @@ impl<'a> RegionRawWorkEvaluator<'a> {
     /// prices at +∞, its failure kept for `failure`.
     pub fn new(spec: &RegionPriceSpec, node_works: &'a [(Work, bool, f64)]) -> Self {
         let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
-        let is_walk = spec.schedule == PriceSchedule::Walk;
-        let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
-        let cert = assess_schedule_certifiability(
+        let (chains, can_prune) = ChainPricer::new(
             spec.target.spec(),
             &prepared,
             node_works.iter().map(|(w, _, ex)| (w, *ex)),
-            is_walk.then_some(&mut node_chain_secs),
         );
-        let non_monotone_target = if is_walk && !cert.chains_fast_monotone {
-            Some(spec.target.spec().clone())
-        } else {
-            None
-        };
         Self {
             prepared,
             node_works,
-            node_chain_secs,
-            chains_fast_monotone: cert.chains_fast_monotone,
-            non_monotone_target,
-            chains_scratch: Vec::new(),
-            sorted_nodes_scratch: Vec::new(),
-            can_prune: cert.monotone_and_certifiable,
+            chains,
+            can_prune,
             main_acc: ExactWorkAcc::default(),
             seq_acc: ExactWorkAcc::default(),
-            failed: PricingFailure::default(),
         }
     }
 
     /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
     pub fn failure(&self) -> Result<(), FactsError> {
-        self.failed.checked()
+        self.chains.failure()
     }
 
     pub const fn can_prune(&self) -> bool {
@@ -587,18 +656,13 @@ impl<'a> RegionRawWorkEvaluator<'a> {
     /// back to exact canonical `parallel_chains` + `chained` in ascending node order otherwise.
     pub fn eval_into(&mut self, chosen_nodes: &[usize], out_vals: &mut [f64]) {
         let carry_mode = self.prepared.schedule == PriceSchedule::Carry;
-        let is_walk = self.prepared.schedule == PriceSchedule::Walk;
         self.main_acc.reset();
         if carry_mode {
             self.seq_acc.reset();
         }
         for &nid in chosen_nodes {
             if let Some((done, reads_state, extra)) = self.node_works.get(nid) {
-                let cs = if is_walk && self.chains_fast_monotone {
-                    self.node_chain_secs.get(nid).copied().unwrap_or(0.0)
-                } else {
-                    0.0
-                };
+                let cs = self.chains.node_secs(nid);
                 if carry_mode && *reads_state {
                     self.seq_acc.add_work(done, *extra, 0.0, true, true);
                 } else {
@@ -619,38 +683,10 @@ impl<'a> RegionRawWorkEvaluator<'a> {
             }
             PriceSchedule::Walk => {
                 let (sw, span, fast_chain_secs, extra) = self.main_acc.finish_scalars();
-                let chain_secs = if self.chains_fast_monotone {
-                    fast_chain_secs
-                } else if let Some(ref target) = self.non_monotone_target {
-                    self.sorted_nodes_scratch.clear();
-                    self.sorted_nodes_scratch.extend_from_slice(chosen_nodes);
-                    self.sorted_nodes_scratch.sort_unstable();
-                    self.sorted_nodes_scratch.dedup();
-                    self.chains_scratch.clear();
-                    let mut merged = Ok(());
-                    for &nid in &self.sorted_nodes_scratch {
-                        if let Some((done, _, _)) = self.node_works.get(nid)
-                            && !done.chains.is_empty()
-                        {
-                            match parallel_chains(&self.chains_scratch, &done.chains) {
-                                Ok(chains) => self.chains_scratch = chains,
-                                Err(e) => {
-                                    merged = Err(e);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    match merged {
-                        Ok(()) => eval_canonical_chains_secs(target, &mut self.chains_scratch),
-                        Err(e) => {
-                            self.failed.record(e);
-                            f64::INFINITY
-                        }
-                    }
-                } else {
-                    fast_chain_secs
-                };
+                let works = self.node_works;
+                let chain_secs = self.chains.secs(chosen_nodes, fast_chain_secs, |nid| {
+                    works.get(nid).map(|(w, _, _)| w.chains.as_slice())
+                });
                 let (l0, l1) = self.prepared.eval_walk_pair(&sw, span, chain_secs, extra);
                 if !out_vals.is_empty() {
                     out_vals[0] = l0;
@@ -688,11 +724,7 @@ pub struct ChunkCriticalPathEvaluator<'a> {
     graph: &'a ExtractGraph,
     prepared: PreparedSchedule,
     node_works: &'a [(Work, f64)],
-    node_chain_secs: Vec<f64>,
-    chains_fast_monotone: bool,
-    non_monotone_target: Option<TargetSpec>,
-    chains_scratch: Vec<Chain>,
-    sorted_nodes_scratch: Vec<usize>,
+    chains: ChainPricer,
     can_prune: bool,
     acc: ExactWorkAcc,
     span_dp: Vec<f64>,
@@ -701,7 +733,6 @@ pub struct ChunkCriticalPathEvaluator<'a> {
     dfs_cls: Vec<usize>,
     dfs_child_idx: Vec<usize>,
     dfs_max_child: Vec<f64>,
-    failed: PricingFailure,
 }
 
 impl<'a> ChunkCriticalPathEvaluator<'a> {
@@ -714,30 +745,18 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
     ) -> Self {
         let eff_schedule = spec.effective_schedule();
         let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
-        let is_walk = eff_schedule == PriceSchedule::Walk;
-        let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
-        let cert = assess_schedule_certifiability(
+        let (chains, can_prune) = ChainPricer::new(
             spec.target.spec(),
             &prepared,
             node_works.iter().map(|(w, ex)| (w, *ex)),
-            is_walk.then_some(&mut node_chain_secs),
         );
-        let non_monotone_target = if is_walk && !cert.chains_fast_monotone {
-            Some(spec.target.spec().clone())
-        } else {
-            None
-        };
         let n_cls = graph.num_classes;
         Self {
             graph,
             prepared,
             node_works,
-            node_chain_secs,
-            chains_fast_monotone: cert.chains_fast_monotone,
-            non_monotone_target,
-            chains_scratch: Vec::new(),
-            sorted_nodes_scratch: Vec::new(),
-            can_prune: cert.monotone_and_certifiable,
+            chains,
+            can_prune,
             acc: ExactWorkAcc::default(),
             span_dp: vec![0.0; n_cls],
             seen_epoch: vec![0u32; n_cls],
@@ -745,7 +764,6 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             dfs_cls: vec![0usize; n_cls],
             dfs_child_idx: vec![0usize; n_cls],
             dfs_max_child: vec![0.0f64; n_cls],
-            failed: PricingFailure::default(),
         }
     }
 
@@ -755,7 +773,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
 
     /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
     pub fn failure(&self) -> Result<(), FactsError> {
-        self.failed.checked()
+        self.chains.failure()
     }
 
     /// Computes exact partial longest-chain `span(root_cls)` over `chosen_by_cls` (with unchosen
@@ -841,52 +859,19 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         root_cls: usize,
         out_vals: &mut [f64],
     ) {
-        let is_walk = self.prepared.schedule == PriceSchedule::Walk;
         self.acc.reset();
         for &nid in chosen_nodes {
             if let Some((done, extra)) = self.node_works.get(nid) {
-                let cs = if is_walk && self.chains_fast_monotone {
-                    self.node_chain_secs.get(nid).copied().unwrap_or(0.0)
-                } else {
-                    0.0
-                };
+                let cs = self.chains.node_secs(nid);
                 self.acc.add_work(done, *extra, cs, false, false);
             }
         }
         let critical_span = self.compute_critical_span(chosen_by_cls, root_cls);
         let (sw, _, fast_chain_secs, extra) = self.acc.finish_scalars();
-        let chain_secs = if !is_walk || self.chains_fast_monotone {
-            fast_chain_secs
-        } else if let Some(ref target) = self.non_monotone_target {
-            self.sorted_nodes_scratch.clear();
-            self.sorted_nodes_scratch.extend_from_slice(chosen_nodes);
-            self.sorted_nodes_scratch.sort_unstable();
-            self.sorted_nodes_scratch.dedup();
-            self.chains_scratch.clear();
-            let mut merged = Ok(());
-            for &nid in &self.sorted_nodes_scratch {
-                if let Some((done, _)) = self.node_works.get(nid)
-                    && !done.chains.is_empty()
-                {
-                    match parallel_chains(&self.chains_scratch, &done.chains) {
-                        Ok(chains) => self.chains_scratch = chains,
-                        Err(e) => {
-                            merged = Err(e);
-                            break;
-                        }
-                    }
-                }
-            }
-            match merged {
-                Ok(()) => eval_canonical_chains_secs(target, &mut self.chains_scratch),
-                Err(e) => {
-                    self.failed.record(e);
-                    f64::INFINITY
-                }
-            }
-        } else {
-            fast_chain_secs
-        };
+        let works = self.node_works;
+        let chain_secs = self.chains.secs(chosen_nodes, fast_chain_secs, |nid| {
+            works.get(nid).map(|(w, _)| w.chains.as_slice())
+        });
         let (l0, l1) = match self.prepared.schedule {
             PriceSchedule::Walk => self
                 .prepared

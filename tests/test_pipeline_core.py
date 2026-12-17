@@ -290,6 +290,13 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+    # A step configured with a token layout's bound, saved before the layout left `dew.batch` (row 17332).
+    bounded = StepIdentity("bound", "{}", exact=True, dependencies={
+        "bound": {"class": "dew.layout:SegmentBound", "fields": {"max_segments": 4}}})
+    laid = Plan("global", Manifest({"name": "test"}, (bounded,)), {"seed": 0}, {})
+    held = json.loads(json.dumps(laid.record()))
+    held["manifest"]["steps"][0]["dependencies"]["bound"]["class"] = "dew.batch:SegmentBound"
+    assert laid.check(held) == ()
 
     from dew.decision.head import DecisionHead
     from dew.registry import from_record, to_record
@@ -419,7 +426,7 @@ def test_block_shuffle_is_a_complete_bounded_physical_order_and_resumes():
     start = 0
     original_ends = np.cumsum(stored.physical)
     for end in blocks.ends:
-        selected = {int(np.searchsorted(original_ends, blocked.index(index), side="right"))
+        selected = {int(np.searchsorted(original_ends, blocked.placed(index), side="right"))
                     for index in range(start, int(end))}
         assert len(selected) <= 2
         start = int(end)
@@ -509,3 +516,112 @@ def test_a_window_shuffle_gives_grains_order_and_resumes_grains_saved_position()
         next(rest)
         rest.set_state(held[saved])
         assert given[saved] + list(rest) == list(theirs), saved
+
+
+def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_was_first_stored_by():
+    """A token layout an artifact stores (`Coordinates`, its `Forks` among its fields, as a packed export
+    writes its rows) is written under the module names stored artifacts hold, `dew.batch`'s, where it was
+    first written from, and an artifact written there reads back as the layout it holds
+    (`dew._records.MOVED_CLASSES`, row 17332: the export written before the layout moved to `dew.layout`
+    failed to read, and an export written after it fingerprinted otherwise, an exact resume's comparison
+    failing)."""
+    from dew.data.sources import codec
+    from dew.layout import Coordinates, Forks, coordinates
+
+    def spelled(encoded: bytes, now: bytes, earlier: bytes) -> bytes:
+        # The artifact naming `now` as `earlier`: its schema entry rewritten, its packed length with it.
+        held = codec.unpack_dict_of_byte_arrays(encoded)
+        return codec.pack_dict_of_byte_arrays({**held, "schema": held["schema"].replace(now, earlier)})
+
+    parents = [[0, 1, 1]]
+    forks = Forks(np.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    # Host arrays, as an export stores them.
+    laid = jax.tree.map(np.asarray, dataclasses.replace(
+        coordinates((1, 6), segments=np.asarray([[1, 1, 2, 2, 3, 3]])), forks=forks))
+    encoded = codec.encode(laid)
+    # The bytes an export written before the move holds: every type under its first module's name.
+    stored = spelled(encoded, b"dew.layout", b"dew.batch")
+    assert encoded == stored
+    restored = codec.decode(stored)
+    assert isinstance(restored, Coordinates) and isinstance(restored.forks, Forks)
+    np.testing.assert_array_equal(np.asarray(restored.segments), np.asarray(laid.segments))
+    np.testing.assert_array_equal(np.asarray(restored.forks.parents), np.asarray(parents))
+    # A class that moved before stored artifacts named it where it is now keeps that name, and its earlier
+    # one still reads.
+    from dew.interop.source_options import SourceOptions
+
+    options = codec.encode(SourceOptions())
+    assert b"dew.interop.source_options" in options and b"dew.config.trainer" not in options
+    earlier = codec.decode(spelled(options, b"dew.interop.source_options", b"dew.config.trainer"))
+    assert isinstance(earlier, SourceOptions)
+
+
+def test_a_store_named_by_a_moved_classs_earlier_path_resumes_under_that_name():
+    """A store its user names with the text of a moved class's earlier path: a saved plan reads the name as
+    given, as it reads every string no record names a class by, so the run resumes where it stopped (row
+    17341: a saved plan read every string holding a moved class's earlier path as its path now)."""
+    def opened():
+        named = Memory([{"id": index} for index in range(12)], identity="dew.batch.Coordinates")
+        chain = Pipeline(named).repeat().batch(2).read("indexed")
+        return contextlib.closing(compile(chain, loading=READ, resume="exact").train(DataPartition()))
+
+    with opened() as reader, opened() as resumed:
+        next(reader)
+        resumed.set_state(reader.get_state())
+        assert next(resumed)["id"].tolist() == next(reader)["id"].tolist()
+
+
+def test_a_replayed_stream_saved_naming_its_layout_where_it_moved_replays():
+    """A replayed stream whose batches hold a token layout, its position saved by a Dew that wrote the layout
+    naming `dew.layout` (between its move and row 17340): the digest it saved is one its batch is
+    (`codec.content_fingerprints`), so it replays, and another batch's is refused (row 17340: only this
+    Dew's digest read). The second digest is the layout's content as that Dew wrote it: its artifact's
+    schema naming `dew.layout`."""
+    import hashlib
+
+    from dew.data.dataset import Replayed, batch_digest
+    from dew.data.sources import codec
+    from dew.layout import SegmentBound
+
+    def batches():
+        return iter([{"id": np.arange(2) + 2 * step, "bound": SegmentBound(4)} for step in range(3)])
+
+    held = codec.unpack_dict_of_byte_arrays(codec.encode(SegmentBound(4), canonical=True))
+    then = codec.pack_dict_of_byte_arrays({**held,
+                                            "schema": held["schema"].replace(b"dew.batch", b"dew.layout")})
+    assert codec.content_fingerprints(SegmentBound(4))[1] == hashlib.sha256(then).digest()
+    stream = Replayed(batches)
+    list(itertools.islice(stream, 2))
+    digests = codec.content_fingerprints(list(batches())[1], opaque=True)
+    assert len(digests) == 2 and digests[0].hex() == batch_digest(list(batches())[1])
+    state = {**stream.get_state(), "last": digests[1].hex()}
+    resumed = Replayed(batches)
+    resumed.set_state(state)
+    assert next(resumed)["id"].tolist() == [4, 5]
+    with pytest.raises(ValueError):
+        Replayed(batches).set_state({**state, "read": 1})
+
+
+def test_a_saved_plan_reads_moved_classes_its_steps_describe_and_leaves_its_facts_as_written():
+    """A position saved before the token layout left `dew.batch` (row 17332), whose step declares an identity
+    and is described by its fields, one naming a layout's bound (`StepIdentity.of`'s structured
+    configuration beside its declared name): its description reads as the bound's path now, so the run
+    resumes; a declared identity that spells the earlier path, and a store's own facts holding the text
+    of a class record (its label), read as written, the plan that wrote them resuming as it is (row
+    17341: declared steps were left unread, and every class-like key anywhere rewritten)."""
+    def plan_of(config: str, declared: str, label) -> Plan:
+        step = StepIdentity("bound", config, exact=True, declared=declared)
+        manifest = Manifest({"sources": [{"store": "memory", "label": label}]}, (step,))
+        return Plan("global", manifest, {"seed": 0}, {})
+
+    def described(path: str) -> str:
+        return json.dumps({"bound": {"class": path, "max_segments": 4}, "class": "steps.Bounded"},
+                          sort_keys=True)
+
+    live = plan_of(described("dew.layout.SegmentBound"), "bounded@1", "memory")
+    held = json.loads(json.dumps(live.record()))
+    held["manifest"]["steps"][0]["config"] = described("dew.batch.SegmentBound")
+    assert live.check(held) == ()
+    labelled = plan_of("dew.batch.SegmentBound@1", "dew.batch.SegmentBound@1",
+                       {"class": "dew.batch.Coordinates"})
+    assert labelled.check(json.loads(json.dumps(labelled.record()))) == ()

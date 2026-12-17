@@ -17,7 +17,6 @@ import functools
 import hashlib
 import logging
 import os
-import sys
 import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -999,8 +998,8 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Warm validation over its shapes once a rung: beside training where it may, else once the first
-        checkpoint is saved; one with no shapes, or no save before its first evaluation, compiles there."""
+        """Warm validation over its shapes once a rung, beside training where it may; where it may not (a
+        pool's, a profiled or tuned run's), or with no shapes, the evaluation compiles where it first runs."""
         if (not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed
                 or (batches := run.validation_shapes) is None):
             return
@@ -1012,18 +1011,17 @@ class Trainer(Generic[Loss, Effects]):
                       and active_profile() is None and not self.phase_passes.phased
                       and not self.tune_kernels and not pgle_runs()
                       and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
-        if not background and run.saved is None:
-            return
-        if not background and self.checkpoints is not None:
-            self.checkpoints.wait()  # The first save lands before a warm that may fail takes the step.
         run.warmed = rung
+        if not background:
+            # A warm the loop would wait out, every process's beside a pool's or a profile's: each evaluation
+            # compiles its own programs where it first runs, the loop never blocked for it.
+            return
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
         warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
-        with contextlib.nullcontext() if background else run.held():
-            run.startup.warm.start(warm, background=background)
+        run.startup.warm.start(warm)
         run.other += (blocked := time.perf_counter() - began)
         interval.compiling += blocked
 
@@ -1245,6 +1243,8 @@ class Trainer(Generic[Loss, Effects]):
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
             ahead = self._compiler.ahead
+            # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds.
+            primary: BaseException | None = None
             try:
                 # A run handed a step compiled ahead runs every program compiled with it as compiled
                 # (`_taking`).
@@ -1256,8 +1256,10 @@ class Trainer(Generic[Loss, Effects]):
                 # that fails is the run's outcome.
                 if plan.restore_best and run.preempted is None:
                     trained = self._best_model(trained, run)
+            except BaseException as raised:
+                primary = raised
+                raise
             finally:
-                primary = sys.exception()
                 error = self._closed(run, primary, profiler)
                 # After the run's log, tracker and outcome closed: a plan still running off the loop is
                 # waited for, which a run that failed or stopped need not wait on to close.
@@ -2205,9 +2207,12 @@ class Trainer(Generic[Loss, Effects]):
                 final, state = self._evaluator().final(run, plan, state, shardings, self._compiler.links(
                     self.device_mesh), missing, joined, examples=self._consumed(interval))
                 scores = scores if final is None else final.scores
-        # A token update may cross the pause and the budget at once, which still saves the whole state.
+        # A preemption's step is owed whole, whatever the final-save policy, until its save lands: one in
+        # flight that lands short of room (`Checkpoints.lost` settles it) is written again, waiting for room
+        # as a run's last save does. A token update may cross the pause and the budget at once, which still
+        # saves the whole state.
         self._saves(plan, run, interval, state, position, scores, evaluation_due=bool(scores), final=True,
-                    full=plan.paused(current, run.clock.read, interval.consumed))
+                    full=run.preempted is not None or plan.paused(current, run.clock.read, interval.consumed))
         if run.cooling is not None and run.preempted is None and run.paused is None:
             # The last step's branch, its main model scored and saved first, which a resume from the
             # step runs again where a preemption cuts it short.

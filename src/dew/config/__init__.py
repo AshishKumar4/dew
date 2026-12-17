@@ -1615,6 +1615,8 @@ class RunConfig:
             raise self.compiled_ahead(objective, dataset, steps, rollout, name, lowering, fitted)
         lower_for = lowering.generation if isinstance(lowering, LowerFor) else None
         tracker = None
+        # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds.
+        failed: BaseException | None = None
         try:
             wandb_tracker = None
             if trainer.wandb is not None and lower_for is None:
@@ -1663,8 +1665,11 @@ class RunConfig:
             agreed("checkpoint publishing", publish_checkpoint)
             return state
 
+        except BaseException as raised:
+            failed = raised
+            raise
         finally:
-            _closed(tracker, sys.exception(), rollout if isinstance(rollout, Closeable) else None)
+            _closed(tracker, failed, rollout if isinstance(rollout, Closeable) else None)
 
     @contextlib.contextmanager
     def traced(self) -> Iterator[None]:

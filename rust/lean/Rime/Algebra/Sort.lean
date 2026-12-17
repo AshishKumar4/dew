@@ -140,7 +140,7 @@ set_option hygiene false in
 macro "sorts_arm" : tactic => `(tactic| (
   simp only [lift, bind_ok]
   step with sorts_spec _ _ _ hch as ⟨r, hr⟩
-  simp only [Std.Array.val_to_slice, NONE, INT, NUMBER, STR, TOKEN, TOKEN2, DECAYED, CORRECTED, ERASED,
+  simp only [Std.Array.val_to_slice, NONE, INT, FLOAT, STR, TOKEN, TOKEN2, DECAYED, CORRECTED, ERASED,
     COUPLED, CHUNK, CHUNK2, CHUNK3, CHUNK4, NAMED, GRAM, Std.Array.make_val, empty_val] at hr
   rcases r with u | f
   · simp only [okv_ok, Option.isSome_some] at hr

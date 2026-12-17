@@ -525,11 +525,11 @@ Shapes = set[tuple[int, ...]]
 def _packed_step(rows: int, devices: int) -> tuple[jax.stages.Lowered, Shapes]:
     """A bf16 gated delta net's forward and gradient over `rows` rows of 128 tokens, each three packed
     documents, its token coordinates built in the step as a trainer builds them once a batch
-    (`dew.batch.coordinates`), lowered for an assumed H100 over an abstract mesh of `devices` splitting its
+    (`dew.layout.coordinates`), lowered for an assumed H100 over an abstract mesh of `devices` splitting its
     rows (the recurrence template takes the H100's training cell), and its parameters' shapes."""
     from jax.sharding import AbstractMesh, AxisType
 
-    from dew.batch import coordinates
+    from dew.layout import coordinates
     from dew.nn.inputs import AttentionMetadata, MixerCall
     from dew.nn.linear import GatedDeltaNet
 
@@ -822,7 +822,7 @@ def test_a_blocked_prefix_scan_keeps_cumsums_dtype_and_infinities():
     infinite, as numpy's is."""
     import jax.numpy as jnp
 
-    from dew.batch import prefix_max, prefix_min, prefix_sum
+    from dew.layout import prefix_max, prefix_min, prefix_sum
 
     wrapped = prefix_sum(np.full((1, 200), 1, np.int8), dtype=jnp.int8)
     expected = jnp.cumsum(jnp.full((1, 200), 1, jnp.int8), axis=1, dtype=jnp.int8)
@@ -842,11 +842,11 @@ def test_a_batchs_token_layout_split_over_its_tokens_compiles_no_loop_a_token():
     positions' places), compiled by XLA's CUDA pipeline for two H100s with the batch's token axis split
     between them (`compile_only_gpus`, no GPU attached), runs no loop: a running scan along a split axis
     became a loop of one iteration a token in XLA's GPU partitioner, a 2xH100 training step's tenfold
-    slowdown (ledger 1905); each runs in blocks no mesh splits (`dew.batch.prefix_sum`)."""
+    slowdown (ledger 1905); each runs in blocks no mesh splits (`dew.layout.prefix_sum`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
-    from dew.batch import coordinates, real_places
     from dew.decision.model import key_runs
+    from dew.layout import coordinates, real_places
     from dew.nn.inputs import counted_places, numbered_blocks
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.visibility import block_ends

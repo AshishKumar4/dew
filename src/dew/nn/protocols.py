@@ -48,7 +48,7 @@ from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike, VariableDict
 from jax.typing import DTypeLike
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 from dew.nn.inputs import ModelKwarg
 from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
 
@@ -1538,7 +1538,7 @@ class Generating(Protocol):
 @runtime_checkable
 class ForkedCalls(Protocol):
     """A decoder that says, after examining the layers it builds, why a call over forks
-    (`dew.batch.Forks`: documents that continue another, a shared prefix computed once) would not compute
+    (`dew.layout.Forks`: documents that continue another, a shared prefix computed once) would not compute
     each document as its own row of its ancestors and itself does, or None (`fork_refusal`; with `train`,
     as a training step runs it, its dropout drawing at random), such a call refused; and why rows that
     begin alike should not be packed over their shared prefixes (`prefix_sharing_refusal`): that reason,

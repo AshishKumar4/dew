@@ -37,7 +37,7 @@ from flax import linen as nn
 from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import valid_order
+from dew.layout import valid_order
 
 from .documents import document_windows
 from .inputs import MixerCall, PredictionPhase, coordinates_of

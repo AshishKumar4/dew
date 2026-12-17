@@ -44,9 +44,9 @@ deriving instance DecidableEq for DtypeKind
   | .Int | .Uint | .Float | .Complex => true
   | _ => false
 
-/-- `_any`: every kind but an opaque one. -/
+/-- `_any`: every kind but an extended or an opaque one. -/
 @[simp] def isAnyK : DtypeKind → Bool
-  | .Opaque => false
+  | .Extended | .Opaque => false
   | _ => true
 
 /-- `_ordered`. -/
@@ -93,10 +93,10 @@ def binaryKindsOk (p : BinaryPrim) (lk rk : DtypeKind) (same : Bool) : Bool :=
   | .Pow => isInexactK lk && isNumK rk && (isIntK rk || same)
   | _ => binaryAcceptsK p lk && binaryAcceptsK p rk && same
 
-/-- The kinds a comparison takes: `eq` and `ne` any value (an opaque one too), the orderings
-`_ordered`. -/
+/-- The kinds a comparison takes: `eq` and `ne` any or an extended one (`allow_extended_dtype`,
+never an opaque one such as `float0`), the orderings `_ordered`. -/
 def compareAcceptsK : ComparePrim → DtypeKind → Bool
-  | .Eq, _ | .Ne, _ => true
+  | .Eq, k | .Ne, k => isAnyK k || k == .Extended
   | .Lt, k | .Le, k | .Ge, k | .Gt, k => isOrderedK k
 
 /-- The kinds a unary primitive takes (`standard_unop`'s classes; `integer_pow` no integer at a
@@ -122,12 +122,14 @@ def reduceAcceptsK : ReducePrim → DtypeKind → Bool
 /-! ## Which parameter entry a node may name -/
 
 /-- A binary node names an entry binding its own primitive, the plain one a contracted primitive
-is bound as, or (`rescale`) an exponential. -/
-def binaryBindsP : BinaryPrim → ParamPrim → Bool
+is bound as, `add_any` (for `add` or `fadd`), or (`rescale`) an exponential among the `rescaled`
+its derivation declares. -/
+def binaryBindsP (rescaled : List UnaryPrim) : BinaryPrim → ParamPrim → Bool
   | .Fadd, .Binary q => q == .Add
   | .Fsub, .Binary q => q == .Sub
   | .Fmul, .Binary q => q == .Mul
-  | .Rescale, .Unary q => q == .Exp || q == .Exp2
+  | .Add, .AddAny | .Fadd, .AddAny => true
+  | .Rescale, .Unary q => (q == .Exp || q == .Exp2) && rescaled.contains q
   | .Rescale, _ => false
   | p, .Binary q => p == q
   | _, _ => false
@@ -147,6 +149,12 @@ def shapedBindsP (p : ShapedPrim) : ParamPrim → Bool
 def reduceBindsP (p : ReducePrim) : ParamPrim → Bool
   | .Reduce q => p == q
   | _ => false
+
+/-- The result dtype a `mul` entry fixes (`out_dtype`), which only `mul` binds. -/
+def mulOut (pc : ParamContract) : Option Std.U32 :=
+  match pc.prim with
+  | .Binary .Mul => pc.out_dtype
+  | _ => none
 
 /-! ## Types -/
 
@@ -231,6 +239,17 @@ instance (t : Option Ty) (axes : List ℕ) : Decidable (AxesMatch t axes) := by
 
 /-! ## The rules -/
 
+/-- A binary node's dtype (`naryop_dtype_rule`, `_pow_dtype_rule`): its operands' kinds, and the
+dtype its `mul` entry fixes (`out`, which exempts the operands from sharing one), else its first
+operand's. -/
+def binaryDt (c : TermContract) (p : BinaryPrim) (l r : ℕ) (out : Option Std.U32) : Option ℕ := do
+  let lk ← kindAt c l
+  let rk ← kindAt c r
+  let d ← match out with
+    | some d => (kindAt c d.val).map fun _ => d.val
+    | none => some l
+  if binaryKindsOk p lk rk (out.isSome || l == r) then some d else none
+
 /-- `bitcast_convert_type` (`_bitcast_convert_type_shape_rule` and `_dtype_rule`): a bool or
 complex value only to its own dtype; equal widths keep the shape, a narrower result gains a
 trailing axis of the ratio (where a `usize` counts the axes), a wider one consumes the trailing
@@ -261,7 +280,7 @@ def unaryRule (c : TermContract) (p : UnaryPrim) (x : Av) (pc : ParamContract) :
         let r := (← infoAt c x.2).real.val
         if kindAt c r = some .Float then some (.term (x.1, r)) else none
       | _ => some (.term x)
-    | .BitcastConvertType => bitcastRule c x pc.new_dtype
+    | .BitcastConvertType => bitcastRule c x pc.out_dtype
     | _ => some (.term x)
   else none
 
@@ -307,12 +326,12 @@ def termRule (c : TermContract) (strs : ℕ) (tys : List Ty) (op : CheckedOp) (c
       let l ← termOf (kid 0)
       let r ← termOf (kid 1)
       let pc ← paramAt c (kid 2)
-      if binaryBindsP p pc.prim then
-        let lk ← kindAt c l.2
-        let rk ← kindAt c r.2
-        if binaryKindsOk p lk rk (l.2 == r.2) then
-          (broadcast2 l.1 r.1).map fun dims => .term (dims, l.2)
-        else none
+      if binaryBindsP c.rescaled.val p pc.prim then
+        match pc.prim with
+        | .AddAny => if l = r then some (.term l) else none
+        | _ => do
+          let d ← binaryDt c p l.2 r.2 (mulOut pc)
+          (broadcast2 l.1 r.1).map fun dims => .term (dims, d)
       else none
     else none
   | .TermCompare p => if ch.length = 3 then do
@@ -352,7 +371,7 @@ def termRule (c : TermContract) (strs : ℕ) (tys : List Ty) (op : CheckedOp) (c
   | .TermConvert => if ch.length = 2 then do
       let x ← termOf (kid 0)
       let pc ← paramAt c (kid 1)
-      match pc.prim, pc.new_dtype with
+      match pc.prim, pc.out_dtype with
       | .Convert, some d =>
         if isAnyK (← kindAt c x.2) && isAnyK (← kindAt c d.val) then
           some (.term (x.1, d.val))
@@ -387,9 +406,10 @@ def termRule (c : TermContract) (strs : ℕ) (tys : List Ty) (op : CheckedOp) (c
       let k ← idx (← intOf (kid 0)) c.states.length
       some (.term (av (← c.states.val[k]?)))
     else none
-  | .TermHeld => if ch.length = 2 ∧ SideOk (kid 1) then (termOf (kid 0)).map .term else none
+  | .TermHeld =>
+    if c.markers ∧ ch.length = 2 ∧ SideOk (kid 1) then (termOf (kid 0)).map .term else none
   | .TermStepped | .TermMerged | .TermFinished =>
-    if ch.length = 1 then (termOf (kid 0)).map .term else none
+    if c.markers ∧ ch.length = 1 then (termOf (kid 0)).map .term else none
   | .TermBundle => if ch.length = 1 then
       match kid 0 with
       | some .empty => some (.bundle [])
@@ -440,20 +460,68 @@ def Passes (dag : CheckedDag) (rule : List Ty → CheckedOp → List ℕ → Opt
   Layout dag ∧ tys.length = dag.ops.length ∧
     ∀ i < dag.ops.length, nodeRule dag rule i (tys.take i) = tys[i]?
 
+/-! ## Phases -/
+
+/-- The sides of reduction state a value reads: the first, the second. -/
+abbrev Sd := Bool × Bool
+
+def sd (s : Sides) : Sd := (s.first, s.second)
+
+def sdOr (a b : Sd) : Sd := (a.1 || b.1, a.2 || b.2)
+
+instance : Inhabited Sides := ⟨⟨false, false⟩⟩
+
+/-- The side a `TermState` or `TermHeld` node reads, by its side atom. -/
+def ownSides (dag : CheckedDag) (op : CheckedOp) (ch : List ℕ) : Sd :=
+  match op with
+  | .TermState | .TermHeld =>
+    match ch with
+    | [_, k] =>
+      match dag.ops.val[k]? with
+      | some (.IntLit v) => (v.val = 0, v.val = 1)
+      | _ => (false, false)
+    | _ => (false, false)
+  | _ => (false, false)
+
+/-- The sides node `i` reads: its own and its children's (each a node before it). -/
+def readsOf (dag : CheckedDag) (i : ℕ) : Sd :=
+  (childrenOf dag i).foldl (fun acc k => if k < i then sdOr acc (readsOf dag k) else acc)
+    (match dag.ops.val[i]? with
+     | some op => ownSides dag op (childrenOf dag i)
+     | none => (false, false))
+termination_by i
+
+/-- The DAG's roots: a bundle's elements (its vector's children), or the root itself. -/
+def rootNodes (dag : CheckedDag) : List ℕ :=
+  match dag.ops.val[dag.root.val]? with
+  | some .TermBundle =>
+    match childrenOf dag dag.root.val with
+    | v :: _ => childrenOf dag v
+    | [] => []
+  | _ => [dag.root.val]
+
+/-- Whether reading `got` stays within the sides `allowed`. -/
+def withinS (got allowed : Sd) : Bool := (!got.1 || allowed.1) && (!got.2 || allowed.2)
+
+/-- Each root reads only the sides of state its phase does, where the contract declares them. -/
+def PhaseOk (dag : CheckedDag) (c : TermContract) : Prop :=
+  ∀ ss, c.root_sides = some ss → (rootNodes dag).length = ss.length ∧
+    ∀ j < ss.length, withinS (readsOf dag (rootNodes dag)[j]!) (sd ss.val[j]!) = true
+
 /-- `tys` is every node's type in order, by JAX's rules from its children's, on a well laid out
-DAG whose root has the frozen roots' abstract values. -/
+DAG whose root has the frozen roots' abstract values and whose roots read only the sides of state
+their phases do. -/
 def TermTyped (dag : CheckedDag) (c : TermContract) (tys : List Ty) : Prop :=
   Passes dag (termRule c (dag.str_indptr.length - 1)) tys ∧
-    ∃ t, tys[dag.root.val]? = some t ∧ RootOk c t
+    (∃ t, tys[dag.root.val]? = some t ∧ RootOk c t) ∧ PhaseOk dag c
 
 /-! ## Sorts -/
 
-/-- Whether a child's sort is one an argument wants: an integer (a float too, for a number), a
-string, a token or a chunk. -/
+/-- Whether a child's sort is one an argument wants: an integer, a float, a string, a token or a
+chunk. -/
 def wantedT : Want → Option Ty → Bool
   | .Int, some (.int _) => true
-  | .Number, some (.int _) => true
-  | .Number, some .float => true
+  | .Float, some .float => true
   | .Str, some .str => true
   | .Token, some .token => true
   | .Chunk, some .chunk => true
@@ -469,7 +537,7 @@ def fits (tys : List Ty) : List Want → List ℕ → Bool
 def signature : Language → CheckedOp → Option (List Want × Ty)
   | .Token, .TokenState | .Token, .TokenSecond | .Token, .TokenZero => some ([], .token)
   | .Token, .TokenValue => some ([.Int], .token)
-  | .Token, .TokenLiteral => some ([.Number], .token)
+  | .Token, .TokenLiteral => some ([.Float], .token)
   | .Token, .TokenScalar | .Token, .TokenColumn | .Token, .TokenRow | .Token, .TokenExp
   | .Token, .TokenExp2 => some ([.Token], .token)
   | .Token, .TokenPair | .Token, .TokenTimes | .Token, .TokenPlus | .Token, .TokenRead

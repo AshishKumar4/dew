@@ -11,7 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import BLOCKS_FIELD, prefix_blocks, prefix_max, prefix_min, prefix_sum
+from dew.batch import BLOCKS_FIELD
+from dew.layout import prefix_blocks, prefix_max, prefix_min, prefix_sum
 
 
 def windowed(query, key, window: int, *, causal: bool):

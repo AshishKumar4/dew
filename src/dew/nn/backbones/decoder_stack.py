@@ -49,6 +49,7 @@ from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
+from ..scoped import applied_in_scope, row_streams
 from ..sharding import (
     constrained,
     microbatched,
@@ -56,7 +57,6 @@ from ..sharding import (
     pipeline_stage,
     pipeline_stages,
     scanned_run,
-    stored_at,
     tied_at_layer,
     weights_apart,
     with_stacked_axes,
@@ -1109,14 +1109,14 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
     training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
     layers' parameters stacked as its scan reads them (made: no initialization's),
-    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), under no
-    interceptor (an adapter's, a quantizer's), in no quantized trace and under no capture of its modules'
-    outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied
-    on its own would leave."""
+    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
+    no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
+    whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
+    sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
+    each stream they draw a row each (`scoped.row_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
-            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
             and not run.is_mutable_collection('intermediates'))
 
 
@@ -1151,7 +1151,7 @@ def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
 
 
 def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,
-                         period: int):
+                         period: int) -> jax.Array:
     """A scanned run as `dew.nn.in_backward.scanned_run` computes it: each layer the run's own module
     applied on its row of the run's weights, its dropout drawn from a key of its own split from the run's,
     under the layer's rung, or where it names none or recomputes named residuals itself every named residual
@@ -1164,34 +1164,34 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     assert current is not None
     weights = held["params"]
     count = jax.tree.leaves(weights)[0].shape[0]
-    keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
+    rngs = row_streams(run, count)
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
     # are, which the layer's call takes as the ordinary scan's does.
     updated = {"params", in_backward.MASTERS, in_backward.NORMS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
-    alone = run.clone(parent=None)
 
-    def applied(weights_i, carry, own, metadata, held):
-        key, constants_i = own
-        rngs = None if key is None else {"dropout": key}
-        # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`, the layers from `first` of its `period`), under what the model's own
-        # context held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies
-        # each layer again after that context closed.
-        with (scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path),
-              ambient_as(held)):
-            return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
-                               kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
+    def updating(apply):
+        def applied(weights_i, carry, own, metadata, held):
+            rng_i, constants_i = own
+            # Applied over its own row in the run's own scope (`scoped.applied_in_scope`), at its layers
+            # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
+            # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
+            # layer again after that context closed.
+            with scanned_remat(), scanned_run(run.path, first, period), ambient_as(held):
+                return apply({"params": weights_i, **constants_i}, rng_i, carry, train=True, decode=False,
+                             kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
 
-    layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
-        fixed_remat(applied),
-        policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)), prevent_cse=False)
+        layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
+            fixed_remat(applied),
+            policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)),
+            prevent_cse=False)
+        return in_backward.scanned_run(
+            (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
+            {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
+            (rngs, constants), (attention_metadata, ambient()))
 
-    return in_backward.scanned_run(
-        (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
-        {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-        (keys, constants), (attention_metadata, ambient()))
+    return applied_in_scope(run, updating, writes=False)
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],

@@ -4,7 +4,7 @@ import Rime.Facts.Target
 import Rime.Facts.Pricing
 import Rime.Facts.Agree
 import Rime.Facts.Exact
-import Rime.Algebra.Pass
+import Rime.Algebra.Phase
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -296,7 +296,8 @@ def guarantees : List Guarantee := [
   { entry := `rime_algebra.validate.kernel.type_term_dag,
     proof := `Rime.Algebra.type_term_dag_spec
     domain := "every DAG and frozen contract: every node's type, accepted exactly when the DAG is \
-      laid out, JAX's rules type every node and its root has the frozen roots' values" },
+      laid out, JAX's rules type every node, its root has the frozen roots' values and each root \
+      reads only the sides of state its phase does" },
   { entry := `rime_algebra.validate.kernel.sort_dag, proof := `Rime.Algebra.sort_dag_spec
     domain := "every DAG and language: every node's sort, accepted exactly when the DAG is laid \
       out, every node fits its language's signatures and its root has the language's sort" },

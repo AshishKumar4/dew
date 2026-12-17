@@ -45,7 +45,7 @@ import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
+from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
 from dew.nn.activations import logistic
 from dew.nn.blocks import TokenEmbedding
 from dew.nn.dense import Dense

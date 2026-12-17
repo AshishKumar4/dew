@@ -100,7 +100,7 @@ class KimiDeltaAttention(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`), each read from the memory and the conv history its parent leaves
+    (`dew.layout.Forks`), each read from the memory and the conv history its parent leaves
     (`dew.nn.linear.forked_conv`, `forked_scan`); no mask, runs or bias, which a recurrence reading every
     earlier token of its document has no way to narrow."""
 

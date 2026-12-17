@@ -218,9 +218,14 @@ theorem term_node_spec (dag : CheckedDag) (c : TermContract) (types : Slice Node
       simp [branch_err, from_residual_err, termRule, hn]
     rw [if_pos' (show ch.length = (2#usize).val by simpa using hn)]
     simp only [branch_ok, bind_ok]
+    rw [marked_eq]
+    by_cases hm : c.markers
+    swap
+    · simp [hm, branch_err, from_residual_err, termRule]
+    simp only [hm, ↓reduceIte, branch_ok, bind_ok]
     obtain ⟨a, b, hl⟩ := List.length_eq_two.mp hn
     simp only [termRule, dims_of_two ch a b hl, List.length_cons, List.length_nil,
-      zero_add, Nat.reduceAdd, List.getElem!_cons_zero, List.getElem!_cons_succ]
+      zero_add, Nat.reduceAdd, List.getElem!_cons_zero, List.getElem!_cons_succ, hm, true_and]
     step with Slice.index_usize_spec as ⟨i0, hi0⟩
     obtain rfl : i0 = a := by simp [hi0, hl]
     step with term_at_spec types i0 (hch _ (by simp [hl])) as ⟨r0, h0⟩
@@ -260,9 +265,14 @@ theorem term_node_spec (dag : CheckedDag) (c : TermContract) (types : Slice Node
       simp [branch_err, from_residual_err, termRule, hn]
     rw [if_pos' (show ch.length = (1#usize).val by simpa using hn)]
     simp only [branch_ok, bind_ok]
+    rw [marked_eq]
+    by_cases hm : c.markers
+    swap
+    · simp [hm, branch_err, from_residual_err, termRule]
+    simp only [hm, ↓reduceIte, branch_ok, bind_ok]
     obtain ⟨a, hl⟩ := List.length_eq_one_iff.mp hn
     simp only [termRule, dims_of_one ch a hl, List.length_cons, List.length_nil,
-      zero_add, ↓reduceIte, List.getElem!_cons_zero]
+      zero_add, hm, true_and, ↓reduceIte, List.getElem!_cons_zero]
     step with Slice.index_usize_spec as ⟨i0, hi0⟩
     obtain rfl : i0 = a := by simp [hi0, hl]
     step with term_at_spec types i0 (hch _ (by simp [hl])) as ⟨r0, h0⟩
@@ -280,9 +290,14 @@ theorem term_node_spec (dag : CheckedDag) (c : TermContract) (types : Slice Node
       simp [branch_err, from_residual_err, termRule, hn]
     rw [if_pos' (show ch.length = (1#usize).val by simpa using hn)]
     simp only [branch_ok, bind_ok]
+    rw [marked_eq]
+    by_cases hm : c.markers
+    swap
+    · simp [hm, branch_err, from_residual_err, termRule]
+    simp only [hm, ↓reduceIte, branch_ok, bind_ok]
     obtain ⟨a, hl⟩ := List.length_eq_one_iff.mp hn
     simp only [termRule, dims_of_one ch a hl, List.length_cons, List.length_nil,
-      zero_add, ↓reduceIte, List.getElem!_cons_zero]
+      zero_add, hm, true_and, ↓reduceIte, List.getElem!_cons_zero]
     step with Slice.index_usize_spec as ⟨i0, hi0⟩
     obtain rfl : i0 = a := by simp [hi0, hl]
     step with term_at_spec types i0 (hch _ (by simp [hl])) as ⟨r0, h0⟩
@@ -300,9 +315,14 @@ theorem term_node_spec (dag : CheckedDag) (c : TermContract) (types : Slice Node
       simp [branch_err, from_residual_err, termRule, hn]
     rw [if_pos' (show ch.length = (1#usize).val by simpa using hn)]
     simp only [branch_ok, bind_ok]
+    rw [marked_eq]
+    by_cases hm : c.markers
+    swap
+    · simp [hm, branch_err, from_residual_err, termRule]
+    simp only [hm, ↓reduceIte, branch_ok, bind_ok]
     obtain ⟨a, hl⟩ := List.length_eq_one_iff.mp hn
     simp only [termRule, dims_of_one ch a hl, List.length_cons, List.length_nil,
-      zero_add, ↓reduceIte, List.getElem!_cons_zero]
+      zero_add, hm, true_and, ↓reduceIte, List.getElem!_cons_zero]
     step with Slice.index_usize_spec as ⟨i0, hi0⟩
     obtain rfl : i0 = a := by simp [hi0, hl]
     step with term_at_spec types i0 (hch _ (by simp [hl])) as ⟨r0, h0⟩
@@ -361,25 +381,34 @@ theorem term_node_spec (dag : CheckedDag) (c : TermContract) (types : Slice Node
         step with param_at_spec c types i2 (hch _ (by simp [hl])) as ⟨r2, h2⟩
         rcases r2 with pc | e
         · simp only [okv_ok] at h2
-          simp only [branch_ok, bind_ok, binary_binds_eq]
+          simp only [branch_ok, bind_ok]
+          step with binary_binds_spec as ⟨bb, hbb⟩
+          subst hbb
           rw [← h0, ← h1, ← h2]
           simp only [some_bind']
-          by_cases hb : binaryBindsP p pc.prim
+          by_cases hb : binaryBindsP c.rescaled.val p pc.prim
           · rw [if_pos' hb, if_pos' hb]
-            step with binary_dtype_spec as ⟨r3, h3⟩
-            rcases r3 with dt | e
-            · pass_with h3
-              step with broadcast2_spec as ⟨o, ho⟩
-              rw [term_eq]
-              simp only [WP.spec_ok]
-              rw [term_ty, ho, deref_dims, deref_dims]
-              revert h3
-              cases kindAt c l.dtype.val <;> cases kindAt c r.dtype.val <;> simp +contextual
-            · simp only [okv_err, Option.map_none] at h3
-              simp only [branch_err, bind_ok, from_residual_err, WP.spec_ok, okv_err,
-                Option.map_none]
-              revert h3
-              cases kindAt c l.dtype.val <;> cases kindAt c r.dtype.val <;> simp +contextual
+            rcases hp : pc.prim with q | q | q | q | q | _ | _ | _
+            all_goals first
+              | (step with typematch_spec as ⟨t, ht⟩
+                 exact ht)
+              | (dsimp only
+                 rw [mul_out_eq]
+                 simp only [bind_ok]
+                 step with binary_dtype_spec as ⟨r3, h3⟩
+                 rcases r3 with dt | e
+                 · simp only [okv_ok, Option.map_some] at h3
+                   simp only [branch_ok, bind_ok]
+                   step with broadcast2_spec as ⟨o, ho⟩
+                   rw [term_eq]
+                   simp only [WP.spec_ok]
+                   rw [term_ty, ho, deref_dims, deref_dims, ← h3]
+                   rfl
+                 · simp only [okv_err, Option.map_none] at h3
+                   simp only [branch_err, bind_ok, from_residual_err, WP.spec_ok, okv_err,
+                     Option.map_none]
+                   rw [← h3]
+                   rfl)
           · rw [if_neg' hb, if_neg' hb]
             simp
         · fail_with h2
@@ -623,7 +652,7 @@ theorem term_node_spec (dag : CheckedDag) (c : TermContract) (types : Slice Node
         simp only [branch_ok, bind_ok]
         rw [← h0, ← h1]
         simp only [some_bind', convert_target_eq, bind_ok]
-        rcases hp : pc.prim <;> rcases hd : pc.new_dtype with _ | d
+        rcases hp : pc.prim <;> rcases hd : pc.out_dtype with _ | d
         all_goals simp only []
         case Convert.some =>
           step with kind_of_spec as ⟨rxk, hxk⟩

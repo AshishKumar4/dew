@@ -272,9 +272,11 @@ def over_streams(weights, ndim: int) -> jax.Array:
     return weights.reshape(*weights.shape[:-1], *(1,) * extra, weights.shape[-1])
 
 
-def _vectors(module, name, count, width, init=nn.initializers.zeros):
-    """Declare independent vectors so an optimizer never treats the row axis as a matrix axis."""
-    return tuple(module.param(f"{name}_{i}", init, (width,), jnp.float32) for i in range(count))
+def _vectors(module, name, count, width, init=nn.initializers.zeros, names: Sequence[int] | None = None):
+    """Declare independent vectors so an optimizer never treats the row axis as a matrix axis, each row's
+    named by its index, or by its own of `names`."""
+    return tuple(module.param(f"{name}_{i}", init, (width,), jnp.float32)
+                 for i in (range(count) if names is None else names))
 
 
 def _whole(vectors):
@@ -345,22 +347,30 @@ class CrossPassMemory(nn.Module):
     mixed: tuple[int, ...] | None = None
     """The update rows some update reads populated lanes at (`ResidualReads.memory_mixed`,
     `cross_pass.CrossPass.memory_mixed`); None, every one."""
+    knots: tuple[int, ...] | None = None
+    """The clock's knot each row stands for, which names its tables (`update_rate_<knot>`, `pre_bias_<knot>`,
+    `update_mix_<knot>_<lane>`: a message loop's, `cross_pass.CrossPass.clock_rows`, its rows and update rows
+    alike), so a table is its knot's whatever rows a loop holds (row 17181); None, each row its index."""
 
     def setup(self):
-        count, mixed = self.lanes, self.mixed_rows
+        if self.knots is not None and not len(self.knots) == self.rows == self.update_rows:
+            raise ValueError(f"a memory's knots name its rows and update rows alike, got {len(self.knots)} "
+                             f"knots for {self.rows} and {self.update_rows}")
+        count, mixed, knots = self.lanes, self.mixed_rows, self.knots
+        named = (lambda row: row) if knots is None else knots.__getitem__
         self.beta = _vectors(self, "q_beta", count, self.features) if mixed else None
         # Start fast and slow lanes at distinct rates, and the mixer near the identity.
         rates = np.linspace(1.73, -2.20, count, dtype=np.float32) if count > 1 else np.zeros(1, np.float32)
         self.rate_bias = _vectors(self, "update_rate", self.update_rows, count,
-                                  nn.initializers.constant(rates))
+                                  nn.initializers.constant(rates), names=knots)
         if count > 1:
             self.pre = _vectors(self, "q_pre", count, self.features)
-            self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
+            self.pre_bias = _vectors(self, "pre_bias", self.rows, count, names=knots)
         if count > 1 and mixed:
             self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
             identity = 2 * np.eye(count, dtype=np.float32)
             self.mix_bias = tuple(tuple(self.param(
-                f"update_mix_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
+                f"update_mix_{named(r)}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
                 for i, row in enumerate(identity)) for r in mixed)
 
     @property
@@ -401,19 +411,27 @@ def legacy_tables(names: Collection[str], stored: Collection[str]) -> dict[str, 
     `update_rate_<k>` as `beta_bias_<k s>` and `update_mix_<k>_<lane>` as `mix_bias_<k s>_<lane>`, `s` the
     read rows a knot then held (a shortcut's two, its iterative row first), so a run resumes such a
     checkpoint, each update row from what its knot's first row learned (row 17119); none where `stored`
-    holds the tables under their own names, or holds none."""
-    updates = sum(1 for name in names if (found := _TABLE.fullmatch(name)) and found[1] == "rate")
+    holds the tables under their own names, or holds none. The knots are the step's rows over the template's
+    last knot and one (a knot names its table, `CrossPassMemory.knots`, the last always among them): a
+    message loop's memory of a knot no count reaches, its rows a knot each, maps its held knots alone."""
+    knots = [int(found[2]) for name in names if (found := _TABLE.fullmatch(name)) and found[1] == "rate"]
     rows = sum(1 for name in stored if re.fullmatch(r"beta_bias_\d+", name))
-    if not updates or not rows or rows % updates:
+    if not knots or not rows or rows % (max(knots) + 1):
         return {}
+    step = rows // (max(knots) + 1)
     legacy = {}
     for name in names:
         if (found := _TABLE.fullmatch(name)) and name not in stored:
             kind, row, lane = found.groups()
-            held = f"{_LEGACY[kind]}_{int(row) * (rows // updates)}{lane or ''}"
+            held = f"{_LEGACY[kind]}_{int(row) * step}{lane or ''}"
             if held in stored:
                 legacy[name] = held
     return legacy
+
+
+def legacy_named(name: str) -> bool:
+    """Whether `name` is a memory table's under the names an earlier Dew gave them (`legacy_tables`)."""
+    return re.fullmatch(rf"(?:{'|'.join(_LEGACY.values())})_\d+(?:_\d+)?", name) is not None
 
 
 def _memory_logits(rows, inverse, weights, query, bias):

@@ -33,10 +33,11 @@ import traceback
 import types
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
+from jax._src.core import ManualAxisType
 
 from dew import _cache, _isolated, _pool, _records
 from dew.nn.kernels import generation
@@ -77,11 +78,24 @@ libraries a trace of Dew's reads states of. A variable of another's (a user's ow
 left out: a worker imports no module but these and the ones their values name."""
 
 
+class Certifying(NamedTuple):
+    """Where a launch's call was taken, as its certification lowers it (`report._certifying_placement`,
+    `report.lowered_launch`): the mesh its operands are placed on, the axes its call holds manual, whether its
+    call's trace held the mesh as JAX's concrete one (which its kernels' names state), and whether its map
+    checked variance (`check_vma`, which its operands' and kernels' types read)."""
+
+    mesh: jax.sharding.Mesh
+    manual: frozenset
+    concrete: bool
+    checked: bool
+
+
 @dataclasses.dataclass(frozen=True)
 class Placement:
-    """The devices a launch is certified on (`report._certifying_placement`) as a worker stands for them: the
-    generation, kind and multiprocessors of their GPU, which its kernels' abstract devices state, the mesh's
-    device ids, shape, axes and their types, and the axes its call holds manual."""
+    """The devices a launch is certified on (`Certifying`) as a worker stands for them: the generation, kind
+    and multiprocessors of their GPU, which its kernels' abstract devices state, the mesh's device ids, shape,
+    axes and their types, the axes its call holds manual, whether its call held the mesh as JAX's concrete
+    one, and whether its map checked variance."""
 
     generation: str
     device_kind: str
@@ -91,14 +105,33 @@ class Placement:
     axis_names: tuple[str, ...]
     axis_types: tuple
     manual: frozenset[str]
+    concrete: bool
+    checked: bool
 
     @classmethod
-    def of(cls, placement: tuple[jax.sharding.Mesh, frozenset]) -> "Placement":
-        mesh, manual = placement
+    def of(cls, placement: Certifying) -> "Placement":
+        mesh = placement.mesh
         device = mesh.devices.flat[0]
         return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
                    tuple(int(at) for at in mesh.device_ids.flat), tuple(mesh.devices.shape),
-                   tuple(mesh.axis_names), tuple(mesh.axis_types), frozenset(manual))
+                   tuple(mesh.axis_names), tuple(mesh.axis_types), frozenset(placement.manual),
+                   placement.concrete, placement.checked)
+
+    @classmethod
+    def mapped(cls, device, held: jax.sharding.AbstractMesh, checked: bool) -> "Placement":
+        """A map's placement on `device`'s GPU where it was staged on no concrete mesh (`jax.shard_map`
+        under a compile point with no `jax.set_mesh` around it, `report._certifying_placement`): its
+        abstract mesh `held`'s axes and sizes, each of its own type but those it holds manual, which the
+        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors."""
+        manual = jax.sharding.AxisType.Manual
+        return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
+                   tuple(range(held.size)), tuple(held.axis_sizes), tuple(held.axis_names),
+                   tuple(jax.sharding.AxisType.Auto if kind == manual else kind for kind in held.axis_types),
+                   frozenset(held.manual_axes), concrete=False, checked=checked)
+
+    def certifying(self) -> Certifying:
+        """Where its parent certified the launch, on its compile-only mesh (`mesh`)."""
+        return Certifying(self.mesh(), self.manual, self.concrete, self.checked)
 
     def mesh(self) -> jax.sharding.Mesh:
         """Its mesh over compile-only devices of its GPU, each by its own device id."""
@@ -111,11 +144,25 @@ class Placement:
 
 @dataclasses.dataclass(frozen=True)
 class _Array:
-    """An array operand of a launch as its recipe carries it, by its shape and its dtype's name: a lowering
-    reads no operand's values (`tuning.KernelOp.lowering`)."""
+    """An array operand of a launch as its recipe carries it, by its shape, its dtype's name and its manual
+    axis type in its call's map (the axes it varies over, reduced or unreduced along): a lowering reads no
+    operand's values (`tuning.KernelOp.lowering`), but a kernel's name reads its types
+    (`report.lowered_launch`)."""
 
     shape: tuple[int, ...]
     dtype: str
+    manual: ManualAxisType
+
+    @classmethod
+    def of(cls, leaf) -> "_Array":
+        return cls(tuple(leaf.shape), str(leaf.dtype), jax.typeof(leaf).mat)
+
+    def spec(self, held: jax.sharding.AbstractMesh) -> jax.ShapeDtypeStruct:
+        """Its type as the worker's launch takes it, typed as its parent's was on its call's map's mesh
+        `held` (`programs.manual_spec`)."""
+        from dew.nn.programs import manual_spec
+
+        return manual_spec(self.shape, jax.numpy.dtype(self.dtype), self.manual, held)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -151,7 +198,7 @@ class _Taken:
     config: Hashable
     reverse: bool
     target: "GpuTarget"
-    placement: tuple[jax.sharding.Mesh, frozenset]
+    placement: Certifying
     states: tuple
     context: contextvars.Context
     axes: Sequence
@@ -167,6 +214,8 @@ class Lowered:
     read: dict[str, dict[str, str]]
     seconds: float
     error: str | None = None
+    taken: tuple[str, ...] = ()
+    """The keys of the kernels it read where its parent's directory held them (`read`'s)."""
     unkeyed: tuple[str, ...] = ()
     """The kernels it lowered keying none (`kept_lowerings.lowering_key`'s None), lowered here again."""
     notes: tuple[str, ...] = ()
@@ -201,8 +250,8 @@ def tally() -> dict[str, int]:
         return dict(_TALLY)
 
 
-def shipped(op, arguments, config: Hashable, reverse: bool, target, placement: tuple[jax.sharding.Mesh,
-            frozenset], asked: int) -> Future | None:
+def shipped(op, arguments, config: Hashable, reverse: bool, target,
+            placement: Certifying, asked: int) -> Future | None:
     """Send the launch certification asks for (`report.certified`) to this process's lowering workers, the
     `asked`th of its block, started here at a block's `STARTING`th: the future of what a worker made of it
     (`Lowered`), which its certification waits on as it lowers it (`awaited`); None where it is lowered here
@@ -342,7 +391,7 @@ class _Workers:
                     future.set_exception(NotLowered(f"shipping it raised {error!r}"))
                     continue
                 served += 1
-                kept_lowerings.received(lowered.made)
+                kept_lowerings.received(lowered.made, lowered.taken)
                 _told("lowered", len(lowered.made))
                 if lowered.read:
                     _told("read", len(lowered.read))
@@ -492,9 +541,8 @@ def _recipe(taken: _Taken) -> Recipe:
     inputs = None if taken.inputs is None else {
         field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
         if field.name != "mesh"}
-    arguments = jax.tree.map(lambda leaf: _Array(tuple(leaf.shape), str(leaf.dtype))
-                             if hasattr(leaf, "shape") and hasattr(leaf, "dtype") else leaf,
-                             dict(taken.arguments.arguments))
+    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if hasattr(leaf, "shape") and hasattr(leaf, "dtype")
+                             else leaf, dict(taken.arguments.arguments))
     return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
@@ -581,10 +629,12 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
 
     from dew.nn.kernels.templates import report
 
-    mesh = recipe.placement.mesh()
+    placed = recipe.placement.certifying()
+    mesh = placed.mesh
+    held = mesh.abstract_mesh.update_axis_types(dict.fromkeys(recipe.placement.manual,
+                                                              jax.sharding.AxisType.Manual))
     arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, jax.numpy.dtype(leaf.dtype))
-        if isinstance(leaf, _Array) else leaf, recipe.arguments))
+        lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf, recipe.arguments))
     provider = _Making(recipe.directory, report.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}
@@ -603,15 +653,16 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             restored = generation.assumption()
             stack.enter_context(generation.assumed(recipe.target) if restored is None
                                 else generation.as_target(recipe.target))
-            report.lowered_launch(recipe.op, arguments, recipe.config, (mesh, recipe.placement.manual),
-                                  recipe.reverse, _facts(recipe.inputs, mesh))
+            report.lowered_launch(recipe.op, arguments, recipe.config, placed, recipe.reverse,
+                                  _facts(recipe.inputs, mesh))
 
     noted = _Noted()
     # Held past the trace's install of this process's own store at its first kernel (`mosaic.kernel`).
     with noted.held(), kept_lowerings.holding(provider):
         contextvars.copy_context().run(lower)
     return Lowered(tuple(provider.made), provider.read, time.perf_counter() - began,
-                   unkeyed=tuple(provider.unkeyed), notes=tuple(noted.lines) if provider.unkeyed else (),
+                   taken=tuple(provider.taken), unkeyed=tuple(provider.unkeyed),
+                   notes=tuple(noted.lines) if provider.unkeyed else (),
                    peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)
 
 
@@ -701,14 +752,16 @@ class _Making(kept_lowerings.PallasLowerings):
         super().__init__(directory, identity)
         self.made: list[kept_lowerings.Made] = []
         self.read: dict[str, dict[str, str]] = {}
+        self.taken: list[str] = []
         self.unkeyed: list[str] = []
 
     def lookup(self, request) -> bytes | None:
-        if kept_lowerings.lowering_key(request, self.identity(request.name)) is None:
+        if (key := kept_lowerings.lowering_key(request, self.identity(request.name))) is None:
             self.unkeyed.append(request.name)
         artifact = super().lookup(request)
-        if artifact is not None:
+        if artifact is not None and key is not None:
             self.read[request.name] = kept_lowerings.key_parts(request, self.identity(request.name))
+            self.taken.append(key)
         return artifact
 
     def store(self, request, artifact: bytes) -> None:

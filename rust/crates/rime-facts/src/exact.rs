@@ -209,7 +209,9 @@ fn any_below(limbs: &[u64; SUM_LIMBS], at: usize) -> bool {
 
 /// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
 /// counts the summands and `limbs[1..]` keep their bits in order, so a harness reads the summands
-/// an accumulator was fed without the model checker reasoning about the sum.
+/// an accumulator was fed without the model checker reasoning about the sum; and a finish that
+/// returns any nonnegative finite value, noting which accumulator it finished and the value, so a
+/// harness checks the value reaches its output.
 #[cfg(kani)]
 impl ExactSum {
     pub fn kani_record(&mut self, x: f64) {
@@ -218,14 +220,40 @@ impl ExactSum {
         self.limbs[0] += 1;
     }
 
-    pub fn kani_unfinished(&self) -> f64 {
-        0.0
-    }
-
     /// The recorder's count (`0`), then each summand's bits in order (`1..`).
     pub fn kani_recorded(&self, i: usize) -> u64 {
         self.limbs[i]
     }
+
+    pub fn kani_finish_any(&self) -> f64 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let v: f64 = kani::any();
+        kani::assume(v.is_finite() && v >= 0.0);
+        kani_finishes::COUNT.fetch_add(1, Relaxed);
+        kani_finishes::FROM.store(self as *const Self as usize, Relaxed);
+        kani_finishes::BITS.store(v.to_bits(), Relaxed);
+        v
+    }
+
+    /// The finishes so far: their count, and the last one's accumulator address and value.
+    pub fn kani_finished() -> (usize, usize, f64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        (
+            kani_finishes::COUNT.load(Relaxed),
+            kani_finishes::FROM.load(Relaxed),
+            f64::from_bits(kani_finishes::BITS.load(Relaxed)),
+        )
+    }
+}
+
+/// What `kani_finish_any` noted.
+#[cfg(kani)]
+mod kani_finishes {
+    use core::sync::atomic::{AtomicU64, AtomicUsize};
+
+    pub static COUNT: AtomicUsize = AtomicUsize::new(0);
+    pub static FROM: AtomicUsize = AtomicUsize::new(0);
+    pub static BITS: AtomicU64 = AtomicU64::new(0);
 }
 
 #[cfg(test)]

@@ -1683,37 +1683,27 @@ class _Passes:
         return x
 
     def sow_walk(self, module, bank, passes):
-        """Publish detached offsets. Counted walks keep at most one intermediate bank."""
+        """Publish the walk's endpoints, each whole and detached: a `FieldPoint`, its offsets, under memory
+        lanes a `MemoryBank` of them with its lanes and the total pending beside them (the first pass's, the
+        last's, each exit's stacked, the midpoint's), which an objective reads as it is
+        (`dew.objectives.refinement.walks`). Counted walks keep at most one intermediate bank."""
         def keep(name, value):
             if value is not None:
-                module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
+                module.sow(REFINEMENT, name, jax.tree.map(jax.lax.stop_gradient, value))
 
-        def kept(name, held):
-            # A memory's lanes and the total its next evaluation moves them toward, beside its point.
-            if isinstance(held, MemoryBank):
-                keep(f"lanes_{name}", held.lanes)
-                keep(f"pending_{name}", held.pending)
-
-        first = bank_point(self.first_offsets)
         keep("anchor", self.injected)
-        keep("first", first)
-        keep("last", bank_point(bank))
-        kept("last", bank)
+        keep("first", self.first_offsets)
+        keep("last", bank)
         keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
         if self.estimates:
-            history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
-            estimates = bank_point(history)
-            keep("before", first if len(estimates) == 1 else estimates[-2])
-            keep("estimates", estimates)
-            kept("history", history)
+            keep("estimates", jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates))
         if self.mid is not None:
             # The midpoint's time is where the walk stands with it (`state_times`), from which a shortcut's
             # second half steps (`objectives.refinement._shortcut`): read as the time of the evaluation that
             # made it, both halves of a four-pass spread walk took time 0.
             plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
             times = jnp.asarray(state_times(plan), jnp.float32)
-            keep("mid", bank_point(self.mid))
-            kept("mid", self.mid)
+            keep("mid", self.mid)
             keep("mid_time", times[self.mid_step])
             keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
 
