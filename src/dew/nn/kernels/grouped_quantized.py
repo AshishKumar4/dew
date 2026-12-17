@@ -295,7 +295,9 @@ class MosaicStepScaledGmm(_ScaledGmm):
         return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
 
     def _scale_steps(self, ba) -> int:
-        return ba.arguments['scales'][0].shape[0]
+        # A row of its scales each 128-deep step (`step_scales.takes`), its binding's depth's steps: a launch
+        # binds its scales apart from its call (`_ScaledGmm._fwd`'s formats).
+        return -(-ba.arguments['tokens'].shape[1] // SCALE_DEPTH)
 
     def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
         # An epilogue that scales its windows walks each tile's steps from its first: no tail parts them.
