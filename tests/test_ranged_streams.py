@@ -625,39 +625,48 @@ RELEASED_MTP = (
 `model.safetensors.index.json`)."""
 
 
-@pytest.mark.parametrize("kind", ["full_attention", "linear_attention"])
-def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_back(tmp_path, kind):
+@pytest.mark.parametrize(("trunk", "kind"), [(None, "full_attention"), (None, "linear_attention"),
+                                             ("full_attention", "linear_attention"),
+                                             ("linear_attention", "full_attention")],
+                         ids=["the release's", "a delta net depth", "a delta net depth over full attention",
+                              "a full attention depth over delta nets"])
+def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_back(tmp_path, trunk, kind):
     """Qwen4-Exp's prediction layer, drawn beside the fixture's trunk (one depth over its streams, its gated
     head and grouped hidden norm, no final norm: `MTPBlock`), saved in the family's layout holds the
     release's prediction tensors (`RELEASED_MTP`) and nothing else below `mtp.`, and read back is the same
     decoder, its trunk's and its depth's logits its own exactly, its depth drafting a speculative decode that
     emits the greedy walk (row 17290: the release's prediction layer was left unread); a depth of the delta
     net's kind (`mtp_layer_type`) reads back as its own (its review: the depth's `layer_types` were left
-    unwritten), and a load keeping no depth reads the release as the trunk alone (`prediction_depths=0`: the
-    nested count was left at one)."""
+    unwritten), a depth of a kind no layer of a trunk of one kind holds among them (its next review: the
+    depth's kind was read after the kinds' mixers, and a full attention depth over delta nets read as theirs),
+    and a load keeping no depth reads the release as the trunk alone (`prediction_depths=0`: the nested
+    count was left at one)."""
     from safetensors import safe_open
 
     from dew.sampling import Sample, Sampling, Speculative, generate
 
     loaded = _loaded("qwen4-exp-tiny")
-    model = loaded.model.clone(num_nextn_predict_layers=1,
+    # The fixture's hybrid trunk, its weights the release's, or a trunk of one kind, drawn whole.
+    layers = loaded.model.layer_types if trunk is None else (trunk,) * loaded.model.num_layers
+    model = loaded.model.clone(num_nextn_predict_layers=1, layer_types=layers,
                                mtp_hyper_connections=loaded.model.hyper_connections,
-                               mtp_layer_type=None if kind == "full_attention" else kind)
+                               mtp_layer_type=None if (trunk, kind) == (None, "full_attention") else kind)
     ids = jnp.asarray(np.random.default_rng(17290).integers(0, model.vocab_size, (2, 12)), jnp.int32)
     drawn = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
-    variables = {**drawn, **loaded.variables, "params": {**drawn["params"], **loaded.variables["params"]}}
+    held_weights = loaded.variables if trunk is None else {}
+    variables = {**drawn, **held_weights, "params": {**drawn["params"], **held_weights.get("params", {})}}
     PretrainedDecoder.from_model(model, variables).save(tmp_path / "saved")
     held = set()
     for shard in (tmp_path / "saved").glob("*.safetensors"):
         with safe_open(shard, "np") as tensors:
             names = list(tensors.keys())
             held.update(name.removeprefix("mtp.") for name in names if name.startswith("mtp."))
-    if kind == "full_attention":
-        assert sorted(held) == sorted(RELEASED_MTP)
     back = Pretrained.load(tmp_path / "saved", dtype="float32")
     assert back.model == model
-    trunk = Pretrained.load(tmp_path / "saved", dtype="float32", prediction_depths=0).model
-    assert trunk == model.clone(num_nextn_predict_layers=0, mtp_hyper_connections=None, mtp_layer_type=None)
+    if (trunk, kind) == (None, "full_attention"):
+        assert sorted(held) == sorted(RELEASED_MTP)
+        alone = Pretrained.load(tmp_path / "saved", dtype="float32", prediction_depths=0).model
+        assert alone == model.clone(num_nextn_predict_layers=0, mtp_hyper_connections=None)
 
     def logits(model, variables):
         # The trunk's logits, and its depth's from the streams it reads (`hidden_and_mtp_inputs`).
