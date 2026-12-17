@@ -930,6 +930,30 @@ def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell
 
 
 @COMPILES_ON_CPU
+def test_mamba3s_forward_on_a_consumer_blackwell_certifies_on_the_template():
+    """Mamba-3 SISO's forward (the benchmark's `mamba3-siso`: 64 heads of 64, a state of 128) on a
+    compile-only RTX PRO 6000 (sm120, mma.sync on consumer-fed rings): its output launch states its scores
+    as mma.sync's products hold them (`output._output_held`, no lag tile), so the derivation takes a config,
+    which certifies unspilled. Stated at 268 registers at every output block, past a thread's 255, the call
+    went to XLA where ptxas held its output launch at 218."""
+    from tool_support import load
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    bench = load("benchmark_recurrence")
+    arms, _, inputs, _ = bench.jax_parts(bench.SHAPES['mamba3-siso'], host=True)
+    structs = tuple(jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), a.dtype), inputs))
+    before = {id(each) for each in report.certifications()}
+    with (refusals.scope(), generation.assumed('sm120'), generation.routes() as routes,
+          refusals.certifying(compile_only_gpus('sm120')[0])):
+        jax.jit(arms["template"]).trace(*structs).lower(lowering_platforms=('cuda',))
+    assert {route.kernel for route in routes} == {'mosaic_gpu'}, routes
+    binaries = [binary for each in report.certifications() if id(each) not in before
+                for _, binary in each.kernels.values()]
+    assert binaries and not any(binary.refused for binary in binaries), binaries
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
                                     pytest.param('sm103', marks=lowers('sm103')),
                                     'sm120'])
