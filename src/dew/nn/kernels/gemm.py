@@ -484,8 +484,9 @@ def _matrix_hooked(hook: Hook, stored_as: tuple, multiplied: tuple, products: tu
     side lies on none of its dimensions."""
     (d_product, *rest), (matrix, *others), own = products
     laid = hook_sides.matrix_sides(hook.sides, own.shape)
-    if (laid is None or hook.fn is None or rest or others or d_product is None or work is not None
-            or len(stored_as) != 1 or plain['transpose_rhs'] or plain['first'] is not None):
+    if (laid is None or hook.fn is None or rest or others or d_product is None
+            or jnp.dtype(work) != jnp.dtype(compute) or len(stored_as) != 1 or plain['transpose_rhs']
+            or plain['first'] is not None):
         raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
             "matrix_side", "a matrix's cotangent's consumers fuse into one plain matrix's kernel gradient, "
             "one result, its sides spanning the matrix's dimensions"), iter(()))
