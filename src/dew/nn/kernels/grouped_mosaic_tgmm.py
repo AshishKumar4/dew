@@ -107,21 +107,28 @@ class MosaicTgmm(_Mosaic):
 
         return mosaic_tgmm.walked_family(tile, self._operand_dtype(ba), target)
 
-    def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
-        # A tile's walks: a dense call's one of its stated steps; a grouped call's each group's rows its own
-        # whole steps from its first, stated where its sizes are constants of the call, else their total the
-        # rows' steps (`walked_rows`), each walk's length set as it runs.
+    def _stated_walks(self, ba, tile: tiling.Tiles) -> tuple[int, ...] | None:
+        """Each group's walk's whole steps at `tile` where the call states its sizes (host constants, read
+        from the call as bound: its probes' stand-ins, `_aligned`, hold its sizes' shape alone), else None:
+        the one statement its span's candidates (`_spanned_steps`) and its price (`_span_walks`) read."""
         from .templates.gemm import row_tiles
 
+        sizes = ba.arguments['sizes']
+        if ba.arguments.get('dense') or not row_tiles.static(sizes):
+            return None
+        return tuple(-(-int(size) // tile.block_k) for size in np.asarray(sizes))
+
+    def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
+        # A tile's walks: a dense call's one of its stated steps; a grouped call's each group's rows its own
+        # whole steps from its first, stated where its sizes are constants of the call (`_stated_walks`),
+        # else their total the rows' steps (`walked_rows`), each walk's length set as it runs.
         if ba.arguments.get('dense'):
             return SpanWalks((steps,), steps, 1)
-        ran, tile = self._ran(ba, tile, target)
-        sizes = ran.arguments['sizes']
-        if row_tiles.static(sizes):
-            stated = tuple(-(-int(size) // tile.block_k) for size in np.asarray(sizes))
+        if (stated := self._stated_walks(ba, tile)) is not None:
             return SpanWalks(stated, sum(stated), len(stated))
+        ran, tile = self._ran(ba, tile, target)
         rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
-        return SpanWalks(None, -(-rows // tile.block_k), sizes.shape[0])
+        return SpanWalks(None, -(-rows // tile.block_k), ran.arguments['sizes'].shape[0])
 
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
@@ -129,6 +136,9 @@ class MosaicTgmm(_Mosaic):
         # run, each walk's slots its own (`mosaic.ScaleSpans.ragged`).
         from .templates.gemm import pricing
 
+        if (walks := self._stated_walks(ba, tile)) is not None:
+            # Stated groups: spans up to the longest walk's steps, each walk's slots its own.
+            return max(walks) or None
         ran, tile = self._ran(ba, tile, target)
         family = pricing.family_of(tile, self._operand_dtype(ran), target)
         if (stated := self._steps(ran, tile, family, tailed=False)) is not None:

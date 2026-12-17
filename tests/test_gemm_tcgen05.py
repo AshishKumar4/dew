@@ -317,6 +317,30 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_an_mxfp8_kernel_gradient_of_stated_groups_spans_their_whole_steps(generation_name):
+    """Row 16429 review: an MXFP8 kernel gradient of two 256-row groups whose sizes the call states (host
+    constants, two 128-row steps a walk): its span's candidates and its price read the walks it states
+    (`MosaicTgmm._stated_walks`, from the call as bound: its probes' stand-ins hold the sizes' shape alone),
+    so a span of two copies one box a walk, two in all, and the tile takes it."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    rows, depth, width = 512, 2560, 9216
+    sizes = np.asarray([256, 256], np.int32)
+
+    def gradient(x, dy):
+        lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
+        return grouped_quantized.MosaicMxTgmm()(lhs.codes.T, rhs.codes.T, sizes, out_dtype="float32",
+                                                interpret=False, dense=False,
+                                                mx_scales=(lhs.scales, rhs.scales))
+
+    with generation.assumed(generation_name), tuning.seen() as launched:
+        jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16))
+    [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+    assert isinstance(config, tiling.Tiles) and 256 // config.block_k == 2 == config.scale_span, config
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 @pytest.mark.parametrize("rows", [12288, 256])
 def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(generation_name, rows):
     """Row 17306: the 4B's up projection in the blockwise FP8 recipe (`projections.blockwise_fp8_projection`,
