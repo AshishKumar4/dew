@@ -417,7 +417,7 @@ fitted to them, and a rule set ships only with measured receipts.
   identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
   `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves
   out costs a trace, never a stale program; per-launch compile refusals are recorded and re-validated per cached
-  entry through `_cache.holding` and `report.refusals_of`, so a refusal on one launch invalidates only entries
+  entry through `_cache.holding` and `refusals.refusals_of`, so a refusal on one launch invalidates only entries
   that read it), and written into each later lowering holding the region, reporting the
   kernels' routes and launches its trace reported: otherwise a step's relowerings and its planner's
   candidates trace every region again.
@@ -526,14 +526,14 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   process to compile the same program, and one process repeating itself cannot catch an ordering that follows
   object identity or string hashing. The e-graph is built in equation order and runs with one thread, and the
   prices read only pool-agreed facts (§1.6).
-- **Compile time:** the pass's seconds per program are recorded (`report.passes`, §6.8) and measured on the 4B
+- **Compile time:** the pass's seconds per program are recorded (`records.passes`, §6.8) and measured on the 4B
   and 9B steps' compiles. A step compiled ahead records its planning's seconds by part
   (`AheadOfTime.planned_parts`: JAX's traces, the algebra's passes, JAX's lowerings and XLA's compiles, each
   summed over the planning's threads) beside their whole (`planned_seconds`), for the perf gate's compile
   rows to report (rows 5339 and 6108). It is a reported measurement, not a
   gate.
 - **Report:** each region's rule sets that fired and each program's whole pass's seconds go in the one kernel
-  report (`dew.nn.kernels.templates.report`: `report.rewrites`, `report.passes`; §6.8).
+  report (`dew.nn.kernels.templates.report`: `records.rewrites`, `records.passes`; §6.8).
 
 ## 4. What it replaces, and what it leaves
 
@@ -1136,12 +1136,12 @@ class Rewrite:                        # one region's
 
 ### 6.8 The report
 
-`AlgebraReport` joins the one kernel report (`dew.nn.kernels.templates.report.rewrites`), beside the kernels'
+`AlgebraReport` joins the one kernel report (`dew.algebra.records.rewrites`), beside the kernels'
 misses, as each program traces, recorded by the algebra (`dew.algebra.records`), whose records the report reads
 and scopes; a relowering's rewrites join it only where its replacement compiles. A compiled
 step records its search's rewrites with its kernels (`StepCompiled.plan`'s `kernels`: its `rewrites`, and
-beside them `passes`, the seconds of each traced program's whole pass, `report.passes`). It is one record a
-region the pass read (`report.rewrites`), each holding:
+beside them `passes`, the seconds of each traced program's whole pass, `records.passes`). It is one record a
+region the pass read (`records.rewrites`), each holding:
 - the count of the region's equations, and of the roots whose cheaper form the program took;
 - the price before and after, none for a region no rule may fire in (`rules.reorderable`), which is never
   built and so never priced: a missing price stays missing, never zero;
@@ -1150,7 +1150,7 @@ region the pass read (`report.rewrites`), each holding:
 - the seconds its derivation took, and whether an earlier window of its structure derived it.
 
 Each program's whole pass, its walks of the program among them, is recorded beside them in seconds
-(`report.passes`), by both entries (`program._passed`: a jit's trace at the compile point and
+(`records.passes`), by both entries (`program._passed`: a jit's trace at the compile point and
 `rewritten(fn)`'s own), and kept through a relowering's commit as its rewrites are.
 
 ### 6.9 Derived template forms
@@ -1340,8 +1340,8 @@ a derived form replaces a hand-written one only where it states the walk, passes
   remained unchanged and produced no report or recorded fact. This decision uses the same rule and
   primitive identities, the pass's code and the kernel choices in scope. A registered rule set is
   immutable once built (`Rules.declared`). A set registered at run time stores nothing. Each outcome is
-  counted in the kernel report (`report.stored`) and a plan's kernel record, the plan's search's own
-  (`report.recording`). A cold attention step's forms, a large part of its cold compile, read back in a
+  counted in the kernel report (`records.stored`) and a plan's kernel record, the plan's search's own
+  (`refusals.recording`). A cold attention step's forms, a large part of its cold compile, read back in a
   fresh process with the store alone warm, the step faster to its first run, its program the same.
 - A declaration's tiles of one class of sizes take one derivation: the class's canonical sizes'
   (`derive._classed`). A class is its region's structure with each extent past one a symbol and what a

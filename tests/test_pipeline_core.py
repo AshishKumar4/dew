@@ -274,6 +274,14 @@ def test_dependency_change_preserves_global_resume_only_when_derived_order_match
         changed.check(plan.record())
 
 
+def conditioned(facts):
+    """The step depending on an encoder (`conditioned_step.Conditioned`), configured from a store's facts."""
+    from conditioned_step import Conditioned
+
+    del facts
+    return Conditioned()
+
+
 def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_naming_its_path_now():
     """A position saved before the encoders that bind a released checkpoint moved to dew.interop (row 5996)
     names an encoder step's dependency by its dew.inputs path: its plan reads as one naming the path it has
@@ -290,6 +298,17 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+    # A read into memory through a step configured from its store's facts, which depends on the encoder: the
+    # memory read runs it over the store, and the facts Dew writes of the store it made name the step it ran,
+    # read as the plan's steps are (row 17385: read as a store's own).
+    rows = Pipeline(Memory([{"id": index} for index in range(4)], identity="ids"))
+    memory = compile(rows.map(Configured(conditioned, needs=())).batch(2), read="memory").plan
+    assert memory is not None
+    held = json.loads(json.dumps(memory.record()))
+    (ran,) = held["manifest"]["source"]["sources"][0]["steps"]
+    encoder = ran["dependencies"]["encoder"]
+    encoder["class"] = encoder["class"].replace("dew.interop.", "dew.inputs.")
+    assert memory.check(held) == ()
     # A step configured with a token layout's bound, saved before the layout left `dew.batch` (row 17332).
     bounded = StepIdentity("bound", "{}", exact=True, dependencies={
         "bound": {"class": "dew.layout:SegmentBound", "fields": {"max_segments": 4}}})
@@ -554,4 +573,91 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
     assert b"dew.interop.source_options" in options and b"dew.config.trainer" not in options
     earlier = codec.decode(spelled(options, b"dew.interop.source_options", b"dew.config.trainer"))
     assert isinstance(earlier, SourceOptions)
+
+
+def test_a_store_named_by_a_moved_classs_earlier_path_resumes_under_that_name():
+    """A store its user names with the text of a moved class's earlier path: a saved plan reads the name as
+    given, as it reads every string no record names a class by, so the run resumes where it stopped (row
+    17341: a saved plan read every string holding a moved class's earlier path as its path now)."""
+    def opened():
+        named = Memory([{"id": index} for index in range(12)], identity="dew.batch.Coordinates")
+        chain = Pipeline(named).repeat().batch(2).read("indexed")
+        return contextlib.closing(compile(chain, loading=READ, resume="exact").train(DataPartition()))
+
+    with opened() as reader, opened() as resumed:
+        next(reader)
+        resumed.set_state(reader.get_state())
+        assert next(resumed)["id"].tolist() == next(reader)["id"].tolist()
+
+
+def test_a_replayed_stream_saved_naming_its_layout_where_it_moved_replays():
+    """A replayed stream whose batches hold a token layout, its position saved by a Dew that wrote the layout
+    naming `dew.layout` (between its move and row 17340): the digest it saved is one its batch is
+    (`codec.content_fingerprints`), so it replays, and another batch's is refused (row 17340: only this
+    Dew's digest read). The second digest is the layout's content as that Dew wrote it: its artifact's
+    schema naming `dew.layout`."""
+    import hashlib
+
+    from dew.data.dataset import Replayed, batch_digest
+    from dew.data.sources import codec
+    from dew.layout import SegmentBound
+
+    def batches():
+        return iter([{"id": np.arange(2) + 2 * step, "bound": SegmentBound(4)} for step in range(3)])
+
+    held = codec.unpack_dict_of_byte_arrays(codec.encode(SegmentBound(4), canonical=True))
+    then = codec.pack_dict_of_byte_arrays({**held,
+                                            "schema": held["schema"].replace(b"dew.batch", b"dew.layout")})
+    assert codec.content_fingerprints(SegmentBound(4))[1] == hashlib.sha256(then).digest()
+    stream = Replayed(batches)
+    list(itertools.islice(stream, 2))
+    digests = codec.content_fingerprints(list(batches())[1], opaque=True)
+    assert len(digests) == 2 and digests[0].hex() == batch_digest(list(batches())[1])
+    state = {**stream.get_state(), "last": digests[1].hex()}
+    resumed = Replayed(batches)
+    resumed.set_state(state)
+    assert next(resumed)["id"].tolist() == [4, 5]
+    with pytest.raises(ValueError):
+        Replayed(batches).set_state({**state, "read": 1})
+
+
+def test_a_saved_plan_reads_moved_classes_its_steps_describe_and_leaves_its_facts_as_written():
+    """A position saved before the token layout left `dew.batch` (row 17332), whose step declares an identity
+    and is described by its fields, one naming a layout's bound (`StepIdentity.of`'s structured
+    configuration beside its declared name): its description reads as the bound's path now, so the run
+    resumes; a declared identity that spells the earlier path, and a store's own facts holding the text
+    of a class record (its label), read as written, the plan that wrote them resuming as it is (row
+    17341: declared steps were left unread, and every class-like key anywhere rewritten)."""
+    def plan_of(config: str, declared: str, label) -> Plan:
+        step = StepIdentity("bound", config, exact=True, declared=declared)
+        manifest = Manifest({"sources": [{"store": "memory", "label": label}]}, (step,))
+        return Plan("global", manifest, {"seed": 0}, {})
+
+    def described(path: str) -> str:
+        return json.dumps({"bound": {"class": path, "max_segments": 4}, "class": "steps.Bounded"},
+                          sort_keys=True)
+
+    live = plan_of(described("dew.layout.SegmentBound"), "bounded@1", "memory")
+    held = json.loads(json.dumps(live.record()))
+    held["manifest"]["steps"][0]["config"] = described("dew.batch.SegmentBound")
+    assert live.check(held) == ()
+    labelled = plan_of("dew.batch.SegmentBound@1", "dew.batch.SegmentBound@1",
+                       {"class": "dew.batch.Coordinates"})
+    assert labelled.check(json.loads(json.dumps(labelled.record()))) == ()
+
+
+def test_a_store_whose_facts_hold_a_plans_shape_resumes_with_them_as_written():
+    """A store whose own facts (`Source.fingerprint`, its lineage) hold a list named `steps` of records
+    shaped as a plan's step identities, one naming a moved class's earlier path, and one whose facts are
+    keyed as a memory read's are: a saved plan reads and hashes a store's facts as written, never as a
+    plan's steps, where no memory read of this process made the store, so the plan that wrote them resumes
+    as it is (row 17385: the facts were read as steps and the moved class's path rewritten)."""
+    lineage = {"steps": [{"name": "dew.batch.Coordinates", "config": "dew.batch.Coordinates",
+                          "declared": None, "exact": True}]}
+    # Its own facts as a memory read's are keyed, a store it read, the facts it derived and its steps.
+    made = {"materialized": {"store": "upstream"}, "derived": {}, **lineage}
+    for facts in ({"store": "lineage", "lineage": lineage}, made):
+        plan = Plan("global", Manifest({"sources": [facts]}, ()), {"seed": 0}, {})
+        held = json.loads(json.dumps(plan.record()))
+        assert plan.check(held) == ()
 

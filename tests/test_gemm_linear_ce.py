@@ -125,9 +125,9 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
 def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
     """`MOSAIC_LINEAR_CE` at a 4B model's head (8192 tokens of 2560 features into 151936 words, bf16) compiled
     for a compile-only sm90 at the tile its derivation takes, a wgmma one, no compile refusing it (spilling,
-    or its warpgroup MMAs serialized: `report.refused`): its summaries written from registers, where a staged
-    bulk copy's alignment check between its tiles serialized every wgmma tile's MMAs (C7520) and the launch
-    stepped down to a spilling mma.sync tile."""
+    or its warpgroup MMAs serialized: `refusals.refused`): its summaries written from registers, where a
+    staged bulk copy's alignment check between its tiles serialized every wgmma tile's MMAs (C7520) and the
+    launch stepped down to a spilling mma.sync tile."""
     x = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((8192,), jnp.int32)
@@ -302,7 +302,7 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
     """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
     bf16) for a compile-only sm90, its rows' predictions formed too: its one launch stores the chunk's
     logits at their own shape beside its row terms, a wgmma tile its derivation's, no compile refusing it
-    (spilling, or its warpgroup MMAs serialized: `report.refused`)."""
+    (spilling, or its warpgroup MMAs serialized: `refusals.refused`)."""
     terms = functools.partial(linear_ce.head_terms, best=True)
     states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
     table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
@@ -327,7 +327,7 @@ def test_a_wide_heads_terms_and_predictions_keep_their_pair_tile_on_sm100():
     """`MOSAIC_LINEAR_CE` as `linear_ce.head_terms` launches it on a GPU at a B200 step's whole head
     (`B200_HEAD`, bf16: its logits stored, rounded to bf16, its rows' predictions formed) for a compile-only
     sm100: it keeps the tcgen05 pair tile its derivation takes, no compile refusing it (a spill,
-    `report.refused`), its rows reduced in tensor memory's own layout. Reduced in its epilogue's, every
+    `refusals.refused`), its rows reduced in tensor memory's own layout. Reduced in its epilogue's, every
     tcgen05 tile spilled and the launch stepped down to an mma.sync tile, 4.3x slower."""
     tokens, features, vocab = B200_HEAD
     x = jax.ShapeDtypeStruct((tokens, features), jnp.bfloat16)
@@ -487,7 +487,7 @@ def test_a_4b_heads_fused_loss_takes_whole_products_over_its_unpadded_head_on_sm
     the vocabulary (151936 is 593.5 tiles of 256), and takes one whose last column tile is partial, its walk
     pricing every column tile's row summaries beside its products; its launch reads the head's matrix as it
     is, the last column tile partial (`linear_ce._width_partial`), no padded copy of the head made; no
-    compile refusing it (spilling, or its warpgroup MMAs serialized: `report.refused`)."""
+    compile refusing it (spilling, or its warpgroup MMAs serialized: `refusals.refused`)."""
     x = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((8192,), jnp.int32)

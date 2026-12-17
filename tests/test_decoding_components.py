@@ -186,12 +186,19 @@ def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_
     ranking of their own values; and a row keeping a NaN or an infinity, whose nucleus `TopP` finds none of,
     keeps it for a later transform to repair (`RemoveInvalidValues`) (row 17288's review: the fused filter
     left out the coalesced entries by top-k's order, and filtered the NaN, which the repair then read as the
-    float floor rather than zero)."""
+    float floor rather than zero); and ties at the cutoff whose share of the mass rounds to none, a cold
+    row's, left out as their cumulative sum of zero leaves them, under a top-p of one too (row 17384's
+    review: their count was read as zero over zero)."""
     with jax.enable_x64():
         logits = jnp.asarray([[1.0, 1.0, 1.00000001]], jnp.float64)
         chained = decoding.chain((decoding.TopK(2), decoding.as_pytree(decoding.TopP(0.25))))
         np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)),
                                       np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, 2, 0.25)))
+    cold = jnp.asarray([[0.0, -120.0, -120.0, -130.0], [-120.0, 0.0, -120.0, -120.0]], jnp.float32)
+    for p in (1.0, 0.9):
+        chained = decoding.chain((decoding.TopK(3), decoding.as_pytree(decoding.TopP(p))))
+        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, cold)),
+                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(cold, 3, p)))
     drawn = np.random.default_rng(17288).normal(scale=2.0, size=(2, 31))
     drawn[0, 5], drawn[1, 3] = np.nan, np.inf
     logits = jnp.asarray(drawn, jnp.float32)
@@ -202,13 +209,16 @@ def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_where_it_lies():
-    """A chain whose top-k a top-p follows (`top_k_top_p_kept`) over logits two Explicit axes split, a served
-    batch's rows and its vocabulary, filters each entry where it lies, as the two in turn filter the whole
-    row off the mesh: over drawn rows, and rows whose ties at the cutoff span both vocabulary shards, the
-    tail's left out by their places across the shards; its collectives gather no row's vocabulary, only the
-    shards' `k` candidates and their counts (row 17288's review: a map over the rows alone gathered every
-    row's vocabulary onto each device)."""
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_where_it_lies(rows_axis):
+    """A chain whose top-k a top-p follows (`top_k_top_p_kept`) over logits a served batch's rows and an
+    Explicit axis its vocabulary split, the rows' axis Explicit too or Auto (a mixed mesh's data), filters
+    each entry where it lies, as the two in turn filter the whole row off the mesh: over drawn rows, and rows
+    whose ties at the cutoff span both vocabulary shards, the tail's left out by their places across the
+    shards in one pass; its collectives gather no row's vocabulary, only the shards' `k` candidates and
+    their counts, and it loops over nothing (row 17288's review: a map over the rows alone gathered every
+    row's vocabulary onto each device; row 17384: a map over every axis gathered the Auto axis's rows; row
+    17387: the tied tail's places were found by a search a vocabulary scan and a collective a step)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.telemetry import hlo
@@ -218,7 +228,7 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     drawn = np.concatenate([rng.normal(scale=2.0, size=(4, width)), rng.integers(-2, 2, (4, width))])
     logits = jnp.asarray(drawn, jnp.float32)
     chained = decoding.chain((decoding.TopK(k), decoding.as_pytree(decoding.TopP(0.8))))
-    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Explicit,) * 2,
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
                          devices=jax.devices()[:4])
     with jax.set_mesh(mesh):
         rows = jax.device_put(logits, NamedSharding(mesh, P("data", "tensor")))
@@ -229,6 +239,8 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     def widest(shape) -> int:
         return max([*shape.dimensions, *(widest(part) for part in shape.tuple_shapes)], default=0)
 
-    gathered = [(each.opcode, widest(each.proto.shape)) for module in hlo.compiled_modules(compiled)
-                for each in hlo.instructions(module) if each.opcode.startswith("all-gather")]
+    ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
+    gathered = [(each.opcode, widest(each.proto.shape)) for each in ops
+                if each.opcode.startswith("all-gather")]
     assert gathered and all(size < width // 2 for _, size in gathered), gathered
+    assert not [each.opcode for each in ops if each.opcode == "while"]

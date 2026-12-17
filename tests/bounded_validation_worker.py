@@ -103,7 +103,14 @@ def evicted_validation(args) -> dict:
 
     evaluation.fetched = unfetched
     agreed = survivals()
-    return {"step": hosted_fit(args), "survived": agreed}
+    if jax.process_index() != 1:
+        return {"step": hosted_fit(args), "survived": agreed}
+    # Rank 1's fit runs inside a handler of its caller's own failure, which its run takes for none of its own
+    # (`Trainer.fit`'s close): every rank trains and closes alike.
+    try:
+        raise LookupError("a failure this rank's caller is handling")
+    except LookupError:
+        return {"step": hosted_fit(args), "survived": agreed}
 
 
 def hosted_fit(args) -> int:
@@ -161,14 +168,21 @@ def scored_fit(args, steps: int = 3) -> int:
     return int(trainer.fit(data, steps=steps, eval_every=1, log_every=1).step)
 
 
-def stopped(fit: Callable[[], int]) -> dict:
-    """What stopped this rank's `fit`, by its type, and whether a note rides it (a cleanup's failure on top
-    of it); None where it trained to its end."""
+UNPLACED = "live weights this rank cannot put back on its devices"
+"""The failure rank 1's rollback raises (`unrestoring`), which a note on the failure a fit stops on names."""
+
+
+def stopped[R](fit: Callable[[], R]) -> dict:
+    """What stopped this rank's `fit`, by its type and the agreement a peer's failure was heard at (a
+    `PeerFailure`'s phase), and whether a note on it names the rollback's injected failure (`UNPLACED`, a
+    cleanup's failure on top of it); None where it ran to its end."""
     try:
         fit()
     except (Exception, KeyboardInterrupt) as stop:  # the stop itself is the report
-        return {"stopped": type(stop).__name__, "noted": bool(getattr(stop, "__notes__", ()))}
-    return {"stopped": None, "noted": False}
+        notes = getattr(stop, "__notes__", ())
+        return {"stopped": type(stop).__name__, "phase": getattr(stop, "phase", None),
+                "noted": any(UNPLACED in note for note in notes)}
+    return {"stopped": None, "phase": None, "noted": False}
 
 
 def interrupted_validation(args) -> dict:
@@ -221,16 +235,71 @@ def unrestoring() -> None:
     def unplaced(self, state, shardings, hosted):
         if jax.process_index() == 1 and hosted and not failed:
             failed.append("restored")
-            raise RuntimeError("live weights this rank cannot put back on its devices")
+            raise RuntimeError(UNPLACED)
         return restored(self, state, shardings, hosted)
 
     evaluation.Evaluator.restored = unplaced
 
 
+def halted_close_run(args) -> dict:
+    """What stopped this rank's direct scoring (`Evaluation.run`, no trainer's outcome after it), its
+    validation read failing on rank 1 alone, which every rank agrees, and rank 1's read then interrupted as
+    it closes: the close's fatal outcome is agreed after the read's, so every rank stops, rank 1 on its
+    interrupt and its peer on the failure it names at the close (`_close_source`, row 17357: the peer stopped
+    on the recoverable read's failure alone)."""
+    return halted_scoring(args, RuntimeError("a validation batch this rank cannot read"), KeyboardInterrupt())
+
+
+def interrupted_read_run(args) -> dict:
+    """What stopped this rank's direct scoring, rank 1's validation read interrupted, which its peer meets as
+    a `PeerFailure` at the read's agreement: every rank meets the close's agreement after it, rank 1 saying
+    its interrupt, so its peer stops on the failure it names there (`_close_source`, row 17357: rank 1 left
+    the agreement its peer entered)."""
+    return halted_scoring(args, KeyboardInterrupt(), None)
+
+
+def halted_scoring(args, read: BaseException, close: BaseException | None) -> dict:
+    """What stopped this rank's direct scoring (`Evaluation.run`) of a validation read that raises `read` on
+    rank 1 alone, its close there `close` (None: as it closes)."""
+    import jax
+
+    from dew.data.dataset import Loading
+    from dew.training.evaluation import Evaluation
+
+    rank = jax.process_index()
+
+    class Halting:
+        def __init__(self, held) -> None:
+            self.held = held
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if rank == 1:
+                raise read
+            return next(self.held)
+
+        def close(self) -> None:
+            if rank == 1 and close is not None:
+                raise close
+            self.held.close()
+
+    trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
+    state, _, _ = trainer.place()
+    data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
+    assert data.val is not None
+    val = data.val
+    return stopped(lambda: Evaluation.run(trainer.objective, state.variables,
+                                          lambda partition: Halting(iter(val(partition))), key=state.key,
+                                          loss=True, mesh=trainer.device_mesh))
+
+
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
          "evicted_validation": evicted_validation, "interrupted_validation": interrupted_validation,
          "interrupted_early_validation": interrupted_early_validation,
-         "unrestored_validation": unrestored_validation}
+         "unrestored_validation": unrestored_validation, "halted_close_run": halted_close_run,
+         "interrupted_read_run": interrupted_read_run}
 
 
 def main(argv=None) -> None:

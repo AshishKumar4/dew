@@ -31,7 +31,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
-import itertools
 import logging
 import math
 import numbers
@@ -42,33 +41,15 @@ from typing import Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import (
-    DagCostModel,
-    EGraph,
-    Schedule,
-    String,
-    Unit,
-    Vec,
-    eq,
-    function,
-    i64,
-    rewrite,
-    rule,
-    ruleset,
-    seq,
-    set_,
-    union,
-    var,
-    vars_,
-)
-from egglog.bindings import EggSmolError
 from jax.extend import core as jcore
 
+import _rime
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
-from dew.algebra import _bind, cost, derive_moments, engine, extract, records, rules, stored, terms
-from dew.algebra.cost import Work
+from dew._rime.algebra import ProgramBuilder, iter_subterms, shape_sexpr
+from dew._rime.algebra_proofs import dtype_name_and_bytes
+from dew.algebra import cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
 from dew.nn.kernels.targets import GpuTarget
@@ -134,574 +115,33 @@ class Reduction:
         return {index: self.ranges[name] for index, name in enumerate(self.operands) if name in self.ranges}
 
 
-# The facts the derivation reads (§6.3), each registered from a parameter's own values or saturated by
-# `_walking`'s rules.
-
-
-@function(merge=lambda old, new: old)
-def walked(term: Term) -> i64: ...
-"""The position of the walked axis in a value."""
-
-
-@function
-def keeps(params: i64) -> Unit: ...
-"""An elementwise equation's parameters: the walked axis where its operand's is."""
-
-
-@function
-def lays(params: i64, axis: i64, to: i64) -> Unit: ...
-"""A layout change moving its operand's `axis` to `to`."""
-
-
-@function
-def reduces(params: i64, axis: i64, to: i64) -> Unit: ...
-"""A reduction over axes other than `axis`, which it moves to `to`."""
-
-
-@function
-def left_of(params: i64, axis: i64, to: i64) -> Unit: ...
-"""A product keeping its left operand's `axis` at `to`."""
-
-
-@function
-def right_of(params: i64, axis: i64, to: i64) -> Unit: ...
-"""A product keeping its right operand's `axis` at `to`."""
-
-
-@function
-def contracts_left(params: i64, axis: i64) -> Unit: ...
-"""A product contracting its left operand's `axis`."""
-
-
-@function
-def contracts_right(params: i64, axis: i64) -> Unit: ...
-"""A product contracting its right operand's `axis`."""
-
-
-@function
-def local(term: Term) -> Unit: ...
-"""A value that reads no walked reduction: a tile's own."""
-
-
-@function
-def unwalked(term: Term) -> Unit: ...
-"""A value with no walked axis that reads no walked reduction."""
-
-
-@function
-def summed(term: Term) -> Unit: ...
-"""A sum along the walked axis (a reduction, or a product contracting it) of local values."""
-
-
-@function
-def peaked(term: Term) -> Unit: ...
-"""A maximum along the walked axis of a local value."""
-
-
-@function
-def anchor(term: Term) -> Unit: ...
-"""A value of walked maxima and local values alone (`k`, which a decoupled sum subtracts in its exponent)."""
-
-
-@function
-def scales(term: Term, by: Term, name: String, exponent: i64, difference: i64, at: i64) -> Unit: ...
-"""A value that scales as `exp(-by)` (`name` the exponential, `exponent` and `difference` its and its
-subtraction's parameters): `exp(x - by)` with `x` local, and what multiplies, selects or sums it with local
-values; `at` the value's axis along which the anchor's own lies (-1 for a scalar anchor), as its broadcast
-placed it and each equation since moved it."""
-
-
-@function(merge=lambda old, new: old)
-def anchored(term: Term) -> i64: ...
-"""The axis of a walked sum (`summed`) along which its anchor's lies (-1 for a scalar anchor): where its
-correction broadcasts (`lifts`)."""
-
-
-@function
-def zero(term: Term) -> Unit: ...
-"""A value of zeros (a literal, or a layout of one)."""
-
-
-@function(merge=lambda old, new: old)
-def lifts(given: Vec[i64], to: Vec[i64], at: i64) -> i64: ...
-"""The parameters of a broadcast of an anchor of shape `given` to `to`, its axis at `to`'s `at` (none for a
-scalar anchor's, -1)."""
-
-
-@function(merge=lambda old, new: old)
-def retype(slot: i64) -> i64: ...
-"""The parameters of a conversion to a walked reduction's dtype, by its index (`slot`): a sum's correction,
-of its anchor's dtype, converted to its accumulator's (a narrow exponent summed in float32, as JAX sums a
-narrow value) before it scales the carried sum."""
-
-
-@function(merge=lambda old, new: old)
-def least(anchor: Term) -> i64: ...
-"""The literal of an anchor's dtype's least finite value (`Region.literals`), each anchor its own dtype's: a
-correction's shift `max(k_now, least)` keeps `exp(k_carried - k_now)` zero, not `exp(-inf + inf)`, where
-nothing is seen yet."""
-
-
-@function(merge=lambda old, new: old)
-def rescaled_by(step: Term) -> Term: ...
-"""The row factor a sum's step rescales its carried state by (`state * lift(factor) + weights @ values`), as
-the rule that wrote the step states it: a mainloop takes such a step into its own accumulator."""
-
-
-@function(merge=lambda old, new: old)
-def weighed(step: Term) -> Term: ...
-"""The weights of the tile's product a sum's step adds (`rescaled_by`'s)."""
-
-
-@function(merge=lambda old, new: old)
-def weighted(step: Term) -> Term: ...
-"""The values of the tile's product a sum's step adds (`rescaled_by`'s)."""
-
-
-@function(merge=lambda old, new: old)
-def summand(step: Term) -> Term: ...
-"""The tile's sum a reduction's step adds to its rescaled state (`state * lift(factor) + sum`, `rescaled_by`'s
-factor): a mainloop's own addition takes it, as its accumulator takes a product's parts."""
-
-
-@function(merge=lambda old, new: old)
-def merge_factors(merge: Term) -> Term: ...
-"""The factor a merge of two rescaled sums takes its first state by (its maximum to the joined one), as the
-rule writes the merge: a mainloop's own merge takes it (`Merged`)."""
-
-
-@function(merge=lambda old, new: old)
-def merge_second(merge: Term) -> Term: ...
-"""The factor the same merge takes its second state by."""
-
-
-@function(merge=lambda old, new: old)
-def summed_terms(step: Term) -> Term: ...
-"""The tile's terms `summand` sums, before their reduction: a mainloop's addition that takes them apart (a
-guard's shift on each) reads them."""
-
-
-@function(merge=lambda old, new: old)
-def slot(term: Term) -> i64: ...
-"""A walked reduction's index among the walk's, its carried state's (`Term.state`)."""
-
-
-@function(merge=lambda old, new: old)
-def at_least(term: Term) -> i64: ...
-"""A floor `term` is at least (`floor_of`'s class): a floored maximum's carried state (`_floors`), and a
-maximum of a value at least it."""
-
-
-@function(merge=lambda old, new: old)
-def floor_of(literal: Term) -> i64: ...
-"""The class of a literal's value among the walk's floors (`_floors`): literals of one value one class."""
-
-
 _log = logging.getLogger(__name__)
 
 EXPONENTIALS = {"e": "exp", 2: "exp2"}
 """The language's exponential of each base a declaration states (`Reduction.exponent`): the exponentials a
-walk's weights scale by (`_exponentials`, `scales`), whose parameters a declaration's own rescale reads."""
+walk's weights scale by, whose parameters a declaration's own rescale reads."""
 
 
-def _exponentials(scaled: bool = False) -> list:
-    """The rules that find what scales as `exp(-k)` of an anchor `k` (`scales`), from its exponential; and
-    `scaled`, as `exp(-c k)`, an exponential of a difference times a positive literal `c` (raw logits, the
-    scale after the subtraction), which a declaration's own rescale alone carries (`Reduction.rescale`)."""
-    x, y, z, k, t, base, c_ = vars_("x y z k t base c_", Term)
-    name = var("name", String)
-    p, q, c, d, e, s, f = vars_("p q c d e s f", i64)
-    axes = var("axes", Vec[i64])
-    found = []
-    # An exponential of a local value less an anchor's broadcast, with the axis along which the anchor's own
-    # lies (`at`, -1 for a scalar anchor's), as its broadcast placed it. The same where the largest value's
-    # exponent is held to 0 by a select, `exp(where(x < b, x - b, 0))`, `b` the broadcast of a bound of every
-    # `x` (so the two are equal in the reals): attention's accurate form's weights over scaled logits, its
-    # largest weighing exactly 1 against a compiler's contraction.
-    for power in EXPONENTIALS.values():
-        difference = x.binary(String("sub"), base, s)
-        held = x.compare(String("lt"), base, d).select(y, difference)
-        broadcast = (local(x), eq(base).to(k.shaped(String("broadcast_in_dim"), q)), anchor(k),
-                     eq(name).to(String(power)))
-        # `b` at least every `x` (its own maximum, or that maximum floored, `max(max(x), z)`), so that where
-        # `x < b` fails the difference is 0 too.
-        bounds = (eq(k).to(x.reduce(String("max"), axes, p)),
-                  eq(k).to(x.reduce(String("max"), axes, p).binary(String("max"), z, f)),
-                  eq(k).to(z.binary(String("max"), x.reduce(String("max"), axes, p), f)))
-        forms = ((difference.unary(name, e), ()),
-                 *((held.unary(name, e), (zero(y), bound)) for bound in bounds))
-        if scaled:
-            forms = tuple((product.unary(name, e), (rules.positive_scale(c_), eq(c_).to(Term.literal(f))))
-                          for product in (difference.binary(String("mul"), c_, d),
-                                          c_.binary(String("mul"), difference, d)))
-        for exponential, conditions in forms:
-            found += [
-                rule(eq(t).to(exponential), *broadcast, *conditions, lays(q, i64(0), c)).then(
-                    scales(t, k, name, e, s, c)),
-                rule(eq(t).to(exponential), *broadcast, *conditions, eq(rules.shape(k)).to(Vec[i64]())).then(
-                    scales(t, k, name, e, s, i64(-1))),
-            ]
-    return found
+class _DerivationPlan(NamedTuple):
+    """Rust ruleset selection for one walk derivation (`rime_algebra::derive_rules`)."""
 
-
-def _ternary_walking(ternary, t: Term, x: Term, y: Term, z: Term, a) -> list:
-    """`_walking`'s rules of a term of three operands made by `ternary` (`Term.select`, `Term.clamp`)."""
-    made = eq(t).to(ternary(x, y, z))
-    return [
-        *(rule(made, eq(walked(held)).to(a)).then(set_(walked(t)).to(a)) for held in (x, y, z)),
-        rule(made, local(x), local(y), local(z)).then(local(t)),
-        rule(made, unwalked(x), unwalked(y), unwalked(z)).then(unwalked(t)),
-        *(rule(made, *(kind(held) for kind, held in zip(kinds, (x, y, z), strict=True))).then(anchor(t))
-          for kinds in itertools.product((local, anchor), repeat=3) if anchor in kinds),
-    ]
-
-
-def _walking(scaled: bool = False):
-    """The facts' rules (the module's account); `scaled`, with an exponential of a difference times a positive
-    literal among what scales (`_exponentials`)."""
-    x, y, z, k, t = vars_("x y z k t", Term)
-    name, layout = vars_("name layout", String)
-    p, q, a, b, c, d, e, s = vars_("p q a b c d e s", i64)
-    axes = var("axes", Vec[i64])
-    walking = []
-    for constructor in ("binary", "compare"):
-        def made(left, right, params, constructor=constructor):
-            return getattr(left, constructor)(name, right, params)
-        walking += [
-            rule(eq(t).to(made(x, y, p)), eq(walked(x)).to(a), keeps(p)).then(set_(walked(t)).to(a)),
-            rule(eq(t).to(made(x, y, p)), eq(walked(y)).to(a), keeps(p)).then(set_(walked(t)).to(a)),
-            rule(eq(t).to(made(x, y, p)), local(x), local(y)).then(local(t)),
-            rule(eq(t).to(made(x, y, p)), unwalked(x), unwalked(y)).then(unwalked(t)),
-            rule(eq(t).to(made(x, y, p)), anchor(x), anchor(y)).then(anchor(t)),
-            rule(eq(t).to(made(x, y, p)), anchor(x), local(y)).then(anchor(t)),
-            rule(eq(t).to(made(x, y, p)), local(x), anchor(y)).then(anchor(t)),
-        ]
-    for one in ("unary", "convert", "shaped"):
-        def single(operand, params, one=one):
-            return operand.unary(name, params) if one == "unary" else (
-                operand.convert(params) if one == "convert" else operand.shaped(name, params))
-        walking += [
-            rule(eq(t).to(single(x, p)), local(x)).then(local(t)),
-            rule(eq(t).to(single(x, p)), unwalked(x)).then(unwalked(t)),
-            rule(eq(t).to(single(x, p)), anchor(x)).then(anchor(t)),
-        ]
-    walking += [
-        rule(eq(t).to(x.unary(name, p)), eq(walked(x)).to(a)).then(set_(walked(t)).to(a)),
-        rule(eq(t).to(x.convert(p)), eq(walked(x)).to(a)).then(set_(walked(t)).to(a)),
-        rule(eq(t).to(x.shaped(name, p)), eq(walked(x)).to(a), lays(p, a, b)).then(set_(walked(t)).to(b)),
-        # A selection and a clamp, each of three operands: walked where one is, local or unwalked where all
-        # are, an anchor where one is and every other is local or an anchor.
-        *(each for ternary in (Term.select, Term.clamp) for each in _ternary_walking(ternary, t, x, y, z, a)),
-        # Reductions: over other axes the walked axis moves; over the walked axis alone a walked one.
-        rule(eq(t).to(x.reduce(name, axes, p)), eq(walked(x)).to(a), reduces(p, a, b)).then(
-            set_(walked(t)).to(b)),
-        rule(eq(t).to(x.reduce(name, axes, p)), eq(walked(x)).to(a), reduces(p, a, b), local(x)).then(
-            local(t)),
-        rule(eq(t).to(x.reduce(name, axes, p)), unwalked(x)).then(unwalked(t), local(t)),
-        rule(eq(t).to(x.reduce(String("sum"), axes, p)), eq(walked(x)).to(a), eq(axes).to(Vec[i64](a)),
-             local(x)).then(summed(t)),
-        rule(eq(t).to(x.reduce(String("max"), axes, p)), eq(walked(x)).to(a), eq(axes).to(Vec[i64](a)),
-             local(x)).then(peaked(t), anchor(t)),
-        # Products: a kept axis moves to its place in the product; a contracted walked axis is a walked sum.
-        rule(eq(t).to(x.dot(y, p)), eq(walked(x)).to(a), left_of(p, a, b)).then(set_(walked(t)).to(b)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(y)).to(a), right_of(p, a, b)).then(set_(walked(t)).to(b)),
-        rule(eq(t).to(x.dot(y, p)), unwalked(x), unwalked(y)).then(unwalked(t), local(t)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(x)).to(a), left_of(p, a, b), local(x), unwalked(y)).then(
-            local(t)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(y)).to(a), right_of(p, a, b), local(y), unwalked(x)).then(
-            local(t)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(x)).to(a), left_of(p, a, b), eq(walked(y)).to(q),
-             right_of(p, q, b), local(x), local(y)).then(local(t)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(x)).to(a), contracts_left(p, a), local(x), local(y)).then(
-            summed(t)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(y)).to(a), contracts_right(p, a), local(x), local(y)).then(
-            summed(t)),
-        # Zeros, through their layouts and casts.
-        rule(eq(t).to(x.shaped(name, p)), zero(x)).then(zero(t)),
-        rule(eq(t).to(x.convert(p)), zero(x)).then(zero(t)),
-    ]
-    # What scales as exp(-k) (`_exponentials`), and what multiplies, divides, selects against zeros, sums,
-    # casts or lays it out with local values, each equation moving the anchor's axis.
-    walking += _exponentials() + (_exponentials(scaled=True) if scaled else [])
-    for side in (0, 1):
-        def product(scaled, other, params, side=side):
-            return scaled.binary(String("mul"), other, params) if side == 0 else other.binary(
-                String("mul"), scaled, params)
-        moved = left_of(p, c, d) if side == 0 else right_of(p, c, d)
-        walking.append(rule(eq(t).to(product(x, y, p)), scales(x, k, name, e, s, c), local(y)).then(
-            scales(t, k, name, e, s, c)))
-        walking.append(rule(eq(t).to(x.dot(y, p) if side == 0 else y.dot(x, p)), scales(x, k, name, e, s, c),
-                            local(y), moved).then(scales(t, k, name, e, s, d)))
-    walking += [
-        rule(eq(t).to(x.binary(String("div"), y, p)), scales(x, k, name, e, s, c), local(y)).then(
-            scales(t, k, name, e, s, c)),
-        rule(eq(t).to(x.binary(String("add"), y, p)), scales(x, k, name, e, s, c),
-             scales(y, k, name, e, s, c)).then(scales(t, k, name, e, s, c)),
-        rule(eq(t).to(z.select(y, x)), scales(x, k, name, e, s, c), zero(y), local(z)).then(
-            scales(t, k, name, e, s, c)),
-        rule(eq(t).to(z.select(x, y)), scales(x, k, name, e, s, c), zero(y), local(z)).then(
-            scales(t, k, name, e, s, c)),
-        rule(eq(t).to(x.convert(p)), scales(x, k, name, e, s, c)).then(scales(t, k, name, e, s, c)),
-        rule(eq(t).to(x.shaped(layout, p)), scales(x, k, name, e, s, c), lays(p, c, d)).then(
-            scales(t, k, name, e, s, d)),
-        rule(eq(t).to(x.reduce(String("sum"), axes, p)), scales(x, k, name, e, s, c), eq(walked(x)).to(a),
-             reduces(p, a, b), reduces(p, c, d)).then(scales(t, k, name, e, s, d)),
-        rule(eq(t).to(x.reduce(String("sum"), axes, p)), eq(walked(x)).to(a), eq(axes).to(Vec[i64](a)),
-             scales(x, k, name, e, s, c), reduces(p, c, d)).then(summed(t), set_(anchored(t)).to(d)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(x)).to(a), contracts_left(p, a), scales(x, k, name, e, s, c),
-             local(y), left_of(p, c, d)).then(summed(t), set_(anchored(t)).to(d)),
-        rule(eq(t).to(x.dot(y, p)), eq(walked(y)).to(a), contracts_right(p, a), scales(y, k, name, e, s, c),
-             local(x), right_of(p, c, d)).then(summed(t), set_(anchored(t)).to(d)),
-    ]
-    return ruleset(*walking, name="walking scaled" if scaled else "walking")
-
-
-def _shapes():
-    """The shapes of the values the derivation's rules make: a carried state its reduction's, a value a step,
-    merge, finish or carried state reads its own, a comparison its operands', a select its operands', a clamp
-    its operand's, a lifted correction or broadcast its target."""
-    x, y, z, w = vars_("x y z w", Term)
-    name = var("name", String)
-    side, at, p = vars_("side at p", i64)
-    extent = var("extent", Vec[i64])
-    given, to = vars_("given to", Vec[i64])
-    shape = rules.shape
-    return ruleset(
-        rule(eq(extent).to(shape(x)), eq(y).to(x.held(side))).then(set_(shape(y)).to(extent)),
-        rule(eq(extent).to(shape(x)), eq(y).to(x.stepped())).then(set_(shape(y)).to(extent)),
-        rule(eq(extent).to(shape(x)), eq(y).to(x.merged())).then(set_(shape(y)).to(extent)),
-        rule(eq(extent).to(shape(x)), eq(y).to(x.finished())).then(set_(shape(y)).to(extent)),
-        rule(eq(w).to(x.compare(name, y, p)), eq(extent).to(shape(x)), eq(shape(y)).to(extent)).then(
-            set_(shape(w)).to(extent)),
-        rule(eq(extent).to(shape(y)), eq(w).to(x.select(y, z))).then(set_(shape(w)).to(extent)),
-        rule(eq(extent).to(shape(y)), eq(w).to(x.clamp(y, z))).then(set_(shape(w)).to(extent)),
-        rule(eq(y).to(x.shaped(String("broadcast_in_dim"), lifts(given, to, at)))).then(
-            set_(shape(y)).to(to)),
-        name="derived shapes")
-
-
-def _floored():
-    """The floors' rules (the module's account): a maximum is at least what either side is, and a maximum
-    of a value at least a floor with that floor's literal is the value."""
-    x, y, t = vars_("x y t", Term)
-    c, p = vars_("c p", i64)
-    return ruleset(
-        rule(eq(t).to(x.binary(String("max"), y, p)), eq(at_least(x)).to(c)).then(set_(at_least(t)).to(c)),
-        rule(eq(t).to(y.binary(String("max"), x, p)), eq(at_least(x)).to(c)).then(set_(at_least(t)).to(c)),
-        rule(eq(t).to(x.binary(String("max"), y, p)), eq(at_least(x)).to(c), eq(floor_of(y)).to(c)).then(
-            union(t).with_(x)),
-        rule(eq(t).to(y.binary(String("max"), x, p)), eq(at_least(x)).to(c), eq(floor_of(y)).to(c)).then(
-            union(t).with_(x)),
-        name="floored")
-
-
-def _decoupled(rescaling: bool = False):
-    """The derivation's rules (the module's account): each reading distributes over the language, and a walked
-    reduction's step, merge and finish are its monoid's, a sum that scales with an anchor rescaled first, by
-    the plain exponential of the anchors' difference, or `rescaling` by the declaration's own rescale
-    (`Reduction.rescale`, the language's binary `rescale` of the two anchors, which no rule rewrites)."""
-    x, y, z, k, t = vars_("x y z k t", Term)
-    name = var("name", String)
-    p, e, s, side, a, b, at, along, lift, added, multiplied, largest, i, floor, typed = vars_(
-        "p e s side a b at along lift added multiplied largest i floor typed", i64)
-    axes = var("axes", Vec[i64])
-    given, to = vars_("given to", Vec[i64])
-    stock = rules.stock
-    shape = rules.shape
-    readings = [lambda term: term.stepped(), lambda term: term.merged(), lambda term: term.finished(),
-                lambda term: term.held(side)]
-    derived = []
-    for read in readings:
-        derived += [
-            rewrite(read(Term.leaf(p))).to(Term.leaf(p)),
-            rewrite(read(Term.literal(p))).to(Term.literal(p)),
-            rewrite(read(x.binary(name, y, p))).to(read(x).binary(name, read(y), p)),
-            rewrite(read(x.compare(name, y, p))).to(read(x).compare(name, read(y), p)),
-            rewrite(read(x.unary(name, p))).to(read(x).unary(name, p)),
-            rewrite(read(x.convert(p))).to(read(x).convert(p)),
-            rewrite(read(x.shaped(name, p))).to(read(x).shaped(name, p)),
-            rewrite(read(x.select(y, z))).to(read(x).select(read(y), read(z))),
-            rewrite(read(x.clamp(y, z))).to(read(x).clamp(read(y), read(z))),
-            # A reduction over other axes, or of no walked value, and a product contracting no walked axis.
-            rewrite(read(x.reduce(name, axes, p))).to(read(x).reduce(name, axes, p), eq(walked(x)).to(a),
-                                                      reduces(p, a, b)),
-            rewrite(read(x.reduce(name, axes, p))).to(read(x).reduce(name, axes, p), unwalked(x)),
-            rewrite(read(x.dot(y, p))).to(read(x).dot(read(y), p), unwalked(x), unwalked(y)),
-            rewrite(read(x.dot(y, p))).to(read(x).dot(read(y), p), eq(walked(x)).to(a), left_of(p, a, b),
-                                          unwalked(y)),
-            rewrite(read(x.dot(y, p))).to(read(x).dot(read(y), p), eq(walked(y)).to(a), right_of(p, a, b),
-                                          unwalked(x)),
-            rewrite(read(x.dot(y, p))).to(read(x).dot(read(y), p), eq(walked(x)).to(a), left_of(p, a, b),
-                                          eq(walked(y)).to(e), right_of(p, e, b)),
-        ]
-
-    slotted = eq(i).to(slot(t))
-    # A walked sum of local products states its weights and values as it writes them (no factor: it takes no
-    # rescale), which a mainloop's own accumulator takes (`Accumulated`).
-    stepped, merged = vars_("stepped merged", Term)
-    derived.append(rule(eq(stepped).to(t.stepped()), eq(t).to(x.dot(y, p)), summed(t), local_of(t),
-                        slotted).then(set_(weighed(stepped)).to(x.stepped()),
-                                      set_(weighted(stepped)).to(y.stepped())))
-    for combined, which, index, stepping in (("max", peaked, largest, (prompt(t),)),
-                                             ("add", summed, added, ())):
-        stocked = eq(index).to(stock(combined))
-        derived += [
-            rewrite(t.stepped()).to(Term.state(i, 0).binary(combined, t, index), which(t), local_of(t),
-                                    stocked, slotted, *stepping),
-            rewrite(t.merged()).to(Term.state(i, 0).binary(combined, Term.state(i, 1), index), which(t),
-                                   local_of(t), stocked, slotted),
-        ]
-    # A lagging maximum (`Reduction.lag`): the carried value kept unless the tile's passes it by the lag.
-    lag, greater = vars_("lag greater", i64)
-    carried = Term.state(i, 0)
-    derived.append(rewrite(t.stepped()).to(
-        t.compare(String("gt"), carried.binary(String("add"), Term.literal(lag), added), greater).select(
-            carried, carried.binary(String("max"), t, largest)),
-        peaked(t), local_of(t), eq(lag).to(lagging(t)), eq(greater).to(stock("gt")),
-        eq(added).to(stock("add")), eq(largest).to(stock("max")), slotted))
-    derived += [
-        rewrite(t.finished()).to(Term.state(i, 0), peaked(t), slotted),
-        rewrite(t.finished()).to(Term.state(i, 0), summed(t), local_of(t), slotted),
-        rewrite(t.held(side)).to(Term.state(i, side), peaked(t), slotted),
-        rewrite(t.held(side)).to(Term.state(i, side), summed(t), local_of(t), slotted),
-    ]
-
-    # A sum along the walked axis of values that scale with an anchor `k`: its carried value rescaled by
-    # exp(k carried - k now), lifted to its shape, beside the tile's sum at the anchor now; the anchor now
-    # at least the least finite value, so a state that has seen nothing (both -inf) rescales by 0.
-    def correction(carried_side, now):
-        shifted = now.binary(String("max"), Term.literal(floor), largest)
-        if rescaling:
-            return k.held(carried_side).binary(String(terms.RESCALE), shifted, e).convert(typed)
-        return k.held(carried_side).binary(String("sub"), shifted, s).unary(name, e).convert(typed)
-
-    def rescaled(carried_side, now):
-        lifted = correction(carried_side, now).shaped(String("broadcast_in_dim"), lift)
-        return Term.state(i, carried_side).binary(String("mul"), lifted, multiplied)
-
-    lifted = (eq(given).to(shape(k)), eq(to).to(shape(t)), eq(along).to(anchored(t)),
-              eq(lift).to(lifts(given, to, along)),
-              eq(added).to(stock("add")), eq(multiplied).to(stock("mul")), eq(largest).to(stock("max")),
-              eq(floor).to(least(k)), eq(typed).to(retype(i)), slotted)
-    for summed_term, tile in ((x.reduce(String("sum"), axes, p), x.stepped().reduce(String("sum"), axes, p)),
-                              (x.dot(y, p), x.stepped().dot(y.stepped(), p)),
-                              (y.dot(x, p), y.stepped().dot(x.stepped(), p))):
-        conditions = (eq(t).to(summed_term), summed(t), scales(x, k, name, e, s, at), *lifted)
-        # A step states its parts as it writes them, whatever form extraction then picks of the step: the
-        # factor (`rescaled_by`) and a product's weights and values a mainloop's own accumulator takes, or a
-        # reduction's tile sum its own addition takes (`summand`).
-        product = terms.args_of(tile, Term.dot)
-        parts = (set_(rescaled_by(stepped)).to(correction(0, k.stepped())),
-                 *((set_(summand(stepped)).to(tile), set_(summed_terms(stepped)).to(x.stepped()))
-                   if product is None else
-                   (set_(weighed(stepped)).to(product[0]), set_(weighted(stepped)).to(product[1]))))
-        derived += [
-            rule(eq(stepped).to(t.stepped()), *conditions).then(
-                union(stepped).with_(rescaled(0, k.stepped()).binary(String("add"), tile, added)), *parts),
-            rule(eq(merged).to(t.merged()), *conditions).then(
-                union(merged).with_(rescaled(0, k.merged()).binary(String("add"), rescaled(1, k.merged()),
-                                                                   added)),
-                set_(merge_factors(merged)).to(correction(0, k.merged())),
-                set_(merge_second(merged)).to(correction(1, k.merged()))),
-            rewrite(t.finished()).to(Term.state(i, 0), *conditions),
-        ]
-    return ruleset(*derived, name="decoupled rescaled" if rescaling else "decoupled")
-
-
-@function
-def local_of(term: Term) -> Unit: ...
-"""A walked reduction whose operands are local (its monoid alone, no rescaling)."""
-
-
-@function
-def prompt(term: Term) -> Unit: ...
-"""A walked maximum whose step takes every tile's maximum (a declaration of no `Reduction.lag`)."""
-
-
-@function(merge=lambda old, new: old)
-def lagging(term: Term) -> i64: ...
-"""The literal slot of a walked maximum's lag (`Reduction.lag`): its step moves past it alone."""
-
-
-def _plain():
-    x, y, t = vars_("x y t", Term)
-    name = var("name", String)
-    p, a = vars_("p a", i64)
-    axes = var("axes", Vec[i64])
-    return ruleset(
-        rule(eq(t).to(x.reduce(name, axes, p)), local(x), eq(walked(x)).to(a), eq(axes).to(Vec[i64](a))).then(
-            local_of(t)),
-        rule(eq(t).to(x.dot(y, p)), local(x), local(y), summed(t)).then(local_of(t)),
-        name="plain walked")
-
-
-_DECOUPLED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; measured on the derived "
-                      "attention forward against the hand forms it replaced (GH200): at parity, and bitwise")
-_DECOUPLED_RESCALED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; "
-                               "measured on the accurate form's derived training step on the route "
-                               "(GH200) and on its kernels at the stability entries (A100 and GH200)")
-
-
-class _DerivationSchedule(NamedTuple):
-    """Coherent bundle of walking, shape, and decoupling schedules with whether moment facts/resources run."""
-
-    walking: Schedule
-    shapes: Schedule
-    decoupled: rules.Rules
+    walking_id: str
+    decoupled_id: str
+    decoupled_name: str
+    rescaled: bool
     moments: bool
 
 
-class _Sets(NamedTuple):
-    """The derivation's own rulesets (`_sets`): its schedules, base or moment-extended and plain or
-    rescaled (`_schedule_for`), its plain walked reductions' (`_plain`'s) and its floored maxima's."""
-
-    core_plain: _DerivationSchedule
-    core_rescaled: _DerivationSchedule
-    full_plain: _DerivationSchedule
-    full_rescaled: _DerivationSchedule
-    plain: Schedule
-    """A walked reduction whose operands are local: its monoid alone (`local_of`)."""
-    floored: Schedule
-    """A floored maximum's readings: its floor taken once, at its identity (`_floors`)."""
-
-
-@functools.cache
-def _sets() -> _Sets:
-    """The derivation's rulesets, built at a process's first derivation, not at import: their egglog
-    construction took about a second of every process importing the algebra (each test file's collection,
-    `import dew.nn`), most of it the moments' (`derive_moments.moment_decoupled`). The walking rules
-    saturate first: each value's walked axis; the decoupled ones then say what a step, a merge and a finish
-    of each walked reduction is; a declaration that states its own rescale (`Reduction.rescale`) walks and
-    decouples with the scaled exponential's factor carried (`_walking(scaled=True)`,
-    `_decoupled(rescaling=True)`)."""
-    walking, walking_scaled, shapes = _walking(), _walking(scaled=True), _shapes()
-    moment_walking = ruleset(*derive_moments.moment_walking(local, summed, walked, zero),
-                             name="moment walking")
-    moment_shapes = ruleset(*derive_moments.moment_shapes(), name="moment shapes")
-    decoupled, decoupled_rescaled = _decoupled(), _decoupled(rescaling=True)
-    moment_decoupled = ruleset(*derive_moments.moment_decoupled(slot), name="moment decoupled")
-
-    def schedule(walks, decouples, receipt: str, name: str, *, moments: bool) -> _DerivationSchedule:
-        return _DerivationSchedule(walks | moment_walking if moments else walks,
-                                   shapes | moment_shapes if moments else shapes,
-                                   rules.Rules(name, "reorders", decouples | moment_decoupled if moments
-                                               else decouples, receipt=receipt), moments=moments)
-
-    return _Sets(schedule(walking, decoupled, _DECOUPLED_RECEIPT, "decoupled", moments=False),
-                 schedule(walking_scaled, decoupled_rescaled, _DECOUPLED_RESCALED_RECEIPT,
-                          "decoupled rescaled", moments=False),
-                 schedule(walking, decoupled, _DECOUPLED_RECEIPT, "decoupled", moments=True),
-                 schedule(walking_scaled, decoupled_rescaled, _DECOUPLED_RESCALED_RECEIPT,
-                          "decoupled rescaled", moments=True),
-                 _plain(), _floored())
-
-
-def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationSchedule:
-    """Select base or moment-extended derivation schedules once from `derive_moments.may_have_moments`."""
-    sets = _sets()
-    if derive_moments.may_have_moments(region):
-        return sets.full_rescaled if rescaled else sets.full_plain
-    return sets.core_rescaled if rescaled else sets.core_plain
+def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationPlan:
+    """Select base or moment-extended Rust derivation rulesets once from `derive_moments.may_have_moments`."""
+    moments = derive_moments.may_have_moments(region)
+    return _DerivationPlan(
+        walking_id="rs_walking_scaled" if rescaled else "rs_walking",
+        decoupled_id="rs_decoupled_rescaled" if rescaled else "rs_decoupled",
+        decoupled_name="decoupled rescaled" if rescaled else "decoupled",
+        rescaled=rescaled,
+        moments=moments,
+    )
 
 
 _REDUCE = terms.ref(Term.reduce)
@@ -710,7 +150,7 @@ _READINGS = frozenset(map(terms.ref, (Term.stepped, Term.merged, Term.finished, 
 """The derivation's readings by constructor (`terms.made_by`): a form that keeps one is no form."""
 
 
-def _walked_reductions(graph: EGraph, region: terms.Region, ref: Callable[[Term], Term]) -> tuple[Term, ...]:
+def _walked_reductions(session, builder: ProgramBuilder, region: terms.Region) -> tuple[Term, ...]:
     """Walked `sum`/`max` reductions and walked-contracting products in `region`, in program order."""
     found = []
     seen: set[Hashable] = set()
@@ -718,7 +158,8 @@ def _walked_reductions(graph: EGraph, region: terms.Region, ref: Callable[[Term]
         made = terms.made_by(term)
         if made == _DOT:
             named = terms.key(term)
-            if named not in seen and _holds(graph, summed(ref(term))):
+            handle = builder.handle_of(term)
+            if named not in seen and handle is not None and session.check(f"(summed {handle})"):
                 seen.add(named)
                 found.append(term)
         elif made == _REDUCE:
@@ -727,25 +168,12 @@ def _walked_reductions(graph: EGraph, region: terms.Region, ref: Callable[[Term]
                 continue
             args = terms.args_of(term, Term.reduce)
             monoid = None if args is None else terms.text(args[1])
-            if ((monoid == "sum" and _holds(graph, summed(ref(term))))
-                    or (monoid == "max" and _holds(graph, peaked(ref(term))))):
+            h = builder.handle_of(term)
+            if h is not None and ((monoid == "sum" and session.check(f"(summed {h})"))
+                                  or (monoid == "max" and session.check(f"(peaked {h})"))):
                 seen.add(named)
                 found.append(term)
     return tuple(found)
-
-
-def _priced(timed: DagCostModel[cost.Seconds], schedule) -> DagCostModel[cost.Seconds]:
-    """The template's tile walk's price of each node (`timed`, `cost.model` under `cost.walk`: a form the
-    template's algebra takes runs between its mainloop's products, not as XLA fuses it), each of the
-    derivation's readings infinite in every schedule (`cost.Seconds.extra`: a form that keeps one is no form,
-    whatever rates the target states)."""
-
-    def marginal(graph: EGraph, node) -> cost.Seconds:
-        if terms.made_by(node) in _READINGS:
-            return cost.Seconds(Work(), schedule, math.inf)
-        return timed.marginal_cost(graph, node)
-
-    return DagCostModel(marginal_cost=marginal, identity=cost.Seconds(Work(), schedule))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -938,99 +366,131 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
 
 
 def _derived_afresh(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> _Forms:
-    """Declare each schedule once per thread and saturate a fresh graph for the tile."""
-    derivation = _schedule_for(tile.region, rescaled=tile.declaration.rescale is not None)
-    own = _sets()
-    with engine.fresh_graph(derivation.walking, own.plain, rules.FACTS, derivation.shapes, own.floored,
-                             derivation.decoupled.ruleset, *(sets.ruleset for sets in admitted)) as graph:
-        return _derived_on(graph, tile, admitted, derivation)
+    """Open a pooled Rust `RimeEGraph` session with the derivation's rulesets and saturate the tile."""
+    plan = _schedule_for(tile.region, rescaled=tile.declaration.rescale is not None)
+    builtin, extra = engine.split_rulesets(admitted)
+    header = _rime.algebra_derive_header(
+        scaled=plan.rescaled,
+        rescaling=plan.rescaled,
+        include_moments=plan.moments,
+        admitted=builtin,
+        extra_rulesets=extra,
+    )
+    with _rime.RimeEGraph(header) as session:
+        return _derived_on(session, tile, admitted, plan)
 
 
-def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
-                derivation: _DerivationSchedule) -> _Forms:
+def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
+                plan: _DerivationPlan) -> _Forms:
     region, closed, names, walked_axes = tile.region, tile.closed, tile.names, tile.walked_axes
-    bound = _register(graph, region, closed, names, walked_axes, moments=derivation.moments)
+    builder = ProgramBuilder()
+    _register(session, builder, region, closed, names, walked_axes, moments=plan.moments)
 
-    def ref(term: Term) -> Term:
-        return bound.get(terms.key(term), term)
-
-    graph.run(derivation.walking.saturate())
-    _register_local_opaques(graph, region, derivation.walking, bound)
-    graph.run(_sets().plain.saturate())
-    reductions = _walked_reductions(graph, region, ref)
+    session.run_walking_closure(plan.walking_id, plan.moments)
+    _register_local_opaques(session, builder, region, plan)
+    session.run_plain_walked()
+    reductions = _walked_reductions(session, builder, region)
     if tile.declaration.lag is not None and not _lag_cancels(region, reductions, tile.declaration.lag):
-        raise Refused(f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
-                      "it in an output other than a quotient of two of its walked sums, which its lagging "
-                      "anchor leaves stale")
-    _register_reduction_slots(graph, region, reductions, bound, moments=derivation.moments,
-                              lag=tile.declaration.lag)
+        raise Refused(
+            f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
+            "it in an output other than a quotient of two of its walked sums, which its lagging "
+            "anchor leaves stale"
+        )
+    _register_reduction_slots(
+        session, builder, region, reductions, moments=plan.moments, lag=tile.declaration.lag
+    )
     outputs = list(region.outputs)
-    along = [term is not None and _walked(graph, ref(term)) for term in outputs]
+    along = [term is not None and _walked(session, builder, term) for term in outputs]
     for term, is_along in zip(outputs, along, strict=True):
-        if is_along and term is not None and not _holds(graph, local(ref(term))):
-            raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
-    def derivation_roots(sub: Callable[[Term], Term]) -> list[Term]:
-        states = list(map(sub, reductions))
-        return [*(state.stepped() for state in states), *(state.merged() for state in states),
-                *(sub(term).finished() for term, is_along in zip(outputs, along, strict=True)
-                  if term is not None and not is_along)]
+        if is_along and term is not None:
+            handle = builder.bind(term)
+            if prog := builder.take_program():
+                session.run(prog)
+            if not session.check(f"(local {handle})"):
+                raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
 
-    roots = derivation_roots(ref)
-    bundle = Term.bundle(Vec[Term](*roots) if roots else Vec[Term].empty())
-    graph.register(bundle)
+    step_terms = [state.stepped() for state in reductions]
+    merge_terms = [state.merged() for state in reductions]
+    roots = [
+        *step_terms,
+        *merge_terms,
+        *(term.finished() for term, is_along in zip(outputs, along, strict=True)
+          if term is not None and not is_along),
+    ]
+    root_handles = [builder.bind(root) for root in roots]
+    step_handles = [builder.bind(term) for term in step_terms]
+    merge_handles = [builder.bind(term) for term in merge_terms]
+    if prog := builder.take_program():
+        session.run(prog)
+
     schedule = cost.walk(tile.target)
-    floors = _floors(graph, region, reductions)
-    facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
-                _sets().floored.saturate())
-    _decoupled_through(graph, region, facts, derivation.decoupled)
-    saturated = engine.saturate(graph, region, (*admitted, derivation.decoupled),
-                                 tile.saturation, facts)
-    # Each step a rule wrote as a mainloop's accumulator or its own addition takes it, its parts extracted
-    # with the forms.
-    def stated(part, reduction: Term) -> bool:
-        return graph.lookup_function_value(part(ref(reduction).stepped())) is not None
+    floors = _floors(session, builder, region, reductions)
+    leaves_payload, params_payload = cost.region_payload(region, tile.target)
+    literals_contract, _ = cost.region_contract(region)
+    states_contract = cost.region_states(region, reductions)
+    checked = ALGEBRA.value.checked
+    planned = session.run_derivation_plan(
+        plan.walking_id, plan.decoupled_name, plan.decoupled_id, plan.moments,
+        [(sets.name, sets.ruleset) for sets in admitted],
+        region.equations, region.depth, root_handles, step_handles, merge_handles,
+        tile.target, leaves_payload, params_payload,
+        growth=tile.saturation.growth, iter_depth=tile.saturation.depth,
+        exact=tile.declaration.exact, checked=checked, literals=literals_contract,
+        states=states_contract, rescaled_ops=sorted(tile.rescaled),
+    )
+    chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
+        planned["outcome"], exact=tile.declaration.exact, checked=checked
+    )
+    chosen = engine.extract_bundle_forms(chosen_bundle)
+    after = cost.Seconds(total_work, schedule, total_extra)
 
-    accumulating = [index for index, reduction in enumerate(reductions) if stated(weighed, reduction)]
-    adding = [index for index, reduction in enumerate(reductions) if stated(summand, reduction)]
-    rescaling = [index for index, reduction in enumerate(reductions) if stated(rescaled_by, reduction)]
-    parts = [part(ref(reductions[index]).stepped()) for index in range(len(reductions))
-             for part in ((*((rescaled_by,) if index in rescaling else ()), weighed, weighted)
-                          if index in accumulating
-                          else (rescaled_by, summand, summed_terms) if index in adding else ())]
-    merging = [index for index, reduction in enumerate(reductions)
-               if graph.lookup_function_value(merge_factors(ref(reduction).merged())) is not None]
-    parts += [part(ref(reductions[index]).merged()) for index in merging
-              for part in (merge_factors, merge_second)]
-    if parts:
-        bundle = Term.bundle(Vec[Term](*roots, *parts))
-        graph.register(bundle)
-    chosen, after = engine.extracted(graph, bundle, _priced(cost.model(region, schedule), schedule),
-                                     exact=tile.declaration.exact, checked=ALGEBRA.value.checked)
+    accumulating = set(planned["accumulating"])
+    adding = set(planned["adding"])
+    rescaling = set(planned["rescaling"])
+    merging = set(planned["merging"])
     held = iter(chosen[len(roots):])
-    accumulated, added = [], []
+    accumulated: list[tuple[Term | None, Term, Term] | None] = []
+    added: list[tuple[Term, Term, Term] | None] = []
     for index in range(len(reductions)):
-        accumulated.append(((next(held) if index in rescaling else None), next(held), next(held))
-                           if index in accumulating else None)
-        added.append((next(held), next(held), next(held)) if index in adding else None)
-    merged = [(next(held), next(held)) if index in merging else None for index in range(len(reductions))]
+        if index in accumulating:
+            accumulated.append(((next(held) if index in rescaling else None), next(held), next(held)))
+            added.append(None)
+        elif index in adding:
+            accumulated.append(None)
+            added.append((next(held), next(held), next(held)))
+        else:
+            accumulated.append(None)
+            added.append(None)
+    merged = [
+        (next(held), next(held)) if index in merging else None
+        for index in range(len(reductions))
+    ]
     chosen = chosen[:len(roots)]
     if not math.isfinite(after.value):
-        # The first root whose form keeps one of the derivation's readings: none in the language.
-        unwritten = next(root for root, form in zip(derivation_roots(lambda term: term), chosen, strict=True)
-                         if any(terms.made_by(term) in _READINGS for term in terms.subterms(form)))
-        raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
-                      "monoid or a decoupled exponent")
-    report = engine.reported(graph, region.equations, saturated, tile.began, after.value)
+        unwritten = next(
+            root
+            for root, form in zip(roots, chosen, strict=True)
+            if any(terms.made_by(term) in _READINGS for term in terms.subterms(form))
+        )
+        raise Refused(
+            f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
+            "monoid or a decoupled exponent"
+        )
+    report = engine.report_from_rust(planned["report"], tile.began, after=after.value)
     count = len(reductions)
     steps, merges, finished = chosen[:count], chosen[count:2 * count], iter(chosen[2 * count:])
-    finishes = tuple(None if term is None or is_along else next(finished)
-                     for term, is_along in zip(outputs, along, strict=True))
+    finishes = tuple(
+        None if term is None or is_along else next(finished)
+        for term, is_along in zip(outputs, along, strict=True)
+    )
     walked_leaves = _walked_leaves(closed, names, walked_axes)
     if (unread := _unread(finishes, merges, walked_leaves)) is not None:
         raise Refused(unread)
-    return _Forms(region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
-                  walked_leaves, tuple(closed.consts), report, tuple(accumulated), tuple(added),
-                  tuple(merged), floors)
+    return _Forms(
+        region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
+        walked_leaves, tuple(closed.consts), report, tuple(accumulated), tuple(added),
+        tuple(merged), floors,
+    )
 
 
 def _walked_leaves(closed, names: tuple[str, ...], walked_axes: Mapping[str, int]) -> frozenset[int]:
@@ -1378,149 +838,145 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
         raise Diverged(f"a class's tables at {tile.shapes} are not a derivation's there")
 
 
-def _decoupled_through(graph: EGraph, region: terms.Region, facts: Schedule, decoupled: rules.Rules) -> None:
-    """The derivation's readings run through `region`'s terms alone first (`decoupled`, its facts saturated
-    after each pass): each reading meets the language at the region's depth, before the engine's sets grow
-    the graph toward their limits, so a limit the engine reaches never stops a form."""
-    for _ in range(4 * max(region.depth, 1) + 8):
-        graph.run(facts)
-        if not graph.run(decoupled.ruleset).updated:
-            break
-    graph.run(facts)
-
-
-def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
-                              bound: Mapping[Hashable, Term], *, moments: bool = True,
+def _register_reduction_slots(session, builder: ProgramBuilder, region: terms.Region,
+                              reductions: tuple[Term, ...], *, moments: bool = True,
                               lag: float | None = None) -> None:
     """Assign each walked reduction its state slot, retype, state shapes and broadcast layouts, and the moment
     rules' resources where a walked sum reads the walk beyond its tile (a central moment)."""
-    def ref(term: Term) -> Term:
-        return bound.get(terms.key(term), term)
-
-    facts: list = []
-    sides = (_bind.int_lit(0), _bind.int_lit(1))
     for index, term in enumerate(reductions):
-        handle, place = ref(term), _bind.int_lit(index)
-        facts.append(_bind.sets(slot, handle, to=place))
+        builder.emit_set("slot", (term,), index)
         region.params.append((jax.lax.convert_element_type_p, {
             "new_dtype": region.dtypes[terms.key(term)], "weak_type": False, "sharding": None}))
-        facts.append(_bind.sets(retype, place, to=len(region.params) - 1))
-        extent = _bind.shape_vec(region.shape(term))
-        facts.extend(_bind.sets(rules.shape, Term.state(place, side), to=extent) for side in sides)
+        builder.emit_set("retype", (index,), len(region.params) - 1)
+        extent = shape_sexpr(region.shape(term))
+        for side in (0, 1):
+            builder.emit_set("shape", (Term.state(index, side),), extent)
         if _role(term) == "max":
-            facts.extend(_lag_facts(region, term, handle, lag))
-    facts.extend(_lift_facts(graph, region, reductions, bound))
-    _bind.register(graph, *facts)
-    if moments and any(_holds(graph, summed(ref(reduction))) and not _holds(graph, local_of(ref(reduction)))
-                       and graph.lookup_function_value(anchored(ref(reduction))) is None
-                       for reduction in reductions):
-        derive_moments.register_moment_resources(graph, region, reductions, walked, bound)
+            _emit_lag_facts(builder, region, term, lag)
+    if prog := builder.take_program():
+        session.run(prog)
+    _emit_lift_facts(session, builder, region, reductions)
+    if prog := builder.take_program():
+        session.run(prog)
+    if moments and any(
+        (h := builder.handle_of(reduction)) is not None
+        and session.check(f"(summed {h})")
+        and not session.check(f"(local_of {h})")
+        and not session.has_value(f"(anchored {h})")
+        for reduction in reductions
+    ):
+        derive_moments.register_moment_resources(session, builder, region, reductions)
 
 
 def _axis_moves(primitive, params: Mapping, layout: tuple | None) -> tuple[list[int | None], ...] | None:
-    """Where each axis of each operand of an equation of `primitive` at `params` lies in its output, its
-    operands' `layout` (`Region.layouts`): a layout's (a broadcast's, a transpose's, a squeeze's or reshape's
-    moving unit axes alone, None for each axis it moves otherwise), a reduction's (None where it reduces), a
-    product's (its batch axes, then each operand's free axes, None where it contracts); None for an operation
-    that moves no axis (an entrywise one's), one stated nowhere, or one whose operands' layout is not held.
-    The one statement of these moves, which the rules' facts (`_param_move_facts`) and a lag's placement of
-    its scales (`_Anchored`) read."""
+    """Delegates axis-movement computation exclusively to Rust `rime_algebra::lag::axis_moves`."""
     declared = terms.OPERATIONS.get(primitive)
     kind = None if declared is None else declared.kind
-    if primitive is jax.lax.broadcast_in_dim_p:
-        return ([int(axis) for axis in params["broadcast_dimensions"]],)
-    if primitive is jax.lax.transpose_p:
-        permutation = list(params["permutation"])
-        return ([permutation.index(axis) for axis in range(len(permutation))],)
-    if layout is None:
-        return None
-    if primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-        pairs = dict(_moved(primitive, params, layout))
-        return ([pairs.get(axis) for axis in range(len(layout))],)
-    if kind == "reduction":
-        reduced = {int(axis) for axis in params["axes"]}
-        return ([None if axis in reduced else axis - sum(other < axis for other in reduced)
-                 for axis in range(layout[0])],)
-    if kind == "product":
-        contracted, batch = params["dimension_numbers"]
-        free = [[axis for axis in range(rank) if axis not in contracted[at] and axis not in batch[at]]
-                for at, rank in enumerate(layout)]
-        return tuple([batch[at].index(axis) if axis in batch[at] else None if axis in contracted[at]
-                      else len(batch[at]) + sum(map(len, free[:at])) + free[at].index(axis)
-                      for axis in range(rank)] for at, rank in enumerate(layout))
-    return None
+    dot_dims = params.get("dimension_numbers") if kind == "product" else None
+    moves = _rime.algebra_axis_moves(
+        str(primitive.name),
+        kind=kind,
+        broadcast_dimensions=(
+            [int(axis) for axis in params["broadcast_dimensions"]]
+            if primitive is jax.lax.broadcast_in_dim_p
+            else None
+        ),
+        permutation=(
+            [int(axis) for axis in params["permutation"]]
+            if primitive is jax.lax.transpose_p
+            else None
+        ),
+        squeeze_dimensions=(
+            [int(axis) for axis in params["dimensions"]]
+            if primitive is jax.lax.squeeze_p
+            else None
+        ),
+        reshape_new_sizes=(
+            [int(size) for size in params["new_sizes"]]
+            if primitive is jax.lax.reshape_p
+            else None
+        ),
+        reshape_dimensions=(
+            [int(axis) for axis in params["dimensions"]]
+            if primitive is jax.lax.reshape_p and params.get("dimensions") is not None
+            else None
+        ),
+        reduce_axes=[int(axis) for axis in params["axes"]] if kind == "reduction" else None,
+        dot_lhs_contracted=[int(axis) for axis in dot_dims[0][0]] if dot_dims is not None else None,
+        dot_rhs_contracted=[int(axis) for axis in dot_dims[0][1]] if dot_dims is not None else None,
+        dot_lhs_batch=[int(axis) for axis in dot_dims[1][0]] if dot_dims is not None else None,
+        dot_rhs_batch=[int(axis) for axis in dot_dims[1][1]] if dot_dims is not None else None,
+        layout=None if layout is None else [int(val) for val in layout],
+    )
+    return None if moves is None else tuple(moves)
 
 
-def _param_move_facts(region: terms.Region) -> list:
-    """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes, each of
-    indices alone (`_bind.fact`), as `_axis_moves` states them."""
-    fact = _bind.fact
-    facts = []
+def _emit_param_move_facts(builder: ProgramBuilder, region: terms.Region) -> None:
+    """Emits facts for how each parameter in `region.params` moves, reduces, or contracts axes."""
     layouts = region.layouts
     for index, (primitive, params) in enumerate(region.params):
         declared = terms.OPERATIONS.get(primitive)
         kind = None if declared is None else declared.kind
         if kind in ("binary", "unary", "comparison", "cast"):
-            facts.append(fact(keeps, index))
+            builder.emit_relation("keeps", index)
             continue
         moves = _axis_moves(primitive, params, layouts.get(index))
         if moves is None:
             continue
         if kind == "product":
-            sides = ((left_of, contracts_left), (right_of, contracts_right))
+            sides = (("left_of", "contracts_left"), ("right_of", "contracts_right"))
             for side, (placed, contracting) in enumerate(sides):
-                facts.extend(fact(contracting, index, axis) if to is None else fact(placed, index, axis, to)
-                             for axis, to in enumerate(moves[side]))
+                for axis, to in enumerate(moves[side]):
+                    if to is None:
+                        builder.emit_relation(contracting, index, axis)
+                    else:
+                        builder.emit_relation(placed, index, axis, to)
         else:
-            moving = reduces if kind == "reduction" else lays
-            facts.extend(fact(moving, index, axis, to) for axis, to in enumerate(moves[0]) if to is not None)
-    return facts
+            moving = "reduces" if kind == "reduction" else "lays"
+            for axis, to in enumerate(moves[0]):
+                if to is not None:
+                    builder.emit_relation(moving, index, axis, to)
 
 
-def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *,
-              moments: bool = True) -> dict[Hashable, Term]:
-    """The facts the rules read that each parameter's own values state (the engine's, `engine.stated`, and
-    the derivation's own), and each input's walked axis."""
-    bound = engine.stated(graph, region)
-    int_, holds = _bind.int_lit, _bind.holds
-
-    def ref(term: Term) -> Term:
-        return bound.get(terms.key(term), term)
-
-    facts = _least_facts(region, bound)
-    facts.extend(_param_move_facts(region))
-    # A scalar anchor's axis (`scales`' -1) is none, through every equation.
-    facts.extend(_bind.fact(moves, index, -1, -1)
-                 for index in range(len(region.params)) for moves in (lays, reduces, left_of, right_of))
+def _register(session, builder: ProgramBuilder, region: terms.Region, closed, names, walked_axes, *,
+              moments: bool = True) -> None:
+    """Emits all region and derivation walking facts into `builder` and runs them in `session`."""
+    engine.emit_region(builder, region, include_summed=False)
+    _emit_least_facts(builder, region)
+    _emit_param_move_facts(builder, region)
+    for index in range(len(region.params)):
+        for moves in ("lays", "reduces", "left_of", "right_of"):
+            builder.emit_relation(moves, index, -1, -1)
     for index in range(len(closed.jaxpr.constvars)):
-        leaf = ref(Term.leaf(int_(index)))
-        facts.extend((holds(local, leaf), holds(unwalked, leaf)))
+        leaf = Term.leaf(index)
+        builder.emit_relation("local", leaf)
+        builder.emit_relation("unwalked", leaf)
     first = len(closed.jaxpr.constvars)
     for index, input_name in enumerate(names):
-        leaf = ref(Term.leaf(int_(first + index)))
-        facts.append(holds(local, leaf))
+        leaf = Term.leaf(first + index)
+        builder.emit_relation("local", leaf)
         if input_name in walked_axes:
-            facts.append(_bind.sets(walked, leaf, to=walked_axes[input_name]))
+            builder.emit_set("walked", (leaf,), walked_axes[input_name])
         else:
-            facts.append(holds(unwalked, leaf))
+            builder.emit_relation("unwalked", leaf)
     for index, value in enumerate(region.literals):
-        literal = ref(Term.literal(int_(index)))
-        facts.extend((holds(local, literal), holds(unwalked, literal)))
-        if not terms.typed_key(value) and np.all(np.asarray(value) == 0):
-            facts.append(holds(zero, literal))
+        literal = Term.literal(index)
+        builder.emit_relation("local", literal)
+        builder.emit_relation("unwalked", literal)
+        if not terms.typed_key(value):
+            literal_array = np.asarray(value)
+            if literal_array.dtype != jax.dtypes.float0 and np.all(literal_array == 0):
+                builder.emit_relation("zero", literal)
     if moments:
-        facts.extend(derive_moments.moment_facts(region, bound))
-    _bind.register(graph, *facts)
-    return bound
+        derive_moments.emit_moment_facts(builder, region)
+    if prog := builder.take_program():
+        session.run(prog)
 
 
-def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
-    """Each floating value's dtype's least finite value (`least`), stated of every value a walked maximum
-    may anchor (its own, or one made from it: a broadcast, a difference), one literal a dtype: maxima of two
-    dtypes are each corrected by their own, where one value for the whole program refused them."""
-    int_, empty = _bind.int_lit, _bind.shape_vec(())
+def _emit_least_facts(builder: ProgramBuilder, region: terms.Region) -> None:
+    """Emits each floating value's dtype's least finite value (`least_anchor`)."""
+    empty = shape_sexpr(())
     floors: dict[np.dtype, int] = {}
-    facts = []
     seen: set[Hashable] = set()
     for term, _ in list(region.shapes):
         named = terms.key(term)
@@ -1533,334 +989,131 @@ def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
         if dtype not in floors:
             region.literals.append(np.asarray(jnp.finfo(dtype).min, dtype))
             floors[dtype] = len(region.literals) - 1
-            literal = Term.literal(int_(floors[dtype]))
+            literal = Term.literal(floors[dtype])
             region.shaped(literal, ())
-            facts.append(_bind.sets(rules.shape, literal, to=empty))
-        facts.append(_bind.sets(least, bound.get(named, term), to=floors[dtype]))
-    return facts
-
-
-def _moved(primitive, params, before: tuple) -> list[tuple[int, int]]:
-    """The surviving axes of a squeeze or a reshape that only moves unit axes."""
-    if primitive is jax.lax.squeeze_p:
-        kept = [axis for axis in range(len(before)) if axis not in params["dimensions"]]
-        return list(zip(kept, range(len(kept)), strict=True))
-    after = params["new_sizes"]
-    order = params["dimensions"] if params.get("dimensions") is not None else range(len(before))
-    source = [axis for axis in order if before[axis] != 1]
-    target = [axis for axis, size in enumerate(after) if size != 1]
-    if [before[axis] for axis in source] != [after[axis] for axis in target]:
-        return []
-    return list(zip(source, target, strict=True))
-
-
-def _laid_off(term: Term) -> Term:
-    """`term` past the casts and layouts that make it, which change nothing it holds (`_peeled`'s term)."""
-    return _peeled(term)[0]
-
-
-def _guarded_total(term: Term, sums: set[Hashable], zero: Callable[[Term], bool]) -> Term | None:
-    """The total an empty row's guard (`term`) selects: `jnp.where(total == 0, 1, total)` (or `total != 0`,
-    its cases the other way), the total a walked sum (of `sums`, by key) of exponentials alone, which is zero
-    only where its row is empty at any anchor (its largest weight 1 at the true maximum, at least 1 at one
-    lagging within the lag), its exact comparison with zero (`zero`) of the very value it selects, laid out
-    alike (`_peeled`: each entry compares the entry it selects), and the literal taken just where it is
-    zero; None for any other term. A comparison with another value (`total > 2`), of another layout of the
-    total (`where(A.T == 0, 1, A)`: another row's), or a total of other values (a contraction zero over zero
-    values), reads the anchor's scale: the lag would move its rows."""
-    selected = terms.args_of(term, Term.select)
-    if selected is None:
-        return None
-    condition, outer = _peeled(selected[0])
-    compared = terms.args_of(condition, Term.compare)
-    if compared is None:
-        return None
-    otherwise, chosen = selected[1:]
-    left, right = compared[0], compared[2]
-    tested = right if zero(_laid_off(left)) else left if zero(_laid_off(right)) else None
-    taken = {"eq": (chosen, otherwise), "ne": (otherwise, chosen)}.get(terms.text(compared[1]))
-    if tested is None or taken is None or terms.made_by(_laid_off(taken[0])) != terms.ref(Term.literal):
-        return None
-    (total, laid), (held, inner) = _peeled(taken[1]), _peeled(tested)
-    if terms.key(total) not in sums or terms.key(held) != terms.key(total) or laid != outer + inner:
-        return None
-    reduced = terms.args_of(total, Term.reduce)
-    if reduced is None or terms.text(reduced[1]) != "sum":
-        return None
-    exponential = terms.args_of(_laid_off(reduced[0]), Term.unary)
-    return taken[1] if exponential is not None and terms.text(exponential[1]) in ("exp", "exp2") else None
-
-
-def _peeled(term: Term) -> tuple[Term, tuple]:
-    """`term` past the casts and layouts that make it, and each of them, outermost first: two values of one
-    term laid out by the same steps hold it alike at every entry."""
-    steps = []
-    while True:
-        if (converted := terms.args_of(term, Term.convert)) is not None:
-            steps.append(("convert", terms.integer(converted[1])))
-            term = converted[0]
-        elif (laid := terms.args_of(term, Term.shaped)) is not None:
-            steps.append(("shaped", terms.text(laid[1]), terms.integer(laid[2])))
-            term = laid[0]
-        else:
-            return term, tuple(steps)
+            builder.emit_set("shape", (literal,), empty)
+        builder.emit_set("least_anchor", (term,), floors[dtype])
 
 
 def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float) -> bool:
-    """Whether a walk may lag its maxima (`Reduction.lag`): every output that reads one is a quotient of two
-    of its walked sums carrying one scale of the lagging anchor at each entry, which cancels: each side reads
-    the maxima through the same exponentials alone, as factors, each exponential's axes placed alike in the
-    quotient (`_Anchored.scale`), the denominator past an empty row's guard (`_guarded_total`); a maximum
-    returned, read by an output any other way (its log-sum, an unnormalized sum), or sums of different
-    anchors, exponents, scales or rows (`S(x) / S(y)`, `s[:, None] / s[None, :]`) would read the stale
-    anchor. A cast on a side holds its scale where it holds the side's values where the anchor lags (by
-    `lag`, `_Anchored.holds`): a narrowing one of a walked sum would overflow there."""
-    anchored = _Anchored(region, reductions, lag)
+    """Lowers `region` metadata iteratively and delegates `Reduction.lag` legality to `rime_algebra::lag`."""
+    shapes = {terms.key(term): [int(dim) for dim in shape] for term, shape in region.shapes}
+    ids: dict[Hashable, int] = {}
+    nodes: list[dict[str, object]] = []
 
-    def cancels(output: Term) -> bool:
-        if not anchored.reads(output):
-            return True
-        quotient = terms.args_of(_laid_off(output), Term.binary)
-        if quotient is None or terms.text(quotient[1]) != "div":
-            return False
-        numerator = anchored.side(quotient[0], denominator=False)
-        return bool(numerator) and numerator == anchored.side(quotient[2], denominator=True)
-
-    return all(cancels(output) for output in region.outputs if output is not None)
-
-
-def _placed(found: collections.Counter | None, axes: Sequence[int | None]) -> collections.Counter | None:
-    """`found` (`_Anchored.scale`'s), each exponential's axes moved by `axes` (each axis's place after)."""
-    if found is None:
-        return None
-    return collections.Counter({(named, tuple(None if axis is None else axes[axis] for axis in held)): count
-                                for (named, held), count in found.items()})
-
-
-class _Anchored:
-    """What a walk's terms read of its maxima (`_lag_cancels`): whether a term reads one (`reads`), and the
-    scale a lagging anchor leaves on it (`scale`, `side`)."""
-
-    def __init__(self, region: terms.Region, reductions: tuple[Term, ...], lag: float):
-        self.region = region
-        self.lag = lag
-        self.maxima = {terms.key(term) for term in reductions if _role(term) == "max"}
-        self.sums = {terms.key(term) for term in reductions if _role(term) != "max"}
-        self.shapes = {terms.key(term): shape for term, shape in region.shapes}
-        self.layouts = region.layouts
-        self.held: dict[Hashable, bool] = {}
-        self.scales: dict[Hashable, collections.Counter | None] = {}
-
-    def reads(self, term: Term) -> bool:
+    raw_outputs = [out for out in region.outputs if out is not None]
+    raw_maxima = [term for term in reductions if _role(term) == "max"]
+    raw_sums = [term for term in reductions if _role(term) != "max"]
+    for term in iter_subterms([*raw_outputs, *raw_maxima, *raw_sums]):
         named = terms.key(term)
-        if named not in self.held:
-            self.held[named] = named in self.maxima or any(
-                self.reads(argument) for argument in terms.arguments(term) if isinstance(argument, Term))
-        return self.held[named]
+        if named in ids:
+            continue
+        children: list[int] = []
+        text_arg: str | None = None
+        int_arg: int | None = None
+        int_vec_arg: list[int] = []
+        for arg in terms.arguments(term):
+            if isinstance(arg, Term):
+                children.append(ids[terms.key(arg)])
+            elif isinstance(arg, str):
+                text_arg = arg
+            elif isinstance(arg, int) and not isinstance(arg, bool):
+                int_arg = arg
+            elif isinstance(arg, tuple):
+                axes = [axis for axis in arg if isinstance(axis, int) and not isinstance(axis, bool)]
+                if len(axes) == len(arg):
+                    int_vec_arg = axes
+        dtype = region.dtypes.get(named)
+        ids[named] = len(nodes)
+        nodes.append({
+            "op": term.op,
+            "children": children,
+            "text_arg": text_arg,
+            "int_arg": int_arg,
+            "int_vec_arg": int_vec_arg,
+            "shape": shapes.get(named, []),
+            "dtype": None if dtype is None else dtype_name_and_bytes(dtype)[0],
+        })
 
-    def zero(self, term: Term) -> bool:
-        literal = terms.args_of(term, Term.literal)
-        return literal is not None and not np.any(np.asarray(self.region.literals[terms.integer(literal[0])]))
-
-    def moved(self, term: Term) -> tuple[Term, list[int | None] | None] | None:
-        """A cast's or a layout's operand, with where each of its axes lands in `term` (`_axis_moves`; None
-        where the layout moves one of more than one entry otherwise, or the cast holds not its operand's
-        range scaled by the lag, `holds`); None for any other term."""
-        if (converted := terms.args_of(term, Term.convert)) is not None:
-            axes: list[int | None] = list(range(len(self.shapes[terms.key(term)])))
-            return converted[0], axes if self.holds(converted[0], term) else None
-        if (laid := terms.args_of(term, Term.shaped)) is None:
-            return None
-        operand, (moves,) = laid[0], self.moves(terms.integer(laid[2])) or ([],)
-        before = self.shapes[terms.key(operand)]
-        if len(moves) != len(before) or any(to is None and size != 1
-                                            for to, size in zip(moves, before, strict=True)):
-            return operand, None
-        return operand, moves
-
-    def holds(self, operand: Term, cast: Term) -> bool:
-        """Whether `cast` holds every value `operand` takes where the anchor lags: to a float as wide (its
-        largest value at least the operand's), or `operand` an anchored weight (`weighed`: at most 1 at the
-        true maximum, at most the lag's powers past it where the anchor lags) cast to a float whose reach
-        holds those powers. A walked sum, or any value made of one, is a whole walk's accumulation no tile
-        bounds: a narrowing cast of it may overflow where the anchor lags (`s / s.astype(float16)`)."""
-        source, target = (self.region.dtypes.get(terms.key(each)) for each in (operand, cast))
-        if target is None or not jnp.issubdtype(target, jnp.floating):
-            return False
-        if source is not None and jnp.issubdtype(source, jnp.floating) and (
-                jnp.finfo(target).max >= jnp.finfo(source).max):
-            return True
-        powers = self.weighed(_laid_off(operand))
-        return powers is not None and math.ceil(powers) + 1 <= engine.reach_of(target)
-
-    def weighed(self, term: Term) -> float | None:
-        """The powers of two past 1 the anchored weight `term` reaches where the anchor lags: an exponential
-        of a value less the maximum it is walked against along its own rows (`exp(x - max(x))`, the maximum
-        floored at a literal or not: at most 1 at the true maximum), times a positive literal `c` or not,
-        reaching `lag c` of the exponential's units past 1; None for any other term (`exp((x + 4) -
-        max(x))` reaches past 1 at the true maximum)."""
-        exponential = terms.args_of(term, Term.unary)
-        if exponential is None or terms.text(exponential[1]) not in ("exp", "exp2"):
-            return None
-        argument, factor = _laid_off(exponential[0]), 1.0
-        product = terms.args_of(argument, Term.binary)
-        if product is not None and terms.text(product[1]) == "mul":
-            scaled = [(self.positive(scale), other) for scale, other in ((product[2], product[0]),
-                                                                         (product[0], product[2]))]
-            found, other = next((each for each in scaled if each[0] is not None), (None, argument))
-            if found is None:
-                return None
-            factor, argument = found, _laid_off(other)
-        difference = terms.args_of(argument, Term.binary)
-        if difference is None or terms.text(difference[1]) != "sub":
-            return None
-        value, anchor = difference[0], difference[2]
-        axes: list[int | None] = list(range(len(self.shapes[terms.key(anchor)])))
-        while (step := self.moved(anchor)) is not None and step[1] is not None:
-            anchor, axes = step[0], [None if axis is None else axes[axis] for axis in step[1]]
-        floored = terms.args_of(anchor, Term.binary)
-        if floored is not None and terms.text(floored[1]) == "max":
-            anchor = next((side for side, other in ((floored[0], floored[2]), (floored[2], floored[0]))
-                           if terms.made_by(_laid_off(other)) == terms.ref(Term.literal)), None)
-            if anchor is None:
-                return None
-        reduced = terms.args_of(anchor, Term.reduce)
-        if (reduced is None or terms.key(anchor) not in self.maxima or terms.text(reduced[1]) != "max"
-                or terms.key(reduced[0]) != terms.key(value)):
-            return None
-        summed = set(terms.integers(reduced[2]))
-        if axes != [axis for axis in range(len(self.shapes[terms.key(value)])) if axis not in summed]:
-            return None
-        units = 1.0 if terms.text(exponential[1]) == "exp2" else math.log2(math.e)
-        return self.lag * factor * units
-
-    def positive(self, term: Term) -> float | None:
-        """The largest value of `term`, a literal of positive values alone; None for any other term."""
-        literal = terms.args_of(_laid_off(term), Term.literal)
-        if literal is None:
-            return None
-        values = np.asarray(self.region.literals[terms.integer(literal[0])], np.float64)
-        held = values.size and np.all(values > 0) and np.all(np.isfinite(values))
-        return float(values.max()) if held else None
-
-    def moves(self, index: int) -> tuple[list[int | None], ...] | None:
-        primitive, params = self.region.params[index]
-        return _axis_moves(primitive, params, self.layouts.get(index))
-
-    def scale(self, term: Term) -> collections.Counter | None:
-        """The exponentials of a maximum `term` carries as factors, each with where its axes lie in `term`
-        (None where reduced), counted: the scale a lag leaves on each entry of it, where it reads the maxima
-        through them alone; None where it reads one otherwise."""
-        named = terms.key(term)
-        if named in self.maxima:
-            return None
-        if not self.reads(term):
-            return collections.Counter()
-        if named not in self.scales:
-            self.scales[named] = None
-            self.scales[named] = self._scaled(term, named)
-        return self.scales[named]
-
-    def _scaled(self, term: Term, named: Hashable) -> collections.Counter | None:
-        if (step := self.moved(term)) is not None:
-            return None if step[1] is None else _placed(self.scale(step[0]), step[1])
-        if (unary := terms.args_of(term, Term.unary)) is not None:
-            # An exponential held to 0 at its bound (`exp(where(x < m, x - m, 0))`) holds that bound at every
-            # entry, which a lagging anchor is not: its entries past the anchor would weigh 1.
-            if (terms.text(unary[1]) not in ("exp", "exp2")
-                    or terms.args_of(_laid_off(unary[0]), Term.select) is not None):
-                return None
-            return collections.Counter({(named, tuple(range(len(self.shapes[named])))): 1})
-        if (binary := terms.args_of(term, Term.binary)) is not None:
-            left, right = (None if self.reads(side) and self.shapes[terms.key(side)] != self.shapes[named]
-                           else self.scale(side) for side in (binary[0], binary[2]))
-            if left is None or right is None:
-                return None
-            alike = left if left == right else None
-            return {"mul": left + right, "div": None if right else left, "add": alike,
-                    "sub": alike}.get(terms.text(binary[1]))
-        if (reduced := terms.args_of(term, Term.reduce)) is not None and terms.text(reduced[1]) == "sum":
-            moves = self.moves(terms.integer(reduced[3]))
-            return None if moves is None else _placed(self.scale(reduced[0]), moves[0])
-        if (dotted := terms.args_of(term, Term.dot)) is not None:
-            moves = self.moves(terms.integer(dotted[2]))
-            if moves is None:
-                return None
-            left, right = (_placed(self.scale(side), moves[at]) for at, side in enumerate(dotted[:2]))
-            return None if left is None or right is None else left + right
-        return None
-
-    def side(self, term: Term, *, denominator: bool) -> collections.Counter | None:
-        """A quotient's side's scale as the quotient holds it: a walked sum past its casts and layouts, or the
-        denominator's empty row's guard of one (`_guarded_total`)."""
-        axes: list[int | None] = list(range(len(self.shapes[terms.key(term)])))
-        while (step := self.moved(term)) is not None and step[1] is not None:
-            term, axes = step[0], [None if axis is None else axes[axis] for axis in step[1]]
-        if step is not None:
-            return None
-        if terms.key(term) not in self.sums:
-            total = _guarded_total(term, self.sums, self.zero) if denominator else None
-            if total is None:
-                return None
-            term = total
-        return _placed(self.scale(term), axes)
+    outputs = [ids[terms.key(out)] for out in raw_outputs]
+    maxima = [ids[terms.key(term)] for term in raw_maxima]
+    sums = [ids[terms.key(term)] for term in raw_sums]
+    literals: list[tuple[bool, float | None]] = []
+    for raw in region.literals:
+        if terms.typed_key(raw):
+            literals.append((False, None))
+            continue
+        literal_values = np.asarray(raw)
+        is_float0 = literal_values.dtype == jax.dtypes.float0
+        all_zero = False if is_float0 else not bool(np.any(literal_values))
+        pos_max: float | None = None
+        is_nonreal = is_float0 or jnp.issubdtype(literal_values.dtype, jnp.complexfloating)
+        if literal_values.size and not is_nonreal:
+            numeric = literal_values.astype(np.float64)
+            if bool(np.all(numeric > 0)) and bool(np.all(np.isfinite(numeric))):
+                pos_max = float(numeric.max())
+        literals.append((all_zero, pos_max))
+    param_moves = [
+        None if (mv := _axis_moves(prim, params, region.layouts.get(idx))) is None else list(mv)
+        for idx, (prim, params) in enumerate(region.params)
+    ]
+    return bool(_rime.algebra_lag_cancels(nodes, literals, param_moves, outputs, maxima, sums, float(lag)))
 
 
-def _lag_facts(region: terms.Region, term: Term, handle: Term, lag: float | None) -> list:
-    """A walked maximum's step's facts: it takes every tile's maximum (`prompt`), or, with a `lag`, the
-    literal slot of the lag in the maximum's dtype (`lagging`), shaped and typed as a scalar of it."""
+def _emit_lag_facts(builder: ProgramBuilder, region: terms.Region, term: Term, lag: float | None) -> None:
+    """Emits a walked maximum's `prompt` or `lagging` facts."""
     if lag is None:
-        return [_bind.holds(prompt, handle)]
+        builder.emit_relation("prompt", term)
+        return
     dtype = np.dtype(region.dtypes[terms.key(term)])
     region.literals.append(np.asarray(lag, dtype))
     index = len(region.literals) - 1
-    literal = Term.literal(_bind.int_lit(index))
+    literal = Term.literal(index)
     region.shaped(literal, ())
-    return [_bind.sets(lagging, handle, to=index), _bind.sets(rules.shape, literal, to=_bind.shape_vec(())),
-            _bind.sets(rules.dtype, literal, to=dtype.name)]
+    builder.emit_set("lagging", (term,), index)
+    builder.emit_set("shape", (literal,), shape_sexpr(()))
+    builder.emit_set("dtype", (literal,), dtype.name)
 
 
-def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Schedule,
-                            bound: Mapping[Hashable, Term]) -> None:
-    """The outputs of equations outside the language (`terms.Opaque`), each over local, unwalked inputs alone:
-    local themselves, in program order, so an equation over an earlier one's outputs reads them as local. An
-    equation outside the language over a value the walk reads is refused: over a walked value its axis is
-    unknown, and over one a walked reduction gave (a total's `log2`) no form computes it from the walk's
-    state, where evaluating it from the operands would read them whole."""
+def _register_local_opaques(session, builder: ProgramBuilder, region: terms.Region,
+                            plan: _DerivationPlan) -> None:
+    """Registers local, unwalked outputs of equations outside the language in program order."""
     for opaque in region.opaque:
-        inputs = [bound.get(terms.key(term), term) for term in opaque.inputs if term is not None]
+        inputs = [term for term in opaque.inputs if term is not None]
         name = opaque.equation.primitive.name
-        if any(_walked(graph, term) for term in inputs):
+        if any(_walked(session, builder, term) for term in inputs):
             raise Refused(f"{name}: an equation outside the language over a walked value")
-        if not all(_holds(graph, local(term)) and _holds(graph, unwalked(term)) for term in inputs):
-            raise Refused(f"{name}: an equation outside the language over a value a walked reduction gave")
-        facts = [_bind.holds(fact, bound.get(terms.key(leaf), leaf))
-                 for index in opaque.outputs
-                 for leaf in (Term.leaf(i64(index)),)
-                 for fact in (local, unwalked)]
-        if facts:
-            _bind.register(graph, *facts)
-            graph.run(walking.saturate())
+        for term in inputs:
+            h = builder.bind(term)
+            if prog := builder.take_program():
+                session.run(prog)
+            if not (session.check(f"(local {h})") and session.check(f"(unwalked {h})")):
+                raise Refused(
+                    f"{name}: an equation outside the language over a value a walked reduction gave"
+                )
+        for index in opaque.outputs:
+            leaf = Term.leaf(index)
+            builder.emit_relation("local", leaf)
+            builder.emit_relation("unwalked", leaf)
+        if prog := builder.take_program():
+            session.run(prog)
+            session.run_walking_closure(plan.walking_id, plan.moments)
 
 
-def _lift_facts(graph: EGraph, region: terms.Region, reductions: Sequence[Term],
-                bound: Mapping[Hashable, Term]) -> list:
-    """Each broadcast a rescaled sum may need (`lifts`), its parameters added to the region's table: a scalar
-    anchor's to the sum's shape along no axis, a vector's along each of the sum's axes of its extent, of which
-    the rules take the one its anchor's lies along (`anchored`). An anchor of more axes has none: its sum's
-    correction is no broadcast of these, and the declaration is refused."""
+def _emit_lift_facts(session, builder: ProgramBuilder, region: terms.Region,
+                     reductions: Sequence[Term]) -> None:
+    """Emits each broadcast (`lifts`) a rescaled sum may need."""
     if not any(_role(reduction) == "max" for reduction in reductions):
-        return []
-    # In the region's order, which no size changes (a set's of their extents a hash's).
+        return
     anchors: dict[tuple[int, ...], None] = {}
     for term, extent in region.shapes:
-        if (len(extent) <= 1 and extent not in anchors
-                and _holds(graph, anchor(bound.get(terms.key(term), term)))):
-            anchors[extent] = None
+        if len(extent) <= 1 and extent not in anchors:
+            h = builder.handle_of(term)
+            if h is not None and session.check(f"(anchor {h})"):
+                anchors[extent] = None
     if not anchors:
-        return []
+        return
     lifted = set()
-    facts = []
     for reduction in reductions:
         to = region.extents.get(terms.key(reduction))
         if to is None:
@@ -1874,31 +1127,21 @@ def _lift_facts(graph: EGraph, region: terms.Region, reductions: Sequence[Term],
                 dimensions = () if at < 0 else (at,)
                 params = {"shape": tuple(to), "broadcast_dimensions": dimensions, "sharding": None}
                 region.params.append((jax.lax.broadcast_in_dim_p, params))
-                facts.append(set_(lifts(Vec[i64](*(i64(size) for size in given)),
-                                        Vec[i64](*(i64(size) for size in to)), i64(at))).to(
-                    i64(len(region.params) - 1)))
-    return facts
+                builder.emit_set("lifts", (shape_sexpr(given), shape_sexpr(to), at), len(region.params) - 1)
 
 
-def _walked(graph: EGraph, term: Term) -> bool:
+def _walked(session, builder: ProgramBuilder, term: Term) -> bool:
     """Whether a value has a walked axis (`walked`)."""
-    return graph.lookup_function_value(walked(term)) is not None
+    h = builder.bind(term)
+    if prog := builder.take_program():
+        session.run(prog)
+    return session.has_value(f"(walked {h})")
 
 
-def _holds(graph: EGraph, fact) -> bool:
-    try:
-        graph.check(fact)
-    except EggSmolError:
-        return False
-    return True
-
-
-def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> tuple[float | None, ...]:
+def _floors(session, builder: ProgramBuilder, region: terms.Region,
+            reductions: Sequence[Term]) -> tuple[float | None, ...]:
     """Each walked maximum's floor where the declaration reads it only floored, `max(m, c)` at one finite
-    literal value `c` (attention's `max(m, least)`), else None: the walk carries it floored from `c` (its
-    identity, `init`), so each of its states is at least `c` (`at_least`) and a floor of one is the state
-    itself (`_floored`), the per-step floor and the correction's shift dropped (row 3520: the hand walk
-    carries its maximum floored from the least finite value)."""
+    literal value `c`."""
     places = {terms.key(reduction): index for index, reduction in enumerate(reductions)
               if _role(reduction) == "max"}
     if not places:
@@ -1910,7 +1153,12 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
     def literal_of(term: Term) -> float | None:
         if (args := terms.args_of(term, Term.literal)) is None:
             return None
-        value = np.asarray(region.literals[terms.integer(args[0])])
+        raw = region.literals[terms.integer(args[0])]
+        if terms.typed_key(raw):
+            return None
+        value = np.asarray(raw)
+        if value.dtype == jax.dtypes.float0 or jnp.issubdtype(value.dtype, jnp.complexfloating):
+            return None
         return value.item() if value.shape == () and np.isfinite(value) else None
 
     for term, _ in region.shapes:
@@ -1928,14 +1176,19 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
                 barred.add(index)
     held = {index: floor for index, floor in floors.items() if index not in barred}
     classes = {floor: number for number, floor in enumerate(dict.fromkeys(held.values()))}
-    facts = []
-    for literal, value in enumerate(region.literals):
-        value = np.asarray(value)
+    for literal, raw in enumerate(region.literals):
+        if terms.typed_key(raw):
+            continue
+        value = np.asarray(raw)
+        if value.dtype == jax.dtypes.float0 or jnp.issubdtype(value.dtype, jnp.complexfloating):
+            continue
         if value.shape == () and value.item() in classes:
-            facts.append(set_(floor_of(Term.literal(i64(literal)))).to(i64(classes[value.item()])))
-    facts.extend(set_(at_least(Term.state(i64(index), i64(side)))).to(i64(classes[floor]))
-                 for index, floor in held.items() for side in (0, 1))
-    _bind.register(graph, *facts)
+            builder.emit_set("floor_of", (Term.literal(literal),), classes[value.item()])
+    for index, floor in held.items():
+        for side in (0, 1):
+            builder.emit_set("at_least", (Term.state(index, side),), classes[floor])
+    if prog := builder.take_program():
+        session.run(prog)
     return tuple(held.get(index) for index in range(len(reductions)))
 
 
