@@ -388,7 +388,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     # through), wide otherwise, each product rounding once.
     d_products, works = _worked(d_accs, narrow, compute)
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
-    d_lhs, d_prologue, operand, d_weights = None, (), None, None
+    d_lhs, d_prologue, emitted, d_weights = None, (), None, None
     consumers = None
     if hook is not None:
         laid = pulled_sides(hook.sides, tokens.shape)
@@ -416,7 +416,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
                                                       read_options))
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
         else:
-            d_lhs, d_prologue, operand = _input_cotangents(
+            d_lhs, d_prologue, emitted = _input_cotangents(
                 pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied,
                 consumers=consumers)
@@ -424,7 +424,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
-    formed = applied if call.keep_applied else operand
+    formed = applied if call.keep_applied else emitted
     multiplied = ((formed, None, (), ()) if formed is not None
                   else (tokens, prologue, prologue_arrays, prologue_axes))
     multiplied = combined.scaled_operand(multiplied, scatter)  # a combined product's rows each weighed
