@@ -16,10 +16,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rime_canon::framing::{blake3_domain, to_hex};
+use rime_fs::FsError;
 
 use crate::FfiError;
 use crate::bundle::{ImageEntry, KernelBundle};
@@ -31,7 +31,6 @@ const SCHEDULE_REF_LEN: usize = 8 + 32 + 32 + 32;
 static REGISTRY: OnceLock<RwLock<HashMap<[u8; 32], Arc<ImageEntry>>>> = OnceLock::new();
 static SCHEDULE_REFS: OnceLock<RwLock<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
 static PERSISTENT_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn table() -> &'static RwLock<HashMap<[u8; 32], Arc<ImageEntry>>> {
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
@@ -70,45 +69,21 @@ fn schedule_ref_path(dir: &Path, schedule_key: &[u8; 32]) -> PathBuf {
     dir.join(format!("{}.rimeref", to_hex(schedule_key)))
 }
 
-fn write_atomic_file(dir: &Path, final_path: &Path, stem: &str, bytes: &[u8]) -> Result<(), FfiError> {
-    std::fs::create_dir_all(dir).map_err(|err| {
-        FfiError::CachePersist(format!(
-            "create_dir_all({}) failed: {err}",
-            dir.display()
-        ))
-    })?;
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp_path, bytes) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(FfiError::CachePersist(format!(
-            "write({}) failed: {err}",
-            tmp_path.display()
-        )));
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(FfiError::CachePersist(format!(
-            "rename({} -> {}) failed: {err}",
-            tmp_path.display(),
-            final_path.display()
-        )));
-    }
-    Ok(())
-}
-
 fn persist_entry_if_configured(entry: &ImageEntry) -> Result<(), FfiError> {
     let Some(dir) = persistent_cache_dir() else {
         return Ok(());
     };
     let final_path = cache_entry_path(&dir, &entry.image_digest);
-    if final_path.is_file() {
+    if rime_fs::exists_regular_nofollow(&final_path)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))?
+    {
         return Ok(());
     }
     let mut single = KernelBundle::new();
     single.entries.insert(entry.image_digest, entry.clone());
     let encoded = single.encode();
-    write_atomic_file(&dir, &final_path, &to_hex(&entry.image_digest), &encoded)
+    rime_fs::write_atomic_nofollow(&final_path, &encoded)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))
 }
 
 fn encode_schedule_ref(schedule_key: &[u8; 32], image_digest: &[u8; 32]) -> [u8; SCHEDULE_REF_LEN] {
@@ -157,11 +132,14 @@ fn persist_schedule_ref_if_configured(
         return Ok(());
     };
     let final_path = schedule_ref_path(&dir, schedule_key);
-    if final_path.is_file() {
+    if rime_fs::exists_regular_nofollow(&final_path)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))?
+    {
         return Ok(());
     }
     let encoded = encode_schedule_ref(schedule_key, image_digest);
-    write_atomic_file(&dir, &final_path, &to_hex(schedule_key), &encoded)
+    rime_fs::write_atomic_nofollow(&final_path, &encoded)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))
 }
 
 /// Verifies and installs a single kernel image into the registry (and atomically persists it into
@@ -188,7 +166,8 @@ pub fn install_schedule_ref(
     if let Some(dir) = persistent_cache_dir() {
         let final_path = schedule_ref_path(&dir, schedule_key);
         let encoded = encode_schedule_ref(schedule_key, image_digest);
-        write_atomic_file(&dir, &final_path, &to_hex(schedule_key), &encoded)?;
+        rime_fs::write_atomic_nofollow(&final_path, &encoded)
+            .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))?;
     }
     let mut guard = schedule_ref_table()
         .write()
@@ -225,15 +204,16 @@ pub fn lookup_schedule_ref_verified(
         return Ok(None);
     };
     let ref_path = schedule_ref_path(&dir, schedule_key);
-    if !ref_path.exists() {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&ref_path).map_err(|err| {
-        FfiError::InvalidBundle(Cow::Owned(format!(
-            "failed reading persistent schedule ref {}: {err}",
-            ref_path.display()
-        )))
-    })?;
+    let bytes = match rime_fs::read_regular_nofollow(&ref_path, None) {
+        Ok(bytes) => bytes,
+        Err(FsError::NotFound(_)) => return Ok(None),
+        Err(err) => {
+            return Err(FfiError::InvalidBundle(Cow::Owned(format!(
+                "failed reading persistent schedule ref {}: {err}",
+                ref_path.display()
+            ))));
+        }
+    };
     let digest = decode_schedule_ref(schedule_key, &bytes)?;
     let entry = get_verified(&digest)?;
     let mut guard = schedule_ref_table()
@@ -274,25 +254,28 @@ pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
     }
     if let Some(dir) = persistent_cache_dir() {
         let path = cache_entry_path(&dir, digest);
-        if path.is_file() {
-            let bytes = std::fs::read(&path).map_err(|err| {
-                FfiError::InvalidBundle(Cow::Owned(format!(
+        match rime_fs::read_regular_nofollow(&path, None) {
+            Ok(bytes) => {
+                let bundle = KernelBundle::decode_and_verify(&bytes)?;
+                let entry = bundle.entries.get(digest).cloned().ok_or_else(|| {
+                    FfiError::InvalidBundle(Cow::Owned(format!(
+                        "persistent image file {} does not hold requested digest {}",
+                        path.display(),
+                        to_hex(digest)
+                    )))
+                })?;
+                let arc = Arc::new(entry);
+                let mut guard = table().write().expect("image registry lock poisoned");
+                guard.insert(*digest, Arc::clone(&arc));
+                return Ok(arc);
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => {
+                return Err(FfiError::InvalidBundle(Cow::Owned(format!(
                     "failed reading persistent image cache {}: {err}",
                     path.display()
-                )))
-            })?;
-            let bundle = KernelBundle::decode_and_verify(&bytes)?;
-            let entry = bundle.entries.get(digest).cloned().ok_or_else(|| {
-                FfiError::InvalidBundle(Cow::Owned(format!(
-                    "persistent image file {} does not hold requested digest {}",
-                    path.display(),
-                    to_hex(digest)
-                )))
-            })?;
-            let arc = Arc::new(entry);
-            let mut guard = table().write().expect("image registry lock poisoned");
-            guard.insert(*digest, Arc::clone(&arc));
-            return Ok(arc);
+                ))));
+            }
         }
     }
     Err(FfiError::MissingImage(to_hex(digest)))
@@ -360,7 +343,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn persist_error_propagates_loudly_on_invalid_cache_dir() {
         let _guard = TEST_CACHE_LOCK.lock().unwrap();
         let prev = persistent_cache_dir();
@@ -442,5 +424,48 @@ mod tests {
         set_persistent_cache_dir(prev);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_persistent_cache_dir_is_refused_without_mutating_target() {
+        use std::os::unix::fs::symlink;
+
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_cache_dir();
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rime_cache_symlink_{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_dir = root.join("real");
+        let linked_dir = root.join("linked");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &linked_dir).unwrap();
+
+        clear();
+        set_persistent_cache_dir(Some(linked_dir.clone()));
+        let cubin = minimal_elf_cubin();
+        let entry = ImageEntry {
+            image_digest: *blake3::hash(&cubin).as_bytes(),
+            recipe_key: [0xcc; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_symlink_test".into(),
+            smem_bytes: 0,
+            uses_pdl: false,
+            required_features: 0,
+            reg_count: 32,
+            frame_bytes: 0,
+            cubin,
+        };
+        let sched = [0x66u8; 32];
+        assert!(matches!(install_entry(entry), Err(FfiError::CachePersist(_))));
+        assert!(std::fs::read_dir(&real_dir).unwrap().next().is_none());
+        assert!(matches!(
+            lookup_schedule_ref_verified(&sched),
+            Err(FfiError::InvalidBundle(_))
+        ));
+
+        clear();
+        set_persistent_cache_dir(prev);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

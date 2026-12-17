@@ -1136,8 +1136,7 @@ fn read_verdict_file_inner(
     let (key, is_binary) = verdict_entry_key(name);
     let path_buf = PathBuf::from(path);
     let payload = match py.allow_threads(move || {
-        let file = crate::store_io::open_regular_nofollow(&path_buf)?;
-        store::read_bounded_regular_framed_file(file, &key, store::MAX_VERDICT_BYTES)
+        store::read_bounded_framed_file(&path_buf, &key, store::MAX_VERDICT_BYTES)
     }) {
         Ok(bytes) => bytes,
         Err(store::StoreError::NotFound(_)) => return Ok(None),
@@ -1174,12 +1173,7 @@ fn algebra_store_write_verdict_file(
     let path_buf = PathBuf::from(path);
     let owned = payload.to_vec();
     py.allow_threads(move || {
-        crate::store_io::write_bounded_nofollow_file(
-            &path_buf,
-            &key,
-            &owned,
-            store::MAX_VERDICT_BYTES,
-        )
+        store::write_bounded_framed_file(&path_buf, &key, &owned, store::MAX_VERDICT_BYTES)
     })
     .map_err(store_err)
 }

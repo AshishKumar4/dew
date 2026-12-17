@@ -1,16 +1,15 @@
 //! Binary content-addressed derivation store (`RIMEDER1`) for Rime's algebra engine.
 //!
-//! Single unified persistence path for `dew.algebra.stored`: self-verifying `RIMEDER1` BLAKE3
-//! frames with atomic temp-file + rename writes, distinguishing `Torn` writes (safe to re-derive
-//! and overwrite) from valid entries and supporting writable cache + read-only shipped fallback
-//! directories.
+//! Single unified persistence path for `dew.algebra.stored` and `milp::DiskVerdictCache`:
+//! self-verifying `RIMEDER1` BLAKE3 frames layered over `rime-fs`'s handle-relative no-follow
+//! reader and atomic temp-file publisher, distinguishing `Torn` writes (safe to re-derive and
+//! overwrite) from valid entries and supporting writable cache + read-only shipped fallback
+//! directories while keeping `rime-algebra` `#![forbid(unsafe_code)]`.
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rime_canon::framing::{DigestWriter, to_hex};
+use rime_fs::FsError;
 use thiserror::Error;
 
 pub const STORE_MAGIC: &[u8; 8] = b"RIMEDER1";
@@ -33,7 +32,15 @@ pub fn derive_entry_key_hex(name: &str) -> String {
     to_hex(&derive_entry_key(name))
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+impl From<FsError> for StoreError {
+    fn from(err: FsError) -> Self {
+        match err {
+            FsError::NotFound(path) => Self::NotFound(path),
+            FsError::Refused(msg) => Self::Torn(msg),
+            FsError::Io(msg) => Self::Io(msg),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -164,91 +171,15 @@ pub fn decode_entry<'a>(
     decode_entry_parts(expected_key, body, checksum)
 }
 
-/// Generates a 128-bit hex nonce mixing OS CSPRNG entropy (`/dev/urandom` when available) with
-/// key digest, PID, process-local sequence counter, timestamp, thread ID, and retry attempt so
-/// concurrent writers across containers/hosts sharing storage and PIDs never share a temp inode.
-fn unique_tmp_nonce_hex(key_digest: &[u8; 32], attempt: u64) -> String {
-    let mut os_entropy = [0u8; 16];
-    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
-        let _ = urandom.read_exact(&mut os_entropy);
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"rime-store-tmp-nonce-v1");
-    hasher.update(&os_entropy);
-    hasher.update(key_digest);
-    hasher.update(&std::process::id().to_le_bytes());
-    hasher.update(&seq.to_le_bytes());
-    hasher.update(&nanos.to_le_bytes());
-    hasher.update(&attempt.to_le_bytes());
-    let tid = format!("{:?}", std::thread::current().id());
-    hasher.update(tid.as_bytes());
-    let digest = hasher.finalize();
-    to_hex(digest.as_bytes())[..32].to_string()
-}
-
-/// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via an exclusively
-/// created sibling temp file (`O_CREAT | O_EXCL`, `OpenOptions::create_new(true)`) +
-/// `std::fs::rename` (the ONE persistence writer used by `dew.algebra.stored`).
+/// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via `rime-fs`'s
+/// handle-relative no-follow exclusive temp-file publisher (preserving existing file modes).
 pub fn write_framed_file(
     final_path: &Path,
     key_digest: &[u8; 32],
     payload: &[u8],
 ) -> Result<(), StoreError> {
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
-    let existing_perms = std::fs::metadata(final_path).ok().map(|m| m.permissions());
     let encoded = encode_entry(key_digest, payload);
-    let key_hex = to_hex(key_digest);
-    let mut created: Option<(PathBuf, std::fs::File)> = None;
-    for attempt in 0..64u64 {
-        let nonce = unique_tmp_nonce_hex(key_digest, attempt);
-        let tmp_path = parent.join(format!(".{key_hex}.{nonce}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(ref perms) = existing_perms {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            // Preserve existing mode (never briefly loosening group/other bits on e.g. mode 0600)
-            // while ensuring owner-write succeeds on the fresh temp inode before finalizing mode.
-            opts.mode((perms.mode() & 0o777) | 0o200);
-        }
-        match opts.open(&tmp_path) {
-            Ok(file) => {
-                created = Some((tmp_path, file));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(StoreError::Io(err.to_string())),
-        }
-    }
-    let (tmp_path, mut file) = created.ok_or_else(|| {
-        StoreError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
-    })?;
-    if let Err(err) = file.write_all(&encoded).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(StoreError::Io(err.to_string()));
-    }
-    if let Some(perms) = existing_perms
-        && let Err(err) = file.set_permissions(perms)
-    {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(StoreError::Io(err.to_string()));
-    }
-    drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(StoreError::Io(err.to_string()));
-    }
-    Ok(())
+    rime_fs::write_atomic_nofollow(final_path, &encoded).map_err(StoreError::from)
 }
 
 /// Encodes one `RIMEDER1` frame if its framed size fits within `max_bytes`, returning `None`
@@ -264,16 +195,26 @@ pub fn encode_bounded_entry(
     Some(encode_entry(key_digest, payload))
 }
 
-/// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` (returning `StoreError::NotFound` if
-/// absent and `StoreError::Torn` if truncated/corrupted/wrong-key).
-pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
-    let raw = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StoreError::NotFound(path.display().to_string()));
-        }
-        Err(err) => return Err(StoreError::Io(err.to_string())),
+/// Atomically writes one `RIMEDER1` frame to `final_path` when its framed size fits within
+/// `max_bytes`, returning `Ok(false)` without creating a file when it exceeds `max_bytes`.
+pub fn write_bounded_framed_file(
+    final_path: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<bool, StoreError> {
+    let Some(encoded) = encode_bounded_entry(key_digest, payload, max_bytes) else {
+        return Ok(false);
     };
+    rime_fs::write_atomic_nofollow(final_path, &encoded)?;
+    Ok(true)
+}
+
+/// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` via `rime-fs` (returning
+/// `StoreError::NotFound` if absent and `StoreError::Torn` if truncated/corrupted/wrong-key or
+/// refused as a symlink/non-regular file).
+pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
+    let raw = rime_fs::read_regular_nofollow(path, None)?;
     Ok(decode_entry(key_digest, &raw)?.to_vec())
 }
 
@@ -293,6 +234,17 @@ pub fn decode_bounded_entry<'a>(
     decode_entry(key_digest, raw)
 }
 
+/// Reads and BLAKE3-verifies one size-bounded `RIMEDER1` frame at `path` via `rime-fs`'s
+/// handle-relative no-follow reader.
+pub fn read_bounded_framed_file(
+    path: &Path,
+    key_digest: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let raw = rime_fs::read_regular_nofollow(path, Some(max_bytes))?;
+    Ok(decode_bounded_entry(key_digest, &raw, max_bytes)?.to_vec())
+}
+
 /// Reads and BLAKE3-verifies one `RIMEDER1` frame from an already-opened descriptor, checking
 /// regular-file mode and bounding both allocation and read bytes to `max_bytes`.
 pub fn read_bounded_regular_framed_file(
@@ -300,28 +252,13 @@ pub fn read_bounded_regular_framed_file(
     key_digest: &[u8; 32],
     max_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let open_meta = file.metadata().map_err(|err| StoreError::Io(err.to_string()))?;
-    if !open_meta.is_file() {
-        return Err(StoreError::Torn("entry path is not a regular file".into()));
-    }
-    let limit = max_bytes as u64;
-    if open_meta.len() > limit {
-        return Err(StoreError::Torn(format!(
-            "entry exceeds maximum size ({} > {max_bytes} bytes)",
-            open_meta.len()
-        )));
-    }
-    let initial_cap = usize::try_from(open_meta.len().min(64 * 1024)).unwrap_or(0);
-    let mut raw = Vec::with_capacity(initial_cap);
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|err| StoreError::Io(err.to_string()))?;
+    let raw = rime_fs::read_regular_file(file, Some(max_bytes))?;
     Ok(decode_bounded_entry(key_digest, &raw, max_bytes)?.to_vec())
 }
 
 /// Searches `dirs` in priority order for `filename`, reading and BLAKE3-verifying the first found
 /// file (`Ok(None)` when absent in every directory; `Err(StoreError::Torn)` if the found entry is
-/// torn/corrupted).
+/// torn/corrupted or refused as a symlink/non-regular file).
 pub fn read_framed_from_dirs(
     dirs: &[&Path],
     filename: &str,
@@ -329,13 +266,10 @@ pub fn read_framed_from_dirs(
 ) -> Result<Option<(PathBuf, Vec<u8>)>, StoreError> {
     for dir in dirs {
         let path = dir.join(filename);
-        match std::fs::read(&path) {
-            Ok(raw) => {
-                let payload = decode_entry(key_digest, &raw)?.to_vec();
-                return Ok(Some((path, payload)));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(StoreError::Io(err.to_string())),
+        match read_framed_file(&path, key_digest) {
+            Ok(payload) => return Ok(Some((path, payload))),
+            Err(StoreError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
         }
     }
     Ok(None)
@@ -441,10 +375,11 @@ mod tests {
         assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
 
         // Repairing an existing torn mode-0600 file must preserve its mode rather than publishing
-        // under default umask permissions.
+        // under default umask permissions, and symlinked entries/parents are refused without
+        // modifying external targets.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{PermissionsExt, symlink};
             let secret_path = dir_a.join("restricted.json");
             std::fs::write(&secret_path, b"corrupted-torn-frame").unwrap();
             std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -453,6 +388,23 @@ mod tests {
             assert_eq!(read_framed_file(&secret_path, &key).unwrap(), payload);
             let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "repaired torn entry must preserve mode 0600");
+
+            let external_dir = base.join("external");
+            std::fs::create_dir_all(&external_dir).unwrap();
+            let external_file = external_dir.join("entry.json");
+            write_framed_file(&external_file, &key, payload).unwrap();
+            let linked_dir = base.join("linked_cache");
+            symlink(&external_dir, &linked_dir).unwrap();
+            let through_linked = linked_dir.join("entry.json");
+            assert!(matches!(
+                read_framed_file(&through_linked, &key),
+                Err(StoreError::Torn(_))
+            ));
+            assert!(matches!(
+                write_framed_file(&through_linked, &key, b"overwrite"),
+                Err(StoreError::Torn(_))
+            ));
+            assert_eq!(read_framed_file(&external_file, &key).unwrap(), payload);
         }
         let _ = std::fs::remove_dir_all(&base);
     }

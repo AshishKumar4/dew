@@ -17,10 +17,13 @@ mod session;
 
 pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
 
+use std::path::PathBuf;
+
 use rime_canon::framing::to_hex;
 use thiserror::Error;
 
 use crate::engine::AlgebraError;
+use crate::store::{self, StoreError};
 
 /// Magic prefix for compact binary verdict payloads stored inside `RIMEDER1` BLAKE3 frames.
 const VERDICT_PAYLOAD_MAGIC: &[u8; 8] = b"RIMEMLP1";
@@ -318,6 +321,58 @@ pub fn decode_verdict_payload(raw: &[u8], expected_width: usize) -> Option<MilpP
 /// Canonical on-disk verdict entry filename for a 32-byte cache key (`<64-hex>.bin`).
 pub fn verdict_entry_filename(key: &[u8; 32]) -> String {
     format!("{}.bin", to_hex(key))
+}
+
+/// Handle-relative no-follow, 16 MiB bounded `RIMEMLP1` on-disk verdict cache backed by
+/// [`crate::store`].
+#[derive(Debug, Clone)]
+pub struct DiskVerdictCache {
+    writable_dir: Option<PathBuf>,
+    search_dirs: Vec<PathBuf>,
+}
+
+impl DiskVerdictCache {
+    pub fn new(writable_dir: Option<PathBuf>, fallback_dirs: Vec<PathBuf>) -> Self {
+        let mut search_dirs = Vec::with_capacity(fallback_dirs.len() + 1);
+        if let Some(ref w) = writable_dir {
+            search_dirs.push(w.clone());
+        }
+        search_dirs.extend(fallback_dirs);
+        Self {
+            writable_dir,
+            search_dirs,
+        }
+    }
+}
+
+impl VerdictCache for DiskVerdictCache {
+    fn read(&self, key: &[u8; 32], width: usize) -> VerdictLookup {
+        let fname = verdict_entry_filename(key);
+        for dir in &self.search_dirs {
+            let path = dir.join(&fname);
+            match store::read_bounded_framed_file(&path, key, store::MAX_VERDICT_BYTES) {
+                Ok(payload) => match decode_verdict_payload(&payload, width) {
+                    Some(proposal) => return VerdictLookup::Held(proposal),
+                    None => return VerdictLookup::Refused,
+                },
+                Err(StoreError::NotFound(_)) => continue,
+                Err(_) => return VerdictLookup::Refused,
+            }
+        }
+        VerdictLookup::Missing
+    }
+
+    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
+        let Some(ref dir) = self.writable_dir else {
+            return;
+        };
+        let Some(payload) = encode_verdict_payload(proposal) else {
+            return;
+        };
+        let path = dir.join(verdict_entry_filename(key));
+        // Best-effort cache write: an unusable/symlinked or oversized verdict never aborts a solve.
+        let _ = store::write_bounded_framed_file(&path, key, &payload, store::MAX_VERDICT_BYTES);
+    }
 }
 
 fn map_milp_error(err: MilpError) -> AlgebraError {
