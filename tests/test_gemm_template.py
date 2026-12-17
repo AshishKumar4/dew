@@ -444,7 +444,9 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     (`quantized.formed`, whole slices of its accumulator: `Issuer.sliced_columns`) each written in its form
     and copied out through its registers (`stores.Registers`), where it staged each tile whole and the call
     fell to XLA's f32 product of every column; its kernel compiles within the A100's resources, its sizes
-    stated to the compiled program as to the call (a pinned launch's abstract operands state none)."""
+    stated to the compiled program as to the call (a pinned launch's abstract operands state none), at the
+    shared memory its planner sized, the reduction scratch its sums' writes reserve among it
+    (`quantized.reduces`: a B200's three-head indexer on mma.sync asked 2048 bytes past its plan)."""
     import kernel_compile as kc
     from fla_gdn_support import KernelCase
 
@@ -461,7 +463,7 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     case = KernelCase("indexer-shaped row sums", lambda: (summed, shapes))
     found = kc.compile_mosaic_kernels([case], "sm80")
     assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
-    assert not (failed := kc.mosaic_failures(found)), failed
+    assert not (failed := kc.mosaic_failures(found, traced_models=True)), failed
 
 
 def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_sizes():

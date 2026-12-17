@@ -1557,10 +1557,17 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The launch's allocations at a ring depth (`_allocations`) on `family`, `steps` deep, the call as
         it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
 
+        from .templates.gemm import quantized
         from .templates.gemm.hooks import epilogue_scratch
         from .templates.gemm.locality import effective_hooks
 
         scratch = epilogue_scratch(effective_hooks(ba), family, config, _stored_dtypes(ba), target)
+        # Outputs whose forms' writes reduce each block's row (`quantized.reduces`) reserve the kernel's
+        # reduction scratch, as Mosaic GPU's lowering does at any reduction, where the epilogue's own
+        # reductions reserve none (`epilogue_scratch`): a B200's indexer scores of three heads on mma.sync,
+        # its 3-column sums transposed, asked 2048 bytes past its plan.
+        reduces = not scratch and quantized.reduces(ba.arguments['hooks'].out_forms)
+
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
@@ -1570,7 +1577,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             # `mosaic_tpu._copied`), whatever target the call is priced under: one bundle serves every TPU.
             with generation.as_target(target):
                 return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family),
-                                         epilogue_scratch=scratch)
+                                         epilogue_scratch=scratch, reduces=reduces)
         return scope
 
     def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:

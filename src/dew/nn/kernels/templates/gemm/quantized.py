@@ -564,6 +564,13 @@ def declared(dtype, form: Form | tuple, rows: int, columns: int) -> jax.ShapeDty
                                 jnp.dtype(dtype))
 
 
+def reduces(out_forms: tuple | None) -> bool:
+    """Whether a call's stores reduce in its kernel: an output in a form whose write takes each block's row
+    reduction (`reduced`'s maxima, `summed_blocks`' sums: `_blocks_reduced`), neither packed nor narrowed,
+    for which Mosaic GPU's lowering reserves its kernel's reduction scratch (`Family.reduction_scratch`)."""
+    return any(form is not None and not form.packed and not form.narrowed for form in _formed(out_forms))
+
+
 def _chunk_unit(out_forms: tuple | None) -> int | None:
     """The columns each staged chunk is whole numbers of where a call's outputs state forms its stores write
     (every such form's `divisor`: a reduced output's blocks, a packed one's pairs), None for none: a narrowed
