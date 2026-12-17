@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
+import _rime
 from dew import _facts
 
 
@@ -72,19 +73,8 @@ def dtype_lossless_in(src_dtype: DTypeLike, dst_dtype: DTypeLike) -> bool:
     range, as small a least subnormal and finite extrema as wide; a complex `dst_dtype` where its component
     dtype holds a real `src_dtype`'s values or a complex one's components (float32 into complex64, its real
     part). Never an integer's (int32 to float32 rounds 2**24 + 1), nor a complex into a real dtype, and no
-    promotion is asked (a float8 against float32 has none)."""
+    promotion is asked (a float8 against float32 has none). Backed by `rime_facts::op_work::DtypeInfo`."""
     src_dt, dst_dt = jnp.dtype(src_dtype), jnp.dtype(dst_dtype)
     if src_dt == dst_dt:
         return True
-    if jnp.issubdtype(dst_dt, jnp.complexfloating):
-        component = jnp.finfo(dst_dt).dtype
-        return dtype_lossless_in(jnp.finfo(src_dt).dtype if jnp.issubdtype(src_dt, jnp.complexfloating)
-                                 else src_dt, component)
-    if not (jnp.issubdtype(src_dt, jnp.floating) and jnp.issubdtype(dst_dt, jnp.floating)):
-        return False
-    src, dst = jnp.finfo(src_dt), jnp.finfo(dst_dt)
-    return (int(src.nmant) <= int(dst.nmant)
-            and int(src.minexp) >= int(dst.minexp)
-            and int(src.minexp) - int(src.nmant) >= int(dst.minexp) - int(dst.nmant)
-            and int(src.maxexp) <= int(dst.maxexp)
-            and float(src.min) >= float(dst.min) and float(src.max) <= float(dst.max))
+    return _rime.facts_dtype_lossless_in(src_dt.name, dst_dt.name)

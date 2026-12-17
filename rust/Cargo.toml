@@ -4,6 +4,7 @@ members = [
     "crates/rime-facts",
     "crates/rime-canon",
     "crates/rime-algebra",
+    "crates/rime-highs",
     "crates/rime-ptx",
     "crates/rime-ffi",
     "crates/rime-py",
