@@ -261,7 +261,33 @@ class FitEnded:
         if error is None or (isinstance(error, SystemExit) and error.code in (0, None)):
             return cls('preempted' if preempted else 'completed', seconds)
         return cls('interrupted' if isinstance(error, KeyboardInterrupt) else 'failed', seconds,
-                   f'{type(error).__name__}: {error}', ''.join(traceback.format_exception(error)))
+                   f'{type(error).__name__}: {error}', _traced(error))
+
+
+def _traced(error: BaseException) -> str:
+    """`error`'s traceback, its causes' and the failures it was raised handling before it, as
+    `traceback.format_exception` writes them, each frame by its file, line and function alone: no frame's
+    source quoted, which reading every frame's file (`linecache`) made a wait of its own wherever a source
+    path is slow to reach (a failed fit's end record on a CI task, 41 s of its 42)."""
+    chain: list[BaseException] = []
+    held: BaseException | None = error
+    while held is not None and all(held is not each for each in chain):
+        chain.append(held)
+        held = held.__cause__ if held.__cause__ is not None else (
+            None if held.__suppress_context__ else held.__context__)
+    parts: list[str] = []
+    order = chain[::-1]
+    for index, each in enumerate(order):
+        if index:
+            parts.append("\nThe above exception was the direct cause of the following exception:\n\n"
+                         if each.__cause__ is order[index - 1] else
+                         "\nDuring handling of the above exception, another exception occurred:\n\n")
+        if each.__traceback__ is not None:
+            parts.append("Traceback (most recent call last):\n")
+            parts.extend(f'  File "{frame.f_code.co_filename}", line {line}, in {frame.f_code.co_name}\n'
+                         for frame, line in traceback.walk_tb(each.__traceback__))
+        parts.extend(traceback.format_exception_only(each))
+    return "".join(parts)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -1079,3 +1079,27 @@ def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
         kinds = ("data/rows/", "data/rejected/")
         counted = [value for name, value in rolled.items() if name.startswith(kinds)]
         assert all(value == 0 for value in counted)
+
+
+def test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source():
+    """A failed run's end record (`FitEnded.outcome`) holds its failure's traceback as Python writes one,
+    each frame by its file, line and function, with its cause, and quotes no frame's source, which
+    reading every frame's file made a wait of its own where a source path is slow to reach."""
+    import traceback
+
+    def reading():
+        raise KeyError("a key this run cannot read")
+
+    def failing():
+        try:
+            reading()
+        except KeyError as missing:
+            raise RuntimeError("a run that cannot go on") from missing
+
+    with pytest.raises(RuntimeError) as raised:
+        failing()
+    ended = FitEnded.outcome(1.0, raised.value)
+    written = "".join(traceback.format_exception(raised.value)).splitlines()
+    assert ended.traceback is not None
+    assert ended.traceback.splitlines() == [line for line in written if not line.startswith("    ")]
+
