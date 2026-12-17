@@ -8,14 +8,13 @@ boundaries, GELU `±FLT_MAX` finite tails, and complete elimination of Python `e
 from __future__ import annotations
 
 import hashlib
-import shutil
-import subprocess
 import sys
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import z3
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from reference_error import assert_as_exact
@@ -239,29 +238,69 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     assert isinstance(carry.CARRIED.ruleset, str)
 
 
-def _z3_answer(script: str) -> str:
-    """Z3's answer to an SMT-LIB2 script: `sat`, `unsat` or `unknown`."""
-    z3_bin = shutil.which("z3")
-    if z3_bin is not None:
-        proc = subprocess.run(
-            [z3_bin, "-smt2", "-in"], input=script, capture_output=True, text=True, timeout=30, check=True
-        )
-        return proc.stdout.split()[-1]
-    try:
-        import z3
-    except ImportError:
-        pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
+def _z3_answer(script: str) -> z3.CheckSatResult:
+    """Z3's answer to an SMT-LIB2 refutation script."""
     solver = z3.Solver()
     solver.from_string(script)
-    return str(solver.check())
+    return solver.check()
 
 
-def test_z3_proves_every_audited_rewrite_and_refutes_a_wrong_one():
+def _divisors(rule: dict) -> dict[str, bool]:
+    """Each divisor a rule's facts bind through `log2_floor` (its existence means `|y| >= 2^floor`,
+    so `y != 0`), and whether a fact `0 <= floor` also bounds it to `|y| >= 1`."""
+    facts = rule.get("facts", rule.get("when", []))
+    floors = {}
+    for fact in facts:
+        if fact["kind"] == "eq":
+            for floor, call in ((fact["lhs"], fact["rhs"]), (fact["rhs"], fact["lhs"])):
+                if (floor["kind"] == "var" and call["kind"] == "call" and call["op"] == "log2_floor"
+                        and call["args"][0]["kind"] == "var"):
+                    floors[floor["name"]] = call["args"][0]["name"]
+    bounds = [fact["expr"]["args"] for fact in facts
+              if fact["kind"] == "expr" and fact["expr"]["kind"] == "call" and fact["expr"]["op"] == "<="]
+    return {
+        divisor: [{"kind": "int", "value": 0}, {"kind": "var", "name": floor}] in bounds
+        for floor, divisor in floors.items()
+    }
+
+
+def _consts(expr: z3.ExprRef, out: dict[str, z3.ExprRef]) -> dict[str, z3.ExprRef]:
+    """The free constants of a Z3 expression, by name."""
+    if z3.is_const(expr) and expr.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+        out[str(expr)] = expr
+    for child in expr.children():
+        _consts(child, out)
+    return out
+
+
+def _check_divisors(ob: dict, rule: dict) -> set[bool]:
+    """Checks with Z3 that an obligation's discharged facts admit, of the divisors -2, -1/2, 0, 1/2
+    and 2, exactly those its rule's facts state; returns the kinds of statement it checked."""
+    names: dict[str, z3.ExprRef] = {}
+    for assertion in z3.parse_smt2_string(ob["smtlib2"]):
+        _consts(assertion, names)
+    guards = [z3.parse_smt2_string(f"(assert {fact})", decls=names)[0] for fact in ob["discharged_facts"]]
+    checked = set()
+    for divisor, at_least_one in _divisors(rule).items():
+        if divisor not in names:
+            continue
+        admitted = []
+        for value in (z3.Q(-2, 1), z3.Q(-1, 2), z3.Q(0, 1), z3.Q(1, 2), z3.Q(2, 1)):
+            solver = z3.Solver()
+            solver.add(*guards, names[divisor] == value)
+            admitted.append(solver.check() == z3.sat)
+        stated = [True, not at_least_one, False, not at_least_one, True]
+        assert admitted == stated, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}] on {divisor}"
+        checked.add(at_least_one)
+    return checked
+
+
+def test_z3_proves_every_audited_rewrite_and_admits_each_divisor_its_rule_states():
     """Z3 proves every real-arithmetic obligation the audit draws from the compiler's rulesets and
-    from runtime rules, and finds a model for a wrong rewrite through the same pipeline; a rule's
-    own preconditions, and only they, decide whether its division becomes an obligation."""
-    compiler = _rime.algebra_smt_audit()["obligations"]
-    assert compiler
+    from runtime rules, and finds a model for a wrong rewrite through the same pipeline. A division
+    becomes an obligation only under its rule's own divisor facts, whose guards admit exactly the
+    divisors those facts state, in the compiler's reciprocal rules as in runtime ones."""
+    audit = _rime.algebra_smt_audit()
     x, y, z, p, floor = var("x"), var("y"), var("z"), var("p", int), var("floor", int)
     quotient = x.binary("mul", y, p).binary("div", z, p)
     regrouped = x.binary("mul", y.binary("div", z, p), p)
@@ -274,19 +313,32 @@ def test_z3_proves_every_audited_rewrite_and_refutes_a_wrong_one():
         rewrite(quotient).to(regrouped, divisor),
         rewrite(quotient).to(regrouped, divisor, FactCall("<=", (0, floor))),
     ]
-    audit = _rime.algebra_smt_audit_runtime(
-        "runtime", [{"name": "witnesses", "rules": [rule.to_ast_dict() for rule in rules]}]
-    )
-    held = {ob["rule_index"]: ob for ob in audit["obligations"]}
-    classified = {entry["rule_index"]: entry["reason"] for entry in audit["classified_non_smt"]}
+    asts = [rule.to_ast_dict() for rule in rules]
+    runtime = _rime.algebra_smt_audit_runtime("runtime", [{"name": "witnesses", "rules": asts}])
+    held = {ob["rule_index"]: ob for ob in runtime["obligations"]}
+    classified = {entry["rule_index"]: entry["reason"] for entry in runtime["classified_non_smt"]}
     assert set(held) == {0, 1, 4, 5}
     assert classified == {2: "marker_erasure_identity", 3: "unproven_divisor_domain"}
-    assert set(held[4]["discharged_facts"]) < set(held[5]["discharged_facts"])
+    assert _z3_answer(held[1]["smtlib2"]) == z3.sat
 
-    for ob in [*compiler, held[0], held[4], held[5]]:
+    for ob in [*audit["obligations"], held[0], held[4], held[5]]:
         assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
-        assert _z3_answer(ob["smtlib2"]) == "unsat", f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]"
-    assert _z3_answer(held[1]["smtlib2"]) == "sat"
+        assert _z3_answer(ob["smtlib2"]) == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]"
+
+    compiled = {
+        (rs["name"], family["name"], index): rule
+        for rs in _rime.algebra_rulesets_ast()
+        for family in rs["families"]
+        for index, rule in enumerate(family["rules"])
+    }
+    stated = {at_least_one for rule in compiled.values() for at_least_one in _divisors(rule).values()}
+    proven = set()
+    for ob in audit["obligations"]:
+        if (rule := compiled.get((ob["ruleset"], ob["family"], ob["rule_index"]))) is not None:
+            proven |= _check_divisors(ob, rule)
+    assert proven == stated
+    assert _check_divisors(held[4], asts[4]) == {False}
+    assert _check_divisors(held[5], asts[5]) == {True}
 
 
 def test_proofs_nan_guard_norm_track_and_primitive_identity():

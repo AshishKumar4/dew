@@ -754,21 +754,6 @@ pub fn all_algebraic_obligations(rulesets: &[RulesetSpec]) -> Vec<SmtObligation>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::RuleFamilySpec;
-
-    /// A chunk spec's structural flags, the identity of one legal combination.
-    fn flags(spec: &ChunkSpec) -> (bool, bool, bool, i64, bool, bool, bool, i64) {
-        (
-            spec.corrects,
-            spec.scalar,
-            spec.values_read,
-            spec.apart,
-            spec.across,
-            spec.before,
-            spec.erased,
-            spec.readout_stride,
-        )
-    }
 
     fn chunk_spec(apart: i64) -> ChunkSpec {
         ChunkSpec {
@@ -786,9 +771,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn audited_chunk_specs_are_exactly_the_ones_chunk_rulesets_accepts() {
-        let mut accepted = BTreeSet::new();
+    /// Every chunk configuration `chunk_rulesets` accepts over the whole structural flag space.
+    fn accepted_chunk_specs() -> Vec<ChunkSpec> {
+        let mut accepted = Vec::new();
         for corrects in [false, true] {
             for scalar in [false, true] {
                 for values_read in [false, true] {
@@ -809,7 +794,7 @@ mod tests {
                                             ..chunk_spec(0)
                                         };
                                         if scan_rules::chunk_rulesets(spec).is_ok() {
-                                            accepted.insert(flags(&spec));
+                                            accepted.push(spec);
                                         }
                                     }
                                 }
@@ -819,36 +804,46 @@ mod tests {
                 }
             }
         }
-        let audited: BTreeSet<_> = legal_chunk_audit_specs()
-            .iter()
-            .map(|(_, _, spec)| flags(spec))
-            .collect();
-        assert_eq!(audited, accepted);
-
-        // Grouped apart (`apart = 2`) emits the extra `ChunkGram(..., 2, ...)` shape rule.
-        let rules = |apart| -> usize {
-            let (_, shapes) = scan_rules::chunk_rulesets(chunk_spec(apart)).unwrap();
-            shapes.families.iter().map(|f| f.rules.len()).sum()
-        };
-        assert_eq!(rules(2), rules(1) + 1);
+        accepted
     }
 
-    /// Every `Action::Union` of `sets` as (ruleset, family, rule, action), read off the rules
-    /// themselves: a rewrite is its rule's one action.
-    fn union_actions(sets: &[(String, RulesetSpec)]) -> Vec<(String, String, usize, usize)> {
-        let mut out = Vec::new();
-        for (label, rs) in sets {
+    /// The rulesets the compiler builds, from its own constructors: the sourced and carry rulesets
+    /// and the facts the term language runs, every derive ruleset, the token rulesets, and both
+    /// rulesets of every accepted chunk configuration beside the stateful one.
+    fn compiler_rulesets() -> Vec<RulesetSpec> {
+        let mut sets = rules::sourced_rulesets();
+        let (carrying, carried) = rules::carry_rulesets();
+        sets.extend([rules::facts_ruleset(), carrying, carried]);
+        for flag in [false, true] {
+            sets.push(derive_rules::walking_ruleset(flag));
+            sets.push(derive_rules::decoupled_ruleset(flag));
+            sets.push(scan_rules::token_affine_ruleset(flag));
+        }
+        let (plain, floored) = derive_rules::plain_and_floored_rulesets();
+        let (m1, m2, m3) = derive_rules::moment_rulesets();
+        sets.extend([derive_rules::derived_shapes_ruleset(), plain, floored, m1, m2, m3]);
+        sets.push(scan_rules::chunk_stateful_ruleset());
+        for spec in accepted_chunk_specs() {
+            let (identities, shapes) = scan_rules::chunk_rulesets(spec).unwrap();
+            sets.extend([identities, shapes]);
+        }
+        sets
+    }
+
+    #[test]
+    fn the_audit_disposes_of_every_union_action_the_compiler_builds_once() {
+        let mut built = Vec::new();
+        for rs in compiler_rulesets() {
             for fam in &rs.families {
                 for (rule_index, rule) in fam.rules.iter().enumerate() {
-                    let at = |action_index| {
-                        (label.clone(), fam.name.to_string(), rule_index, action_index)
-                    };
                     match rule {
-                        RuleSpec::Rewrite { .. } | RuleSpec::BiRewrite { .. } => out.push(at(0)),
+                        RuleSpec::Rewrite { .. } | RuleSpec::BiRewrite { .. } => {
+                            built.push((fam.name.to_string(), rule_index, 0));
+                        }
                         RuleSpec::Rule { actions, .. } => {
                             for (action_index, action) in actions.iter().enumerate() {
                                 if matches!(action, Action::Union(..)) {
-                                    out.push(at(action_index));
+                                    built.push((fam.name.to_string(), rule_index, action_index));
                                 }
                             }
                         }
@@ -856,52 +851,28 @@ mod tests {
                 }
             }
         }
-        out.sort();
-        out
-    }
-
-    #[test]
-    fn audit_disposes_of_every_union_action_of_every_compiler_ruleset_once() {
-        let x = Expr::var("x");
-        let p = Expr::var("p");
-        let mut sets =
-            all_compiler_rulesets_labeled().expect("all compiler audit rulesets must be legal");
-        sets.push((
-            "runtime_double_neg".to_string(),
-            RulesetSpec {
-                name: "runtime_double_neg",
-                egglog_id: "rs_runtime_double_neg",
-                rounding: RoundingClass::Exact,
-                dev: false,
-                aid: false,
-                families: vec![RuleFamilySpec {
-                    name: "double negation",
-                    rules: vec![RuleSpec::rewrite(
-                        x.clone()
-                            .term_unary(Expr::str_lit("neg"), p.clone())
-                            .term_unary(Expr::str_lit("neg"), p),
-                        x,
-                        vec![],
-                    )],
-                }],
-            },
-        ));
-        let report = audit_rulesets_labeled(&sets);
+        built.sort();
+        let report = audit_all_compiler_rulesets().unwrap();
         let mut disposed: Vec<_> = report
             .obligations
             .iter()
-            .map(|ob| (ob.ruleset.clone(), ob.family.clone(), ob.rule_index, ob.action_index))
+            .map(|ob| (ob.family.clone(), ob.rule_index, ob.action_index))
             .chain(
                 report
                     .classified_non_smt
                     .iter()
-                    .map(|e| (e.ruleset.clone(), e.family.clone(), e.rule_index, e.action_index)),
+                    .map(|e| (e.family.clone(), e.rule_index, e.action_index)),
             )
             .collect();
         disposed.sort();
-        assert_eq!(disposed, union_actions(&sets));
-        let labels: Vec<_> = sets.iter().map(|(label, _)| label.clone()).collect();
-        assert_eq!(report.rulesets_audited, labels);
+        assert_eq!(disposed, built);
+
+        // Grouped apart (`apart = 2`) emits the extra `ChunkGram(..., 2, ...)` shape rule.
+        let rules = |apart| -> usize {
+            let (_, shapes) = scan_rules::chunk_rulesets(chunk_spec(apart)).unwrap();
+            shapes.families.iter().map(|f| f.rules.len()).sum()
+        };
+        assert_eq!(rules(2), rules(1) + 1);
     }
 
     #[test]
