@@ -167,6 +167,29 @@ def _indexer_heads(hf_config: Mapping[str, object], used: set[str], record: Deco
     return record
 
 
+def _prediction(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+    """The prediction layer's own config (`mtp`), both ways with `_prediction_written`: its count the depth
+    `mtp_num_hidden_layers` states, reading the trunk's last streams (`mtp_use_hidden_state_from_layer`
+    null); its streams the trunk's where it has a depth (`mtp_hyper_connections`)."""
+    used.add('mtp')
+    own = _records.record(hf_config.get('mtp') or {}, 'mtp')
+    depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
+    if own.get('mtp_use_hidden_state_from_layer') is not None:
+        refuse(f"mtp.mtp_use_hidden_state_from_layer={own['mtp_use_hidden_state_from_layer']!r}",
+               "the prediction layer reads the trunk's last streams")
+    if _records.integer(own.get('num_hidden_layers', depth), 'mtp.num_hidden_layers') != depth:
+        refuse(f"mtp.num_hidden_layers={own['num_hidden_layers']!r}",
+               f'it counts the prediction layers mtp_num_hidden_layers does, {depth}')
+    if depth:
+        record['mtp_hyper_connections'] = record['hyper_connections'].copy()
+    return record
+
+
+def _prediction_written(model: CausalTransformer) -> Mapping[str, object]:
+    return {'mtp': {'mtp_use_hidden_state_from_layer': None,
+                    'num_hidden_layers': model.num_nextn_predict_layers}}
+
+
 QWEN4_EXP_CONFIG = ConfigLayout(
     # Every layer routes its MLP, so the block's width is the experts'. Qwen4ExpTextConfig spells its
     # attention layers either way (configuration_qwen4_exp.py:180-184).
@@ -196,29 +219,6 @@ QWEN4_EXP_CONFIG = ConfigLayout(
     constant('pre_norms', value=False), constant('final_norm', value=False))
 """Qwen4-Exp's config, both ways: the hybrid Qwen block under its streams, its QSA indexer, its experts
 on every layer and its n-gram lookups."""
-
-
-def _prediction(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    """The prediction layer's own config (`mtp`), both ways with `_prediction_written`: its count the depth
-    `mtp_num_hidden_layers` states, reading the trunk's last streams (`mtp_use_hidden_state_from_layer`
-    null); its streams the trunk's where it has a depth (`mtp_hyper_connections`)."""
-    used.add('mtp')
-    own = _records.record(hf_config.get('mtp') or {}, 'mtp')
-    depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
-    if own.get('mtp_use_hidden_state_from_layer') is not None:
-        refuse(f"mtp.mtp_use_hidden_state_from_layer={own['mtp_use_hidden_state_from_layer']!r}",
-               "the prediction layer reads the trunk's last streams")
-    if _records.integer(own.get('num_hidden_layers', depth), 'mtp.num_hidden_layers') != depth:
-        refuse(f"mtp.num_hidden_layers={own['num_hidden_layers']!r}",
-               f'it counts the prediction layers mtp_num_hidden_layers does, {depth}')
-    if depth:
-        record['mtp_hyper_connections'] = record['hyper_connections'].copy()
-    return record
-
-
-def _prediction_written(model: CausalTransformer) -> Mapping[str, object]:
-    return {'mtp': {'mtp_use_hidden_state_from_layer': None,
-                    'num_hidden_layers': model.num_nextn_predict_layers}}
 
 
 _MTP_LEAVES = {
