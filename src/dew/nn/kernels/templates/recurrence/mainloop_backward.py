@@ -170,7 +170,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                   rounded: bool = False, apart: int = 0, values_gated: bool = False,
                   unit_pairs: bool = False, decay_bound: float | None = None, ranged: bool = False,
                   skip=None, forked: ForkedTable | None = None,
-                  reads=None, decayed: bool = True, unit_write: bool = False
+                  reads=None, decayed: bool = True, unit_write: bool = False, descending: bool = False
                   ) -> tuple[tuple, "Kept | key_backward.KeyKept"]:
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
@@ -185,7 +185,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     Returns them with each launch's outputs as stored (`Kept`; per-key `key_backward.KeyKept`). A `forked`
     call's (`chunk_forward.ForkedTable`) `dh0` is its given memories' and `dentries` its entry write's
     (`_tabled_gradients`, `_entered_gradient`). Under `reads` the system's rows and weights are theirs,
-    `dreads` their gradient. Where `not decayed` (`Call.decayed`), `dg` is None and no decay terms emit."""
+    `dreads` their gradient. Where `not decayed` (`Call.decayed`), `dg` is None and no decay terms emit; its
+    keys' scores' gradient summed from the chunk's last where `descending` (`Call.descending`)."""
     dtype = jnp.result_type(q, k, v)
     given_reads = reads
     delta, reads, erasing = erased_form(delta, k, g, reads, rounded=rounded, skipped=skip is not None,
@@ -199,7 +200,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                    firsts=firsts, rounded=rounded, apart=apart, values_gated=values_gated,
                    unit_pairs=unit_pairs, decay_bound=decay_bound, ranged=ranged, forked=forked,
                    skipped=skip is not None, reads=reads, unit_write=unit_write, erasing=erasing)
-    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write))
+    run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write,
+                                                            descending=descending))
     call = run.call
     rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
     laid_do = call.given.split(run.laid(zero_padded(do.astype(run.dtype), 3, columns)).reshape(rows, -1))
@@ -1250,7 +1252,7 @@ def _scores_summed(call: Call, issue, ds, keys, queries, *, sums: dict, landing:
     into the output (`Family.added`)."""
     family = call.family
     for kind in ("dq", "dk"):
-        if scored is None and kind == "dk" and _descending():
+        if scored is None and kind == "dk" and call.descending:
             product_sum = issue.summed([product.Descending("scores_dq", ds.T, queries)])
         elif scored is None:
             product_sum = issue("scores_dq", *((ds, keys) if kind == "dq" else (ds.T, queries)))
@@ -1722,7 +1724,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                     scale, issue.summed, emit=stored,
                     row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
                     summed_all=issue.summed_together, scored=scored, ranged=call.decayed,
-                    memory_scale=load_scale, plain=call.plain_decays, descending=_descending())
+                    memory_scale=load_scale, plain=call.plain_decays, descending=call.descending)
                 if splits > 1 and block_ds is not None:
                     # The scores' gradient's products the first split's alone, after its memory products.
                     pl.when(marks.split_first)(functools.partial(
@@ -1817,16 +1819,18 @@ def _scored_products(call: Call, slots, r: int | jax.Array) -> tuple:
 
     later = call.pair_blocks - r
     return ([product.Blocks("scores_dq", row, keys, r + 1)],
-            [product.Blocks("scores_dq", column, queries, later, descending=_descending())])
+            [product.Blocks("scores_dq", column, queries, later, descending=call.descending)])
 
 
-def _descending() -> bool:
-    """Whether the keys' scores' gradient product sums its queries from the chunk's last
-    (`product.Descending`): under the run's accurate forms (`generation.numerics`, which JAX keys its traces
-    on), whose bar is the recurrence's own distance from float64; under its fast forms they sum as fla's and
-    mamba_ssm's do, whatever the call's rounding: Mamba-3's bf16 layer keeps fp32's parts there
+def descending_sums() -> bool:
+    """Whether a call routed here sums its keys' scores' gradient from the chunk's last (`Call.descending`,
+    `product.Descending`): under the run's accurate forms (`generation.numerics`), whose bar is the
+    recurrence's own distance from float64; under its fast forms they sum as fla's and mamba_ssm's do,
+    whatever the call's rounding: Mamba-3's bf16 layer keeps fp32's parts there
     (`recurrence_chunk.chunk_rounding`, `Call.rounded` false) and summed descending, a warpgroup MMA's group a
-    step (`issuer.Issuer.descended`), on a Hopper's default training (row 17319)."""
+    step (`issuer.Issuer.descended`), on a Hopper's default training (row 17319). Read as the call is routed
+    and declared with it (`template.mosaic_rule`'s `descending`), never as its pullback traces: a pullback
+    traced outside its primal's scope summed as that scope's forms (row 17347)."""
     return generation.numerics().forms == 'accurate'
 
 

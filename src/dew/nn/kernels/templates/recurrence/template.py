@@ -119,7 +119,8 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
             decay_bound: float | None = None, wide: bool = False, ranged: bool = False,
             skip=None, forked: chunk_forward.ForkedTable | None = None,
             reads=None, normed: norms.OutputNorm | None = None, gate=None,
-            weight=None, decayed: bool = True, unit_write: bool = False) -> tuple[mainloop.Launch, ...]:
+            weight=None, decayed: bool = True, unit_write: bool = False,
+            descending: bool | None = None) -> tuple[mainloop.Launch, ...]:
     """The launches a call over operands of these shapes (`jax.ShapeDtypeStruct`s, `chunk_forward.forward`'s)
     runs at `tiles` by `family`'s bundle on `target` (the device's, or the assumed one's, where None), in
     order, as planned (`mainloop.Launch`): its arrays abstract (`jax.eval_shape`), its kernels declared and
@@ -133,7 +134,9 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
     walks: its landing tiles theirs. Reads the keys erase along (`reads`, `chunk_forward.forward`'s) are
     planned with the solve and the weights' backward that stream them. An epilogue's gated norm (`normed`, its
     `gate` and `weight` shapes, `chunk_forward.forward`'s) is planned in the output launch, a forward without
-    a gradient's alone (a training call's norm follows its launches, `trained_form`)."""
+    a gradient's alone (a training call's norm follows its launches, `trained_form`). Its backward sums its
+    keys' scores' gradient as `mosaic_rule`'s does (`descending`, resolved as it is)."""
+    descending = mainloop_backward.descending_sums() if descending is None else descending
     # The backward consumes exactly the shapes returned by the training forward. Trace each
     # half once, even when a candidate asks for its forward before testing the backward.
     operands = (q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight)
@@ -154,7 +157,7 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
         out, final, (inverse, kept) = saved
         mainloop_backward.gradients(q, k, v, g, beta, h0, out, final, starts=starts, skip=skip,
                                     forked=forked, reads=reads, inverse=inverse, kept=kept,
-                                    decayed=decayed, **common)
+                                    decayed=decayed, descending=descending, **common)
 
     def phase(fn, *args):
         launches: list[mainloop.Launch] = []
@@ -183,8 +186,9 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
     issued = first(tiles.stages)
     if not backward:
         return issued
-    # The forward key determines every saved shape. Decay gradients affect only the reverse walk.
-    _, last = _cache.holding(_PLANS, (key, decayed), lambda: phase(reverse, saved), PLANS_KEPT)
+    # The forward key determines every saved shape. Decay gradients and sum orders affect the reverse walk
+    # alone.
+    _, last = _cache.holding(_PLANS, (key, decayed, descending), lambda: phase(reverse, saved), PLANS_KEPT)
     return issued + last(tiles.stages)
 
 
@@ -290,7 +294,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                 firsts=None, rounded: bool = False, apart: int = 0, values_gated: bool = False,
                 unit_pairs: bool = False, decay_bound: float | None = None, skip=None,
                 recomputed: bool = False, decayed: bool = True, unit_write: bool = False,
-                forked: chunked_launch.Forked | None = None, reads=None, normed=None, gate=None, weight=None):
+                forked: chunked_launch.Forked | None = None, reads=None, normed=None, gate=None, weight=None,
+                descending: bool | None = None):
     """The chunked rule, a decay a head (`g` `[B, S, Hv]`) or a key dimension (`[B, S, Hv, Dk]`), with or
     without the `delta` rule, on the recurrence template's Mosaic GPU mainloop (`chunk_forward.forward`): the
     port's operands and results (`recurrence_chunk.fla_rule`'s), the operands in their common dtype and beta
@@ -311,18 +316,21 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     either way, as a replay that perturbs every operand (`templates.replay`) traces its forward again. Where
     `recomputed`, its fast backward forms the forward's memories again rather
     than keeping them (a remat rung recomputing 'delta_memory', `residuals.RECOMPUTED`, resolved at its
-    route). A `forked` call's documents (`recurrence_chunk.Chunk.loads`), `state` its table's given memories
-    `[B, S', HV, Dk, Dv]`, are laid as a packed call's are (`forked_table`), each row's walk taking each
-    document's memory up from the table at its first chunk (`chunk_forward.ForkedTable`): a forked row costs
-    its packed row at its documents' bound; the entry write is differentiated by JAX, the table's memories by
-    the walks. The delta rule's keys erase along `reads` `[B, T, H, Dk]` where given
-    (`recurrence.Hooks.erase` 'read', `chunk_forward.forward`'s), which take their gradient. A `normed`
-    call's output leaves through its gated norm in the output launch, a forward without a gradient's alone
-    (`trained_form`)."""
+    route). Its fast backward sums its keys' scores' gradient from the chunk's last where `descending`
+    (`mainloop_backward.descending_sums`, its route's; the run's forms as the primal traces where None), never
+    the forms its pullback traces under. A `forked` call's documents (`recurrence_chunk.Chunk.loads`), `state`
+    its table's given memories `[B, S', HV, Dk, Dv]`, are laid as a packed call's are (`forked_table`), each
+    row's walk taking each document's memory up from the table at its first chunk
+    (`chunk_forward.ForkedTable`): a forked row costs its packed row at its documents' bound; the entry write
+    is differentiated by JAX, the table's memories by the walks. The delta rule's keys erase along `reads`
+    `[B, T, H, Dk]` where given (`recurrence.Hooks.erase` 'read', `chunk_forward.forward`'s), which take their
+    gradient. A `normed` call's output leaves through its gated norm in the output launch, a forward without a
+    gradient's alone (`trained_form`)."""
 
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
     issuing = family or device
+    descending = mainloop_backward.descending_sums() if descending is None else descending
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     reads = None if reads is None else reads.astype(dtype)
     # The delta rule's write gate in the operands' dtype, as fla's layer holds it; without the delta rule the
@@ -366,7 +374,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         starts, _, skip, table, reads = operands[6:11]
         if not trainable or not backward_holds(
                 *operands[:6], tiles=tiles, target=target, starts=starts, skip=skip, forked=table,
-                reads=reads, wide=wide, decayed=decayed, **forms):
+                reads=reads, wide=wide, decayed=decayed, descending=descending, **forms):
             return primal(*operands), (operands, None)
         out, final, (inverse, kept) = execute(operands, keeps=True)
         kept = None if recomputed else checkpoint_name(kept, Residual.DELTA_MEMORY)
@@ -382,7 +390,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, *grads, starts=starts, firsts=firsts,
                 inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads, decayed=decayed,
-                tiles=tiles, **run)
+                descending=descending, tiles=tiles, **run)
         # A forked call's given memories' gradient its table's first, its slots' none.
         tabled_grads = None if table is None else dataclasses.replace(table, given=dh0, loads=None, rows=None,
                                                                        stores=None, entries=dentries)
@@ -505,14 +513,15 @@ class Mosaic(base.Template[mainloop.Tiles]):
              recomputed: bool = False, decayed: bool = True, unit_write: bool = False,
              forked: chunked_launch.Forked | None = None, reads: jax.Array | None = None,
              normed: norms.OutputNorm | None = None, gate: jax.Array | None = None,
-             weight: jax.Array | None = None, config: mainloop.Tiles, return_residuals: bool = False):
+             weight: jax.Array | None = None, descending: bool | None = None, config: mainloop.Tiles,
+             return_residuals: bool = False):
         del return_residuals
         return mosaic_rule(query, key, value, g, beta, state, tiles=config, starts=starts, firsts=firsts,
                            max_segments=max_segments, scale=scale, delta=delta, wide=wide, bound=bound,
                            rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
                            decay_bound=decay_bound, skip=skip, recomputed=recomputed, decayed=decayed,
-                           unit_write=unit_write,
-                           forked=forked, reads=reads, normed=normed, gate=gate, weight=weight), None
+                           unit_write=unit_write, forked=forked, reads=reads, normed=normed, gate=gate,
+                           weight=weight, descending=descending), None
 
     def _priced(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                 training: bool, quoted: dict[tuple[mainloop.Tiles, bool], float]) -> float:
@@ -613,7 +622,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
                        ranged=ranged(dtype, arguments.get("delta", True), arguments.get("bound")),
                        **{name: arguments[name] for name in (
                            "delta", "rounded", "wide", "skip", "apart", "values_gated", "unit_pairs",
-                           "decay_bound", "reads", "normed", "gate", "weight", "decayed", "unit_write")
+                           "decay_bound", "reads", "normed", "gate", "weight", "decayed", "unit_write",
+                           "descending")
                           if name in arguments})
 
     def registers(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> int | None:
