@@ -119,7 +119,7 @@ def z_loss_reference(logits: np.ndarray, targets: np.ndarray, weights: np.ndarra
 
 def distillation_loss(student_logits, teacher_logits, targets, mask, student_features,
                       teacher_features, alpha: float, temperature: float, beta: float,
-                      feature_loss_type: str, dtype=None):
+                      feature_loss_type: str, dtype=None, taught=None):
     """`CombinedDistillationStrategy.compute_loss` (:462-566) in torch over
     one batch, in `dtype` (float64 where None): the total and its reported
     terms. The float32 run is the reference's own rounding, which a test
@@ -128,6 +128,10 @@ def distillation_loss(student_logits, teacher_logits, targets, mask, student_fea
     `student_features` and `teacher_features` are the `[L, B, T, D]` stacks
     the reference slices with `distill_layer_indices` (:552-557), here the
     pairs already in order.
+
+    `taught`, where given, the positions the teacher's terms (the softened KL, its own loss and the
+    features') are summed over, a part of `mask`'s, each mean still over `mask`'s count: a teacher that
+    reads no finite value at some position (its outputs there given as zeros) teaches nothing there.
     """
     import torch
 
@@ -135,6 +139,7 @@ def distillation_loss(student_logits, teacher_logits, targets, mask, student_fea
     s_logits = student_logits.to(dtype)
     t_logits = teacher_logits.to(dtype)
     mask = mask.to(dtype)
+    taught = mask if taught is None else taught.to(dtype)
     valid_count = mask.sum()
     safe_count = torch.clamp(valid_count, min=1.0)
     labels = torch.nn.functional.one_hot(targets, s_logits.shape[-1]).to(dtype) * mask[..., None]
@@ -143,14 +148,14 @@ def distillation_loss(student_logits, teacher_logits, targets, mask, student_fea
     t_p_T = torch.softmax(t_logits / temperature, dim=-1)
     log_t_p_T = torch.log_softmax(t_logits / temperature, dim=-1)
     kl_softened_per_pos = (t_p_T * (log_t_p_T - log_s_T)).sum(-1)
-    kl_softened_sum = (kl_softened_per_pos * mask).sum()
+    kl_softened_sum = (kl_softened_per_pos * taught).sum()
     soft_loss_sum_scaled = kl_softened_sum * temperature ** 2
     soft_loss_mean = soft_loss_sum_scaled / safe_count
 
     ce_student_per_pos = -(labels * torch.log_softmax(s_logits, dim=-1)).sum(-1)
     hard_loss_mean = (ce_student_per_pos * mask).sum() / safe_count
     ce_teacher_per_pos = -(labels * torch.log_softmax(t_logits, dim=-1)).sum(-1)
-    teacher_loss_mean = (ce_teacher_per_pos * mask).sum() / safe_count
+    teacher_loss_mean = (ce_teacher_per_pos * taught).sum() / safe_count
 
     base_logit_loss = alpha * soft_loss_mean + (1.0 - alpha) * hard_loss_mean
 
@@ -165,7 +170,7 @@ def distillation_loss(student_logits, teacher_logits, targets, mask, student_fea
     else:
         raise ValueError(f"Unsupported feature_loss_type: {feature_loss_type!r}")
     num_valid_terms = torch.clamp(mask.sum(), min=1.0) * per.shape[0]
-    feature_mean = (per * mask[None]).sum() / num_valid_terms
+    feature_mean = (per * taught[None]).sum() / num_valid_terms
     feature_loss = beta * feature_mean
 
     total_loss = base_logit_loss + feature_loss
