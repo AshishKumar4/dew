@@ -133,23 +133,35 @@ def drawn_parameters(params):
 def reference_run(arrays: dict, kind: str, outputs, teacher, dtype: str, *, cotangents: bool):
     """The reference transcription run in torch at the `dtype` named, on the student's `outputs`,
     its logits and projected features, beside the `teacher`'s (`teacher_outputs`): its loss, its
-    terms, and, where `cotangents`, its cotangents on those outputs (None otherwise)."""
+    terms, and, where `cotangents`, its cotangents on those outputs (None otherwise). A position where the
+    teacher reads no finite value is taught nothing (`distillation_loss`' `taught`), its outputs there
+    zeros."""
     import torch
 
     from tools.distillation_reference import distillation_loss
 
     targets = arrays["tokens"][:, 1:]
     logits, features = (torch.tensor(np.asarray(value), requires_grad=cotangents) for value in outputs)
-    teacher_logits, teacher_features = (torch.tensor(value) for value in teacher)
+    finite = taught_positions(teacher)
+    teacher_logits = torch.tensor(np.where(finite[..., None], teacher[0], 0))
+    teacher_features = torch.tensor(np.where(finite[None, ..., None], teacher[1], 0))
+    scored = targets != META["pad_id"]
     loss, terms = distillation_loss(
         logits, teacher_logits, torch.tensor(targets, dtype=torch.int64),
-        torch.tensor((targets != META["pad_id"]).astype(np.float32)), features, teacher_features,
-        META["alpha"], META["temperature"], META["beta"], kind, dtype=getattr(torch, dtype))
+        torch.tensor(scored.astype(np.float32)), features, teacher_features,
+        META["alpha"], META["temperature"], META["beta"], kind, dtype=getattr(torch, dtype),
+        taught=torch.tensor((scored & finite).astype(np.float32)))
     reported = {name: value.item() for name, value in terms.items()}
     if not cotangents:
         return loss.item(), reported, None
     d_logits, d_features = torch.autograd.grad(loss, (logits, features))
     return loss.item(), reported, (d_logits.numpy(), d_features.numpy())
+
+
+def taught_positions(teacher) -> np.ndarray:
+    """The positions the teacher's outputs (`teacher_outputs`) are finite at, its logits and every paired
+    layer's states."""
+    return np.all(np.isfinite(teacher[0]), axis=-1) & np.all(np.isfinite(teacher[1]), axis=(0, -1))
 
 
 def student_outputs(model, trainable, ids):
@@ -387,57 +399,52 @@ def test_a_run_resumes_a_checkpoint_whose_teacher_ran_its_own_passes_and_no_othe
         trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100)
 
 
-def traced_head_products(jaxpr) -> int:
-    """The head products of `jaxpr`, at any depth, as a call runs them (a branch of a `cond` alone, the one
-    that runs the most): each `[tokens, features] @ [columns, features].T` (`chunked._tile_logits`), its
-    states against a tile of a head's table, contracted on both operands' last axis."""
-    count = 0
-    for equation in jaxpr.eqns:
-        shapes = [variable.aval.shape for variable in equation.invars]
-        if (equation.primitive.name == "dot_general" and [len(shape) for shape in shapes] == [2, 2]
-                and equation.params["dimension_numbers"] == (((1,), (1,)), ((), ()))):
-            count += 1
-        inner = [getattr(held, "jaxpr", held) for param in equation.params.values()
-                 for held in (param if isinstance(param, (tuple, list)) else (param,))]
-        counts = [traced_head_products(held) for held in inner if hasattr(held, "eqns")]
-        if counts:
-            count += max(counts) if equation.primitive.name == "cond" else sum(counts)
-    return count
-
-
-def test_a_tiled_distillation_reads_each_head_once_and_leaves_out_what_its_whole_logits_do():
-    """A tiled distillation scores the student's loss (its z-loss among it), the teacher's and the full KL in
-    one pass over the two heads, each head's product traced once (row 17327: the student's loss, the
-    teacher's and the KL each traced their own), over a prompt every row starts with, whose slice of
-    positions weighs nothing and is skipped, and positions where the teacher's states are not finite (a token
-    it embeds as NaN): it leaves out the positions the whole logits leave out, and the student's gradient is
-    finite. Its
-    terms and gradient are the whole logits' as check 1 holds them against the reference
-    (`test_the_loss_and_its_terms_match_the_maxtext_reference`, `..._gradient_...`, tiled)."""
+def test_a_tiled_distillation_teaches_nothing_where_its_teacher_reads_no_finite_value():
+    """A tiled distillation over a prompt every row starts with, whose slice of positions weighs nothing and
+    is skipped, and a teacher that embeds one row's token as NaN, so its outputs from that token on are not
+    finite: its soft loss and the student's gradient are on par with the reference's own float32 run that
+    teaches nothing at those positions, each mean still over every scored position (check 1, the truth the
+    reference in float64), and it counts those positions as the teacher's non-finite ones (row 17438: a soft
+    loss summed over every scored position, none of the teacher's left out, held too)."""
     arrays = fixture()
     tokens = np.array(arrays["tokens"])
     # A prompt of 3 targets weighed at nothing in every row: the first slice of positions (`TILE`'s 3).
     tokens[:, 1:4] = META["pad_id"]
-    batch = {TEXT_KEY: jnp.asarray(tokens)}
-    objective, params = fixture_objective(arrays, student_type=functools.partial(LMObjective, z_loss=1e-2))
+    arrays = {**arrays, "tokens": tokens}
+    batch, ids = {TEXT_KEY: jnp.asarray(tokens)}, jnp.asarray(tokens[:, :-1])
+    objective, params = fixture_objective(arrays, feature_loss="cosine")
     flat = dict(flatten_dict(params[TEACHER]))
     embedded = next(path for path, leaf in flat.items()
                     if np.shape(leaf) == (VOCAB, META["teacher"]["emb_features"])
                     and "embed" in "/".join(path))
     flat[embedded] = jnp.asarray(flat[embedded]).at[int(tokens[1, 5])].set(jnp.nan)
     params = {**params, TEACHER: unflatten_dict(flat)}
-
-    def nonfinite(params) -> jax.Array:
-        return objective.scalar_loss(params, batch, step_at())[1].metrics["distill/teacher_nonfinite"]
-
-    whole = float(jax.jit(nonfinite)(params))
     assert objective.tile_head(TILE) is not None
-    assert traced_head_products(jax.make_jaxpr(lambda params: objective.scalar_loss(
-        params, batch, step_at())[0])(params).jaxpr) == 2
-    gradient = jax.jit(jax.grad(lambda trainable: objective.scalar_loss(
-        {**params, "params": trainable}, batch, step_at())[0]))(params["params"])
-    assert whole > 0 and float(jax.jit(nonfinite)(params)) == whole
-    assert all(bool(np.all(np.isfinite(leaf))) for leaf in jax.tree.leaves(gradient))
+
+    @jax.jit
+    def dew(params):
+        def loss(trainable):
+            total, aux = objective.scalar_loss({**params, "params": trainable}, batch, step_at())
+            return total, aux.metrics
+        gradient, metrics = jax.grad(loss, has_aux=True)(params["params"])
+        return {"soft_loss": metrics["distill/soft_loss"], "nonfinite": metrics["distill/teacher_nonfinite"],
+                "gradient": gradient}
+
+    @as_given
+    def reference(params, dtype="float32"):
+        wide = dtype == "float64"
+        trainable = widened(params["params"]) if wide else params["params"]
+        teacher = teacher_outputs(arrays, params[TEACHER])
+        outputs = student_forward(wide=wide)(trainable, ids)
+        _, terms, cotangents = reference_run(arrays, "cosine", outputs, teacher, dtype, cotangents=True)
+        untaught = (tokens[:, 1:] != META["pad_id"]) & ~taught_positions(teacher)
+        return {"soft_loss": np.float64(terms["soft_loss"]), "nonfinite": np.float64(np.sum(untaught)),
+                "gradient": student_pullback(wide=wide)(trainable, ids,
+                                                        tuple(jnp.asarray(value) for value in cotangents))}
+
+    assert_as_exact(dew, reference, drawn_parameters(params), "masked teacher terms and gradient",
+                    seeds=DISTILLATION_SEEDS["gradient"],
+                    truth_fn=as_given(lambda params: reference(params, "float64")))
 
 
 def collected_dtypes(jaxpr, collective: str, size: int) -> set:
