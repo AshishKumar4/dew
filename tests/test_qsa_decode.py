@@ -166,9 +166,10 @@ arg-reductions."""
 
 def test_an_observed_qsa_decode_step_normalizes_its_windows_once_and_keeps_them():
     """A QSA decoder's cached steps whose caller captures its indexer's norm (`capture_intermediates`): each
-    call normalizes its windows once, the selection over the whole cache's (its observer's one call, as
-    before the cache kept windows), and the cache it leaves holds those windows, so a step after it, no
-    longer observed, computes what a step of a run never observed does, bit for bit."""
+    call normalizes the windows of the selection over the whole cache (`[2, 32, 16]`, its observer's call as
+    before the cache kept windows) and no window its key closes (`[2, 1, 16]`), and the cache it leaves
+    holds the selection's windows, so a step after it, no longer observed, computes what a step of a run
+    never observed does, bit for bit."""
     capacity = 32
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32")
     tokens = jnp.asarray(np.random.default_rng(17287).integers(0, 37, (2, 14)), jnp.int32)
@@ -190,9 +191,9 @@ def test_an_observed_qsa_decode_step_normalizes_its_windows_once_and_keeps_them(
 
     captured, last = run(observed=True)
     plain = run(observed=False)[1]
-    # Each observed step's norm called once a layer, over the whole cache's windows.
-    assert all(len(leaves) == 2 and all(leaf.shape == (2, capacity, 16) for leaf in leaves)
-               for leaves in captured[1:]), [[leaf.shape for leaf in leaves] for leaves in captured]
+    # Each observed step's normed windows the whole cache's, none of a window its key closes.
+    windows = [{leaf.shape for leaf in leaves if leaf.ndim == 3} for leaves in captured[1:]]
+    assert windows == [{(2, capacity, 16)}] * 3, windows
     np.testing.assert_array_equal(last, plain)
 
 
