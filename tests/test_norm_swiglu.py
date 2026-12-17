@@ -522,7 +522,12 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     streams' own cotangent not stored and its other cotangents its unhooked reverse's (each weight's a row's
     sum within its fp32 bound, in the tiles the hook's sides leave room for); a side spanning a
     leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
-    side's rows bucketed as the cotangent's."""
+    side's rows bucketed as the cotangent's. Row 15739: a collapsed read's hook whose sides follow named axes
+    (`_PARTED_KINDS`), as a hyper-connection write's transpose reads them, every stream's tile at once: the
+    next streams' cotangent mixed by its weights (`d prev[k] = sum_j comb[j, k] d next[j]`) formed in the
+    launch and added to each stream's own, the mix never written, each side read across the parts (a pair's
+    weights, a stream's parts, a row's columns, a value a row); one mixing named sides and dimensions
+    refused."""
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -570,85 +575,49 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     reverse = functools.partial(norm_swiglu._collapsed_backward_call, streams, pre, scale, mean_square, dy,
                                 dread, norm)
     dstreams, *others, _ = reverse()
-    hook = Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
-                            Side(rows, (0, 1))))
-    with tuning.seen() as seen:
-        own, *hooked_others, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
-    assert own is None
-    want = consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])
-    (dpre, dscale), (hooked_dpre, hooked_dscale) = others, hooked_others
-    for got, expected in zip((*fused, hooked_dscale), (*want, dscale), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
-    # Each weight's cotangent a row's sum, its stream times the read's over the features, in the tiles the
-    # launch's live operands leave room for (its sides among them): reassociated within its bound, each
-    # read's cotangent within a bf16 rounding of its stream's over its weight.
-    read = np.max(np.abs(np.asarray(dstreams, np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
-    terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
-    assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
-    (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
-    arrays, fill = tuning_run.materialized(launch.op, launch.arguments)
-    args, kwargs = fill(arrays)
-    jax.block_until_ready(launch.op(*args, **kwargs))
-    with pytest.raises(KernelRefused):
-        reverse(hook=Hook(consumers, (Side(rows[0], (1,)),)), stored_as=("float32",))
+    mixing = jax.random.split(jax.random.key(15739))
+    comb = jax.random.normal(mixing[0], (2, 3, 4, 4), f32)
+    after = jax.random.normal(mixing[1], (2, 3, 4, 256), bf16)
 
-
-def test_a_collapsed_reverse_forms_its_hooks_mix_of_the_streams_cotangents_in_its_launch():
-    """Row 15739: a collapsed read's reverse whose hook's sides follow named axes (`_PARTED_KINDS`), as a
-    hyper-connection's write's transpose reads them: the next streams' cotangent `[t, parts, width]` mixed by
-    its weights `[t, parts, parts]` (`d prev[k] = sum_j comb[j, k] d next[j]`) formed in the launch at every
-    stream's tile at once and added to each stream's own, the mix never written. Each output is its function
-    of the reverse's own streams' cotangent and the sides read whole, bitwise (a pair's weights, a stream's
-    parts, a row's columns and a value a row, each in its own dtype), stored bf16 and fp32; the weight's
-    cotangent its unhooked reverse's, each read weight's within its fp32 bound; timed at its key's shapes; a
-    hook whose sides follow named axes and the cotangent's dimensions both refused."""
-    from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.kernels.templates.hooks import Hook, Side
-
-    bf16, f32 = jnp.bfloat16, jnp.float32
-    (streams, pre, scale), _ = collapsed_operands((2, 3, 4, 256), bf16)
-    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
-    _, mean_square = norm_swiglu._collapsed_with_mean_square(streams, pre, scale, norm)
-    keys = jax.random.split(jax.random.key(15739), 6)
-    dread, dy = (jax.random.normal(key, (2, 3, 256), bf16) for key in keys[:2])
-    comb = jax.random.normal(keys[2], (2, 3, 4, 4), f32)
-    after = jax.random.normal(keys[3], (2, 3, 4, 256), bf16)
-    row = jax.random.normal(keys[4], (2, 3, 256), f32)
-    gate = jax.random.uniform(keys[5], (2, 3), f32)
-
-    def mixed(dstreams, comb, after, row, gate):
+    def mixed(dstreams, comb, after, row, token):
         # Each stream's cotangent and the next streams' mixed at its weights' column, summed in fp32 in the
-        # parts' order, gated a row and shifted by a row's columns, rounded to bf16, then written fp32 too.
-        made = tuple((dstreams[k].astype(f32) + gate * sum(comb[j][k] * after[j].astype(f32)
-                                                            for j in range(len(after))) + row).astype(bf16)
+        # parts' order, gated by a token's value and shifted by its row, rounded to bf16, written fp32 too.
+        made = tuple((dstreams[k].astype(f32) + token * sum(comb[j][k] * after[j].astype(f32)
+                                                             for j in range(len(after))) + row).astype(bf16)
                      for k in range(len(dstreams)))
         return made, tuple(each.astype(f32) for each in made)
 
-    reverse = functools.partial(norm_swiglu._collapsed_backward_call, streams, pre, scale, mean_square, dy,
-                                dread, norm)
-    dstreams, dpre, dscale, _ = reverse()
-    hook = Hook(mixed, (Side(comb, ("rows", "parts", "parts")), Side(after, ("rows", "parts", "columns")),
-                        Side(row, ("rows", "columns")), Side(gate, ("rows",))))
-    with tuning.seen() as seen:
-        own, hooked_dpre, hooked_dscale, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
-    assert own is None
     parts = range(streams.shape[-2])
-    want = mixed(tuple(dstreams[..., k, :] for k in parts), tuple(tuple(comb[..., j, k, None] for k in parts)
-                                                                 for j in parts),
-                 tuple(after[..., j, :] for j in parts), row, gate[..., None])
-    for got, expected in zip((*fused, hooked_dscale), (*map(functools.partial(jnp.stack, axis=-2), want),
-                                                       dscale), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
-    read = np.max(np.abs(np.asarray(dstreams, np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
-    terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
-    assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
-    (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
-    arrays, fill = tuning_run.materialized(launch.op, launch.arguments)
-    args, kwargs = fill(arrays)
-    jax.block_until_ready(launch.op(*args, **kwargs))
-    with pytest.raises(KernelRefused):
-        reverse(hook=Hook(mixed, (Side(comb, ("rows", "parts", "parts")), Side(row, (0, 1, 3)))),
-                stored_as=("float32",))
+    cases = ((Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
+                               Side(rows, (0, 1)))),
+              consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])),
+             (Hook(mixed, (Side(comb, ("rows", "parts", "parts")), Side(after, ("rows", "parts", "columns")),
+                           Side(branch, ("rows", "columns")), Side(rows, ("rows",)))),
+              tuple(jnp.stack(each, axis=-2) for each in mixed(
+                  tuple(dstreams[..., k, :] for k in parts),
+                  tuple(tuple(comb[..., j, k, None] for k in parts) for j in parts),
+                  tuple(after[..., j, :] for j in parts), branch, rows[..., None]))))
+    for hook, want in cases:
+        with tuning.seen() as seen:
+            own, *hooked_others, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
+        assert own is None
+        (dpre, dscale), (hooked_dpre, hooked_dscale) = others, hooked_others
+        for got, expected in zip((*fused, hooked_dscale), (*want, dscale), strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+        # Each weight's cotangent a row's sum, its stream times the read's over the features, in the tiles
+        # the launch's live operands leave room for (its sides among them): reassociated within its bound,
+        # each read's cotangent within a bf16 rounding of its stream's over its weight.
+        read = np.max(np.abs(np.asarray(dstreams, np.float64)) / np.asarray(pre, np.float64)[..., None],
+                      axis=-2)
+        terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
+        assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
+        (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
+        arrays, fill = tuning_run.materialized(launch.op, launch.arguments)
+        args, kwargs = fill(arrays)
+        jax.block_until_ready(launch.op(*args, **kwargs))
+    for refused in ((Side(rows[0], (1,)),), (Side(comb, ("rows", "parts", "parts")), Side(rows, (0, 1)))):
+        with pytest.raises(KernelRefused):
+            reverse(hook=Hook(consumers, refused), stored_as=("float32",))
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
