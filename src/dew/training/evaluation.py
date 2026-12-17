@@ -746,14 +746,18 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
                         _folded(context.key, _SCORE))
 
-    if admitted is None:
-        with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction") as read:
-            # Read whole before any program's agreement, each batch under the pool's (row 17463's review: a
-            # rank whose read ended or failed met its close's agreement where a peer met a batch's), for its
-            # shapes alone, as admission keeps them: no value read (`inputs` None, which admission and live
-            # scoring check), and its microbatches cut as shapes below, never its arrays.
-            admitted = [split_fields(batch)[0] for batch in _agreed_prefix(read, mesh, None, WARM_BATCHES)]
-    prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
+    if admitted is not None:
+        prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
+        return
+    with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction") as read:
+        # Read before any program's agreement, each batch under the pool's (row 17463's review: a rank whose
+        # read ended or failed met its close's agreement where a peer met a batch's), for its shapes alone,
+        # as admission keeps them: no value read (`inputs` None, which admission and live scoring check), its
+        # microbatches cut as shapes, never its arrays, and no batch read past the one whose cuts complete
+        # the warm (every rank's batch the same placed shape, so every rank stops at the same one).
+        cut = (part for batch in _agreed_prefix(read, mesh, None, WARM_BATCHES)
+               for part in _microbatch_shapes([split_fields(batch)[0]], microbatch))
+        prepare(list(itertools.islice(cut, WARM_BATCHES)))
 
 
 @contextlib.contextmanager
