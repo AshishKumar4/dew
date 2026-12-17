@@ -1200,8 +1200,12 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
         records.record_span("unkeyed")
         return None
-    return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
-            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())), pullbacks)
+    # Whether a block around it collects what its trace selects or prices, never which collection: a held
+    # trace collects again where taken (`_cache.collecting`), each weighing of a region a collection apart.
+    with _cache.collecting_as_stated():
+        context = options.trace_context(facts_apart=True)
+    return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
+            tuple(sorted(np.geterr().items())), pullbacks)
 
 
 def _pullbacks(*held) -> tuple[Callable, ...]:

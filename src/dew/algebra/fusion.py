@@ -1864,8 +1864,7 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
     """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
     (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
     the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the
-    launch."""
+    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the launch."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -2365,21 +2364,22 @@ def _xla_whatever_its_prologue(launch) -> bool:
 
 
 class Recorded(NamedTuple):
-    """What a trace of Dew's reported as it ran (`recorded`): the routes it took and the launches it made
-    (each its op and keyed arguments, and the config it took, `tuning.Observed`). A program written from
-    that trace again, never traced again, reports them again (`replay`), so a report around the program
-    that writes it holds them as one around the trace did; the facts the trace read go with its held value
-    (`_cache.holding`, their one owner)."""
+    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (each its op, keyed
+    arguments and config, `tuning.Observed`) and what it collected for a block around it
+    (`_cache.collected_apart`). A program written from that trace, never traced again, reports and collects
+    them again (`replay`), as its trace did; the facts it read go with its held value (`_cache.holding`)."""
 
     routes: tuple
     launches: tuning.Seen
+    collected: tuple = ()
 
     def replay(self) -> None:
-        """The trace's routes and launches reported where its program is written."""
+        """The trace's routes, launches and collections reported where its program is written."""
         from dew.nn.kernels.tuning import noted
 
         generation.reported(self.routes)
         noted(self.launches)
+        _cache.collect_again(self.collected)
 
 
 def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
@@ -2389,9 +2389,9 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     # Imported where used: tuning imports the algebra's terms, which this module's package imports.
     from dew.nn.kernels.tuning import seen as launched
 
-    with generation.routes(alone=True) as routes, launched() as seen:
+    with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
         made = make()
-    return made, Recorded(tuple(routes), seen)
+    return made, Recorded(tuple(routes), seen, tuple(collected))
 
 
 class _Trace(NamedTuple):

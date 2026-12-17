@@ -173,9 +173,9 @@ def _fuse(region, inputs):
         _FUSING.reset(fusing)
 
 
-_FUSIBLES: contextvars.ContextVar[list | None] = _cache.outside_pricing(
-    contextvars.ContextVar('fused_gemm_fusibles', default=None))
-"""The fusible products a region makes while `fused` traces it."""
+_FUSIBLES: contextvars.ContextVar[list | None] = _cache.collecting(_cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_fusibles', default=None)))
+"""The fusible products a region makes while `fused` traces it (`_cache.collecting`)."""
 
 _FUSING: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar('fused_gemm_fusing', default=False))
@@ -307,9 +307,9 @@ class Formed:
     side_bytes: float
 
 
-_PRICED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
-    contextvars.ContextVar('fused_gemm_priced', default=None))
-"""The regions `_product` traces while `analysis` collects them."""
+_PRICED: contextvars.ContextVar[list | None] = _cache.collecting(_cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_priced', default=None)))
+"""The regions `_product` traces while `analysis` collects them (`_cache.collecting`)."""
 
 
 def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, float | None, bool]:

@@ -221,6 +221,37 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
     assert held and all(entry is not None for entry in held), held
 
 
+def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_into_each():
+    """A marked span traced while a weighing collects the calls its trace selects (`grouped_matmul.weighed`,
+    as the fusion pass weighs each region it prices, each its own collection) is held for the next weighing
+    (its key states that one collects, never which: `_cache.collecting`) and collects what its trace
+    collected into each weighing that takes it; traced again where none collects."""
+    import contextlib
+
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.kernels import grouped_matmul
+
+    def scaled(x):
+        if (weighing := _cache.KERNEL_WEIGHED.value) is not None:
+            weighing.found.append(("a call", "its kernel"))
+        return x * 2.0
+
+    span = derivatives.marked(Algebra(), scaled)
+
+    def run(weighing: bool) -> tuple[float, list]:
+        """The span's value and what the weighing around it collected, its caller traced afresh."""
+        with grouped_matmul.weighed() if weighing else contextlib.nullcontext([]) as found:
+            return float(jax.jit(lambda value: span(value))(jnp.ones(3, jnp.float32))[0]), list(found)
+
+    before = set(derivatives._SPANS.held)
+    assert (run(True), run(True)) == ((2.0, [("a call", "its kernel")]),) * 2
+    assert len(set(derivatives._SPANS.held) - before) == 1
+    assert run(False) == (2.0, [])
+    assert len(set(derivatives._SPANS.held) - before) == 2
+
+
 @pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
 def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
     """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds
