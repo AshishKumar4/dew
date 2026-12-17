@@ -1496,6 +1496,58 @@ def test_a_wired_expert_exchange_holds_every_reverse_order(recipe):
                     placement="local")
 
 
+OVERFLOWED = {
+    # Eight tokens a device of one slot each over four experts on four shards, device 0's three to shard 1:
+    # a token past the balanced share, a second round of exchanges and projections.
+    "rows": [[0, 0, 1, 1, 1, 2, 2, 3], [0, 0, 1, 1, 2, 2, 3, 3], [0, 0, 1, 1, 2, 2, 3, 3],
+             [0, 0, 1, 1, 2, 2, 3, 3]],
+    # Eight tokens a device of two slots each over eight experts, device 0's every slot on shard 1: four
+    # rounds of slots over the eight tokens its rows reach shard 1 with once, the others' one.
+    "combined": [[[2, 3]] * 8] + [[[0, 1], [0, 2], [2, 3], [4, 7], [6, 7], [1, 5], [3, 6], [4, 5]]] * 3,
+}
+"""Skewed routings each exchange overflows its balanced share with, taking further rounds (`moe._rounds`)."""
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("exchange", sorted(OVERFLOWED))
+def test_an_overflowing_expert_exchange_holds_every_order(exchange):
+    """An expert exchange whose skewed routing overflows a round (`OVERFLOWED`), whole: `moe._exchange_shard`,
+    its slots' rows exchanged, projected by each shard's experts' scales and sent back, or
+    `moe._exchange_combined`, each token's row sent once a shard and its slots' weighted sums returned,
+    every round past the first recomputed in its reverse (`moe._rounds`): every order, of its tokens, its
+    experts' parameters and its routes' weights (row 17329's EP theme: the contracts held one round's
+    exchange alone)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.moe import _exchange_combined, _exchange_shard
+
+    combined = exchange == "combined"
+    experts = 8 if combined else 4
+    indices = jnp.asarray(np.asarray(OVERFLOWED[exchange], np.int32).reshape(32, -1))
+    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
+                         devices=jax.devices()[:4])
+
+    def project(rows, sizes, ids, scales):
+        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None], ()
+
+    def shard(x, indices, scales, weights):
+        dispatch = _exchange_combined if combined else _exchange_shard
+        return dispatch(project, x, indices, scales, weights, num_experts=experts, shards=4,
+                        output_dtype=x.dtype, capacity=None)[0]
+
+    def exchanged(x, scales, weights):
+        return jax.shard_map(shard, mesh=mesh, in_specs=(P("expert"), P("expert"), P(), P("expert")),
+                             out_specs=P("expert"))(x, indices, scales, weights)
+
+    x, direction_x = normal_draw(17331, (32, 8), (32, 8))
+    scales, direction_scales = normal_draw(17332, (experts // 4,), (experts // 4,))
+    weights, direction_weights = normal_draw(17333, (32, indices.shape[-1]), (32, indices.shape[-1]))
+    out = jax.eval_shape(exchanged, x, scales, weights)
+    (cotangent,) = normal_draw(17334, out.shape)
+    assert_contract(exchanged, (x, scales, weights), (direction_x, direction_scales, direction_weights),
+                    cotangent, f"an overflowing expert exchange, {exchange}", placement="local")
+
+
 def test_the_fused_router_holds_every_order():
     """`kernels.router.routed`, tangent from the kernel's outputs (`categorical.softmax_tangent`); local:
     a mesh falls to XLA (`kernels.router.RouterCase.whole`), `test_an_expert_softmax_holds_every_order`."""
