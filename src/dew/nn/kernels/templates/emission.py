@@ -69,15 +69,13 @@ from dew._rime.op_work import (
 )
 from dew.nn import derivative_kinds, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
-from dew.nn.kernels import generation, launches, targets
+from dew.nn.kernels import generation, launches, targets, verdict_store
 from dew.nn.kernels.templates import (
     inline_work,
-    kept_lowerings,
     kernel_folds,
     liveness,
     provenance,
     ranges,
-    report,
     resources,
     scan_counts,
     synchronous,
@@ -1932,7 +1930,7 @@ apart (`_Counting.equation`'s, a TPU core's)."""
 
 _PURE = _ARITHMETIC | frozenset({lax.broadcast_in_dim_p, lax.reshape_p, lax.squeeze_p, lax.transpose_p,
                                  lax.bitcast_convert_type_p, gpu_core.layout_cast_p, lax.slice_p,
-                                 lax.concatenate_p, lax.rev_p, pallas.multiple_of_p})
+                                 lax.concatenate_p, lax.rev_p, tpu.roll_p, pallas.multiple_of_p})
 """What computes its outputs of its operands' values alone, nothing read of memory nor of a thread's place:
 elementwise arithmetic and a value's elements rearranged, which of static operands is static (`_static`)."""
 
@@ -2017,6 +2015,8 @@ def costed(launch: Callable, cost: pl.CostEstimate | Stated | None,
 def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | None) -> jax_core.Jaxpr:
     """Stop at a native launch. A warp map inside its body is part of the count, not another
     launch. Publish each launch once, including a register-only count when it states no walk."""
+    from dew.nn.kernels.templates import kept_lowerings, launch_names
+
     def rewritten(equation):
         if equation.primitive not in programs.NATIVE_KERNELS:
             return None
@@ -2033,7 +2033,7 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | N
             counting(launched_of(equation))
         return equation
 
-    return report.rewrite_calls(jaxpr, rewritten)
+    return launch_names.rewrite_calls(jaxpr, rewritten)
 
 
 def _counted_once(kernel, stated: Stated) -> "Launched":
@@ -2071,17 +2071,20 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
 
 
 def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> tuple | None:
-    """What a kernel equation's count reads (`_launched`): its kernel by its `report.named` name in this
-    process (`report.named_here`), operand buffers (`_buffers`), grid, cluster, threads and their axis or a
-    Triton program's warps (`triton_warps`), forms (`_effective_forms`), platform, architecture, target
+    """What a kernel equation's count reads (`_launched`): its kernel by its `launch_names.named` name in this
+    process (`launch_names.named_here`), operand buffers (`_buffers`), grid, cluster, threads and their axis
+    or a Triton program's warps (`triton_warps`), forms (`_effective_forms`), platform, architecture, target
     (`gpu_target` whole: `_Counting.exposed` reads its rates and latencies), whether it interprets and its
     statement; None for a kernel no launch named here or a statement holding a traced value."""
+    from dew.nn.kernels.templates import launch_names
+
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
         name, threads = kernel.params["name"], triton_warps(kernel)
-    if not isinstance(name, str) or not report.named_here(name := report.called_name(name, kernel)):
+    if not isinstance(name, str) or not launch_names.named_here(
+            name := launch_names.called_name(name, kernel)):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.
@@ -2114,16 +2117,17 @@ def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Ma
 
 
 def _kept_key(kernel, key: tuple) -> str | None:
-    """What decides a named kernel's count across starts (`report.stored_key`): its process key (`_count_key`)
-    but its name, for which its body's identity stands (`report.kernel_identity`: its launch, all its body is
-    traced from and Dew's code it runs), avals by their text, the whole targets it counts for and interprets
-    (`gpu_target`, `interpreted_target`) and this module's code. None where a part has no JSON form
-    (`tuning.encoded`), the name no identity, or the installation none."""
+    """What decides a named kernel's count across starts (`verdict_store.stored_key`): its process key
+    (`_count_key`) but its name, for which its body's identity stands (`launch_names.kernel_identity`: its
+    launch, all its body is traced from and Dew's code it runs), avals by their text, the whole targets it
+    counts for and interprets (`gpu_target`, `interpreted_target`) and this module's code. None where a part
+    has no JSON form (`tuning.encoded`), the name no identity, or the installation none."""
     from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import launch_names
 
     name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
         stated = key
-    if (body := report.kernel_identity(name)) is None:
+    if (body := launch_names.kernel_identity(name)) is None:
         return None
     try:
         fields = (primitive, [str(aval) for aval in avals],
@@ -2134,7 +2138,7 @@ def _kept_key(kernel, key: tuple) -> str | None:
     except TypeError as unencoded:
         _log.debug("%s's count is kept by no start: %s", name, unencoded)
         return None
-    return report.stored_key(frozenset({__name__}), *fields)
+    return verdict_store.stored_key(frozenset({__name__}), *fields)
 
 
 def _effective_forms(kernel) -> Mapping | None:

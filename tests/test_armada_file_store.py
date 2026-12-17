@@ -147,6 +147,20 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
         assert store.get(key) == key.encode()
 
 
+def test_a_write_says_the_version_it_made_even_past_a_tombstone_it_did_not_read(tmp_path):
+    """A conditional or plain write returns the version it made, the one its readback reads: an If-None-Match
+    write past a put and a delete made after its caller read the key makes the version after their tombstone,
+    which its caller's own read could not have named."""
+    store = FileStore(tmp_path)
+    assert store.written("row/key", b"first", {"If-None-Match": "*"}) == 1
+    assert store.written("row/key", b"second", {"If-Match": '"1"'}) == 2
+    store.put("row/key", b"third")
+    store.delete("row/key")
+    assert store.written("row/key", b"fourth", {"If-None-Match": "*"}) == 5
+    assert store.written("row/key", b"fifth", {}) == 6
+    assert store.read("row/key") == (6, b"fifth")
+
+
 def test_an_old_etag_never_matches_after_delete_and_recreate(tmp_path):
     store = FileStore(tmp_path)
     store.put("row/key", b"first")

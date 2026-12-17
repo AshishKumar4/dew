@@ -19,14 +19,14 @@ from dew._facts import Held
 from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
-    assembled,
     attention_algebra as algebra,
     axes,
     band,
     emission,
+    kernel_names,
     mosaic,
     mosaic_sm80,
-    report,
+    refusals,
     resources,
     swizzling,
 )
@@ -299,6 +299,8 @@ the same tile shapes. Only the grid, work per slice and output lengths change wi
 def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, target: targets.GpuTarget,
                   residuals: Kept | None = None):
     """Count the primary forward or backward launches at the op's typed operands."""
+    from dew.nn.kernels.templates import launch_names
+
     def call(*args):
         if residuals is None:
             return op._fwd(*args, interpret=False, config=config)[0]
@@ -306,10 +308,10 @@ def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, targe
                                      pricing=True)
         return dispatch()
 
-    identity = report._identity(op, ba, target)
+    identity = refusals._identity(op, ba, target)
     call.__name__ = call.__qualname__ = (
-        f"priced_{type(op).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
-    with report.launching(op, ba, config):
+        f"priced_{type(op).__name__}_l{refusals._digest(identity)}_c{refusals._digest(repr(config))}")
+    with launch_names.launching(op, ba, config):
         return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
 
 
@@ -324,7 +326,7 @@ def _named(kernel):
 
     name = (kernel.params["meshes"][0].kernel_name if kernel.primitive is mpmd.mpmd_map_p
             else kernel.params.get("name"))
-    return Named.read(assembled.kernel_of(name)[0]) if isinstance(name, str) else None
+    return Named.read(kernel_names.kernel_of(name)[0]) if isinstance(name, str) else None
 
 
 def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -472,7 +474,7 @@ def backward_price_work(
     def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
         if not (found := _trace_priced(hookless, ba, operands, config, target)):
             return None
-        return tuple((assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
+        return tuple((kernel_names.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
                       *_metrics(kernel, launch, target)) for kernel, launch in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)

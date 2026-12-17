@@ -13,7 +13,7 @@ import numpy as np
 from flax import linen as nn, traverse_util
 from model_support import decode_through
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
 from dew.nn.memory import Gate, InContextMemory, LinearMemory, MLPMemory, Objective, ResidualMemory
 from dew.nn.mlp import GatedMLP

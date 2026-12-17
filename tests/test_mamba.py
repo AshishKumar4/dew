@@ -88,7 +88,7 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence(chunk, case):
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
-    """The Mamba layer over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients through
+    """The Mamba layer over forks (`dew.layout.Forks`) gives each document's tokens, and the gradients through
     them, what its own row of its ancestors and itself gives (check 1; `forks_support`): its selective scan
     enters each document's own state (`recurrence_selective.selective_scan`'s `entered`). Over 32 rows, where
     JAX's own fp32 sum of its skip's gradient parted the arms (`D` 1.63 to 1.78 times its own rows' error),

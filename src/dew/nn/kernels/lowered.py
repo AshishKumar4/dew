@@ -11,6 +11,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.experimental.mosaic.gpu as mgpu
@@ -19,7 +20,7 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import assembled, compiling
+from dew.nn.kernels.templates import compiling, kernel_names
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,
@@ -28,6 +29,9 @@ from dew.telemetry.instrumentation import (
     counted_trips,
     custom_call_kind,
 )
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates import assembled
 
 Typed = tuple[tuple[int, ...], str]
 """An array as a kernel call reads or returns it: its shape and its element type."""
@@ -43,7 +47,7 @@ class KernelCall:
     kernel's IR as Pallas serialized it (Triton IR or Mosaic's module bytecode), its `config` (Triton's
     warps and stages, a Mosaic GPU kernel's hash), its kernel's stated FLOPs (its cost estimate) or None,
     and the digest its kernel's name (a Mosaic GPU call's location) carries: its kernel's identity within
-    the launch that traced it (`report.named`), or None."""
+    the launch that traced it (`launch_names.named`), or None."""
 
     kind: str | None
     name: str
@@ -62,9 +66,9 @@ class KernelCall:
     """Whether a Pallas kernel declares the work it states the most its data takes, not its count
     (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
-    """The launch that traced a Mosaic GPU kernel, as its call's caller states it (`report.launch_declared`),
-    beside its name, or an FFI kernel, as its call's frontend attribute states it (`instrumentation.LAUNCH`);
-    None where its call states none."""
+    """The launch that traced a Mosaic GPU kernel, as its call's caller states it
+    (`launch_names.launch_declared`), beside its name, or an FFI kernel, as its call's frontend attribute
+    states it (`instrumentation.LAUNCH`); None where its call states none."""
 
     @property
     def operands(self) -> tuple[tuple[int, ...], ...]:
@@ -74,8 +78,9 @@ class KernelCall:
     @property
     def launched(self) -> str | None:
         """The digest of the launch that traced the call's kernel: its caller's, else its name's, which is its
-        launch's where the launch states no kernel's part (`report.named`; a Triton kernel's name whole)."""
-        return self.caller or self.launch or assembled.kernel_of(self.name)[1]
+        launch's where the launch states no kernel's part (`launch_names.named`; a Triton kernel's name
+        whole)."""
+        return self.caller or self.launch or kernel_names.kernel_of(self.name)[1]
 
 
 @dataclass(frozen=True)
@@ -410,14 +415,15 @@ def _model_flops(attributes) -> float | None:
 
 
 def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:
-    """A Mosaic GPU call's kernel name and the launch it carries (`assembled.kernel_of`): its location's name
-    stack (`_named`) ends `<kernel>/mpmd_map`; None where its location carries no name."""
+    """A Mosaic GPU call's kernel name and the launch it carries (`kernel_names.kernel_of`): its location's
+    name stack (`_named`) ends `<kernel>/mpmd_map`; None where its location carries no name."""
     named = _named(location)
     if named is None:
         return None
     stack = named.split("/")
-    # Less the launch the kernel's name carries (`report.named`), so a kernel reads as itself in every call.
-    return assembled.kernel_of(stack[-2] if len(stack) > 1 and stack[-1] == "mpmd_map" else stack[-1])[:2]
+    # Less the launch the kernel's name carries (`launch_names.named`), so a kernel reads as itself in every
+    # call.
+    return kernel_names.kernel_of(stack[-2] if len(stack) > 1 and stack[-1] == "mpmd_map" else stack[-1])[:2]
 
 
 def _named(location: ir.Location) -> str | None:
@@ -484,7 +490,7 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
 
 def unsynced_commits(module: bytes) -> list[str]:
     """Each tensor-core commit that can pass another warp's wait on the same barrier."""
-    return mosaic_launch(module)[1]
+    return mosaic_launch(module).unsynced
 
 
 def mosaic_grid(module: bytes) -> tuple[int, int, int]:
@@ -511,14 +517,42 @@ def mosaic_grid(module: bytes) -> tuple[int, int, int]:
     return x, y, z
 
 
-def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
-    """Read the typed launch allocation and the commit hazards from one Mosaic module.
-    An array scratch estimate excludes the allocation for barriers. A tensor-core commit can
+class MosaicLaunch(NamedTuple):
+    """What one Mosaic module states of its launch (`mosaic_launch`)."""
+
+    allocated: int | None
+    """The dynamic shared memory its launch allocates, None where it states no constant size."""
+    unsynced: list[str]
+    """Each tensor-core commit that can pass another warp's wait on its barrier."""
+    scratch: int | None
+    """The shared memory scratch a Pallas lowering estimated it allocates (`mosaic_gpu.smem_scratch_bytes`),
+    barriers apart; None where its module states none (a kernel built without Pallas)."""
+    columns: int | None
+    """The tensor memory columns that estimate allocates, its collective scratch's beside its own
+    (`mosaic_gpu.tmem_scratch_cols`, `mosaic_gpu.tmem_collective_scratch_cols`); None where it states none."""
+
+
+def _stated_scratch(kernel: ir.Module) -> tuple[int | None, int | None]:
+    """The shared memory bytes and tensor memory columns a Pallas lowering states `kernel`'s scratch at, as
+    integers on its module (`mgpu.core.SCRATCH_ATTRS`, which its compiled kernel's record keeps), each None
+    where the module states none."""
+    attributes = kernel.operation.attributes
+    stated = {name: ir.IntegerAttr(attributes[f"mosaic_gpu.{name}"]).value
+              for name in mgpu.core.SCRATCH_ATTRS if f"mosaic_gpu.{name}" in attributes}
+    columns = (stated["tmem_scratch_cols"] + stated["tmem_collective_scratch_cols"]
+               if {"tmem_scratch_cols", "tmem_collective_scratch_cols"} <= stated.keys() else None)
+    return stated.get("smem_scratch_bytes"), columns
+
+
+def mosaic_launch(module: bytes) -> MosaicLaunch:
+    """Read the typed launch allocation, the scratch its lowering states and the commit hazards from one
+    Mosaic module. An array scratch estimate excludes the allocation for barriers. A tensor-core commit can
     pass a wait when the warpgroup does not synchronize after waiting. Check each warp's own
     paths, including conditional arms, loop back edges and callee arguments."""
     kernel = mgpu.deserialized(module)
     found: list[str] = []
     with kernel.context:
+        scratch, columns = _stated_scratch(kernel)
         functions = _functions(kernel)
         launches: list[tuple[str, gpu.LaunchOp]] = []
         commits = False
@@ -550,7 +584,7 @@ def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
         if len(launches) == 1 and (size := launches[0][1].dynamicSharedMemorySize) is not None:
             allocated = _value(size, None)
         if not commits:
-            return allocated, []
+            return MosaicLaunch(allocated, [], scratch, columns)
         for name, launch in launches:
             sizes = [_value(size, None)
                      for size in (launch.blockSizeX, launch.blockSizeY, launch.blockSizeZ)]
@@ -577,7 +611,7 @@ def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
                           f"warpgroup sync between"
                           for barrier in sorted(walk.unsynced, key=str)
                           if any(_aliases(barrier, each) for each in shared)]
-    return allocated, found
+    return MosaicLaunch(allocated, found, scratch, columns)
 
 
 @dataclass(frozen=True)
@@ -868,7 +902,7 @@ def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
     where Dew names it, and this refuses one that is not."""
     found: dict[str, KernelCall] = {}
     for call in calls:
-        name = assembled.launch_name(call.name, call.launch)
+        name = kernel_names.launch_name(call.name, call.launch)
         if _kernel(found.setdefault(name, call)) != _kernel(call):
             raise KernelsOfOneName(f"{name} names two kernels: its evidence would be one's")
     return found
@@ -880,7 +914,7 @@ def kernel_callers(calls: Iterable[KernelCall]) -> dict[str, dict[str, str]]:
     owners: dict[str, dict[str, str]] = {}
     for call in calls:
         if call.kind == "mosaic_gpu" and call.caller is not None:
-            name = assembled.launch_name(call.name, call.launch)
+            name = kernel_names.launch_name(call.name, call.launch)
             owners.setdefault(name, {})[call.caller] = call.config
     return owners
 
@@ -893,7 +927,7 @@ def _kernel(call: KernelCall) -> Hashable:
 
 TRITON_TARGET = "__gpu$xla.gpu.triton"
 """The custom call target of a Pallas-Triton kernel, whose backend config names it."""
-MOSAIC_CALL = assembled.MOSAIC_TARGET.decode()
+MOSAIC_CALL = kernel_names.MOSAIC_TARGET.decode()
 """The custom call target of a Mosaic GPU kernel (`MOSAIC_TARGET`), as a lowered module names it."""
 
 
@@ -975,6 +1009,8 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                         del clone.attributes[attribute]
                     func.ReturnOp(clone.results)
         modules[name] = alone
+
+    from dew.nn.kernels.templates import assembled
 
     def compile_one(name: str) -> Alone:
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),

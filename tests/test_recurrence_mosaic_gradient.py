@@ -37,7 +37,7 @@ from test_recurrence_mosaic import (
 from dew.nn.backbones.decoder_block import RematPolicy
 from dew.nn.kernels import generation, recurrence, targets
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import bundles
+from dew.nn.kernels.templates import bundles, refusals
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
 from dew.nn.residuals import DELTA_RULE_RESIDUALS, recomputing
@@ -252,7 +252,7 @@ def test_each_launch_issued_by_mma_sync_trains_as_on_wgmma_throughout_interprete
     assert tiles is not None
     own = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers())
     synchronous = bundles.groups('sm90', dtype, scoped=True)[1][0].name
-    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous))
+    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous, walks=synchronous))
 
     def on(at):
         common = {'tiles': at, 'family': bundles.of('sm90', dtype), 'interpret': True, 'delta': hooks.delta,
@@ -492,12 +492,13 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     hooks = TURNED if form == "turned" else SITES[form]
     documents = ((0, 24, 40), (10, 48))
     starts = marked(documents, LENGTH) if packed else None
-    # The many-draw packed cell (the rated scan's 128) bounded as a layer bounds its batch (`max_segments`,
-    # its most documents a row): unbounded, the template laid a slot a token, each dead one walked by the
-    # interpreter. The eight-draw packed cells
-    # stay unbounded, that layout's witnesses under the accurate forms' fast backward.
+    # Packed cells bounded as a layer bounds its batch (`max_segments`, its most documents a row): unbounded,
+    # the template laid a slot a token, each dead one walked by the interpreter (the turned cell's eight
+    # draws took 357 CPU-s a train). The delta rule's stays unbounded, that layout's witness under the
+    # accurate forms' fast backward with a system; without one test_recurrence_chunk's write is (a layout's
+    # slots are no form's).
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
-    bound = {"max_segments": most} if packed and form == "rated" else {}
+    bound = {"max_segments": most} if packed and not hooks.delta else {}
 
     def on(operands, starts=None):
         return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts), **bound)
@@ -564,7 +565,7 @@ def test_an_fp32_turned_training_step_certifies_on_h100():
     (operands,) = hooked_draw(TURNED, packed=False, seed=0)
     shaped = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), operands)
     before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), report.certifying(compile_only_gpus("sm90")[0]):
+    with refusals.scope(), refusals.certifying(compile_only_gpus("sm90")[0]):
         lowered_for(jax.grad(lambda given: jnp.sum(chunk_on("mosaic_gpu", TURNED, given)[0])),
                     (shaped,), "sm90")
     found = [each for each in report.certifications()
@@ -582,16 +583,15 @@ def test_one_products_spent_ladder_leaves_the_others_launches(kernel):
     call's where a forward alone spent its output launch, the forward alone's where the training forward
     spent its states. Named alike, a forward alone's spill refused the training call's candidates too (row
     10559)."""
-    from dew.nn.kernels.templates import report
 
     operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
     bound = template.MOSAIC.bind(*operands, None, bound=1.0)
     alone = mainloop.ran_alone(kernel)
-    with report.refusals(), generation.assumed('sm90'):
+    with refusals.scope(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
         first = template.MOSAIC.derived(bound, target)
         base = template._base(first)
-        identity = report._identity(template.MOSAIC, bound, generation.gpu_target())
+        identity = refusals._identity(template.MOSAIC, bound, generation.gpu_target())
         # The base refused first, whose ladder its rungs then are (`rungs` walks a refused config's).
         rungs = refused_ladder(identity, bound, base, {kernel})
         stepped = template.MOSAIC.derived(bound, target)

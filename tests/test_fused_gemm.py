@@ -449,18 +449,116 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
     attention projection's at the highest precision) reads the rows at their own dtype, the product
     computing in fp32 (`fused_gemm.Widened`): the rows one bf16 part, none of their all-zero parts split off
     and stored, its terms the matrix's three, where the widened rows' six took a B300's joined walk through
-    six copies of them. On XLA's launch it is the program's own product, bit for bit (row 17085). Rows an
-    8-bit float widens are no such widening (an 8-bit float's products scaled launches of their own take):
-    the region runs them as its program does, bit for bit, its analysis never asking JAX's lattice, which
-    promotes no 8-bit float implicitly, to promote them."""
+    six copies of them; and so an 8-bit float's rows (`dtype_lossless_in`, never JAX's lattice, which
+    promotes no 8-bit float implicitly: row 17101), their kernel gradient reading them as they are. On
+    XLA's launch it is the program's own product, bit for bit (row 17085)."""
     from dew.nn.kernels import grouped_matmul, tuning
 
     rng = np.random.default_rng(17085)
-    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
 
     def region(x, w):
         return fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32,
+                                  precision=jax.lax.Precision.HIGHEST)
+
+    def loss(x, w):
+        return jnp.sum(fused_gemm.fused(region, x, w))
+
+    for rows_dtype in (jnp.bfloat16, jnp.float8_e4m3fn):
+        x = jnp.asarray(rng.standard_normal((256, 128)), rows_dtype)
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+            jax.eval_shape(jax.grad(loss, argnums=1), x, w)
+        rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
+                for each in seen if type(each.op) is grouped_matmul.MosaicGmm]
+        assert rows[:1] == [(3 * 128, jnp.bfloat16)], (rows_dtype, rows)
+        with generation.assumed("sm103"):
+            found = fused_gemm.analysis(region, x, w)
+        # Its widened base recorded, no stage of its rows' to price: a bare product's arms are one launch.
+        assert found.widened and (found.fused_seconds, found.unfused_seconds) == (None, None), found
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
+        np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
+                                      np.asarray(jax.jit(region)(x, w)).view(np.uint32))
+
+
+@pytest.mark.parametrize("form", ["fused region", "summed in", "read at its routes", "8-bit compute"])
+def test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes(form):
+    """Rows 17136: a gathered grouped product of fp8 tokens, each token read at two routes, differentiates its
+    tokens: each route's cotangent through its matrix, summed into its token wide and rounded once, as the
+    program's own transpose of its gather and casts rounds it. Its tokens widened to fp32 (a fused region's
+    `x.astype(fp32)` at the highest precision, `fused_gemm.Widened`, or `gemm`'s fp32 compute) multiply and
+    pull back at the compute dtype, their routes summed into each token by a scatter's adds or read at each
+    token's routes (`gathered`, the inverse table a mixture states); under an 8-bit compute of another
+    format (e5m2 for e4m3 tokens, an e4m3 output) at their own. JAX's lattice promotes no 8-bit float, so
+    the pullback's dtypes are the products' (`at_least_fp32`, `dtype_lossless_in`), never the lattice's."""
+    tokens_n, top_k, depth, width = 64, 2, 64, 64
+    gather = jnp.asarray(np.random.default_rng(17136).permutation(np.repeat(np.arange(tokens_n), top_k)),
+                         jnp.int32)
+    table = jnp.argsort(gather, stable=True).reshape(tokens_n, top_k).astype(jnp.int32)
+    sizes, rows = jnp.asarray([64, 64], jnp.int32), tokens_n * top_k
+    narrow = form == "8-bit compute"
+    compute, out_dtype = (jnp.float8_e5m2, jnp.float8_e4m3fn) if narrow else (jnp.float32, jnp.float32)
+    highest = None if narrow else jax.lax.Precision.HIGHEST
+
+    def draw(seed):
+        rng = np.random.default_rng(17136 + seed)
+        return (jnp.asarray(rng.standard_normal((tokens_n, depth)), jnp.float8_e4m3fn),
+                jnp.asarray(rng.standard_normal((2, depth, width)) / 8, compute if narrow else jnp.float32),
+                jnp.asarray(rng.standard_normal((rows, width)), out_dtype))
+
+    def ours(x, w):
+        if form == "fused region":
+            return fused_gemm.fused(lambda x, w: fused_gemm.product(
+                x.astype(jnp.float32), w, sizes, out_dtype=jnp.float32, precision=highest, gather=gather,
+                interpret_on_cpu=True), x, w)
+        return gemm.gemm(x, w, sizes, gather=gather, gathered=table if form == "read at its routes" else None,
+                         compute=compute, precision=highest, out_dtype=out_dtype, interpret_on_cpu=True)
+
+    def program(x, w, dtype, read=True):
+        # Each expert's rows of the tokens as the forward casts them (`read`), multiplied in `dtype`.
+        taken = (x.astype(compute) if read else x).astype(dtype)[gather]
+        products = (jnp.matmul(taken[:64], w[0].astype(dtype), precision=jax.lax.Precision.HIGHEST),
+                    jnp.matmul(taken[64:], w[1].astype(dtype), precision=jax.lax.Precision.HIGHEST))
+        return jnp.concatenate(products)
+
+    def arm(product):
+        def run(x, w, dy):
+            out, pull = jax.vjp(product, x, w)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def dew(x, w, dy):
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            return arm(ours)(x, w, dy)
+
+    def truth(x, w, dy):
+        # The tokens' values as the forward casts them, each cast's derivative the identity (as JAX's): no
+        # rounding of the truth's cotangents, which a cast within it would round at its dtype.
+        wide = x.astype(jnp.float64)
+        cast = x.astype(compute).astype(jnp.float64) - wide
+        out, pull = jax.vjp(lambda x, w: program(x + cast, w, jnp.float64, read=False), wide,
+                            w.astype(jnp.float64))
+        return out, *pull(dy.astype(jnp.float64))
+
+    reference = arm(lambda x, w: program(x, w, jnp.float32).astype(out_dtype))
+    assert_as_exact(dew, reference, draw, f"gemm a gathered product's 8-bit tokens' gradient, {form}",
+                    truth_fn=truth, seeds=8)
+
+
+def test_a_region_reading_its_bf16_matrix_widened_multiplies_it_as_one_part():
+    """A region's product whose matrix its program widens from bf16 first (`x @ w.astype(fp32)` at the highest
+    precision) reads the matrix at its own dtype (`fused_gemm._matrix`): its one bf16 part, the rows' three
+    the product's terms, where the widened matrix's six took a B300's joined walk through six copies of the
+    rows. On XLA's launch it is the program's own product, bit for bit (row 17085)."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    rng = np.random.default_rng(17087)
+    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.float32)
+    w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.bfloat16)
+
+    def region(x, w):
+        return fused_gemm.product(x, w.astype(jnp.float32), out_dtype=jnp.float32,
                                   precision=jax.lax.Precision.HIGHEST)
 
     with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
@@ -468,12 +566,13 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
     rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
             for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     assert rows == [(3 * 128, jnp.bfloat16)], rows
-    for rows_dtype in (jnp.bfloat16, jnp.float8_e4m3fn):
-        x = x.astype(rows_dtype)
-        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
-            fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
-        np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
-                                      np.asarray(jax.jit(region)(x, w)).view(np.uint32))
+    with generation.assumed("sm103"):
+        # Its rows are as given: no prologue of theirs is a widened base.
+        assert not fused_gemm.analysis(region, x, w).widened
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
+    np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
+                                  np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
 def test_a_routers_widened_rows_through_the_fusion_pass_are_one_part_of_its_product():

@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew.algebra import scan
 from dew.nn import norms
 from dew.nn.kernels import (
     chunked_launch,
@@ -404,21 +405,26 @@ class _Run:
                                                                             :self.value_width]
 
 
-def _scalar_prefix(g, decays, taken, chunks, chunk, heads, *, rounded: bool):
+def _scalar_prefix(g, decays, taken, chunks, chunk, heads, *, rounded: bool, target: targets.GpuTarget):
     """Lay a decay a head's prefix's limbs out for each head's walkers, `[heads, chunks * chunk]` each
     (`mainloop.Call.prefix_limbs`), a token's decays laid a head's chunks a row before the prefix is summed,
     so it is written in the walkers' layout (transposing its outputs after it took launches of XLA's own). A
     `rounded` call's (the run's fast forms' numbers, fla's and mamba_ssm's) one plain fp32 cumulative sum of
     its base-2 decays within each chunk, as fla's chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum them;
     else the compensated pair (`algebra.prefix`), whose reduce-window ran as launches of XLA's own in an
-    SSD's forward. A slope a head (`g.ndim == 1`) takes its exact count's product's pair either way
-    (`algebra.constant_prefix`)."""
+    SSD's forward. On a TPU (`target`) the pair is the compensated scan's (`scan.compensated`, each level a
+    vector fusion): its XLA runs a variadic reduce-window's combine as scalar code, Mamba-3's 64 heads'
+    prefix at 2,048 tokens 16.5 ms of a v5e's 24 ms forward. A slope a head (`g.ndim == 1`) takes its exact
+    count's product's pair either way (`algebra.constant_prefix`)."""
     if g.ndim == 1:
         count = jnp.minimum(jnp.arange(1, chunk + 1), taken[:, None]).astype(g.dtype)
         return tuple(x.reshape(chunks * chunk, heads).T for x in algebra.constant_prefix(g, count))
     by_head = decays.reshape(chunks, chunk, heads).transpose(2, 0, 1)
     if rounded:
         return jnp.cumsum(by_head * np.float32(algebra.LOG2_E), axis=2).reshape(heads, chunks * chunk),
+    if targets.tpu(target):
+        scaled, error = algebra.prefix_terms(by_head)
+        return tuple(x.reshape(heads, chunks * chunk) for x in scan.compensated(scaled, low=error, axis=2))
     return tuple(x.reshape(heads, chunks * chunk) for x in algebra.prefix(by_head[..., None]))
 
 
@@ -603,7 +609,8 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                                      reads=reads)
         a = solved if solves else a
     else:
-        prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads, rounded=rounded)
+        prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads, rounded=rounded,
+                                target=call.target)
         if solves:
             separate = _solves_apart(call)
             a, *applied = _solved(k, v, prefix, beta, taken, call, applies=not separate,

@@ -11,7 +11,7 @@ from flax import linen as nn
 from model_support import attending, stacked as stack_scanned
 from reference_error import assert_as_exact, with_gradients
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import stack_layers
 from dew.nn.continuum import feedforward_levels

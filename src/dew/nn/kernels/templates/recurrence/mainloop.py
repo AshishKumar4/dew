@@ -177,19 +177,38 @@ class Keys(resources.ByLaunch):
         return self.held(narrowed) if narrowed else None
 
 
+WALKS = ("recurrence_states", "recurrence_reverse")
+"""The kernels that walk a sequence's chunks one after another (`Launch.walks_roles`): the states walk and
+the reverse walk, a forward alone's by its own name (`named`)."""
+
+
+def walking(kernel: str) -> bool:
+    """Whether `kernel` (`named`'s) is one of the walks (`WALKS`)."""
+    return kernel.replace(_ALONE, "recurrence", 1) in WALKS
+
+
 @dataclasses.dataclass(frozen=True)
 class Issuers:
     """The bundle each of a config's launches issues by (`bundles.named`), by kernel, where its derivation
-    priced another issuer's below its own (`template.Mosaic._issued`); else its own rule's, or `every`'s."""
+    priced another issuer's below its own (`template.Mosaic._issued`); else the walks' (`WALKS`) `walks`',
+    the issuer the derivation staged their rings and roles on (`template.Mosaic.derived`'s candidates), and
+    every other launch's `every`'s; the call's own bundle's where None."""
 
     chosen: tuple[tuple[str, str], ...] = ()
     every: str | None = None
+    walks: str | None = None
 
     def of(self, launch: str) -> str | None:
-        return dict(self.chosen).get(launch, self.every)
+        return dict(self.chosen).get(launch, self.walks if walking(launch) else self.every)
 
     def only(self, launches: Collection[str]) -> "Issuers":
-        return Issuers(tuple(pair for pair in self.chosen if pair[0] in launches), self.every)
+        """What launches building `launches` read of it (`Tiles.at`): their own choices, the walks' issuer
+        where one of them walks and the others' where one does not, so a candidate whose walks alone differ
+        keeps every other launch's lowering, and a trial of the others' issuer every walk's
+        (`template.Mosaic.derived`, `_issued`)."""
+        walks = [walking(launch) for launch in launches]
+        return Issuers(tuple(pair for pair in self.chosen if pair[0] in launches),
+                       self.every if not all(walks) else None, self.walks if any(walks) else None)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -562,6 +581,9 @@ class Call:
     rounded: bool = False
     """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay's prefix
     then one fp32 sum, a head's plain, a key dimension's its compensated sum rounded (`prefix_limbs`)."""
+    descending: bool = False
+    """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
+    (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)

@@ -35,16 +35,8 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import (
-    COORDINATES_FIELD,
-    Coordinates,
-    Variables,
-    merge,
-    prefix_sum,
-    real_slots,
-    token_coordinates,
-    with_validity,
-)
+from dew.batch import COORDINATES_FIELD, Variables, merge
+from dew.layout import Coordinates, prefix_sum, real_slots, token_coordinates, with_validity
 from dew.nn.continuum import (
     HeadTerms,
     Levels,
@@ -81,7 +73,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
-from ..pass_rules import PassRule, read_modules
+from ..pass_rules import PassRule, read_modules, relaying, taps_read
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -1462,10 +1454,10 @@ class CausalTransformer(LinearProducts):
         - `admitted` makes a cached call a serving step's mixed call
           (`dew.nn.inputs.Admitted`).
         - `coordinates` are the tokens' documents, validity and positions as
-          the batch's builder made them (`dew.batch.coordinates`, with the
+          the batch's builder made them (`dew.layout.coordinates`, with the
           packer's `max_segments`, and `right_padded` where each row holds its
           real tokens first); None for one document a row, every token real.
-          Their `forks` make documents that continue another (`dew.batch.Forks`):
+          Their `forks` make documents that continue another (`dew.layout.Forks`):
           each reads its ancestors as its own beginning, attention their keys and a
           recurrent layer the state they leave, a shared prefix computed once. A
           cached call over forks (a speculative tree's verify) follows the row's
@@ -1499,21 +1491,23 @@ class CausalTransformer(LinearProducts):
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             routed_experts=routed_experts, routed=routed, media_mask=media_mask, admitted=admitted,
             coordinates=coordinates, conditioning=conditioning, whole_blocks=whole_blocks, progress=progress)
-        residual = self.looped(
-            self._expand(x),
-            train=train,
-            decode=decode,
-            per_layer_input=ple,
-            attention_metadata=attention_metadata,
-            passes=loop_passes,
-            # A `looped` override that drives its own passes takes a query or a piece only where a call gives
-            # one.
-            **({} if loop_refining is None else {"refining": loop_refining}),
-            **({} if loop_piece is None else {"piece": loop_piece}),
-        )
+        with relaying(self) as relayed:
+            residual = self.looped(
+                self._expand(x),
+                train=train,
+                decode=decode,
+                per_layer_input=ple,
+                attention_metadata=attention_metadata,
+                passes=loop_passes,
+                # A `looped` override that drives its own passes takes a query or a piece only where a call
+                # gives one.
+                **({} if loop_refining is None else {"refining": loop_refining}),
+                **({} if loop_piece is None else {"piece": loop_piece}),
+            )
         if loop_piece is not None and loop_piece.kind != "closed":
             return residual, None
-        return self._exited(residual)
+        # The final norm and head read the taps a counted first exit relays (`relaying`).
+        return taps_read(type(self)._exited, relayed[0] if relayed else None)(self, residual)
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
                   block_groups=None, rotary_positions=None, attention_pairwise_mask=None,

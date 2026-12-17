@@ -32,6 +32,7 @@ from dew.nn.kernels.templates.attention import (
     drops_in_place,
     kept,
     kept_value,
+    key_words,
     saturated,
     within,
 )
@@ -242,7 +243,7 @@ def tile_bits(word: Callable[[jax.Array], jax.Array], k_first, keys: int) -> Til
     past a multiple of 32 starts at most `32 - gcd` into."""
     first = jax.lax.div(k_first, 32)
     reach = keys + (32 - math.gcd(keys, 32)) % 32
-    return TileBits(first, tuple(word(first + index) for index in range(-(-reach // 32))))
+    return TileBits(first, tuple(word(first + index) for index in range(key_words(reach))))
 
 
 class Coords(NamedTuple):

@@ -162,10 +162,13 @@ def test_a_run_branches_into_the_cooldowns_its_command_line_names():
 
 def test_a_tracked_run_previews_by_default_only_an_objective_that_draws_one():
     """A run whose tracker takes previews previews its validation by default (`RunConfig.skipped_preview`
-    None) where its objective draws one: an LM objective that names samples of new tokens; one naming none,
-    or a budget of none, draws nothing, and the run skips its preview, saying why."""
+    None) where its objective draws one: an LM objective that names samples of new tokens, a masked
+    diffusion objective that draws rows; one naming none, a budget of none or no rows draws nothing, and the
+    run skips its preview, saying why (row 17286)."""
     from dew.config import TrainerConfig
+    from dew.diffusion.discrete import MDLM
     from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.diffusion.masked import MaskedDiffusionObjective
     from dew.objectives.lm import LMObjective, Samples
     from dew.training import Wandb
 
@@ -175,5 +178,10 @@ def test_a_tracked_run_previews_by_default_only_an_objective_that_draws_one():
     for samples in (None, Samples(prompt=[1, 2], max_new_tokens=0)):
         assert "draws no preview" in tracked.skipped_preview(LMObjective(model, seq_len=16, samples=samples))
     assert tracked.skipped_preview(LMObjective(model, seq_len=16, samples=Samples([1, 2], 4))) is None
+    bidirectional = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2,
+                                      mlp_features=64, max_seq_len=16, causal=False)
+    for samples, skipped in ((0, True), (2, False)):
+        masked = MaskedDiffusionObjective(bidirectional, MDLM(mask_id=63)(), 16, samples=samples)
+        assert (tracked.skipped_preview(masked) is not None) == skipped
     assert RunConfig(trainer=TrainerConfig(name="untracked")).skipped_preview(
         LMObjective(model, seq_len=16)) is None

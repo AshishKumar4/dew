@@ -26,12 +26,13 @@ from model_support import TINY_DECODER, Digits, assert_forwards_alike, attending
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 from serving_support import Served, assert_served_as_exact
 
-from dew.batch import FROZEN, coordinates, thaw
+from dew.batch import FROZEN, thaw
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import PagedKV
 from dew.interop.pretrained import Pretrained
+from dew.layout import coordinates
 from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import decoder_norm

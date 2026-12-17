@@ -20,11 +20,15 @@ from jax.core import Tracer
 from dew._coordination import agreed
 from dew.batch import (
     COORDINATES_FIELD,
-    LAID_FIELDS,
     POSITIONS_FIELD,
     SEGMENTS_FIELD,
-    TOKEN_LAYOUT_FIELDS,
     VALIDITY_FIELD,
+    padded_rows,
+    token_ids,
+)
+from dew.layout import (
+    LAID_FIELDS,
+    TOKEN_LAYOUT_FIELDS,
     Coordinates,
     Forks,
     coordinates,
@@ -34,12 +38,10 @@ from dew.batch import (
     field_coordinates,
     flat_field,
     laid_coordinates,
-    padded_rows,
     prefix_max,
     prefix_min,
     prefix_sum,
     real_slots,
-    token_ids,
     token_positions,
     token_validity,
     with_validity,
@@ -701,7 +703,7 @@ class AttentionMetadata:
 
 def fork_runs(metadata: AttentionMetadata, batch: int, queries: int, anchor=None,
               groups: Sequence[str] = ()):
-    """The key runs `[B, queries, R, 2]` a call's forks give its attention (`dew.batch.Forks.runs`), None
+    """The key runs `[B, queries, R, 2]` a call's forks give its attention (`dew.layout.Forks.runs`), None
     where it has none: the call's whole visibility, so a token of a group the layer reads both ways
     (`groups`, the metadata's fields it reads, a prefix run's blocks) reaches its group's end within its
     document (`dew.nn.visibility.block_ends`). An uncached call's runs are over its own tokens. A cached

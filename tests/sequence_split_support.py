@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from reference_error import as_given, assert_as_exact, widened
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.training import MeshSpec
 

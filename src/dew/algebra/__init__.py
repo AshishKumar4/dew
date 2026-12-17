@@ -4,7 +4,7 @@
 
 Every outer program and the resident training step jit their function rewritten (`rewritten`, §6.7), under
 the switch the gate opens per arm (`passes`); each rewrite joins the one kernel report
-(`dew.nn.kernels.templates.report.rewrites`). Its saturation stops at `SATURATION`'s limits (§6.6).
+(`dew.algebra.records.rewrites`). Its saturation stops at `SATURATION`'s limits (§6.6).
 
 Its derivation of a template's walk forms from its declaration (`derive`: a `Reduction` to its forms as
 terms; `walks.derive`: those forms as the `Derived` init, step, merge, finish and mapped outputs a template

@@ -208,3 +208,104 @@ def test_an_expert_bank_splits_its_experts_over_fsdp_where_no_expert_axis_does(a
     mesh = jax.sharding.AbstractMesh(tuple(axes.values()), tuple(axes))
     spec = logical_spec(("exp", "embed", "mlp"), (experts, 64, 128), mesh=mesh)
     assert tuple(spec) + (None,) * (3 - len(spec)) == split, spec
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_per_shard_maps_side_operand_given_whole_takes_its_cotangent_whole_on_a_mixed_mesh():
+    """On a mesh of an Auto axis beside an Explicit one, a per-shard map (`sharding.on_shards`) splitting a
+    side operand's rows over the Explicit axis though it is given whole places it so first (`manual_map`),
+    and its cotangent leaves the map whole, as its type is: d(sum(x * side))/d(side) is `x` (a collapsed
+    norm's gradient over its tensor axis refused a cotangent split against its operand's replicated type)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.sharding import on_shards
+
+    mesh = jax.make_mesh((2, 2), ("data", TENSOR_AXIS), axis_types=(AxisType.Auto, AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    spec = P(None, TENSOR_AXIS)
+    x = jnp.arange(32, dtype=jnp.float32).reshape(2, 4, 4) / 7
+    side = jnp.linspace(-1, 1, 32, dtype=jnp.float32).reshape(2, 4, 4)
+
+    def loss(x, side):
+        return jnp.sum(on_shards(lambda x, side: x * side, spec, (x, side)))
+
+    with jax.set_mesh(mesh):
+        x = jax.device_put(x, NamedSharding(mesh, spec))
+        side = jax.device_put(side, NamedSharding(mesh, P()))
+        d_x, d_side = jax.jit(jax.grad(loss, argnums=(0, 1)))(x, side)
+    assert all(entry is None for entry in jax.typeof(d_side).sharding.spec), jax.typeof(d_side)
+    np.testing.assert_array_equal(np.asarray(d_side), np.asarray(x))
+    np.testing.assert_array_equal(np.asarray(d_x), np.asarray(side))
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_map_over_the_expert_axis_keeps_a_banks_tensor_split_it_leaves_alone():
+    """On a mesh of an Auto data axis beside Explicit expert and tensor ones, the operands a map holding the
+    data and expert axes manual takes under its spec `P(expert)` (`sharding.placed_for_map`, an expert
+    dispatch's): a bank at `P(expert, None, tensor)` keeps its tensor split, which the map leaves alone, and
+    a whole one takes the map's expert split alone, each holding its values (row 17176's review: the spec's
+    partitions replaced the bank's whole placement, gathering it across tensor before every dispatch)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DATA_AXIS, EXPERT_AXIS
+    from dew.nn.sharding import placed_for_map
+
+    mesh = jax.make_mesh((2, 2, 2), (DATA_AXIS, EXPERT_AXIS, TENSOR_AXIS),
+                         axis_types=(AxisType.Auto, AxisType.Explicit, AxisType.Explicit),
+                         devices=jax.devices()[:8])
+    bank = jnp.arange(4 * 8 * 8, dtype=jnp.float32).reshape(4, 8, 8)
+    with jax.set_mesh(mesh):
+        split = jax.device_put(bank, NamedSharding(mesh, P(EXPERT_AXIS, None, TENSOR_AXIS)))
+        whole = jax.device_put(bank, NamedSharding(mesh, P()))
+        placed = jax.jit(lambda split, whole: placed_for_map(
+            (P(EXPERT_AXIS), P(EXPERT_AXIS)), (split, whole), {DATA_AXIS, EXPERT_AXIS}))(split, whole)
+    assert placed[0].sharding.shard_shape(bank.shape) == (2, 8, 4), placed[0].sharding
+    assert placed[1].sharding.shard_shape(bank.shape) == (2, 8, 8), placed[1].sharding
+    for each in placed:
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(bank))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_combined_expert_dispatch_on_a_mixed_mesh_takes_its_initial_terms_cotangent_whole():
+    """On a mesh of an Auto data axis beside an Explicit expert one, a combined expert dispatch over the
+    tokens where they lie (`moe.expert_dispatch`, `dispatch="global"`), its tokens split over both axes and
+    its sums' initial term given whole, places every operand as its map takes it (`sharding.placed_for_map`,
+    as `manual_map` does): the initial term's cotangent leaves whole, as its type is, and every gradient is
+    the dispatch's off the mesh, bit for bit, its values small integers and halves whose every product and
+    sum float32 holds exactly (its map took the whole term against the tokens' split spec, placing only on a
+    mesh whose every manual axis is Explicit, and returned a cotangent split against its type)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DATA_AXIS, EXPERT_AXIS
+    from dew.nn.moe import expert_dispatch
+
+    rng = np.random.default_rng(17176)
+    x = jnp.asarray(rng.integers(-3, 4, (8, 16)), jnp.float32)
+    scale = jnp.asarray(rng.integers(-2, 3, (4, 16)), jnp.float32)
+    weights = jnp.asarray(rng.choice([0.25, 0.5, 1.0], (8, 2)), jnp.float32)
+    initial = jnp.asarray(rng.integers(-3, 4, (8, 16)), jnp.float32)
+    cotangent = jnp.asarray(rng.integers(-2, 3, (8, 16)), jnp.float32)
+    ids = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(8)]), jnp.int32)
+
+    def project(rows, sizes, experts, scale):
+        return rows * scale[experts], ()
+
+    def loss(x, scale, weights, initial, ids):
+        out, _ = expert_dispatch(project, x, ids, scale, (("exp", "embed"),), num_experts=4,
+                                 dispatch="global", output_dtype=x.dtype, input_weights=weights,
+                                 combined=True, initial=initial)
+        return jnp.sum(out * cotangent)
+
+    step = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))
+    want = step(x, scale, weights, initial, ids)
+    mesh = jax.make_mesh((2, 2), (DATA_AXIS, EXPERT_AXIS), axis_types=(AxisType.Auto, AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    rows = NamedSharding(mesh, P((DATA_AXIS, EXPERT_AXIS)))
+    with jax.set_mesh(mesh):
+        given = (jax.device_put(x, rows), jax.device_put(scale, NamedSharding(mesh, P(EXPERT_AXIS))),
+                 jax.device_put(weights, rows), jax.device_put(initial, NamedSharding(mesh, P())),
+                 jax.device_put(ids, rows))
+        got = step(*given)
+    assert all(entry is None for entry in jax.typeof(got[3]).sharding.spec), jax.typeof(got[3])
+    for name, one, other in zip(("x", "scale", "weights", "initial"), got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)

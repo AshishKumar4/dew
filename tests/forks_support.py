@@ -1,4 +1,4 @@
-"""A recurrent mixer over documents that continue another (`dew.batch.Forks`: a request's questions over one
+"""A recurrent mixer over documents that continue another (`dew.layout.Forks`: a request's questions over one
 state, a prompt's completions, a tree's candidates) against each document's own row: its chain of ancestors
 and itself (row 1506)."""
 
@@ -10,7 +10,7 @@ import numpy as np
 from model_support import float64_twin
 from reference_error import assert_as_exact, dew_path, widened
 
-from dew.batch import Forks, coordinates
+from dew.layout import Forks, coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 
 LAYOUTS = {

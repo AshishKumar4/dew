@@ -206,6 +206,9 @@ class Analysis:
     resident: bool = True
     """Whether the region's launch keeps, with its hooks, the residency the product's own launch takes
     (`Region.resident`): a pass fuses a neighbour only where it does."""
+    widened: bool = False
+    """Whether its launch took its rows' producer as their base widened (`Widened`, `_prologue`): the base
+    read at its own dtype, the product computing in the wider one, no prologue stage of its own."""
 
 
 def analysis(region, *inputs) -> Analysis:
@@ -228,9 +231,11 @@ def analysis(region, *inputs) -> Analysis:
 
     def last(choice):
         return next((route for route in reversed(found) if route.choice == choice), None)
-    seconds = priced(priced_calls[-1], generation.gpu_target()) if priced_calls else (None, None, False)
+    seconds = (priced(priced_calls[-1], generation.gpu_target()) if priced_calls and priced_calls[-1].staged
+               else (None, None, False))
     return Analysis(last(EPILOGUE.choice), last(PROLOGUE.choice), last('grouped_matmul'), *seconds,
-                    resident=priced_calls[-1].resident if priced_calls else True)
+                    resident=priced_calls[-1].resident if priced_calls else True,
+                    widened=bool(priced_calls) and priced_calls[-1].widened)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -256,6 +261,15 @@ class Region:
     formed: "Formed | None" = None
     """Its left operand's producer as the kernel's prologue takes it (`Formed`); None where XLA forms the
     operand before the launch either way."""
+    widened: bool = False
+    """Whether its launch reads its rows as their base widened (`Widened`, `_prologue`'s): no stage of
+    theirs, the product computing in the wider dtype; a bare product's region records it too."""
+
+    @property
+    def staged(self) -> bool:
+        """Whether it states a stage its launch runs, which `priced` prices (a prologue's, its consumers'):
+        none where its rows are only their base widened (`widened`)."""
+        return self.formed is not None or self.consumers is not None
     forms: Mapping | None = None
     """The special functions' forms its launch compiles its hooks' in (`special_forms`), its
     consumers' and its prologue's as `priced` counts them fused."""
@@ -439,8 +453,9 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     lhs, prologue, formed, compute = _prologue(lhs_fusion, gathered=has_gather)
     # The dtype its product multiplies in: a widened base's widened one (`Widened`), else its rows'.
     operands = jnp.dtype(lhs.dtype if compute is None else compute)
-    # A pytree operand's fusions its own tree's (a `Gather`'s table's), each read as its leaf's value.
-    rhs, *rest = (jax.tree.map(lambda fusion: fusion(), each, is_leaf=callable) for each in rest_fusions)
+    # A pytree operand's fusions read as its leaves' values (a `Gather`'s table's); the matrix (`_matrix`).
+    rhs, *rest = (jax.tree.map(_matrix if not at else lambda fusion: fusion(), each, is_leaf=callable)
+                  for at, each in enumerate(rest_fusions))
     it = iter(rest)
     group_sizes = None if dense else next(it)
     gather = next(it) if has_gather else None
@@ -448,8 +463,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     rows_count = lhs.shape[0] if gather is None else gather.shape[0]
     width = rhs.shape[-2] if transpose_rhs else rhs.shape[-1]
     # Typed as the launch's result is (`dew.nn.sharding.computed_from`, row 9808): a consumer reading it
-    # beside a value each device holds its own of is traced as the program wrote it.
-    # The routing tables too: a table each device holds its own of routes rows that vary with it.
+    # beside a value each device holds its own of (a routing table's too) is traced as the program wrote it.
     acc = computed_from(jax.ShapeDtypeStruct((rows_count, width), out_dtype), lhs, rhs, group_sizes, gather,
                         scatter, [side.value for side in prologue.get('prologue', NO_HOOK).sides])
     operand_bytes = float(rows_count * lhs.shape[-1] * lhs.dtype.itemsize + rhs.size * rhs.dtype.itemsize)
@@ -481,14 +495,16 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return found
 
     def plain():
-        # The product with no consumer the launch takes: its prologue alone priced, where it takes one.
-        if collected is None or formed is None:
+        # The product with no consumer the launch takes: its prologue alone priced; its rows' widened base
+        # recorded, no hook to weigh or stage to price (`Region.staged`), the product traced once.
+        if collected is None or (formed is None and compute is None):
             return bare(**prologue)
-        value, resident, forms = weighed(functools.partial(bare, **prologue))
+        value, resident, forms = (weighed(functools.partial(bare, **prologue)) if formed is not None
+                                  else (bare(), True, None))
         collected.append(Region(rows_count, lhs.shape[-1], width, operands,
                                 jnp.dtype(out_dtype), precision, operand_bytes, None, 0.0,
                                 float(math.prod(acc.shape) * acc.dtype.itemsize), formed, forms=forms,
-                                resident=resident))
+                                resident=resident, widened=compute is not None))
         return value
 
     if out_fusion is None:
@@ -537,7 +553,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
             rows_count, lhs.shape[-1], width, operands, jnp.dtype(out_dtype), precision,
             operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
             float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
-            resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
+            resident=resident, widened=compute is not None,
+            permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
                 for side in sides if 'rows' in side.axes)),
             finished_bytes=float(math.prod(acc.shape) * quantized.stored_bytes((jnp.float32,), (SUMMED,)))
@@ -1074,30 +1091,84 @@ def _named(consumer, values, acc, traced: tuple | None = None):
 
 
 class Widened(NamedTuple):
-    """A producer that only widens its base losslessly (`_widens`: a bf16 norm's output read as fp32), no
+    """A producer that only widens its base losslessly (`_cast_from`: a bf16 norm's output read as fp32), no
     stage of its own: the product reads `base` at its own dtype and computes in `dtype` (`gemm`'s
-    `compute`), its rows' bf16 parts its base's (`gemm._parts_counted`: one where two all-zero parts were
-    split off and stored)."""
+    `compute`), its rows' bf16 parts its base's (`gemm_route._parts_counted`: one where two all-zero parts
+    were split off and stored)."""
 
     base: jax.Array
     dtype: jnp.dtype
 
 
-def _widens(jaxpr, base, out) -> bool:
-    """Whether `jaxpr` computes `out` from `base` by casts alone, each exact (`dtype_lossless_in`: bf16 or
-    fp16 into fp32): the value unchanged, only its dtype wider; never from a base of fewer than 16 bits (an
-    8-bit float's products scaled launches of their own take)."""
-    if (stored := programs.dtype_of(base)) is None or stored.itemsize < 2:
-        return False
+def _cast_from(jaxpr) -> int | None:
+    """The input `jaxpr`'s one output is cast from alone, each cast exact (`dtype_lossless_in`: bf16, fp16
+    or an 8-bit float into fp32), by its place among the inputs: its value unchanged, only its dtype wider.
+    None where the output is computed, or cast from an input of its own dtype."""
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
-    var = out
-    while var is not base:
-        eqn = made.get(var)
-        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p or not dtype_lossless_in(
-                programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
-            return False
+    if len(jaxpr.outvars) != 1 or not isinstance(var := jaxpr.outvars[0], jax_core.Var):
+        return None
+    while (eqn := made.get(var)) is not None:
+        if eqn.primitive is not jax.lax.convert_element_type_p:
+            return None
+        source, cast = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
+        if source is None or cast is None or not dtype_lossless_in(source, cast):
+            return None
         var = eqn.invars[0]
-    return True
+    base = programs.dtype_of(var) if var in jaxpr.invars else None
+    if base is None or base == programs.dtype_of(jaxpr.outvars[0]):
+        return None
+    return jaxpr.invars.index(var)
+
+
+def _widening(source, closed, leaves) -> Widened | None:
+    """`Widened` of a producer whose program, its calls opened (`closed`), casts one of its inputs to its
+    output alone (`_cast_from`), and as written, its calls unopened (`source`), casts that same input: a call
+    stating its own derivative (a custom JVP whose primal casts) is the producer's to keep. None else."""
+    index = _cast_from(closed.jaxpr)
+    if index is None or _cast_from(source.jaxpr) != index:
+        return None
+    return Widened(leaves[index], jnp.dtype(programs.dtype_of(closed.jaxpr.outvars[0])))
+
+
+class _Traced(NamedTuple):
+    """A producer's program as the algebra pass rewrites it, before the fuser stages it (docs/design/
+    algebra.md §2: its calls unopened, `source`), the same opened (`closed`, `_inlined`: a fused norm's launch
+    it reads opened to its meaning where its rows are the operand's, `_opened`), its values' `leaves`, and the
+    producer of them (`flat`)."""
+
+    source: Any
+    closed: Any
+    leaves: list
+    flat: Callable
+
+
+def _traced(producer, values) -> _Traced:
+    """`producer(values)` traced (`_Traced`)."""
+    leaves, treedef = jax.tree.flatten(values)
+
+    def flat(*leaves):
+        return producer(jax.tree.unflatten(treedef, list(leaves)))
+
+    source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
+    operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
+    closed = jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves)
+    return _Traced(source, closed, leaves, flat)
+
+
+def _matrix(fusion):
+    """A product's matrix from its fusion: its producer's base read at its own dtype where the producer only
+    widens it (a bf16 matrix cast to fp32, its parts then its own one), else as made. A cast-only chain
+    opens no call and states no derivative of its own, so the producer as the fuser staged it is matched
+    alone (`_cast_from`, one trace of it); one reading no value of its own shape at another dtype (a weight
+    as given) is not traced at all."""
+    producer, values, prefetch = fuser.get_fusion_values(fusion)
+    leaves, treedef = jax.tree.flatten(values)
+    made = fusion.type
+    if prefetch or not any(leaf.shape == made.shape and leaf.dtype != made.dtype for leaf in leaves):
+        return fusion()
+    staged = jax.make_jaxpr(lambda *leaves: producer(jax.tree.unflatten(treedef, list(leaves))))(*leaves)
+    index = _cast_from(staged.jaxpr)
+    return fusion() if index is None else leaves[index]
 
 
 def _split(producer, values):
@@ -1113,16 +1184,9 @@ def _split(producer, values):
     where only whole arrays meet it; where a launch's derivative takes the prologue's on its tiles too (a
     producer of custom derivatives), each order's derivative the meaning's on its tiles (`ProducerTiles`,
     `prologue_tiling`); none where JAX's derivative of the stage is the producer's."""
-    leaves, treedef = jax.tree.flatten(values)
-
-    def flat(*leaves):
-        return producer(jax.tree.unflatten(treedef, list(leaves)))
-
-    # The producer as the algebra pass rewrites it, before the fuser stages it (docs/design/algebra.md §2);
-    # a fused norm's launch it reads opened to its meaning where its rows are the operand's (`_opened`).
-    source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
-    operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
-    closed = jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves)
+    source, closed, leaves, flat = _traced(producer, values)
+    if (widened := _widening(source, closed, leaves)) is not None:
+        return widened
     jaxpr = closed.jaxpr
     [out] = jaxpr.outvars
     shape = programs.shape_of(out)
@@ -1134,12 +1198,6 @@ def _split(producer, values):
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
     if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
-        index = jaxpr.invars.index(base)
-        # Cast alone as written too, its calls unopened: a call stating its own derivative (a custom JVP
-        # whose primal casts) is the producer's to keep, staged as any producer is.
-        if _widens(jaxpr, base, out) and _widens(source.jaxpr, source.jaxpr.invars[index],
-                                                 source.jaxpr.outvars[0]):
-            return Widened(leaves[index], jnp.dtype(made))
         return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the "
                                         "kernels would multiply in")
     sides = [var for var in inputs if var is not base]

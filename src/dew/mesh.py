@@ -203,7 +203,7 @@ def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array)
     """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
     results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
     `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A
-    derivation of per-token tables from a call's token ids (`dew.batch.Forks`) reads tables of the row's
+    derivation of per-token tables from a call's token ids (`dew.layout.Forks`) reads tables of the row's
     documents beside the split ids, which no scatter, gather or selection of it could place."""
     placed = explicit_placement(jax.typeof(like))
     if placed is None or not spec_axes(placed.spec) & set(placed.mesh.explicit_axes):

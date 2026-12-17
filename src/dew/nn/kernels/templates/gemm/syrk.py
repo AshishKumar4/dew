@@ -594,8 +594,8 @@ def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transp
 
 @dataclasses.dataclass(frozen=True)
 class MosaicSyrk(TilesTemplate):
-    """SYRK (`syrk`) on the shared `TilesTemplate`/`KernelOp` certification path (`report.launching`,
-    `report.refused`), deriving legal square super-tiles and stepping past spilling tiles."""
+    """SYRK (`syrk`) on the shared `TilesTemplate`/`KernelOp` certification path (`launch_names.launching`,
+    `refusals.refused`), deriving legal square super-tiles and stepping past spilling tiles."""
 
     KERNEL: ClassVar[str] = SYRK
     config_cls: ClassVar[type[Tiles]] = Tiles

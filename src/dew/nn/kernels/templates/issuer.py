@@ -11,12 +11,13 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import ClassVar, Self
+from typing import ClassVar, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
 from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
+from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
@@ -53,6 +54,18 @@ ACCUMULATOR_COLUMNS = 8
 """The columns an MMA accumulator's register fragment holds together (mma.sync's n8, a warpgroup MMA's
 8-column tiles): a slice of the accumulator takes whole fragments (`Issuer.sliced_columns`), so an fp32
 staged chunk of 4 columns, whole TMA stores, is still none (`gemm.tiling.Tiles.staging_refusal`)."""
+
+
+class RegisterHome(NamedTuple):
+    """The register layouts a tile formed outside its products' accumulators lives in
+    (`Issuer.prologue_home`): its tile's, its rows' and its columns' (None: its family's own, `tile_of`'s,
+    `rows_of`' and `columns_of`' defaults), the rows it forms at once (None: its tile's whole) and the columns
+    a slice of it takes whole (`Issuer.sliced_columns`)."""
+    layout: plgpu_core.SomeLayout | None
+    row: plgpu_core.SomeLayout | None
+    column: plgpu_core.SomeLayout | None
+    rows: int | None
+    sliced_columns: int
 
 
 _COMMITTED = _cache.untraced(contextvars.ContextVar("committed", default=0))
@@ -126,6 +139,27 @@ def committed_here() -> Iterator[Callable[[], int]]:
     block = [jax_core.find_top_trace(()), 0]
     with _records.scoped(_HERE, (*_HERE.get(), block)):
         yield lambda: block[1]
+
+
+def stored_view(ref):
+    """`(stored, transposed)`: the block a view of a product's operand reads (`ref` itself, or the block a
+    view read as its transpose stores, its last transform `.transpose((1, 0))`) and whether it reads it
+    transposed."""
+    transforms = ref.transforms if isinstance(ref, state_types.TransformedRef) else ()
+    if transforms and isinstance(transforms[-1], state_types.TransposeTransform) and (
+            transforms[-1].permutation == (1, 0)):
+        return (state_types.TransformedRef(ref.ref, transforms[:-1]) if transforms[:-1] else ref.ref), True
+    return ref, False
+
+
+def _depths(ref, start: int, size: int, *, left: bool):
+    """An operand's depths `[start, start + size)` of a product's contraction: a right operand's rows, a left
+    operand's columns, the rows of the block a left operand read transposed stores (`stored_view`)."""
+    span = pl.ds(start, size)
+    if not left:
+        return ref.at[span]
+    stored, transposed = stored_view(ref)
+    return stored.at[span].T if transposed else ref.at[:, span]
 
 
 def predicated(issue: Callable):
@@ -552,6 +586,14 @@ class Issuer[Accumulator](abc.ABC):
     def column(self) -> plgpu_core.SomeLayout:
         """A column vector's layout: the accumulator's reduced over its rows."""
 
+    @property
+    def prologue_home(self) -> "RegisterHome":
+        """Where a tile formed before its walk's products lives in registers (a forward's staged query
+        prologue, `attention_mosaic_forward._prologued`): its family's own layouts (a TPU core's, which holds
+        none, as a GPU accumulator's), a tile whole. A home whose accumulators live in tensor memory forms it
+        in a register layout of its own (`placed.Tcgen05Placed`'s)."""
+        return RegisterHome(None, None, None, None, self.sliced_columns)
+
     def right_swizzle(self, dtype, columns: int) -> int:
         """The widest swizzle, in bytes, a product's right operand of `columns` columns of `dtype` may be
         staged at: the one its rows fill (`resources.widest_swizzle`)."""
@@ -963,30 +1005,52 @@ class Issuer[Accumulator](abc.ABC):
         return value[:, first:first + (value.shape[1] - first if columns is None else columns)]
 
     def issued(self, acc: Accumulator, left: tuple, right: tuple, interpret: bool, *,
-               support: Support | None = None) -> Accumulator:
+               support: Support | None = None, descending: bool = False,
+               terms: Sequence[tuple[int, int]] | None = None) -> Accumulator:
         """`acc` with the products of `left`'s and `right`'s parts (`product.formed`, each a part's
         shared-memory tile) issued into it in place, the pairs `product.terms` gives, smallest first
-        (`products`), of `support`'s terms alone where given (a part of a zero is zero)."""
-        return self._terms(left, right, product.terms(len(left), len(right)), acc, support)
+        (`products`), or `terms` of them alone (an accumulator's of `apart`), of `support`'s terms alone
+        where given (a part of a zero is zero); each pair's depths from its last where `descending`
+        (`descended`, `product.Descending`)."""
+        terms = product.terms(len(left), len(right)) if terms is None else terms
+        return self._terms(left, right, terms, acc, support, descending=descending)
 
-    def _terms(self, left, right, terms, acc: Accumulator, support: Support | None = None) -> Accumulator:
-        for i, j in terms:
-            acc = self.products(acc, left[i], right[j], support=support)
+    def descended(self, acc: Accumulator, lhs, rhs, *, support: Support | None = None) -> Accumulator:
+        """`products` of one pair of parts, its contraction's depths issued from its last instruction's step
+        to its first (`product.Descending`): an instruction's depth (`product.STEP_BYTES` of its operands'
+        widest) a product, as many instructions as one product's: mma.sync's and tcgen05's, which commit no
+        group a product, and a warpgroup MMA's, a group a step (Pallas commits each product's instructions,
+        `plgpu.wgmma`, ascending over its depth), each counted as the walk's waits read them (`committed`):
+        one accumulator's instructions run in their issue order, so its sum is the steps' last first however
+        they are grouped. The MXU's reads its tiles last first in one product (`MxuIssuer.descended`)."""
+        depth = lhs.shape[1]
+        step = product.STEP_BYTES // max(jnp.dtype(lhs.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize)
+        for start in range(depth - step, -1, -step):
+            acc = self.products(acc, _depths(lhs, start, step, left=True),
+                                _depths(rhs, start, step, left=False), support=support)
         return acc
 
-    def apart(self, shape: tuple[int, int], left: tuple, right: tuple, interpret: bool, *,
+    def _terms(self, left, right, terms, acc: Accumulator, support: Support | None = None, *,
+               descending: bool = False) -> Accumulator:
+        for i, j in terms:
+            issue = self.descended if descending else self.products
+            acc = issue(acc, left[i], right[j], support=support)
+        return acc
+
+    def apart(self, shape: tuple[int, int], parts: tuple[int, int],
+              issue: Callable[[Sequence[tuple[int, int]], Accumulator], Accumulator], *,
               grouped: bool = False) -> jax.Array:
-        """The products of `left`'s and `right`'s parts (`issued`'s), each into its own fresh fp32 accumulator
-        of `shape` (`summed`), added left to right in `product.terms`' order, so the smallest meet first: a
-        tensor core's accumulation truncates (mma.sync's), so a part accumulated onto a larger one loses its
-        last bit where a sum rounds it. `grouped`, the products of one order (`product.orders`: terms of one
-        magnitude) share an accumulator, three for three parts' six: a term accumulated onto its own order's
-        loses its last bit at that order, far below the result's own fp32 rounding, where six fresh sums held
-        an fp32 output's registers past its cap (row 15347)."""
-        groups = (product.orders(len(left), len(right)) if grouped
-                  else tuple((term,) for term in product.terms(len(left), len(right))))
-        sums = (self.summed(shape, functools.partial(self._terms, left, right, terms)) for terms in groups)
-        return functools.reduce(jnp.add, sums)
+        """A contraction of operands of `parts` (its left's and its right's) term by term (`product.terms`),
+        each term's products, `issue(terms, acc)` (`issued`'s, of one product or of a sum's), into its own
+        fresh fp32 accumulator of `shape` (`summed`), added left to right in `product.terms`' order, so the
+        smallest meet first: a tensor core's accumulation truncates (mma.sync's), so a part accumulated onto a
+        larger one loses its last bit where a sum rounds it. `grouped`, the products of one order
+        (`product.orders`: terms of one magnitude) share an accumulator, three for three parts' six: a term
+        accumulated onto its own order's loses its last bit at that order, far below the result's own fp32
+        rounding, where six fresh sums held an fp32 output's registers past its cap (row 15347)."""
+        groups = product.orders(*parts) if grouped else tuple((term,) for term in product.terms(*parts))
+        return functools.reduce(jnp.add, (self.summed(shape, functools.partial(issue, terms))
+                                          for terms in groups))
 
     @abc.abstractmethod
     def register_products(self, acc: Accumulator, parts, rhs) -> Accumulator:
@@ -1049,9 +1113,10 @@ class Issuer[Accumulator](abc.ABC):
         """A row vector read from `ref` (`[rows]`) in a row's layout, or `layout` where given."""
         return plgpu.load(ref, layout=self.row if layout is None else layout, optimized=False)
 
-    def columns_of(self, ref) -> jax.Array:
-        """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys')."""
-        return plgpu.load(ref, layout=self.column, optimized=False)
+    def columns_of(self, ref, layout=None) -> jax.Array:
+        """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys'), or `layout`
+        where given."""
+        return plgpu.load(ref, layout=self.column if layout is None else layout, optimized=False)
 
     def tile_of(self, ref, layout=None) -> jax.Array:
         """A tile read from `ref` (`[rows, columns]`) in the accumulator's layout, or `layout` where given."""

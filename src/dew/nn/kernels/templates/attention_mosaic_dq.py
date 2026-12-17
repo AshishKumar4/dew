@@ -44,7 +44,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walk_held,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
-    PART,
     _Backward,
     _query_program,
     _query_tile_loaded,
@@ -203,10 +202,10 @@ def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, params_of, tile, i
     scores, cotangents = family.awaited(slots)
     pulled = family.turn_of(placed.COTANGENTS, slots.turn, narrowed=True)
     residual, mass, grads, weighed, keyed_mass, keyed_shift = rows
-    for first in range(0, tiles.block_k, PART):
-        s = family.read(scores, first=first, columns=PART, layout=mosaic_sm100.TMEM)
-        dp = family.read(cotangents, first=first, columns=PART, layout=mosaic_sm100.TMEM)
-        coords = coords_of(k_first + first, shape=(tiles.block_q, PART))
+    for first in range(0, tiles.block_k, placed.PART):
+        s = family.read(scores, first=first, columns=placed.PART, layout=mosaic_sm100.TMEM)
+        dp = family.read(cotangents, first=first, columns=placed.PART, layout=mosaic_sm100.TMEM)
+        coords = coords_of(k_first + first, shape=(tiles.block_q, placed.PART))
         params = params_of(s, k_first=k_first + first)
         exponentials, _, scored, slopes, seen = _scores(walk, coords, params, s, dp, peak, prior, anchor,
                                                         delta, chosen, masked=True)

@@ -96,17 +96,21 @@ class Warming(Features):
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
-def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation():
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation(tmp_path,
+                                                                                                    saved):
     """A run whose validation programs cannot compile beside its training (its kernels tuned, as a GPU's
-    autotuned launches are; several processes or a profiler alike) and that saves no checkpoint before its
-    first evaluation holds no step for them: its first result is followed by no validation compile in the
-    step's place, no warming reported, and its first scheduled evaluation compiles and scores as any does; one
-    that saves first warms them once that checkpoint is persisted (`Trainer._warmed`). An 8 x B300 run's step
-    1 waited on a live validation pass right after its first, which ran out of the memory NCCL's and the
-    collectives' buffers had left outside XLA's pool."""
+    autotuned launches are; several processes or a profiler alike) holds no step for them, whether or not it
+    saves a checkpoint before its first evaluation: its first result is followed by no validation compile in
+    the step's place, no warming reported, and its first scheduled evaluation compiles and scores as any does
+    (`Trainer._warmed`). An 8 x B300 run's step 1 waited on a live validation pass right after its first,
+    which ran out of the memory NCCL's and the collectives' buffers had left outside XLA's pool; one that
+    saved first waited a warm out once that checkpoint was persisted (row 17286)."""
     tracker = RecordingTracker()
-    trainer = make_trainer(tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=True))
-    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3)
+    trainer = make_trainer(tmp_path if saved else None, tracker=tracker,
+                           advanced=dataclasses.replace(LOOSE, tune_kernels=True))
+    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3,
+                checkpoint_every=1 if saved else None)
     names = {name for _, scalars in tracker.scalars for name in scalars}
     assert not {name for name in names if name.startswith("warm/") or name == "startup/warm_seconds"}, names
     assert any(name.startswith("val/") for name in names), sorted(names)
@@ -203,6 +207,29 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     strict = make_trainer(objective=FailingOnce(), advanced=raising)
     with pytest.raises(RuntimeError):
         strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+
+
+class Halted(BaseException):
+    """A fatal stop of the run's own (as an interrupt is): no evaluation trains past it."""
+
+
+def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt():
+    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation read
+    fails recoverably and is then halted as its read closes (an interrupt at the close): the halt ends the
+    run, the read's failure noted on it, never a note on the recoverable failure the run trains past
+    (`_close_source`, row 17339)."""
+    class Halting:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("a validation batch this run cannot read")
+
+        def close(self) -> None:
+            raise Halted
+
+    with pytest.raises(Halted):
+        make_trainer().fit(dataset(val=Halting), steps=2, log_every=1, eval_every=1)
 
 
 class FailingWarm(Regression):

@@ -31,13 +31,14 @@ from dew.nn.kernels.templates import (
     after_walk,
     block_reads,
     bodies,
+    compiling,
     emission,
     exponentials,
     handoffs,
     inline_forms,
     outputs,
     product,
-    report,
+    refusals,
     resources,
     sass,
     swizzling,
@@ -78,19 +79,23 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
            model_flops: int | None = None, prefetched: Callable | None = None, roles: bool = False,
-           model: resources.RegisterModel | None = None, emulated: exponentials.Emulation | None = None
-           ) -> Callable:
+           model: resources.RegisterModel | None = None, emulated: exponentials.Emulation | None = None,
+           settled: tuple[int, ...] = ()) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
     (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated` splits
-    its body's exponentials over the special-function units and lanes (`exponentials.Emulation`)."""
+    its body's exponentials over the special-function units and lanes (`exponentials.Emulation`).
+    `settled`, the places among its call's operands of those it reads ahead of its wait
+    (`compiling.settled_declared`)."""
+    from dew.nn.kernels.templates import launch_names
+
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
     if not interpret:
         _cache.keep_lowerings()
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
-    took = report.named(name, model=model, carried=report.launch_tracing())
+    took = launch_names.named(name, model=model, carried=refusals.launch_tracing())
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
@@ -99,7 +104,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
-                   out_type=out_type, took=took)
+                   out_type=out_type, took=took, settled=settled)
 
 
 def model_declared(model_flops: int | None) -> dict[str, str]:
@@ -109,12 +114,16 @@ def model_declared(model_flops: int | None) -> dict[str, str]:
 
 
 def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | None = None, *,
-            moves: bool = True, out_type=None, took: str | None = None) -> Callable:
+            moves: bool = True, out_type=None, took: str | None = None,
+            settled: tuple[int, ...] = ()) -> Callable:
     """Keep the call's metadata and role budget with its launch. In-place updates of two
     equal zero refs need a single stacked buffer so XLA cannot alias the outputs (row 3180). The roles its
     schedule moves registers for (`bodies.MOVED`) are its kernel's, by its traced name `took`
-    (`sass.moved_roles`)."""
-    declared = model_declared(model_flops)
+    (`sass.moved_roles`). The operands it reads ahead of its wait are declared on its call
+    (`compiling.settled_declared`)."""
+    from dew.nn.kernels.templates import launch_names
+
+    declared = {**model_declared(model_flops), **compiling.settled_declared(settled)}
 
     def launch(*operands):
         kinds = [(a.shape, a.dtype) for a in map(jax.typeof, operands)
@@ -123,7 +132,7 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
             raise ValueError(f"{kernel} adds into two refs of one shape and dtype ({kinds}): XLA may take "
                              "their zeros for one value and pass one buffer for both (row 3180); stack them "
                              "into one ref (`stacked.zeros`)")
-        stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
+        stated = {**declared, **launch_names.launch_declared(), **outputs.declared(out_type, operands)}
         metadata = set_xla_metadata(**stated) if stated else contextlib.nullcontext()
         moved: dict[int, set[str]] = {}
         with (metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves),
@@ -1043,13 +1052,13 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: handoffs.Joined = (), roles: bool = False,
-               emulated: exponentials.Emulation | None = None) -> Callable:
+               emulated: exponentials.Emulation | None = None, settled: tuple[int, ...] = ()) -> Callable:
         """Launch a program over `grid` with the family's roles and any joined roles.
         Resident programs share the register file, scratch and accumulator storage. The
         entry issues prefetched views before its launch wait. The first `scalars` inputs
         are tables, staged in scalar memory on TPU. Report emitted work separately from
         `model_flops`, the work attributable to the model. `emulated`, the split of the body's
-        exponentials (`kernel`'s)."""
+        exponentials, and `settled`, the operands it reads ahead of its wait (`kernel`'s)."""
         del scalars  # GPU programs read tables directly from global memory.
         groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
                                             programs=resident, tmem=tmem)
@@ -1065,7 +1074,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, family=self.name,
                       warpgroups=groups, interpret=interpret, compiled=compiled, name=name, cluster=cluster,
                       cost=cost, model_flops=model_flops, prefetched=prefetched, model=model, roles=roles,
-                      emulated=emulated)
+                      emulated=emulated, settled=settled)
 
     def _launch_roles(self, consumers: int, cluster: int, joined: handoffs.Joined, **budget
                       ) -> tuple[int | None, dict]:

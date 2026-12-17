@@ -65,7 +65,8 @@ class MosaicTgmm(_Mosaic):
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
-            parts=self._parts(ba, config, family), formed=self._formed(ba))
+            parts=self._parts(ba, config, family), formed=self._formed(ba),
+            ranges=ba.arguments['hooks'].ranges)
 
     def _plain(self, ba) -> bool:
         # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,

@@ -3,6 +3,21 @@
 # it. tools/lint_slop.py owns its own roots (`--print-roots`).
 ruff_inputs="src/dew src/_dew_torch tests tools/lint_slop.py tools/lint_scopes.py tools/lint_assertions.py tools/lint_layers.py tools/changelog_released.py examples recipes"
 
+# Every test file collected by interpreter $1 (tools/check_gates' collect gates). A module-level recording is
+# read at collection: the pins the environment's store lacks are fetched first (its key reads no pin,
+# tools/armada/install.sh), and rust/'s extension the package imports is put in place first, as CI's tasks
+# put it (tools/build_rust.sh: a key kept on this machine, restored or built before, is copied in, and one
+# missing is built): an environment holds neither. A failure shows its first errors and its summary.
+collected() {
+    (
+        log=$(mktemp)
+        trap 'rm -f "$log"' EXIT
+        "$1" tools/fetched_fixtures.py fetch --absent && sh tools/build_rust.sh &&
+            JAX_PLATFORMS=cpu "$1" -m pytest --co -qq tests > "$log" 2>&1 ||
+            { head -40 "$log"; tail -5 "$log"; exit 1; }
+    )
+}
+
 # The roots pyright reads (tools/check_gates); check.sh --changed binds it to the changed Python files under them.
 pyright_inputs="src/dew src/_dew_torch"
 
