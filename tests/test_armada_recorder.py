@@ -485,3 +485,20 @@ def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_p
     assert watched.changed(before, after) == {"tests/data.txt", "tests/ro_view/data.txt",
                                               f"tests/fixtures/fetched/{'b' * 64}.npz",
                                               f"tests/fixtures/fetched/{'c' * 64}.npz"}
+
+
+def test_a_native_extension_a_run_loads_keys_its_file_by_what_it_is_built_from(ci, tmp_path, monkeypatch,
+                                                                                 cache_worker):
+    """The import system's load of rust/'s extension from src/ (its `import` audit event, the one that names
+    the file: the dynamic loader opens it, no Python open does) is its file's input, keyed by what the
+    extension is built from (digests.py's `native_build`): a change to rust/ reruns the file that loaded it,
+    and no other."""
+    (tmp_path / "rust/src").mkdir(parents=True)
+    (tmp_path / "rust/src/lib.rs").write_text("pub fn a() {}\n")
+    loads = ("import os, sys\n\n\ndef test_native():\n"
+             "    sys.audit('import', '_rime', os.path.abspath('src/_rime.abi3.so'), None, None, None)\n")
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker,
+                           {"test_b.py": PASSING["test_b.py"], "test_native.py": loads}, {})
+    assert reused() == [True, True]
+    (tmp_path / "rust/src/lib.rs").write_text("pub fn b() {}\n")
+    assert reused() == [True, False]

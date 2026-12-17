@@ -1489,15 +1489,20 @@ def test_the_fused_router_holds_every_order():
 def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(point):
     """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it.
     A where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite
-    (row 14098)."""
+    (row 14098). Cotangents at float32's end are the accurate forms' guarantee (its pivoted form), the
+    default's PyTorch's backward (row 16500)."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
     logits, cotangent = EXTREME_COTANGENTS[point]
     (direction,) = normal_draw(14087, (1, len(logits)))
     args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
             f"a softmax's pullback, {point}")
     # Every function a module's, so each order's programs compile once across the points and both calls.
     softmax = categorical_probabilities()
-    assert_contract(softmax, *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
-    assert_contract(softmax, *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
+    with run_precision(Numerics(forms="accurate")):
+        assert_contract(softmax, *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
+        assert_contract(softmax, *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
 
 
 def _plain_softmax(x):
@@ -1629,13 +1634,18 @@ def test_a_window_product_holds_every_order():
 
 
 def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one():
-    """`categorical_probabilities`: `1 - 1.03e-9` rounded to one gave the tied class zero, the pivot twice
-    its share; differences to the pivot less the mean's, the pivot of one never rounded into the mean."""
+    """`categorical_probabilities` under the accurate forms (its pivoted pullback; the default's is PyTorch's,
+    row 16500): `1 - 1.03e-9` rounded to one gave the tied class zero, the pivot twice its share;
+    differences to the pivot less the mean's, the pivot of one never rounded into the mean."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
     logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
     probability = np.asarray(categorical_probabilities()(logits), np.float64)
     share = np.float32(probability[1] * probability[2] / probability.sum())
-    _, pullback = jax.vjp(categorical_probabilities(), logits)
-    (pulled,) = pullback(jnp.asarray([1.0, 1.0, 0.0], jnp.float32))
+    with run_precision(Numerics(forms="accurate")):
+        _, pullback = jax.vjp(categorical_probabilities(), logits)
+        (pulled,) = pullback(jnp.asarray([1.0, 1.0, 0.0], jnp.float32))
     _, tangent = jax.jvp(categorical_probabilities(), (logits,), (jnp.asarray([0.0, 0.0, 1.0], jnp.float32),))
     assert np.asarray(pulled)[1] == share
     assert np.asarray(tangent)[1] == -share

@@ -12,7 +12,7 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, generations, lowers, runs
+from generation_support import COMPILES_ON_CPU, INTERPRETS, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import Mesh
 from kernel_compile import lowered_for
@@ -326,17 +326,41 @@ ROW_SUMMED = hooks.StatedEpilogue(silu_summed, (), out_forms=ROW_PARTIALS)
 """`silu_summed` stating its second output's form (`hooks.Formed`)."""
 
 
+def silu_alone(acc):
+    """A product's SiLU, its one output summed over its rows' blocks (`ROW_SUMS`): an indexer's form."""
+    return jax.nn.silu(acc)
+
+
+ROW_SUMS = hooks.StatedEpilogue(silu_alone, (), out_forms=(quantized.Form(64, transposed=True, summed=True),))
+"""`silu_alone` stating its one output's form, a call's capability probe of one output dtype reads
+(`gemm.epilogue_capable`)."""
+
+
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
-def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel):
+@pytest.mark.parametrize("block", [64, 24])
+def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel, block):
+    """`a_dense_products_row_sums_hold_check_1`, interpreted, and natively on a GPU (`test_gpu_gemm`)."""
+    a_dense_products_row_sums_hold_check_1(kernel, block)
+    staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
+    quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=True)
+    with pytest.raises(ValueError):
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False)
+
+
+def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
     """A dense product whose epilogue's second output is stored summed (`quantized.Form.summed`): each
-    64-column block's row sums of the epilogue's own values, `[width // 64, rows]` fp32, which a sum over the
-    blocks past the launch makes each row's sum over its columns, so no `[rows, width]` value is stored for
-    a row reduction after a product (the algebra pass's); an sm90's launch interpreted, and XLA's program,
-    on par with the product summed whole (check 1) against float64, its rows whole 128-row shares (a
-    transposed chunk of one stored column runs a share past the rows' end into its next column,
-    `stores.into_next_column`). A grouped call's refused: a transposed store takes a share's whole rows."""
-    rows, depth, width = 256, 128, 256
+    `block`-column block's row sums of the epilogue's own values, `[width // block, rows]` fp32, each block's
+    as the product's own blocks sum them, so no `[rows, width]` value is stored for a row reduction after a
+    product (the algebra pass's); a `target`'s launch, and XLA's program, on par with the product's
+    blocks summed whole (check 1) against float64, its rows whole 128-row shares (a transposed chunk of one
+    stored column runs a share past the rows' end into its next column, `stores.into_next_column`); a block
+    no power of two its own columns (24: an indexer's 24 heads' sums, which a block's column shift grouped
+    in 16s, dropping its trailing columns). A grouped call whose groups start mid-tile refused: a
+    transposed store takes a share's whole rows
+    (`test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks`)."""
+    rows, depth, width = 256, 128, 192
+    forms = (None, quantized.Form(block, transposed=True, summed=True))
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -344,15 +368,16 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
                 jnp.asarray(rng.normal(size=(depth, width)) / np.sqrt(depth), jnp.bfloat16))
 
     def summed(x, w):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
-            product, partials = gemm.gemm(x, w, None, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
+        epilogue = Hook(hooks.StatedEpilogue(silu_summed, (), out_forms=forms))
+        with generation.assumed(target), generation.chosen(grouped_matmul=kernel):
+            product, partials = gemm.gemm(x, w, None, epilogue=epilogue, out_dtype=jnp.bfloat16,
                                           out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
-        assert partials.shape == (width // 64, rows), partials.shape
-        return product, partials.sum(axis=0)
+        assert partials.shape == (width // block, rows), partials.shape
+        return product, partials
 
     def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):
         acc = jnp.dot(x.astype(wide), w.astype(wide))
-        return acc.astype(out), jax.nn.silu(acc).sum(axis=-1)
+        return acc.astype(out), jax.nn.silu(acc).reshape(rows, width // block, block).sum(axis=-1).T
 
     with tuning.seen() as launched:
         jax.eval_shape(summed, *draw(0))
@@ -360,10 +385,216 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
     assert bool(templated) == (kernel == "mosaic"), launched
     assert_as_exact(jax.jit(summed), jax.jit(whole), draw, f"row partials on {kernel}", seeds=SEEDS,
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
-    staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
-    quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, dense=True)
-    with pytest.raises(ValueError):
-        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, dense=False)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("generation_name", ["sm90", "sm80"])
+def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generation_name):
+    """Row 17199: a grouped product of three 128-row groups (`np` sizes, known as it traces: a vmapped batch's
+    groups of its sequence's length), each its own matrix, its epilogue's second output stored summed
+    (`ROW_SUMMED`): its groups whole tiles (`row_tiles.whole_tiles`), each tile's shares store their whole
+    rows as a dense call's do, so the launch takes its forms (`quantized.forms_refusal`'s `whole`); an sm90's
+    launch, and an sm80's staging its outputs in chunks copied through its registers (`stores.Registers`),
+    interpreted on par with each group's product summed whole (check 1) against float64."""
+    rows, depth, width, groups = 384, 128, 256, 3
+    sizes = np.full((groups,), rows // groups, np.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(groups, depth, width)) / np.sqrt(depth), jnp.bfloat16))
+
+    def summed(x, w):
+        with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
+            product, partials = gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
+                                          out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
+        assert partials.shape == (width // 64, rows), partials.shape
+        return product, partials.sum(axis=0)
+
+    def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):
+        acc = jnp.einsum("gtd,gdw->gtw", x.reshape(groups, -1, depth).astype(wide), w.astype(wide))
+        acc = acc.reshape(rows, width)
+        return acc.astype(out), jax.nn.silu(acc).sum(axis=-1)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(summed, *draw(0))
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launched), launched
+    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, "row partials of whole-tile groups", seeds=SEEDS,
+                    truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
+    # Its capability read at the call's sizes (`gemm.epilogue_capable`'s `group_sizes`): groups starting
+    # mid-tile decline.
+    with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
+        capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
+                                         group_sizes=np.asarray(held, np.int32))
+                   for held in (sizes, (100, 156, 128))]
+    assert capable == [True, False], capable
+
+
+def _indexer_row_sums(sizes: np.ndarray) -> tuple:
+    """An indexer's shape: `len(sizes)` batches' windows of 128-deep keys by 512 query columns, the batches
+    the call's groups at `sizes` (`np`, stated), its epilogue's one output its rows' 64-column partial sums
+    stored transposed (`ROW_SUMS`): the call, the template's launch named within its trace, wherever a
+    compile traces it, and its abstract operands."""
+    rows, depth, width = int(sizes.sum()), 128, 512
+
+    def summed(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMS), out_dtype=jnp.float32)
+
+    return summed, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((len(sizes), depth, width), jnp.bfloat16))
+
+
+@COMPILES_ON_CPU
+@lowers("sm80")
+def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_registers():
+    """Row 17199 follow-up: an indexer's shape on an A100, two batches' 1024 windows of 128-deep keys by 512
+    query columns (`np` sizes of whole tiles), its epilogue's one output its rows' 64-column partial sums
+    stored transposed (`ROW_SUMS`): mma.sync's launch takes the form, its output staged in chunks
+    (`quantized.formed`, whole slices of its accumulator: `Issuer.sliced_columns`) each written in its form
+    and copied out through its registers (`stores.Registers`), where it staged each tile whole and the call
+    fell to XLA's f32 product of every column; its kernel compiles within the A100's resources, its sizes
+    stated to the compiled program as to the call (a pinned launch's abstract operands state none)."""
+    import kernel_compile as kc
+    from fla_gdn_support import KernelCase
+
+    sizes = np.full((2,), 1024, np.int32)
+    summed, shapes = _indexer_row_sums(sizes)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launched:
+            jax.eval_shape(summed, *shapes)
+        capable = gemm.epilogue_capable(*shapes, out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
+                                        group_sizes=sizes)
+    [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    tile = launch.config
+    assert capable and isinstance(tile, tiling.Tiles) and tile.staging is not None, (capable, tile)
+    case = KernelCase("indexer-shaped row sums", lambda: (summed, shapes))
+    found = kc.compile_mosaic_kernels([case], "sm80")
+    assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
+    assert not (failed := kc.mosaic_failures(found)), failed
+
+
+def _three_heads_agreements(acc):
+    """An indexer's agreements of a tile: each relu at the heads' scale (`sparse_selection`'s)."""
+    return (jnp.maximum(acc, 0) * 128 ** -0.5,)
+
+
+def _indexer_scores(block):
+    """A B200's indexer scores of `block` query heads (`np` sizes of whole tiles: two batches' 1024 windows
+    of 128-deep keys by 64 queries' heads), each row's relus summed over its query's adjacent heads, stored
+    transposed, its launch Mosaic's."""
+    sizes = np.full((2,), 1024, np.int32)
+    epilogue = Hook(hooks.StatedEpilogue(_three_heads_agreements, (), out_forms=(
+        quantized.Form(block, transposed=True, summed=True),)))
+
+    def scores(keys, queries):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(keys, queries, sizes, epilogue=epilogue, out_dtype=jnp.float32,
+                             out_dtypes=(jnp.float32,))
+
+    return scores, (jax.ShapeDtypeStruct((2048, 128), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((2, 128, 64 * block), jnp.bfloat16))
+
+
+def _dense_row_sums(block):
+    """A dense product of 256 rows by 192 columns beside its SiLU's sums over each row's `block` columns
+    (`test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1`'s), its launch Mosaic's."""
+    epilogue = Hook(hooks.StatedEpilogue(silu_summed, (), out_forms=(
+        None, quantized.Form(block, transposed=True, summed=True))))
+
+    def summed(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, None, epilogue=epilogue, out_dtype=jnp.bfloat16,
+                             out_dtypes=(jnp.bfloat16, jnp.float32))
+
+    return summed, (jax.ShapeDtypeStruct((256, 128), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((128, 192), jnp.bfloat16))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("target", "call", "block"), [
+    pytest.param("sm100", _indexer_scores, 3, marks=lowers("sm100"), id="b200 three heads"),
+    pytest.param("sm90", _dense_row_sums, 24, marks=lowers("sm90"), id="h100 24 columns"),
+    pytest.param("sm100", _dense_row_sums, 24, marks=lowers("sm100"), id="b200 24 columns")])
+def test_a_launch_storing_its_rows_block_sums_compiles_within_the_resources_it_plans(target, call, block):
+    """Row 17199 review: a launch storing its rows' sums over blocks splitting its accumulator's fragments
+    (`quantized.Form(block, summed)`): a B200's indexer scores of three heads, whose sums mma.sync's launch
+    takes (tcgen05's 64-column read-out holds no whole group of three), and a product's SiLU summed over 24
+    columns, a block no power of two. Each block reduces over the slices of the accumulator its columns
+    touch, its boundary fragments with it, a block at a time, each stored as it comes (`quantized.BlockRows`,
+    `block_spans`). Its kernel, as a call's certification settles it, compiles within the registers its
+    model plans (the masked slices among them, `quantized.written_registers`) and the shared memory it
+    plans (the reduction scratch Mosaic GPU reserves for those sums, `stores.Output.reduces`: it asked 2048
+    bytes past its plan, past the budget at a deeper ring), and spills nothing, where a mask over the whole
+    chunk a block spilled 5 KB a thread at every tile tried."""
+    import kernel_compile as kc
+    from fla_gdn_support import KernelCase
+
+    function, shapes = call(block)
+    found = kc.compile_mosaic_kernels([KernelCase(f"{block}-column block sums", lambda: (function, shapes))],
+                                      target)
+    assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
+    assert not (failed := kc.mosaic_failures(found, traced_models=True)), failed
+
+
+def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_sizes():
+    """Row 17199 review: the indexer-shaped call's launch as the tuner records, keys, stores and times it
+    (`tuning.seen`, `tuning_run`) states its groups' sizes by their values, as the call does (`tuning.shapes`:
+    a host constant as itself; its key's `tuning.Stated`): the tile it took storing whole-tile groups' forms
+    is legal on its record's replay (`tuning_run._legal`), the operands the tuner times it on are drawn for
+    its traced operands alone, its sizes as stated (`KernelOp.drawn`), and its launch at that tile runs on
+    them, its stored launch rebuilds those sizes and its key, and its key tells it from a call of other
+    sizes, where a record of their shape alone took no such tile, keyed both alike, and drew sizes into a
+    side operand's place."""
+    import json
+
+    from dew.nn.kernels import pick_store, tuning_run
+
+    def observed(sizes):
+        summed, shapes = _indexer_row_sums(sizes)
+        with tuning.seen() as seen:
+            jax.eval_shape(summed, *shapes)
+        [call] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        return call
+
+    sizes = np.full((2,), 1024, np.int32)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        call, other = observed(sizes), observed(np.asarray([1536, 512], np.int32))
+        assert isinstance(call.config, tiling.Tiles) and call.config.staging is not None, call.config
+        assert tuning_run._legal(call, call.config), call.config
+        arrays, fill = tuning_run.materialized(call.op, call.arguments)
+        args, kwargs = fill(arrays)
+        assert len(arrays) == len(tuning.stand_ins(call.arguments)), arrays
+        np.testing.assert_array_equal(call.op.bind(*args, **kwargs).arguments["sizes"], sizes)
+        with tuning.pinned({type(call.op): call.config}), tuning.seen() as replayed:
+            jax.eval_shape(lambda: call.op(*args, **kwargs))
+        assert [each.config for each in replayed] == [call.config], replayed
+    stored = pick_store._launch(json.loads(json.dumps(pick_store._launch_json(call.keyed))))
+    [held] = [value for value in stored.arguments.values() if isinstance(value, np.ndarray)]
+    np.testing.assert_array_equal(held, sizes)
+    assert stored.autotuning_cache_key == call.keyed.autotuning_cache_key
+    assert call.keyed.autotuning_cache_key != other.keyed.autotuning_cache_key
+
+
+@pytest.mark.parametrize("name", ["sm90", "sm100"])
+def test_a_96_deep_product_runs_its_last_step_partial_rather_than_copy_its_operands_padded(name):
+    """Row 17199: an indexer's keys times its queries, 96 deep in bf16 (8192 keys, 32768 query columns), on
+    an H100 and a B200: its tile's step one swizzled tile (64, `mosaic_gpu.partial_step`), its last step run
+    partial over the depth (TMA's bounded loads, `_partial_axes`), priced below a 128-deep step's tile beside
+    the copies padding both operands to 128 (`_padded_seconds`), so its launch pads neither operand."""
+    rows, depth, width = 8192, 96, 32768
+
+    def product(keys, queries):
+        return gemm.gemm(keys, queries, None, out_dtype=jnp.float32)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+    with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        traced = jax.make_jaxpr(product)(*shapes)
+    [tile] = [each.config for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert isinstance(tile, tiling.Tiles) and tile.block_k == 64, tile
+    padded = [str(eq) for eq in programs.equations(traced.jaxpr) if eq.primitive.name == "pad"]
+    assert not padded, padded
 
 
 DECODE_CELLS = [("sm80", False, 256, 384), ("sm80", True, 2048, 1024), ("sm90", False, 2048, 1024),

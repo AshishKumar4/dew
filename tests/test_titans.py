@@ -201,10 +201,11 @@ def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
     assert scans == [True], scans
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
-    """TTT-Linear over four fp32 tokens in one mini-batch: (1) cancelling steps `(2^24, 0, 1, -2^24)` and
-    `(2^24, 1, 0, -2^24)` keep `1`, and (2) four steps of `-0.98` into an entering bias of `2^25` leave
-    `2^25 - 4`."""
+    """TTT-Linear over four fp32 tokens in one mini-batch under the accurate forms (its prefix double-float's,
+    `recurrence_inner._prefix_added`): (1) cancelling steps `(2^24, 0, 1, -2^24)` and `(2^24, 1, 0, -2^24)`
+    keep `1`, and (2) four steps of `-0.98` into an entering bias of `2^25` leave `2^25 - 4`."""
     q = jnp.zeros((1, 4, 1, 2), jnp.float32)
     k = jnp.zeros_like(q)
     affine = (jnp.ones((1, 2), jnp.float32), jnp.zeros((1, 2), jnp.float32))

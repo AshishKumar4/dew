@@ -133,6 +133,20 @@ def counted_passes(batch: Mapping[str, object]) -> dict[str, jax.Array]:
     return {} if counted is None else {"loop_passes": counted}
 
 
+TRAINING_FLOPS = "__dew_training_flops"
+"""The field a training batch holds its rows' model work in, as the trainer counts it
+(`dew.training.model_flops.prepare_counts`): one count a row, or one at each pass count a looped model draws
+(`[rows, cap]`)."""
+
+TOKENS = "__dew_real_tokens"
+"""The field a training batch holds its rows' real tokens in, each a two-word count (`dew.state.TokenCount`,
+`[rows, 2]`), as the trainer counts them (`dew.training.model_flops.prepare_counts`)."""
+
+ROW_COUNTS = frozenset({TRAINING_FLOPS, TOKENS})
+"""The fields a training batch holds counts of its rows in, whose dimensions past the rows are no
+sequence: a batch's placement splits only their rows (`dew.distributed.batches.batch_shardings`)."""
+
+
 EXAMPLES_CONSUMED = "examples_consumed"
 """A training batch's column of the source examples each row is the last of, int32, in a run bounded in
 examples (`dew.data.pipeline.CONSUMED`): the batch's sum over its real rows is the examples its dispatch

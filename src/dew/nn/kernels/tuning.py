@@ -26,6 +26,7 @@ import contextvars
 import dataclasses
 import enum
 import functools
+import hashlib
 import importlib
 import inspect
 import json
@@ -89,8 +90,9 @@ class Timings(dict):
         return Timings({config: self[config]})
 
 
-type Rebuilt = Hashable | list | dict
-"""What `decoded` rebuilds: an op's field, a launch's argument or a config."""
+type Rebuilt = Hashable | list | dict | np.ndarray
+"""What `decoded` rebuilds: an op's field, a launch's argument (a host constant's array among them) or a
+config."""
 
 
 class Unpinnable(ValueError):
@@ -206,6 +208,18 @@ def _enum_member(stored: dict) -> enum.Enum:
     return member
 
 
+def _host_array(stored: dict) -> np.ndarray:
+    """The host constant a `host` kind writes (`traced_operand`'s none: a call's stated group sizes), its
+    values from their hex, read-only; `Unreadable` where they are no hex or fill no array of its shape."""
+    written = _field(_records.text, stored.get("host"), "host")
+    shape = _field(_records.integers, stored.get("shape"), "shape")
+    try:
+        dtype = _dtype(_field(_records.text, stored.get("dtype"), "dtype"))
+        return np.frombuffer(bytes.fromhex(written), dtype).reshape(shape)
+    except ValueError as error:
+        raise Unreadable(f"stored host values fill no {shape} array: {written!r}") from error
+
+
 def _rime_value(stored: dict) -> Rebuilt:
     name = _field(_records.text, stored.get("rime"), "rime")
     cls = _rime_facts.VALUE_TYPES_BY_NAME.get(name)
@@ -277,7 +291,8 @@ def _dtype(name: str) -> np.dtype:
 
 def _key(value: Rebuilt) -> Hashable:
     """A tuple or frozen config can contain a field that no longer hashes."""
-    if isinstance(value, (list, dict)):
+    if isinstance(value, (list, dict, np.ndarray)):
+        # A key holds a host constant as `Stated`, never its array.
         raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}")
     try:
         hash(value)
@@ -336,6 +351,10 @@ def _located(name: str) -> type:
 
 
 _KINDS = (
+    # A host constant by its values (`traced_operand`'s none), which its launch reads as it traces: before a
+    # shape and dtype, whose tags its object carries too.
+    _Kind("host", lambda value: isinstance(value, np.ndarray), lambda value: value.tobytes().hex(),
+          _host_array, beside=lambda value: {"shape": list(value.shape), "dtype": str(value.dtype)}),
     # A shape and dtype before a dtype, whose tag its object carries too.
     _Kind("shape", lambda value: isinstance(value, jax.ShapeDtypeStruct), lambda value: list(value.shape),
          lambda stored: jax.ShapeDtypeStruct(_field(_records.integers, stored.get("shape"), "shape"),
@@ -816,9 +835,18 @@ class KernelOp(tokamax.Op):
             return _PICKS.setdefault((_identity(self), kind), _Picks())
 
     def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:
-        key = super()._get_autotuning_cache_key(ba)
+        # tokamax's key states every array by its shape; a host constant's values its launch reads too.
+        key, given = super()._get_autotuning_cache_key(ba), ba.arguments
+
+        def stated(name: str, spec):
+            held = jax.tree.leaves(given.get(name))
+            if not any(isinstance(leaf, np.ndarray) for leaf in held):
+                return spec
+            return jax.tree.map(lambda leaf, abstract: Stated.of(leaf) if isinstance(leaf, np.ndarray)
+                                else abstract, given[name], spec)
+
         return type(key)({name: rows_bucketed(spec) if name in self.ROWS and spec is not None
-                          else self.identified(name, spec) if name in self.HOOKS else spec
+                          else self.identified(name, spec) if name in self.HOOKS else stated(name, spec)
                           for name, spec in key.items()})
 
     def padded(self, ba: tokamax.BoundArguments, config) -> float | None:
@@ -881,8 +909,7 @@ class KernelOp(tokamax.Op):
         compiled, not interpreted, where the launch takes `interpret`."""
         from dew.nn.kernels.templates import bodies, launch_names
 
-        dynamic, fill = programs.holes((ba.args, ba.kwargs),
-                                       lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
+        dynamic, fill = programs.holes((ba.args, ba.kwargs), traced_operand)
         walk = None if config is None else self.certified_walk(ba, config)
 
         def fn(*arrays):
@@ -902,6 +929,13 @@ class KernelOp(tokamax.Op):
         return bodies.settled_through(fn, dynamic), tuple(
             programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
             for leaf, each in zip(dynamic, typed, strict=True))
+
+    def drawn(self, ba: tokamax.BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:
+        """The arrays the tuner times `ba`'s launch on, `operands` of its traced operands' stand-ins
+        (`stand_ins`: a host constant none, its values as the call states them), and `fill(arrays) ->
+        (args, kwargs)`, its arguments with those arrays in their places."""
+        shapes, fill = programs.holes((ba.args, ba.kwargs), _standing_in, is_leaf=_standing_in)
+        return self.operands(shapes, seed), fill
 
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
         """Arrays at `specs` to time the launch on: normal floats, zero integers."""
@@ -1175,6 +1209,25 @@ class _StaticUse:
 _UNSET = object()
 
 
+def _standing_in(leaf) -> bool:
+    return isinstance(leaf, jax.ShapeDtypeStruct)
+
+
+def stand_ins(ba: tokamax.BoundArguments) -> list[jax.ShapeDtypeStruct]:
+    """`ba`'s traced operands' stand-ins (`ShapeDtypeStruct`s) in its binding's order, each the array
+    `KernelOp.drawn` draws in its place: no host constant's, which stays its value."""
+    leaves = jax.tree.leaves((ba.args, ba.kwargs), is_leaf=_standing_in)
+    return [leaf for leaf in leaves if _standing_in(leaf)]
+
+
+def traced_operand(leaf) -> bool:
+    """Whether a launch's lowering takes `leaf` as one of its traced arrays (`KernelOp.lowering`, a lowering
+    worker's recipe): an array or its abstract value, but no host constant (a NumPy array: a call's stated
+    group sizes), whose values its launch reads as it traces (`row_tiles.whole_tiles`, its tables made on
+    the host) as the call's did."""
+    return hasattr(leaf, "shape") and hasattr(leaf, "dtype") and not isinstance(leaf, np.ndarray)
+
+
 def holdable(value: Hashable | jax.Array) -> bool:
     """Whether caching this static would retain only immutable values and no arrays or tracers."""
     use = _StaticUse()
@@ -1334,10 +1387,28 @@ def _bucket_failures(path: str) -> Iterator[None]:
 
 
 def shapes(value):
-    """`value`'s arrays as their shapes and dtypes, its other parts as they are: NumPy operands (an unpacked
-    delta rule's chunk and span descriptors) as JAX's, a tracer as the value it stands for."""
+    """`value`'s arrays as their shapes and dtypes (a tracer as the value it stands for), its other parts as
+    they are: a host constant (a NumPy array, `traced_operand`'s none: a call's stated group sizes, an
+    unpacked delta rule's chunk and span descriptors) as itself, which its launch reads as it traces, so a
+    record of the call (`Observed`), its key and the operands the tuner times it on state them as the call
+    did."""
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                        if isinstance(leaf, (jax.Array, np.ndarray)) else leaf, value)
+                        if isinstance(leaf, jax.Array) else leaf, value)
+
+
+@dataclasses.dataclass(frozen=True)
+class Stated:
+    """A host constant as a launch's key and identity hold it (`KernelOp._get_autotuning_cache_key`,
+    `refusals._identity`): its shape, its dtype and a digest of its values, which its launch's legality and
+    walks read, so a pick and a kernel are held for the values they were made at."""
+
+    shape: tuple[int, ...]
+    dtype: str
+    digest: str
+
+    @classmethod
+    def of(cls, array: np.ndarray) -> Stated:
+        return cls(tuple(array.shape), str(array.dtype), hashlib.sha256(array.tobytes()).hexdigest()[:16])
 
 
 class Observed(NamedTuple):
