@@ -25,14 +25,14 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::new]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 39:4-39:24
+    Source: 'crates/rime-facts/src/exact.rs', lines 44:4-44:24
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::new]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::new"]
 axiom rime_facts.exact.ExactSum.new : Result rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 51:4-51:33
+    Source: 'crates/rime-facts/src/exact.rs', lines 56:4-56:33
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::add]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::add"]
@@ -40,7 +40,7 @@ axiom rime_facts.exact.ExactSum.add
   : rime_facts.exact.ExactSum → F64 → Result rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 128:4-128:31
+    Source: 'crates/rime-facts/src/exact.rs', lines 133:4-133:31
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::finish"]
