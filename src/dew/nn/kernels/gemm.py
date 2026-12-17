@@ -344,16 +344,16 @@ class _Call:
 
 
 def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: Hook | None = None,
-            stored_as: tuple[str, ...] = ()) -> tuple:
+            stored_as: tuple[str, ...] = (), operand: int = 0) -> tuple:
     """`gemm`'s reverse mode at `call` (its launch's `Realization.pulled`): the cotangents of the operands'
     leaves at `live`, from the outputs' `cotangent`, None for an output no reverse pass reaches. With `hook`
-    (its `Realization.hooked`: the rows' cotangent's consumers), `(fused, rest)`: the hook's results in
-    `stored_as`' dtypes, formed as its input gradient's epilogue (`RowsCotangent`), and the other
-    leaves'; refused (`KernelRefused`) where that product is no plain call's one launch (its rows gathered,
-    scattered or formed by a prologue, a pair or matrices beside, its operand held) or a side spans none of
-    the cotangent's dimensions (`pulled_sides`). A combined product's (`combined.Combined`) weighing and
-    prologue pulled back in its input gradient's epilogue where it takes them
-    (`gemm_route.combined_pulled`)."""
+    (its `Realization.hooked`, at `operand` 0: the rows' cotangent's consumers), `(fused, rest)`: the hook's
+    results in `stored_as`' dtypes, formed as its input gradient's epilogue (`RowsCotangent`), and the other
+    leaves'; refused (`KernelRefused`) at another operand, or where that product is no plain call's one
+    launch (its rows gathered, scattered or formed by a prologue, a pair or matrices beside, its operand
+    held) or a side spans none of the cotangent's dimensions (`pulled_sides`). A combined product's
+    (`combined.Combined`) weighing and prologue pulled back in its input gradient's epilogue where it takes
+    them (`gemm_route.combined_pulled`)."""
     from dew.nn.kernels.gemm_route import combined_pulled
 
     prologue, prologue_axes, epilogue, epilogue_axes = (call.prologue, call.prologue_axes, call.epilogue,
@@ -391,9 +391,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     # through), wide otherwise, each product rounding once.
     d_products, works = _worked(d_accs, narrow, compute)
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
-    d_lhs, d_prologue, operand, d_weights, weighed = None, (), None, None, None
+    d_lhs, d_prologue, emitted, d_weights, weighed = None, (), None, None, None
     consumers = None if hook is None else _rows_consumers(hook, stored_as, tokens, (
-        len(matrices) > 1 or d_products[0] is None or None, prologue, gather, scatter, applied))
+        operand or len(matrices) > 1 or d_products[0] is None or None, prologue, gather, scatter, applied))
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
@@ -418,7 +418,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
                                                       read_options))
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
         else:
-            d_lhs, d_prologue, operand = _input_cotangents(
+            d_lhs, d_prologue, emitted = _input_cotangents(
                 pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied,
                 consumers=consumers)
@@ -426,7 +426,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
-    formed = applied if call.keep_applied else operand
+    formed = applied if call.keep_applied else emitted
     multiplied = ((formed, None, (), ()) if formed is not None
                   else (tokens, prologue, prologue_arrays, prologue_axes))
     # A combined product's rows each weighed, by its input gradient's epilogue where that ran its weighing.
@@ -465,9 +465,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
 def _rows_consumers(hook: Hook, stored_as: tuple, tokens, parts: tuple) -> tuple:
     """`_pulled`'s hook on its rows' cotangent as its input gradient's epilogue: `RowsCotangent`, its sides
     laid by the cotangent's dimensions (`pulled_sides`), its results' dtypes `stored_as`'; refused
-    (`KernelRefused`) where that product is no plain call's one launch (`parts`, any given: a pair, matrices
-    beside or no cotangent, its prologue, tables, scatter or held operand) or a side spans none of the
-    cotangent's dimensions."""
+    (`KernelRefused`) where that product is no plain call's one launch (`parts`, any given: a hook on another
+    operand, a pair, matrices beside or no cotangent, its prologue, tables, scatter or held operand) or a
+    side spans none of the cotangent's dimensions."""
     laid = pulled_sides(hook.sides, tokens.shape)
     if laid is None or hook.fn is None or any(part is not None for part in parts):
         raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
