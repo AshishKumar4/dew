@@ -472,7 +472,7 @@ impl NativeSession {
                 .ok_or_else(|| format!("root {name:?} index {root_idx} out of range"))?;
             let root_func = match s {
                 Sort::Term => FuncId::RimeRoot,
-                Sort::Token => FuncId::RimeTokenRoot,
+                Sort::Affine => FuncId::RimeTokenRoot,
                 Sort::Chunk => FuncId::RimeChunkRoot,
                 _ => {
                     return Err(format!(
@@ -482,7 +482,7 @@ impl NativeSession {
             };
             let val_arg = match s {
                 Sort::Term => TypedArg::Term(rv as u32),
-                Sort::Token => TypedArg::Token(rv as u32),
+                Sort::Affine => TypedArg::Affine(rv as u32),
                 Sort::Chunk => TypedArg::Chunk(rv as u32),
                 _ => unreachable!(),
             };

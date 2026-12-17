@@ -398,7 +398,8 @@ pub struct ExpectedRoot {
 pub enum CheckedOp {
     // Atoms & vectors
     IntLit(i64),
-    FloatLit,
+    /// Verbatim IEEE-754 binary64 bits (`-0.0` distinct from `+0.0`).
+    FloatLit(u64),
     StrLit(u32),
     VecEmpty,
     VecOf,
@@ -1446,7 +1447,7 @@ pub fn validate_checked_term_dag(
                 expect_arity(idx, ch, 0)?;
                 NodeType::Int(v)
             }
-            CheckedOp::FloatLit => {
+            CheckedOp::FloatLit(_) => {
                 expect_arity(idx, ch, 0)?;
                 NodeType::Float
             }
@@ -1962,7 +1963,7 @@ fn validate_token_affine_op(
             expect_arity(idx, ch, 0)?;
             Ok(NodeType::Int(v))
         }
-        CheckedOp::FloatLit => {
+        CheckedOp::FloatLit(_) => {
             expect_arity(idx, ch, 0)?;
             Ok(NodeType::Float)
         }
@@ -2193,7 +2194,7 @@ pub fn validate_checked_structural_dag(dag: &CheckedDag) -> Result<Vec<NodeType>
                 expect_arity(idx, ch, 0)?;
                 NodeType::Int(v)
             }
-            CheckedOp::FloatLit => {
+            CheckedOp::FloatLit(_) => {
                 expect_arity(idx, ch, 0)?;
                 NodeType::Float
             }
@@ -2474,8 +2475,8 @@ fn parse_checked_op(
             str_indptr.push(str_bytes.len());
             return Ok(CheckedOp::StrLit(sid));
         }
-        if trimmed.parse::<f64>().is_ok() {
-            return Ok(CheckedOp::FloatLit);
+        if let Ok(v) = trimmed.parse::<f64>() {
+            return Ok(CheckedOp::FloatLit(v.to_bits()));
         }
     }
     Err(ValidationError::UnknownOrMalformedOp {

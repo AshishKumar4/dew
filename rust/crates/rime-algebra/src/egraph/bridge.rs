@@ -660,7 +660,7 @@ pub fn build_native_token_affine_graph(
             eclass_to_class[si].get(ec as usize).copied().flatten()
         }
         None => lookup_named_root(egraph, FuncId::RimeTokenRoot, "main")
-            .and_then(|ec| eclass_to_class[1].get(ec as usize).copied().flatten()),
+            .and_then(|ec| eclass_to_class[2].get(ec as usize).copied().flatten()),
     };
 
     Ok(NativeExtractBundle {
@@ -872,7 +872,7 @@ pub fn reconstruct_native_checked_dag(
                 .node_refs
                 .get(nid)
                 .ok_or_else(|| format!("missing ExtractNodeRef for node {nid}"))?;
-            let op = nref.ctor.checked_op().ok_or_else(|| {
+            let op = nref.ctor.to_checked_op().ok_or_else(|| {
                 format!(
                     "non-extractable constructor {} in chosen DAG",
                     nref.ctor.sig().name
@@ -898,7 +898,7 @@ pub fn reconstruct_native_checked_dag(
                         self.emit_class(ch_cls)?
                     }
                     Sort::I64 => self.emit_int(raw_val as i64),
-                    Sort::F64 => self.push_node(CheckedOp::FloatLit, &[]),
+                    Sort::F64 => self.push_node(CheckedOp::FloatLit(raw_val), &[]),
                     Sort::Str => self.emit_str(raw_val as u32)?,
                     Sort::I64Vec => {
                         let elems = self
@@ -1694,7 +1694,7 @@ mod tests {
         use crate::egraph::session::{NativeSession, TypedArg};
         use crate::engine::Saturation;
 
-        assert!(CtorId::FormOf.checked_op().is_none());
+        assert!(CtorId::FormOf.to_checked_op().is_none());
 
         let run_native = || -> (NativeSession, u32, u32) {
             let mut s = NativeSession::new();

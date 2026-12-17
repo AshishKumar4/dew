@@ -438,6 +438,20 @@ pub struct MilpStepProblem {
     pub var_upper: Vec<f64>,
 }
 
+/// Verified DAG choices, exact canonical cost/work, and optimality certification returned by
+/// `MilpSession::finish_choices` (decoupled from legacy `ExtractedTermArena` reconstruction).
+#[derive(Debug, Clone)]
+pub struct ResolvedMilpChoices {
+    pub chosen_by_class: BTreeMap<usize, usize>,
+    pub total_cost: MultiLevelCost,
+    pub total_work: Work,
+    pub total_seq_work: Work,
+    pub total_extra: f64,
+    pub solver_within_tol: bool,
+    pub certified_global: bool,
+    pub certified_lower_bounds: Vec<Option<f64>>,
+}
+
 /// Final resolved output from `MilpSession::finish` / `MilpSession::finish_certified` /
 /// `MilpSession::finish_feasible`.
 #[derive(Debug, Clone)]
@@ -1736,11 +1750,13 @@ impl MilpSession {
         }
     }
 
-    fn finish_inner(
+    /// Finalizes the MILP session into verified `chosen_by_class` + exact cost/work + certification
+    /// flags without invoking legacy string-based `ExtractedTermArena` reconstruction.
+    pub fn finish_choices(
         &mut self,
         require_solver_tol: bool,
         require_exact_certified: bool,
-    ) -> Result<ResolvedMilpOutcome, AlgebraError> {
+    ) -> Result<ResolvedMilpChoices, AlgebraError> {
         if self.pending_step.is_some() {
             return Err(AlgebraError::ExtractionFailed(
                 "MilpSession::finish called with an unanswered pending MILP step".into(),
@@ -1789,21 +1805,8 @@ impl MilpSession {
                         "MILP returned DAG is not exact-certified globally optimal".into(),
                     ));
                 }
-                let mut chosen_nodes: Vec<usize> = pruned_opt.values().copied().collect();
-                chosen_nodes.sort_unstable();
-                chosen_nodes.dedup();
-                let res = ExtractionResult {
+                return Ok(ResolvedMilpChoices {
                     chosen_by_class: pruned_opt,
-                    chosen_nodes,
-                    total_cost: exact_cost.clone(),
-                };
-                let arena = reconstruct_term_dag(&self.extract_graph, self.root_class, &res)
-                    .ok_or_else(|| {
-                        AlgebraError::ExtractionFailed("MILP exact DAG reconstruction failed".into())
-                    })?;
-                let _ = validate_extracted_term_arena(&arena, spec, None)?;
-                return Ok(ResolvedMilpOutcome {
-                    arena,
                     total_cost: exact_cost,
                     total_work: w,
                     total_seq_work: sw,
@@ -1813,8 +1816,6 @@ impl MilpSession {
                     certified_lower_bounds: self.level_lower_bounds.clone(),
                 });
             }
-            // Checked mode (`exact = false`) returns the retained greedy DAG — certify ONLY the
-            // actual returned greedy DAG, NEVER attaching the optimum's flag when greedy > opt!
             let certified_global = self.verify_returned_dag_globally_optimal(
                 &self.greedy_result.chosen_by_class,
                 &self.greedy_cost,
@@ -1825,16 +1826,8 @@ impl MilpSession {
                     "retained greedy DAG is not exact-certified globally optimal".into(),
                 ));
             }
-            let arena =
-                reconstruct_term_dag(&self.extract_graph, self.root_class, &self.greedy_result)
-                    .ok_or_else(|| {
-                        AlgebraError::ExtractionFailed(
-                            "retained greedy DAG reconstruction failed".into(),
-                        )
-                    })?;
-            let _ = validate_extracted_term_arena(&arena, spec, None)?;
-            return Ok(ResolvedMilpOutcome {
-                arena,
+            return Ok(ResolvedMilpChoices {
+                chosen_by_class: self.greedy_result.chosen_by_class.clone(),
                 total_cost: self.greedy_cost.clone(),
                 total_work: self.greedy_work.clone(),
                 total_seq_work: self.greedy_seq_work.clone(),
@@ -1856,14 +1849,8 @@ impl MilpSession {
                 "retained chunk greedy DAG is not exact-certified globally optimal".into(),
             ));
         }
-        let arena =
-            reconstruct_term_dag(&self.extract_graph, self.root_class, &self.greedy_result)
-                .ok_or_else(|| {
-                    AlgebraError::ExtractionFailed("chunk greedy DAG reconstruction failed".into())
-                })?;
-        let _ = validate_extracted_chunk_arena(&arena)?;
-        Ok(ResolvedMilpOutcome {
-            arena,
+        Ok(ResolvedMilpChoices {
+            chosen_by_class: self.greedy_result.chosen_by_class.clone(),
             total_cost: self.greedy_cost.clone(),
             total_work: self.greedy_work.clone(),
             total_seq_work: Work::default(),
@@ -1871,6 +1858,41 @@ impl MilpSession {
             solver_within_tol: self.solver_within_tol,
             certified_global,
             certified_lower_bounds: self.level_lower_bounds.clone(),
+        })
+    }
+
+    fn finish_inner(
+        &mut self,
+        require_solver_tol: bool,
+        require_exact_certified: bool,
+    ) -> Result<ResolvedMilpOutcome, AlgebraError> {
+        let resolved = self.finish_choices(require_solver_tol, require_exact_certified)?;
+        let mut chosen_nodes: Vec<usize> = resolved.chosen_by_class.values().copied().collect();
+        chosen_nodes.sort_unstable();
+        chosen_nodes.dedup();
+        let res = ExtractionResult {
+            chosen_by_class: resolved.chosen_by_class,
+            chosen_nodes,
+            total_cost: resolved.total_cost.clone(),
+        };
+        let arena = reconstruct_term_dag(&self.extract_graph, self.root_class, &res)
+            .ok_or_else(|| {
+                AlgebraError::ExtractionFailed("MILP DAG reconstruction failed".into())
+            })?;
+        if let Some(ref spec) = self.region_spec {
+            let _ = validate_extracted_term_arena(&arena, spec, None)?;
+        } else {
+            let _ = validate_extracted_chunk_arena(&arena)?;
+        }
+        Ok(ResolvedMilpOutcome {
+            arena,
+            total_cost: resolved.total_cost,
+            total_work: resolved.total_work,
+            total_seq_work: resolved.total_seq_work,
+            total_extra: resolved.total_extra,
+            solver_within_tol: resolved.solver_within_tol,
+            certified_global: resolved.certified_global,
+            certified_lower_bounds: resolved.certified_lower_bounds,
         })
     }
 

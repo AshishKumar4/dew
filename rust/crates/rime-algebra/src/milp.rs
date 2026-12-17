@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use rime_canon::framing::to_hex;
 use thiserror::Error;
 
-use crate::engine::{AlgebraError, MilpSession, MilpStepProblem, ResolvedMilpOutcome};
+use crate::engine::{
+    AlgebraError, MilpSession, MilpStepProblem, ResolvedMilpChoices, ResolvedMilpOutcome,
+};
 use crate::store::{StoreError, read_framed_from_dirs, write_framed_file};
 
 /// Magic prefix for compact binary verdict payloads stored inside `RIMEDER1` BLAKE3 frames.
@@ -368,20 +370,12 @@ fn map_milp_error(err: MilpError) -> AlgebraError {
 }
 
 impl MilpSession {
-    /// Drives every lexicographic step of `self` to completion using an in-process [`MilpOracle`]
-    /// and optional content-addressed [`VerdictCache`].
-    ///
-    /// Every proposal — BOTH cache hits AND fresh oracle solves — is replayed through
-    /// [`Self::submit_solution`] (checking variable bounds, binary integrality, exact no-good
-    /// cuts, CSR residuals, objective equality, rooted acyclic DAG structure, and exact canonical
-    /// cost) before being accepted. Any cached verdict that fails replay is refused without
-    /// mutating session state and triggers a fresh oracle solve that overwrites the cache entry.
-    pub fn solve_all_with_oracle(
+    fn run_steps_with_oracle(
         &mut self,
         oracle: &dyn MilpOracle,
         options: &[(String, MilpOptionValue)],
         cache: Option<&dyn VerdictCache>,
-    ) -> Result<(ResolvedMilpOutcome, VerdictTelemetry), AlgebraError> {
+    ) -> Result<VerdictTelemetry, AlgebraError> {
         let identity = oracle.identity(options).map_err(map_milp_error)?;
         let mut telemetry = VerdictTelemetry::default();
 
@@ -427,7 +421,32 @@ impl MilpSession {
                 store.write(&key, &fresh);
             }
         }
+        Ok(telemetry)
+    }
 
+    /// Drives every lexicographic step of `self` using `oracle` + optional `cache`, returning
+    /// verified `chosen_by_class`, exact cost/work, certification flags, and cache telemetry
+    /// (for direct `CheckedDag` reconstruction without legacy `ExtractedTermArena`).
+    pub fn solve_choices_with_oracle(
+        &mut self,
+        oracle: &dyn MilpOracle,
+        options: &[(String, MilpOptionValue)],
+        cache: Option<&dyn VerdictCache>,
+    ) -> Result<(ResolvedMilpChoices, VerdictTelemetry), AlgebraError> {
+        let telemetry = self.run_steps_with_oracle(oracle, options, cache)?;
+        let resolved = self.finish_choices(true, false)?;
+        Ok((resolved, telemetry))
+    }
+
+    /// Drives every lexicographic step of `self` to completion using an in-process [`MilpOracle`]
+    /// and optional content-addressed [`VerdictCache`].
+    pub fn solve_all_with_oracle(
+        &mut self,
+        oracle: &dyn MilpOracle,
+        options: &[(String, MilpOptionValue)],
+        cache: Option<&dyn VerdictCache>,
+    ) -> Result<(ResolvedMilpOutcome, VerdictTelemetry), AlgebraError> {
+        let telemetry = self.run_steps_with_oracle(oracle, options, cache)?;
         let resolved = self.finish()?;
         Ok((resolved, telemetry))
     }

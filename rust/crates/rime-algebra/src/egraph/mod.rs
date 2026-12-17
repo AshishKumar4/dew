@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 pub mod bridge;
 pub mod compile;
+pub mod driver;
 pub mod ematch;
 pub mod proof;
 pub mod session;

@@ -338,6 +338,84 @@ impl CtorId {
         }
     }
 
+    /// Maps a closed [`CheckedOp`] back to its [`CtorId`] (returns `None` for atoms and vectors).
+    #[inline]
+    pub const fn from_checked_op(op: CheckedOp) -> Option<Self> {
+        match op {
+            CheckedOp::TermLeaf => Some(Self::TermLeaf),
+            CheckedOp::TermLiteral => Some(Self::TermLiteral),
+            CheckedOp::TermBinary => Some(Self::TermBinary),
+            CheckedOp::TermCompare => Some(Self::TermCompare),
+            CheckedOp::TermUnary => Some(Self::TermUnary),
+            CheckedOp::TermSelect => Some(Self::TermSelect),
+            CheckedOp::TermClamp => Some(Self::TermClamp),
+            CheckedOp::TermConvert => Some(Self::TermConvert),
+            CheckedOp::TermShaped => Some(Self::TermShaped),
+            CheckedOp::TermReduce => Some(Self::TermReduce),
+            CheckedOp::TermDot => Some(Self::TermDot),
+            CheckedOp::TermState => Some(Self::TermState),
+            CheckedOp::TermHeld => Some(Self::TermHeld),
+            CheckedOp::TermStepped => Some(Self::TermStepped),
+            CheckedOp::TermMerged => Some(Self::TermMerged),
+            CheckedOp::TermFinished => Some(Self::TermFinished),
+            CheckedOp::TermBundle => Some(Self::TermBundle),
+            CheckedOp::TokenState => Some(Self::TokenState),
+            CheckedOp::TokenSecond => Some(Self::TokenSecond),
+            CheckedOp::TokenPair => Some(Self::TokenPair),
+            CheckedOp::TokenValue => Some(Self::TokenValue),
+            CheckedOp::TokenLiteral => Some(Self::TokenLiteral),
+            CheckedOp::TokenZero => Some(Self::TokenZero),
+            CheckedOp::TokenScalar => Some(Self::TokenScalar),
+            CheckedOp::TokenColumn => Some(Self::TokenColumn),
+            CheckedOp::TokenRow => Some(Self::TokenRow),
+            CheckedOp::TokenTimes => Some(Self::TokenTimes),
+            CheckedOp::TokenPlus => Some(Self::TokenPlus),
+            CheckedOp::TokenRead => Some(Self::TokenRead),
+            CheckedOp::TokenApplied => Some(Self::TokenApplied),
+            CheckedOp::TokenExp => Some(Self::TokenExp),
+            CheckedOp::TokenExp2 => Some(Self::TokenExp2),
+            CheckedOp::AffineDecayed => Some(Self::AffineDecayed),
+            CheckedOp::AffineDecayedAcross => Some(Self::AffineDecayedAcross),
+            CheckedOp::AffineCorrected => Some(Self::AffineCorrected),
+            CheckedOp::AffineErasedBefore => Some(Self::AffineErasedBefore),
+            CheckedOp::AffineCorrectedBefore => Some(Self::AffineCorrectedBefore),
+            CheckedOp::AffineCoupled => Some(Self::AffineCoupled),
+            CheckedOp::AffineReadout => Some(Self::AffineReadout),
+            CheckedOp::AffineApplied => Some(Self::AffineApplied),
+            CheckedOp::ChunkToken => Some(Self::ChunkToken),
+            CheckedOp::ChunkEntering => Some(Self::ChunkEntering),
+            CheckedOp::ChunkPrefix => Some(Self::ChunkPrefix),
+            CheckedOp::ChunkDecay => Some(Self::ChunkDecay),
+            CheckedOp::ChunkAcrossPrefix => Some(Self::ChunkAcrossPrefix),
+            CheckedOp::ChunkAcross => Some(Self::ChunkAcross),
+            CheckedOp::ChunkLoop => Some(Self::ChunkLoop),
+            CheckedOp::ChunkPlain => Some(Self::ChunkPlain),
+            CheckedOp::ChunkPair => Some(Self::ChunkPair),
+            CheckedOp::ChunkOutputs => Some(Self::ChunkOutputs),
+            CheckedOp::ChunkState => Some(Self::ChunkState),
+            CheckedOp::ChunkGram => Some(Self::ChunkGram),
+            CheckedOp::ChunkRows => Some(Self::ChunkRows),
+            CheckedOp::ChunkTimes => Some(Self::ChunkTimes),
+            CheckedOp::ChunkMatmul => Some(Self::ChunkMatmul),
+            CheckedOp::ChunkPlus => Some(Self::ChunkPlus),
+            CheckedOp::ChunkMinus => Some(Self::ChunkMinus),
+            CheckedOp::ChunkSpread => Some(Self::ChunkSpread),
+            CheckedOp::ChunkWeighed => Some(Self::ChunkWeighed),
+            CheckedOp::ChunkColumns => Some(Self::ChunkColumns),
+            CheckedOp::ChunkApplied => Some(Self::ChunkApplied),
+            CheckedOp::ChunkDecayed => Some(Self::ChunkDecayed),
+            CheckedOp::ChunkWritten => Some(Self::ChunkWritten),
+            CheckedOp::ChunkSolve => Some(Self::ChunkSolve),
+            CheckedOp::ChunkDoubled => Some(Self::ChunkDoubled),
+            CheckedOp::ChunkSubstituted => Some(Self::ChunkSubstituted),
+            CheckedOp::IntLit(_)
+            | CheckedOp::FloatLit(_)
+            | CheckedOp::StrLit(_)
+            | CheckedOp::VecEmpty
+            | CheckedOp::VecOf => None,
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         let mut i = 0usize;
         while i < CTOR_COUNT {
