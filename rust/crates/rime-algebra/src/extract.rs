@@ -2585,7 +2585,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
     #[kani::stub(ExactSum::finish, ExactSum::kani_finish_noted)]
-    #[kani::unwind(35)]
+    #[kani::unwind(8)]
     fn kani_flat_graph_costs_price_vals_feeds_raw_values() {
         let raw: [f64; 6] = kani::any();
         let one = |v: f64| MultiLevelCost {
@@ -2638,7 +2638,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
     #[kani::stub(ExactSum::finish, ExactSum::kani_finish_noted)]
-    #[kani::unwind(35)]
+    #[kani::unwind(8)]
     fn kani_flat_graph_costs_price_vals_composes_levels() {
         let peak: [f64; 3] = kani::any();
         let added: [f64; 3] = kani::any();
