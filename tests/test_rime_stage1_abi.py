@@ -1202,17 +1202,30 @@ def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.Compi
             img_a.kernels[0].frame_bytes,
         )
 
-    # Real ptxas multi-function CUBIN (kernel entry + non-entry device callee): accept the exported
-    # kernel entry (`STO_CUDA_ENTRY`) and reject its device-only callee at both install and restore.
+    # Real ptxas multi-function CUBIN (kernel entry + non-inlinable recursive device callee):
+    # accept the exported kernel entry (`STO_CUDA_ENTRY`) and reject its device-only callee at both
+    # install and bundle restore.
     ptxas_path, _ = _rime.resolve_cuda_tools()
     multi_ptx = """.version 8.0
 .target sm_90a
 .address_size 64
 .visible .func (.param .u32 ret_val) rime_device_callee (.param .u32 x) {
-    .reg .u32 %r<2>;
+    .reg .pred %p0;
+    .reg .u32 %r<4>;
+    .param .u32 p_sub;
+    .param .u32 p_res;
     ld.param.u32 %r0, [x];
-    add.u32 %r1, %r0, 1;
-    st.param.u32 [ret_val], %r1;
+    setp.eq.u32 %p0, %r0, 0;
+    @%p0 bra L_base;
+    sub.u32 %r1, %r0, 1;
+    st.param.u32 [p_sub], %r1;
+    call.uni (p_res), rime_device_callee, (p_sub);
+    ld.param.u32 %r2, [p_res];
+    add.u32 %r3, %r2, 1;
+    st.param.u32 [ret_val], %r3;
+    ret;
+L_base:
+    st.param.u32 [ret_val], 0;
     ret;
 }
 .visible .entry rime_entry_kernel_ (.param .u64 out_ptr) {
@@ -1221,7 +1234,7 @@ def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.Compi
     .param .u32 p_in;
     .param .u32 p_out;
     ld.param.u64 %rd0, [out_ptr];
-    st.param.u32 [p_in], 41;
+    st.param.u32 [p_in], 3;
     call.uni (p_out), rime_device_callee, (p_in);
     ld.param.u32 %r0, [p_out];
     st.global.u32 [%rd0], %r0;
@@ -1229,7 +1242,7 @@ def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.Compi
 }
 """
     assembled = _rime.assemble_and_inspect(
-        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), ["-O0"]
+        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), []
     )
     multi_cubin = assembled["cubin"]
     by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(multi_cubin)["kernels"]}
