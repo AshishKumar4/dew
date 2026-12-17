@@ -647,8 +647,7 @@ def _step_layout(state: DecoderState, width: int,
 
 def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | None,
                progress: Progress = END, loop_passes: jax.Array | None = None) -> DecodeOps:
-    """The model operations a strategy may run, bound to these weights, each call of a looped model running
-    `loop_passes` of its passes where given (a traced count, one program for every count), every pass else.
+    """The model operations a strategy may run, bound to these weights, a looped model's `loop_passes` each.
 
     `depths` is the prediction depths a drafting strategy runs, beside the
     model's block drafter where it has one; None, for a strategy that does
@@ -747,16 +746,13 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         return run(state, token[:, None], active[:, None])[0]
 
 
-    def reindex(state: DecoderState, rows: jax.Array) -> DecoderState:
-        return _reindexed(state, rows)
-
     loop = model.loop if isinstance(model, Looped) else None
     regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None,
                                   looped=loop is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
-    ops = functools.partial(DecodeOps, advance, reindex, run, crosses=crossed, capacity=capacity,
+    ops = functools.partial(DecodeOps, advance, _reindexed, run, crosses=crossed, capacity=capacity,
                             regrouped=regrouped, commit=_commit, loop_passes=loop_passes,
                             shallow=None if loop is None else functools.partial(_shallow, run, loop.steps))
     if blocks is not None:
