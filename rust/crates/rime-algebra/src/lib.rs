@@ -8,6 +8,7 @@
 
 pub mod ast;
 pub mod derive_rules;
+pub mod egraph;
 pub mod engine;
 pub mod extract;
 pub mod lag;
@@ -15,6 +16,7 @@ pub mod pricing;
 pub mod proofs;
 pub mod rules;
 pub mod scan_rules;
+pub mod schema;
 pub mod smt_cert;
 pub mod store;
 pub mod validate;
