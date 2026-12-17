@@ -259,7 +259,7 @@ def append_windows(kv, gate, slots, places, buffers, previous, origin, rate: int
     (buffers, previous, pooled, emitted, origins, origin, _), each = jax.lax.scan(
         step, (buffers, previous, pooled, emitted, origins, origin, counts),
         tuple(jnp.swapaxes(field, 0, 1) for field in fields))
-    if stepped:
+    if each is not None:
         buffers, previous, origin = each
     return pooled, emitted, origins, buffers, previous, origin
 

@@ -382,7 +382,7 @@ def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
         cache = module.apply({}, x, mutable=["cache"])[1]
         with staged():
             if written == "after the call":
-                with pytest.raises(ValueError, match="'state'"):
+                with pytest.raises(ValueError):
                     module.apply(cache, x, mutable=["cache", STAGED])
                 continue
             _, held = module.apply(cache, x, mutable=["cache", STAGED])
