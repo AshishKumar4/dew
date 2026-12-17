@@ -165,7 +165,8 @@ def migrated(tree, held: Migration, placed=None):
     template keeps on its rows' axis (`Rows.axis`), placed where `placed` (a tree as the template holds it:
     shardings, or leaves holding one) places the template's leaf, its placement derived on the rows the
     template holds and not on the step's (rows 17181, 17320), else whole along its rows (`row_free`): a
-    device array put there, a shape or a placement's leaf carrying it, a host array's rows taken."""
+    device array put there, one in host memory taken in its devices' own, a shape or a placement's leaf
+    carrying it, a host array's rows taken."""
     back = {path: {stored: own for own, stored in names.items()} for path, names in held.renames.items()}
     named = _rekeyed(tree, back, dropped=held.dropped)
     if not held.rows:
@@ -183,7 +184,11 @@ def migrated(tree, held: Migration, placed=None):
             shape = (*leaf.shape[:found.axis], len(rows), *leaf.shape[found.axis + 1:])
             return jax.ShapeDtypeStruct(shape, leaf.dtype, sharding=target)
         if isinstance(leaf, jax.Array):
-            return jax.device_put(jnp.take(leaf, rows, axis=found.axis), target)
+            # Its rows taken in its devices' own memory, a host-held leaf's (a CPU's banked base) brought
+            # there, where the gather's indices are.
+            memory = next(iter(leaf.devices())).default_memory().kind
+            held_in = jax.device_put(leaf, leaf.sharding.with_memory_kind(memory))
+            return jax.device_put(jnp.take(held_in, rows, axis=found.axis), target)
         return target
 
     return jax.tree_util.tree_map_with_path(kept, named)
