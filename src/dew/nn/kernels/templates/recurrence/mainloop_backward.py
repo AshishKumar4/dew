@@ -163,6 +163,16 @@ def _compensates(call) -> bool:
     return max(call.given.parts, call.held.parts) > 2
 
 
+def _values_first(call) -> bool:
+    """Whether `_scores_back` sums its values' compensated products before its scores' product
+    (`algebra.scores_gradient`'s `scores_last`), stores its gradient before the pairs' sum and launches a
+    program a chunk and value head, unpersisted: a compensated call (`_compensates`) on a family whose
+    products read registers (`Family.operands_in_registers`). An A100's Mamba-3 training, its values in fp32's
+    three parts, spilled the scores' accumulator beside the compensated sum's three fp32 tiles and the
+    addresses its persistent loop hoisted (row 17164)."""
+    return call.family.operands_in_registers and _compensates(call)
+
+
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
                   max_segments: int | None = None, scale: float | None = None,
                   family: mosaic.Family | None = None, interpret: bool = False,
@@ -2042,7 +2052,12 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
     (`algebra.scores_gradient`; an accumulator a block raises the need past one accumulator's). Where the
     scores' gradient leaves in parts (an fp32 call's), the remainder each part after the first is formed from
     (`product.formed`), which unstated understates ptxas's need. Stored fp32 (a key head's group's terms,
-    `_head_grads`), the fp32 tile is stored as it is, no narrow copy."""
+    `_head_grads`), the fp32 tile is stored as it is, no narrow copy. Where its values come first
+    (`_values_first`), each step its own phase: the compensated sum's running total, carry and partial
+    beside the values' products; the scores' gradient and accumulator beside the scores' product; the
+    gradient and its pairs beside their lags' mask and the gradient's stored parts; the pairs and the
+    remainder a part after the first is formed from beside their sum's product (an A100's Mamba-3 training
+    held 250 registers so, row 17164)."""
     chunk, given, held = call.pair, call.given, call.held
     # A block of the chunk's pairs at a time (`Call.pair`), each block's row sums carried to the next.
     narrow = [] if grads.stored == jnp.float32 else held_tile(grads, chunk, chunk)
@@ -2055,12 +2070,20 @@ def _scores_back_held(call: Call, grads: Operand) -> Held:
         product_fragments(call, (Operand(call.rows, 3, jnp.dtype(jnp.float32)), chunk, chunk),
                           (Operand(call.rows, 1, jnp.dtype(jnp.bfloat16)), chunk, chunk)),
     ] if call.decayed else []
-    phases = ([f32(chunk, chunk)] * (1 + 2 * call.decayed + (grads.parts > 1))
-              + [f32(chunk, 1)] * (call.pair_blocks > 1) + narrow + masks(chunk, chunk)
-              + largest_live_set(
-                  product_fragments(call, (given, chunk, call.value_block), (held, call.value_block, chunk),
-                                    rhs_transposed=True), *paired),)
-    return Held(phases=phases)
+    values = product_fragments(call, (given, chunk, call.value_block), (held, call.value_block, chunk),
+                               rhs_transposed=True)
+    column, square = [f32(chunk, 1)] * (call.pair_blocks > 1), f32(chunk, chunk)
+    if not _values_first(call):
+        tiles = [square] * (1 + 2 * call.decayed + (grads.parts > 1))
+        return Held(phases=(tiles + column + narrow + masks(chunk, chunk)
+                            + largest_live_set(values, *paired),))
+    steps = [[square] * 3 + values]
+    if call.decayed:
+        steps += [[square] * 2 + paired[0], [square] * 2 + masks(chunk, chunk) + narrow,
+                  [square] * 2 + paired[1]]
+    else:
+        steps.append([square, *narrow])
+    return Held(phases=tuple(column + step for step in steps))
 
 
 def _pairs_walked(call: Call, pair_block: Callable, zero: Callable) -> None:
@@ -2100,16 +2123,17 @@ def _scores_back(q, k, corrected, do, prefix: tuple, taken, beta, call: Call, *,
     """`(ds in `_head_grads`' form, decay [HV, R] fp32)`: each chunk and value head's scores' gradient and
     the decay's gradient from its pair terms (`algebra.scores_gradient`, `algebra.summed_pairs`), fla's
     dqkwg's part the memory's products do not take, a program a chunk and value head; without the delta rule
-    a key head's value heads' each fp32, which `_grouped_scores` sums. Persistent: apart from `_query_key`,
-    each launch's tiles a thread's registers hold (one launch spills). A program walks its chunk's pairs a
-    block of `Call.pair` rows and columns at a time, a column block against each row block from its own on,
+    a key head's value heads' each fp32, which `_grouped_scores` sums. Persistent but where its values come
+    first (`_values_first`): apart from `_query_key`, each launch's tiles a thread's registers hold (one
+    launch spills). A program walks its chunk's pairs a block of `Call.pair` rows and columns at a time, a
+    column block against each row block from its own on,
     its operands read once: ds a block at a time (zero past the diagonal), each block's part of its column's
     tokens' decay sums its row block's own row of the launch's `[blocks, HV, R]`, which XLA sums (held
     across the row blocks, the sums and each block's columns' vectors spill a 128-token chunk), and each row
     block's terms before a column block carried to it."""
     chunk, pair, blocks = call.chunk, call.pair, call.pair_blocks
     width, value_width, family = call.width, call.value_width, call.family
-    grads = _head_grads(call)
+    grads, values_first = _head_grads(call), _values_first(call)
     held, given = call.held, call.given
     value_blocks = value_width // call.value_block
 
@@ -2169,10 +2193,10 @@ def _scores_back(q, k, corrected, do, prefix: tuple, taken, beta, call: Call, *,
                     column_scale=(functools.partial(family.columns_of, beta_ref.at[h, span])
                                   if call.gated_keys else None),
                     value_issue=value_issue, apart=call.apart, behind=behind, paired=call.decayed,
-                    plain=call.plain_decays)
-                # A gradient stored in one part, before the pairs' sum, so it is gone through the sum's
-                # products; in parts (an fp32 call's), after it, its parts formed once the pairs are gone.
-                whole = grads.parts == 1
+                    plain=call.plain_decays, scores_last=values_first)
+                # A gradient stored in one part (or where its values come first), before the pairs' sum, so
+                # it is gone through the sum's products; in parts, after it, once the pairs are gone.
+                whole = grads.parts == 1 or values_first
                 if whole:
                     stored(ds, r, c)
                 carried = None
@@ -2198,16 +2222,15 @@ def _scores_back(q, k, corrected, do, prefix: tuple, taken, beta, call: Call, *,
     # The pairs' decay sums where a gradient reaches the decay (`Call.decayed`).
     out_type = (grads.shape(call.heads * chunk),
                 *((TokenLaid((blocks, call.heads, call.rows)),) * call.decayed))
-    # The scores' gradient, scores and pairs' sums a block of pairs each up to the diagonal, each value
-    # head's: the model's.
+    # The model's: the scores' gradient, scores and pair sums a block of pairs each to the diagonal, a head's.
     model = pair * pair * blocks * (blocks + 1) * (value_width + (width + pair) * call.decayed)
     ds, *decay = launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                                grid_names=("chunks", "heads"), blocks=tiles, stages=1,
                                live=chunk_liveness(4 + 2 * len(prefix)), steps=1, model=model,
-                               held=_scores_back_held(call, grads),
+                               held=_scores_back_held(call, grads), persistent=not values_first,
                                staging=summing_staging(call) if call.decayed else (),
-                               landing={"square": grads.landing(pair, pair)},
-                               persistent=True)(q, k, corrected, do, *prefix, *prefix, taken, beta)
+                               landing={"square": grads.landing(pair, pair)})(q, k, corrected, do, *prefix,
+                                                                              *prefix, taken, beta)
     if not decay:
         return ds, None
     (decay,) = decay
