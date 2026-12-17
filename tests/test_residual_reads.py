@@ -725,7 +725,8 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
                 return estimates.lanes
 
             def moved(lanes, total, tau):
-                weights = reads.memory_weights(reads.row_weights(tau=jnp.float32(tau)))
+                # Its rows weighed in the lanes' dtype: the float64 truth's are float64's.
+                weights = reads.memory_weights(reads.row_weights(tau=jnp.asarray(tau, lanes.dtype)))
                 return memory.apply({"params": variables["params"]["loop_memory"]}, lanes, total, weights,
                                     method=CrossPassMemory.update)
 
