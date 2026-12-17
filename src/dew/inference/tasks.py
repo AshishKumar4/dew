@@ -619,7 +619,7 @@ class SavedRun:
         return self._legacy.migration
 
     @functools.cached_property
-    def _held(self) -> Mapping[str, object]:
+    def _held(self) -> Variables:
         """The step's stored leaves' shapes and dtypes (`Checkpoints.stored`), its average's among them, read
         off its metadata once for every read of them: its average, its stored shapes and how an earlier Dew
         held them (`averaged`, `stored`, `_legacy`; row 17436: each opened the step again)."""
