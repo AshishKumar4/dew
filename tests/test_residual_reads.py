@@ -1354,3 +1354,24 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
                    for each in hlo.instructions(module))
 
     assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)
+
+
+def test_a_spans_forward_and_replay_each_stage_its_sub_block_in_its_own_phase():
+    """A span whose reverse recomputes its sub-blocks stages the one sub-block twice over the same operands,
+    for its forward and for its reverse's replay (`spanned._staged`), each traced in its own phase
+    (`span_phase`): the replay's program is its own, not the forward's that a cache keyed on the callable
+    and its operands alone hands back (row 17115's review: the replay could take the forward's program)."""
+    from dew.nn.backbones import decoder_block, spanned
+
+    def row(index, others, rng, metadata, weights, rows, stream, initial, fixed, row_weights, read):
+        # A sub-block computing otherwise in each phase, as a block under a spanned rung does.
+        return stream * weights * {"forward": 2.0, "replay": 3.0}[decoder_block._SPAN_PHASE.get()]
+
+    stream, weights = jnp.ones(3), jnp.full((2, 3), 0.5)
+    operands = (weights, {}, jnp.zeros(2, jnp.int32), jnp.zeros(2), stream, None, None, None)
+    given = (jnp.zeros((), jnp.int32), {}, jnp.zeros((), jnp.int32), [], weights[0], jnp.zeros(()), stream,
+             None, None, None, [])
+    for phase, scale in (("forward", 2.0), ("replay", 3.0)):
+        program, hoisted = spanned._staged(row, operands, [], (), phase=phase)
+        np.testing.assert_array_equal(np.asarray(program(*given, *hoisted)),
+                                      np.asarray(stream * weights[0] * scale))

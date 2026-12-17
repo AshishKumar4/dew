@@ -16,7 +16,6 @@ the finished offsets' cotangents gather in one buffer the walk writes in place, 
 sub-block's output, and the initial buffer's the slots read before they are written. Its forward mode and
 every order above the first are the plain scan's (`Statement`'s meaning)."""
 
-import contextlib
 import contextvars
 import functools
 from collections.abc import Callable
@@ -222,10 +221,19 @@ def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, .
     closes over that a derivative moves, which the span's rule takes as operands, their cotangents its own."""
     weights, others, rngs, rows, stream, initial, fixed, row_weights = operands
     first = functools.partial(jax.tree.map, lambda leaf: leaf[0])
-    with contextlib.nullcontext() if phase is None else span_phase(phase):
-        return jax.closure_convert(row, jnp.zeros((), jnp.int32), first(others), first(rngs), metadata,
-                                   first(weights), first(rows), stream, initial, fixed, row_weights,
-                                   [metadata[place] for place in moving])
+    return jax.closure_convert(row if phase is None else _in_phase(row, phase), jnp.zeros((), jnp.int32),
+                               first(others), first(rngs), metadata, first(weights), first(rows), stream,
+                               initial, fixed, row_weights, [metadata[place] for place in moving])
+
+
+def _in_phase(row: Callable, phase: SpanPhase) -> Callable:
+    """`row` traced in `phase` (`span_phase`), a callable of its own: closure conversion caches a staged
+    program by its callable and operands, not by the phase around it, so the forward's and the replay's
+    each stage apart (row 17115's review: the replay took the forward's program)."""
+    def phased(*given):
+        with span_phase(phase):
+            return row(*given)
+    return phased
 
 
 def _row_of(program: Callable) -> Callable:
