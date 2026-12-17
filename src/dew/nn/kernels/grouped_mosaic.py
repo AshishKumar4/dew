@@ -1824,6 +1824,7 @@ class MosaicGmm(_Mosaic):
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
         (`_operand_bytes`)."""
+        from .templates import rings
         from .templates.gemm import mosaic_gpu, pricing, row_tiles
 
         _, depth, width = self._generated_extents(ba)
@@ -1860,7 +1861,13 @@ class MosaicGmm(_Mosaic):
                 held = rows
             else:
                 active = min(groups, rows)
-                operand_bytes = depth * active * (tile.block_m * itemsizes[0] + width * itemsizes[1])
+                # Each tile's read of its rows: its group's live rows' rung where its launch reads them alone
+                # (`mosaic_gpu.reads_live_rows`), each group an even share of the call's rows; else the tile.
+                live = mosaic_gpu.reads_live_rows(
+                    family, unswapped, dense=dense, packed_rows=bool(ba.arguments.get('packed_rows')),
+                    transpose_lhs=bool(ba.arguments.get('transpose_lhs')), chained=bool(chained))
+                read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
+                operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width

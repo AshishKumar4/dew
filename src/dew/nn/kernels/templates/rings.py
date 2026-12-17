@@ -141,6 +141,10 @@ class Rows:
     rows: int
     tiled: bool = False
     slots: int = 1
+    live: Any = None
+    """The step's runs from its first that are any product's (an int32 scalar: a grouped tile's rows before
+    its group's end, `mosaic_gpu._gmm_views`), which a gathered ring's load alone copies (`gathered.Gathers`,
+    `gathered.GatheredCopies`); None, every run."""
 
     def window(self, height: int) -> tuple:
         """The table's entries a step of `height` runs reads, from `start` and at most its last, and how
@@ -168,6 +172,57 @@ class Among:
 
     which: Callable
     sources: tuple
+
+
+@dataclasses.dataclass(frozen=True)
+class Live:
+    """A stream's view whose rows from a traced count on are no product's (a grouped tile's past its group's
+    end, `mosaic_gpu._gmm_views`): `view` the stream's own `(ref, index_map)`, `rows` that count (an int32
+    scalar, the same at every step of the tile). A step's tile (`viewed`) is `Bounded`, of which a ring's
+    load copies the least rung holding those rows (`live_rungs`) and a prefetch reads that rung alone."""
+
+    view: tuple
+    rows: Any
+
+
+@dataclasses.dataclass(frozen=True)
+class Bounded:
+    """A step's tile of a `Live` view (`viewed`): `tile` the block, `rows` its live rows. A slot's rows past
+    the rung its load copies hold what the slot last held: a product's rows each its own row's, never stored
+    (its stores and flags the group's rows alone), every hook of a grouped call reading a row's own (a tile
+    across two groups holds another group's rows there as it is)."""
+
+    tile: Any
+    rows: Any
+
+
+def live_rungs(height: int) -> tuple[tuple[int, int], ...]:
+    """The rungs a `Bounded` tile of `height` rows copies at, each `(least, rows)`: whole 8-row tiles
+    (`swizzling.TILE_ROWS`, a TMA box's swizzled rows) doubling to the block's, a tile's live rows above
+    `least` and at most `rows` copied at that rung's rows, so a copy reads under twice its live rows and one
+    copy a step arrives at the slot's barrier, as any view's."""
+    found, rows = [], min(swizzling.TILE_ROWS, height)
+    while rows < height:
+        found.append(rows)
+        rows *= 2
+    found.append(height)
+    return tuple(zip((0, *found[:-1]), found, strict=True))
+
+
+def live_rung(rows: int, height: int) -> int:
+    """The rows a `Bounded` tile of `height` rows copies holding `rows` live ones (`live_rungs`): its
+    planner's price of the read (`grouped_mosaic._Mosaic._priced`)."""
+    return next(rung for _, rung in live_rungs(height) if min(rows, height) <= rung)
+
+
+def at_live_rung(tile: Bounded, height: int, issue: Callable[[int], None]) -> None:
+    """`issue(rows)` at the one rung of `live_rungs(height)` holding `tile`'s live rows: one conditional of a
+    branch a rung (`lax.switch`), so a count of its work takes the most of any rung's, never their sum."""
+    rungs = live_rungs(height)
+    index = jnp.int32(0)
+    for least, _ in rungs[1:]:
+        index = index + (tile.rows > least).astype(jnp.int32)
+    lax.switch(index, [functools.partial(issue, rows) for _, rows in rungs])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -206,6 +261,10 @@ def prefetch(view) -> None:
         for index, tile in enumerate(view.tiles):
             pl.when(view.which == index)(functools.partial(prefetch, tile))
         return
+    if isinstance(view, Bounded):
+        at_live_rung(view, view.tile.shape[0],
+                     lambda rows: plgpu.async_prefetch(view.tile.at[pl.ds(0, rows)]))
+        return
     plgpu.async_prefetch(view)
 
 
@@ -213,6 +272,8 @@ def viewed(view: "Among | tuple", block: tuple, step):
     """Resolve a source at this step. All pieces of a stacked operand share one index lookup."""
     if isinstance(view, Among):
         return Chosen(view.which(step), tuple(viewed(source, block, step) for source in view.sources))
+    if isinstance(view, Live):
+        return Bounded(viewed(view.view, block, step), view.rows)
     ref, index_map = view
     return _at(ref, block, index_map(step))
 
@@ -601,6 +662,14 @@ class Ring:
                 pl.when(view.which == index)(functools.partial(self.copy, slot, tile))
             return
         unsynced = _UNREAD.get()
+        if isinstance(view, Bounded):
+            # Its live rows' rung alone, a whole tile's rows from the slot's first, one arrival.
+            def rung(rows: int) -> None:
+                plgpu.copy_gmem_to_smem(view.tile.at[pl.ds(0, rows)], self.smem.at[slot, pl.ds(0, rows)],
+                                        self.full.at[slot], collective_axes=self.multicast,
+                                        unsafe_no_auto_barrier=unsynced)
+            at_live_rung(view, self.block[0], rung)
+            return
         if not isinstance(view, Pieces):
             plgpu.copy_gmem_to_smem(view, self.smem.at[slot], self.full.at[slot],
                                     collective_axes=self.multicast, unsafe_no_auto_barrier=unsynced)

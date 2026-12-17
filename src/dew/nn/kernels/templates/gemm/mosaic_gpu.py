@@ -1160,6 +1160,10 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
                        transpose_lhs=transpose_lhs, scale_gmems=scale_gmems, scale_per=scale_per,
                        mx_gmems=mx_gmems, gather_gmem=gather_gmem, gather_slots=gather_slots,
                        packed_rows=packed_rows, chained_gmems=chained_gmems, packed_format=packed_format)
+    if reads_live_rows(family_of(tiles, dtype), tiles, dense=dense, transpose_lhs=transpose_lhs,
+                       packed_rows=packed_rows, chained=chained_gmems is not None):
+        views = _live_views(views, jnp.clip(group.actual_end - row_start, 0, tiles.block_m).astype(jnp.int32),
+                            gathered=gather_gmem is not None)
     if parts is not None:
         # The matrix's columns in parts, each its own stream's view (`MATRIX_TAIL` the rest's).
         (matrix, step), (widest, rest) = views['matrix'], parts
@@ -1177,6 +1181,28 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         # no tile walked (row 15428: a replay had stated a chained product's whole work).
         active = after_walk.rare(active & (functools.reduce(jnp.maximum, flagged) > 0))
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
+
+
+def reads_live_rows(family: mosaic.Family, tiles: Tiles, *, dense: bool, transpose_lhs: bool = False,
+                    packed_rows: bool = False, chained: bool = False) -> bool:
+    """Dew: whether a `gmm` launch's tiles load their group's live rows alone (`_live_views`): a grouped
+    launch's, its rows read as they lie or gathered, untransposed and unpacked and of no chained products,
+    on one CTA (a pair's rows its two CTAs' tiles, `Family.pairs_product`), on a family loading by TMA or a
+    gathering producer (`Family.bounded_loads`). A decode step's tile (a group's few rows of its 128) reads
+    those rows' rung (`rings.live_rungs`), where it read the tile's every row, mostly other groups', over
+    each of its column tiles: as many bytes as the matrix's from L2 (row 17329). The one rule its launch's
+    views and its planner's price read (`grouped_mosaic._Mosaic._operand_bytes`)."""
+    return (not dense and not transpose_lhs and not packed_rows and not chained and family.bounded_loads
+            and not family.pairs_product)
+
+
+def _live_views(views: dict, live, *, gathered: bool) -> dict:
+    """Dew: `views` with the rows' stream reading the tile's `live` rows alone (`reads_live_rows`): its
+    plain view's steps `rings.Bounded` tiles (`rings.Live`), a gathered one's runs `rings.Rows.live`."""
+    ref, index_map = views['rows']
+    if gathered:
+        return {**views, 'rows': (ref, lambda j: dataclasses.replace(index_map(j), live=live))}
+    return {**views, 'rows': rings.Live((ref, index_map), live)}
 
 
 def _gmm_split_refused(tiles: Tiles, k: int, n: int, step_scales, *, exact_sums: bool, hooked: bool,

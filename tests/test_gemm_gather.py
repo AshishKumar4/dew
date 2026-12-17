@@ -584,6 +584,56 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
     _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
+def _moe_decode(tokens: int) -> tuple:
+    """A 256-expert top-8 MoE layer's decode step of `tokens` tokens (7168 features, 2048 an expert's
+    hidden width): its gathered gate and up (SwiGLU in their epilogue) and its scattered down projection,
+    each a function and its abstract operands, the experts' sizes of eight rows a token spread over them."""
+    from dew.nn import activations
+
+    bf16, experts, hidden, inter = jnp.bfloat16, 256, 7168, 2048
+    rows = 8 * tokens
+    slots = np.arange(rows) * 37 % experts
+    sizes = jnp.asarray(np.bincount(slots, minlength=experts), jnp.int32)
+    order = jnp.asarray(np.argsort(slots, kind="stable"), jnp.int32)
+    hook = Hook(activations.rounded_gated(activations.gated_hook("swiglu", None), bf16))
+
+    def gate_up(x, gate, up):
+        return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
+                         gather=Gather(order, 8, in_range=True), epilogue=hook, named=("gate", "up", None))
+
+    def down(h, w):
+        return gemm.gemm(h, w, sizes, compute=bf16, out_dtype=bf16, scatter=order)
+
+    stack = jax.ShapeDtypeStruct((experts, hidden, inter), bf16)
+    return ((gate_up, (jax.ShapeDtypeStruct((tokens, hidden), bf16), stack, stack)),
+            (down, (jax.ShapeDtypeStruct((rows, inter), bf16),
+                    jax.ShapeDtypeStruct((experts, inter, hidden), bf16))))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
+                                  pytest.param("sm103", marks=lowers("sm103"))])
+@pytest.mark.parametrize("tokens", [32, 64])
+def test_a_moe_decodes_gate_up_and_down_read_their_groups_live_rows(name, tokens):
+    """Row 17329: a 256-expert top-8 MoE decode step of 32 or 64 tokens (`_moe_decode`: one or two rows an
+    expert) on a Blackwell: its gathered gate and up and its scattered down projection each take a tile
+    whose launch reads a group's live rows alone (`mosaic_gpu.reads_live_rows`: one CTA's, a rung of whole
+    8-row tiles, `rings.live_rungs`), where every tile read its 128 rows, mostly other experts', over each
+    column tile, and each compiles within the part's resources as its model plans it."""
+    from test_kernel_configs import _compile_tiles
+
+    for fn, shapes in _moe_decode(tokens):
+        with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+            jax.eval_shape(fn, *shapes)
+        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        tile = launch.config
+        assert isinstance(tile, tiling.Tiles), tile
+        with generation.assumed(name):
+            family = pricing.family_of(tile, jnp.bfloat16, generation.gpu_target())
+        assert mosaic_gpu.reads_live_rows(family, tile, dense=False), (fn.__name__, tile)
+        _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} of {tokens} tokens", tile)])
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read

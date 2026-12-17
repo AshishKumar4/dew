@@ -56,9 +56,12 @@ class Ring(rings.Ring):
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType())
-        plgpu.inline_mgpu(arg_types=refs)(GatheredCopies(bytes_, rows.slots))(
+        # A grouped tile's live rows alone read (`rings.Rows.live`), the rest zeroed.
+        live = () if rows.live is None else (jnp.asarray(rows.live, jnp.int32),)
+        plgpu.inline_mgpu(arg_types=refs + (plgpu.Layout.WG_SPLAT(()),) * len(live))(
+            GatheredCopies(bytes_, rows.slots, bounded=bool(live)))(
             source, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
-            self.full.at[pl.ds(slot, 1)])
+            self.full.at[pl.ds(slot, 1)], *live)
 
     def acquire(self, turn: rings.Turn):
         slot = rings.opaque(turn.slot)
@@ -156,6 +159,12 @@ class Committed(Ring):
         operands = (tokens, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)],
                     jnp.asarray(depth * width, jnp.int32), remaining)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat, splat)
+        # A grouped tile's live rows alone gathered (`rings.Rows.live`; a pair's every row, its leader
+        # expecting both CTAs' bytes).
+        bounded = rows.live is not None and not self.topology.paired
+        if bounded:
+            operands += (jnp.asarray(rows.live, jnp.int32),)
+            refs += (splat,)
         if self.topology.paired:
             # Whether this CTA leads its pair (its arrival the leader's alone, `Gathers.arrives`).
             operands += (jnp.asarray(self.topology.leads(), jnp.int32),)
@@ -164,8 +173,8 @@ class Committed(Ring):
             # This step's entries where its await left them (`awaited`): the step's parity (`Ahead.parity`).
             operands += (self.entries, jnp.asarray(ahead.parity, jnp.int32))
             refs += (plgpu.RefType(), splat)
-        plgpu.inline_mgpu(arg_types=refs)(
-            Gathers(bytes_, self.share, ahead is not None, rows.slots, topology=self.topology))(*operands)
+        plgpu.inline_mgpu(arg_types=refs)(Gathers(bytes_, self.share, ahead is not None, rows.slots,
+                                                  topology=self.topology, bounded=bounded))(*operands)
         if ahead is not None:
             @pl.when(ahead.live)
             def _():
@@ -251,16 +260,20 @@ class GatheredCopies:
 
     swizzle: int
     slots: int = 1
+    bounded: bool = False
+    """Whether a last operand states the step's live rows (`rings.Rows.live`): its rows past them zeroed,
+    none of their tokens read (`row_copies`' `live`)."""
 
-    def __call__(self, ctx, source, rows, slot, barrier) -> None:
+    def __call__(self, ctx, source, rows, slot, barrier, *live) -> None:
         del ctx
-        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle, slots=self.slots)
+        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle, slots=self.slots,
+                        live=splat_value(live[0]) if self.bounded else None)
 
 
-def gathered_copies(source, rows, slot, barrier, *, swizzle: int, slots: int = 1) -> None:
+def gathered_copies(source, rows, slot, barrier, *, swizzle: int, slots: int = 1, live=None) -> None:
     """The producer warpgroup's cp.async copies of the slot's rows (`Ring.load`, `row_copies`), tracked at
     `barrier` and the warpgroup's one arrival there once every thread has issued its own."""
-    row_copies(source, rows, slot, swizzle=swizzle, slots=slots)
+    row_copies(source, rows, slot, swizzle=swizzle, slots=slots, live=live)
     tracked = barrier_of(barrier)
     # cp.async.mbarrier.arrive is no arrival: it holds the phase open until this thread's copies land.
     mgpu_nvvm.cp_async_mbarrier_arrive(tracked.get_ptr())
@@ -328,13 +341,14 @@ class _Tiled:
         mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier, cp_size=cp_size)
 
 
-def row_copies(source, rows, slot, *, swizzle: int, slots: int = 1) -> None:
+def row_copies(source, rows, slot, *, swizzle: int, slots: int = 1, live=None) -> None:
     """A warpgroup's cp.async copies of a slot's rows, a row a copy: row `r` of `slot` (`[height, width]`,
     8-row tiles at `swizzle` bytes) row `rows[r] // slots` of `source` (`[tokens, width]`, the step's columns
     of the tokens), each thread its 16-byte pieces in the tiled copy's layout (`_Tiled`), issued and not
     awaited: a ring's tracked at its load barrier (`gathered_copies`), an A100 pipeline's in its cp.async
     groups (`mosaic_sm80.CpAsync`). Its table holds every row a step reads (`mosaic.Transport.bounds_entries`
-    false: extended to every tile's rows)."""
+    false: extended to every tile's rows). With `live` (an i32, a grouped tile's rows before its group's
+    end), a row from it on is zeroed and reads no memory (`cp_size` 0)."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     index = mgpu_ir.IndexType.get()
     tiled = _Tiled.of(source, slot, swizzle)
@@ -347,7 +361,10 @@ def row_copies(source, rows, slot, *, swizzle: int, slots: int = 1) -> None:
                                                        mgpu_arith.constant(i32, column_constant)))
         offset = mgpu_arith.addi(mgpu_arith.muli(token, mgpu_utils.c(row_stride, i64)),
                                  mgpu_arith.muli(column, mgpu_utils.c(column_stride, i64)))
-        tiled.copied(smem_ptr, mgpu_utils.getelementptr(tiled.base, [offset], tiled.gep))
+        size = None if live is None else mgpu_arith.select(
+            mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ult, row, live), mgpu_utils.c(tiled.width, i32),
+            mgpu_utils.c(0, i32))
+        tiled.copied(smem_ptr, mgpu_utils.getelementptr(tiled.base, [offset], tiled.gep), cp_size=size)
 
 
 def _last_entry(remaining):
@@ -518,6 +535,9 @@ class Gathers:
     slots: int = 1
     """Each entry's row its quotient by them (`rings.Rows.slots`), taken as the entry is read."""
     topology: Topology = SINGLE
+    bounded: bool = False
+    """Whether an operand past `remaining` states the step's live rows (`rings.Rows.live`; one CTA's alone):
+    the warps gather the tiles holding them alone, and the arrival expects those tiles' bytes alone."""
 
     @property
     def expects(self) -> bool:
@@ -540,7 +560,9 @@ class Gathers:
         return warp_tiles(self.share, count)
 
     def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *rest) -> None:
-        # A pair's leader flag (`Committed.load`), then the step's entries where read ahead.
+        # The step's live rows where bounded, a pair's leader flag (`Committed.load`), then the step's entries
+        # where read ahead.
+        live, rest = (splat_value(rest[0]), rest[1:]) if self.bounded else (None, rest)
         leads, ahead = (rest[0], rest[1:]) if self.topology.paired else (None, rest)
         i32 = mgpu_ir.IntegerType.get_signless(32)
         index = mgpu_ir.IndexType.get()
@@ -549,11 +571,15 @@ class Gathers:
         width = shape[1] * tile_columns
         element = mgpu_ir.MemRefType(source.type).element_type
         tracked = barrier_of(barrier)
-        # A pair's leader expects every CTA's bytes.
-        total = shape[0] * tile_rows * width * mgpu_utils.bitwidth(element) // 8 * self.topology.ctas
+        # A pair's leader expects every CTA's bytes; a bounded step its live tiles' alone.
+        tile_bytes = tile_rows * width * mgpu_utils.bitwidth(element) // 8
+        live_tiles = None if live is None else mgpu_arith.minui(mgpu_arith.divui(
+            mgpu_arith.addi(live, mgpu_utils.c(tile_rows - 1, i32)), mgpu_utils.c(tile_rows, i32)),
+            mgpu_utils.c(shape[0], i32))
+        total = (mgpu_utils.c(shape[0] * tile_bytes * self.topology.ctas, i32) if live_tiles is None
+                 else mgpu_arith.muli(live_tiles, mgpu_utils.c(tile_bytes, i32)))
         if self.expects:
-            mgpu_nvvm.mbarrier_arrive_expect_tx(tracked.get_ptr(), mgpu_utils.c(total, i32),
-                                                predicate=self.arrives(leads))
+            mgpu_nvvm.mbarrier_arrive_expect_tx(tracked.get_ptr(), total, predicate=self.arrives(leads))
         # The step's column as the warp holds it uniformly, as its rows' entries are (`_entries`).
         start = mgpu_arith.index_cast(index, across.lane_value(splat_value(column), 0))
         issuer = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
@@ -563,9 +589,11 @@ class Gathers:
         positions = _positions(self.share, len(tiles), tile_rows)
         entries = self._entries(rows, positions, held, _last_entry(splat_value(remaining)))
         for at, tile in enumerate(tiles):
+            issues = issuer if live_tiles is None else mgpu_arith.andi(issuer, mgpu_arith.cmpi(
+                mgpu_arith.CmpIPredicate.ult, mgpu_utils.c(tile, i32), live_tiles))
             self._gathered(ctx, source, mgpu_utils.memref_slice(slot, mgpu_utils.ds(tile, 1)),
                            entries[at * tile_rows:(at + 1) * tile_rows], (start, width),
-                           (tile_rows, tile_columns), tracked, issuer)
+                           (tile_rows, tile_columns), tracked, issues)
 
     def _gathered(self, ctx, source, slot, entries: list, columns: tuple, tile: tuple, barrier,
                   issuer) -> None:

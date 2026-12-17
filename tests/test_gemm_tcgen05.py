@@ -178,6 +178,34 @@ def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(
     np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
 
 
+@INTERPRETS
+@pytest.mark.parametrize(("generation_name", "tiles"), [
+    ("sm90", tiling.Tiles(64, 64, 64, 2, 1, family="wgmma")),
+    ("sm90", tiling.Tiles(128, 64, 64, 2, 1, family="wgmma")),
+    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05"))],
+    ids=["wgmma-64", "wgmma-128", "tcgen05-128"])
+def test_a_grouped_decodes_tiles_read_their_groups_live_rows_and_compute_every_group(generation_name, tiles):
+    """Row 17329: a decode step's skinny groups (1, 0, 3, 16, 0, 5, 9 and 0 rows, two rows past them all)
+    on a grouped launch whose tiles read their group's live rows alone (`mosaic_gpu.reads_live_rows`: the
+    least rung of whole 8-row tiles holding them, `rings.live_rungs`), each slot's other rows whatever it
+    last held: each group's rows times its matrix as numpy's, the rows past every group zero. Integers, so
+    every product and sum is exact."""
+    sizes = (1, 0, 3, 16, 0, 5, 9, 0)
+    rows = sum(sizes) + 2
+    rng = np.random.default_rng(41)
+    x = jnp.asarray(rng.integers(-3, 4, size=(rows, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.integers(-3, 4, size=(len(sizes), 128, 64)), jnp.bfloat16)
+    product = functools.partial(mosaic_gpu.gmm, tiles=tiles, out_dtype=jnp.float32, multiprocessors=2,
+                                interpret=grouped_launch.INTERPRETED)
+    with generation.assumed(generation_name):
+        got = jax.jit(product)(x, w, jnp.asarray(sizes, jnp.int32))
+    expected = np.zeros((rows, 64))
+    for group, (end, size) in enumerate(zip(np.cumsum(sizes), sizes, strict=True)):
+        held = np.asarray(x, np.float64)[end - size:end]
+        expected[end - size:end] = held @ np.asarray(w[group], np.float64)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), expected)
+
+
 def _nvfp4_chain_up():
     from test_gemm_nvfp4_chain import _finished_up_projection
 
