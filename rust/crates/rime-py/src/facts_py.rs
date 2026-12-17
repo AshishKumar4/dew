@@ -1476,7 +1476,7 @@ impl PyTargetHandle {
     }
 }
 
-fn extract_target<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PyRef<'py, PyTargetHandle>> {
+pub(crate) fn extract_target<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PyRef<'py, PyTargetHandle>> {
     if let Ok(h) = obj.extract::<PyRef<'py, PyTargetHandle>>() {
         return Ok(h);
     }
