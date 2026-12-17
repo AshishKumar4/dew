@@ -13,7 +13,7 @@ held scan under one scan of their own, outside it. Each scan's sows are stitched
 in pass order, as one scan of every pass sows them (`_published`).
 
 A cached call's traced count runs each later pass it may reach under a switch on it (`counted_passes`), a
-row's own count holding its token out of the passes past it.
+row's or a token's own count holding its tokens out of the passes past it.
 """
 
 from __future__ import annotations
@@ -50,19 +50,20 @@ def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
 
 def counted_passes(looped, x, bank, passes):
     """Every later pass of `looped` (`looping._Passes`) a cached call's traced count `passes` may reach, one
-    for every row or a row's own `[B]` (`DecoderState.passes`), each traced alone over its own collections
-    and run where a row's count reaches it, skipped past every row's (`sown_switch`): the state, bank and
-    publications of the last pass each row's count reaches, every entry of a pass it does not as it stands,
-    a row past its own count taking no token of the pass (a shared cache's entries the last run pass's
+    for every row, a row's own `[B]` (`DecoderState.passes`) or a token's own `[B, S]` (a serving step's
+    one row of its slots' tokens and prompts, `serving_kernel._mixed_step`), each traced alone over its own
+    collections and run where a count reaches it, skipped past every count (`sown_switch`): the state, bank
+    and publications of the last pass each count reaches, every entry of a pass it does not as it stands, a
+    token past its own count taking no part in the pass (a shared cache's entries the last run pass's
     writes); one program for every count."""
-    rows = jnp.ndim(passes) == 1
+    own = jnp.ndim(passes) > 0
 
     def skip(module, carry):
         return carry
     carry = (x, bank, looped.left)
     for step in range(1, looped.loop.steps):
         def run(module, carry, step=step):
-            reached = step < passes if rows else None
+            reached = step < passes if own else None
             given = None if reached is None else (_tokens_held(looped.inputs, reached, carry[0].shape[:2]),
                                                   looped.prelude, looped.injected)
             (x, bank), _, left = looped.stepped(module, carry[:2], step=step, view=looped.own_view(step),
@@ -74,25 +75,26 @@ def counted_passes(looped, x, bank, passes):
 
 
 def _tokens_held(inputs: Mapping, reached: jax.Array, tokens: tuple[int, int]) -> dict:
-    """A pass's call's `inputs` with each row whose count does not reach the pass (`reached` `[B]`) holding
-    no token of it, its `tokens` `[B, S]` invalid in the attention's metadata: the pass writes none of the
-    row's cache entries."""
+    """A pass's call's `inputs` with each token whose count does not reach the pass (`reached`, `[B]` a row's
+    or `[B, S]` a token's) held out of it, invalid among its `tokens` `[B, S]` in the attention's metadata:
+    the pass writes none of its cache entries."""
     metadata = inputs.get("attention_metadata") or AttentionMetadata()
     held = metadata.coordinates
     valid = jnp.ones(tokens, bool) if held is None or held.valid is None else held.valid
-    valid = valid & reached[:, None]
+    valid = valid & (reached[:, None] if reached.ndim == 1 else reached)
     coordinates = (build_coordinates(tokens, valid=valid) if held is None
                    else dataclasses.replace(held, valid=valid))
     return {**inputs, "attention_metadata": dataclasses.replace(metadata, coordinates=coordinates)}
 
 
 def _rows_kept(reached: jax.Array, ran, before):
-    """`ran` where a row's count reaches the pass (`reached` `[B]`), `before` elsewhere, each leaf over its
-    rows (its first axis); a leaf of no rows `ran`."""
+    """`ran` where a count reaches the pass (`reached`, `[B]` a row's or `[B, S]` a token's), `before`
+    elsewhere, each leaf over its leading axes as they hold its rows (and tokens); a leaf held otherwise
+    `ran`, which a held token wrote nothing of (`_tokens_held`)."""
     def kept(new, old):
-        if jnp.ndim(new) == 0 or new.shape[0] != reached.shape[0]:
+        if new.shape[:reached.ndim] != reached.shape:
             return new
-        return jnp.where(reached.reshape(-1, *(1,) * (new.ndim - 1)), new, old)
+        return jnp.where(reached.reshape(*reached.shape, *(1,) * (new.ndim - reached.ndim)), new, old)
     return jax.tree.map(kept, ran, before)
 
 

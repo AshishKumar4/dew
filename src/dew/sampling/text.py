@@ -588,7 +588,13 @@ def prediction_depths(model: nn.Module) -> int:
     return model.num_nextn_predict_layers if isinstance(model, Predicting) else 0
 
 
-def counted(loop_passes: int | jax.Array | None) -> dict[str, int | jax.Array]:
+class CountField(TypedDict, total=False):
+    """A forward's keyword for the count of a looped model's passes it runs (`counted`)."""
+
+    loop_passes: int | jax.Array
+
+
+def counted(loop_passes: int | jax.Array | None) -> CountField:
     """The keyword a call of a looped model takes for a count of its passes (`loop_passes`), none for every
     pass."""
     return {} if loop_passes is None else {"loop_passes": loop_passes}
