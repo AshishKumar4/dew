@@ -79,7 +79,7 @@ structure cert.TarjanResult where
   visited_edges : Std.Usize
 
 /-- [rime_canon::graph::CanonStats]
-    Source: 'crates/rime-canon/src/graph.rs', lines 158:0-166:1
+    Source: 'crates/rime-canon/src/graph.rs', lines 226:0-234:1
     Visibility: public -/
 structure graph.CanonStats where
   nodes_visited : Std.Usize
@@ -98,7 +98,7 @@ structure cert.BatchCanonResult where
   stats : graph.CanonStats
 
 /-- [rime_canon::graph::CanonError]
-    Source: 'crates/rime-canon/src/graph.rs', lines 146:0-155:1
+    Source: 'crates/rime-canon/src/graph.rs', lines 214:0-223:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.CanonError where
@@ -114,7 +114,7 @@ structure cert.GraphSize where
   payload_bytes : Std.U64
 
 /-- [rime_canon::graph::CanonDigest]
-    Source: 'crates/rime-canon/src/graph.rs', lines 169:0-173:1
+    Source: 'crates/rime-canon/src/graph.rs', lines 237:0-241:1
     Visibility: public -/
 structure graph.CanonDigest where
   version : Std.U32

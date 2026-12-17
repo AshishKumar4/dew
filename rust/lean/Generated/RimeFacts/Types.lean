@@ -152,7 +152,7 @@ structure catalog.Clocked where
   gather : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 356:0-365:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 319:0-328:1
     Visibility: public -/
 @[discriminant isize]
 inductive UnitKind where
@@ -166,7 +166,7 @@ inductive UnitKind where
 | Ratio : UnitKind
 
 /-- [rime_facts::ProvenanceKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 309:0-316:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 272:0-279:1
     Visibility: public -/
 @[discriminant isize]
 inductive ProvenanceKind where
@@ -178,7 +178,7 @@ inductive ProvenanceKind where
 | Simulator : ProvenanceKind
 
 /-- [rime_facts::Provenance]
-    Source: 'crates/rime-facts/src/lib.rs', lines 384:0-390:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 347:0-353:1
     Visibility: public -/
 structure Provenance where
   kind : ProvenanceKind
@@ -262,17 +262,12 @@ inductive TargetSm where
 | Tpu7x : TargetSm
 
 /-- [rime_facts::FactsError]
-    Source: 'crates/rime-facts/src/lib.rs', lines 51:0-81:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 51:0-75:1
     Visibility: public -/
 @[discriminant isize]
 inductive FactsError where
 | UnknownTarget : String → FactsError
 | NotCudaTarget : TargetSm → FactsError
-| AssemblerTooOld :
-  TargetSm →
-  (Std.U32 × Std.U32 × Std.U32) →
-  (Std.U32 × Std.U32) →
-  FactsError
 | InvalidRingStages : Std.I64 → FactsError
 | UnrepresentableChains : FactsError
 | InvalidRate : Str → FactsError

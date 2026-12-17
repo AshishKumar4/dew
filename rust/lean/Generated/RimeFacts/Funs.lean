@@ -524,7 +524,7 @@ def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
     else ok self.non_finite
 
 /-- [rime_facts::{rime_facts::TargetSm}::from_u16]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 115:4-143:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 109:4-137:5
     Visibility: public -/
 def TargetSm.from_u16 (code : Std.U16) : Result (Option TargetSm) := do
   match code with
@@ -555,14 +555,14 @@ def TargetSm.from_u16 (code : Std.U16) : Result (Option TargetSm) := do
   | _ => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::as_u16]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 145:4-147:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 139:4-141:5
     Visibility: public -/
 def TargetSm.as_u16 (self : TargetSm) : Result Std.U16 := do
   let self1 := read_discriminant self
   ok (UScalar.cast .U16 self1)
 
 /-- [rime_facts::{rime_facts::TargetSm}::ptx_arch_name]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 150:4-177:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 144:4-171:5
     Visibility: public -/
 def TargetSm.ptx_arch_name (self : TargetSm) : Result (Option Str) := do
   match self with
@@ -592,7 +592,7 @@ def TargetSm.ptx_arch_name (self : TargetSm) : Result (Option Str) := do
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 180:4-193:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 174:4-187:5
     Visibility: public -/
 def TargetSm.min_ptx_isa
   (self : TargetSm) : Result (Option (Std.U32 × Std.U32)) := do
@@ -623,7 +623,7 @@ def TargetSm.min_ptx_isa
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::compute_capability]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 212:4-227:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 190:4-205:5
     Visibility: public -/
 def TargetSm.compute_capability
   (self : TargetSm) : Result (Option (Std.U32 × Std.U32)) := do
@@ -654,7 +654,7 @@ def TargetSm.compute_capability
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::elf_sm_number]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 230:4-235:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 208:4-213:5
     Visibility: public -/
 def TargetSm.elf_sm_number (self : TargetSm) : Result (Option Std.U32) := do
   let o ← TargetSm.compute_capability self
@@ -667,7 +667,7 @@ def TargetSm.elf_sm_number (self : TargetSm) : Result (Option Std.U32) := do
     ok (some i1)
 
 /-- [rime_facts::{rime_facts::TargetSm}::is_arch_accelerated]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 238:4-243:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 216:4-221:5
     Visibility: public -/
 def TargetSm.is_arch_accelerated (self : TargetSm) : Result Bool := do
   match self with
@@ -697,7 +697,7 @@ def TargetSm.is_arch_accelerated (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::{rime_facts::TargetSm}::supports_wgmma]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 245:4-247:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 223:4-225:5
     Visibility: public -/
 def TargetSm.supports_wgmma (self : TargetSm) : Result Bool := do
   match self with
@@ -727,7 +727,7 @@ def TargetSm.supports_wgmma (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::{rime_facts::TargetSm}::supports_tcgen05]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 249:4-251:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 227:4-229:5
     Visibility: public -/
 def TargetSm.supports_tcgen05 (self : TargetSm) : Result Bool := do
   match self with
@@ -757,7 +757,7 @@ def TargetSm.supports_tcgen05 (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::{rime_facts::TargetSm}::supports_tma]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 253:4-269:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 231:4-247:5
     Visibility: public -/
 def TargetSm.supports_tma (self : TargetSm) : Result Bool := do
   match self with

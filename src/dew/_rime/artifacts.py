@@ -23,11 +23,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import _rime
-from dew import _devices
 
 if TYPE_CHECKING:
     import jax
     import jax.export
+
+
+def _default_nvdisasm() -> Path | None:
+    """Lazy wrapper over `dew._devices.nvdisasm` so importing `dew._rime` stays JAX-free."""
+    from dew import _devices
+
+    return _devices.nvdisasm()
 
 BUNDLE_SCHEMA_VERSION: int = _rime.BUNDLE_SCHEMA_VERSION
 LAUNCH_ABI_VERSION: int = _rime.LAUNCH_ABI_VERSION
@@ -294,7 +300,7 @@ def _installed_dist_version(dist_name: str) -> str | None:
 def resolve_cuda_tools(
     preferred_package: str | None = None,
     *,
-    nvdisasm_resolver: Callable[[], Path | None] = _devices.nvdisasm,
+    nvdisasm_resolver: Callable[[], Path | None] = _default_nvdisasm,
 ) -> tuple[Path, Path | None]:
     """Resolves the pinned `ptxas` executable from the declared installed CUDA wheel distribution
     (`nvidia.cu13` under `dewml[cuda13]` or `nvidia.cuda_nvcc` under `dewml[cuda12]`) and discovers
@@ -326,7 +332,7 @@ def resolve_cuda_toolchain(
     ptxas_path: str | None = None,
     *,
     require_compiler: bool = True,
-    nvdisasm_resolver: Callable[[], Path | None] = _devices.nvdisasm,
+    nvdisasm_resolver: Callable[[], Path | None] = _default_nvdisasm,
 ) -> CudaToolchain:
     """Resolves ONE unified CUDA toolchain description (`identity`, `ptxas`, `nvdisasm`).
 
@@ -507,7 +513,7 @@ def compile_gemm_bf16_leaf(
     scratch_dir: str | None = None,
     *,
     with_sass: bool = False,
-    nvdisasm_resolver: Callable[[], Path | None] = _devices.nvdisasm,
+    nvdisasm_resolver: Callable[[], Path | None] = _default_nvdisasm,
 ) -> CompiledKernelImage:
     """Compiles the Vertical Slice #1 BF16 GEMM leaf to a verified CUBIN, installs it into the
     process `ImageRegistry`, and records its authenticated schedule ref under the exact resolved
