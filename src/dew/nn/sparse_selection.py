@@ -215,7 +215,14 @@ TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS), Kernel
 
 
 def top_k_keys(scores, keep, top_k: int) -> jax.Array:
-    """`top_k_selection`'s selection as the `[..., T]` mask the dense kernels read, found with no sort: each
+    """`top_k_selection`'s selection as the boolean `[..., T]` mask the dense kernels read: `top_k_chosen`'s
+    entries."""
+    return top_k_chosen(scores, keep, top_k) != 0
+
+
+def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
+    """`top_k_selection`'s selection as int8 `[..., T]`, nonzero where chosen, as its search writes it (a bit
+    packer reads it so, `selected_bits`: no boolean copy between them), found with no sort: each
     row's `top_k`
     highest-scoring entries among those `keep` allows (broadcast to the scores), ties to the lower entry,
     every allowed entry where fewer are. Its scores' order keys (`_order_keys`: IEEE totalOrder, -0 taken as 0
@@ -229,7 +236,7 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     keep = jnp.broadcast_to(keep, scores.shape)
     count = min(top_k, entries)
     if count == 0:
-        return jnp.zeros(scores.shape, bool)
+        return jnp.zeros(scores.shape, jnp.int8)
     scores = jax.lax.stop_gradient(scores)
     wide = at_least_fp32(scores.dtype).itemsize > 4
     found = _top_k_xla if select(TOP_K, TopKCase(wide)).kernel == 'xla' else _top_k_found
@@ -274,7 +281,7 @@ def _top_k_xla(scores, keep, *, top_k: int) -> jax.Array:
     threshold = jax.lax.top_k(keys, top_k)[0][..., -1:]
     above, tied = keys > threshold, keys == threshold
     quota = top_k - jnp.sum(above, axis=-1, keepdims=True, dtype=jnp.int32)
-    return (above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))) & keep
+    return ((above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))) & keep).astype(jnp.int8)
 
 
 def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
@@ -285,7 +292,7 @@ def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
 
     if rows.holds(scores.shape[1], TOP_K_ROWS):
         return _top_k_rows(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k)
-    return _top_k_tiled(_order_keys(scores, keep), top_k=top_k) & keep
+    return _top_k_tiled(_order_keys(scores, keep), top_k=top_k)
 
 
 def _top_k_tiled(keys, *, top_k: int) -> jax.Array:
@@ -334,7 +341,9 @@ def _top_k_tiled(keys, *, top_k: int) -> jax.Array:
 
         def tie(at, before):
             held = tiles.load(at)
-            tied = held == threshold
+            # A forbidden entry's key (and a pad's) is the least, which no allowed one's is: a row allowing
+            # fewer than k entries takes every allowed one above the least, and no tie at it.
+            tied = (held == threshold) & (threshold != least)
             # A tie's count of the row's ties before it, the tiles' before carried through the scan (exact in
             # fp32, a row's at most 2^24), and the count past this tile.
             ahead, past = row.counted_through(tied, before)
@@ -408,7 +417,7 @@ def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
     beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
     (chosen,) = rows.map_rows(values, choose, out_type=out_type, name="top_k_mask",
                               pad=least if keep is None else 0, ranked=TOP_K_BITS, beside=beside, held=2)
-    return chosen[:, :values.shape[1]] != 0
+    return chosen[:, :values.shape[1]]
 
 
 def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
@@ -492,7 +501,7 @@ def _packed_xla(chosen, entry, own=None, documents=None):
     # `T` entries apart (row 16974: 34 GB of traffic a call for its 268 MiB on a B300).
     if entries:
         seen = jax.vmap(lambda each, at: jnp.take(each, at, axis=1))(chosen, jnp.clip(entry, 0, entries - 1))
-        seen = seen & named[:, None, :]  # [B, Q, 32 W]
+        seen = (seen != 0) & named[:, None, :]  # [B, Q, 32 W]
     else:
         # A selection of no entries chooses no key, and reads no choice.
         seen = jnp.zeros((rows, queries, 32 * words), jnp.bool_)

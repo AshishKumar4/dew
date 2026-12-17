@@ -55,7 +55,14 @@ from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
-from .sparse_selection import index_agreements, rows_mapped, selected_bits, summed_agreements, top_k_keys
+from .sparse_selection import (
+    index_agreements,
+    rows_mapped,
+    selected_bits,
+    summed_agreements,
+    top_k_chosen,
+    top_k_keys,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -207,7 +214,8 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
                 & (windows.document[:, None] == docs[..., None]))
     _sown(indexer, scores, agreements, complete, spec.blocks)
-    chosen = top_k_keys(scores, complete, spec.blocks)
+    # The search's int8 choice the packer reads as written (`top_k_chosen`), no boolean copy between.
+    chosen = top_k_chosen(scores, complete, spec.blocks)
     # The tail starts after the last complete window, even when that window was discarded.
     start = _tail_starts(windows, ends, docs)
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)

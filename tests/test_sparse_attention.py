@@ -595,6 +595,46 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
+def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrote_it():
+    """QSA's selection (`qsa_bits`) of 32768 bf16 queries over 8192 windows traced for a B300, its top-k
+    walked in tiles (`_top_k_tiled`) and its bits packed by their own launch (`packed_bits`): the search's
+    int8 choice `[B, S, G]` read by the packer as the search wrote it (`top_k_chosen`), no comparison or
+    conversion of a selection-sized array between them, where the mask's `!= 0` and the packer's `astype`
+    each formed one, and its `& keep` another pass (20.4 GB a step at 32768 tokens of a 40-layer model on
+    eight B300s)."""
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
+
+    spec, length = QSA(8, 96, 2048, 4), 32768
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+
+    def choose(module, x, docs):
+        query, keys = module(x)
+        return qsa_bits(spec, query, keys, docs, None, lambda turned, first: turned, module,
+                        kept=x.size * x.dtype.itemsize).words
+
+    x = jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16)
+    docs = jax.ShapeDtypeStruct((1, length), jnp.int32)
+    variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype),
+                                                    jnp.ones(docs.shape, docs.dtype), method=choose))
+    with generation.assumed("sm103"):
+        traced = jax.make_jaxpr(lambda v, x, d: indexer.apply(v, x, d, method=choose))(variables, x, docs)
+    equations = list(programs.equations(traced.jaxpr))
+    size = length * (length // spec.indexer_compress_ratio)
+
+    def selection_sized(var) -> bool:
+        aval = getattr(var, "aval", None)
+        return getattr(aval, "size", 0) == size and aval.dtype in (jnp.int8, jnp.bool_)
+
+    kernels = [str(eq.params.get("name")) for eq in equations if eq.primitive in programs.NATIVE_KERNELS]
+    copies = [eq.primitive.name for eq in equations
+              if eq.primitive.name in ("ne", "convert_element_type")
+              and any(map(selection_sized, eq.invars)) and any(map(selection_sized, eq.outvars))]
+    assert any(name.startswith("top_k_mask") for name in kernels), kernels
+    assert not copies, (copies, kernels)
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("entries", "picked", "target"), [
     (1024, 256, "sm90"), (8192, 256, "sm90"), (32768, 256, "sm90"), (32768, 256, "sm100"),
