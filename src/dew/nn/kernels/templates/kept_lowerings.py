@@ -504,10 +504,17 @@ class PallasLowerings:
                 self._bytes -= len(self.held.popitem(last=False)[1])
 
     def identity_of(self, request) -> str | None:
-        """The identity of `request`'s kernel: as the launch that named it states it (`identity`), else, a
-        kernel no launch named (a free-standing `pallas_call`, a row map traced outside any launch), its own
-        body's (`body_identity`)."""
-        return self.identity(request.name) or body_identity(request)
+        """The identity of the kernel `request` asks a lowering of: as the launch that named it states it
+        (`identity`, by its name), none where that launch named kernels of other inputs alike; a kernel no
+        launch named (a free-standing `pallas_call`, a row map traced outside any launch), its own body's
+        (`body_identity`)."""
+        from dew.nn.kernels.templates import kernel_names, refusals
+
+        if (named := self.identity(request.name)) is not None:
+            return named
+        with refusals._GUARD:
+            launched = kernel_names.named(request.name)
+        return None if launched else body_identity(request)
 
     def lookup(self, request) -> bytes | None:
         events = _EVENTS[_kind(request)]
