@@ -1153,8 +1153,9 @@ class ColumnWalk:
     @property
     def registers(self) -> int:
         """The registers a thread holds beside its tiles whatever their width: its scalars' values (a
-        reverse walk's 32 of its 168, uncounted, spilled it)."""
-        return sum(self.scalars)
+        reverse walk's 32 of its 168, uncounted, spilled it) and its sums, each a value its row's stores take
+        once the body has made them all (a sums walk's 55, uncounted, spilled 132 bytes at 255)."""
+        return sum(self.scalars) + self.sums
 
     @property
     def live(self) -> int:
