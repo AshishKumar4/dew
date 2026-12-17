@@ -107,7 +107,8 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
                    ("statistics", index.structure(inputs, tuple(sorted(chain)), outputs)))
 
 
-def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[int, jcore.Var, int | None] | None:
+def _tabled(index: Index, widened: int, square: int,
+            held: set[int]) -> tuple[int, jcore.Var, int | None] | None:
     """The product of the widened row (`widened`'s, `[*rows, parts * columns]`) with a table (`stream_mixes`'
     learned map, `[parts * columns, mixes]` as the product reads it) the launch runs beside the squares: a
     float32 product over the row's whole width of no batch, its row read by it and the square alone; its
