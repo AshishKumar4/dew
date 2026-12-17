@@ -781,6 +781,19 @@ def test_a_draft_of_a_loops_first_passes_writes_their_caches_alone():
                  sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=1)))
 
 
+def test_a_head_wider_than_the_vocabulary_holds_every_token_then_none():
+    """A head asking for more tokens than the vocabulary holds (`Sampling(head=...)` past a small
+    vocabulary) records every token, likeliest first, then -1 and -inf (`strategies.Head.of`; row 17549: its
+    top-k asked for more entries than the scores hold, and its trace failed)."""
+    from dew.sampling.strategies import Head
+
+    scores = jnp.log(jnp.asarray([[0.2, 0.5, 0.3]], jnp.float32))
+    head = jax.jit(Head.of, static_argnums=1)(scores, 5)
+    np.testing.assert_array_equal(np.asarray(head.ids), [[1, 2, 0, -1, -1]])
+    log_probs = np.asarray(head.log_probs)
+    assert np.isfinite(log_probs[0, :3]).all() and np.isneginf(log_probs[0, 3:]).all(), log_probs
+
+
 def test_a_draws_head_is_its_distributions_likeliest_tokens_whichever_strategy_draws():
     """A policy asking for a head (`Sampling.head`) records at each drawn slot the likeliest tokens of the
     distribution that drew it and their log-probabilities (`strategies.Head`), -1 and -inf past those it
