@@ -558,12 +558,15 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
             arguments = jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp")))
             traced = jax.make_jaxpr(gradient)(*arguments)
             split = jax.jit(gradient)(*arguments)
-    # The student's 64 x 32 table, half of it on each device.
+    # The student's 64 x 32 table, half of it on each device, and the frozen teacher's 64 x 48, gathered as
+    # its own product reads it too and taking no gradient.
     gathered, scattered = (collected_dtypes(traced.jaxpr, name, 64 * 32 // 2)
                            for name in ("all_gather", "reduce_scatter"))
     narrow = jnp.dtype(jnp.bfloat16 if precision == "default" else jnp.float32)
     assert gathered == {narrow}, gathered
     assert scattered == {jnp.dtype(jnp.float32)}, scattered
+    teacher = collected_dtypes(traced.jaxpr, "all_gather", 64 * 48 // 2)
+    assert teacher == {narrow}, teacher
     for got, want in zip(jax.tree.leaves(split), jax.tree.leaves(whole), strict=True):
         np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-6)
 
@@ -572,8 +575,14 @@ def test_a_distillation_over_held_trees_draws_both_models_axes():
     """A distillation whose student and teacher hold their trees (pretrained weights, unboxed) reads its
     parameters' axes off a draw of both models anew (`Objective.parameter_axes`, an empty tree): every
     matrix of each names its axes, as a run's placement and Muon's banks read them (row 17556: the draw took
-    each model's held, unboxed tree, and an expert bank's rank-3 kernel lost its axes)."""
+    each model's held, unboxed tree, and an expert bank's rank-3 kernel lost its axes); a tree naming the
+    student's alone draws the teacher from its held one, as before."""
     objective, params = fixture_objective(fixture())
+    # A tree naming the student's alone keeps the teacher's held one.
+    student = {name: tree for name, tree in params.items() if name != TEACHER}
+    drawn = nn.unbox(objective.init(jax.random.key(1), student))
+    for got, held in zip(jax.tree.leaves(drawn[TEACHER]), jax.tree.leaves(params[TEACHER]), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(held))
     axes = objective.parameter_axes()
     matrices = {path for path, leaf in flatten_dict(params).items()
                 if np.ndim(leaf) >= 2 and PROJECTIONS not in path}
@@ -603,7 +612,8 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
     """Under a run's low-precision recipe (FP8's blockwise projections), a distillation's student's
     projections take the recipe and its frozen teacher's none, its targets at its own precision: the
     distillation's step takes the recipe's products the student's own step takes, no more (row 17561: the
-    teacher's projections were quantized too, and the KL's targets moved)."""
+    teacher's projections were quantized too, and the KL's targets moved); a checkpoint whose record names no
+    teacher's recipe resumes as the recipe its numerics state."""
     from dew.nn.kernels import generation
     from dew.nn.numerics import FP8
 
@@ -624,7 +634,17 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
 
     own = taken(objective.student.loss, objective.student_variables(params))
     assert own and len(taken(objective.loss, params)) == len(own), own
-    assert objective.training_record()["teacher_recipe"] is None
+    # A checkpoint written before the record named its teacher's recipe computed the teacher in the run's:
+    # one under a recipe is another computation, one under none resumes.
+    from dew.registry import to_record
+    from dew.training.startup import training_differs
+
+    now = objective.training_record()
+    legacy = {name: value for name, value in now.items() if name != "teacher_recipe"}
+    recipe = to_record(FP8.low_precision, type(FP8.low_precision))
+    assert now["teacher_recipe"] is None
+    assert training_differs({**legacy, "numerics": {"low_precision": recipe}}, now)
+    assert not training_differs({**legacy, "numerics": {"low_precision": None}}, now)
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():

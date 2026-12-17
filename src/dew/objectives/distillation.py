@@ -342,11 +342,12 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         return held or None
 
     def init(self, key: jax.Array, variables: Variables | None = None) -> Variables:
-        """Both models' trees, each drawn from its held one, or from `variables` where given: an empty one
-        draws both anew, as a draw of their axes asks (`Objective.parameter_axes`; row 17556: it drew each
-        over its held, unboxed tree, whose axes a rank-3 expert bank lost)."""
+        """Both models' trees, each drawn from its held one, or from `variables` where given, a teacher it
+        names none of from its own: an empty one draws both anew, as a draw of their axes asks
+        (`Objective.parameter_axes`; row 17556: it drew each over its held, unboxed tree, whose axes a rank-3
+        expert bank lost)."""
         held = dict(self.held_variables() or {}) if variables is None else dict(variables)
-        teacher_held = held.pop(TEACHER, None if variables is None else {})
+        teacher_held = held.pop(TEACHER, {} if variables is not None and not variables else None)
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
         tree = {**self.student.init(student_key, held or None if variables is None else held),
                 TEACHER: self.teacher.init(teacher_key, teacher_held)}
