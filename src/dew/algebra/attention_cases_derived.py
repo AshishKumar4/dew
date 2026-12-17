@@ -9,7 +9,7 @@ Declarations: dew.algebra.attention_cases.key_dropped_cotangents,
   dew.algebra.attention_cases.softcap_tile, dew.algebra.attention_cases.split_kv_merge,
   dew.algebra.attention_cases.values_gradient, dew.algebra.attention_cases.walk_output.
 Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
-egglog 14.0.0.post2; measured on cpu.
+rime 0.1.0; measured on cpu.
 
 Receipts:
 - identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU
@@ -21,15 +21,12 @@ Receipts:
   from the float64 truth before it is taken (dew.algebra.error.choose)
 - linear: docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and decode programs
   (GH200 and A100): within each cell's A/A
-- reuse: docs/design/algebra.md §1.4; a suite's divisions often share a divisor, each reciprocal guarded by
-  its divisor's floor and bound (row 9035). Measured on a GH200 diffusion training step (row 9777): check 1
-  holds and the native program changes, but its device time stays within its A/A of without; dev-only, as it
-  buys no speed
+- reuse: docs/design/algebra.md §1.4; guarded reciprocal reuse; measured on GH200 diffusion training (row
+  9777); dev-only
 - joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
   and the pass runs slower without it
-- summed: a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS on an sm103,
-  which XLA pads to multiples of eight (CublasPadForGemms): three [2, 4096, 8, 2048] bfloat16 copies a call,
-  as many elements as its streams' twice over; as its sums, one fusion reading the streams once
+- summed: a hyper-connections step's mix of four streams padded by CublasPadForGemms; as its float32 sums,
+  one fusion reading the streams once
 """
 
 import functools
@@ -172,19 +169,19 @@ def _split_kv_merge_0(x1, x2, x3, x4, x5, x6):
     v7 = _generated.bound(lax.max_p, x2, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=x1.dtype))
     v8 = _generated.bound(lax.max_p, x5, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=x1.dtype))
     v9 = _generated.bound(lax.max_p, v7, v8)
-    v10 = _generated.bound(lax.sub_p, v8, v9)
+    v10 = _generated.bound(lax.sub_p, v7, v9)
     v11 = lax.exp2_p.bind(v10, accuracy=None)
-    v12 = _generated.bound(lax.mul_p, x6, v11, out_dtype=None)
-    v13 = _generated.bound(lax.sub_p, v7, v9)
+    v12 = _generated.bound(lax.mul_p, x3, v11, out_dtype=None)
+    v13 = _generated.bound(lax.sub_p, v8, v9)
     v14 = lax.exp2_p.bind(v13, accuracy=None)
-    v15 = _generated.bound(lax.mul_p, x3, v14, out_dtype=None)
+    v15 = _generated.bound(lax.mul_p, x6, v14, out_dtype=None)
     v16 = _generated.bound(lax.add_p, v12, v15)
     v17 = lax.broadcast_in_dim_p.bind(
         v11, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v18 = _generated.bound(lax.mul_p, x4, v17, out_dtype=None)
+    v18 = _generated.bound(lax.mul_p, x1, v17, out_dtype=None)
     v19 = lax.broadcast_in_dim_p.bind(
         v14, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v20 = _generated.bound(lax.mul_p, x1, v19, out_dtype=None)
+    v20 = _generated.bound(lax.mul_p, x4, v19, out_dtype=None)
     v21 = _generated.bound(lax.add_p, v18, v20)
     return (v21, v9, v16)
 

@@ -8,9 +8,11 @@ from collections.abc import Iterator
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report, resources
 from dew.nn.kernels.templates.gemm import pricing, tiling
+from dew.nn.kernels.templates.gemm.mosaic_gpu import LaunchRoles
 
 
-def _stated(op, ba, config: tiling.Tiles, top: int, target) -> tuple[dict[str, int] | None, bool]:
+def _stated(op, ba, config: tiling.Tiles, top: int, roles: LaunchRoles, target
+            ) -> tuple[dict[str, int] | None, bool]:
     """The stated producer cap `{op.KERNEL: cap}` where the consumers' model exceeds `top` (the cap leaving
     them their stated registers, `resources.stated_producer`), and whether starting above the floor fits
     (`False` when `stated_producer` is None). Either family's: a tensor-memory one's start (`started`), and a
@@ -19,17 +21,8 @@ def _stated(op, ba, config: tiling.Tiles, top: int, target) -> tuple[dict[str, i
     regs = op.registers(ba, config, target)
     if regs is None or regs <= top:
         return None, True
-    _, consumers, warpgroups = _roles(op, ba, config, target)
-    cap = resources.stated_producer(regs, warpgroups, consumers, config.programs)
+    cap = resources.stated_producer(regs, roles.warpgroups, roles.raised, config.programs)
     return (None, False) if cap is None else ({op.KERNEL: cap}, True)
-
-
-def _roles(op, ba, config: tiling.Tiles, target) -> tuple:
-    """`config`'s family on `target`, its program's raised warpgroups (its consumers and a rewriting role,
-    `op.rewritten`) and all its warpgroups (`mosaic.Family.warpgroups`: a producer's beside them)."""
-    family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-    consumers = config.warpgroups + op.rewritten(ba, family)
-    return family, consumers, family.warpgroups(consumers)
 
 
 def started(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
@@ -45,35 +38,35 @@ def started(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
     with generation.as_target(target):
         # Its ladder's top read last: a derivation weighs each candidate's start (a 4B step's analyses read
         # it 28,000 times), most of them a warpgroup MMA's, whose consumers hold registers.
-        family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        if (config.producers.of(op.KERNEL) is not None
-                or not family.tensor_columns(pricing.tile_columns(config, family), 1)):
+        if config.producers.of(op.KERNEL) is not None:
             return config
-        top = _top(op, ba, config, target)
+        family = op.launch_family(ba, config, target)
+        if not family.tensor_columns(pricing.tile_columns(config, family), 1):
+            return config
+        roles = op.launch_roles(ba, config, target, family)
+        top = _top(ba, config, roles)
         if top is None:
             return config
-        stated, fits = _stated(op, ba, config, top, target)
+        stated, fits = _stated(op, ba, config, top, roles, target)
         if not fits:
             return config
         stepped = config.producers.stepped({op.KERNEL: top}, stated)
         return config if stepped is None else dataclasses.replace(config, producers=stepped)
 
 
-def _top(op, ba, config: tiling.Tiles, target=None) -> int | None:
+def _top(ba, config: tiling.Tiles, roles: LaunchRoles) -> int | None:
     """The top of `config`'s producer's ladder, its program's entry share (`resources.entry_registers`),
     where its program has a producer, that producer gathers a step's rows (`mosaic.Family.gathers_rows`, a
     table among the call's) and its roles move registers at all (`resources.role_moves`); None elsewhere: a
     B200's tensor-memory launch of one consumer enters every role at the raise ceiling, where each
-    setmaxnreg rung compiled the same program again (row 17326)."""
-    target = op.launch_target() if target is None else target
-    with generation.as_target(target):
-        family, consumers, warpgroups = _roles(op, ba, config, target)
-        gathers = (family.gathers_rows
-                   and any(table is not None for table in _tables(ba.arguments.get('gather'))))
-        if (warpgroups <= consumers or not gathers
-                or not resources.role_moves(family, warpgroups, consumers, None, config.programs)):
-            return None
-        return resources.entry_registers(warpgroups, config.programs)
+    setmaxnreg rung compiled the same program again (row 17326). Read under its launch's target."""
+    family, warpgroups, raised = roles.family, roles.warpgroups, roles.raised
+    gathers = (family.gathers_rows
+               and any(table is not None for table in _tables(ba.arguments.get('gather'))))
+    if (warpgroups <= raised or not gathers
+            or not resources.role_moves(family, warpgroups, raised, None, config.programs)):
+        return None
+    return resources.entry_registers(warpgroups, config.programs)
 
 
 def rungs(op, ba, config: tiling.Tiles, target=None) -> Iterator[tiling.Tiles]:
@@ -89,22 +82,30 @@ def rungs(op, ba, config: tiling.Tiles, target=None) -> Iterator[tiling.Tiles]:
     every rung to 128, held at 120 (consumers 192) and, past its model there, stepped down to 128 x 64. A
     rung below the last it gave whose consumers raise no higher (`resources.raised_registers`, in
     setmaxnreg's steps: an H100's two consumers gain a step at every second step of their producer's) holds
-    nothing the last did not, its producer only fewer registers, so it is passed (row 17326)."""
+    nothing one did not, its producer only fewer registers, so it is passed (row 17326): every budget the
+    walk took or was refused at, its producer's cap and its consumers' registers, the refused tile's own
+    among them (rows 17348, 17364: a tile refused at 152, its two consumers' 176, took 144's 176 again, once
+    across the jump to its ladder's top)."""
     target = op.launch_target() if target is None else target
     with generation.as_target(target):
-        top = _top(op, ba, config, target)
+        roles = op.launch_roles(ba, config, target)
+        top = _top(ba, config, roles)
         if top is None or not _spilled(op, ba, config, target):
             return
-        stated, _ = _stated(op, ba, config, top, target)
-        _, consumers, _ = _roles(op, ba, config, target)
-        last = None
+        stated, _ = _stated(op, ba, config, top, roles, target)
+
+        def held(cap: int | None) -> tuple[int, int] | None:
+            # The rung's producer cap and the registers its consumers raise to beside it.
+            return None if cap is None else (cap, resources.raised_registers(roles.raised, config.programs,
+                                                                               producer=cap))
+
+        tried = [budget for budget in (held(config.producers.of(op.KERNEL)),) if budget is not None]
         while (stepped := config.producers.stepped({op.KERNEL: top}, stated)) is not None:
             config = dataclasses.replace(config, producers=stepped)
-            cap = stepped.of(op.KERNEL)
-            raised = resources.raised_registers(consumers, config.programs, producer=cap)
-            if cap is not None and last is not None and cap < last[0] and raised <= last[1]:
-                continue
-            last = None if cap is None else (cap, raised)
+            if (rung := held(stepped.of(op.KERNEL))) is not None:
+                if any(rung[0] <= cap and rung[1] <= raised for cap, raised in tried):
+                    continue
+                tried.append(rung)
             yield config
 
 

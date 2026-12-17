@@ -3,7 +3,6 @@
 
 import dataclasses
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
@@ -584,6 +583,36 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
     _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
+    """Row 17374: a decode step's 63 tokens, top-8 of 16 experts (three empty), read through their table by a
+    B200's gathered tcgen05 launch. TMA's four-row gathers address the tokens by the source's own extents
+    (the kernel argument's descriptor, untiled), which hold any count of rows; the copy's 8-row tiling of
+    the source only checks a view of it, rounded down, where it refused the 63 rows 8 does not divide. Its
+    kernel compiles within the B200's resources."""
+    from test_kernel_configs import _compile_tiles
+
+    bf16, experts, depth, width, tokens = jnp.bfloat16, 16, 512, 512, 63
+    sizes = jnp.asarray(np.bincount(np.arange(8 * tokens) % 13, minlength=experts), jnp.int32)
+    table = jnp.arange(8 * tokens, dtype=jnp.int32) % tokens
+
+    def product(x, w):
+        return gemm.gemm(x, w, sizes, compute=bf16, out_dtype=bf16, gather=table)
+
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16),
+              jax.ShapeDtypeStruct((experts, depth, width), bf16))
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.make_jaxpr(product)(*shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles) and tile.family.startswith("tcgen05"), tile
+    launch = mosaic_launches[0]
+    held = launch.arguments.arguments["tokens"].shape
+    assert held[0] == tokens, held
+    _compile_tiles("sm100", launch.op, launch.arguments, [("gathered decode of 63 tokens", tile)])
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
@@ -648,28 +677,44 @@ def test_a_b200_gathered_tile_entering_its_roles_at_the_raise_ceiling_walks_no_p
         assert not list(producers.rungs(op, ba, tile, target))
 
 
-def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_raising_its_consumers():
-    """Row 17326: an H100's gathered pair tile of two consumers a compile refused spilling: each rung its
-    producer's ladder steps down to raises its consumers' registers past the rung above it
-    (`resources.raised_registers`), the setmaxnreg step of a producer each other step of theirs, so no rung
-    is one the last compile ran with its producer's registers fewer."""
+@pytest.mark.parametrize("start", ["unstated", "stated-152", "stated-model"])
+def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_budget_does_not_hold(start):
+    """Rows 17326, 17348, 17364: an H100's gathered pair tile of two consumers a compile refused spilling, its
+    producer unstated, at a cap (152, its consumers' 176), or at the cap its consumers' model leaves it (a
+    fused gated pair read a chunk at a time, `ColumnLocal`, whose ladder jumps from that cap to its top):
+    no rung its ladder steps to gives its producer and its consumers no more registers than a budget the
+    walk took or was refused at, the refused tile's own among them (`resources.raised_registers`, the
+    setmaxnreg step of a producer each other step of theirs, `producers.rungs`)."""
     from dew.nn.activations import gated_hook, rounded_gated
     from dew.nn.kernels.templates import report, resources
     from dew.nn.kernels.templates.gemm import producers
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
-    op, ba = _gathered_pair(Hook(rounded_gated(gated_hook("swiglu"), jnp.bfloat16)), 512)
+    gated = rounded_gated(gated_hook("swiglu"), jnp.bfloat16)
+    modelled = start == "stated-model"
+    op, ba = _gathered_pair(Hook(ColumnLocal(gated, rows_local=True) if modelled else gated),
+                            2048 if modelled else 512)
     with generation.assumed("sm90"), report.refusals():
         target = generation.gpu_target()
         derived = op.derived(ba, target)
         assert derived is not None
-        tile = dataclasses.replace(derived, warpgroups=2, producers=resources.Producers())
-        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
-        consumers = tile.warpgroups + op.rewritten(ba, pricing.family_of(tile, jnp.bfloat16, target))
-        caps = [rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target)]
-        raised = [resources.raised_registers(consumers, tile.programs, producer=cap) for cap in caps]
-    steps = list(zip(caps, raised, strict=True))
-    descents = [(above, below) for above, below in itertools.pairwise(steps) if below[0] < above[0]]
-    assert len(descents) > 2 and all(below[1] > above[1] for above, below in descents), steps
+        tile = dataclasses.replace(derived, warpgroups=2, producers=resources.Producers(),
+                                   **({"block_n": 128, "stages": 3, "grid_block_n": 4} if modelled else {}))
+        identity = report._identity(op, ba, target)
+        if start != "unstated":
+            report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+            cap = 152 if start == "stated-152" else next(producers.rungs(op, ba, tile, target)).producers.of(
+                op.KERNEL)
+            tile = dataclasses.replace(tile, producers=resources.Producers().held({op.KERNEL: cap}))
+        report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+        family = pricing.family_of(tile, jnp.bfloat16, target)
+        raised = tile.warpgroups + mosaic_gpu.rewriters(family, op.rewritten(ba, family))
+        caps = [*([] if start == "unstated" else [tile.producers.of(op.KERNEL)]),
+                *(rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target))]
+        budgets = [(cap, resources.raised_registers(raised, tile.programs, producer=cap)) for cap in caps]
+    dominated = [(at, budget) for at, budget in enumerate(budgets)
+                 if any(budget[0] <= cap and budget[1] <= raised for cap, raised in budgets[:at])]
+    assert len(budgets) > 3 and not dominated, (budgets, dominated)
 
 
 def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_band():

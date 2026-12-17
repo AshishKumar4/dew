@@ -1242,51 +1242,67 @@ def projected_flat_rows_with_a_column_bias(x, w, bias):
     return (product + bias.astype(jnp.float32)).astype(jnp.bfloat16)
 
 
-@pytest.mark.mesh(devices=2)
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
                                                  ("Explicit", "rows in one axis"),
-                                                 ("Explicit", "unit row bias"),
+                                                 ("Explicit", "unit row bias"), ("Mixed", "rows in one axis"),
+                                                 ("Sequence", "rows"), ("Sequence", "flat"),
+                                                 ("Sequence", "flat batch"),
+                                                 ("Explicit sequence", "rows"),
                                                  ("Auto", "permuted"), ("Auto", "its matrix"),
                                                  ("Auto", "column bias"), ("Auto", "scalar"),
                                                  ("Auto", "widened rows"), ("Auto", "widened 8-bit rows")])
 def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type, term):
     """An H100's projection with its epilogue at the compile point, its batch split by an fsdp axis the step
-    leaves to the partitioner or places Explicit (a step-level product under fully sharded data
-    parallelism), which no launch reads whole (the template's `placement`), is the template's on each
-    device's 128 rows with its epilogue fused (`algebra.shards`: one map over the region, its matrix whole on
-    each device; a term held flat split as the rows it is laid onto, where the launch takes the region),
-    and computes as written, bit for bit;
-    so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
-    split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
-    region mapped; rows held in one axis, placed Explicit, a column bias as wide as they are many or a unit
-    row's (`[1, C]`), the region mapped, its bias whole (`fusion.along_rows`); an epilogue scaling by a
-    traced scalar's reciprocal formed in a call, which the launch's analysis runs inlined under the map's
-    own mesh (`programs.bound`), the region mapped; and a B300's bare
-    fp32 product of bf16 or 8-bit rows widened before it reads them narrow, one part of them (its widening
-    the launch's prologue, `fused_gemm.Analysis.widened`, its selector deciding it alone), the region
-    mapped. Rewritten
-    as it traces, which a derivative may follow, it is not mapped: its transpose would round the matrix's
-    gradient on each device before pooling them, and its gradients are the program's as written."""
+    leaves to the partitioner or places Explicit (a step-level product under fully sharded data parallelism),
+    which no launch reads whole (the template's `placement`), is the template's on each device's 128 rows with
+    its epilogue fused (`algebra.shards`: one map over the region, its matrix whole on each device; a term
+    held flat laid onto the rows by its reshape, left outside the region (`fusion._row_forming`), split as the
+    rows, where the launch takes the region), and computes as written, bit for bit; so does one whose term a
+    reshape lays onto its rows transposed, the region mapped, or whose matrix is its term too; a column bias
+    as wide as the rows' sequence axis is long is whole on each device, the region mapped; rows held in one
+    axis, placed Explicit, a column bias as wide as they are many or a unit row's (`[1, C]`), the region
+    mapped, its bias whole (`fusion.along_rows`), and on four devices of an Auto data axis beside the Explicit
+    fsdp one, each device's 64 rows (`sharding.rows_on_mesh`, the one decision a router's logits and a model's
+    projections read too); rows on four devices of an Explicit data axis splitting their batch beside a
+    sequence one splitting their sequence, Auto or Explicit (a placement no flattening of the whole rows
+    keeps), each device's 64 rows, mapped as they are held and laid flat within the map
+    (`fusion.LaidRows.local`), a term held flat (`[B * S * C]`, `[B, S * C]`) laid onto them by its reshape
+    before the map; an epilogue scaling by a traced scalar's reciprocal formed in a call, which the launch's
+    analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped; and a B300's bare
+    fp32 product of bf16 or 8-bit rows widened before it reads them narrow, one part of them (its widening the
+    launch's prologue, `fused_gemm.Analysis.widened`, its selector deciding it alone), the region mapped.
+    Rewritten as it traces, which a derivative may follow, it is not mapped: its transpose would round the
+    matrix's gradient on each device before pooling them, and its gradients are the program's as written."""
     from flax import linen as nn
     from jax.extend.core import jaxpr_as_fun
     from jax.sharding import AxisType, NamedSharding
 
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import tuning
+    from dew.mesh import DEFAULT_RULES, spec_axes
+    from dew.nn.kernels import projections, tuning
     from dew.nn.programs import equations
+    from dew.nn.sharding import automatic_axes
+    from dew.training import MeshSpec
 
-    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(getattr(AxisType, axis_type),),
-                         devices=jax.devices()[:2])
+    # Mixed: four devices, an Auto data axis beside an Explicit fsdp one, both splitting whole rows;
+    # Sequence: an Explicit data axis splitting the batch beside an Auto or Explicit sequence axis.
+    meshes = {"Mixed": MeshSpec(fsdp=2, explicit=("fsdp",)),
+              "Sequence": MeshSpec(sequence=2, explicit=("data",)),
+              "Explicit sequence": MeshSpec(sequence=2, explicit=("data", "sequence"))}
+    placed = {"Sequence": P("data"), "Explicit sequence": P("data", "sequence")}
+    mesh = (meshes[axis_type].build(jax.devices()[:4]) if axis_type in meshes else
+            jax.make_mesh((2,), ("fsdp",), axis_types=(getattr(AxisType, axis_type),),
+                          devices=jax.devices()[:2]))
     x, w, _, drawn = draw()
-    rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
+    rows = None if axis_type == "Auto" else NamedSharding(mesh, placed.get(axis_type, P("fsdp")))
     layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
              "scalar": projected_over_a_scalar, "column bias": projected_with_a_column_bias,
              "widened rows": projected_from_widened_rows, "widened 8-bit rows": projected_from_widened_rows,
              "rows in one axis": projected_flat_rows_with_a_column_bias,
              "unit row bias": projected_flat_rows_with_a_column_bias}.get(term, projected_with_a_float32_term)
     added = drawn.astype(jnp.float32)
-    if term in ("rows", "flat"):
-        added = added.reshape(-1 if term == "flat" else (2, 128, 256))
+    if term in ("rows", "flat", "flat batch"):
+        added = added.reshape({"rows": (2, 128, 256), "flat": (-1,), "flat batch": (2, -1)}[term])
     if term == "its matrix":
         x, w = x[:, :256].astype(jnp.float32), drawn.astype(jnp.float32)
     if term == "column bias":
@@ -1314,6 +1330,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
             return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
 
         assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
+        if axis_type != "Auto" and term == "rows in one axis":
+            # A router's logits and a model's projection rows read the one decision (`moe.Router.routed`,
+            # `projections.shard_placement`): every active axis splitting whole rows, Auto and Explicit,
+            # an Explicit one past the first two row dimensions too (a router's `[B, H, W, D]` on `W`).
+            for shape, spec in (((4, 64, 8), P("fsdp")), ((4, 2, 64, 8), P(None, None, "fsdp"))):
+                split = projections.rows_split(jax.ShapeDtypeStruct(shape, jnp.float32,
+                                                                    sharding=NamedSharding(mesh, spec)))
+                assert split is not None and set(spec_axes(split)) == set(automatic_axes()), (spec, split)
     if term.startswith("widened"):
         # Each device's launches count its bf16 or 8-bit rows one part, computed in fp32: their terms walk
         # the rows once for each of the matrix's three parts, never against a widened copy's three parts.
@@ -1321,14 +1345,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
                   if "tokens" in observed.arguments.arguments]
         assert {rows for rows, _ in tokens} == {128}, tokens
         assert sum(depth for _, depth in tokens) == 3 * x.shape[-1], tokens
-    if term in ("rows", "flat", "column bias", "scalar", "widened rows", "widened 8-bit rows",
-                "rows in one axis", "unit row bias"):
+    if term in ("rows", "flat", "flat batch", "permuted", "column bias", "scalar", "widened rows",
+                "widened 8-bit rows", "rows in one axis", "unit row bias"):
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
-    if term in ("rows", "column bias", "rows in one axis", "unit row bias"):
+    if term in ("rows", "flat", "flat batch", "permuted", "column bias", "rows in one axis", "unit row bias"):
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
                      if "tokens" in observed.arguments.arguments}
-        assert rows_read == {128}, launches
+        assert rows_read == {x.shape[0] // mesh.devices.size}, launches
 
 
 def exact_products_over_a_scalar(x, scale, *matrices):
