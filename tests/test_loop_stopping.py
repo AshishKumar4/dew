@@ -162,47 +162,67 @@ def test_a_call_given_its_attentions_visibility_keeps_each_row_one_unit():
     assert call_units({"attention_metadata": given})[1:3] == (None, 1)
 
 
-WIDE_ROWS, WIDE_DOCUMENT, PADDING = 32, 64, 8
-"""A packed batch at a size a run trains: 32 rows of two documents of 64 tokens, eight slots of padding past
-them where a call pads its rows on the right."""
+PADDING = 8
+"""The slots of padding past a right-padded call's documents."""
+
+FUSED = {
+    "sm90 flash, 32 rows of two documents": ("sm90", "flash", 32, 64, False),
+    "sm90 flash, 32 rows of two documents right-padded": ("sm90", "flash", 32, 64, True),
+    "sm90 flash, 2 rows of 32 documents right-padded": ("sm90", "flash", 2, 4, True),
+    "sm103, 32 rows of two documents right-padded": ("sm103", None, 32, 64, True),
+    "sm103, 2 rows of 32 documents": ("sm103", None, 2, 4, False),
+}
+"""Packed calls at sizes a run trains, each its GPU (compile-only), the attention named (FlashAttention) or
+its route left to the selector (None), its rows, its documents' tokens (128 slots of documents a row) and
+whether it pads its rows on the right."""
 
 
-@pytest.mark.parametrize("padded", [False, True], ids=["unpadded", "right-padded"])
-def test_a_bf16_packed_stops_compacted_pass_attends_by_flashs_launch_as_its_whole_call_does(padded):
-    """A bf16 packed call's stop on an H100 (sm90, compile-only), FlashAttention named (`generation.chosen`),
-    32 rows of two documents of 64 tokens, unpadded or right-padded (`Coordinates.right_padded`, its valid
-    tokens marked): every attention of the call running every pass over every row and of its compacted
-    passes is Flash's launch, its packed sequences taking the call unrefused (`Route.refusal`) and launched
-    in its program (an `ffi_call` of Flash's), each compacted layout within the 64 its packed sequences hold
-    (`Repack.capacities`), where a compacted pass marked its right-padded call's valid tokens, which Flash's
-    packed sequences cannot express, or bounded each compacted row by its group's every document, 129
-    (row 17536's review)."""
+@pytest.mark.parametrize("case", list(FUSED))
+def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole_call_takes(case):
+    """A bf16 packed call's stop on a GPU (compile-only, `FUSED`): every attention of the call running every
+    pass over every row and of its compacted passes takes one fused route, none refused (`Route.refusal`)
+    and none XLA's, and is launched in its program (an `ffi_call` of FlashAttention's, or the template's
+    opaque kernel), FlashAttention where named: each compacted layout within the 64 its packed sequences
+    hold (`Repack.capacities`), two rows' 32 documents of four tokens one compacted row's, where a compacted
+    pass marked its right-padded call's valid tokens, which packed sequences cannot express, or bounded each
+    compacted row by its group's every document, 129 (row 17536's review)."""
     from jax.sharding import Mesh
 
     from dew.nn import programs
     from dew.nn.kernels import generation
 
+    target, named, rows, document, padded = FUSED[case]
     loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="token", exit_threshold=0.5)
-    length = 2 * WIDE_DOCUMENT + (PADDING if padded else 0)
+    length = 128 + (PADDING if padded else 0)
     looped = tiny(num_layers=4, dtype="bfloat16", loop=loop, max_seq_len=length)
-    ids = jnp.zeros((WIDE_ROWS, length), jnp.int32)
-    segments = jnp.asarray([[1] * WIDE_DOCUMENT + [2] * (length - WIDE_DOCUMENT)] * WIDE_ROWS)
-    valid = jnp.arange(length) < 2 * WIDE_DOCUMENT
-    padding = {"valid": jnp.broadcast_to(valid, ids.shape), "right_padded": True} if padded else {}
-    packed = coordinates(segments=segments, max_segments=2, **padding)
+    ids = jnp.zeros((rows, length), jnp.int32)
+    slots = jnp.arange(length)
+    segments = jnp.broadcast_to(jnp.minimum(slots, 127) // document + 1, ids.shape)
+    padding = {"valid": jnp.broadcast_to(slots < 128, ids.shape), "right_padded": True} if padded else {}
+    packed = coordinates(segments=segments, max_segments=128 // document, **padding)
     variables = jax.eval_shape(lambda: looped.init(jax.random.key(0), ids, coordinates=packed))
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), target)
+
+    chosen = {} if named is None else {"attention": named}
+
+    def fused(found) -> bool:
+        # A fused attention's launch: FlashAttention's custom call, or the template's opaque kernel.
+        if found.primitive.name == "ffi_call":
+            return "flash" in str(found.params.get("target_name"))
+        named_as = found.params.get("name") or found.params.get("name_and_src_info")
+        return programs.opaque(found) and str(named_as).startswith("attention_")
 
     def launched(opened) -> tuple[set, int]:
-        with (generation.assumed("sm90"), generation.chosen(attention="flash"),
-              generation.routes() as routes, jax.sharding.use_abstract_mesh(mesh)):
+        with (generation.assumed(target), generation.chosen(**chosen), generation.routes() as routes,
+              jax.sharding.use_abstract_mesh(mesh)):
             traced = jax.make_jaxpr(lambda values: looped.apply(values, ids, coordinates=packed,
                                                                 mutable=opened))(variables)
-        launches = [found for found in programs.equations(traced.jaxpr) if found.primitive.name == "ffi_call"
-                    and "flash" in str(found.params.get("target_name"))]
+        launches = [found for found in programs.equations(traced.jaxpr) if fused(found)]
         attended = {(route.kernel, route.refusal) for route in routes if route.choice == "attention"}
         return attended, len(launches)
 
     whole, compacted = launched([EXIT_PASSES, "intermediates"]), launched([EXIT_PASSES])
-    assert whole[0] == compacted[0] == {("flash", None)}, (whole, compacted)
+    assert whole[0] == compacted[0] and len(whole[0]) == 1, (whole, compacted)
+    ((kernel, refusal),) = whole[0]
+    assert refusal is None and kernel != "xla" and kernel == (named or kernel), (whole, compacted)
     assert whole[1] and compacted[1], (whole, compacted)
