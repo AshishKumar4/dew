@@ -539,9 +539,8 @@ class Asynchronous:
         version = self.weights.version
         key = jax.random.fold_in(self._key, self._submissions)
         self._submissions += 1
-        # A count of a looped model's passes the source is handed where the run draws one.
-        counted = {} if group.passes is None else {"loop_passes": group.passes}
-        futures = self.source.submit(group.task, len(samples), version=version, key=key, **counted)
+        futures = self.source.submit(group.task, len(samples), version=version, key=key,
+                                     loop_passes=group.passes)
         group.live.extend(_Sample(index, attempt, version, future)
                           for (index, attempt), future in zip(samples, futures, strict=True))
 

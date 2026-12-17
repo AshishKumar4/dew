@@ -42,11 +42,11 @@ class Watched:
         self.changed = threading.Condition()
         self._samples = {}
 
-    def submit(self, task, samples, *, version, key):
+    def submit(self, task, samples, *, version, key, loop_passes=None):
         self.keys.append(tuple(int(word) for word in jax.random.key_data(key)))
         with self.changed:
             serial = len(self.submitted)
-            futures = self.source.submit(task, samples, version=version, key=key)
+            futures = self.source.submit(task, samples, version=version, key=key, loop_passes=loop_passes)
             self.submitted.append((task.id, self.round, futures))
             self._samples.update({future: (serial, sample) for sample, future in enumerate(futures)})
             self.changed.notify_all()
