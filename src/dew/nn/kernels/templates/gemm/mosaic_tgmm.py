@@ -488,8 +488,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
             k_major=k_major, stepped=stepped, programs=pairs, tiles=tiles, parts=parts, tail=tail, grid=grid)
 
         def scope(fixed_smems, fixed_barriers, parted, *meeting, streams):
-            halves = meeting[0] if meeting else None
-            names = tuple(allocations.blocks)
+            halves, names = (meeting[0] if meeting else None), tuple(allocations.blocks)
 
             def issue(wg, tile, walk, *, active):
                 g_i, depth, _, steps, start, _, _, head = tile
