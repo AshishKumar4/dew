@@ -370,8 +370,8 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel(mixer)
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
     token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
     operands, `decode_kernel`): lowered for an sm103, the verify makes every custom call one decode token
-    makes (row 17289's review: its tokens ran the portable recurrence, the decode token's kernel switched
-    off by the staging). Each mixer at a head's widths its kernel takes."""
+    makes, each of its shapes (row 17289's review: its tokens ran the portable recurrence or the stepped rule
+    alone, the decode token's fused kernel switched off by the staging). Each mixer at a head's widths its kernel takes."""
     import collections
 
     from dew.nn.inputs import ModelInputs
@@ -406,7 +406,10 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel(mixer)
         for step, width in ((decoded, ()), (verified, (block,))):
             given = jnp.zeros((rows, *width), jnp.int32)
             lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
-            calls.append(collections.Counter(call.target for call in custom_calls(lowered)))
+            # Each launch by its kernel and the shapes it reads and writes: the fused token's apart from the
+            # stepped rule's alone.
+            calls.append(collections.Counter((call.target, call.operands, call.results)
+                                             for call in custom_calls(lowered)))
     token, staged = calls
     assert token and staged >= token, (token, staged)
 
