@@ -427,6 +427,7 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     floors = _floors(session, builder, region, reductions)
     leaves_payload, params_payload = cost.region_payload(region, tile.target)
     literals_contract, _ = cost.region_contract(region)
+    states_contract = cost.region_states(region, reductions)
     checked = ALGEBRA.value.checked
     planned = session.run_derivation_plan(
         plan.walking_id, plan.decoupled_name, plan.decoupled_id, plan.moments,
@@ -435,6 +436,7 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
         tile.target, leaves_payload, params_payload,
         growth=tile.saturation.growth, iter_depth=tile.saturation.depth,
         exact=tile.declaration.exact, checked=checked, literals=literals_contract,
+        states=states_contract, rescaled_ops=sorted(tile.rescaled),
     )
     chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
         planned["outcome"], exact=tile.declaration.exact, checked=checked
