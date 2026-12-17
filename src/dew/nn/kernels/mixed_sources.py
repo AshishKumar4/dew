@@ -306,7 +306,8 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
 
     parts = []
     for group in _groups(read, walk_of):
-        def body(parts_read, scalars, table_tiles, count=len(group)):
+        def body(parts_read, scalars, table_tiles, group=group):
+            count = len(group)
             values = [operand[0] for operand in parts_read]
             weights_row, shares_row, omega = scalars
             out = 0.0
@@ -440,7 +441,8 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
 
     source_bars, queries_bar, bias_bars = [], [], []
     for group in _groups(read, walk_of):
-        def body(parts_read, scalars, table_tiles, count=len(group)):
+        def body(parts_read, scalars, table_tiles, group=group):
+            count = len(group)
             values = [operand[0] for operand in parts_read[:count]]
             out_bar = parts_read[count][0]
             stream_bar = parts_read[count + 1][0] if stream else None
