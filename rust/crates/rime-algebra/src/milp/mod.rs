@@ -16,6 +16,7 @@
 mod session;
 
 pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices, ResolvedMilpOutcome};
+#[cfg(test)]
 pub(crate) use session::validate_milp_primal_reply;
 
 use std::path::{Path, PathBuf};

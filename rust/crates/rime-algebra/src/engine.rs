@@ -437,6 +437,7 @@ pub struct ExtractedRegionResult {
 
 pub use crate::milp::{MilpSession, MilpStepProblem, ResolvedMilpChoices, ResolvedMilpOutcome};
 #[cfg(test)]
+#[cfg(test)]
 use crate::milp::validate_milp_primal_reply;
 
 
