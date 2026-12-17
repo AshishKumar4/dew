@@ -677,11 +677,11 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_bu
                 op.KERNEL)
             tile = dataclasses.replace(tile, producers=resources.Producers().held({op.KERNEL: cap}))
         report.refuse([(identity, tile, frozenset({op.KERNEL}))])
-        roles = op.launch_roles(ba, tile, target)
+        family = pricing.family_of(tile, jnp.bfloat16, target)
+        raised = tile.warpgroups + mosaic_gpu.rewriters(family, op.rewritten(ba, family))
         caps = [*([] if start == "unstated" else [tile.producers.of(op.KERNEL)]),
                 *(rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target))]
-        budgets = [(cap, resources.raised_registers(roles.raised, tile.programs, producer=cap))
-                   for cap in caps]
+        budgets = [(cap, resources.raised_registers(raised, tile.programs, producer=cap)) for cap in caps]
     dominated = [(at, budget) for at, budget in enumerate(budgets)
                  if any(budget[0] <= cap and budget[1] <= raised for cap, raised in budgets[:at])]
     assert len(budgets) > 3 and not dominated, (budgets, dominated)
