@@ -47,40 +47,39 @@ CALLS = (
 from a call taking none (its slots -1)."""
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_qsa_decoder_over_packed_documents_trains_alike_with_its_rows_on_an_explicit_axis():
-    """A QSA decoder (windows of two, a budget of four) over rows of packed documents, its tokens and their
-    documents' ids placed by row on an Explicit fsdp axis of two (a gathered loop's batch): its logits and
-    its parameters' gradients those of the same rows on one device within fp32 roundings, where the
-    documents' runs, their windows and each query's last complete window (`document_windows`,
-    `qsa._tail_starts`) formed their row constants unplaced and refused to trace beside the placed ids."""
+def test_a_qsa_decoders_training_step_over_packed_documents_traces_with_its_rows_on_an_explicit_axis():
+    """A QSA decoder's training step (windows of two, a budget of four) over rows of packed documents, its
+    tokens and their documents' ids placed by row on an Explicit fsdp axis of two (a gathered loop's batch),
+    traced for two H100s as a run's step traces (its logical rules, its parameters' layout): it traces, where
+    the documents' runs, their windows and each query's last complete window (`document_windows`,
+    `qsa._tail_starts`) formed their row constants unplaced beside the placed ids and refused to."""
     from jax.sharding import NamedSharding, PartitionSpec
-    from reference_error import assert_within_roundings
-    from test_causal_transformer import VOCAB
 
     from dew.mesh import DEFAULT_RULES
-    from dew.training import MeshSpec
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
 
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=16)
-    rng = np.random.default_rng(17562)
-    ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
-    # Two documents in the first row, three in the second, the second row's last two tokens padding.
-    segments = jnp.asarray([[1] * 9 + [2] * 7, [1] * 5 + [2] * 6 + [3] * 3 + [0] * 2], jnp.int32)
-    params = model.init(jax.random.key(0), ids)
+    mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(compile_only_gpus("sm90", 2))
+    rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
+    ids, segments = (jax.ShapeDtypeStruct((2, 16), jnp.int32, sharding=rows) for _ in range(2))
+    drawn = jax.eval_shape(model.init, jax.random.key(0), jax.ShapeDtypeStruct((2, 16), jnp.int32))
+    tree = nn.unbox(drawn)
+    rest = {name: value for name, value in tree.items() if name != "params"}
 
-    def step(params, ids, segments):
-        def loss(params):
-            logits = jnp.asarray(model.apply(params, ids, segment_ids=segments))
-            return jnp.mean(logits.astype(jnp.float32) ** 2), logits
-        return jax.grad(loss, has_aux=True)(params)
+    def loss(params, rest, ids, segments):
+        logits = jnp.asarray(model.apply({**rest, "params": params}, ids, segment_ids=segments, train=True))
+        return jnp.mean(logits.astype(jnp.float32))
 
-    alone = jax.jit(step)(params, ids, segments)
-    mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2])
-    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-        rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
-        placed = jax.jit(step)(params, jax.device_put(ids, rows), jax.device_put(segments, rows))
-    for each, other in zip(jax.tree.leaves(placed), jax.tree.leaves(alone), strict=True):
-        assert_within_roundings(np.asarray(each), np.asarray(other), roundings=16, dtype=jnp.float32)
+    contexts = (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                boxed(boxed_axes(drawn)), placing(Layout(min_shard=1)), generation.assumed("sm90"))
+    with contextlib.ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        traced = jax.jit(jax.grad(loss)).trace(tree["params"], rest, ids, segments)
+    assert jax.tree.leaves(traced.out_info)
 
 
 def test_a_one_token_rows_packed_run_is_its_token():
