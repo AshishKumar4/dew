@@ -72,21 +72,32 @@ def phase_of(batch: Batch) -> int:
     return batch[PHASE].index if PHASE in batch else 0
 
 
+def _counting[L, E](objective: Objective[L, E]) -> list[nn.Module]:
+    """`objective`'s program modules the run's count of passes runs (`Objective.counted_programs`): those
+    its counts are admitted against, copied at and priced by."""
+    return [entry.module for entry, counted in zip(objective.program_key(), objective.counted_programs(),
+                                                   strict=True) if counted]
+
+
 def _horizons[L, E](objective: Objective[L, E]) -> tuple[int | None, ...]:
     """The final passes each of `objective`'s modules (`program_key`) trains through
-    (`Loop.backprop_steps`), None for one that loops through every pass or loops not at all."""
-    return tuple(entry.module.loop.backprop_steps if _looped(entry.module) else None
-                 for entry in objective.program_key())
+    (`Loop.backprop_steps`), None for one that loops through every pass, loops not at all or runs its own
+    passes (`Objective.counted_programs`)."""
+    return tuple(entry.module.loop.backprop_steps if counted and _looped(entry.module) else None
+                 for entry, counted in zip(objective.program_key(), objective.counted_programs(),
+                                           strict=True))
 
 
 def _counted[L, E](objective: Objective[L, E], passes: int,
                    horizons: Sequence[int | None]) -> list[nn.Module]:
-    """`objective`'s modules (`program_key`) with each looped one run `passes` times, each training through
-    its run's configured final passes (`horizons`, `_horizons` of the run's own objective) or all of them
-    where `passes` is fewer: a module a rung restored at another count keeps the run's horizon, not the one
-    that count clamped it to."""
-    return [_passed(entry.module, passes, horizon)
-            for entry, horizon in zip(objective.program_key(), horizons, strict=True)]
+    """`objective`'s modules (`program_key`) with each looped one the run's count runs
+    (`Objective.counted_programs`) run `passes` times, each training through its run's configured final
+    passes (`horizons`, `_horizons` of the run's own objective) or all of them where `passes` is fewer: a
+    module a rung restored at another count keeps the run's horizon, not the one that count clamped it to;
+    every other module as it is."""
+    return [_passed(entry.module, passes, horizon) if counted else entry.module
+            for entry, counted, horizon in zip(objective.program_key(), objective.counted_programs(),
+                                               horizons, strict=True)]
 
 
 def _passed(module: nn.Module, passes: int, trained: int | None) -> nn.Module:
@@ -160,15 +171,14 @@ class PhasePasses[L, E]:
                                  "microbatch draws, reading none (Objective.reads_pass_counts): "
                                  "sampled_passes trains an objective that does; phase_passes runs this one "
                                  "at a phase's count")
-            if uncounted := [type(entry.module).__name__ for entry in objective.program_key()
-                             if _looped(entry.module)
-                             and not _takes_counts(entry.module, objective.counted_forward(entry.module))]:
+            if uncounted := [type(module).__name__ for module in _counting(objective) if _looped(module)
+                             and not _takes_counts(module, objective.counted_forward(module))]:
                 raise ValueError(f"{', '.join(uncounted)} loops and its forward takes no count of passes a "
                                  "call runs (`loop_passes`), so it would run every pass at the cap whatever "
                                  "count a microbatch draws: sampled_passes needs it; phase_passes runs it at "
                                  "a phase's count")
-            if unrunnable := [type(entry.module).__name__ for entry in objective.program_key()
-                              if _chooses_passes(entry.module)]:
+            if unrunnable := [type(module).__name__ for module in _counting(objective)
+                              if _chooses_passes(module)]:
                 raise ValueError(f"{', '.join(unrunnable)} loops by passes no count given per call runs "
                                  "(`Loop.counted_per_call`: a shared cache, an exit threshold, Euler passes "
                                  "or "
@@ -181,7 +191,7 @@ class PhasePasses[L, E]:
         counts = tuple(int(count) for count in stated)
         if not counts or min(counts) < 1:
             raise ValueError(f"phase_passes runs each phase at least one pass, got {list(counts)}")
-        looped = [entry.module for entry in objective.program_key() if _looped(entry.module)]
+        looped = [module for module in _counting(objective) if _looped(module)]
         if not looped:
             raise ValueError(f"phase_passes runs a looped model's passes, and {type(objective).__name__} "
                              "runs none (dew.nn.protocols.Looped)")
