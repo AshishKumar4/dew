@@ -60,22 +60,19 @@ GH200 timed the template's walk at, as a model's call takes it unnamed (`gemm.BL
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("steps", "windows"), [(1, None), (17, None), (17, 4)],
-                         ids=["one window", "a prime count", "a prime count four a load"])
+@pytest.mark.parametrize(("target", "steps"), [("sm100", 1), ("sm100", 17), ("sm103", 17)],
+                         ids=["one window", "a prime count", "a prime count, B300"])
 @pytest.mark.parametrize("per", [1, 128], ids=["column scales", "weight blocks"])
-def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per, steps, windows):
-    """Row 17541: `gemm.blockwise_fp8_product` interpreted as a B200's runs the template's step-scaled walk on
-    tcgen05 (`MosaicStepScaledGmm`): each 128-deep window's partial scaled by its rows' and columns' fp32
-    scales as the epilogue promotes it, the epilogue loading them as its plan states
-    (`step_scales.ScaleLoads`, `persisted`): one window, one load into one buffer; seventeen as the B200's
-    plan loads them (`loads_of`), and four a load into two buffers by turns, the last load the one left. A
-    scale a column or a weight block's; three groups, one empty. Values powers of two over three binades and
-    scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm
+def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per, target, steps):
+    """Row 17541: `gemm.blockwise_fp8_product` interpreted as a B200's (and a B300's) runs the template's
+    step-scaled walk on tcgen05 (`MosaicStepScaledGmm`): each 128-deep window's partial scaled by its rows'
+    and columns' fp32 scales as the epilogue promotes it, the epilogue loading them as its plan states
+    (`step_scales.loads_of`, `persisted`): one window, one load into one buffer; seventeen, a few a load into
+    two buffers by turns, as the part's copy latency asks (a B300's two a load, the last load the one left).
+    A scale a column or a weight block's; three groups, one empty. Values powers of two over three binades
+    and scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm
     (`xla_products.step_scaled`)."""
-    from unittest import mock
-
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates.gemm import step_scales
 
     rng = np.random.default_rng(17541)
     rows, depth, width = 384, steps * 128, 256
@@ -90,12 +87,9 @@ def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promot
     operands = (codes((rows, depth)), codes((3, width, depth)), sizes, scales((steps, rows)),
                 scales((3, steps, width // per)))
 
-    planned = (contextlib.nullcontext() if windows is None else mock.patch.object(
-        step_scales, "loads_of", lambda tiles, family, steps, target: step_scales.ScaleLoads(steps, windows)))
-
     def product(kernel):
-        with (generation.assumed("sm100"), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
-              generation.routes() as routes, planned):
+        with (generation.assumed(target), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+              generation.routes() as routes):
             out = jax.jit(lambda *each: gemm.blockwise_fp8_product(*each, out_dtype=jnp.float32,
                                                                    interpret_on_cpu=True))(*operands)
         launched = [each.config for each in seen
@@ -115,7 +109,8 @@ def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(targ
     128 tcgen05 tile on a B200 and a B300, over one window, a prime count and DeepSeek-V3's 56: its loads
     hold every window once, the last the rest, and a load's copy, issued once its threads meet and at the
     part's measured latency (`barrier_seconds`, `copy_latency`), lands within as many windows' products (the
-    windows of the load before it), or one load holds them all; one window, one load and one buffer."""
+    windows of the load before it), or one load holds them all; one window, one load and one buffer; past one
+    window a load, as many as the shared memory its ring leaves holds (`within`)."""
     from dew.nn.kernels.templates.gemm import pricing, step_scales
 
     tile = tiling.Tiles(128, 128, 128, 4, 1, family="tcgen05")
@@ -134,6 +129,9 @@ def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(targ
         assert 1 <= plan.last <= plan.windows <= steps, plan
         assert (plan.loads - 1) * plan.windows + plan.last == steps, plan
         assert plan.loads == 1 or lands(plan.windows), plan
+        # No shared memory past the ring's depth holds one window a load; a block's room, the plan's own.
+        assert step_scales.within(plan, 0, tile, 128).windows == 1
+        assert step_scales.within(plan, 1 << 20, tile, 128) == plan
     assert step_scales.loads_of(tile, family, 1, found).slots == 1
 
 

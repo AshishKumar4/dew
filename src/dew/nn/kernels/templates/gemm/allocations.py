@@ -11,7 +11,7 @@ import jax
 from jax import numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import axes, mosaic, mosaic_sm90, mosaic_sm100, resources, stores, swizzling
 from dew.nn.kernels.templates.gemm import packed as packing, quantized, step_scales as scales_of
 from dew.nn.kernels.templates.gemm.pricing import tile_columns
@@ -195,7 +195,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     (`formed_streams`). `scale_steps`, a step-scaled walk's steps: a step's rows' and columns' scales
     streamed beside its rings, or loaded by its epilogue where it scales each window (`step_scales.windowed`),
     as its plan of those loads (`step_scales.loads_of` on the target, `scale_loads`) stages them
-    (`window_buffers`)."""
+    (`window_buffers`): the windows a load past one that plan takes held in the shared memory its ring leaves
+    at its depth (`step_scales.within`), none taking a stage of it."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -254,16 +255,25 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
         blocks = {**blocks, 'matrix': ((block_k, parts[0]), rhs_dtype),
                   MATRIX_TAIL: ((block_k, parts[1]), rhs_dtype)}
         accumulators = tuple(((part[0], width), jnp.float32) for width in parts)
-    windows = [] if loads is None else scales_of.window_buffers(family, tiles, block_n, loads)
-    return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
-                                held['fixed_barriers'], decoded, windows),
-                       quantized.outputs(part, dtypes, forms, family.sliced_columns), accumulators,
-                       tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
-                             if name in blocks),
-                       () if interpret else gathered_streams(gathered, ranges),
-                       copied=tuple(((block_m, block_k), dtype)
-                                    for name in ('rows', JOINED) if name in blocks), whole=whole,
-                       exchanged=True, parts=parts, scale_loads=loads)
+
+    def allocated(loads: scales_of.ScaleLoads | None) -> Allocations:
+        windows = [] if loads is None else scales_of.window_buffers(family, tiles, block_n, loads)
+        return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
+                                    held['fixed_barriers'], decoded, windows),
+                           quantized.outputs(part, dtypes, forms, family.sliced_columns), accumulators,
+                           tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
+                                 if name in blocks),
+                           () if interpret else gathered_streams(gathered, ranges),
+                           copied=tuple(((block_m, block_k), dtype)
+                                        for name in ('rows', JOINED) if name in blocks), whole=whole,
+                           exchanged=True, parts=parts, scale_loads=loads)
+
+    if loads is None or loads.windows == 1:
+        return allocated(loads)
+    one = allocated(dataclasses.replace(loads, windows=1))
+    budget = resources.program_shared(targets.shared_budget(generation.gpu_target()), tiles.programs)
+    spare = budget - resources.shared_bytes(family, one.scope(family, tiles))
+    return allocated(scales_of.within(loads, spare, tiles, block_n))
 
 
 def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
