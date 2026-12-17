@@ -879,14 +879,17 @@ class CausalSelfAttention(nn.Module):
         capacity, width = self.ctx.max_seq_len, self.qsa.indexer_head_dim
         axes = ((3,) if self.mrope_section is not None else
                 (len(self.rotary_axes),) if self.rotary_axes is not None else ())
-        dtype, windows = compute_dtype(self, self.ctx.dtype), capacity // self.qsa.indexer_compress_ratio
-        # Each window's key kept as its keys close it, at every capacity: a cache whose queries see all
-        # their windows (no more than they keep) holds the leaves of one they discard, so a server's prompt,
-        # prefilled at its own width, merges its rows into its resident cache (`serving_kernel._placed`)
-        # with the windows its prompt closed.
-        return {INDEX_KEYS: Opened((rows, capacity, width), dtype),
-                INDEX_PLACES: Opened((rows, capacity, *axes), jnp.int32),
-                INDEX_WINDOWS: Opened((rows, windows, width), dtype),
+        ratio = self.qsa.indexer_compress_ratio
+        dtype, windows = compute_dtype(self, self.ctx.dtype), capacity // ratio
+        raw = {INDEX_KEYS: Opened((rows, capacity, width), dtype),
+               INDEX_PLACES: Opened((rows, capacity, *axes), jnp.int32)}
+        # Each window's key kept as its keys close it where the cache its state lives in may discard one:
+        # its resident cache's (`MixerContext.resident_seq_len`), so a server's prompt prefilled at its own
+        # width merges its rows into a resident cache that discards windows (`serving_kernel._placed`) with
+        # the windows its prompt closed, and a cache whose queries see every window writes none.
+        if (self.ctx.resident_seq_len or capacity) // ratio <= self.qsa.blocks:
+            return raw
+        return {**raw, INDEX_WINDOWS: Opened((rows, windows, width), dtype),
                 INDEX_FIRSTS: Opened((rows, windows), jnp.int32, -1),
                 INDEX_STARTS: Opened((rows, capacity), jnp.int32)}
 
@@ -1417,13 +1420,13 @@ class CausalSelfAttention(nn.Module):
     def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool, *,
                   key_input: jax.Array | None = None, gathers: bool = False, reach=None) -> _Masking:
         """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
-        A cache keeps raw keys and their rotary places and selects among its visible slots, and at every
-        capacity (one whose queries see all their windows too, `_indexed`) each slot's document's first slot
-        (`call_starts`) and each window's key as its document's keys close it (`cached_windows`, normed by
-        the norm's arithmetic alone), whatever the call sees or observes: a decode step whose attention
-        reads its keys alone (`gathers`) scores those and reads its kept keys' slots (`_gathered`), no pass
-        over the cache's capacity; one observing or
-        replacing the indexer's norm scores its own windows, from their raw keys (`traced_windows`). Its
+        A cache keeps raw keys and their rotary places and selects among its visible slots, and where its
+        resident cache may discard a window (`_indexed`, a narrow prompt's cache too) each slot's document's
+        first slot (`call_starts`) and each window's key as its document's keys close it (`cached_windows`,
+        normed by the norm's arithmetic alone), whatever the call sees or observes: a decode step whose
+        attention reads its keys alone (`gathers`) scores those and reads its kept keys' slots
+        (`_gathered`), no pass over the cache's capacity; one observing or replacing the indexer's norm
+        scores its own windows, from their raw keys (`traced_windows`). Its
         indexer's keys read the input its layer's keys do (`key_input`, their site's where they read one of
         their own: `input_sites`), its queries `x`.
         """
@@ -1472,7 +1475,7 @@ class CausalSelfAttention(nn.Module):
         closed = None
         if INDEX_WINDOWS in held:
             # The cache keeps the windows its keys' documents close, whatever this call sees or observes,
-            # and however few its capacity holds: a server's prompt prefilled at its own width carries them
+            # however few its own capacity holds: a server's prompt prefilled at its own width carries them
             # into the resident cache its rows decode in (`_indexed`).
             starts = self._starts_written(held, append)
             closed = (starts, *self._windows_closed(held, keys, append.positions, starts, turn))
@@ -1482,7 +1485,9 @@ class CausalSelfAttention(nn.Module):
             return masking
 
         query = rotate(query, cos, sin)
-        if closed is not None and gathers and S == 1 and masking.mask is masking.cursor:
+        # A cache whose queries see every window reads them densely, observed or not: its own windows, a
+        # narrow prompt's for its resident cache, are written alone.
+        if closed is not None and not all_visible and gathers and S == 1 and masking.mask is masking.cursor:
             starts, windows, firsts = closed
             # A call observing or replacing the indexer's norm scores its own windows, from their raw keys
             # (`traced_windows`); every other step the cache's (`cached_windows`).

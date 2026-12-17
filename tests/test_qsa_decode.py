@@ -170,6 +170,52 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
                            seeds=(SEEDS[label],) * 2, budget=30 if within else 8)
 
 
+def test_a_qsa_cache_keeps_window_state_where_its_resident_cache_discards_windows():
+    """A QSA decoder whose budget covers its cache (64 slots, windows of four, a budget of 64: every query
+    sees every window) keeps its indexer's keys and places alone, no window keys, first slots or document
+    starts its steps would write and never read; the same decoder over 1024 slots narrowed to 64
+    (`with_cache_capacity`, a server's prompt bucket) keeps its resident cache's window state, which its
+    prompt's rows merge into."""
+    from dew.nn.mixers.attention import INDEX_FIRSTS, INDEX_STARTS, INDEX_WINDOWS
+
+    fields = {**QSA_FIELDS, "indexer_budget": 64, "indexer_compress_ratio": 4}
+
+    def kept(model) -> set[str]:
+        params = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((1, 1), jnp.int32))
+        cache = jax.eval_shape(lambda p: allocated_cache(model, p, 1), params)
+        return set(cache["layers_0"]["self_attn"])
+
+    windowed = {INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS}
+    covered = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=64)
+    narrowed = decoder(mixer=mixers.build("qsa_attention", **fields),
+                       max_seq_len=1024).with_cache_capacity(64)
+    assert not windowed & kept(covered), kept(covered)
+    assert windowed <= kept(narrowed), kept(narrowed)
+
+
+def test_a_narrow_qsa_cache_holding_no_window_steps_alike_observed_or_not():
+    """A QSA decoder over 1024 slots, windows of 128 and a budget of 512 (its cache discards windows),
+    narrowed to 64 slots (`with_cache_capacity`: a prompt bucket holding no whole window, its window state
+    its resident cache's): a cached step reads its keys densely, its caller capturing the indexer's norm or
+    not, the same bits either way, where the observed step scored its cache's windows, none, and refused to
+    trace."""
+    fields = {**QSA_FIELDS, "indexer_budget": 512, "indexer_compress_ratio": 128}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1024).with_cache_capacity(64)
+    tokens = jnp.asarray(np.random.default_rng(17522).integers(0, 37, (1, 4)), jnp.int32)
+    params = model.init(jax.random.key(0), tokens[:, :1])
+
+    def step(observed: bool):
+        cache = allocated_cache(model, params, 1)
+        _, held = model.apply({**params, "cache": cache}, tokens[:, :3], decode=True, mutable=["cache"])
+        out, _ = model.apply({**params, "cache": held["cache"]}, tokens[:, 3:4], decode=True,
+                             mutable=["cache", "intermediates"] if observed else ["cache"],
+                             capture_intermediates=observed and (
+                                 lambda module, _: module.name == "k_layernorm"))
+        return out
+
+    np.testing.assert_array_equal(step(observed=True), step(observed=False))
+
+
 def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_capacity():
     """A QSA decoder's cached step over 96 slots (48 windows, of which a query keeps two and its prefix), the
     work its outputs read (dead code dropped): its indexer scores the cache's windows and its attention the
