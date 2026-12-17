@@ -830,10 +830,11 @@ def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_
 
 
 def _combined_down(seed: int) -> tuple:
-    """A mixture's down projection's operands: 8 tokens of 2 routes each (their order and table), a slot's
+    """A mixture's down projection's operands: 64 tokens of 2 routes each (their order and table), a slot's
     gate and up of 64, three experts' 64 -> 32 down matrices, the routes' weights and the tokens'
-    cotangent."""
-    tokens, top_k, hidden, width = 8, 2, 64, 32
+    cotangent: its 128 slots whole 64-row shares, which a transposed output's one-column chunk stores
+    whole (`stores.into_next_column`)."""
+    tokens, top_k, hidden, width = 64, 2, 64, 32
     draw = np.random.default_rng(seed)
     order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
     table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
@@ -844,14 +845,15 @@ def _combined_down(seed: int) -> tuple:
     return order, table, gate, up, down, weights, cotangent
 
 
-COMBINED_SIZES = (5, 6, 5)
+COMBINED_SIZES = (40, 48, 40)
 """`_combined_loss`'s experts' slots, groups starting mid-tile."""
 
 
 def _combined_loss(order, table, cotangent):
     """`_combined_down`'s down projection of a gated product its prologue (`activations.gated_hook`, the up
-    its side) over three experts' 5, 6 and 5 slots (`COMBINED_SIZES`), its rows weighed and summed into their
-    tokens (`combined.Combined`), against `cotangent`: a function of the gate, up, matrices and weights."""
+    its side) over three experts' 40, 48 and 40 slots (`COMBINED_SIZES`), its rows weighed and summed into
+    their tokens (`combined.Combined`), against `cotangent`: a function of the gate, up, matrices and
+    weights."""
     from dew.nn.activations import gated_hook
     from dew.nn.kernels.combined import Combined
 
