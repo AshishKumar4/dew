@@ -931,15 +931,21 @@ def _agreed_prefix(iterator: Iterator[Batch], mesh: Mesh, inputs: InputSpec | No
         held, available = _next_batch(iterator, index)
         if not available:
             return
-        held, last, batch = _covered(mesh, held, last, index, inputs, place=placed_abstract)
+        held, last, batch = _covered(mesh, held, last, index, inputs, abstract=True)
         yield batch
 
 
 def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
-             inputs: InputSpec | None, *, place: Callable[[Mesh, Batch], Batch] = shard_batch
-             ) -> tuple[Batch, Batch | None, Batch]:
+             inputs: InputSpec | None, *, abstract: bool = False) -> tuple[Batch, Batch | None, Batch]:
     """Check token bounds before placement. Cover a drained rank with a copy marked as all
-    repeats, and agree any error before scoring it."""
+    repeats, and agree any error before scoring it. A pass that scores its batches' signatures alone
+    (`abstract`: an admission's, a warm's) places them abstract (`placed_abstract`) and keeps a drained
+    rank's replay as shapes, bringing no device array to the host (row 17463's review)."""
+    place = placed_abstract if abstract else shard_batch
+
+    def retained(leaf: jax.Array) -> jax.Array | jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) if abstract else jax.device_get(leaf)
+
     def cover() -> tuple[Batch, Batch | None, Batch]:
         if batch is not None:
             if inputs is not None:
@@ -948,7 +954,7 @@ def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
             # Only a drained rank needs to replay a previous share. Retain the host rows,
             # never a placed copy. A reader can also yield process-local device arrays.
             kept = None if jax.process_count() == 1 else jax.tree.map(
-                lambda x: jax.device_get(x) if isinstance(x, jax.Array) else x, held)
+                lambda x: retained(x) if isinstance(x, jax.Array) else x, held)
         elif last is None:
             raise ValueError(
                 f"process {jax.process_index()}'s reader yields no batch while a peer's yields one; "
