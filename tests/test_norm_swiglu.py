@@ -862,19 +862,22 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
 @pytest.mark.mesh(devices=4)
 def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard():
     """Row 17352: a hyper-connection's read and its norm (`norms.collapsed_rms_normalized`, its selected
-    path) on a 2 x 2 mesh, an Auto data axis splitting the batch beside an Explicit tensor axis splitting the
-    features, both active: its value and every gradient per shard (`sharded.split_checked`,
-    `assert_runs_per_shard`: no collective moving entries between devices, no sum but its weight's over the
-    batch, no copy at the kernel's edge), on par with one device, and the split program's own lowering
-    taking the fused kernel (`Choice.RMS_NORM`'s `pallas`), interpreted as an H100's."""
+    path) on a 2 x 2 mesh of an Auto data axis and an Explicit tensor axis, both active, in a run's layer
+    scope (`sharded.layer_scope`: Dew's logical axis rules and layout), its streams placed as a run places
+    the residual stream (`sharding.RESIDUAL`: the batch over data, the width whole under the tensor axis):
+    its value and every gradient per shard (`sharded.split_checked`, `assert_runs_per_shard`: no collective
+    moving entries between devices, no sum but its weight's over the batch, no copy at the kernel's edge),
+    on par with one device, the split program's own lowering taking the fused kernel (`Choice.RMS_NORM`'s
+    `pallas`), interpreted as an H100's."""
     from jax.sharding import AxisType, PartitionSpec
-    from sharded import assert_runs_per_shard, split_checked
+    from sharded import assert_runs_per_shard, layer_scope, split_checked
 
     from dew.nn.sharding import RESIDUAL
 
     def read(dtype, implementation="auto"):
         def run(streams, pre, scale):
-            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, dtype, False, False, True,
+            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, dtype, scale_offset=False,
+                                                  scale_after_cast=False, fp32_statistics=True,
                                                   implementation=implementation, axes=RESIDUAL)
         return run
 
@@ -892,10 +895,9 @@ def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_
 
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
                 axis_types=(AxisType.Auto, AxisType.Explicit))
-    rows = PartitionSpec("data", None, "tensor")
-    specs = [PartitionSpec("data", None, None, "tensor"), PartitionSpec("data", None, None),
-             PartitionSpec("tensor"), (rows, rows)]
-    with generation.assumed("sm90", interpreted=True):
+    batch = PartitionSpec("data")
+    specs = [batch, batch, PartitionSpec(), (batch, batch)]
+    with generation.assumed("sm90", interpreted=True), layer_scope():
         with generation.routes() as routes:
             checked = split_checked(with_gradients(read(jnp.bfloat16)), draw, specs, mesh)
         taken = {each.kernel for each in routes if each.choice is generation.Choice.RMS_NORM}
