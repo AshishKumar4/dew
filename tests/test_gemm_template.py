@@ -468,9 +468,11 @@ def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_size
     """Row 17199 review: the indexer-shaped call's launch as the tuner records, keys, stores and times it
     (`tuning.seen`, `tuning_run`) states its groups' sizes by their values, as the call does (`tuning.shapes`:
     a host constant as itself; its key's `tuning.Stated`): the tile it took storing whole-tile groups' forms
-    is legal on its record's replay (`tuning_run._legal`), its stored launch rebuilds those sizes and its key,
-    and its key tells it from a call of other sizes, where a record of their shape alone took no such tile
-    and keyed both alike."""
+    is legal on its record's replay (`tuning_run._legal`), the operands the tuner times it on are drawn for
+    its traced operands alone, its sizes as stated (`KernelOp.drawn`), and its launch at that tile runs on
+    them, its stored launch rebuilds those sizes and its key, and its key tells it from a call of other
+    sizes, where a record of their shape alone took no such tile, keyed both alike, and drew sizes into a
+    side operand's place."""
     import json
 
     from dew.nn.kernels import tuning_run
@@ -487,6 +489,13 @@ def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_size
         call, other = observed(sizes), observed(np.asarray([1536, 512], np.int32))
         assert isinstance(call.config, tiling.Tiles) and call.config.staging is not None, call.config
         assert tuning_run._legal(call, call.config), call.config
+        arrays, fill = tuning_run.materialized(call.op, call.arguments)
+        args, kwargs = fill(arrays)
+        assert len(arrays) == len(tuning.stand_ins(call.arguments)), arrays
+        np.testing.assert_array_equal(call.op.bind(*args, **kwargs).arguments["sizes"], sizes)
+        with tuning.pinned({type(call.op): call.config}), tuning.seen() as replayed:
+            jax.eval_shape(lambda: call.op(*args, **kwargs))
+        assert [each.config for each in replayed] == [call.config], replayed
     stored = tuning_run._launch(json.loads(json.dumps(tuning_run._launch_json(call.keyed))))
     [held] = [value for value in stored.arguments.values() if isinstance(value, np.ndarray)]
     np.testing.assert_array_equal(held, sizes)

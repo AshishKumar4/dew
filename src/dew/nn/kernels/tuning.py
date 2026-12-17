@@ -925,6 +925,13 @@ class KernelOp(tokamax.Op):
         return fn, tuple(programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
                          for leaf, each in zip(dynamic, typed, strict=True))
 
+    def drawn(self, ba: tokamax.BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:
+        """The arrays the tuner times `ba`'s launch on, `operands` of its traced operands' stand-ins
+        (`stand_ins`: a host constant none, its values as the call states them), and `fill(arrays) ->
+        (args, kwargs)`, its arguments with those arrays in their places."""
+        shapes, fill = programs.holes((ba.args, ba.kwargs), _standing_in, is_leaf=_standing_in)
+        return self.operands(shapes, seed), fill
+
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
         """Arrays at `specs` to time the launch on: normal floats, zero integers."""
         keys = jax.random.split(jax.random.key(seed), len(specs))
@@ -1195,6 +1202,17 @@ class _StaticUse:
 
 
 _UNSET = object()
+
+
+def _standing_in(leaf) -> bool:
+    return isinstance(leaf, jax.ShapeDtypeStruct)
+
+
+def stand_ins(ba: tokamax.BoundArguments) -> list[jax.ShapeDtypeStruct]:
+    """`ba`'s traced operands' stand-ins (`ShapeDtypeStruct`s) in its binding's order, each the array
+    `KernelOp.drawn` draws in its place: no host constant's, which stays its value."""
+    leaves = jax.tree.leaves((ba.args, ba.kwargs), is_leaf=_standing_in)
+    return [leaf for leaf in leaves if _standing_in(leaf)]
 
 
 def traced_operand(leaf) -> bool:
