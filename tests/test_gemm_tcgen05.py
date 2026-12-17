@@ -341,6 +341,50 @@ def test_an_mxfp8_kernel_gradient_of_stated_groups_spans_their_whole_steps(gener
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_order(generation_name):
+    """Row 16429 review: three MXFP8 kernel gradients alike in shape, their two groups' sizes traced or stated
+    as [256, 256] or [128, 384] (host constants, whose walks its span reads, `MosaicTgmm._stated_walks`):
+    each derives in either order the tile it derives alone (`report._identity`: a stated size keyed by its
+    values, a traced one by its shape), no derivation held for one another's."""
+    from dew.nn.kernels import formats, grouped_quantized, verdict_store
+    from dew.nn.kernels.templates import base
+
+    rows, depth, width = 512, 2560, 9216
+    calls = (None, (256, 256), (128, 384))
+
+    def config_of(held):
+        def gradient(x, dy, sizes):
+            lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
+            return grouped_quantized.MosaicMxTgmm()(
+                lhs.codes.T, rhs.codes.T, sizes if held is None else np.asarray(held, np.int32),
+                out_dtype="float32", interpret=False, dense=False, mx_scales=(lhs.scales, rhs.scales))
+
+        with tuning.seen() as launched:
+            jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                                     jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+                                     jax.ShapeDtypeStruct((2,), jnp.int32))
+        [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+        return config
+
+    def cold():
+        base._DERIVED.clear()
+        verdict_store._RECORDS.clear()
+
+    with generation.assumed(generation_name):
+        alone = []
+        for held in calls:
+            cold()
+            alone.append(config_of(held))
+        orders = {}
+        for order in (calls, calls[::-1]):
+            cold()
+            orders[order] = {held: config_of(held) for held in order}
+    assert alone[1].scale_span == 2 and alone[0] != alone[1], alone
+    for order, found in orders.items():
+        assert [found[held] for held in calls] == alone, (order, found, alone)
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 @pytest.mark.parametrize("rows", [12288, 256])
 def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(generation_name, rows):
     """Row 17306: the 4B's up projection in the blockwise FP8 recipe (`projections.blockwise_fp8_projection`,
