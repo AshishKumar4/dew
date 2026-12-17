@@ -669,29 +669,17 @@ def test_a_position_main_saved_of_an_elastic_ramped_read_whose_batches_move_resu
     """A position main saved of an elastic balanced read ramped from 4 records a step, whose batches a
     shuffle moves with no count held there (`saved_positions_support.elastic_ramped_moved`): at 0efc8f38f,
     while its read gave the batches' rows on and batched them again before the shuffle, and at 6dff56b2a,
-    which handed the batches on as they came: this Dew resumes the second and reads what a read of the same
-    chain stopped where it stopped reads after it (`dew.data.balance._WholeBatches`, row 17393), and takes
-    the first, a flat map's position around the batches', which nothing it holds tells from a position of
-    batches whose stage writes a flat map's fields, for an earlier Dew's (`PlanChanged`), which a relaxed
-    resume starts the data again past, never moved on a guess (row 17497)."""
+    which handed the batches on as they came: this Dew resumes either and reads what a read of the same chain
+    stopped where it stopped reads after it (`dew.data.balance._WholeBatches`, row 17393: the first was
+    refused, and the second once the first was read)."""
     from resumed_support import resumed_as_read
     from saved_positions_support import SAVED
-
-    from dew.data.plan import PlanChanged
 
     loader, steps = SAVED["elastic_ramped_moved"]
     saved = (Path(__file__).with_name("fixtures") / "positions" / f"main-{main}"
              / "elastic_ramped_moved.position")
-
-    def resumed():
-        return resumed_as_read(loader, steps, saved.read_bytes(),
-                               lambda batch: np.asarray(batch["id"]).tolist(), 6)
-
-    if main == "0efc8f38f":
-        with pytest.raises(PlanChanged):
-            resumed()
-        return
-    stopped, restored = resumed()
+    stopped, restored = resumed_as_read(loader, steps, saved.read_bytes(),
+                                        lambda batch: np.asarray(batch["id"]).tolist(), 6)
     assert restored == stopped and stopped
 
 
@@ -762,7 +750,7 @@ def test_the_delivered_batches_resume_a_position_whose_batches_gained_a_field_as
     from dew.data.balance import _WholeBatches
 
     delivered = _WholeBatches(Growing(pygrain.MapDataset.source(
-        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2)
+        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2, owned=False)
     read, again = delivered.__iter__(), delivered.__iter__()
     next(read)
     again.set_state(read.get_state())
@@ -802,24 +790,28 @@ class Buffering(pygrain.IterDataset):
 
 
 @pytest.mark.parametrize("saved", ["enveloped", "buffered"])
-def test_the_delivered_batches_refuse_an_untagged_position_of_a_flat_maps_fields_as_an_earlier_dews(saved):
+def test_the_delivered_batches_refuse_an_untagged_flat_maps_position_over_a_chains_own_grain_stage(saved):
     """An untagged position at the delivered batches (`dew.data.balance._WholeBatches`) holding a flat map's
-    fields: the envelope a read that batched their rows again published, over batches whose own position
-    gained a field once they had read one, or the batches' own, whose stage writes a flat map's fields once
-    it has read: nothing either holds tells it from the other, so each is refused as an earlier Dew's
-    (`PlanChanged`), which a relaxed resume starts the data again past, its cursor never moved on a guess
-    (row 17497: each was told apart by its fields, and one taken for the other)."""
+    fields, over batches a Grain stage of the chain's own reads (`Pipeline.grain`, the boundary owning none
+    of their fields): the envelope a read that batched their rows again published, over batches whose own
+    position gained a field once they had read one, or the batches' own, whose stage writes a flat map's
+    fields once it has read. Nothing either holds tells it from the other, so each is refused as a position
+    this Dew cannot read (`ValueError`), never moved on a guess, nor taken for another plan's (`PlanChanged`),
+    which a relaxed resume would start the data again past (row 17497: each was told apart by its fields,
+    and one taken for the other)."""
     from dew.data.balance import _WholeBatches
     from dew.data.plan import PlanChanged
 
     source = pygrain.MapDataset.source([[{"index": index}, {"index": index}] for index in range(6)])
-    delivered = _WholeBatches((Growing if saved == "enveloped" else Buffering)(source.to_iter_dataset()), 2)
+    delivered = _WholeBatches((Growing if saved == "enveloped" else Buffering)(source.to_iter_dataset()), 2,
+                              owned=False)
     read = delivered.__iter__()
     next(read)
     batches = read.get_state()["parent"]
     state = {"parent": batches, "next_index_in_buffer": 2} if saved == "enveloped" else batches
-    with pytest.raises(PlanChanged):
+    with pytest.raises(ValueError) as refused:
         delivered.__iter__().set_state(state)
+    assert not isinstance(refused.value, PlanChanged)
 
 
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])

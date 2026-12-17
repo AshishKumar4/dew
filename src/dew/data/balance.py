@@ -27,13 +27,22 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._position import PlanChanged
+from dew._records import integer
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Placed, Windowed, WindowOrder
-from dew.data.pipeline import CONSUMED, TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
+from dew.data.pipeline import (
+    CONSUMED,
+    TOKEN_FIELDS,
+    Native,
+    Pack,
+    PackedLayout,
+    Pipeline,
+    Shuffle,
+    WorkBalance,
+)
 from dew.data.staging import Stage
 from dew.layout import token_fields, token_layout
 
@@ -383,16 +392,19 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
     an earlier Dew published there untagged, its batches' own as it stands, or that of a read that gave their
     rows on and batched them again at that size (Grain's flat map of the batches under a batch of its rows,
     `LEGACY`: where the batches stood before the one it handed last and that batch's rows it handed, all or
-    none), which no field it holds tells from a position of the batches' own whose stage writes a flat map's
-    fields: an untagged position of those fields is refused as an earlier Dew's, any other the batches' own
-    (row 17497)."""
+    none), told apart by the live batches' iterators' own fields down their flat maps' parents (`_legacy`),
+    never a key's name alone, which the batches' may hold too (row 17393: that position was refused). That
+    reads only where Dew's and Grain's own iterators write every field it compares (`owned`): a chain's own
+    Grain stage before the batch (`Pipeline.grain`) may write a flat map's fields, or add one as it reads,
+    so an untagged position of a flat map's fields there is ambiguous, refused as no position this Dew can
+    read rather than moved on a guess (row 17497)."""
 
-    def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int):
+    def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int, *, owned: bool):
         super().__init__(parent)
-        self._batches, self._size = parent, size
+        self._batches, self._size, self._owned = parent, size, owned
 
     def __iter__(self) -> pygrain.DatasetIterator[list[Batch]]:
-        return _WholeBatchesIterator(self._batches.__iter__(), self._size)
+        return _WholeBatchesIterator(self._batches.__iter__(), self._size, owned=self._owned)
 
 
 BATCHES_TAG = "dew.delivered_batches"
@@ -403,10 +415,39 @@ LEGACY = frozenset({"parent", "next_index_in_buffer"})
 map's), untagged."""
 
 
+def _fields(state: Mapping[str, object], depth: int) -> list[frozenset[str]]:
+    """The fields of a Grain iterator's position and, down its `parent` (Grain's field for the iterator it
+    reads), of each under it, `depth` of them at most (one at least)."""
+    parent = state.get("parent")
+    deeper = _fields(parent, depth - 1) if depth > 1 and isinstance(parent, Mapping) else []
+    return [frozenset(state), *deeper]
+
+
+def _spine(state: Mapping[str, object]) -> list[frozenset[str]]:
+    """The fields of a Grain iterator's position and, down its `parent`, of each under a flat map's
+    (`LEGACY`), through the first that is no flat map's, never past it."""
+    parent = state.get("parent")
+    if frozenset(state) == LEGACY and isinstance(parent, Mapping):
+        return [LEGACY, *_spine(parent)]
+    return [frozenset(state)]
+
+
+def _legacy(state: Mapping[str, object], live: Mapping[str, object]) -> bool:
+    """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
+    batches' own, `live` their position as the live read opened them: its fields `LEGACY`'s, then, down its
+    parent, the batches' own iterators' as `live`'s through the first that is no flat map's (`_spine`: a
+    batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there), never deeper,
+    where a stage's fields may grow as it reads."""
+    spine = _spine(live)
+    return _fields(state, len(spine) + 1) == [LEGACY, *spine]
+
+
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
-    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int):
+    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int, *, owned: bool):
         super().__init__(parent)
-        self._batches, self._size = parent, size
+        self._batches, self._size, self._owned = parent, size, owned
+        # The batches' position as the read opened them, which an untagged position is told by (`_legacy`).
+        self._opened = parent.get_state()
 
     def __next__(self) -> list[Batch]:
         return next(self._batches)
@@ -423,19 +464,24 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
                                  "them; resume it with the chain that saved it")
             self._batches.set_state(parent)
             return
-        if set(state) == LEGACY:
-            # Untagged, its fields a flat map's: the envelope a read that batched the delivered batches' rows
-            # again published around their position, or a position of the batches' own whose stage writes
-            # those fields, which nothing an earlier Dew saved tells apart (row 17497: told apart by its
-            # fields, one was taken for the other and its cursor moved). Another Dew's position, which a
-            # relaxed resume starts the data again past, never read on a guess.
-            raise PlanChanged(("version",), "the saved position at this read's delivered batches is an "
-                              "earlier Dew's, a flat map's around them or their own, which this Dew cannot "
-                              "tell apart: resume it with the Dew that wrote it, or relaxed "
-                              "(`data_resume='relaxed'`), its data started again")
-        # An earlier Dew's position of the batches' own, untagged (no flat map's around them has other
-        # fields): theirs to restore.
-        self._batches.set_state(state)
+        if set(state) == LEGACY and not self._owned:
+            raise ValueError("the saved position at this read's delivered batches holds a flat map's fields, "
+                             "which a read that batched their rows again published around them and a Grain "
+                             "stage of the chain's own may write as its own: this Dew cannot tell which; "
+                             "resume it with the Dew that wrote it")
+        if not _legacy(state, self._opened):
+            # An earlier Dew's position of the batches' own, untagged: theirs to restore.
+            self._batches.set_state(state)
+            return
+        assert isinstance(parent, Mapping)
+        handed = integer(state["next_index_in_buffer"], "the rows of a delivered batch handed on")
+        if handed not in (0, self._size):
+            raise ValueError(f"a delivered batch of {self._size} rows is handed on whole or not at all, and "
+                             f"the saved position handed {handed} of its rows")
+        self._batches.set_state(parent)
+        if handed:
+            # The batch handed last, read again past (none where the batches ended there).
+            next(self._batches, None)
 
     def close(self) -> None:
         self._batches.close()
@@ -472,7 +518,10 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
         numbered = Numbered(gx.FlatMapIterDataset(placed, _Rows(size)), reach=hold.reach)
         placed = numbered.batch(size, batch_fn=list)
     else:
-        placed = _WholeBatches(placed, size)
+        # Every field the boundary reads of an earlier Dew's position Dew's or Grain's own where no Grain
+        # stage of the chain's own runs before its batch (`Native`, `Pipeline.grain`).
+        owned = not any(isinstance(stage, Native) for stage in pipeline.stages[:pipeline.batch_at])
+        placed = _WholeBatches(placed, size, owned=owned)
     for at in placing:
         placed = build.stage(placed, pipeline.stages[at], pipeline, over, at, counted=False)
     rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))
