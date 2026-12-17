@@ -683,7 +683,8 @@ jobs:
         run: |
           set -uo pipefail
           python3 - <<'PY'
-          import base64, concurrent.futures, gzip, hashlib, io, json, os, shutil, subprocess, sys, tarfile, threading
+          import base64, concurrent.futures, gzip, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile
+          import threading
           import time
           from pathlib import Path
 
@@ -753,6 +754,7 @@ jobs:
             ]
             t0 = time.monotonic()
             timed_out = False
+            cpu_seconds = None
             try:
               # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
               # or sibling writes from an earlier task can never leak into a later task in the same shard.
@@ -776,7 +778,10 @@ jobs:
                 if cache_dir.is_dir():
                   rel_cache = cache_dir.relative_to(base_repo)
                   shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
-              proc = subprocess.run(
+              # The task in a session of its own, killed whole past its 1200 s, and reaped here (wait4) for its
+              # CPU, user and system, its descendants' it waited for among them: every task states what it
+              # spent, as a fleet task does, so a suite's CPU is measured on its public runners too.
+              proc = subprocess.Popen(
                 cmd,
                 cwd=str(task_tree),
                 env=env,
@@ -784,15 +789,26 @@ jobs:
                 stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
-                timeout=1200,
+                start_new_session=True,
               )
-              rc = proc.returncode
-              output = proc.stdout
-            except subprocess.TimeoutExpired as exc:
-              timed_out = True
-              rc = 124
-              raw_out = exc.stdout or ""
-              output = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
+              expired = threading.Event()
+
+              def expire():
+                expired.set()
+                os.killpg(proc.pid, signal.SIGKILL)
+
+              timer = threading.Timer(1200, expire)
+              timer.start()
+              try:
+                output = proc.stdout.read()
+              finally:
+                timer.cancel()
+                proc.stdout.close()
+              _, status, usage = os.wait4(proc.pid, 0)
+              proc.returncode = os.waitstatus_to_exitcode(status)
+              cpu_seconds = round(usage.ru_utime + usage.ru_stime, 2)
+              timed_out = expired.is_set()
+              rc = 124 if timed_out else proc.returncode
             finally:
               with worktrees:
                 subprocess.run(
@@ -808,13 +824,14 @@ jobs:
                   stdout=subprocess.DEVNULL,
                   stderr=subprocess.DEVNULL,
                 )
-            return out_file, task_art, rc, output, round(time.monotonic() - t0, 2), timed_out
+            return out_file, task_art, rc, output, round(time.monotonic() - t0, 2), timed_out, cpu_seconds
 
           with concurrent.futures.ThreadPoolExecutor(int(os.environ["DEW_SHARD_WORKERS"])) as pool:
             results = list(pool.map(ran, shard["tasks"]))
 
           with tarfile.open(art_tar_path, "w:gz") as art_tar:
-            for task, (out_file, task_art, rc, output, elapsed, timed_out) in zip(shard["tasks"], results):
+            for task, ran_task in zip(shard["tasks"], results):
+              out_file, task_art, rc, output, elapsed, timed_out, cpu_seconds = ran_task
               idx = int(task["idx"])
               tail = "\n".join(output.splitlines()[-120:])
               rows_obj = None
@@ -910,6 +927,7 @@ jobs:
                 "artifacts_complete": artifact_ok,
                 "timed_out": timed_out,
                 "oom_killed": rc in (137, -9),
+                "cpu_seconds": cpu_seconds,
               }
 
           if not archived_any:

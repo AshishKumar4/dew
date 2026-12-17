@@ -869,13 +869,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # `accumulate` the walk's); a value (an interpreted walk's) by the issuer's own branch.
         if not isinstance(acc, Accumulator):
             return super().issued_when(issuing, acc, issue)
-
-        @pl.when(issuing)
-        def _():
-            # Into tensor memory in place; its returned accumulator no branch's value.
-            issuer.predicated(issue)
-
-        return acc
+        return issuer.issued_in_place(issuing, acc, issue)
 
     def added_onto(self, acc, adds):
         # A sum's first step overwrites tensor memory (`accumulate` false), as a walk's first step does.

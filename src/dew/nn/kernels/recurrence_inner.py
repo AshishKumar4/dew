@@ -28,15 +28,17 @@ write's coefficient (`Titans.coefficient`: 2 the squared loss's, 1 the in-contex
 fla's reference reads `q M + LN(q M)` and writes the LayerNorm's backward `D g - sum g / (D sigma) - x sum(g
 x) / (D sigma)`, its first term undivided, which no loss's gradient is; this form takes TTT's, autodiff's.
 
-A mini-batch's gradients at once, then its steps: each rated step one exact product rounded once
-(`aligned_sum`), the rate meeting its key and update before they multiply (keys of 2^70 and updates of 2^69
-under a rate of 2^-20 write 2^119), their composition apart from the entering state
-(TTT's a prefix sum, Titans' the affine maps of `(S, M)` the general path composes, `momentum_walk`), each
-carried in common-scaled double-float coordinates through its application to the entering state so
-neither pairwise grouping nor large offsets overflow where the token recurrence stays finite (row 14200)
-and steps below the entering state's last place survive (79g's review: four steps of 0.98 into a memory of
-2^25 left it as it was). The inner LayerNorm's scaled quotient (`_scaled_ratio`) keeps its value in range
-where its unscaled intermediate would overflow (row 14200); its derivatives are the written quotient's.
+A mini-batch's gradients at once, then its steps: each rated step its rate, key and update's product,
+their composition apart from the entering state (TTT's a prefix sum, Titans' the affine maps of `(S, M)` the
+general path composes, `momentum_walk`), carried in common-scaled double-float coordinates through its
+application to the entering state, so neither pairwise grouping nor large offsets overflow where the token
+recurrence stays finite (row 14200) and steps below the entering state's last place survive (79g's review:
+four steps of 0.98 into a memory of 2^25 left it as it was). Under the fast forms, the default, a rated
+step is fp32's own product and TTT's prefix fp32's running sum, as the references' are; under the accurate
+forms (`generation.exact_sums`) the step is one exact product rounded once (`aligned_sum`: keys of 2^70 and
+updates of 2^69 under a rate of 2^-20 write 2^119) and the prefix double-float's. The inner LayerNorm's
+scaled quotient (`_scaled_ratio`) keeps its value in range where its unscaled intermediate would overflow
+(row 14200); its derivatives are the written quotient's.
 Documents are not packed: a mini-batch is the sequence's `mini_batch` tokens, which a document starting
 within one would split (fla's references take none either). A partial last mini-batch's absent tokens write
 nothing and leave the state its last real token does, as the token recurrence (fla's Titans reference pads it
@@ -177,13 +179,14 @@ def _ttt(form: TTT, affine, entering, at):
     q, k, v, eta, real = at
     # Each real token's gradient at the memory entering the mini-batch.
     update = real_gradients(k, v, k @ entering[0] + entering[1], real, weight, bias, form.epsilon)
-    # Each real token's step one exact product of its rate, key and update rounded once, the bias's its
-    # rate's; an absent token steps nothing.
+    # Each real token's step its rate, key and update's product (under the accurate forms one exact product
+    # rounded once, `generation.exact_sums`), the bias's its rate's; an absent token steps nothing.
     live = real[..., None, None]
-    rated = aligned_sum([[eta[..., None, None], k[..., :, None], update[..., None, :]]])
+    rated = _product(eta[..., None, None], k[..., :, None], update[..., None, :])
     steps = (jnp.where(live, -rated, 0), jnp.where(live, -(eta[..., None] * update)[..., None, :], 0))
-    # Each mini-batch's steps and entering state summed in scaled double-float coordinates (`_prefix_added`):
-    # keeps both cancelling steps `(2^24, 0, 1, -2^24)` and adjacent `2^127` steps finite (row 14200).
+    # Each mini-batch's steps and entering state summed (`_prefix_added`; under the accurate forms in scaled
+    # double-float coordinates, which keep cancelling steps `(2^24, 0, 1, -2^24)` and adjacent `2^127`
+    # steps finite, row 14200).
     states = tuple(_prefix_added(2, held, summed) for held, summed in zip(entering, steps, strict=True))
     readout = jnp.einsum('bhck,bhckv->bhcv', q, states[0]) + states[1][:, :, :, 0]
     return tuple(state[:, :, -1] for state in states), read_out(readout, q, weight, bias, form.epsilon, real)
@@ -197,17 +200,26 @@ def _titans(form: Titans, affine, entering, at):
     q, k, v, theta, mu, a, real = at
     memory, momentum = entering
     gradient = real_gradients(k, v, k @ memory, real, weight, bias, form.epsilon)
-    # The write `c theta k u` one exact product of the coefficient, the rate, the key and the gradient,
-    # rounded once (`aligned_sum`), its transpose's alike: no partial product leaves the range its value does
-    # not, in either direction (weighed onto the gradient first, one of `3 2^126` overflowed; doubled onto a
-    # key of 2^127 first, a zero gradient wrote NaN; doubled onto a cotangent of 2^127 first, the transpose
-    # overflowed; the rate of 2^127 doubled first overflowed). An absent token writes nothing.
+    # The write `c theta k u`, the coefficient's, rate's, key's and gradient's product (`_product`): under the
+    # accurate forms one exact product rounded once, its transpose's alike, no partial product leaving the
+    # range its value does not, in either direction (weighed onto the gradient first, one of `3 2^126`
+    # overflowed; doubled onto a key of 2^127 first, a zero gradient wrote NaN; doubled onto a cotangent of
+    # 2^127 first, the transpose overflowed). An absent token writes nothing.
     live = real[..., None, None]
-    write = aligned_sum([[jnp.asarray(form.coefficient, theta.dtype), theta[..., None, None], k[..., :, None],
-                          gradient[..., None, :]]])
+    write = _product(jnp.asarray(form.coefficient, theta.dtype), theta[..., None, None], k[..., :, None],
+                     gradient[..., None, :])
     moments, memories = momentum_walk(mu, a, real, jnp.where(live, -write, 0), momentum, memory)
     reads = jnp.einsum('bhck,bhckv->bhcv', q, memories)
     return (memories[:, :, -1], moments[:, :, -1]), read_out(reads, q, weight, bias, form.epsilon, real)
+
+
+def _product(*factors) -> jax.Array:
+    """`factors`' product (broadcasting): under the fast forms fp32's own, left to right; under the accurate
+    forms (`generation.exact_sums`) one exact product rounded once (`aligned.aligned_sum`), no partial product
+    leaving the range its value does not."""
+    if generation.exact_sums():
+        return aligned_sum([list(factors)])
+    return functools.reduce(jnp.multiply, factors)
 
 
 def _split_scale(operand: jax.Array, dtype) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -385,12 +397,16 @@ def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax
 
 @contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")
 def _prefix_added(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array:
-    """`entering + cumsum(steps, axis)` in two-band double-float coordinates (`_prefix_added_value`, row
-    14200) as a linear map of both whose transpose is its adjoint, the reverse prefix in the same
-    coordinates: each step's cotangent the cotangents from its own on, the entering value's all of them, so a
-    small cotangent between cancelling large ones is kept, where JAX's transpose of the bands' arithmetic, or
-    a reverse running sum in fp32, cancels it away. Every order of it is the map's, its transpose's the
-    prefix's again."""
+    """`entering + cumsum(steps, axis)`: under the fast forms fp32's running sum; under the accurate forms
+    (`generation.exact_sums`) in two-band double-float coordinates (`_prefix_added_value`, row 14200) as a
+    linear map of both whose transpose is its adjoint, the reverse prefix in the same coordinates: each
+    step's cotangent the cotangents from its own on, the entering value's all of them, so a small cotangent
+    between cancelling large ones is kept, where JAX's transpose of the bands' arithmetic, or a reverse
+    running sum in fp32, cancels it away. Every order of it is the map's, its transpose's the prefix's
+    again."""
+    if not generation.exact_sums():
+        entered, stepped = sharding.varied_alike([jnp.expand_dims(entering, axis), steps])
+        return entered + jnp.cumsum(stepped, axis=axis)
     entering_aval, steps_aval = jax.typeof(entering), jax.typeof(steps)
 
     def apply(_, moving):

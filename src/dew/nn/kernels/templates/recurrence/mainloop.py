@@ -581,6 +581,11 @@ class Call:
     rounded: bool = False
     """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay's prefix
     then one fp32 sum, a head's plain, a key dimension's its compensated sum rounded (`prefix_limbs`)."""
+    exact_sums: bool = False
+    """Whether its backward's sums take their exact forms (`generation.exact_sums`: the run's accurate
+    forms), apart from its products' rounding (`rounded`): a grouped call's score gradients
+    (`mainloop_backward._grouped_scores`) and the skip's (`mainloop_backward._skip_terms`). Under the fast
+    forms each is its reference's fp32 sum, whatever precision its products take."""
     descending: bool = False
     """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
     (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""
@@ -1460,6 +1465,10 @@ class Laid(NamedTuple):
     producer: int | None
     """The registers its producer lowers to (`Call.producers`, a claimer's `CLAIMING_REGISTERS` up)."""
 
+    def holds(self, family: mosaic.Family) -> bool:
+        """Whether a multiprocessor holds a program of it and a consumer thread its stated registers."""
+        return self.plan is not None and registers_fit(family, self.registers)
+
 
 def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, *, staging: tuple = (),
                  landing: dict | None = None, once: dict | None = None, consumers: int = 1,
@@ -1599,7 +1608,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     products = _products_scoped(call, blocks, (*staging, *after_walks), consumers, issues, together, sums)
     entry = _program_entry(program, call, staging=staging, landing=landing, streams=streams,
                            products=products, after_walks=after_walks, live=live, grid=grid,
-                           grid_names=grid_names, persistent=persistent, producer=producer)
+                           grid_names=grid_names, persistent=persistent, producer=producer, claimed=claimed)
     entry.__name__ = name
 
     def charged(arrays) -> list:
@@ -1629,11 +1638,12 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
 
 
 def _program_entry(program, call: Call, *, staging: tuple, landing: dict, streams: dict, products,
-                   after_walks: tuple, live, grid, grid_names, persistent: bool, producer):
+                   after_walks: tuple, live, grid, grid_names, persistent: bool, producer, claimed: tuple):
     """`launch_kernel`'s kernel body over its operands: `program`'s tile at its grid indices where `live`
     holds, its staging, its landings (`staging`'s last) and the tiles it reads past its walk (`after_walks`,
     the program given `after`) scoped (`Family.scoped`), and the walk it returns run (`Transport.run`), or,
-    `persistent`, each tile's walk on as many programs as the device holds (`_persisted`)."""
+    `persistent`, each tile's walk on as many programs as the device holds (`_persisted`), claimed along the
+    axes its laid launch claims (`Laid.claimed`)."""
     family = call.family
 
     def entry(*arrays):
@@ -1650,7 +1660,7 @@ def _program_entry(program, call: Call, *, staging: tuple, landing: dict, stream
 
             if persistent:
                 _persisted(family, streams["walked"], given, live, arrays, grid, grid_names, call.interpret,
-                           producer, once=streams.get("once"), claimed=call.claimed(grid_names))
+                           producer, once=streams.get("once"), claimed=claimed)
                 return
             walked = given({axis: family.program_index(axis) for axis in grid_names})
             if walked is not None:

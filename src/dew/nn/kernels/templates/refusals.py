@@ -248,9 +248,9 @@ def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget |
         if name in op.HOOKS:
             return op.identified(name, value)
         # A host constant (stated group sizes) by its values too: its tile's legality and walks read them.
-        return jax.tree.map(lambda leaf: (tuple(leaf.shape), str(leaf.dtype)) + (
-            (hashlib.sha256(leaf.tobytes()).hexdigest()[:16],) if isinstance(leaf, np.ndarray) else ())
-            if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf, value)
+        return jax.tree.map(lambda leaf: tuning.Stated.of(leaf) if isinstance(leaf, np.ndarray)
+                            else (tuple(leaf.shape), str(leaf.dtype)) if hasattr(leaf, "dtype")
+                            and hasattr(leaf, "shape") else leaf, value)
     # The tuner imports this module: read at a call.
     from dew.nn.kernels import tuning
 

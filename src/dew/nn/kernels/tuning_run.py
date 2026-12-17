@@ -168,13 +168,10 @@ def past_block(binaries: Sequence[assembled.Binary], multiprocessor) -> list[str
 
 
 def materialized(op: KernelOp, ba: tokamax.BoundArguments):
-    """The arrays the tuner times `ba` on, `op.operands` of its `ShapeDtypeStruct` arguments, and
-    `fill(arrays) -> (args, kwargs)`, its arguments with those arrays (or traced ones) in their places."""
-    def described(leaf) -> bool:
-        return isinstance(leaf, jax.ShapeDtypeStruct)
-
-    shapes, fill = programs.holes((ba.args, ba.kwargs), described, is_leaf=described)
-    return op.operands(shapes, 0), fill
+    """The arrays the tuner times `ba` on and `fill(arrays) -> (args, kwargs)`, its arguments with those
+    arrays (or traced ones) in their places (`KernelOp.drawn`: its traced operands' stand-ins drawn, a
+    host constant as the call states it)."""
+    return op.drawn(ba)
 
 
 def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:

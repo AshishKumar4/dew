@@ -42,11 +42,10 @@ def _gradient_sides(ba) -> tuple[int, int]:
     return ba.arguments['tokens'].shape[1] // hooks.ranges, ba.arguments['cotangent'].shape[1]
 
 
-def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array:
-    """Group sizes summing to `rows` over the groups the third spec (the launch's group sizes) names,
-    drawn unevenly, the first left empty where there are several, as a step routes them; a dense call's
-    one group every row (emptied, its share's sum was zero and its sizes NaN cast to integers)."""
-    groups = specs[2].shape[0]
+def _sizes(groups: int, seed: int, rows: int) -> jax.Array:
+    """Group sizes summing to `rows` over `groups`, drawn unevenly, the first left empty where there are
+    several, as a step routes them; a dense call's one group every row (emptied, its share's sum was zero
+    and its sizes NaN cast to integers)."""
     shares = np.random.default_rng(seed).dirichlet(np.ones(groups))
     if groups > 1:
         shares[0] = 0.0
@@ -287,13 +286,21 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                     for side, axes in zip(arguments[name], axes_of, strict=True))
         return type(keyed)(keyed.op, arguments)
 
-    def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
-        """`tuning.KernelOp.operands`, the group sizes (every launch's third argument) drawn as a step
-        routes them over its rows (a table's, the last: a gathered or scattered product's, its zero entries
-        reading and writing row 0, `gmm_call`'s `gather` and `scatter`), an integer side operand drawn as any
+    def drawn(self, ba, seed: int = 0) -> tuple[list[jax.Array], Callable]:
+        """`tuning.KernelOp.drawn`, the group sizes (`sizes`) drawn as a step routes them over its rows (a
+        gathered or scattered product's table's, its zero entries reading and writing row 0, `gmm_call`'s
+        `gather` and `scatter`), where the call's are traced: sizes the call states (a host constant) its
+        launch reads as they are, its tile's legality among them. An integer side operand is drawn as any
         other operand."""
-        arrays = super().operands(specs, seed)
-        last = specs[-1]
-        gathered = len(specs) > 3 and last.ndim == 1 and jnp.issubdtype(last.dtype, jnp.integer)
-        arrays[2] = _sizes(specs, seed, (last if gathered else specs[0]).shape[0])
-        return arrays
+        arrays, fill = super().drawn(ba, seed)
+        sizes, stand_ins = ba.arguments['sizes'], tuning.stand_ins(ba)
+        if not isinstance(sizes, jax.ShapeDtypeStruct):
+            return arrays, fill
+        # A table an array of row indices: traced (a stand-in) or the call's own.
+        tables = [leaf for name in ('gather', 'scatter') for leaf in jax.tree.leaves(ba.arguments.get(name))
+                  if isinstance(leaf, (jax.ShapeDtypeStruct, jax.Array, np.ndarray)) and leaf.ndim == 1
+                  and jnp.issubdtype(leaf.dtype, jnp.integer)]
+        rows = (tables[0] if tables else ba.arguments['tokens']).shape[0]
+        at = next(index for index, leaf in enumerate(stand_ins) if leaf is sizes)
+        arrays[at] = _sizes(sizes.shape[0], seed, rows)
+        return arrays, fill

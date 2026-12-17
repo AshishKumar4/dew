@@ -8,10 +8,11 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import lowered_for
+from lowered_reads import mosaic_grid
 
 from dew.nn import programs
 from dew.nn.kernels import generation, launches, tuning
-from dew.nn.kernels.lowered import kernel_calls, mosaic_grid
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, compiling, emission, outputs, refusals, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]

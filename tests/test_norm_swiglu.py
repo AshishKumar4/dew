@@ -4,6 +4,7 @@ Held to float64 (check 1), not bitwise to XLA: bf16 VJPs keep wider intermediate
 
 import dataclasses
 import functools
+import math
 import typing
 
 import jax
@@ -667,8 +668,9 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     launch's live operands leave room for) within the fp32 reduction bound, the reverse alone and with its
     cotangent's consumers fused (`hook`); a formed operand of no stream's parts side by side refused, the
     launch laying its rows by none. The write's streams and their squares (`formed_statistics`, the mix
-    written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
-    arm: the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's."""
+    written once beside each token's sum of its rounded streams' squares) and, given the next site's map
+    (`table`), its product with them, its launch interpreted and XLA's arm: the streams bitwise the mix's,
+    the squares and the map's product within the fp32 reduction bound of float64's."""
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.precision import rounded_to
@@ -730,11 +732,19 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
                                              formed=Hook(mixed, (Side(out, ("rows", "columns")),)))
     squares = np.sum(np.square(np.asarray(streams, np.float64)), axis=(-2, -1))
-    for written, summed in (norm_swiglu._written_statistics(formed, tuple(lead), bf16, kernel="pallas",
-                                                            interpret=True),
-                            norm_swiglu.formed_statistics(formed, dtype=bf16)):
+    # The next site's map (`stream_mixes`' `fn`), a row a mix over a token's streams flattened.
+    table = jax.random.normal(drawn_key(41, 0), (24, parts * width), f32)
+    flat = np.asarray(streams, np.float64).reshape(*lead, parts * width)
+    products = flat @ np.asarray(table, np.float64).T
+    bounds = np.abs(flat) @ np.abs(np.asarray(table, np.float64)).T
+    walked = functools.partial(norm_swiglu._written_statistics, formed, lead=tuple(lead), out=bf16,
+                               kernel="pallas", interpret=True)
+    for written, summed, *mapped in (walked(None), walked(table),
+                                     norm_swiglu.formed_statistics(formed, dtype=bf16, table=table)):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
+        for found in mapped:
+            assert_fp32_reduction_bound(found, products, bounds, terms=parts * width)
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
@@ -1070,6 +1080,18 @@ def _summed_across(kernel: str, at: int, operands) -> tuple | None:
         total.shape[-1] + lanes.shape[0]
 
 
+def test_a_wide_models_pre_norm_seams_take_the_fused_norm_by_default():
+    """Row 17527: a bf16 model 12288 features wide (a `CausalTransformer(emb_features=12288)`'s pre-norm
+    seams, its stream and its branch) takes the fused norm by default on an H100 as a narrower one does
+    (`NormCase.received`), a row wider than a program's register tile walking its columns in steps, where a
+    cap on the width left its seams to XLA's."""
+    x, branch = (jnp.zeros((2, 64, 12288), jnp.bfloat16) for _ in range(2))
+    with generation.assumed("sm90"):
+        taken = norm_swiglu.rms_kernel("auto", x, jnp.ones((12288,), jnp.float32), jnp.bfloat16,
+                                       fp32_statistics=True, branch=branch)
+    assert taken == "pallas", taken
+
+
 def test_a_collapsed_norms_wide_rows_are_read_once_staged():
     """A hyper-connected 8192-wide model's read and its norm at the four-warp row config, lowered for an
     H100 (row 17026): its forward stages each row's four streams, side by side as they lie (`1 x 4 * 8192`
@@ -1161,13 +1183,16 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
 
 
+@pytest.mark.parametrize("mapped", [False, True], ids=["its squares", "its squares and the next map's sums"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
-def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(target):
+def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(target, mapped):
     """A hyper-connected 4-stream model's write at its width (`formed_statistics`), lowered for an H100 and a
     B300: the streams formed from the streams they mix, a token's mix weights, the write's weights and its
-    branch, written beside each token's sum of their squares by one launch, no mix product nor any reduction
-    over `[tokens, streams, width]` in XLA's program (the census's mix dot and add-reduce fusion, 206 GB a
-    40-layer B300 step at the feed-forward write alone)."""
+    branch, written beside each token's sum of their squares and, `mapped`, each of the next site's mixes'
+    product with them (`table`, `stream_mixes`' `fn`) by one launch, no mix product, no map's product nor any
+    reduction over `[tokens, streams, width]` in XLA's program (the census's mix dot and add-reduce fusion,
+    206 GB a 40-layer B300 step at the feed-forward write alone; the map's product read the streams back
+    again)."""
     from kernel_compile import lowered_for
     from test_lowering import _operations
 
@@ -1183,20 +1208,25 @@ def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(ta
 
         return tuple(stream(k) for k in range(parts))
 
-    def write(old, comb, post, out):
+    def write(old, comb, post, out, table):
         return norm_swiglu.formed_statistics(Hook(mix, (
             Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
-            Side(post, ("rows", "parts")), Side(out, ("rows", "columns")))), dtype=jnp.bfloat16)
+            Side(post, ("rows", "parts")), Side(out, ("rows", "columns")))), dtype=jnp.bfloat16,
+            table=table if mapped else None)
 
     streams = jax.ShapeDtypeStruct((tokens, parts, width), jnp.bfloat16)
     specs = (streams, jax.ShapeDtypeStruct((tokens, parts, parts), jnp.bfloat16),
              jax.ShapeDtypeStruct((tokens, parts), jnp.bfloat16),
-             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16))
+             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16),
+             jax.ShapeDtypeStruct((2 * parts + parts * parts, parts * width), jnp.float32))
     with generation.assumed(target):
         lowered = lowered_for(write, specs, target)
     assert len(kernel_calls(lowered, unrun=True)) == 1, kernel_calls(lowered, unrun=True)
-    operations = [operation[0] for operation in _operations(lowered)]
-    assert "stablehlo.dot_general" not in operations and "stablehlo.reduce" not in operations, operations
+    # A product or a sum in XLA's program reads no more than a token's few sums: its column tiles' sums.
+    whole = [operation for operation in _operations(lowered)
+             if operation[0] in ("stablehlo.dot_general", "stablehlo.reduce")
+             and any(math.prod(shape) >= tokens * width for shape, _ in operation[2])]
+    assert not whole, whole
 
 
 def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():

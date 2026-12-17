@@ -93,8 +93,6 @@ from .templates.hooks import Hook, Side
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-NARROW_WIDTH = 8192
-"""The widest row the kernels hold in one register tile; a wider one walks its columns in steps (row 820)."""
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
 ROW_BLOCKS = 12
@@ -336,7 +334,7 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh
-    `spec` places them (`_shard_spec` or `_packed_specs`), each map's shard its
+    `spec` places them (`shard_spec` or `_packed_specs`), each map's shard its
     whole rows however the mesh splits them (`_whole_rows`). In a `shard_map`
     checking varying axes, each shard its own, the launch states its outputs'
     varying type (`sharding.varied_alike`) where a GPU compiles it; Pallas's
@@ -349,7 +347,7 @@ def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     return not automatic_axes() or spec is not None
 
 
-def _shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
+def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
     """How a split mesh places the `first` operand: as its own type states where every axis splitting it is
     explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, None where no
     mesh splits it or an automatic axis XLA's partitioner places leaves it unplaced."""
@@ -364,7 +362,7 @@ def _shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
     """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
-    `gate_up`'s explicit sharding or logical `axes` (`_shard_spec`), or None if unplaced, rank < 2, or an
+    `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), or None if unplaced, rank < 2, or an
     Explicit axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis
     splits, as the gated product makes it whole before either product reads it
     (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes` names none
@@ -375,7 +373,7 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     if placed is not None and placed.spec[-2] is not None:
         return None
     packed_axes = _parted_axes(axes)
-    in_spec = _shard_spec(packed_axes, gate_up)
+    in_spec = shard_spec(packed_axes, gate_up)
     if in_spec is None:
         return None
     entries = (*in_spec, *(None,) * (gate_up.ndim - len(in_spec)))
@@ -393,7 +391,7 @@ def _whole_rows(first, axes, whole: int) -> tuple:
     another's). Refused (ValueError) where an automatic axis splits `first` that no logical `axes` or
     Explicit placement states."""
     lead, placed = first.ndim - whole, explicit_spec(first)
-    spec = _shard_spec(axes, first)
+    spec = shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
@@ -470,14 +468,13 @@ def _norm_whole(x, scale, inject) -> int:
 @dataclasses.dataclass(frozen=True)
 class NormCase:
     """A norm call as the norm selector reads it (`NORM`): the `dtypes` it reads and writes (its input,
-    its output, its weight's and its gate's where it has them), its `width` (0 without a feature axis)
-    and whether it is `empty`; whether its weight is a vector over the features (`scale_fits`), a
+    its output, its weight's and its gate's where it has them) and whether it is `empty` (no rows or no
+    feature axis); whether its weight is a vector over the features (`scale_fits`), a
     residual branch is the input's shape and adds in its dtype (`branch_fits`) and a gate its shape
     (`gate_fits`), and its operands' mesh placement fits (`placed`); whether an activation the kernel does
     not apply follows it (`activated`: none `elementwise`), its statistics are fp32's and a gated norm's
     `activation` (None for a plain one); every gated form (`GATED_FORMS`) the kernels take alike."""
     dtypes: tuple[np.dtype, ...]
-    width: int
     empty: bool
     scale_fits: bool
     branch_fits: bool
@@ -489,11 +486,13 @@ class NormCase:
 
     @property
     def received(self) -> bool:
-        """Whether a receipt measured the fused norm faster or on par over rows like these (`NORM`): bf16 or
-        fp16 rows that fit the register tile (`NARROW_WIDTH`), a residual branch joining them or not (the
-        pre-norm seam, an injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and
-        its composed step ran every hyper-connection seam in XLA's for want of the route, row 16793)."""
-        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH
+        """Whether the fused norm is the default over rows like these (`NORM`): bf16 or fp16 rows, which a
+        receipt measured faster or on par, a residual branch joining them or not (the pre-norm seam, an
+        injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and its composed step
+        ran every hyper-connection seam in XLA's for want of the route, row 16793), at every width: a row
+        wider than a program's register tile walks its columns in steps (row 820), where a cap on the width
+        left a 12288-wide model's H100 seams to XLA's (row 17527)."""
+        return jnp.dtype(self.dtypes[0]) in RECEIVED
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -512,7 +511,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
-        width=x.shape[-1] if x.shape else 0, empty=not x.shape or x.size == 0,
+        empty=not x.shape or x.size == 0,
         scale_fits=scale is None or scale.shape == x.shape[-1:] or (scale.ndim == 2 and x.ndim >= 2
                                                                     and scale.shape == x.shape[-2:]),
         # A branch no wider than the stream: its sum the stream's dtype, as an fp32 residual stream and a
@@ -521,7 +520,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
             x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
-        placed=_placed((x, scale, branch, gate, inject), _shard_spec(axes, x)),
+        placed=_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation)
 
@@ -550,8 +549,6 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
     *_dtype_requirements('RMSNorm', NormCase),
     Requirement('empty', lambda case: not case.empty, "RMSNorm needs nonempty rows with a feature axis",
                 row=INHERENT),
-    Requirement('width', lambda case: case.width > 0, "RMSNorm needs a feature axis of some width",
-                row=INHERENT),
     Requirement('scale', lambda case: case.scale_fits,
                 "the kernel takes a vector scale over the features, or one a row of each period of rows "
                 "(`[groups, features]` over rows laid `[..., groups, features]`), not another broadcast",
@@ -568,8 +565,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
 )
 """The fused norms' requirements: a plain, stream and gated RMSNorm over fp32 or bf16 rows, with fp32
-statistics, a vector weight, and operands placed as the kernel reads them; rows past `NARROW_WIDTH` features
-walk their columns in steps."""
+statistics, a vector weight, and operands placed as the kernel reads them; a row wider than a program's
+register tile walks its columns in steps."""
 
 RECEIVED = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The dtypes whose rows the fused norm and SiLU product measured faster than XLA's fusions of the same math,
@@ -591,6 +588,13 @@ NORM: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=
                         lambda case: 'pallas' if case.received else 'xla')
 """The norm selector: the fused kernel over rows a receipt measured (`NormCase.received`) where its
 requirements hold, else XLA's arithmetic."""
+
+WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=True)),
+                           lambda case: 'pallas')
+"""A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused
+norm's requirements hold, a run's choice of its norms (`rms_norm`) naming it alike. Its pass reads the
+write's sides and writes the streams once, where XLA's program writes them and reads them back for their
+squares and the next site's map: fewer bytes whatever a norm's receipt measured."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
@@ -667,7 +671,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=_placed((gate, up), _shard_spec(axes, gate)))
+                      placed=_placed((gate, up), shard_spec(axes, gate)))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -1579,31 +1583,56 @@ def _parted_axes(axes):
     return None if not axes else (*axes[:-1], None, axes[-1])
 
 
-@tuning.lowered_once(('row_block', 'warps', 'dtype', 'interpret', 'formed'))
-def _statistics_rows(*sides, row_block: int, warps: int, dtype, interpret: bool, formed) -> tuple:
-    """Streams formed from their `sides` (`formed`: a `formed_rows.Formed`, as its launch takes it) written
-    in `dtype` beside each row's fp32 sum of their squares, one row reduction (`rows.reduce_rows`): the
-    streams' tiles formed as each phase reads them, rounded to `dtype`, their squares summed in fp32 as the
-    rows' sum reads them and the rounded tiles written as the map forms them again, the sum each row's
-    statistic. Lowered once a configuration, as a norm's launch."""
+@tuning.lowered_once(('dtype', 'interpret', 'formed'))
+def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> tuple:
+    """Streams formed from their laid `sides` (`formed`: a `formed_rows.Formed`, as its launch takes it)
+    written in `dtype` beside each row's fp32 sums of them as written (each value rounded first): their
+    squares' and, with `table` (`[mixes, parts * width]`), each of its rows' dot with the row's streams
+    flattened parts-major (`hyper_connections.stream_mixes`' product): one column walk (`rows.column_walk`),
+    each program's column tile of the table's rows read once and each row's sums its tiles' (`[rows]`,
+    `[rows, mixes]`, None without a table)."""
     from dew.nn.kernels.templates import rows
 
     made = formed_rows.taken(formed)
-    out = jnp.dtype(dtype)
+    out, parts = jnp.dtype(dtype), made.parts
+    kinds = tuple(made.kinds[at] for at in made.order
+                  for _ in range(formed_rows.operands(made.kinds[at], parts)))
+    # Each laid operand a rowed one (a stream's parts side by side, a row's columns) or a row's scalars.
+    rowed = [at for at, kind in enumerate(kinds) if kind in ("rows", "tile")]
+    scalar = [at for at, kind in enumerate(kinds) if kind not in ("rows", "tile")]
+    width = sides[0].shape[1] // parts
+    mixes = 0 if table is None else table.shape[0]
+    # Row `k * parts + p` the table's row `k` at part `p`'s columns.
+    tables = () if table is None else (table.astype(jnp.float32).reshape(mixes * parts, width),)
 
-    def terms(streams, *, weight, statistic, mask):
-        del weight, statistic, mask
-        written = tuple(_round(each, out, interpret) for each in streams)
-        return functools.reduce(jnp.add, map(jnp.square, written)), written
+    def body(parts_read, values, table_tiles):
+        reads: list = [None] * len(kinds)
+        for at, read in zip(rowed, parts_read, strict=True):
+            reads[at] = read if kinds[at] == "rows" else read[0]
+        for at, read in zip(scalar, values, strict=True):
+            reads[at] = read if kinds[at] != "value" else read[0]
+        written = tuple(_round(each, out, interpret) for each in made(*reads))
 
-    def finish(written, total):
-        return (written,), total
+        def summands():
+            # Each made as the walk sums it: no mix's product held beside the others'.
+            yield functools.reduce(jnp.add, map(jnp.square, written))
+            for k in range(mixes):
+                yield functools.reduce(jnp.add, (table_tiles[0][k * parts + p] * tile
+                                                 for p, tile in enumerate(written)))
 
-    streams, squares = rows.reduce_rows(sides, terms, finish, name="formed_statistics",
-                                        dtypes=(rows.Parted(out),), interpret=interpret, row_block=row_block,
-                                        warps=warps, parts=made.parts, parted=made.roles,
-                                        formed=(formed, len(sides)))
-    return streams, squares
+        return ((written,), summands(), ())
+
+    walk = rows.ColumnWalk(rowed=tuple(parts if kinds[at] == "rows" else 1 for at in rowed),
+                           scalars=tuple(1 if kinds[at] == "value" else parts for at in scalar),
+                           tables=(mixes * parts,) if mixes else (), outputs=((parts, out),), sums=1 + mixes,
+                           accumulated=())
+    (streams,), sums, _ = rows.column_walk(tuple(sides[at] for at in rowed),
+                                           tuple(sides[at].reshape(sides[at].shape[0], -1) for at in scalar),
+                                           tables, body, walk, width=width, name="formed_statistics",
+                                           interpret=interpret)
+    assert sums is not None  # a walk of its squares at least
+    summed = jnp.sum(sums, axis=1)
+    return streams, summed[:, 0], summed[:, 1:] if mixes else None
 
 
 def _formed_width(ba) -> int:
@@ -1613,8 +1642,9 @@ def _formed_width(ba) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class FormedStatistics(_Relieved):
-    """A hyper-connection's written streams and each row's sum of their squares (`_statistics_rows`), its
-    programs a norm forward's rows (`RowsConfig`)."""
+    """A hyper-connection's written streams and each row's sums of them (`_statistics_walk`): one column walk,
+    its tile and programs derived from the registers its row's tiles hold (`rows.column_walk`), so its one
+    config is the heuristic's, which the walk reads none of."""
 
     config_cls: ClassVar[type[RowsConfig]] = RowsConfig
 
@@ -1626,68 +1656,81 @@ class FormedStatistics(_Relieved):
         del name
         return formed_rows.traced(value)
 
-    def _fwd(self, sides: tuple, *, dtype: str, interpret: bool, config: RowsConfig, formed,
+    def _fwd(self, sides: tuple, table, *, dtype: str, interpret: bool, config: RowsConfig, formed,
              return_residuals: bool = False):
-        return _statistics_rows(*sides, row_block=config.rows, warps=config.warps, dtype=dtype,
-                                interpret=interpret, formed=formed), None
+        del config
+        return _statistics_walk(sides, table, dtype=dtype, interpret=interpret, formed=formed), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
         return RowsConfig(_row_block(_formed_width(ba)), 4)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
-        return _rows_variants(ba.heuristics_config, _formed_width(ba))
+        return (ba.heuristics_config,)
 
 
 _FORMED_STATISTICS = FormedStatistics()
 
 
-def _written_statistics(formed: Hook, lead: tuple[int, ...], out, *, kernel: str, interpret: bool) -> tuple:
+def _written_statistics(formed: Hook, table, lead: tuple[int, ...], out, *, kernel: str,
+                        interpret: bool) -> tuple:
     """`formed_statistics` on one shard's tokens `lead`: its launch (`_FORMED_STATISTICS`, interpreted where
     `interpret`), or XLA's program of the same where `kernel` is 'xla' (the streams formed whole, rounded,
-    their squares summed in fp32)."""
+    their squares summed in fp32 and their product with `table`'s rows in fp32)."""
     parts, width = next(side.value.shape[-2:] for side in formed.sides if tuple(side.axes) == _STREAMS_AXES)
     made, laid = formed_rows.formed_sides(formed, lead, parts, _refused("formed_side"))
     out = jnp.dtype(out)
     if kernel == 'xla':
         streams = made.whole(*laid).astype(out)
-        squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(1, 2))
+        flat = streams.astype(jnp.float32).reshape(-1, parts * width)
+        squares = jnp.sum(jnp.square(flat), axis=1)
+        sums = None if table is None else jnp.matmul(flat, table.astype(jnp.float32).T,
+                                                      precision=jax.lax.Precision.HIGHEST)
     else:
-        flat, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
+        flat, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made,
+                                                 interpret=interpret)
         streams = flat.reshape(-1, parts, width)
-    return streams.reshape(*lead, parts, width), squares.reshape(lead)
+    written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
+    return written if table is None else (*written, sums.reshape(*lead, -1))
 
 _STREAMS_AXES = ("rows", "parts", "columns")
 """A formed side's axes holding the streams it mixes (`formed_rows.KINDS`' 'rows'), whose shape the written
 streams take."""
 
 
-def formed_statistics(formed: Hook, *, dtype, axes=None, implementation: str = 'auto'):
+def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementation: str = 'auto'):
     """A hyper-connection's written streams and each token's fp32 sum of their squares: `(streams, squares)`,
     the streams `[..., parts, width]` formed by `formed` (a `Hook`, `fn(*reads)` the streams' `parts` tiles,
     as the program forming them rounds each, from its sides' reads, each side's kind by its axes,
     `formed_rows.KINDS`: the streams it mixes `[..., parts, width]`, a mix's weights a pair of parts a token,
     the write's a value a part, its branch a token's columns) rounded to `dtype` and written once, and
-    `squares` `[...]` their sum of squares, each value rounded first (`hyper_connections.stream_mixes`'):
-    one launch where the norm's selector takes the streams' rows (`NORM`; `implementation` as a norm's), the
-    streams neither formed by a mix product and an add apart nor read back for their statistics, else XLA's
-    program of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a
-    shard each (`_per_shard`). Forward alone: the algebra pass's form of a differentiated step's write."""
+    `squares` `[...]` their sum of squares, each value rounded first (`hyper_connections.stream_mixes`'),
+    and with `table` (`[mixes, parts * width]`, the next site's map), `(streams, squares, sums)`: `sums`
+    `[..., mixes]` each token's fp32 written streams flattened parts-major against each of its rows,
+    unscaled (the map's product, its norm's scale and finish the caller's): one launch where its selector
+    takes the streams' rows (`WRITTEN`; `implementation` as a norm's), the streams neither formed by a mix
+    product and an add apart nor read back for their statistics or the map's product, else XLA's program
+    of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a shard each
+    (`_per_shard`), the table whole on each. Forward alone: the algebra pass's form of a differentiated
+    step's write."""
     at = next((at for at, side in enumerate(formed.sides) if tuple(side.axes) == _STREAMS_AXES), None)
     if at is None:
         raise ValueError(f"written streams form from the streams they mix, a side of axes {_STREAMS_AXES}")
     out = jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
-    kernel = _selected(NORM, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)), implementation)
+    kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
+                       implementation)
     order = (at, *(each for each in range(len(formed.sides)) if each != at))
+    count = len(order)
 
     def local(*values):
-        given = dict(zip(order, values, strict=True))
+        given = dict(zip(order, values[:count], strict=True))
         hook = Hook(formed.fn, tuple(Side(given[each], side.axes) for each, side in enumerate(formed.sides)))
-        return _written_statistics(hook, given[at].shape[:-2], out, kernel=kernel,
-                                   interpret=not generation.cuda_at_least(8, 0))
+        return _written_statistics(hook, values[count] if table is not None else None, given[at].shape[:-2],
+                                   out, kernel=kernel, interpret=not generation.cuda_at_least(8, 0))
 
-    values = tuple(formed.sides[each].value for each in order)
-    return _per_shard(local, _parted_axes(axes), values, (False,) * len(values), 2, kept=(2, 0))
+    values = (*(formed.sides[each].value for each in order), *(() if table is None else (table,)))
+    return _per_shard(local, _parted_axes(axes), values, (False,) * count + (True,) * (table is not None), 2,
+                      kept=(2, 0) if table is None else (2, 0, 1))
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
@@ -1980,7 +2023,7 @@ def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> st
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
                         size_fits=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
                         and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
-                        placed=_placed((logits,), _shard_spec(axes, logits)))
+                        placed=_placed((logits,), shard_spec(axes, logits)))
     return _selected(SINKHORN, case, implementation)
 
 
@@ -2269,7 +2312,7 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
                      shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
-                     placed=_placed((total, mixing, rate), _shard_spec(axes, total)))
+                     placed=_placed((total, mixing, rate), shard_spec(axes, total)))
     return _selected(MEMORY_BLEND, case, implementation)
 
 
