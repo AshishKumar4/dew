@@ -259,6 +259,17 @@ class PeerFailure(RuntimeError):
         self.phase, self.rank = phase, rank
 
 
+class PeerCancelled(BaseException):
+    """Raised where another process's work at an outcome agreement (`agreed_outcome`) was cancelled (an
+    interrupt, an exit: no `Exception`): the agreement's `phase` and the first `rank` cancelled there. As the
+    cancellation it reports, never an `Exception`, so a caller going on past ordinary failures stops on
+    every process alike, never going on where that process unwinds (row 17461)."""
+
+    def __init__(self, message: str, *, phase: str, rank: int):
+        super().__init__(message)
+        self.phase, self.rank = phase, rank
+
+
 class PoolDiffers(ValueError):
     """Raised on every process where what each found for itself at `phase` differs between them
     (`agreed_same`): the first `process` that found other than process 0."""
@@ -329,15 +340,21 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     outcome next, where this rank, its outcome's round crossed by theirs (each word names the agreement it
     is of, `OUTCOME`), meets them again; its failure published (`publish_failure`) while it waits, so a peer
     that reaches no agreement, held in a collective, ends the pool within `FAILURE_GRACE_SECONDS`. A peer's
-    word of any other agreement is a fatal failure: the ranks' agreements no longer pair."""
-    fatal = error is not None and not (isinstance(error, Exception) and survives)
+    word of any other agreement is a fatal failure: the ranks' agreements no longer pair.
+
+    A cancellation (no `Exception`: an interrupt, an exit) is its own word, apart from an ordinary failure a
+    rank does not go on past (`survives` False): every rank not cancelled itself raises `PeerCancelled`
+    naming the first cancelled, its own failure its cause, so no rank meets a cancellation as an
+    `Exception` its caller goes on past (row 17461: a peer of an interrupt raised a `PeerFailure`)."""
+    cancelled = error is not None and not isinstance(error, Exception)
+    fatal = error is not None and (cancelled or not survives)
     if jax.process_count() == 1:
         if error is not None and fatal:
             raise error
         return error if isinstance(error, Exception) else None
     tag = f" ({OUTCOME} {phase})"
-    word = f"= {tag}" if error is None else (
-        f"! {'fatal' if fatal else 'recoverable'}: {_shown(f'{type(error).__name__}: {error}')}{tag}")
+    kind = "cancelled" if cancelled else "fatal" if fatal else "recoverable"
+    word = f"= {tag}" if error is None else f"! {kind}: {_shown(f'{type(error).__name__}: {error}')}{tag}"
     while True:
         published = error is not None and publish_failure(error, f"phase {phase}")
         words = _round(word, phase)
@@ -349,12 +366,21 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     if not failed:
         return None
 
-    def ends(said: str) -> bool:
-        return not said.endswith(tag) or said.startswith("! fatal: ")
+    def severity(said: str) -> int:
+        """0 for a cancellation, 1 for any other failure that ends every rank, 2 for one they go on past."""
+        if said.startswith("! cancelled: "):
+            return 0
+        return 1 if not said.endswith(tag) or said.startswith("! fatal: ") else 2
 
-    # The failure every rank names: the first fatal one, else the first.
-    rank = min(failed, key=lambda held: (not ends(failed[held]), held))
-    ending, named = ends(failed[rank]), failed[rank][2:].removesuffix(tag)
+    # The failure every rank names: the first cancelled, else the first fatal one, else the first.
+    rank = min(failed, key=lambda held: (severity(failed[held]), held))
+    ending, named = severity(failed[rank]) < 2, failed[rank][2:].removesuffix(tag)
+    if severity(failed[rank]) == 0 and not cancelled:
+        stop = PeerCancelled(f"Process phase {phase} was cancelled on rank {rank}: {named}", phase=phase,
+                             rank=rank)
+        if error is not None:
+            raise stop from error
+        raise stop
     peer = PeerFailure(f"Process phase {phase} failed on rank {rank}: {named}", phase=phase, rank=rank)
     if error is not None and (fatal or ending):
         if not fatal:

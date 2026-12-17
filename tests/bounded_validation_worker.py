@@ -174,11 +174,13 @@ UNPLACED = "live weights this rank cannot put back on its devices"
 
 def stopped[R](fit: Callable[[], R]) -> dict:
     """What stopped this rank's `fit`, by its type and the agreement a peer's failure was heard at (a
-    `PeerFailure`'s phase), and whether a note on it names the rollback's injected failure (`UNPLACED`, a
-    cleanup's failure on top of it); None where it ran to its end."""
+    `PeerFailure`'s or `PeerCancelled`'s phase), and whether a note on it names the rollback's injected
+    failure (`UNPLACED`, a cleanup's failure on top of it); None where it ran to its end."""
+    from dew.distributed import PeerCancelled
+
     try:
         fit()
-    except (Exception, KeyboardInterrupt) as stop:  # the stop itself is the report
+    except (Exception, KeyboardInterrupt, PeerCancelled) as stop:  # the stop itself is the report
         notes = getattr(stop, "__notes__", ())
         return {"stopped": type(stop).__name__, "phase": getattr(stop, "phase", None),
                 "noted": any(UNPLACED in note for note in notes)}
@@ -253,14 +255,15 @@ def halted_close_run(args) -> dict:
 def interrupted_read_run(args) -> dict:
     """What stopped this rank's direct scoring, rank 1's validation read interrupted, which its peer meets as
     a `PeerFailure` at the read's agreement: every rank meets the close's agreement after it, rank 1 saying
-    its interrupt, so its peer stops on the failure it names there (`_close_source`, row 17357: rank 1 left
-    the agreement its peer entered)."""
+    its interrupt, so its peer stops on the cancellation it names there (`_close_source`, row 17357: rank 1
+    left the agreement its peer entered)."""
     return halted_scoring(args, KeyboardInterrupt(), None)
 
 
 def halted_scoring(args, read: BaseException, close: BaseException | None) -> dict:
     """What stopped this rank's direct scoring (`Evaluation.run`) of a validation read that raises `read` on
-    rank 1 alone, its close there `close` (None: as it closes)."""
+    rank 1 alone, its close there `close` (None: as it closes), by a caller that goes on past an ordinary
+    scoring failure (`Exception`) to its next split, which it names where it went on (`went_on`)."""
     import jax
 
     from dew.data.dataset import Loading
@@ -290,9 +293,17 @@ def halted_scoring(args, read: BaseException, close: BaseException | None) -> di
     data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
     assert data.val is not None
     val = data.val
-    return stopped(lambda: Evaluation.run(trainer.objective, state.variables,
-                                          lambda partition: Halting(iter(val(partition))), key=state.key,
-                                          loss=True, mesh=trainer.device_mesh))
+    went_on: list[str] = []
+
+    def caller() -> None:
+        try:
+            Evaluation.run(trainer.objective, state.variables,
+                           lambda partition: Halting(iter(val(partition))), key=state.key, loss=True,
+                           mesh=trainer.device_mesh)
+        except Exception as ordinary:  # a caller's own policy: it scores its next split (row 17461)
+            went_on.append(type(ordinary).__name__)
+
+    return {**stopped(caller), "went_on": went_on}
 
 
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,

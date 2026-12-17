@@ -193,21 +193,26 @@ def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survi
     noted on the interrupt, never ending the run in its place (`Evaluator.rejoined`, row 17321); or,
     keeping its average in the host's memory, whose rank 1 alone cannot put its live weights back after it
     (`unrestored_validation`): every rank agrees they are back before any trains on (`Evaluator.apart`).
-    Rank 1 stops on its own failure and rank 0 on the `PeerFailure` naming it (row 17286: rank 0 trained on
-    into a step its peer had left)."""
+    Rank 1 stops on its own failure and rank 0 on the peer outcome naming it, an interrupt's a cancellation
+    (`PeerCancelled`) and no `Exception` (row 17286: rank 0 trained on into a step its peer had left; row
+    17461: it met an interrupt as a `PeerFailure`, which a caller going on past ordinary failures went on
+    past)."""
     tokens = np.arange(65, dtype=np.uint16) % 64
     train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
     reports = run_pool(mode, tmp_path / "pool", 2, devices=1, tokens=train.train, held_tokens=train.train,
                        seq_len=4, timeout=300,
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
-    assert sorted(report["stopped"] for report in reports) == sorted([stop, "PeerFailure"])
+    peer = "PeerCancelled" if stop == "KeyboardInterrupt" else "PeerFailure"
+    assert sorted(report["stopped"] for report in reports) == sorted([stop, peer])
     if mode == "interrupted_validation":
         # The rollback's injected failure rides the interrupt, the failure the run ends with, on every rank.
         assert all(report["noted"] for report in reports), reports
     if mode in ("halted_close_run", "interrupted_read_run"):
         # A direct scoring, which no trainer's outcome follows: rank 0 hears of rank 1's fatal close, or of
-        # its interrupted read, at the close every rank meets (row 17357), not only at the read.
+        # its interrupted read, at the close every rank meets (row 17357), not only at the read, and its
+        # caller, going on past ordinary scoring failures, goes on past it on no rank (row 17461).
         assert reports[0]["phase"] == "iterator cleanup", reports
+        assert [report["went_on"] for report in reports] == [[], []], reports
 
 
 def test_a_real_token_budget_agrees_across_processes_after_logging_ticks(tmp_path):

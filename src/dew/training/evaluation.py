@@ -550,7 +550,6 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     passes: list[tuple[_Accumulators, _LossSums]] = []
     scores: dict[str, float] = {}
     previews: tuple[Artifact, ...] = ()
-    source = iterator = None
     last = None
     scored = records = 0
     # The tokens the batches' loss scored and those they computed, on the host, for a split the loss
@@ -559,18 +558,13 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     seen: set = set()
     compiled: set = set()
     first = None
-    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
-        def open_source() -> None:
-            # Each name is bound as it is built, so a failure part way
-            # through still leaves the cleanup below what to close.
-            nonlocal mesh, source, iterator
-            mesh = MeshSpec().build() if mesh is None else mesh
-            partition = DataPartition.of(mesh)
-            source = batches(partition)
-            iterator = _Microbatches(iter(source), _local_rows(microbatch, partition))
+    def share() -> DataPartition:
+        nonlocal mesh
+        mesh = MeshSpec().build() if mesh is None else mesh
+        return DataPartition.of(mesh)
 
-        agreed("iterator construction", open_source)
-        assert iterator is not None and mesh is not None
+    with _validation_read(batches, share, "iterator construction", microbatches(microbatch)) as iterator:
+        assert mesh is not None
         # A pass that writes its scoring artifacts evaluates its batches, whatever metrics it scores.
         evaluating = bool(metrics) or kept
         # A scoring an objective's own `evaluate` runs, which may read its programs' results on the host,
@@ -714,15 +708,8 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
     shapes = []
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
         return shapes
-    source = iterator = None
-    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
-        def opened() -> None:
-            nonlocal source, iterator
-            source = batches(DataPartition.of(mesh))
-            iterator = iter(source)
-
-        agreed(f"{split} iterator construction", opened)
-        assert iterator is not None
+    opened = _validation_read(batches, lambda: DataPartition.of(mesh), f"{split} iterator construction")
+    with opened as iterator:
         last, seen = None, set()
         for index in range(WARM_BATCHES if warming else 1):
             held, available = _next_batch(iterator, index)
@@ -766,11 +753,43 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     if admitted is not None:
         prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
         return
-    partition = DataPartition.of(mesh)
-    iterator = _Microbatches(iter(batches(partition)), _local_rows(microbatch, partition))
-    with exited(lambda failed: _close_source(iterator, failed)):
+    with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction",
+                          microbatches(microbatch)) as iterator:
         prefix = itertools.islice(iterator, WARM_BATCHES)
         prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
+
+
+@contextlib.contextmanager
+def _validation_read(batches, share: Callable[[], DataPartition], phase: str,
+                     view: Callable[[Iterator[Batch], DataPartition], Iterator[Batch]] | None = None
+                     ) -> Iterator[Iterator[Batch]]:
+    """A validation split's read (`batches`) on this rank's share (`share`): the read opened and its iterator
+    taken under one agreement (`phase`), so a rank whose opening fails fails every rank's there, seen as the
+    caller reads it (`view`: a training microbatch at a time, `microbatches`; the iterator itself where none),
+    and closed on every exit, every rank meeting its close's agreement (`_close_source`, through `exited`):
+    what was opened, the read where its iterator never was. The one scope of each validation read (scoring,
+    admission, a warm compiled ahead; row 17463: each opened its own, a warm's outside its cleanup)."""
+    source = iterator = None
+
+    def opened() -> None:
+        # Each name bound as it is built, so a failure part way leaves the close what to close.
+        nonlocal source, iterator
+        partition = share()
+        source = batches(partition)
+        iterator = iter(source)
+        if view is not None:
+            iterator = view(iterator, partition)
+
+    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
+        agreed(phase, opened)
+        assert iterator is not None
+        yield iterator
+
+
+def microbatches(microbatch: int | None) -> Callable[[Iterator[Batch], DataPartition], Iterator[Batch]]:
+    """A validation read's view, a training microbatch (`microbatch`) at a time on a share
+    (`_Microbatches`)."""
+    return lambda batches, partition: _Microbatches(batches, _local_rows(microbatch, partition))
 
 
 class _Microbatches:
@@ -1101,13 +1120,13 @@ def _close_source(held, primary: BaseException | None) -> None:
     recoverable one is the one raised instead, the pass's noted on it. Every
     rank meets one agreement here, whatever it met (`agreed_outcome`, every
     failure fatal): its word its close's failure, or its pass's own where that
-    is fatal, so a fatal failure on any rank, an interrupt of its read or of
-    its close, ends the pass on every rank, a peer's as a `PeerFailure` naming
-    it, never the recoverable failure a caller goes on past (`Evaluation.run`,
-    `Evaluator.survived`); no rank chooses by the class of what it met alone
-    whether to meet its peers (row 17357: the peers went on; its review: a rank
-    whose read was interrupted left the agreement its peers, which met the
-    interrupt as a `PeerFailure`, entered).
+    is fatal, so a fatal failure on any rank ends the pass on every rank, an
+    interrupt of its read or of its close a peer's as a `PeerCancelled` naming
+    it, never an `Exception` a caller goes on past (`Evaluation.run`,
+    `Evaluator.survived`; row 17461: a `PeerFailure`); no rank chooses by the
+    class of what it met alone whether to meet its peers (row 17357: the peers
+    went on; its review: a rank whose read was interrupted left the agreement
+    its peers entered).
     """
     error = None
     try:
