@@ -233,6 +233,15 @@ class Accumulators:
     running: bool = False
     """Whether a tile's running sums lie past the turns, as many columns again (an exactly summed walk's,
     each window's turn promoted into them: `Tcgen05Rings.persist`'s `summed`)."""
+    widths: tuple[int, ...] = ()
+    """Each of a turn's accumulators' columns (a paired launch's two), allocated apart where its tiles are
+    64 rows (`half_lane`), one turn."""
+
+    @property
+    def half_lane(self) -> bool:
+        """Whether its tiles lie in half-lane tensor memory (64 rows, `tcgen05.tmem_half_lane_layout`), where
+        no column slice of a tile addresses tensor memory: each accumulator its own allocation, read whole."""
+        return self.rows == SCALE_ROWS // 2
 
     def arrived(self, produced: int, released: int) -> "Accumulators":
         return dataclasses.replace(self, produced=produced, released=released)
@@ -253,6 +262,11 @@ class Accumulators:
         if columns > target.tmem_columns:
             raise ValueError(f"{self.count + self.running} accumulators of {self.columns} columns exceed "
                              "tensor memory")
+        if self.half_lane:
+            if self.count != 1 or self.running or self.topology.paired:
+                raise NotImplementedError("half-lane accumulators take one turn, no running sums or pair")
+            tmems = tuple(plgpu.TMEM((self.rows, width), jnp.float32) for width in self.widths)
+            return tmems, *self.barriers()
         tmem = plgpu.TMEM((self.rows, columns), jnp.float32, collective=self.topology.paired)
         return tmem, *self.barriers()
 
@@ -287,8 +301,15 @@ class Tensor:
 
     def columns(self, turn: rings.Turn, first, count: int):
         """Columns `first` to `first + count` of the turn's accumulator (several products' accumulators side
-        by side in one turn's columns: a launch's paired outputs)."""
-        return column_span(self.tmem, turn.slot * self.shape.columns + first, count)
+        by side in one turn's columns: a launch's paired outputs); in half-lane tensor memory
+        (`Accumulators.half_lane`), the one accumulator allocated at those columns."""
+        if not self.shape.half_lane:
+            return column_span(self.tmem, turn.slot * self.shape.columns + first, count)
+        offsets = [sum(self.shape.widths[:at]) for at in range(len(self.shape.widths))]
+        if (first, count) not in zip(offsets, self.shape.widths, strict=True):
+            raise ValueError(f"half-lane accumulators of {self.shape.widths} columns hold none of {count} "
+                             f"columns from {first}")
+        return self.tmem[offsets.index(first)]
 
     def issued(self, turn: rings.Turn) -> None:
         """The product warp's turn's products all issued: the reader may wait on them."""
@@ -936,7 +957,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
     def persist_schedule(self, consumers: int, width: int, *, summed: bool = False,
                          rewrites: bool = False, producer: int | None = None,
-                         claims: int = 0) -> handoffs.Schedule:
+                         claims: int = 0, widths: tuple[int, ...] = ()) -> handoffs.Schedule:
         """A persistent walk's roles: its `consumers` epilogue warpgroups, a rewriting warpgroup where its
         steps' slots are rewritten (`persist`'s `prepared`), and the issuing warpgroup's warps, lowered to
         `producer` (`handoffs.Schedule.floor`), or the issuing warpgroup whole where its tiles are claimed
@@ -952,7 +973,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         claimed = ((handoffs.HandOff("claims", persistent.claims(claims), claimant, ("epilogue",)),)
                    if claims else ())
         accumulators = handoffs.HandOff("accumulators", Accumulators(
-            self.turns, self.rows, width, self.topology, running=summed), claimant, ("epilogue",))
+            self.turns, self.rows, width, self.topology, running=summed, widths=widths), claimant,
+            ("epilogue",))
         return handoffs.Schedule(roles, (accumulators, *claimed), floor=producer)
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
@@ -1020,7 +1042,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             return 1 if not summed else (steps + summed - 1) // summed
 
         roles = self.persist_schedule(consumers, width, summed=bool(summed), rewrites=prepared is not None,
-                                      producer=producer, claims=len(claimed))
+                                      producer=producer, claims=len(claimed),
+                                      widths=tuple(shape[1] for shape in accumulators))
         handed = len(roles.handoffs)
 
         def scoped(*allocated, **claiming):
@@ -1267,8 +1290,60 @@ def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
     return dataclasses.replace(family, turns=turns, untuned=family)
 
 
+@dataclasses.dataclass(frozen=True)
+class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
+    """tcgen05's bundle at 64 rows a CTA (one CTA's M=64 product): the 128-row bundle's rings, persist,
+    schedule and stores, its accumulators in half-lane tensor memory (`Accumulators.half_lane`: each its own
+    allocation, one turn, a tile read out before the next tile's products issue) read out whole in the WGMMA
+    layout (`_read`'s, as `Tcgen05Chunks`' 64-row tiles are), its epilogue that layout's (`WgmmaLayout`). A
+    decode step's skinny groups issue half a 128-row tile's products for the rows they hold (row 17329). No
+    pair, exact sums, balanced tail or block scales: each reads its tile's columns in parts."""
+
+    name = "tcgen05.64"
+    rows = 64
+    role_rows = 64
+    accumulator_rows = 64
+    turns: int = 1
+    fixes_up = False
+    fixes_up_in_tensor_memory = False
+    block_formats = ()
+
+    def turned(self, turns: int) -> "Tcgen05Rings | None":
+        # One turn: its half-lane accumulators are allocated apart, none a slice a turn indexes.
+        return self if turns == 1 else None
+
+    def chunk_columns(self, columns: int) -> int:
+        # A half-lane tile is read whole: no slice of its columns addresses tensor memory.
+        return columns
+
+    def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
+        # Each accumulator read whole, one chunk (`chunk_columns`), whatever narrower piece is asked.
+        del columns
+        yield 0, tuple(self.read(acc) for acc in accumulators)
+
+    def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
+             layout: plgpu_core.SomeLayout | None = None) -> jax.Array:
+        # The whole tile out of half-lane tensor memory in the WGMMA layout, its load in flight until
+        # `wait_load_tmem` (`Tensor.release`); zeros for a tile that multiplies nothing.
+        del pending, layout
+        rows, width = acc.shape
+        count = width - first if columns is None else columns
+        if acc.ref is None:
+            return self.zeros((rows, count))
+        if (first, count) != (0, width):
+            raise ValueError(f"a half-lane {acc.shape} accumulator is read whole, not {count} columns from "
+                             f"{first}")
+        return _read(acc.ref, awaited=False)
+
+    def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:
+        raise NotImplementedError(f"{self.name} writes no tensor memory: its fix-ups and sums are refused")
+
+
 RINGS = Tcgen05Rings()
 """The tcgen05 bundle (`bundles.of` on sm100 and sm103)."""
+
+RINGS_64 = Tcgen05Rings64()
+"""The tcgen05 bundle at 64 rows a CTA: a launch's config names it ('tcgen05.64', `bundles`)."""
 
 PAIR = Tcgen05PairRings()
 """The tcgen05 bundle over a pair of CTAs: a launch's config names it ('tcgen05.pair', `bundles`)."""
@@ -1811,10 +1886,13 @@ _PRODUCTS: contextvars.ContextVar[dict | None] = _cache.outside_pricing(
 """The program's product scratch while it is traced (`Tcgen05ChunksIssuer.products_in`)."""
 
 
-def _read(tmem) -> jax.Array:
-    """A 64-row accumulator's value in registers, in the WGMMA layout its half-lane tile loads into."""
+def _read(tmem, *, awaited: bool = True) -> jax.Array:
+    """A 64-row accumulator's value in registers, in the WGMMA layout its half-lane tile loads into, its load
+    awaited where `awaited` (a 64-row GEMM tile's left in flight until its turn's release, `Tensor.release`:
+    `Tcgen05Rings64.read`)."""
     value = plgpu.async_load_tmem(tmem, layout=plgpu.Layout.WGMMA)
-    plgpu.wait_load_tmem()
+    if awaited:
+        plgpu.wait_load_tmem()
     return value
 
 

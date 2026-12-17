@@ -182,14 +182,16 @@ def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(
 @pytest.mark.parametrize(("generation_name", "tiles"), [
     ("sm90", tiling.Tiles(64, 64, 64, 2, 1, family="wgmma")),
     ("sm90", tiling.Tiles(128, 64, 64, 2, 1, family="wgmma")),
-    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05"))],
-    ids=["wgmma-64", "wgmma-128", "tcgen05-128"])
+    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05")),
+    ("sm100", tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))],
+    ids=["wgmma-64", "wgmma-128", "tcgen05-128", "tcgen05-64"])
 def test_a_grouped_decodes_tiles_read_their_groups_live_rows_and_compute_every_group(generation_name, tiles):
     """Row 17329: a decode step's skinny groups (1, 0, 3, 16, 0, 5, 9 and 0 rows, two rows past them all)
     on a grouped launch whose tiles read their group's live rows alone (`mosaic_gpu.reads_live_rows`: the
     least rung of whole 8-row tiles holding them, `rings.live_rungs`), each slot's other rows whatever it
-    last held: each group's rows times its matrix as numpy's, the rows past every group zero. Integers, so
-    every product and sum is exact."""
+    last held, one CTA's 64-row tcgen05 tiles among them (`mosaic_sm100.RINGS_64`: half-lane tensor memory
+    read out whole): each group's rows times its matrix as numpy's, the rows past every group zero.
+    Integers, so every product and sum is exact."""
     sizes = (1, 0, 3, 16, 0, 5, 9, 0)
     rows = sum(sizes) + 2
     rng = np.random.default_rng(41)
