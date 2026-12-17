@@ -1559,15 +1559,16 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     # Each Explicit axis as the weight's type states it: whole on it, reduced over it where a gathered
     # loop holds it (its matrices, every one, its vectors none), else replicated over it (row 17369: an
     # ordinary weight beside an Explicit data axis); each Auto axis as the layout places the weight.
-    weights = [explicit_placement(jax.typeof(matrix)) if axes else None for matrix in matrices]
-    if axes and any(weight is None or matrix.ndim not in (1, 2) or weight.spec.unreduced
-                    or any(weight.spec.partitions) for matrix, weight in zip(matrices, weights, strict=True)):
+    typed = [explicit_placement(jax.typeof(matrix)) if axes else None for matrix in matrices]
+    specs = [None if weight is None else weight.spec for weight in typed]
+    if axes and any(spec is None or matrix.ndim not in (1, 2) or spec.unreduced or any(spec.partitions)
+                    for matrix, spec in zip(matrices, specs, strict=True)):
         return None
-    if any(weight is not None and weight.spec.reduced for weight in weights):
-        if any(weight.spec.reduced != (axes if matrix.ndim == 2 else frozenset())
-               for matrix, weight in zip(matrices, weights, strict=True)):
+    if any(spec is not None and spec.reduced for spec in specs):
+        if any(spec is None or spec.reduced != (axes if matrix.ndim == 2 else frozenset())
+               for matrix, spec in zip(matrices, specs, strict=True)):
             return None
-        gathered = {index: weight.spec for index, weight in enumerate(weights, start=1)}
+        gathered = dict(enumerate(specs, start=1))
     else:
         # Read the stored path, or a scanned layer can reshard its full bank every iteration.
         gathered = {index: auto_part(layout.leaf_spec(mesh, stored_path(path), each), mesh)
