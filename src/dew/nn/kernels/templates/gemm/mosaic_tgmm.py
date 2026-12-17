@@ -287,7 +287,7 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     `splits` runs of whole steps from the group's first step (at `origin`, the launch's
     `boundaries.step_origin`), the first and last clipped to its rows, each run a group of its own, its fp32
     partial summed after, then through `epilogue` where given (its function, side operands and their axes:
-    `sides.gradient_whole`). The operands go as they came, the run's call
+    `sides.gradient_tiled`). The operands go as they came, the run's call
     padding them (a padded table and its ungathered operand would meet at two row counts). An exact sum's
     runs sum exactly too, and their partials by IEEE adds in the runs' order: a reassociation of IEEE sums,
     which the exact-sum contract (`templates.product.promoted`) allows, where the tensor cores' truncating
