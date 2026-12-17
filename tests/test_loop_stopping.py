@@ -47,7 +47,8 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, l
     ids = jnp.asarray(np.random.default_rng(0x17536).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
     segments = jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS)
     places = jnp.arange(2 * DOCUMENT) % DOCUMENT if layout == "shared" else None
-    real = np.broadcast_to(np.arange(2 * DOCUMENT) < 2 * DOCUMENT - (1 if layout == "padded" else 0), ids.shape)
+    ends = 2 * DOCUMENT - (1 if layout == "padded" else 0)
+    real = np.broadcast_to(np.arange(2 * DOCUMENT) < ends, ids.shape)
     padding = {"valid": jnp.asarray(real), "right_padded": True} if layout == "padded" else {}
     packed = coordinates(segments=segments, positions=places, max_segments=2, **padding)
     drawn = looped.init(jax.random.key(0), ids, coordinates=packed)
