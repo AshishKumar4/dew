@@ -312,13 +312,15 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
     placed = explicit_spec(query)
     splitting = set() if placed is None else set(mesh_axes(placed.spec[-3])) & set(placed.mesh.explicit_axes)
 
+    def kept(part):
+        names = tuple(axis for axis in mesh_axes(part) if axis not in splitting)
+        return names or None
+
     def whole(x):
         held = explicit_spec(x) if isinstance(x, jax.Array) else None
         if held is None or not any(splitting & set(mesh_axes(part)) for part in held.spec):
             return x
-        kept = [tuple(axis for axis in mesh_axes(part) if axis not in splitting) or None
-                for part in held.spec]
-        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*kept))
+        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*map(kept, held.spec)))
 
     return jax.tree.map(whole, operands) if splitting else operands
 
