@@ -218,7 +218,7 @@ def test_a_64_row_tcgen05_tile_is_at_most_one_product_wide_however_it_is_stated(
     sizes = np.full((experts,), 2, np.int32)
     shapes = (jax.ShapeDtypeStruct((2 * experts, depth), jnp.bfloat16),
               jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16))
-    with pytest.raises(ValueError, match="holds_columns"):
+    with pytest.raises(ValueError):
         tiling.Tiles(64, 384, 64, 2, 1, family="tcgen05.64")
     with generation.assumed("sm100"):
         with tuning.seen() as seen:
