@@ -51,14 +51,13 @@ from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand, twice_scaled
 from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
 from dew.nn.sharding import (
-    RESIDUAL,
     automatic_axes,
     constrained,
     explicit_placement,
     explicit_spec,
-    logical_spec,
     on_shards,
     placed_layout,
+    rows_on_mesh,
     shard_shapes,
     spread_apart,
     stacked_axes,
@@ -1477,26 +1476,23 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
 
 
 def rows_split(lhs: jax.Array | jax.ShapeDtypeStruct) -> jax.sharding.PartitionSpec | None:
-    """A projection or router can run locally when every active mesh axis splits complete rows.
-
-    Use the actual Explicit partitions for a gathered region. On Auto axes use the logical
-    batch and sequence layout. A split feature axis or a partial sum needs its own arithmetic.
-    """
+    """A projection or router can run locally when every active mesh axis splits complete rows: its first two
+    row dimensions split as they lie on Explicit and Auto axes alike (`sharding.rows_on_mesh`: an Explicit
+    placement's axes and the logical batch and sequence layout's Auto axes, a mesh of both too), every
+    later row dimension as its Explicit placement splits it (a router's `[B, H, W, D]` rows on `W`). A
+    split feature axis or a partial sum needs its own arithmetic."""
     mesh = jax.sharding.get_abstract_mesh()
     active = set(automatic_axes())
     if not active or lhs.ndim < 2:
         return None
-    if active.intersection(mesh.explicit_axes):
-        placed = explicit_placement(jax.typeof(lhs))
-        if placed is None or active.intersection(mesh.auto_axes):
-            return None
+    rows = tuple(rows_on_mesh(lhs))
+    if (placed := explicit_placement(jax.typeof(lhs))) is not None:
         spec = placed.spec
         if spec.reduced or spec.unreduced or (len(spec) == lhs.ndim and spec[-1] is not None):
             return None
-        return spec if active == set(stacked_axes(mesh, spec_axes(spec))) else None
-    lead = min(lhs.ndim - 1, 2)
-    rows = logical_spec(RESIDUAL[:lead], lhs.shape[:lead])
-    return jax.sharding.PartitionSpec(*rows) if spec_axes(rows) == active else None
+        rows += (*spec, *(None,) * lhs.ndim)[len(rows):lhs.ndim - 1]
+    split = jax.sharding.PartitionSpec(*rows)
+    return split if active == set(stacked_axes(mesh, spec_axes(split))) else None
 
 
 def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple, out_dtype,

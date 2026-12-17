@@ -496,7 +496,8 @@ class RowCopies:
 class Gathers:
     """`Committed.load`'s body: one producer load warp's copies (`share`: its index among them, their count):
     row `r` of `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes) row `rows[r]` of `source` (the
-    tokens, whole: TMA's descriptor is of a kernel argument) from `column`, each of its tiles (`tiles`) by
+    tokens, whole: TMA's descriptor is of a kernel argument, its extents the source's own, so any count of
+    rows, a decode step's 63 tokens too) from `column`, each of its tiles (`tiles`) by
     two four-row gathers (`LaunchContext.async_copy`'s gather, indices `TMA_INDICES_4_LAYOUT`: every thread
     holds them, the warp's first thread issues); the first warp's first thread arrives once at `barrier`
     expecting every warp's tiles' bytes (`expects`). Other warps' copies may land before it, the tx-count
@@ -547,6 +548,9 @@ class Gathers:
         shape = tuple(mgpu_ir.MemRefType(slot.type).shape)
         tile_rows, tile_columns = shape[2], shape[3]
         width = shape[1] * tile_columns
+        columns = mgpu_ir.MemRefType(source.type).shape[1]
+        if columns > tile_columns and columns % tile_columns:
+            raise ValueError(f"a gathered tile's {tile_columns} columns do not divide its source's {columns}")
         element = mgpu_ir.MemRefType(source.type).element_type
         tracked = barrier_of(barrier)
         # A pair's leader expects every CTA's bytes.
@@ -579,10 +583,14 @@ class Gathers:
         indices = mgpu_fragments.FragmentedArray(
             _registers=_registered(registers, layout, tile[0]), _layout=layout, _is_signed=False)
         start, width = columns
-        # A pair's CTA's rows partitioned over the pair, tracked at the leader's barrier.
+        # The gather's descriptor is the untiled source's (`_prepare_tma`): its tiling of the source only
+        # checks a view of it, which a row count 8 does not divide rounds down (row 17374), the columns
+        # divided whole (`__call__`). A pair's CTA's rows partitioned over the pair, tracked at the leader's
+        # barrier.
+        tiled = mgpu_launch.TileTransform(tile, rounding=mgpu_launch.Rounding.DOWN)
         ctx.async_copy(src_ref=source, dst_ref=slot, gmem_slice=(indices, mgpu_utils.ds(start, width)),
-                       gmem_transform=mgpu_launch.TileTransform(tile), swizzle=self.swizzle, barrier=barrier,
-                       arrive=False, predicate=issuer, **self.topology.lane_copied(0))
+                       gmem_transform=tiled, swizzle=self.swizzle, barrier=barrier, arrive=False,
+                       predicate=issuer, **self.topology.lane_copied(0))
 
     def _entries(self, rows, positions: list, held: "Held | None", last) -> list:
         """The table entries of the warp's tiles (`rows`, a step's table in global memory: tile t's

@@ -1429,6 +1429,8 @@ def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKe
     places: dict[tuple[int, ...], list[int]] = {}
     for index in range(records):
         match order(index):
+            case None:
+                continue  # A repeat filling a short batch out, which trained no place (`balance.Filled`).
             case (tuple() as corpus, int() as place):
                 places.setdefault(corpus, []).append(place)
             case drawn:
@@ -1442,14 +1444,15 @@ def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKe
 
 
 def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
-                 ) -> Callable[[int], tuple[tuple[int, ...], int]]:
+                 ) -> Callable[[int], tuple[tuple[int, ...], int] | None]:
     """The twin of draws of the global order a training read of `pipeline` by `build` counts its records in
     (`_Build.batch_order`), by index: the corpus (its place among the phase's mixes, `_Build.corpus`) and
     the place its `index`th record was drawn at,
     where the corpus's chain first repeats (`place_of`); batched and through the stages after its batch
     that hold a place in it as its batches are (`_Build.placed`), each record its batch's; a balanced
     batch's windows where the steps a batch ramp took of the order place them (`ramp`,
-    `dew.data.balance.Dealing`). The twin is no run's training read, so automatic loading reads it in the
+    `dew.data.balance.Dealing`), a repeat filling a short batch out None, which trains no place
+    (`dew.data.balance.Filled`). The twin is no run's training read, so automatic loading reads it in the
     process (`Loading.unsized`), as a phase's build is handed it before a read sizes its workers."""
     build = dataclasses.replace(build, loading=build.loading.unsized())
     places = _drawn_records(build, pipeline)
@@ -1469,18 +1472,23 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
             rows = _repeated(rows, None, _name(pipeline), build.loading)
         field = work_field(stage.balance, pipeline)
         stepped = DataPartition(ramp=ramp)  # Dealt as the read deals it, in delivery order (`delivered`).
-        places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False)
+        # A filled batch's repeats deal as the read's do, by their rows' work, and train no place (`Repeats`).
+        places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False,
+                                  repeats="untrained")
         rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
         places = WorkBalancedRows(places, rows, stage.balance, Dealing(stage.balance.steps, stage.size, ramp),
                                   field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,
                            counted=False)
 
-    def record(index: int) -> tuple[tuple[int, ...], int]:
+    def record(index: int) -> tuple[tuple[int, ...], int] | None:
         held = batches[index // stage.size]
         if held is None:
             raise IndexError(f"record {index} lies past the order's last batch")
-        return held[index % stage.size]
+        # A short last batch the read fills out with repeats of its own rows past its real ones (`Filled`),
+        # where no ramp's steps deal it (`delivered`, which fills it where they do): a repeat trains no place
+        # (row 17316: a phase ending inside the filled batch read past the twin's last place).
+        return held[index % stage.size] if index % stage.size < len(held) else None
     return record
 
 

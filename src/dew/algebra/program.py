@@ -28,9 +28,11 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray, eval_jaxpr
 from jax.extend import core as jcore
 
+import _rime
 from dew import _cache, _code
 from dew._cache import ALGEBRA
 from dew._facts import Held
+from dew._rime.algebra import ProgramBuilder
 from dew.algebra import (
     carry,
     cost,
@@ -877,28 +879,55 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
                                       seconds=time.perf_counter() - began)
         return Rewrite(None, {}, report)
     region = terms.materialized(proof)
-    priced = cost.model(region, cost.fused(setting.target()))
-    # Every admitted set declared, the ones that may fire run: one prepared graph a numerics' windows.
-    with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
-        bundle, roots = engine.graphed(region, graph)
-        graph.push()
-        saturated = engine.saturate(graph, region, firing, saturation, facts_settled=True)
-        nodes = engine.node_count(graph)
-        # Cross-root sharing (`reuse`: `a / sqrt(v)` sharing a sibling `rsqrt(v)`) ties greedy per-class
-        # extraction (`sqrt` and `rsqrt` price alike per class); exact DAG extraction sees the shared node.
-        forms, after = engine.extracted(graph, bundle, priced, exact=saturated.fired.get("reuse", 0) > 0)
-        changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms, strict=True))
-        graph.pop()
+    target = setting.target()
+    schedule = cost.fused(target)
+    builder = ProgramBuilder()
+    _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
+    region_program = builder.build()
+    leaves_payload, params_payload = cost.region_payload(region, target)
+    literals_contract, expected_roots = cost.region_contract(region, roots=roots)
+    builtin, extra = engine.split_rulesets(firing)
+    outcome = _rime.algebra_saturate_and_extract(
+        region_program,
+        region.equations,
+        region.depth,
+        builtin,
+        target,
+        "fused",
+        leaves_payload,
+        params_payload,
+        growth=saturation.growth,
+        iter_depth=saturation.depth,
+        exact_if_fired="reuse",
+        extra_rulesets=extra,
+        root_name="main",
+        compute_before=False,
+        literals=literals_contract,
+        expected_roots=expected_roots,
+    )
+    used_exact = int(outcome["report"]["fired"].get("reuse", 0)) > 0
+    chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
+        outcome, exact=used_exact, checked=False
+    )
+    forms_out = engine.extract_bundle_forms(chosen_bundle)
+    after = cost.Seconds(total_work, schedule, total_extra)
+    changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms_out, strict=True))
+    if changed:
+        before = engine.price_traced_fused(
+            region_program, target, leaves_payload, params_payload,
+            literals=literals_contract, expected_roots=expected_roots,
+        )
+    else:
         before = after
-        if changed:
-            _, before = extract.cheapest(graph, bundle, priced)
-    picked = ({terms.key(root): form for root, form in zip(roots, forms, strict=True)}
+    picked = ({terms.key(root): form for root, form in zip(roots, forms_out, strict=True)}
               if changed and cost.cheaper(after, before) else {})
-    # Every admitted set is reported, one that could not fire here (`rules.firing`) at no match.
-    fired = {**dict.fromkeys((sets.name for sets in admitted), 0), **saturated.fired}
-    report = engine.AlgebraReport(region.equations, tuple(fired), fired, saturated.limits,
-                                  saturated.iterations, nodes, saturated.limited, before.value, after.value,
-                                  time.perf_counter() - began)
+    report = engine.report_from_rust(
+        outcome["report"],
+        began,
+        before=before.value,
+        after=after.value,
+        admitted_all=[sets.name for sets in admitted],
+    )
     return Rewrite(region, picked, report)
 
 
@@ -1335,10 +1364,7 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     gives an XLA program it does not rewrite (a fused GEMM's prologue sides, `fused_gemm.priced`); its
     `Seconds`, whose work no rate of `target` prices its schedule tells (`Schedule.unpriced`)."""
     region = terms.region(_read(closed))
-    schedule = cost.fused(target)
-    with engine.fresh_graph(rules.FACTS) as graph:
-        bundle, _ = engine.graphed(region, graph)
-        found = extract.cheapest(graph, bundle, cost.model(region, schedule))[1]
+    found = engine.price_fused_unsaturated(region, target)
     launched = cost.Work(kernels=max(0.0, 1.0 - found.work.kernels))  # its outputs' fusion, at least one
-    return found + cost.Seconds(launched, schedule)
+    return found + cost.Seconds(launched, found.schedule)
 

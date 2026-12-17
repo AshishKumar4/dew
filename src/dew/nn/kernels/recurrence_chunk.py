@@ -1896,7 +1896,10 @@ def _template_launch(query, key, value, g, beta, state, starts, firsts, skip, fo
                      gate=None, weight=None, **options) -> tuple:
     """The template's launch on each shard: `(operands, specs, out_specs, bound)`, its operands in order with
     their placements (`_shard_specs`), its outputs', and `bound(*local)` the op's arguments and keywords
-    from each shard's operands (`template_rule`'s launch and `template_bind`'s alike)."""
+    from each shard's operands (`template_rule`'s launch and `template_bind`'s alike), the run's scope read as
+    they bind (`recomputed_memory`, `descending_sums`), not as a pullback traces."""
+    from .templates.recurrence.mainloop_backward import descending_sums
+
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], g.ndim)
     P = jax.sharding.PartitionSpec
     walked = ()
@@ -1920,7 +1923,7 @@ def _template_launch(query, key, value, g, beta, state, starts, firsts, skip, fo
         sides = {} if gate is None else {"gate": gate, "weight": weight}
         return (query, key, value, g, beta, state, starts), dict(
             firsts=firsts, skip=skip, forked=None if forked is None else forked.carrying(*given),
-            recomputed=recomputed_memory(), reads=reads, **sides, **options)
+            recomputed=recomputed_memory(), descending=descending_sums(), reads=reads, **sides, **options)
 
     return operands, specs, (four, P(four[0], four[2], None, None)), bound
 
