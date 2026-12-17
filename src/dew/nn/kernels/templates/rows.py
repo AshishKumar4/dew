@@ -246,9 +246,7 @@ def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pa
     scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     stage = gpu.SMEM((count, tile), x.dtype)
-    reduction = resources.allocated(scan.THREADS * jnp.dtype(jnp.float32).itemsize)
-    staging = family is not None and resources.scratch_bytes(
-        family, resources.Scope(program=(*scratch, stage))) + reduction <= targets.shared_budget(target)
+    staging = family is not None and _fits(family, target, (*scratch, stage))
 
     def entry(source, destination, *refs):
         held_scratch, *exchanged = refs[:len(scratch)]
