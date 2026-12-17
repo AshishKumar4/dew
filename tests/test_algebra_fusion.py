@@ -1687,9 +1687,10 @@ def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_stat
     """A hyper-connection's write (`hyper_connections.mix_streams`) of as many tokens as batches, each token's
     streams flattened by a reshape that transposes the batch and the token first (`jax.lax.reshape`'s
     `dimensions`, which it binds as written), then squared and summed: each sum is another row's than the
-    streams' own row's at that place, of the same shape, so the pass over the program (`fusion.fused_program`,
-    an H100's launches interpreted) forms no statistic of the write's rows for it (`statistics.written`), and
-    the program it writes computes as written (`jax.jit`), bit for bit, every row's values distinct."""
+    streams' own row's at that place, of the same shape, so the pass over the program as it lowers it
+    (`fusion.fused_program` with `fusion.LOWERED_AS_REWRITTEN`, an H100's launches interpreted) forms no
+    statistic of the write's rows for it (`statistics.written`), and the program it writes computes as
+    written (`jax.jit`), bit for bit, every row's values distinct."""
     from jax.extend.core import jaxpr_as_fun
 
     from dew.algebra import fusion
@@ -1715,8 +1716,12 @@ def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_stat
                 quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16))
     program = jax.make_jaxpr(step)(*operands)
     assert any(each.params.get("dimensions") for each in program.eqns if each.primitive is jax.lax.reshape_p)
-    with generation.assumed("sm90", interpreted=True):
-        made = jaxpr_as_fun(fusion.fused_program(program))(*operands)
+    lowering = fusion.LOWERED_AS_REWRITTEN.set(True)
+    try:
+        with generation.assumed("sm90", interpreted=True):
+            made = jaxpr_as_fun(fusion.fused_program(program))(*operands)
+    finally:
+        fusion.LOWERED_AS_REWRITTEN.reset(lowering)
     assert_equal(made, jax.jit(step)(*operands))
 
 
