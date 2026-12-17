@@ -1630,9 +1630,10 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     plus its weight of the sublayer's output) read by the next site's mapping (`stream_mixes`: each token's
     streams widened, squared and summed, then the learned map of them), through its compile point
     (`dew.jit`, an H100's launches interpreted): the streams formed from what the mix and the write read,
-    written and their squares summed by one launch (`statistics.written`, `norm_swiglu.formed_statistics`),
-    and the step computing as written (`jax.jit`), bit for bit; on two devices splitting the tokens
-    (`sharding.on_shards`), each device's own rows."""
+    written, their squares summed and their product with the map's table summed by one launch
+    (`statistics.written`, `norm_swiglu.formed_statistics` with its `table`: the map product's read of the
+    streams gone), and the step computing as written (`jax.jit`), bit for bit; on two devices splitting the
+    tokens (`sharding.on_shards`), each device's own rows."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
 
@@ -1667,7 +1668,7 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
             written = dew.jit(step)(*operands)
         assert_equal(written, jax.jit(step)(*operands))
     statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
-    assert len(statistics) == 1, launches
+    assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is not None, launches
 
 
 @pytest.mark.mesh(devices=2)
