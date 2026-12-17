@@ -91,17 +91,18 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
     left unanswered as the engine stopped)."""
     import time
 
-    looked, calling, armed = threading.Event(), threading.Event(), threading.Event()
+    seen, looked, calling, armed = threading.Event(), threading.Event(), threading.Event(), threading.Event()
 
     class Watched(ScoringServer):
         @property
         def busy(self) -> bool:
             busy = super().busy
+            seen.set()
             if armed.is_set() and not busy and not looked.is_set():
                 # The closing turn's look found nothing waiting: let the submitter in, and give its request
                 # a second to queue before the turn reads its look.
                 looked.set()
-                calling.wait()
+                assert calling.wait(timeout=10)
                 deadline = time.monotonic() + 1.0
                 while not super().busy and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -113,7 +114,7 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
     outcome: dict = {}
 
     def submitted():
-        looked.wait()
+        assert looked.wait(timeout=30)
         calling.set()
         try:
             outcome["answer"] = server.submit("x")
@@ -122,9 +123,13 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
 
     submitter = threading.Thread(target=submitted)
     submitter.start()
+    # Armed once the serving thread's first turn looked and found nothing: its next look is the one the close
+    # wakes, after the close marked the engine closed.
+    assert seen.wait(timeout=30)
     armed.set()
     engine.close()
-    submitter.join()
+    submitter.join(timeout=60)
+    assert not submitter.is_alive()
     assert outcome.get("refused") or outcome["answer"].result(timeout=10) == ("a", "a", "x", 1.0), outcome
 
 

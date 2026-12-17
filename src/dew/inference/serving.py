@@ -1235,23 +1235,23 @@ class Server:
         if self.released:
             raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
-        rows = [self._prepared(prompt, max_new_tokens, seed, fold, adapter, continuation)
-                for continuation in range(1, self.n)]
+        rows = [first, *(dataclasses.replace(self._prepared(prompt, max_new_tokens, seed, fold, adapter,
+                                                            continuation), ticket=first.ticket,
+                                             continuation=continuation)
+                         for continuation in range(1, self.n))]
+        # The queue alone changes under the fence; a row of no budget settles after it, its callbacks free to
+        # submit or close.
         with self.admitting():
-            ticket = self._queued(first)
-            for continuation, row in enumerate(rows, start=1):
-                self._queued(dataclasses.replace(row, ticket=ticket, continuation=continuation))
-        return ticket
-
-    def _queued(self, row: _Row) -> Ticket:
-        if row.budget:
-            self._waiting.append(row)
-        else:
-            self._waiting.check()
+            for row in rows:
+                if row.budget:
+                    self._waiting.append(row)
+                else:
+                    self._waiting.check()
         self.arrived()
-        if not row.budget:
-            self._finish(row, terminated=False)
-        return row.ticket
+        for row in rows:
+            if not row.budget:
+                self._finish(row, terminated=False)
+        return first.ticket
 
     def _prepared(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array, fold: int,
                   adapter: str | None = None, continuation: int = 0) -> _Row:
