@@ -17,7 +17,6 @@ import functools
 import hashlib
 import logging
 import os
-import sys
 import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -1244,6 +1243,8 @@ class Trainer(Generic[Loss, Effects]):
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
             ahead = self._compiler.ahead
+            # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds.
+            primary: BaseException | None = None
             try:
                 # A run handed a step compiled ahead runs every program compiled with it as compiled
                 # (`_taking`).
@@ -1255,8 +1256,10 @@ class Trainer(Generic[Loss, Effects]):
                 # that fails is the run's outcome.
                 if plan.restore_best and run.preempted is None:
                     trained = self._best_model(trained, run)
+            except BaseException as raised:
+                primary = raised
+                raise
             finally:
-                primary = sys.exception()
                 error = self._closed(run, primary, profiler)
                 # After the run's log, tracker and outcome closed: a plan still running off the loop is
                 # waited for, which a run that failed or stopped need not wait on to close.

@@ -1110,16 +1110,22 @@ def _close_source(held, primary: BaseException | None) -> None:
     A cleanup failure on top of a failing pass (`primary`, the pass's own
     failure, handed over by its caller, never an exception an enclosing
     handler holds) becomes a note on that failure: the pass's own error is
-    the one worth raising, and the peers are already unwinding with it.
+    the one worth raising, and the peers are already unwinding with it. A
+    fatal cleanup failure (an interrupt) on top of a recoverable one is the
+    one raised instead, the pass's noted on it, so the evaluation's agreed
+    outcome is fatal (`Evaluator.survived`) and no run trains past it.
     """
     error = None
     try:
         closed(held)
     except BaseException as failure:
-        if primary is not None:
+        if primary is None:
+            error = failure
+        elif isinstance(failure, Exception) or not isinstance(primary, Exception):
             primary.add_note(f"Validation iterator cleanup failed: {failure!r}")
         else:
-            error = failure
+            failure.add_note(f"Closing the validation iterator after the pass failed: {primary!r}")
+            raise
     if primary is None:
         agree_process_phase(error, phase="iterator cleanup")
 
