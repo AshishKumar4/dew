@@ -668,7 +668,11 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     cotangent's consumers fused (`hook`); a formed operand of no stream's parts side by side refused, the
     launch laying its rows by none. The write's streams and their squares (`formed_statistics`, the mix
     written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
-    arm: the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's."""
+    arm, the latter too over a mesh splitting the tokens (Auto, no axes stated: XLA's program partitions
+    itself, no map of whole rows), chosen or named: the streams bitwise the mix's, the squares within the fp32
+    reduction bound of float64's."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.precision import rounded_to
@@ -730,9 +734,16 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
                                              formed=Hook(mixed, (Side(out, ("rows", "columns")),)))
     squares = np.sum(np.square(np.asarray(streams, np.float64)), axis=(-2, -1))
-    for written, summed in (norm_swiglu._written_statistics(formed, tuple(lead), bf16, kernel="pallas",
-                                                            interpret=True),
-                            norm_swiglu.formed_statistics(formed, dtype=bf16)):
+    # The write's XLA arm over a mesh splitting the tokens (Auto, no axes stated), as chosen and as named.
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(mesh):
+        tokens = NamedSharding(mesh, PartitionSpec("data"))
+        placed = Hook(mixed, tuple(Side(jax.device_put(side.value, tokens), side.axes)
+                                   for side in formed.sides))
+        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, implementation=each)
+                 for each in ("auto", "xla")]
+    for written, summed in (norm_swiglu._written_statistics(formed, 0, bf16, kernel="pallas", interpret=True),
+                            norm_swiglu.formed_statistics(formed, dtype=bf16), *split):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
 

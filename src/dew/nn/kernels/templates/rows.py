@@ -773,18 +773,36 @@ class Parted:
     dtype: Any
 
 
+@dataclasses.dataclass(frozen=True)
+class Along:
+    """An output of sums a row reduction's map holds along each of its rows (`reduce_rows`' `along`): `count`
+    of `finish`'s summands a row, each summed in fp32 over the row's tiles and rounded once to `dtype` as the
+    map writes its row, side by side `[rows, count]` (a value a row a part: each stream's weight's
+    cotangent), or one a row `[rows]` where `count` is None (an injection's cotangent)."""
+
+    dtype: Any = jnp.float32
+    count: int | None = None
+
+    @property
+    def summands(self) -> int:
+        """The summands of `finish` it sums."""
+        return 1 if self.count is None else self.count
+
+
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
-                warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0,
+                warps: int | None = None, programs: int | None = None, mosaic: bool = True,
+                along: tuple[Along, ...] = (),
                 parts: int = 1, parted: tuple[str | None, ...] = (),
                 formed: tuple[Callable, int] | None = None):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
     summands and a carry. finish(carry, sums) returns the row outputs followed by one saved
-    statistic per row, or in reverse the weight-gradient contributions, and with `along` that many tiles of
-    summands more, each row's summed over its tiles as the map writes them into an fp32 output a value a row
-    (a reduction of the mapped rows: an injection's cotangent, of the input's). Each reverse program
+    statistic per row, or in reverse the weight-gradient contributions, and with `along` (`Along`) its
+    outputs' tiles of summands more, each row's summed over its tiles as the map writes them, a value a row
+    or several side by side in each's dtype (a reduction of the mapped rows: an injection's cotangent, of
+    the input's; each stream's weight's). Each reverse program
     owns one residue of a periodic weight and writes one row of fp32 partials. `mosaic`, whether the hooks
     lower on Mosaic GPU (`_warpgroups`).
 
@@ -854,7 +872,9 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
             None if reverse else outputs.output(jnp.float32, m))
     out_type = (*(None if dt is None else outputs.output(dt.dtype, m, joined) if isinstance(dt, Parted)
                   else outputs.output(dt, m, n) for dt in dtypes),
-                *(outputs.output(jnp.float32, m) for _ in range(along)), side)
+                *(outputs.output(each.dtype, m) if each.count is None
+                  else outputs.output(each.dtype, m, outputs.axis(x, 1).sized(each.count)) for each in along),
+                side)
 
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
     # its map reading them back, where they fit beside the reduction's scratch; a parted source's row its
@@ -932,8 +952,8 @@ class _Reduction:
     stages each tile it reads, its map reads them back. A `paired` program is a CTA pair, each CTA its half
     of each row's tiles, the halves' sums totaled across the pair (`across.total_across_pair`); `scratched`,
     the launch's scratch refs past its outputs; `spread`, how each source is read along the rows
-    (`_spread`); `along`, the sums of its mapped rows `finish` states beside its outputs, each written a value
-    a row."""
+    (`_spread`); `along`, the outputs of the sums of its mapped rows `finish` states beside its outputs
+    (`Along`), each written a value a row or several."""
 
     size: int
     width: int
@@ -949,7 +969,7 @@ class _Reduction:
     staged: int = 0
     scratched: int = 0
     paired: bool = False
-    along: int = 0
+    along: tuple[Along, ...] = ()
     parts: int = 1
     formed: tuple[Callable, int] | None = None
 
@@ -1061,7 +1081,7 @@ class _Reduction:
         totaling = dict(zip(across.pair_totaling(PAIRED_TILE), scratch[self.staged:], strict=True)
                         ) if self.paired else None
         *written, extra = refs[inputs + 2:len(refs) - self.scratched]
-        destinations, alongs = written[:len(written) - self.along], written[len(written) - self.along:]
+        destinations, alongs = written[:len(written) - len(self.along)], written[len(written) - len(self.along):]
         index = lax.axis_index("rows") if self.direct else pl.program_id(0)
         group, residue = index // self.period, index % self.period
         steps = pl.cdiv(self.width, self.columns)
@@ -1121,13 +1141,18 @@ class _Reduction:
                     self.write(extra, index, start, earlier + update)
                 return held, sums
 
-            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in alongs))
+            summands = sum(each.summands for each in self.along)
+            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in range(summands)))
             held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
-            for out, value in zip(alongs, sums, strict=True):
-                if self.direct:
-                    out[row] = value[0]
-                else:
-                    triton.store(out.at[row], value, mask=row < self.size)
+            sums = iter(sums)
+            for out, each in zip(alongs, self.along, strict=True):
+                # Each sum rounded once to its output's dtype, at its row (and its place among the row's).
+                for place in ((row,) if each.count is None else ((row, k) for k in range(each.count))):
+                    value = next(sums).astype(out.dtype)
+                    if self.direct:
+                        out[place] = value[0]
+                    else:
+                        triton.store(out.at[place], value, mask=row < self.size)
             return held
 
         if partial and steps > 1:
