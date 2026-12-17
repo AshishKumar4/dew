@@ -523,8 +523,8 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     sum within its fp32 bound, in the tiles the hook's sides leave room for); a side spanning a
     leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
     side's rows bucketed as the cotangent's. Row 15739: a collapsed read's hook whose sides follow named axes
-    (`_PARTED_KINDS`), as a hyper-connection write's transpose reads them, every stream's tile at once: the
-    next streams' cotangent mixed by its weights (`d prev[k] = sum_j comb[j, k] d next[j]`) formed in the
+    (`formed_rows.KINDS`), as a hyper-connection write's transpose reads them, every stream's tile at once:
+    the next streams' cotangent mixed by its weights (`d prev[k] = sum_j comb[j, k] d next[j]`) formed in the
     launch and added to each stream's own, the mix never written, each side read across the parts (a pair's
     weights, a stream's parts, a row's columns, a value a row); one mixing named sides and dimensions
     refused."""
@@ -618,6 +618,87 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     for refused in ((Side(rows[0], (1,)),), (Side(comb, ("rows", "parts", "parts")), Side(rows, (0, 1)))):
         with pytest.raises(KernelRefused):
             reverse(hook=Hook(consumers, refused), stored_as=("float32",))
+
+
+def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
+    """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a
+    hyper-connection's mix (`_collapsed_with_mean_square`'s and `_collapsed_backward_call`'s `formed`,
+    `formed_rows.formed_sides`: the streams it mixes a stream's parts side by side, its weights a pair of
+    streams', its output's weight a stream's and the output a row's columns), each tile formed as a launch
+    reads it, rounded as `hyper_connections.mix_streams` rounds its terms: the read, its norm and the mean
+    squares, and the streams' and the weight's cotangents bitwise those of the launches reading the mixed
+    streams whole, `pre`'s (each stream times the read's summed over the features, in the tiles the formed
+    launch's live operands leave room for) within the fp32 reduction bound, the reverse alone and with its
+    cotangent's consumers fused (`hook`); a formed operand of no stream's parts side by side refused, the
+    launch laying its rows by none. The write's streams and their squares (`formed_statistics`, the mix
+    written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
+    arm: the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.precision import rounded_to
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    (old, pre, scale), _ = collapsed_operands((2, 3, 4, 256), bf16)
+    *lead, parts, width = old.shape
+    keys = jax.random.split(drawn_key(40, 0), 6)
+    comb = jax.nn.softmax(jax.random.normal(keys[0], (*lead, parts, parts)), axis=-1)
+    post = jax.nn.sigmoid(jax.random.normal(keys[1], (*lead, parts)))
+    out = jax.random.normal(keys[2], (*lead, width)).astype(bf16)
+    dread, dy = (jax.random.normal(key, (*lead, width), bf16) for key in keys[3:5])
+    weight = jax.random.normal(keys[5], (width,), f32)
+
+    def mixed(streams, comb, post, out):
+        # Stream k: post_k out + sum_j comb[j, k] streams_j, the sum in fp32, each term and the weights in the
+        # streams' dtype, rounded explicitly (`rounded_to`), which no excess-precision cast elides.
+        dtype = streams[0].dtype
+
+        def weighted(weight, value):
+            return rounded_to(weight.astype(f32), dtype) * value.astype(f32)
+
+        def stream(k):
+            total = weighted(comb[0][k], streams[0])
+            for j in range(1, parts):
+                total = total + weighted(comb[j][k], streams[j])
+            written = rounded_to(weighted(post[k], out), dtype)
+            return rounded_to(written + rounded_to(total, dtype), dtype).astype(dtype)
+
+        return tuple(stream(k) for k in range(parts))
+
+    streams = jnp.stack(mixed(tuple(old[..., j, :] for j in range(parts)),
+                              tuple(tuple(comb[..., j, k, None] for k in range(parts)) for j in range(parts)),
+                              tuple(post[..., k, None] for k in range(parts)), out), axis=-2)
+    formed = Hook(mixed, (Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
+                          Side(post, ("rows", "parts")), Side(out, ("rows", "columns"))))
+    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
+    read, mean_square = norm_swiglu._collapsed_with_mean_square(streams, pre, scale, norm)
+    formed_read = norm_swiglu._collapsed_with_mean_square(None, pre, scale, norm, formed=formed)
+    whole = jax.tree.leaves((read, mean_square))
+    for found, expected in zip(jax.tree.leaves(formed_read), whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    consumers = Hook(lambda dx, weight: (dx.astype(f32) * weight,), (Side(weight, (3,)),))
+    # Each stream's term of `pre`'s cotangent at most its magnitude times the read's cotangent.
+    alone = norm_swiglu._collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm)
+    read = np.max(np.abs(np.asarray(alone[0], np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
+    terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
+    magnitudes = np.sum(terms, axis=-1)
+    for hooked in ({}, {"hook": consumers, "stored_as": ("float32",)}):
+        want = norm_swiglu._collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm,
+                                                    **hooked)
+        got = norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
+                                                   formed=formed, **hooked)
+        assert_fp32_reduction_bound(got[1], want[1], magnitudes, terms=width)
+        for found, expected in zip(jax.tree.leaves((got[0], *got[2:])), jax.tree.leaves((want[0], *want[2:])),
+                                   strict=True):
+            np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    with pytest.raises(KernelRefused):
+        norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
+                                             formed=Hook(mixed, (Side(out, ("rows", "columns")),)))
+    squares = np.sum(np.square(np.asarray(streams, np.float64)), axis=(-2, -1))
+    for written, summed in (norm_swiglu._written_statistics(formed, tuple(lead), bf16, kernel="pallas",
+                                                            interpret=True),
+                            norm_swiglu.formed_statistics(formed, dtype=bf16)):
+        np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
+        assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
@@ -1042,6 +1123,44 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     with generation.assumed("sm90"):
         lowered = lowered_for(step, specs, "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm103"])
+def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(target):
+    """A hyper-connected 4-stream model's write at its width (`formed_statistics`), lowered for an H100 and a
+    B300: the streams formed from the streams they mix, a token's mix weights, the write's weights and its
+    branch, written beside each token's sum of their squares by one launch, no mix product nor any reduction
+    over `[tokens, streams, width]` in XLA's program (the census's mix dot and add-reduce fusion, 206 GB a
+    40-layer B300 step at the feed-forward write alone)."""
+    from kernel_compile import lowered_for
+    from test_lowering import _operations
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    tokens, parts, width = 8192, 4, 2048
+
+    def mix(streams, comb, post, out):
+        def stream(k):
+            total = functools.reduce(jnp.add, (comb[j][k] * streams[j] for j in range(parts)))
+            return (post[k] * out).astype(jnp.bfloat16) + total.astype(jnp.bfloat16)
+
+        return tuple(stream(k) for k in range(parts))
+
+    def write(old, comb, post, out):
+        return norm_swiglu.formed_statistics(Hook(mix, (
+            Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
+            Side(post, ("rows", "parts")), Side(out, ("rows", "columns")))), dtype=jnp.bfloat16)
+
+    streams = jax.ShapeDtypeStruct((tokens, parts, width), jnp.bfloat16)
+    specs = (streams, jax.ShapeDtypeStruct((tokens, parts, parts), jnp.bfloat16),
+             jax.ShapeDtypeStruct((tokens, parts), jnp.bfloat16),
+             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16))
+    with generation.assumed(target):
+        lowered = lowered_for(write, specs, target)
+    assert len(kernel_calls(lowered, unrun=True)) == 1, kernel_calls(lowered, unrun=True)
+    operations = [operation[0] for operation in _operations(lowered)]
+    assert "stablehlo.dot_general" not in operations and "stablehlo.reduce" not in operations, operations
 
 
 def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():
