@@ -1615,9 +1615,15 @@ def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> 
         for at, read in zip(scalar, values, strict=True):
             reads[at] = read if kinds[at] != "value" else read[0]
         written = tuple(_round(each, out, interpret) for each in made(*reads))
-        dots = [functools.reduce(jnp.add, (table_tiles[0][k * parts + p] * tile
-                                           for p, tile in enumerate(written))) for k in range(mixes)]
-        return ((written,), (functools.reduce(jnp.add, map(jnp.square, written)), *dots), ())
+
+        def summands():
+            # Each made as the walk sums it: no mix's product held beside the others'.
+            yield functools.reduce(jnp.add, map(jnp.square, written))
+            for k in range(mixes):
+                yield functools.reduce(jnp.add, (table_tiles[0][k * parts + p] * tile
+                                                 for p, tile in enumerate(written)))
+
+        return ((written,), summands(), ())
 
     walk = rows.ColumnWalk(rowed=tuple(parts if kinds[at] == "rows" else 1 for at in rowed),
                            scalars=tuple(1 if kinds[at] == "value" else parts for at in scalar),
