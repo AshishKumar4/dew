@@ -384,7 +384,7 @@ max-statements = 75
 
 
 [tool.ruff.lint.isort]
-known-first-party = ["dew", "_dew_torch", "_rime"]
+known-first-party = ["dew", "_dew_torch", "_rime", "_rime_store"]
 # conftest sets the lane's environment (lane_environment.configured) before JAX reads it.
 force-to-top = ["lane_environment"]
 # `from x import A as B, C` is one line in this tree; splitting it per alias
@@ -399,7 +399,7 @@ split-on-trailing-comma = false
 # Vendored numeric code is included, not excluded; a checker finding is either
 # a real weakness or a type that is not yet true, and both get fixed rather
 # than silenced. No file list, no ignore comments, no lowered severity.
-include = ["src/dew", "src/_dew_torch", "tools/lint_slop.py"]
+include = ["src/dew", "src/_dew_torch", "src/_rime_store.py", "tools/lint_slop.py"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 # Name the environment, or two people get two counts for the same tree.
@@ -501,6 +501,10 @@ source = ["src/dew"]
 parallel = true
 patch = ["subprocess"]
 concurrency = ["thread", "multiprocessing"]
+
+[tool.setuptools]
+py-modules = ["_rime_store"]
+package-dir = {"" = "src"}
 
 [tool.setuptools.dynamic]
 version = {attr = "dew._version.__version__"}

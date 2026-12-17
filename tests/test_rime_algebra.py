@@ -807,3 +807,149 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
             root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
         )
         assert ok_res["status"] == "complete"
+
+
+def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]},
+        {"format": True, "optimum": 1.0, "chosen": [1.0]},
+        {"format": fmt, "optimum": True, "chosen": [1.0]},
+        {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
+        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]},
+        {"format": fmt, "optimum": 1.0, "chosen": [False]},
+        {"format": fmt, "optimum": 1.0, "chosen": "x"},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
+    )
+
+
+def _assert_linked_verdicts_dir_refused(tmp_path, monkeypatch, good_name: str, good_raw: bytes):
+    """Verifies symlinked `verdicts/` refuses valid reads/CLI and `keep_verdict` leaves its target intact."""
+    sentinel_dir = tmp_path / "external_target"
+    sentinel_dir.mkdir()
+    sentinel_file = sentinel_dir / f"{good_name}.json"
+    sentinel_file.write_bytes(good_raw)
+    linked_root = tmp_path / "linked_root"
+    linked_root.mkdir()
+    (linked_root / stored.VERDICTS).symlink_to(sentinel_dir)
+    linked_path = linked_root / stored.VERDICTS / f"{good_name}.json"
+    with monkeypatch.context() as mp:
+        mp.setenv("DEW_DERIVED_DIR", str(linked_root))
+        stored.keep_verdict(good_name, 9.5, np.asarray([1.0, 2.0]), dual_bound=9.0)
+        assert stored.verdict(good_name, 2) == stored.Verdict(None, refused=True)
+    assert sentinel_file.read_bytes() == good_raw
+    assert sorted(p.name for p in sentinel_dir.iterdir()) == [f"{good_name}.json"]
+    with pytest.raises(_rime.StoreTornError):
+        _rime.algebra_store_write_verdict_file(good_name, str(linked_path), b"{}")
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(linked_path))
+    return linked_path
+
+
+def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
+    """`_rime` verifies `RIMEDER1` verdict bytes/files and `python -m _rime_store verify` runs
+    without importing `jax`, `numpy`, or `dew` in a fresh interpreter."""
+    import json
+    import os
+    import subprocess
+
+    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    probe_code = (
+        "import _rime_store, sys; "
+        "assert not [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; print('ok')"
+    )
+    probe = subprocess.run(
+        [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
+    )
+    assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+    good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
+    stored.keep_verdict(good_name, 1.5, np.asarray([0.0, 1.0]), dual_bound=1.25)
+    good_path = tmp_path / stored.VERDICTS / f"{good_name}.json"
+    good_raw = good_path.read_bytes()
+    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
+    assert not _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw)
+    assert not _rime.algebra_store_verify_verdict_file("f" * 40, str(good_path))
+    tampered = bytearray(good_raw)
+    tampered[-1] ^= 0x01
+    assert not _rime.algebra_store_verify_verdict_bytes(good_name, bytes(tampered))
+    float_fmt_id = "c" * 40
+    float_fmt_path = tmp_path / stored.VERDICTS / f"{float_fmt_id}.json"
+    float_fmt_raw = stored._framed(float_fmt_id, {"format": float(fmt), "optimum": 1.0, "chosen": [1.0]})
+    float_fmt_path.write_bytes(float_fmt_raw)
+    assert stored.verdict(good_name, 2).held is not None
+    assert stored.verdict(float_fmt_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw)
+    assert not _rime.algebra_store_verify_verdict_file(float_fmt_id, str(float_fmt_path))
+    for idx, rec in enumerate(_bad_verdict_records(fmt)):
+        bad_id = f"{idx:040x}"
+        assert not _rime.algebra_store_verify_verdict_bytes(bad_id, stored._framed(bad_id, rec)), rec
+    legacy_body = json.dumps({"format": 2, "optimum": 1.0, "chosen": [1.0]}, sort_keys=True)
+    legacy_sum = hashlib.blake2b(f"{good_name}\n{legacy_body}".encode(), digest_size=20).hexdigest()
+    assert not _rime.algebra_store_verify_verdict_bytes(good_name, f"{legacy_sum}\n{legacy_body}".encode())
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(tmp_path / stored.VERDICTS))
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(tmp_path / "missing.json"))
+    sym_id, sym_target = "d" * 40, tmp_path / "real_verdict.json"
+    sym_target.write_bytes(stored._framed(sym_id, {"format": fmt, "optimum": 1.0, "chosen": [1.0]}))
+    sym_path = tmp_path / stored.VERDICTS / f"{sym_id}.json"
+    sym_path.symlink_to(sym_target)
+    linked_dir_verdict = _assert_linked_verdicts_dir_refused(tmp_path, monkeypatch, good_name, good_raw)
+    assert not _rime.algebra_store_verify_verdict_file(sym_id, str(sym_path))
+    assert stored.verdict(sym_id, 1) == stored.Verdict(None, refused=True)
+    oversized_id = "e" * 40
+    oversized_payload = (
+        f'{{"format":{fmt},"optimum":1.0,"chosen":[1.0]' + (" " * _rime.ALGEBRA_MAX_VERDICT_BYTES) + "}"
+    ).encode()
+    oversized_raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(oversized_id), oversized_payload)
+    oversized_path = tmp_path / stored.VERDICTS / f"{oversized_id}.json"
+    oversized_path.write_bytes(oversized_raw)
+    assert not _rime.algebra_store_verify_verdict_bytes(oversized_id, oversized_raw)
+    assert not _rime.algebra_store_verify_verdict_file(oversized_id, str(oversized_path))
+    assert stored.verdict(oversized_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_write_verdict_file(
+        "f" * 40, str(tmp_path / stored.VERDICTS / f"{'f' * 40}.json"), oversized_payload
+    )
+    bad_ver_id = "9" * 40
+    bad_ver_path = tmp_path / stored.VERDICTS / f"{bad_ver_id}.json"
+    bad_ver_body = (
+        b"RIMEDER1" + (99).to_bytes(4, "little") + bytes.fromhex(_rime.algebra_store_key_hex(bad_ver_id))
+        + (2).to_bytes(8, "little") + b"{}"
+    )
+    bad_ver_path.write_bytes(bad_ver_body)
+    bad_ver_path.write_bytes(bad_ver_body + bytes.fromhex(_rime.blake3_file(str(bad_ver_path))))
+    assert stored.verdict(bad_ver_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_verify_verdict_file(bad_ver_id, str(bad_ver_path))
+    bad_path = tmp_path / stored.VERDICTS / f"{'a' * 40}.json"
+    bad_path.write_bytes(bytes(tampered))
+    derived_file, short_file = tmp_path / f"{good_name}.json", tmp_path / stored.VERDICTS / "short.json"
+    derived_file.write_bytes(good_raw)
+    short_file.write_bytes(good_raw)
+    missing_verdict = tmp_path / stored.VERDICTS / f"{'b' * 40}.json"
+    batch = [
+        str(oversized_path), str(sym_path), str(linked_dir_verdict), str(bad_ver_path),
+        str(float_fmt_path), str(good_path), str(bad_path), str(derived_file),
+        str(short_file), str(missing_verdict),
+    ]
+    cli = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "-z"],
+        input=b"\0".join(p.encode() for p in batch) + b"\0", capture_output=True, check=False, env=env,
+    )
+    assert cli.returncode == 0, cli.stderr.decode(errors="replace")
+    assert cli.stdout.decode().splitlines() == [
+        f"bad\t{oversized_path}\tinvalid verdict", f"bad\t{sym_path}\tinvalid verdict",
+        f"bad\t{linked_dir_verdict}\tinvalid verdict", f"bad\t{bad_ver_path}\tinvalid verdict",
+        f"bad\t{float_fmt_path}\tinvalid verdict", f"ok\t{good_path}",
+        f"bad\t{bad_path}\tinvalid verdict", f"bad\t{derived_file}\tnot a verdict",
+        f"bad\t{short_file}\tnot a verdict", f"bad\t{missing_verdict}\tinvalid verdict",
+    ]
+    pos = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", str(good_path), str(bad_path)],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert pos.returncode == 0 and pos.stdout.splitlines() == [
+        f"ok\t{good_path}", f"bad\t{bad_path}\tinvalid verdict",
+    ], pos.stderr
+    assert subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
+        capture_output=True, text=True, check=False, env=env,
+    ).returncode != 0
