@@ -307,14 +307,23 @@ def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
         pool.released()
 
 
+def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
+    """The recipe of a launch shipped with `arguments` and the trace `states` on `mesh`
+    (`lowering_workers._recipe`)."""
+    import contextvars
+
+    return lowering_workers._recipe(lowering_workers._Taken(
+        op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None, reverse=False,
+        target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
+        states=states, context=contextvars.Context(), axes=(), inputs=None))
+
+
 def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
     """A shipped launch's states as its recipe carries them (`lowering_workers._recipe`): the compile-only GPU
     its placement holds as the default device, carried by its id for its worker's device of that id, and a
     CPU device of the same id, another client's, left out rather than taken for the GPU (a captured CPU 0
     became the worker's GPU 0 where devices were matched by their ids alone)."""
-    import contextvars
     import pickle
-    import types
 
     from jax._src import config as jax_config
 
@@ -324,15 +333,24 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
     mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
 
     def carried(device):
-        taken = lowering_workers._Taken(
-            op=None, arguments=types.SimpleNamespace(arguments={}), config=None, reverse=False, target=None,
-            placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
-            states=((jax_config.default_device, device),),
-            context=contextvars.Context(), axes=(), inputs=None)
-        return [pickle.loads(value) for *_, value in lowering_workers._recipe(taken).states]
+        recipe = _recipe(mesh, states=((jax_config.default_device, device),))
+        return [pickle.loads(value) for *_, value in recipe.states]
 
     assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
     assert carried(cpu) == []
+
+
+def test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_by_their_types():
+    """A shipped launch's arguments as its recipe carries them (`lowering_workers._recipe`): a call's stated
+    group sizes, a NumPy array, as themselves, which its worker's launch reads as its parent's did
+    (`row_tiles.whole_tiles`, its tables made on the host), and an array by its shape and dtype (an A100's
+    summed forms were refused in its worker, where its sizes shipped as their type alone)."""
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    sizes, tokens = np.full((2,), 1024, np.int32), jnp.zeros((2048, 128), jnp.bfloat16)
+    carried = _recipe(jax.sharding.Mesh(np.array([gpu]), ("data",)), {"tokens": tokens, "sizes": sizes})
+    assert carried.arguments["sizes"] is sizes
+    stated = lowering_workers._Array((2048, 128), "bfloat16", jax.typeof(tokens).mat)
+    assert carried.arguments["tokens"] == stated
 
 
 def test_dews_kernels_import_where_the_system_states_no_resource_module():
