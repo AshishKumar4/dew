@@ -181,7 +181,10 @@ def _prediction(hf_config: Mapping[str, object], used: set[str], record: Decoder
         refuse(f"mtp.num_hidden_layers={own['num_hidden_layers']!r}",
                f'it counts the prediction layers mtp_num_hidden_layers does, {depth}')
     if depth:
-        record['mtp_hyper_connections'] = record['hyper_connections'].copy()
+        streams = record['hyper_connections']
+        if not isinstance(streams, NativeFields):
+            refuse(f'mtp_num_hidden_layers {depth}', "the prediction layer reads the trunk's residual streams")
+        record['mtp_hyper_connections'] = streams.copy()
     return record
 
 
