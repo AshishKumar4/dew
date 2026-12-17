@@ -267,31 +267,56 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
+def _qwen_forward_compiled(length: int, target: str, *, packed: bool = False) -> dict:
+    """Qwen3.5's normalised conv pieces' forward (bf16, unbiased) over a row of `length` tokens, its documents
+    packed where `packed`, compiled for `target` (compile-only): its one kernel's record."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    pieces = ((2048, 128), (2048, 128), (4096, None))
+
+    def forward(x, taps, documents):
+        return short_conv.conv(x, taps, None, None, documents, pieces, activation=True, eps=1e-6,
+                               dtype=jnp.bfloat16, interpret=False)
+
+    operands = (jax.ShapeDtypeStruct((1, length, 8192), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8192, 4), jnp.float32),
+                jax.ShapeDtypeStruct((1, length), jnp.int32) if packed else None)
+    (record,) = compile_mosaic_kernels([KernelCase(f"a {length}-token conv", lambda: (forward, operands))],
+                                       target)
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    (kernel,) = [k for k in record["kernels"] if "backward" not in k["kernel"]]
+    return kernel
+
+
 def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
     """A decode step's conv (eight tokens: one turn of its walk, which loads no next turn, `conv.ahead_turns`)
     plans its forward's registers without a turn ahead (row 17297): Qwen3.5's normalised conv pieces, bf16
     and unbiased, compiled for a B200 (compile-only), run unspilled within a cap that holds six programs a
     multiprocessor, where a turn ahead charged to it planned 92 registers and five."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
     from dew.nn.kernels.targets import TARGETS
     from dew.nn.kernels.templates import scan
 
-    pieces = ((2048, 128), (2048, 128), (4096, None))
-
-    def forward(x, taps):
-        return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
-                               dtype=jnp.bfloat16, interpret=False)
-
-    operands = (jax.ShapeDtypeStruct((1, 8, 8192), jnp.bfloat16),
-                jax.ShapeDtypeStruct((8192, 4), jnp.float32))
-    (record,) = compile_mosaic_kernels([KernelCase("a decode step's conv", lambda: (forward, operands))],
-                                       "sm100")
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    (kernel,) = [k for k in record["kernels"] if "backward" not in k["kernel"]]
+    kernel = _qwen_forward_compiled(8, "sm100")
     held = TARGETS["sm100"].multiprocessor.registers
     assert kernel["spilled"] == 0 and kernel["cap"] * scan.THREADS * 6 <= held, kernel
+
+
+@pytest.mark.parametrize("target", ["sm103", "sm90"])
+def test_a_training_rows_forward_holds_two_stages_of_its_inputs_in_flight(target):
+    """A training row's conv forward over packed documents (Qwen3.5's pieces, 4,096 tokens) copies its
+    inputs into shared memory a stage ahead of its walk (`conv.FORWARD_STAGED`): compiled for a B300 and an
+    H100, its program holds two stages' inputs (each 16 tokens and the 3 before them, 512 channels of bf16)
+    and runs unspilled at five programs a multiprocessor. Reading global memory a turn ahead, its loads in
+    flight its registers' few words, a B300 ran a 32k-token row of it at a third of HBM's bandwidth."""
+    from dew.nn.kernels.targets import TARGETS
+    from dew.nn.kernels.templates import scan
+
+    kernel = _qwen_forward_compiled(4096, target, packed=True)
+    held = TARGETS[target].multiprocessor.registers
+    staged = 2 * (16 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
+    assert kernel["shared"] >= staged and kernel["spilled"] == 0, kernel
+    assert kernel["cap"] * scan.THREADS * 5 <= held, kernel
 
 
 def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():

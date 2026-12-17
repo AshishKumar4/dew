@@ -93,7 +93,7 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool =
 
 
 def forward_registers(lanes_: int, count: int, tokens: int, dtype, *, normed: bool, biased: bool,
-                      packed: bool) -> int:
+                      packed: bool, staged: bool = False) -> int:
     """The registers a forward walk's thread of a program's `tokens` holds at its turn's peak (`_walked`), a
     thread's `lanes_ // THREADS` channels a value: its carry, the window's `count - 1` inputs, and its `count`
     taps and its bias in fp32; the turn's inputs (`_unrolled(tokens)`) as loaded, `dtype`'s words (two 16-bit
@@ -101,7 +101,8 @@ def forward_registers(lanes_: int, count: int, tokens: int, dtype, *, normed: bo
     sigmoid's denominator and the sigmoid (`_activated`: the reciprocal's operand and result both live), its
     activation and a `normed` piece's head's sum; and its scalars, its window's and turns' documents where
     `packed`, and `WALK_SCALARS`; and the next turn's inputs where the walk loads one ahead (`ahead_turns`:
-    none for a walk of one turn, which loads no successor). The forward runs as
+    none for a walk of one turn, which loads no successor, nor a `staged` one's, which reads its stage's
+    slot, `_staged_forward`). The forward runs as
     many programs a multiprocessor as a thread's share of its register file holds this
     (`resources.thread_programs`), each thread's registers capped for that many: a program walks its tokens
     a turn at a time, the next turn's loads in flight beside it, which the multiprocessor's other programs'
@@ -109,7 +110,7 @@ def forward_registers(lanes_: int, count: int, tokens: int, dtype, *, normed: bo
     programs a multiprocessor; its plan, 80 at six, compiles unspilled, and a ten-tap conv's at two channels a
     thread, 72 at seven, where its sigmoid's denominator uncounted planned 64, and CUDA 13's ptxas spilled."""
     unrolled = _unrolled(tokens)
-    turns = 1 + ahead_turns(tokens // unrolled, staged=False)
+    turns = 1 + ahead_turns(tokens // unrolled, staged=staged)
     carried = (2 * count - 1 + biased) * lanes_ + turns * unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
     scalars = (count - 1 + turns * unrolled) * packed + WALK_SCALARS
     return resources.peak_registers(carried, (4 + normed) * lanes_, overhead=scalars)
@@ -451,12 +452,11 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
     operands = [x, taps, bias, valid, documents]
     target = generation.interpreted_target() if interpret else generation.gpu_target()
-    registers = forward_registers(lanes_, count, tokens, x.dtype, biased=bias is not None,
-                                  normed=any(head is not None for _, head in parts),
-                                  packed=documents is not None)
-    resident = max(1, resources.thread_programs(target, scan.THREADS, registers))
+    staging, resident = _forward_planned(x, count, tokens, lanes_, family, target, biased=bias is not None,
+                                         normed=any(head is not None for _, head in parts),
+                                         packed=documents is not None)
 
-    def walk(piece: _Piece, out_ref, exchanged, head: int | None):
+    def walk(piece: _Piece, out_ref, exchanged, head: int | None, ring):
         group = _group(head, lanes_)
 
         def emit(t, out, _):
@@ -464,13 +464,17 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
                 out = out * scan.inverse_norm(out, eps, exchanged, group=group, interpret=interpret)
             stored_where(out_ref, (piece.row, t, piece.local), _kept(piece.kept(t), out), t < length)
 
-        _walked(piece, tokens=tokens, activation=activation, emit=emit)
+        if ring is None:
+            _walked(piece, tokens=tokens, activation=activation, emit=emit)
+        else:
+            _staged_forward(piece, ring, activation=activation, emit=emit)
 
     def entry(*refs):
-        *given, exchanged = refs
+        *given, exchanged = refs[:len(refs) - bool(staging)]
+        ring = rings.Ring(**refs[-1]) if staging else None
         given, out_refs = given[:-len(parts)], given[-len(parts):]
         _dispatched(operands, given, parts, lanes_,
-                    lambda index, piece, head: walk(piece, out_refs[index], exchanged, head),
+                    lambda index, piece, head: walk(piece, out_refs[index], exchanged, head, ring),
                     length=length, count=count, tokens=tokens, interpret=interpret, approx_math=approx_math)
 
     # Each piece's rows and tokens `x`'s, its width its own (a share of the channels the config sets).
@@ -484,9 +488,90 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
                              family=family.name,
                              compiled=mosaic.compiler_params(approx_math=approx_math, resident=resident),
-                             name=_named("short_conv", parts), scratch=(scan.scratch(),),
+                             name=_named("short_conv", parts),
+                             scratch=(scan.scratch(), *([] if staging is None else [_forward_ring(staging)])),
                              cost=cost.Stated(math.prod(grid), bounded=len(parts) > 1))
     return tuple(launched(*(operand for operand in operands if operand is not None)))
+
+
+FORWARD_STAGED = 16
+"""The tokens a staged forward walk's stage holds (`_staged_forward`), each stage's inputs (with the K-1
+before them) copied into a slot of a two-slot ring while the stage before it walks: at Qwen3.5's 512
+channels a program, 19 KB a slot, five programs a multiprocessor of a Hopper's or a Blackwell's beside their
+registers, their copies in flight past what HBM's latency at its bandwidth asks of a multiprocessor."""
+
+
+def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Family, target, *, biased: bool,
+                     normed: bool, packed: bool) -> tuple[tuple | None, int]:
+    """A forward program's plan, `(staging, resident)`: where the family copies asynchronously
+    (`Family.copy_extent`) and a program walks a whole block (`TOKENS`, whole stages), its stage tile,
+    `(chunks, rows, chunk, dtype)` (a stage's tokens and the K-1 before them, `_staging`'s inputs' tile), the
+    most programs a multiprocessor of `target` holds, by its registers (`forward_registers`, its walk reading
+    its stage's slots, `resources.thread_programs`) and its two slots' shared memory beside its scan's
+    exchange; else none, its walk reading global memory a turn ahead, at as many programs as its registers
+    hold. A walk's loads in flight are its registers' words, a stage's copies none of them: walking global
+    memory a turn at a time, a B300 ran a 2048-wide gated delta net's conv over two 32k-token rows in
+    0.81 ms a call for its 2.1 GB of HBM traffic, 0.28 ms at the part's bandwidth."""
+    extent = family.copy_extent
+    staged = extent is not None and tokens == TOKENS
+    registers = forward_registers(lanes_, count, tokens, x.dtype, biased=biased, normed=normed, packed=packed,
+                                  staged=staged)
+    held = max(1, resources.thread_programs(target, scan.THREADS, registers))
+    if extent is None or not staged:
+        return None, held
+    chunk = min(lanes_, extent)
+    staging = (lanes_ // chunk, FORWARD_STAGED + count - 1, chunk, jnp.dtype(x.dtype))
+    with generation.as_target(target):
+        budget = targets.shared_budget(target)
+        scratch = resources.Scope(program=(scan.scratch(), _forward_ring(staging)))
+        for resident in range(held, 0, -1):
+            if resources.shared_bytes(family, scratch) <= resources.program_shared(budget, resident):
+                return staging, resident
+    return None, held
+
+
+def _forward_ring(staging: tuple) -> dict:
+    """A staged forward program's ring (`rings.ring`): two slots of its stage tile (`_forward_planned`), a
+    copy a chunk of its channels, unswizzled: a token's row read across the chunks (`_staged_at`)."""
+    chunks, held, chunk, dtype = staging
+    return rings.ring((chunks, held, chunk), dtype, 2, swizzle=swizzling.UNSWIZZLED, copies=chunks)
+
+
+def _staged_forward(piece: _Piece, ring: rings.Ring, *, activation: bool, emit: Callable) -> None:
+    """A program's tokens walked `FORWARD_STAGED` a stage (`_walked`), each stage's inputs and the K-1 before
+    them read from its slot of `ring` (`_staged_at`, the tile at the row's edges clamped within it), which
+    the program's one warpgroup copies in while the stage before it walks (`fed.Feed`: both slots primed,
+    each refilled once given back)."""
+    from dew.nn.kernels.templates.fed import Feed
+
+    count, length = piece.count, piece.length
+    chunks, held, chunk = ring.block
+    stages = piece.tokens // FORWARD_STAGED
+
+    def first_of(stage):
+        return piece.start + stage * FORWARD_STAGED
+
+    def start_of(stage):
+        # A stage's tile's first token, the tile within the row.
+        return jnp.clip(first_of(stage) - count + 1, 0, length - held)
+
+    columns = piece.columns.start
+    view = (rings.Pieces(piece.x_ref.at[:, :, pl.ds(columns + c * chunk, chunk)] for c in range(chunks)),
+            lambda stage: (pl.ds(piece.row, 1), pl.ds(start_of(stage), held), 0))
+    feed = Feed({"inputs": ring}, {"inputs": view}, lo=jnp.int32(0), hi=jnp.int32(stages),
+                loads=jnp.ones((), bool))
+    feed.primed()
+
+    def stage(index, carry):
+        slot, start = ring.acquire(ring.turn(index)), start_of(index)
+        _walked(piece, tokens=FORWARD_STAGED, activation=activation, emit=emit, first=first_of(index),
+                read=lambda t: (_staged_at(slot, start, t, length), piece.owner(t)))
+        ring.release(ring.turn(index))
+        feed.refilled(index)
+        return carry
+
+    lax.fori_loop(0, stages, stage, None)
+    feed.drained()
 
 
 def _per_thread(values: jax.Array, *, interpret: bool) -> jax.Array:
