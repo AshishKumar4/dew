@@ -377,7 +377,7 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
 
 class _WholeBatches(pygrain.IterDataset[list[Batch]]):
     """A stream's whole batches of `size` rows (`_delivered_stream`), handed on as they come. One cursor at
-    the boundary the stages moving the batches read: its own, tagged (`DELIVERED`), its batches' position
+    the boundary the stages moving the batches read: its own, tagged (`BATCHES_TAG`), its batches' position
     beside the tag as Grain nests a parent's, restored by them unchanged, whatever fields their stages add
     as they read (row 17477: a Grain stage's field added after its first read refused the position); or one
     an earlier Dew published there untagged, its batches' own as it stands, or that of a read that gave their
@@ -394,7 +394,7 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
         return _WholeBatchesIterator(self._batches.__iter__(), self._size)
 
 
-DELIVERED = "dew.delivered_batches"
+BATCHES_TAG = "dew.delivered_batches"
 """The tag of the delivered batches' own position (`_WholeBatches`), beside their batches' under `parent`."""
 
 LEGACY = frozenset({"parent", "next_index_in_buffer"})
@@ -404,23 +404,29 @@ map's), untagged."""
 
 def _fields(state: Mapping[str, object], depth: int) -> list[frozenset[str]]:
     """The fields of a Grain iterator's position and, down its `parent` (Grain's field for the iterator it
-    reads), of each under it, `depth` of them at most."""
-    held: list[frozenset[str]] = []
-    while depth and isinstance(state, Mapping):
-        held.append(frozenset(state))
-        state, depth = state.get("parent"), depth - 1
-    return held
+    reads), of each under it, `depth` of them at most (one at least)."""
+    parent = state.get("parent")
+    deeper = _fields(parent, depth - 1) if depth > 1 and isinstance(parent, Mapping) else []
+    return [frozenset(state), *deeper]
+
+
+def _spine(state: Mapping[str, object]) -> list[frozenset[str]]:
+    """The fields of a Grain iterator's position and, down its `parent`, of each under a flat map's
+    (`LEGACY`), through the first that is no flat map's, never past it."""
+    parent = state.get("parent")
+    if frozenset(state) == LEGACY and isinstance(parent, Mapping):
+        return [LEGACY, *_spine(parent)]
+    return [frozenset(state)]
 
 
 def _legacy(state: Mapping[str, object], live: Mapping[str, object]) -> bool:
     """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
     batches' own, `live` their position as the live read opened them: its fields `LEGACY`'s, then, down its
-    parent, the batches' own iterators' as `live`'s down to the first that is no flat map's (a batches'
-    position that is a flat map's, its fields `LEGACY`'s too, told apart there), never deeper, where a
-    stage's fields may grow as it reads."""
-    spine = _fields(live, sys.maxsize)
-    known = next((at + 1 for at, fields in enumerate(spine) if fields != LEGACY), len(spine))
-    return _fields(state, known + 1) == [LEGACY, *spine[:known]]
+    parent, the batches' own iterators' as `live`'s through the first that is no flat map's (`_spine`: a
+    batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there), never deeper,
+    where a stage's fields may grow as it reads."""
+    spine = _spine(live)
+    return _fields(state, len(spine) + 1) == [LEGACY, *spine]
 
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
@@ -434,12 +440,12 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
         return next(self._batches)
 
     def get_state(self) -> Mapping[str, object]:
-        return {"parent": self._batches.get_state(), DELIVERED: 1}
+        return {"parent": self._batches.get_state(), BATCHES_TAG: 1}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         parent = state.get("parent")
-        if DELIVERED in state:
-            if not (set(state) == {"parent", DELIVERED} and state[DELIVERED] == 1
+        if BATCHES_TAG in state:
+            if not (set(state) == {"parent", BATCHES_TAG} and state[BATCHES_TAG] == 1
                     and isinstance(parent, Mapping)):
                 raise ValueError("the saved position at this read's delivered batches is no position of "
                                  "them; resume it with the chain that saved it")
