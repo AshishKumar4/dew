@@ -438,13 +438,21 @@ def _listed() -> list[str]:
     """Each Python file of Dew's packages, by its path under `SOURCE`, a module's whose name is no identifier
     among them, but the release's version (`VERSION_FILE`) and a file a link places outside `SOURCE`: a
     listing of the whole tree, which `whole_digest` alone reads (a directory listed is a read of it)."""
-    root = SOURCE.resolve()
+    root = os.path.realpath(SOURCE)
     files = []
     for package in PACKAGES:
-        for path in sorted((SOURCE / package).rglob("*.py")):
-            relative = path.relative_to(SOURCE)
-            if relative != Path("dew", VERSION_FILE) and path.resolve().is_relative_to(root):
-                files.append(relative.as_posix())
+        found = []
+        # A linked directory is not entered, as a recursive glob enters none, and only a linked file can
+        # lead outside `SOURCE`: resolving every path stat'ed each of its parts, seconds on a shared mount.
+        for directory, _, names in os.walk(SOURCE / package):
+            for name in names:
+                path = os.path.join(directory, name)
+                relative = Path(path).relative_to(SOURCE).as_posix()
+                if (name.endswith(".py") and relative != _VERSION_RELATIVE
+                        and not (os.path.islink(path)
+                                 and not os.path.realpath(path).startswith(root + os.sep))):
+                    found.append(relative)
+        files.extend(sorted(found, key=lambda each: each.split("/")))
     return files
 
 
