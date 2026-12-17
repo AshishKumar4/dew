@@ -37,6 +37,28 @@ class Shards(NamedTuple):
     plan: LaidRows
 
 
+def placement(layout: jcore.JaxprEqn, rows: tuple[int, ...]) -> bool | None:
+    """How a region's map places the operand of `layout`, a reshape or broadcast onto its rows `rows` it
+    captures (`fusion.CAPTURED`), read off the layout's own dimensions, whatever extents coincide: True
+    where the operand is led by the rows, split as them (a reshape's leading dimensions the rows, its order
+    kept, `fusion.ordered_reshape`; a broadcast's first dimensions onto the rows in order, each its row's
+    extent: a per-token
+    `[B, S]` scale along (0, 1)); False where it holds none of them, read whole (a broadcast spanning no row
+    axis by its own extent: a channel's vector; a reshape of unit rows); None for any other, which the map
+    would read whole while its call shrinks the layout's result to a device's rows (a per-example `[B, C]`
+    along (0, 3), `[B, S * k]` reshaped), the region keeping that layout outside it, its result the input."""
+    from dew.algebra.fusion import ordered_reshape
+
+    shape, count = shape_of(layout.invars[0]), len(rows)
+    if layout.primitive is jax.lax.reshape_p:
+        led = ordered_reshape(layout) and tuple(shape[:count]) == tuple(rows)
+        return True if led else False if all(extent == 1 for extent in rows) else None
+    dims = tuple(layout.params["broadcast_dimensions"])
+    if not any(dim < count and extent == rows[dim] != 1 for extent, dim in zip(shape, dims, strict=True)):
+        return False
+    return True if dims[:count] == tuple(range(count)) and tuple(shape[:count]) == tuple(rows) else None
+
+
 def row_split(product: jcore.JaxprEqn) -> jax.sharding.PartitionSpec | None:
     """The split of `product`'s rows each device's call runs on (`of`), where the program lowers as rewritten
     (`fusion.LOWERED_AS_REWRITTEN`: no derivative of the map is taken, whose transpose would round a whole

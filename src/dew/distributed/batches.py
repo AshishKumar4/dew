@@ -112,8 +112,10 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
     `activation_batch` (`batch_axes`): data, expert and fsdp by default. A
     leaf of rank 2 or 3 holds a sequence per row: token ids, segment ids,
     positions, encoded tokens. Its second dimension splits over the sequence
-    axis when the mesh has one that divides it, and otherwise stays whole,
-    the way `logical_spec` drops a name no dimension can split. An image or
+    axis when the mesh has one of more than one device that divides it, and
+    otherwise stays whole, the way `logical_spec` drops a name no dimension
+    can split and an axis of one device (which splits nothing, where an
+    Explicit one would type every token leaf as split; row 17460). An image or
     a video is not a sequence, so only its rows split.
 
     This only decides placement and never changes values. Until a model
@@ -122,8 +124,8 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
     already a global array costs no transfer.
     """
     rows = batch_axes(mesh) or None
-    sequence = SEQUENCE_AXIS if SEQUENCE_AXIS in mesh.axis_names else None
     sequence_size = mesh.shape.get(SEQUENCE_AXIS, 1)
+    sequence = SEQUENCE_AXIS if sequence_size > 1 else None
 
     def leaf_sharding(leaf):
         shape = np.shape(leaf)
