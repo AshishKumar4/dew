@@ -260,13 +260,23 @@ def interrupted_read_run(args) -> dict:
     return halted_scoring(args, KeyboardInterrupt(), None)
 
 
-def halted_scoring(args, read: BaseException, close: BaseException | None) -> dict:
+def agreed_read_run(args) -> dict:
+    """`interrupted_read_run`'s, its caller scoring inside an agreement of its own (`dew.distributed.agreed`,
+    as a hook that reads on the host runs its work): every rank unwinds through it with the round every rank
+    took already, none taking its round alone (row 17461's review: the peer, its cancellation unheard,
+    waited there for its interrupted peer)."""
+    return halted_scoring(args, KeyboardInterrupt(), None, agree=True)
+
+
+def halted_scoring(args, read: BaseException, close: BaseException | None, *, agree: bool = False) -> dict:
     """What stopped this rank's direct scoring (`Evaluation.run`) of a validation read that raises `read` on
     rank 1 alone, its close there `close` (None: as it closes), by a caller that goes on past an ordinary
-    scoring failure (`Exception`) to its next split, which it names where it went on (`went_on`)."""
+    scoring failure (`Exception`) to its next split, which it names where it went on (`went_on`), scoring
+    inside an agreement of its own where `agree`."""
     import jax
 
     from dew.data.dataset import Loading
+    from dew.distributed import agreed
     from dew.training.evaluation import Evaluation
 
     rank = jax.process_index()
@@ -295,11 +305,13 @@ def halted_scoring(args, read: BaseException, close: BaseException | None) -> di
     val = data.val
     went_on: list[str] = []
 
+    def scored() -> None:
+        Evaluation.run(trainer.objective, state.variables, lambda partition: Halting(iter(val(partition))),
+                       key=state.key, loss=True, mesh=trainer.device_mesh)
+
     def caller() -> None:
         try:
-            Evaluation.run(trainer.objective, state.variables,
-                           lambda partition: Halting(iter(val(partition))), key=state.key, loss=True,
-                           mesh=trainer.device_mesh)
+            agreed("the caller's scoring", scored) if agree else scored()
         except Exception as ordinary:  # a caller's own policy: it scores its next split (row 17461)
             went_on.append(type(ordinary).__name__)
 
@@ -310,7 +322,7 @@ MODES = {"bounded_validation": bounded_validation, "survived_validation": surviv
          "evicted_validation": evicted_validation, "interrupted_validation": interrupted_validation,
          "interrupted_early_validation": interrupted_early_validation,
          "unrestored_validation": unrestored_validation, "halted_close_run": halted_close_run,
-         "interrupted_read_run": interrupted_read_run}
+         "interrupted_read_run": interrupted_read_run, "agreed_read_run": agreed_read_run}
 
 
 def main(argv=None) -> None:

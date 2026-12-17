@@ -710,13 +710,9 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
         return shapes
     opened = _validation_read(batches, lambda: DataPartition.of(mesh), f"{split} iterator construction")
     with opened as iterator:
-        last, seen = None, set()
-        for index in range(WARM_BATCHES if warming else 1):
-            held, available = _next_batch(iterator, index)
-            if not available:
-                break
-            held, last, batch = _covered(mesh, held, last, index, objective.inputs, place=placed_abstract)
-            held = None
+        seen: set = set()
+        for index, batch in enumerate(_agreed_prefix(iterator, mesh, objective.inputs,
+                                                     WARM_BATCHES if warming else 1)):
             _admitted(objective, batch, seen)
             if not index:
                 _metrics_read(metrics, batch, split)
@@ -755,8 +751,9 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         return
     with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction",
                           microbatches(microbatch)) as iterator:
-        prefix = itertools.islice(iterator, WARM_BATCHES)
-        prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
+        # Read whole before any program's agreement, each batch under the pool's (row 17463's review: a
+        # rank whose read ended or failed met its close's agreement where a peer met a batch's).
+        prepare(list(_agreed_prefix(iterator, mesh, objective.inputs, WARM_BATCHES)))
 
 
 @contextlib.contextmanager
@@ -922,6 +919,20 @@ def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
     available = agree_process_phase(
         error, phase=f"iterator next batch {index}", available=batch is not None)
     return batch, available
+
+
+def _agreed_prefix(iterator: Iterator[Batch], mesh: Mesh, inputs: InputSpec | None, count: int
+                   ) -> Iterator[Batch]:
+    """Up to `count` batches of a validation read's `iterator`, placed abstract (`placed_abstract`), each read
+    and covered under the pool's agreements as live scoring reads them (`_next_batch`, `_covered`), ending on
+    every rank where every rank's read has: an admission's, a warm's compiled ahead."""
+    last = None
+    for index in range(count):
+        held, available = _next_batch(iterator, index)
+        if not available:
+            return
+        held, last, batch = _covered(mesh, held, last, index, inputs, place=placed_abstract)
+        yield batch
 
 
 def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,

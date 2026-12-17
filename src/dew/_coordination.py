@@ -378,6 +378,9 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     if severity(failed[rank]) == 0 and not cancelled:
         stop = PeerCancelled(f"Process phase {phase} was cancelled on rank {rank}: {named}", phase=phase,
                              rank=rank)
+        # Heard as every process took this round (`HEARD`): an enclosing agreement it unwinds through takes
+        # no round of its own, which the cancelled process skips (`_unheard`; row 17461's review).
+        vars(stop)[HEARD] = True
         if error is not None:
             raise stop from error
         raise stop
