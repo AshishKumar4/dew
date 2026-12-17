@@ -168,8 +168,8 @@ class Stopping:
     batch rows each later pass ran (`widths`).
     A token of no real row (`real`, a pass's padding) is never waited for. A pass compacting the call runs
     its documents still looping alone (`compacted`): each slot's document by its first slot (`heads`,
-    `document_units`; None, each row its one unit), at most `cap` a row, repacked within each of `groups`
-    groups of rows (`device_groups`: a device's each)."""
+    `document_units`; None, each row its one unit), at most `cap` a source row, repacked within each of
+    `groups` groups of rows (`device_groups`: a device's each)."""
 
     stop: RowStop
     steps: int
@@ -415,14 +415,23 @@ def document_units(coordinates: Coordinates | None) -> tuple[jax.Array | None, i
     return run_heads(coordinates.segments), coordinates.max_segments
 
 
+CROSSING = ('pairwise_mask', 'key_positions', 'key_runs')
+"""The visibility a call's attention may be given in place of its documents' isolation (`AttentionMetadata`
+fields, `CausalSelfAttention`'s masking): each lets a token read keys of any document of its row."""
+
+
 def call_units(inputs: Mapping) -> tuple[jax.Array | None, jax.Array | None, int]:
     """A call's real tokens (`AttentionMetadata.valid`, None where every token is), each slot's document by
     its first slot where it packs documents into its rows and the documents a row holds at most
     (`document_units`; None and one where each row is its one): what a row's exit gate pools over
-    (`looping.gate_logit`) and a stop compacts by (`Stopping`)."""
+    (`looping.gate_logit`) and a stop compacts by (`Stopping`), derived once a call (`_Passes.units`). A
+    call whose attention is given its visibility (`CROSSING`) keeps each row one unit: its documents may
+    read one another, as moved apart they could not (row 17536's review)."""
     metadata = inputs.get('attention_metadata')
     if metadata is None:
         return None, None, 1
+    if any(getattr(metadata, name) is not None for name in CROSSING):
+        return metadata.valid, None, 1
     return metadata.valid, *document_units(metadata.coordinates)
 
 
@@ -495,6 +504,14 @@ class Repack(NamedTuple):
         return _bucket(self.sizes, self.used)
 
     @property
+    def segments(self) -> int:
+        """The documents a compacted row holds at most, each hole of no document's slots about them one more
+        (`_coordinates_repacked`): its group's every document, `cap` a source row, and a hole beside each,
+        no more than its slots."""
+        rows, length = self.source.shape[1:]
+        return min(2 * rows * self.cap + 1, length)
+
+    @property
     def width(self) -> jax.Array:
         """The rows the compacted pass runs, every group's (`Stopping.count`)."""
         return self.source.shape[0] * jnp.asarray(self.sizes)[self.bucket]
@@ -502,17 +519,19 @@ class Repack(NamedTuple):
 
 def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int) -> Repack:
     """Where a compacted pass runs the documents of `looping`'s slots `[B, S]` (`Stopping.looping`), each
-    document by its first slot (`heads`; None, each row its one unit, spanning it): within each of `groups`
-    groups of rows, each document keeps its own slots and goes to the first compacted row whose documents'
-    slots it overlaps none of and which holds fewer than `cap`, the documents taken by their first slot (first
-    fit over intervals by their start, as many rows as most documents overlap at one slot, `cap` apart).
-    A document's slots kept, each layer reads it as in its own row: its positions, its windows' and chunks'
-    alignment, its compressed blocks (row 17536: a row whose one document kept looping ran every pass over
-    every document beside it). A group whose documents no first fit holds keeps each in its row."""
+    document by its first slot (`heads`), within each of `groups` groups of rows: each document keeps its own
+    slots and goes to the first compacted row whose documents' slots it overlaps none of, the documents taken
+    by their first slot (first fit over intervals by their start, as many rows as most documents overlap at
+    one slot, however many a row then holds, `Repack.segments`). A document's slots kept, each layer reads it
+    as in its own row: its positions, its windows' and chunks' alignment, its compressed blocks (row 17536: a
+    row whose one document kept looping ran every pass over every document beside it). Where each row is its
+    one unit (`heads` None), its rows still looping first, in their order (`_ranked`), no interval placed.
+    `cap`, the documents a source row holds at most."""
     batch, length = looping.shape
     rows = batch // groups
+    if heads is None:
+        return _ranked(looping, groups, cap)
     slots = jnp.arange(length, dtype=jnp.int32)
-    units = jnp.zeros((batch, length), jnp.int32) if heads is None else heads
     owner = jnp.broadcast_to(jnp.arange(rows, dtype=jnp.int32)[:, None], (rows, length))
 
     def group(looping: jax.Array, heads: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -525,26 +544,35 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int)
         order = jnp.sort(jnp.where(starting, slots * rows + owner, length * rows).ravel())
 
         def place(index, carry):
-            row_end, row_count, target = carry
+            row_end, target = carry
             first, row = order[index] // rows, order[index] % rows
-            fits = (row_end <= first) & (row_count < cap)
-            at = jnp.where(jnp.any(fits), jnp.argmax(fits), rows)
-            return (row_end.at[at].set(ends[row, first], mode="drop"),
-                    row_count.at[at].add(1, mode="drop"), target.at[row, first].set(at))
+            # A document's own row always fits it: its rows are a packing of its group's documents.
+            at = jnp.argmax(row_end <= first)
+            return row_end.at[at].set(ends[row, first]), target.at[row, first].set(at)
 
-        empty = jnp.zeros(rows, jnp.int32)
-        _, row_count, target = jax.lax.fori_loop(0, jnp.sum(starting), place,
-                                                 (empty, empty, jnp.full((rows, length), -1, jnp.int32)))
-        failed = jnp.any(target == rows)
-        target = jnp.where(failed, jnp.where(starting, owner, -1), target)
+        held = (jnp.zeros(rows, jnp.int32), jnp.full((rows, length), -1, jnp.int32))
+        row_end, target = jax.lax.fori_loop(0, jnp.sum(starting), place, held)
         placed = jnp.where(looping, target[owner, heads], -1)
         source = jnp.full((rows, length), -1, jnp.int32).at[jnp.where(placed >= 0, placed, rows), slots].set(
             owner, mode="drop")
-        return source, placed, jnp.where(failed, rows, jnp.sum(row_count > 0))
+        return source, placed, jnp.sum(row_end > 0)
 
     source, placed, used = jax.vmap(group)(looping.reshape(groups, rows, length),
-                                           units.reshape(groups, rows, length))
+                                           heads.reshape(groups, rows, length))
     return Repack(source, placed, jnp.max(used), heads, cap)
+
+
+def _ranked(looping: jax.Array, groups: int, cap: int) -> Repack:
+    """`repacked` of rows each its one unit: each group's rows still looping first, in their order, each
+    compacted row one of them whole."""
+    batch, length = looping.shape
+    rows = batch // groups
+    live = jnp.any(looping, axis=1).reshape(groups, rows)
+    order = jnp.argsort(~live, axis=1, stable=True).astype(jnp.int32)
+    rank = jnp.argsort(order, axis=1).astype(jnp.int32)
+    source = jnp.broadcast_to(order[..., None], (groups, rows, length))
+    placed = jnp.broadcast_to(jnp.where(live, rank, -1)[..., None], (groups, rows, length))
+    return Repack(source, placed, jnp.max(jnp.sum(live, axis=1)), None, cap)
 
 
 def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int, whole=None):
@@ -617,6 +645,10 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 
     def bucket(size: int):
         def run(module, carry):
+            if size == rows:
+                # Every row as it is where no fewer hold the documents still looping: no repacking, a stopped
+                # document's state no output reads (`Stopping.kept`).
+                return ran(module, carry, operands)
             state, left = ran(module, taken(carry, size), taken(operands, size))
             return put(carry, state, size), left if whole is None else put(whole, left, size)
         return run
@@ -626,9 +658,12 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, gathered: Callable
                           ) -> Coordinates:
     """`coordinates` of a compacted pass's `size` rows a group (`compacted`): each row its one unit, its
-    row's gathered (`_coordinates_of_rows`); documents repacked, each compacted row's own, its slots'
-    positions and validity those of the documents it holds, a slot none fills padding, the documents numbered
-    in their row by one builder (`dew.layout.coordinates`: their starts and first slots), at most `cap`."""
+    row's gathered (`_coordinates_of_rows`); documents repacked, each compacted row's own at its slots, and
+    each hole of no document's slots a document of its own, isolated as a packed row's padding is, so a call
+    the caller marked no tokens of runs as packed rows run (no mask of the valid tokens: a fused packed
+    attention takes them, row 17536's review), its documents numbered by one builder
+    (`dew.layout.coordinates`) to `Repack.segments`; positions every row shares (`[S]`) kept by slot, a
+    row's gathered."""
     groups, rows, _ = plan.source.shape
     if plan.heads is None:
         picked = jnp.arange(groups)[:, None] * rows + jnp.maximum(plan.source[:, :size, 0], 0)
@@ -636,13 +671,16 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, gat
     held = (plan.source[:, :size] >= 0).reshape(groups * size, -1)
     batch, length = plan.heads.shape
     owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
-    # Each slot's document, by its row and first slot: a document begins where it changes.
+    # Each slot's document by its row and first slot, a hole's -1: a run begins where it changes.
     document = jnp.where(held, gathered(owner) * length + gathered(plan.heads), -1)
-    begins = jnp.concatenate([document[:, :1] >= 0, document[:, 1:] != document[:, :-1]], axis=1) & held
-    valid = held if coordinates.valid is None else held & gathered(jnp.asarray(coordinates.valid, bool))
-    positions = None if coordinates.positions is None else jnp.where(held, gathered(coordinates.positions), 0)
-    return built_coordinates(segments=jnp.where(held, jnp.cumsum(begins, axis=1), 0), valid=valid,
-                             positions=positions, max_segments=plan.cap)
+    begins = jnp.concatenate([jnp.ones_like(held[:, :1]), document[:, 1:] != document[:, :-1]], axis=1)
+    valid = (None if coordinates.valid is None
+             else jnp.where(held, gathered(jnp.asarray(coordinates.valid, bool)), True))
+    positions = coordinates.positions
+    if positions is not None and jnp.ndim(positions) > 1:
+        positions = jnp.where(held, gathered(positions), 0)
+    return built_coordinates(segments=jnp.cumsum(begins, axis=1), valid=valid, positions=positions,
+                             max_segments=plan.segments)
 
 def sown_switch(index, branches, module, *operands):
     """`nn.switch` over Flax module functions whose last branch, a pass, sows what the others do not (its

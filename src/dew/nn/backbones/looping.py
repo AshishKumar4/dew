@@ -826,7 +826,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         raise ValueError("a gate on the block's output runs the coda once over its tokens' exiting states, "
                          "each exiting pass's publications its own: a coda reading the block's exits at the "
                          "coda (Loop.exit_at='coda')")
-    valid, heads, _ = call_units(inputs)
+    valid, heads, _ = units = call_units(inputs)
     layers, gathered = model.num_layers, _block_reader(model, decode=decode)
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
@@ -843,7 +843,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             # where the passes stopped, what the stop left; each block's later passes keep their collections
             # apart from every other's (`pass_offset`).
             run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, driven=driven,
-                          refining=refining, repeated=span, block=index)
+                          refining=refining, repeated=span, block=index, units=units)
             x = run.ran(module, x, passes)
             return x, run.exited, run.left, run.stopped, run.first_exit
 
@@ -1520,6 +1520,8 @@ class _Passes:
     first_exit: tuple | None = None
     """What the first pass's exit run after the passes reads (`_first_exit`): its state, and the publications
     it left where the coda reads the block's (`_coda_reads_block`), else None."""
+    units: tuple | None = None
+    """The call's real tokens, documents and their most a row (`loop_stopping.call_units`), derived once."""
     exits_apart: bool = dataclasses.field(init=False)
     """Whether the first pass's exit runs after the passes (`first_exit_apart`, a call keeping no cache)."""
     exiting: bool = dataclasses.field(init=False)
@@ -1550,6 +1552,7 @@ class _Passes:
     `compacted`)."""
 
     def __post_init__(self):
+        self.units = call_units(self.inputs) if self.units is None else self.units
         model, loop = self.model, self.loop
         self.span = loop.span(model.num_layers) if self.repeated is None else self.repeated
         self.shared = SharedPassView(self.span) if loop.shared_cache else None
@@ -1604,12 +1607,12 @@ class _Passes:
     @property
     def valid(self) -> jax.Array | None:
         """The call's real tokens (`AttentionMetadata.valid`), None where every token is."""
-        return call_units(self.inputs)[0]
+        return self.units[0]
 
     @property
     def heads(self) -> jax.Array | None:
         """Each slot's document by its first slot, packed (`loop_stopping.call_units`), else None."""
-        return call_units(self.inputs)[1]
+        return self.units[1]
 
     def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None):
         """Pass `step`'s exit (from 0; None inside a scan, whose view its coda writes through) from its block
@@ -1994,8 +1997,7 @@ class _Passes:
         assert halt is not None, "a loop stops by a stop (`stops`)"
         _, end = self.span
         real = jnp.ones(x.shape[:2], bool) if self.valid is None else self.valid.astype(bool)
-        _, heads, cap = call_units(self.inputs)
-        stopping = Stopping(halt, loop.steps, real, heads=heads, cap=cap, groups=device_groups(x.shape[0]))
+        stopping = Stopping(halt, loop.steps, real, *self.units[1:], groups=device_groups(x.shape[0]))
         # A cached call's block cache as each row's exiting pass left it, chosen as its rows exit
         # (`_kept_exits`).
         chosen = self.block_cache(model) if self.decode else None
@@ -2466,8 +2468,7 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid, heads) -> list[tupl
     return [] if logits is None or leavings is None else list(zip(leavings, logits, strict=True))
 
 
-def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Array | None = None
-               ) -> jax.Array:
+def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> jax.Array:
     """The exit gate's logit `[..., B, S, 1]` of a pass's normed exit states `output` `[..., B, S, D]`:
     each token's (`Loop.exit_by='token'`), or one a document, the gate of the document's mean over its real
     tokens (`valid`, every token where None) broadcast over the document (`'row'`): a row's, or each of a
