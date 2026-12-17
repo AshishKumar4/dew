@@ -70,7 +70,7 @@ def test_a_qsa_decoder_over_packed_documents_trains_alike_with_its_rows_on_an_ex
 
     def step(params, ids, segments):
         def loss(params):
-            logits = model.apply(params, ids, segment_ids=segments)
+            logits = jnp.asarray(model.apply(params, ids, segment_ids=segments))
             return jnp.mean(logits.astype(jnp.float32) ** 2), logits
         return jax.grad(loss, has_aux=True)(params)
 
@@ -81,6 +81,17 @@ def test_a_qsa_decoder_over_packed_documents_trains_alike_with_its_rows_on_an_ex
         placed = jax.jit(step)(params, jax.device_put(ids, rows), jax.device_put(segments, rows))
     for each, other in zip(jax.tree.leaves(placed), jax.tree.leaves(alone), strict=True):
         assert_within_roundings(np.asarray(each), np.asarray(other), roundings=16, dtype=jnp.float32)
+
+
+def test_a_one_token_rows_packed_run_is_its_token():
+    """A row of one token holds one run, its token (`packed_runs`: its offset 0 and length 1, the run past it
+    -1), as a packed one-token call's kernels read it, where the run's first token had been formed from the
+    row's id changes, none in a row of one."""
+    from dew.nn.documents import packed_runs
+
+    offsets, lengths = packed_runs(jnp.asarray([[1], [3]], jnp.int32), 1)
+    np.testing.assert_array_equal(np.asarray(offsets), [[0, -1], [0, -1]])
+    np.testing.assert_array_equal(np.asarray(lengths), [[1], [1]])
 
 
 def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps():

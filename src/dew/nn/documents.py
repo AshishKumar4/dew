@@ -95,8 +95,8 @@ def own_runs(segment_ids: jax.Array, runs: int) -> tuple[jax.Array, jax.Array]:
     (`document_firsts`: `S` past a row's last), at most `runs` a row. The packed sequences FlashAttention and
     cuDNN run a call's own documents as (`attention.flash_attention`, `packed_runs`)."""
     changes = segment_ids[:, 1:] != segment_ids[:, :-1]
-    # Each row's first token as its ids lie (an Explicit axis splitting the rows splits it alike).
-    begins = jnp.concatenate([jnp.ones_like(changes[:, :1]), changes], axis=1)
+    # Each row's first token, placed as its ids lie (an Explicit axis splitting the rows splits it alike).
+    begins = jnp.concatenate([jnp.ones_like(segment_ids[:, :1], dtype=bool), changes], axis=1)
     return begins, document_firsts(begins, runs)
 
 
