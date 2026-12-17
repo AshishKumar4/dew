@@ -250,24 +250,24 @@ def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
 def described_fingerprint(value: JSON | Mapping[str, object]) -> str:
     """`fingerprint` of `value`, a mix member's record, each moved class its typed parts name by the path an
     earlier Dew wrote (`dew._records.earlier_spelled`), so a digest a position saved before it moved is this
-    one, its tokenizers' as the published form in force spells them (`tokenizers_as_earlier`); its stores'
+    one (a member's record holds no tokenizer part, its steps' dependencies spelled either way); its stores'
     own facts as they are (`dew._records.STORE_FACTS`)."""
-    return fingerprint(earlier_spelled(json_value(value, "data plan"), tokenizers=_TOKENIZERS_EARLIER.get()))
+    return fingerprint(earlier_spelled(json_value(value, "data plan"), tokenizers=False))
 
 
 _TOKENIZERS_EARLIER: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "dew.data.plan._TOKENIZERS_EARLIER", default=False)
-"""Whether a plan's digests (`Plan.parts`, its members', `described_fingerprint`) spell each moved tokenizer
-class as an earlier Dew wrote it (`tokenizers_as_earlier`); as it is otherwise."""
+"""Whether a plan's digests of its parts (`Plan.parts`) spell each moved tokenizer class as an earlier Dew
+wrote it (`tokenizers_as_earlier`); as it is otherwise."""
 
 
 @contextlib.contextmanager
 def tokenizers_as_earlier() -> Iterator[None]:
     """A plan's digests within spelling its moved tokenizers' classes by the paths they had before they
     moved: the form a position saved before then holds, where one saved since holds them as they are, the
-    form Dew writes. A saved digest the plan compares (a finished phase's identity, `StepPhases`; a mix
-    member's, `Plan.check`) is the plan's in either form (`PUBLISHED_FORMS`; row 17465: a tokenizer's digest
-    read in the first form alone refused a position saved in the second)."""
+    form Dew writes. A finished phase's identity a position saved (`StepPhases`), its manifest's tokenizers'
+    digest among its parts, is the plan's in either form (`published`; row 17465: a tokenizer's digest read
+    in the first form alone refused a position saved in the second)."""
     token = _TOKENIZERS_EARLIER.set(True)
     try:
         yield
@@ -286,14 +286,14 @@ PUBLISHED_FORMS: tuple[Callable[[], contextlib.AbstractContextManager[None]], ..
 """Each form a saved plan's digests were published in, the one Dew writes first (`tokenizers_as_earlier`)."""
 
 
-def published[T](computed: Callable[[], T]) -> list[T]:
+def published[T](computed: Callable[[], T]) -> Iterator[T]:
     """`computed()`, a plan's digests or what holds them, in each form they were published in
-    (`PUBLISHED_FORMS`), the one Dew writes first: what a saved digest is compared with."""
-    forms = []
+    (`PUBLISHED_FORMS`), the one Dew writes first, each computed as it is asked: what a saved digest is
+    compared with, an earlier form computed only where none before it matched."""
     for form in PUBLISHED_FORMS:
         with form():
-            forms.append(computed())
-    return forms
+            value = computed()
+        yield value
 
 
 def identified(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> bool:
@@ -1316,24 +1316,7 @@ class Plan:
     def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
         return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
                 "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
-                "members": json_value(self._members(), "members"), "exact": self.manifest.exact}
-
-    def _members(self) -> Mapping[str, str]:
-        """Its members' digests (`members`) in the published form in force (`tokenizers_as_earlier`): as
-        compiled, or, in the earlier form, its members' records digested again."""
-        if not _TOKENIZERS_EARLIER.get() or self.member_records is None:
-            return self.members
-        return {key: described_fingerprint(value) for key, value in self.member_records().items()}
-
-    def _members_read(self, saved: Mapping[str, str]) -> dict[str, str]:
-        """`saved` members' digests, each one a position holds of a member of this plan in any published form
-        (`PUBLISHED_FORMS`) read as this plan's own digest of it."""
-        if dict(saved) == dict(self.members) or self.member_records is None:
-            return dict(saved)
-        forms = published(self._members)
-        return {key: self.members[key] if any(key in self.members and spelled.get(key) == digest
-                                               for spelled in forms) else digest
-                for key, digest in saved.items()}
+                "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 
     def identity(self) -> str:
         """What every process of a pool reads, which the pool agrees before any
@@ -1577,7 +1560,7 @@ class Plan:
         member kept by both changed what it reads or makes, or where the mixture's own stages, the
         compile's host steps or the rest of the order changed."""
         members = record(saved.get("members", {}), "saved members")
-        before = self._members_read({name: str(value) for name, value in members.items()})
+        before = {name: str(value) for name, value in members.items()}
         if self.lowering != "per-share" or not before or not self.members:
             return None
         if (self.member_records is not None and before != self.members
