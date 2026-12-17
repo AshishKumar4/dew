@@ -602,6 +602,19 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
                       if eq.primitive.name == "shard_map"]
             split = [spec_axes(spec) for spec in firsts if spec_axes(spec)]
             assert split and all(axes == {"data", "fsdp"} for axes in split), firsts
+            # Two decode rows, which no data shard splits further: mapped on fsdp, replicated over data.
+            decode = jax.device_put(rows[0, :2], jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
+                "fsdp", None)))
+
+            def decoded(rows, matrix):
+                with generation.run_precision(FP8), projection_role("mlp"):
+                    flat = (((1,), (0,)), ((), ()))
+                    return projections.dot_general(jax.lax.dot_general)(rows, matrix, flat)
+
+            traced = jax.make_jaxpr(decoded)(decode, matrix).jaxpr
+            firsts = [eq.params["in_specs"][0] for eq in program_equations(traced)
+                      if eq.primitive.name == "shard_map"]
+            assert [spec_axes(spec) for spec in firsts if spec_axes(spec)] == [{"fsdp"}], firsts
     each = [[np.asarray(leaf) for leaf in leaves] for leaves in alone]
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in each]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in each]))

@@ -206,12 +206,15 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 
 
 def _recipe_axis(rows: jax.Array):
-    """The axes a recipe's map runs its rows' shards along: their split (`rows_split`), Explicit and Auto
-    together, so no active axis replicates a device's rows (row 17368: rows typed `P("fsdp")` beside an Auto
-    data axis ran each data shard's rows twice), the first row dimension's, in the order its shards' rows
-    lie (`_local_sizes`)."""
-    split = rows_split(rows)
-    return None if split is None else split[0]
+    """The axes a recipe's map runs its rows' shards along, the first row dimension's, in the order its
+    shards' rows lie (`_local_sizes`): their merged split where every active axis splits them (`rows_split`,
+    Explicit and Auto together: rows typed `P("fsdp")` beside an Auto data axis ran each data shard's rows
+    twice, row 17368), else their Explicit placement's, the other axes replicating a device's rows (two
+    decode rows on fsdp, which an Auto data axis splits no further); None where neither splits them."""
+    if (split := rows_split(rows)) is not None:
+        return split[0]
+    placed = explicit_spec(rows)
+    return None if placed is None else placed.spec[0]
 
 
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
@@ -1555,27 +1558,36 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     if layout is None or (split := rows_split(lhs)) is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
-    axes = frozenset(stacked_axes(mesh, mesh.explicit_axes))
-    # Each Explicit axis as the weight's type states it: whole on it, reduced over it where a gathered
-    # loop holds it (its matrices, every one, its vectors none), else replicated over it (row 17369: an
-    # ordinary weight beside an Explicit data axis); each Auto axis as the layout places the weight.
-    typed = [explicit_placement(jax.typeof(matrix)) if axes else None for matrix in matrices]
-    specs = [None if weight is None else weight.spec for weight in typed]
-    if axes and any(spec is None or matrix.ndim not in (1, 2) or spec.unreduced or any(spec.partitions)
-                    for matrix, spec in zip(matrices, specs, strict=True)):
-        return None
-    if any(spec is not None and spec.reduced for spec in specs):
-        if any(spec is None or spec.reduced != (axes if matrix.ndim == 2 else frozenset())
-               for matrix, spec in zip(matrices, specs, strict=True)):
+    gathered = {}
+    for index, (path, matrix) in enumerate(zip(paths, matrices, strict=True), start=1):
+        # Each Explicit axis as the weight's type states it, partitioned (gathered in the map) or whole,
+        # reduced where a gathered loop holds it (row 17369); a partial sum still to take is no weight's.
+        typed = explicit_placement(jax.typeof(matrix)) if mesh.explicit_axes else None
+        spec = jax.sharding.PartitionSpec() if typed is None else typed.spec
+        if spec.unreduced or (typed is not None and matrix.ndim not in (1, 2)):
             return None
-        gathered = dict(enumerate(specs, start=1))
-    else:
-        # Read the stored path, or a scanned layer can reshard its full bank every iteration.
-        gathered = {index: auto_part(layout.leaf_spec(mesh, stored_path(path), each), mesh)
-                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}
+        if mesh.auto_axes:
+            # Each Auto axis as the layout places it, read at the stored path (a scanned layer's run would
+            # reshard its whole bank every iteration).
+            spec = _placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
+                                  matrix.ndim)
+        gathered[index] = spec
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
     return split, gathered, rows
+
+
+def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
+                   ndim: int) -> jax.sharding.PartitionSpec:
+    """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
+    dimension's Explicit axes: the weight's one placement on a mesh of both, its sums kept."""
+    def entry(dimension: int):
+        axes = [*mesh_axes(spec[dimension] if dimension < len(spec) else None)]
+        axes += [axis for axis in mesh_axes(auto[dimension] if dimension < len(auto) else None)
+                 if axis not in axes]
+        return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
+
+    return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
 
 
 def kernel_path(layer) -> tuple:
