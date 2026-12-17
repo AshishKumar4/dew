@@ -203,7 +203,7 @@ def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survi
                        seq_len=4, timeout=300,
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
     peer = "PeerCancelled" if stop == "KeyboardInterrupt" else "PeerFailure"
-    assert sorted(report["stopped"] for report in reports) == sorted([stop, peer])
+    assert [report["stopped"] for report in reports] == [peer, stop], reports
     if mode == "interrupted_validation":
         # The rollback's injected failure rides the interrupt, the failure the run ends with, on every rank.
         assert all(report["noted"] for report in reports), reports
