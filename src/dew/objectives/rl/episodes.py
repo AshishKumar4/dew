@@ -1011,16 +1011,23 @@ class _ServedTurns:
         raw = np.zeros((len(drawn), max_new_tokens), np.float32)
         lengths = np.zeros(len(drawn), np.int32)
         ended = np.zeros(len(drawn), bool)
+        # Each drawn slot's head where the policy asks for one (`Sampling.head`), -1 and -inf past a row's
+        # draws, as the server's rows hold theirs.
+        heads = {} if not sampling.head else {
+            "head_ids": np.full((len(drawn), max_new_tokens, sampling.head), -1, np.int32),
+            "head_log_probs": np.full((len(drawn), max_new_tokens, sampling.head), -np.inf, np.float32)}
         for row, generation in enumerate(drawn):
             count = int(np.asarray(generation.lengths)[0])
             response = np.asarray(generation.tokens)[0, -np.asarray(generation.raw_log_probs).shape[1]:]
             out[row, :count] = response[:count]
             behavior[row, :count] = np.asarray(generation.behavior_log_probs)[0, :count]
             raw[row, :count] = np.asarray(generation.raw_log_probs)[0, :count]
+            for name, held_heads in heads.items():
+                held_heads[row, :count] = np.asarray(getattr(generation, name))[0, :count]
             lengths[row], ended[row] = count, bool(np.asarray(generation.terminated)[0])
             # The history the server named: the prompt and every draw its cache holds, all but the last.
             if not (len(contexts[row]) == 1 and int(contexts[row][0]) == sampling.pad):
                 self.histories[row] = np.concatenate([contexts[row], response[:max(count - 1, 0)]])
         return Generation(*(jnp.asarray(value) for value in (
             np.concatenate([tokens.astype(np.int32), out], axis=1), lengths, ended, behavior, raw)),
-            rows=len(drawn))
+            rows=len(drawn), **{name: jnp.asarray(value) for name, value in heads.items()})
