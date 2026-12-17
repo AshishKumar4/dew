@@ -454,6 +454,12 @@ HELD_BYTES = 256 << 20
 asked for let go past them, its directory keeping each."""
 
 
+class _Missed(threading.local):
+    """A thread's request last missed and its key (`PallasLowerings.looked`), none at first."""
+
+    held: tuple = (None, None)
+
+
 class PallasLowerings:
     """The Pallas lowerings of Dew's kernels it holds (`held`) and keeps in `directory` for every process
     (none where None), as JAX's lowering providers ask for and hand them (`_PROVIDERS`: Mosaic GPU's and
@@ -476,7 +482,7 @@ class PallasLowerings:
         self._holding = threading.Lock()
         # The request this thread last missed and its key (`looked`), which the lowering JAX then makes on
         # this thread hands back (`store`): its key read once.
-        self._missed = threading.local()
+        self._missed = _Missed()
         options.held_until_release(self)
 
     def released(self) -> None:
@@ -523,7 +529,7 @@ class PallasLowerings:
         """`request`'s full key read once (`Keyed`): its kernel's identity (`identity_of`) and what the
         lowering is given and reads (`_keyed`); None where it keys none. A request this thread missed last
         (`looked`), handed back with its lowering (`store`), keeps the key its miss read."""
-        missed, keyed = getattr(self._missed, "held", (None, None))
+        missed, keyed = self._missed.held
         if missed is request:
             self._missed.held = None, None
             return keyed
