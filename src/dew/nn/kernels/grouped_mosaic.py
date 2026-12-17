@@ -178,11 +178,11 @@ _PaddedArgument = tuple[str, "jax.Array | jax.ShapeDtypeStruct | tuple", "dict |
 class SpanWalks(NamedTuple):
     """A tile's walks as its block-scale copies' price reads them (`_Mosaic._span_seconds`): each walk's
     steps where the call states them (a product's one walk, a dense or statically sized kernel gradient's),
-    else None, their `total` steps over `count` walks whose lengths its rows set as it runs."""
+    else None, their `total` steps over that many `walks` whose lengths its rows set as it runs."""
 
     stated: tuple[int, ...] | None
     total: int
-    count: int
+    walks: int
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
 
 class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
