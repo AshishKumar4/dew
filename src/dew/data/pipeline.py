@@ -987,6 +987,12 @@ class WorkBalance:
             raise ValueError(f"a balance deals a step's rows among at least one microbatch, not "
                              f"split={self.split}")
 
+    @property
+    def rule(self) -> str | None:
+        """The dealing a plan of a read this balance balances names (`rules.balance`): `DEALING`, or none for
+        one dealing among microbatches (`split`), as its run's plan named none."""
+        return None if self.split is not None else self.DEALING
+
 
 @dataclasses.dataclass(frozen=True)
 class BatchStage:
