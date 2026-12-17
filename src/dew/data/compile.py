@@ -1485,7 +1485,10 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
         held = batches[index // stage.size]
         if held is None:
             raise IndexError(f"record {index} lies past the order's last batch")
-        return held[index % stage.size]
+        # A short last batch the read fills out with repeats of its own rows past its real ones (`Filled`),
+        # where no ramp's steps deal it (`delivered`, which fills it where they do): a repeat trains no place
+        # (row 17316: a phase ending inside the filled batch read past the twin's last place).
+        return held[index % stage.size] if index % stage.size < len(held) else None
     return record
 
 
