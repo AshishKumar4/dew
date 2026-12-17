@@ -529,6 +529,12 @@ def kernel_picks_path(device_kind: str) -> str:
 _CONTEXTS: list = []
 
 
+UNPORTABLE: list = []
+"""The contexts Dew carries whose values no other process states alike (tokamax's cross-compile option, whose
+unset value is its own sentinel object): carried to another thread (`carried`), held in no program's key
+(`Carried.traced`)."""
+
+
 UNPRICED_STATES: set[int] = set()
 """The places in JAX's trace context of Dew's contexts no price or kernel's name states (`_context`'s
 `priced`): a model's placement, remat and projection roles, which its code reads as it chooses its launches
@@ -555,11 +561,12 @@ def _context(default_value=None, *, priced: bool = True):
     return context
 
 
-def _registered(context, *, priced: bool) -> None:
+def _registered(context, *, priced: bool, portable: bool = True) -> None:
     """`context`, a JAX user context of Dew's or of a library Dew carries, carried whole to a trace in
     another thread (`_CONTEXTS`, `carried`: each holds per thread, which a copied context does not carry) and
     labeled at its place in JAX's trace context (`STATE_LABELS`), found there by a value of its own. One not
-    `priced` is left out of a price's and a kernel's name's context (`UNPRICED_STATES`)."""
+    `priced` is left out of a price's and a kernel's name's context (`UNPRICED_STATES`); one not `portable`,
+    whose value no other process states alike, out of what a program's key holds (`UNPORTABLE`)."""
     from jax._src import config as jax_config
 
     marker = object()
@@ -570,6 +577,8 @@ def _registered(context, *, priced: bool) -> None:
     _CONTEXTS.append(context)
     if not priced:
         UNPRICED_STATES.add(at)
+    if not portable:
+        UNPORTABLE.append(context)
 
 
 KERNEL_TUNES = _context(0, priced=False)
@@ -883,7 +892,8 @@ class Carried:
 
     def traced(self) -> "Carried":
         """These states a program's trace reads (`_traced_names`): those JAX keys its traces on and Dew's
-        contexts but the judge's certification (`KERNEL_JUDGED`), its process's own: what a program's
+        contexts but the judge's certification (`KERNEL_JUDGED`) and a library's sentinel (`UNPORTABLE`),
+        its process's own: what a program's
         key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
         process states alike, no cache's location or logging setting."""
         names = _traced_names()
@@ -896,7 +906,8 @@ def _traced_names() -> frozenset[str]:
 
     return frozenset({*config.trace_context_names(),
                       *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
-                        if context not in RECORDING and context is not KERNEL_JUDGED)})
+                        if context not in RECORDING and context is not KERNEL_JUDGED
+                        and context not in UNPORTABLE)})
 
 
 def carried() -> Carried:
@@ -1039,7 +1050,10 @@ def _tokamax_contexts() -> None:
     # An assumed GPU lifts tokamax's host check. Carry its JAX context into compiler threads,
     # including the default sentinel where no target is assumed. No kernel's body reads it, so no price or
     # kernel's name states it: a GPU's own unassumed lowering and an assumption of it name kernels alike.
-    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False)
+    # Its unset value is tokamax's own sentinel, which no other process states (`portable`): a linear map's
+    # program carries Dew's assumption (`KERNEL_ASSUMED`) in its stead.
+    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False,
+                portable=False)
     importlib.import_module("tokamax._src.contexts")
 
 
