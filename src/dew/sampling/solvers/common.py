@@ -368,14 +368,12 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
         # order JAX's own, the step's in the times their tangents under its operands, and a gradient in the
         # operands moving with the times by them.
         formed = formed + _moved_by(moving - lax.stop_gradient(moving), operands)
+    wholes = [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms]
     if not accurate:
         # The fast forms (the default): the step as the references take it, one sum, no range recovered
-        # (BIBLE 6): each shifted difference unshifted, a x + b m (`_partnered`'s weights), and each history's
-        # difference whole, as their walks weigh it.
-        plain = [term.x if isinstance(term, Moved) else term.whole if isinstance(term, Apart) else term
-                 for term in terms]
-        return straight_through(formed, _sum(partnered, plain, accurate=False))
-    wholes = [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms]
+        # (BIBLE 6): each shifted difference unshifted, a x + b m (`_partnered`'s weights, its `whole` x),
+        # and each history's difference whole, as their walks weigh it.
+        return straight_through(formed, _sum(partnered, wholes, accurate=False))
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`). Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
     # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
@@ -469,11 +467,11 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     ones taking the step unshifted, as the references do (`Moved`); unshifted where the whole is past the
     float's range though x and output are not (2^127 less -2^127 is past float32's, while the step itself
     need not be), or where a difference of unequal values reads as zero, a subnormal a device flushes."""
+    if not _accurate():
+        return Moved(x, None, x, jnp.zeros((), bool), jnp.ones((), bool), shift, partner, kept)
     weight = row[shift]
     power = weight[2].astype(jnp.int32)
     terms, powers = [(x,), (-weight[0], output)], [None, power]
-    if not _accurate():
-        return Moved(x, None, x, jnp.zeros((), bool), jnp.ones((), bool), shift, partner, kept)
     whole = _added(terms, powers, accurate=True)
     low = aligned_sum([*terms, (-whole,)], powers=[*powers, None], compensated=True)
     moving = aligned_sum([(weight[0], output)], powers=[power], compensated=True)
