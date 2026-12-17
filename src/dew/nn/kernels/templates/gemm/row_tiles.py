@@ -221,6 +221,13 @@ def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
     return jnp.sum(jnp.where(held, values[None, :], 0), axis=1, dtype=values.dtype)
 
 
+def whole_tiles(group_sizes, row_tile: int) -> bool:
+    """Whether every tile of a grouped call lies in one group from its first row: its sizes known as it
+    traces (`static`), each whole tiles of `row_tile` rows (a vmapped batch's groups of its sequence's
+    length), so each tile's shares store their whole rows (`mosaic_gpu.gmm`, `quantized.forms_refusal`)."""
+    return group_sizes is not None and static(group_sizes) and not (np.asarray(group_sizes) % row_tile).any()
+
+
 def static(values) -> bool:
     """Whether a call's group sizes are known as it traces (a dense call's one group of every row,
     `mosaic_tgmm.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense

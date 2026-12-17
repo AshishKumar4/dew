@@ -602,15 +602,16 @@ def _block_chunk(issued: tuple[int, int], unit: int) -> int:
     return piece if piece < columns and piece % unit == 0 else unit
 
 
-def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None:
+def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None:
     """Why a GEMM launch at `config` stores no output in its form (`Hooks.out_forms`), None where it does or
     the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `reduced`,
     `summed_blocks` and `paired` write), each reduced output transposed (`reduced` writes a block's maxima,
-    `summed_blocks` its sums, as its buffer's row, no strided column), and its call dense (a transposed store
-    takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a share's from its first,
-    `stores._aligned_ladder`: a grouped tile's share starts mid-tile); a narrowed output (`Form.narrowed`)
-    where the tile's family stores one (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples
-    of its divisor."""
+    `summed_blocks` its sums, as its buffer's row, no strided column), and its tiles' shares stored `whole`
+    (a transposed store takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a
+    share's from its first, `stores._aligned_ladder`): a dense call's, or a grouped one's whose groups are
+    whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), not one whose
+    tile's share starts mid-tile; a narrowed output (`Form.narrowed`) where the tile's family stores one
+    (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
     from dew.nn.kernels.templates import bundles
 
     narrowed = [form for form in _formed(out_forms) if form is not None and form.narrowed]
@@ -618,9 +619,9 @@ def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None
         family = bundles.named(config.family, jnp.bfloat16, None)
         if not family.stores_narrowed:
             return f"a {config.family} launch stores no output narrower than its tile"
-        if not dense:
-            return ("a narrowed output is a dense call's (a scattered one's rows land a row at a time, none "
-                    "narrowed)")
+        if not whole:
+            return ("a narrowed output is a whole-tile call's (a scattered one's rows land a row at a time, "
+                    "none narrowed)")
         # Its epilogue narrows whole runs (`Form.unit`): every tile's and every piece its issuer reads out at
         # once (tcgen05's 64 columns), and its stated chunk whole stored columns.
         unit = math.lcm(*(form.unit for form in narrowed))
@@ -637,8 +638,8 @@ def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None
     if any(form is not None and not (form.packed or form.transposed or form.narrowed)
            for form in _formed(out_forms)):
         return "a launch stores a reduced output transposed, a buffer row a block"
-    if not dense:
-        return "an output in a form is a dense call's"
+    if not whole:
+        return "an output in a form is a call's whose tiles store whole shares (dense, or whole-tile groups)"
     return None
 
 
@@ -675,12 +676,12 @@ def trimmed(outs: tuple, forms: tuple, rows: int | None, columns: int | None = N
     return tuple(one(out, form) for out, form in zip(outs, held, strict=True))
 
 
-def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, dense: bool) -> tuple[tuple, tuple]:
+def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool) -> tuple[tuple, tuple]:
     """A `gmm` call's outputs' dtypes and forms (`forms_of`), refused where its tile stores none of them
     (`forms_refusal`): a direct call's as a launch's planning refuses it."""
     typed = tuple(jnp.dtype(dtype) for dtype in dtypes)
     forms = forms_of(out_forms, typed)
-    if (refusal := forms_refusal(forms, config, dense=dense)) is not None:
+    if (refusal := forms_refusal(forms, config, whole=whole)) is not None:
         raise ValueError(f"{config}: {refusal}")
     return typed, forms
 

@@ -228,7 +228,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         joined, lhs, paired, (epilogue, epilogue_axes, epilogue_operands), transpose_lhs=transpose_lhs,
         parts=(prologue, packed_flag, step_scales, mx_scales, gather), packed_rows=packed_rows)
     k, rows = k if linked is None else linked.depth, rows if gather is None else gather.shape[0]
-    dtypes, forms = quantized.typed_outputs(out_dtypes or (out_dtype,), out_forms, tiles, dense=dense)
+    dtypes, forms, aligned = _typed(out_dtypes or (out_dtype,), out_forms, tiles, group_sizes, dense, scatter)
     if 0 in (k, rows):
         return _no_depth_outputs(side_by_side, (rows, n), group_sizes, paired, scatter, dtypes, out_dtypes,
                                  (epilogue, epilogue_operands, epilogue_axes), forms)
@@ -257,7 +257,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         gather_slots=gather_slots, stored=None if scatter is None else rows, packed_rows=packed_rows,
         registers=registers, shared=shared, beside=side_by_side, beside_matrices=beside, chained=linked,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows,
-        formed=formed, ranges=ranges, packed_format=packed_format, forms=forms)
+        formed=formed, ranges=ranges, packed_format=packed_format, forms=forms, aligned=aligned)
     outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail), settled=bodies.is_settled(rhs),
                 hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail,
                 sides=(prologue_operands, epilogue_operands), flagged=linked is not None or tiles.splits > 1)
@@ -522,7 +522,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   shared: int | None = None, beside: "Beside | None" = None, beside_matrices: tuple = (),
                   when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
                   settled: bool = False, packed_format: str | None = None, forms: tuple = (),
-                  rows: int | None = None) -> tuple:
+                  rows: int | None = None, aligned: bool = False) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
     one MMA a step (CUTLASS's cooperative split at two), its prologue rewriting its share of the rows' slot,
@@ -548,9 +548,9 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     allocations, (matrices, streamed, products) = _gmm_allocated(
         tiles, family, (lhs, rhs, paired, scales, step_scales, mx_scales, gather), hooks, sides, dtypes,
         transpose_rhs=transpose_rhs, packed_rows=packed_rows, transpose_lhs=transpose_lhs, ranges=ranges,
-        interpret=bool(interpret), joined=joined, packed_format=packed_format, forms=forms, bounded=bounded,
-        stores=(m, block_m * pair, dense, scatter is not None), read=reading.columns, formed=formed,
-        plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)))
+        interpret=bool(interpret), joined=joined, packed_format=packed_format, bounded=bounded, formed=formed,
+        stores=(m, block_m * pair, dense or aligned, scatter is not None), read=reading.columns,
+        forms=forms, plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)))
     walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if dense else g)
     tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter, formed), when, into, flagged)
     def body(*gmems):
@@ -632,6 +632,15 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
                                          parts=plain, beside=beside), shared=shared, moves=MOVES)
     return kernel(*called)[1:] if tail is not None else kernel(*called)
+
+
+def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bool, scatter) -> tuple:
+    """Dew: `gmm`'s outputs' dtypes and forms (`quantized.typed_outputs`), and whether its tiles' shares store
+    their whole rows as a dense call's do: a grouped call's, unscattered, whose groups are whole tiles
+    (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), its outputs in forms too."""
+    row_tile = tiles.block_m * tiles.cluster
+    aligned = not dense and scatter is None and row_tiles.whole_tiles(group_sizes, row_tile)
+    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned), aligned)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:

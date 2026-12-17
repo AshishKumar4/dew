@@ -335,7 +335,8 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
     a row reduction after a product (the algebra pass's); an sm90's launch interpreted, and XLA's program,
     on par with the product summed whole (check 1) against float64, its rows whole 128-row shares (a
     transposed chunk of one stored column runs a share past the rows' end into its next column,
-    `stores.into_next_column`). A grouped call's refused: a transposed store takes a share's whole rows."""
+    `stores.into_next_column`). A grouped call whose groups start mid-tile refused: a transposed store takes
+    a share's whole rows (`test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks`)."""
     rows, depth, width = 256, 128, 256
 
     def draw(seed):
@@ -361,9 +362,43 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
     assert_as_exact(jax.jit(summed), jax.jit(whole), draw, f"row partials on {kernel}", seeds=SEEDS,
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
     staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
-    quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, dense=True)
+    quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=True)
     with pytest.raises(ValueError):
-        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, dense=False)
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False)
+
+
+@INTERPRETS
+def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks():
+    """Row 17199: a grouped product of three 128-row groups (`np` sizes, known as it traces: a vmapped batch's
+    groups of its sequence's length), each its own matrix, its epilogue's second output stored summed
+    (`ROW_SUMMED`): its groups whole tiles (`row_tiles.whole_tiles`), each tile's shares store their whole
+    rows as a dense call's do, so the launch takes its forms (`quantized.forms_refusal`'s `whole`); an sm90's
+    launch interpreted on par with each group's product summed whole (check 1) against float64."""
+    rows, depth, width, groups = 384, 128, 256, 3
+    sizes = np.full((groups,), rows // groups, np.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(groups, depth, width)) / np.sqrt(depth), jnp.bfloat16))
+
+    def summed(x, w):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+            product, partials = gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
+                                          out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
+        assert partials.shape == (width // 64, rows), partials.shape
+        return product, partials.sum(axis=0)
+
+    def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):
+        acc = jnp.einsum("gtd,gdw->gtw", x.reshape(groups, -1, depth).astype(wide), w.astype(wide))
+        acc = acc.reshape(rows, width)
+        return acc.astype(out), jax.nn.silu(acc).sum(axis=-1)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(summed, *draw(0))
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launched), launched
+    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, "row partials of whole-tile groups", seeds=SEEDS,
+                    truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
 
 
 DECODE_CELLS = [("sm80", False, 256, 384), ("sm80", True, 2048, 1024), ("sm90", False, 2048, 1024),

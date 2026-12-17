@@ -1176,7 +1176,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         copy's extent along its axis (`mosaic.Family.copy_extent`); none a compile of this process found
         spilling (`report.refused`), so the derivation takes the next tile by its own rule."""
         from .templates.axes import held as held_axes
-        from .templates.gemm import mosaic_gpu, pricing, quantized, sides as hook_sides
+        from .templates.gemm import mosaic_gpu, pricing, quantized, row_tiles, sides as hook_sides
         named = next((bundle for group in self._groups(ba, target) for bundle in group
                       if bundle.name == config.family), None)
         family = None if named is None else pricing.turned(named, config)
@@ -1195,15 +1195,18 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         stored = _stored_dtypes(staged)
         outputs = quantized.outputs((config.share, columns), stored,
                                     quantized.forms_of(staged.arguments['hooks'].out_forms, stored))
+        # Groups of whole tiles store each tile's shares whole as a dense call does (`row_tiles.whole_tiles`).
+        whole = bool(ba.arguments.get('dense')) or (ba.arguments.get('scatter') is None and (
+            row_tiles.whole_tiles(ba.arguments['sizes'], config.block_m * config.cluster)))
         if not self._granular(ba, config, family, target) or config.staging_refusal(
                 outputs, family.specialized(config.share, columns),
-                first=None if self._stores_group_rows(staged, family) else 0,
+                first=None if self._stores_group_rows(staged, family) and not whole else 0,
                 extent=self._output_rows(staged, config, family)) is not None:
             return False
         if config.warpgroups > family.consumers and not _stages_for(family, outputs, config):
             return False
-        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
-                hooks.out_forms, config, dense=bool(ba.arguments.get('dense')))):
+        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(hooks.out_forms, config,
+                                                                                  whole=whole)):
             return False
         if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
                                    family):
