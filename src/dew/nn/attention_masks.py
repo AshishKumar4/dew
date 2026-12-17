@@ -299,31 +299,28 @@ def with_key_starts(mask: jax.Array | None, starts: jax.Array | None, key_length
                            key_value_seq_starts=starts)
 
 
-def _keys_whole_beside(query: jax.Array, *keys: jax.Array) -> tuple[jax.Array, ...]:
-    """Each of `keys` (`[..., length, heads, width]`) with no Explicit mesh axis splitting its sequence that
-    splits `query`'s, as their types place them: every query reads every key, and a product of operands split
-    over one axis on both its free dims would place its scores on that axis twice, which no sharding holds
-    (`max_attention_logits`' product of a call's queries and whole keys, where the attention itself exchanges
-    its sequence's shards, `sequence_parallel_attention`); each as it lies where the queries' sequence is
-    split over no Explicit axis."""
-    def spec_of(x: jax.Array) -> tuple:
-        spec = tuple(jax.typeof(x).sharding.spec)
-        return spec + (None,) * (x.ndim - len(spec))
+def whole_beside[T](query: jax.Array, operands: T) -> T:
+    """`operands` (a call's keys, mask, bias, ids or valid keys: any pytree) with no Explicit mesh axis that
+    splits `query`'s sequence splitting any of their dimensions, as their types place them
+    (`sharding.explicit_spec`): a product or comparison of its queries with whole keys (the QK-Clip probe's
+    visibility and logits, `max_attention_logits`) then holds that axis on its queries alone, where operands
+    split over it on both free dimensions would place the result on it twice, which no sharding holds. The
+    attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
+    where no Explicit axis splits the queries' sequence."""
+    from dew.nn.sharding import explicit_spec
 
-    sharding = jax.typeof(query).sharding
-    if sharding.mesh.empty:
-        return keys
-    splitting = set(mesh_axes(spec_of(query)[-3])) & set(sharding.mesh.explicit_axes)
+    placed = explicit_spec(query)
+    splitting = set() if placed is None else set(mesh_axes(placed.spec[-3])) & set(placed.mesh.explicit_axes)
 
-    def whole(x: jax.Array) -> jax.Array:
-        spec = spec_of(x)
-        held = mesh_axes(spec[-3])
-        if not splitting & set(held):
+    def whole(x):
+        held = explicit_spec(x) if isinstance(x, jax.Array) else None
+        if held is None or not any(splitting & set(mesh_axes(part)) for part in held.spec):
             return x
-        kept = tuple(name for name in held if name not in splitting)
-        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*spec[:-3], kept or None, *spec[-2:]))
+        kept = [tuple(axis for axis in mesh_axes(part) if axis not in splitting) or None
+                for part in held.spec]
+        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*kept))
 
-    return tuple(map(whole, keys)) if splitting else keys
+    return jax.tree.map(whole, operands) if splitting else operands
 
 
 def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = False,
@@ -341,7 +338,7 @@ def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = Fal
     it already.
     """
     heads = query.shape[-2]
-    (key,) = _keys_whole_beside(query, key)
+    key, mask, bias = whole_beside(query, (key, mask, bias))
     key = repeat_kv_heads(key, heads)
     scale = 1.0 / math.sqrt(query.shape[-1])
     wide = at_least_fp32(jnp.result_type(query.dtype, key.dtype))

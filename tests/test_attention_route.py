@@ -1153,3 +1153,37 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
             assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
         else:
             np.testing.assert_array_equal(each, other)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_decoders_qk_maxima_under_a_key_split_pairwise_mask_on_an_explicit_sequence_mesh():
+    """A causal decoder's QK maxima (`mutable=["qk"]`, the QK-Clip probe) under a public pairwise mask `[B, Q,
+    K]` placed on its keys over a sequence axis of two, its tokens on that axis too, every axis Explicit: the
+    probe forms its visibility and logits of operands whole beside its queries (`whole_beside`), so its
+    maxima are the same devices' Auto mesh's within fp32 roundings, where its logits on the queries' shards
+    met the mask on the keys' and the probe refused to trace."""
+    from jax.sharding import NamedSharding
+    from test_causal_transformer import VOCAB, tiny
+
+    from dew.mesh import MESH_AXES
+    from dew.training import MeshSpec
+
+    model = tiny(qk_norm=False)
+    ids = jnp.asarray(np.random.default_rng(17460).integers(0, VOCAB, (2, 8)), jnp.int32)
+    params = model.init(jax.random.key(0), ids)
+    # Causal, each query past the first barred from the first key.
+    pairwise = jnp.broadcast_to(jnp.tril(jnp.ones((8, 8), bool)).at[1:, 0].set(False), (2, 8, 8))
+
+    def maxima(spec: MeshSpec) -> list[np.ndarray]:
+        mesh = spec.build(jax.devices()[:2])
+        with jax.set_mesh(mesh):
+            tokens = jax.device_put(ids, NamedSharding(mesh, PartitionSpec(None, "sequence")))
+            mask = jax.device_put(pairwise, NamedSharding(mesh, PartitionSpec(None, None, "sequence")))
+            _, held = jax.jit(lambda p, t, m: model.apply(p, t, attention_pairwise_mask=m, mutable=["qk"]))(
+                params, tokens, mask)
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(held["qk"])]
+
+    explicit, auto = maxima(MeshSpec(sequence=2, explicit=MESH_AXES)), maxima(MeshSpec(sequence=2))
+    for each, other in zip(explicit, auto, strict=True):
+        assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
+
