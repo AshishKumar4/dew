@@ -34,7 +34,17 @@ from dew import _cache, _faults
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
-from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
+from dew.batch import (
+    TOKENS,
+    TRAINING_FLOPS,
+    Batch,
+    Variables,
+    at_path,
+    owned_dicts,
+    placed_at,
+    select,
+    unboxed,
+)
 from dew.checkpoints import Checkpoints, Resume
 from dew.checkpoints._step_records import (
     WINDOW_ACCUMULATION,
@@ -174,7 +184,7 @@ from dew.training.memory import (
     remat_stated,
     split_share,
 )
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepare_counts, uncounted
+from dew.training.model_flops import model_shapes, prepare_counts, uncounted
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import Planned, read_whole, splits
