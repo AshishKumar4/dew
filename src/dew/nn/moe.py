@@ -86,6 +86,7 @@ from .expert_routes import (
     _inverted,
     _permute,
     _routes,
+    _slot_sums,
     _sums_after,
     expert_order,
 )
@@ -1942,8 +1943,12 @@ def _exchange_combined[Parameters](
         within = jnp.where(rank < taken[:, None], by_row[jnp.minimum(first[:, None] + rank, held - 1)], held)
         computed, observed = project(_routes(rows, jnp.append(jnp.where(real, place, 0), 0), within),
                                      landed.groups, jnp.append(grouped, per_shard), read())
-        wide = computed.astype(at_least_fp32(computed.dtype, weight.dtype))
-        sums = weighted(wide, within, jnp.where(within < held, jnp.append(weight, 0)[within], 0))
+        # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
+        # and a slot past the groups of no row.
+        sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)),
+                          jnp.append(weight, jnp.zeros((), weight.dtype)),
+                          jnp.append(jnp.where(real, place, landing), landing),
+                          jnp.where(within < held, within, held + 1))
         return (sums.astype(output_dtype), received, sent), observed
 
     def returned_into(returned: jax.Array, part) -> jax.Array:

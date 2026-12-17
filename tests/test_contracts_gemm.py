@@ -1240,6 +1240,30 @@ def test_an_expert_routes_combine_holds_every_order(kernel, started):
                         taking=BOUND_ORDERS)
 
 
+def test_an_exchanges_slot_sums_hold_every_order():
+    """`expert_routes._slot_sums`, a combined exchange's pairs' sums (each landed row's slots weighed and
+    summed, `moe._exchange_combined`), bound with its reverse: each slot's cotangent and its weight's read at
+    its row, no scatter; a row of fewer slots than the table's width padded with the place past the slots,
+    and a slot of no row (the round's padding) taking none."""
+    from dew.nn import expert_routes
+
+    # Five slots over three rows of at most two: row 0 slots 3 and 0, row 1 slot 4, row 2 slot 1; slot 2 none.
+    table = jnp.asarray([[3, 0], [4, 5], [1, 5]], jnp.int32)
+    rows = jnp.asarray([0, 2, 3, 0, 1], jnp.int32)
+    operands, directions = normal_draw(17329, (5, 4), (5,)), normal_draw(17330, (5, 4), (5,))
+    (cotangent,) = normal_draw(17331, (3, 4))
+
+    def summed(projected, weights):
+        return expert_routes._slot_sums(projected, weights, rows, table)
+
+    def plain(projected, weights):
+        held = jnp.concatenate([projected, jnp.zeros((1, 4), projected.dtype)])
+        return jnp.einsum("rkd,rk->rd", held[table], jnp.append(weights, 0.0)[table])
+
+    assert_contract(summed, operands, directions, cotangent, "an exchange's slot sums", plain_fn=plain,
+                    taking=BOUND_ORDERS)
+
+
 COMBINED_FORMS = ("rows", "gathered", "named", "initial")
 """A combined grouped gemm's calls: its rows its own, or gathered from its tokens (`gather`, a token's row per
 route, as an expert dispatch's), its output named (`named`, kept for its reverse), its tokens' sums starting

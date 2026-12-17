@@ -545,8 +545,8 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
     each landed row's slots, `[shards * share, 2]`, and its slots' `shards * (share + 1)`) or the device's
     own slots, never a row of every shard for every token (`[shards * tokens]`, which at an EP of 64 over
     4,096 tokens a device made a 7,168 wide bf16 landing 3.5 GiB beside a 7 GiB fp32 sum, its reverse as tall
-    each round; row 17329's EP review). Shapes the routing never moves: a skewed routing takes more rounds of
-    the same arrays."""
+    each round; row 17329's EP review), and no scatter of float rows. Shapes the routing never moves: a skewed
+    routing takes more rounds of the same arrays."""
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
 
@@ -577,6 +577,10 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
             if each.element in ("bf16", "f32") and len(each.dims) > 1 and each.dims[-1] == width}
     bound = max(slots, shards * share * top_k, shards * (share + top_k - 1) + 1)
     assert rows and max(rows.values()) <= bound, sorted(rows.items(), key=lambda item: -item[1])[:4]
+    # No scatter of float rows: each landed row's slots' sums reverse at the slots' rows (`_slot_sums`).
+    scattered = [name for name, each in hlo_instructions(compiled).items()
+                 if each.op == "scatter" and each.element in ("bf16", "f32")]
+    assert not scattered, scattered
 
 
 def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
