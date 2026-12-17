@@ -491,6 +491,12 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
     loop = Loop(5, layers=(1, 3), step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3)))
     model = predictor("attention", num_layers=4, num_nextn_predict_layers=0, loop=loop)
     params = jax.jit(model.init)(jax.random.key(0), jnp.ones((2, 3), jnp.int32))
+    # Every weight drawn away from its init (the reads' gates zero there), so each evaluation's read of the
+    # walk moves what it computes.
+    leaves, tree = jax.tree.flatten(params)
+    params = jax.tree.unflatten(tree, [
+        leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
+        for leaf, key in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)), strict=True)])
 
     @jax.jit
     def drafted(prompts, token):
