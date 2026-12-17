@@ -1917,18 +1917,19 @@ pub fn sourced_rulesets() -> Vec<RulesetSpec> {
     all
 }
 
+type HeadPatternMap = BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>>;
+
 /// Window-head pattern registry mechanically derived from `registered_rulesets()`.
 #[derive(Debug, Clone)]
 pub struct HeadRegistry {
-    active: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>>,
-    dev: BTreeMap<&'static str, BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>>>,
+    active: HeadPatternMap,
+    dev: BTreeMap<&'static str, HeadPatternMap>,
 }
 
 impl HeadRegistry {
     pub fn from_registered() -> Self {
-        let mut active: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> = BTreeMap::new();
-        let mut dev: BTreeMap<&'static str, BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>>> =
-            BTreeMap::new();
+        let mut active: HeadPatternMap = BTreeMap::new();
+        let mut dev: BTreeMap<&'static str, HeadPatternMap> = BTreeMap::new();
         for set in registered_rulesets() {
             if !set.aid && !set.dev {
                 for (root, patterns) in set.head_patterns() {
