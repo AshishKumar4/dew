@@ -290,6 +290,13 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+    # A step configured with a token layout's bound, saved before the layout left `dew.batch` (row 17332).
+    bounded = StepIdentity("bound", "{}", exact=True, dependencies={
+        "bound": {"class": "dew.layout:SegmentBound", "fields": {"max_segments": 4}}})
+    laid = Plan("global", Manifest({"name": "test"}, (bounded,)), {"seed": 0}, {})
+    held = json.loads(json.dumps(laid.record()))
+    held["manifest"]["steps"][0]["dependencies"]["bound"]["class"] = "dew.batch:SegmentBound"
+    assert laid.check(held) == ()
 
     from dew.decision.head import DecisionHead
     from dew.registry import from_record, to_record
@@ -419,7 +426,7 @@ def test_block_shuffle_is_a_complete_bounded_physical_order_and_resumes():
     start = 0
     original_ends = np.cumsum(stored.physical)
     for end in blocks.ends:
-        selected = {int(np.searchsorted(original_ends, blocked.index(index), side="right"))
+        selected = {int(np.searchsorted(original_ends, blocked.placed(index), side="right"))
                     for index in range(start, int(end))}
         assert len(selected) <= 2
         start = int(end)
@@ -509,3 +516,42 @@ def test_a_window_shuffle_gives_grains_order_and_resumes_grains_saved_position()
         next(rest)
         rest.set_state(held[saved])
         assert given[saved] + list(rest) == list(theirs), saved
+
+
+def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_was_first_stored_by():
+    """A token layout an artifact stores (`Coordinates`, its `Forks` among its fields, as a packed export
+    writes its rows) is written under the module names stored artifacts hold, `dew.batch`'s, where it was
+    first written from, and an artifact written there reads back as the layout it holds
+    (`dew._records.MOVED_CLASSES`, row 17332: the export written before the layout moved to `dew.layout`
+    failed to read, and an export written after it fingerprinted otherwise, an exact resume's comparison
+    failing)."""
+    from dew.data.sources import codec
+    from dew.layout import Coordinates, Forks, coordinates
+
+    def spelled(encoded: bytes, now: bytes, earlier: bytes) -> bytes:
+        # The artifact naming `now` as `earlier`: its schema entry rewritten, its packed length with it.
+        held = codec.unpack_dict_of_byte_arrays(encoded)
+        return codec.pack_dict_of_byte_arrays({**held, "schema": held["schema"].replace(now, earlier)})
+
+    parents = [[0, 1, 1]]
+    forks = Forks(np.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    # Host arrays, as an export stores them.
+    laid = jax.tree.map(np.asarray, dataclasses.replace(
+        coordinates((1, 6), segments=np.asarray([[1, 1, 2, 2, 3, 3]])), forks=forks))
+    encoded = codec.encode(laid)
+    # The bytes an export written before the move holds: every type under its first module's name.
+    stored = spelled(encoded, b"dew.layout", b"dew.batch")
+    assert encoded == stored
+    restored = codec.decode(stored)
+    assert isinstance(restored, Coordinates) and isinstance(restored.forks, Forks)
+    np.testing.assert_array_equal(np.asarray(restored.segments), np.asarray(laid.segments))
+    np.testing.assert_array_equal(np.asarray(restored.forks.parents), np.asarray(parents))
+    # A class that moved before stored artifacts named it where it is now keeps that name, and its earlier
+    # one still reads.
+    from dew.interop.source_options import SourceOptions
+
+    options = codec.encode(SourceOptions())
+    assert b"dew.interop.source_options" in options and b"dew.config.trainer" not in options
+    earlier = codec.decode(spelled(options, b"dew.interop.source_options", b"dew.config.trainer"))
+    assert isinstance(earlier, SourceOptions)
+

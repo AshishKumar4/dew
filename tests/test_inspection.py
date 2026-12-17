@@ -129,7 +129,7 @@ def padding_invariant_summaries(tail, *, packed: bool = False, pipelined: bool =
     warm-up, whose loss is the indexer's alone."""
     from model_support import TINY_DECODER
 
-    from dew.batch import coordinates
+    from dew.layout import coordinates
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import IndexerTraining, LMObjective
     from dew.registry import models

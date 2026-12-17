@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
-from dew.batch import Coordinates, coordinates as build_coordinates, shifted_span
+from dew.layout import Coordinates, coordinates as build_coordinates, shifted_span
 from dew.nn.inspection import current_positions, watched_positions
 
 from ..inputs import AttentionMetadata, PredictionPhase

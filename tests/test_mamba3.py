@@ -205,6 +205,46 @@ def test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_th
     assert training and all(name.startswith("recurrence") for name in training), training
 
 
+def _query_key_commits(forms: str) -> int:
+    """The warpgroup MMA groups a bf16 layer's gradient (`chunk_mamba3`) on the template commits in its
+    query/key launch, lowered for an H100 under the run's `forms`."""
+    import dataclasses
+
+    import jax.experimental.mosaic.gpu as mgpu
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    sites = mamba3_sites
+    _, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, sites.STATE, sites.CHUNK)
+    numerics = dataclasses.replace(generation.numerics(), forms=forms)
+    with generation.run_precision(numerics), generation.chosen(gated_delta_rule="mosaic_gpu"):
+        lowered = lowered_for(trained, operands, "sm90")
+    (kernel,) = [call for call in kernel_calls(lowered)
+                 if call.kind == "mosaic_gpu" and call.name.startswith("recurrence_query_key")]
+    module, commits = mgpu.deserialized(kernel.ir), []
+
+    def counted(operation):
+        if operation.name == "llvm.inline_asm":
+            commits.append("wgmma.commit_group" in ir.StringAttr(operation.attributes["asm_string"]).value)
+        return ir.WalkResult.ADVANCE
+
+    with module.context:
+        module.operation.walk(counted)
+    return sum(commits)
+
+
+def test_a_bf16_layers_keys_gradient_sums_descending_under_the_accurate_forms_alone():
+    """A bf16 layer's gradient (`chunk_mamba3`) on the template on an H100: its keys' scores' gradient
+    summed from the chunk's last token (`issuer.Issuer.descended`, a warpgroup MMA group a 16-deep step) under
+    the run's accurate forms alone, its query/key launch committing more groups there than under its fast
+    forms, the default, which sum as mamba_ssm does, a group a product, though the call keeps fp32's parts
+    there (row 17319: both forms summed descending, alike)."""
+    assert _query_key_commits("accurate") > _query_key_commits("fast")
+
+
 def test_an_fp16_calls_reads_past_fp16s_range_stay_finite():
     """An fp16 call whose reads grow past fp16's largest value (a repeated token, values of 8 and unit keys,
     every write weighted one, a decay of exp(-0.001) a token: its last read about 120,000): its output

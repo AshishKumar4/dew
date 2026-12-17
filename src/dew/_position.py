@@ -80,9 +80,19 @@ class Global:
     count less its phase's start, less the order's own records, so a stream opened at its own start
     partway through a phase (a resume that starts its data again) keeps the run's count; 0 for one opened
     where its phase starts, as every stream opens but a restart's."""
+    shifts: tuple[int, ...] = ()
+    """The `origin` each phase of `completed` was opened past, a restart's, so a resume opens each where the
+    run read it; empty where every one opened where its phase starts."""
     stages: str | None = STAGES
     """The rule the run staged its phases by, this Dew's (`STAGES`); None in a position an earlier Dew wrote
     (`decode`)."""
+
+    @property
+    def shifted(self) -> dict[int, int]:
+        """The records a restart opened each phase's order's reader past, by phase: the completed phases'
+        (`shifts`) and its own (`origin`), none for a phase read from its start."""
+        held = [*enumerate(self.shifts), (len(self.completed), self.origin)]
+        return {index: shift for index, shift in held if shift}
 
 
 def encode(place: Global) -> bytes:
@@ -147,7 +157,8 @@ def decode(position: bytes) -> Global | None:
     return Global(records=int(envelope["records"]), order=str(envelope["order"]),
                   completed=completed, plan=None if plan is None else record(plan, "data plan"),
                   tokens=tuple(int(end) for end in envelope["tokens"]),
-                  origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages))
+                  origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages),
+                  shifts=tuple(int(shift) for shift in envelope.get("shifts", ())))
 
 
 def read(position: bytes) -> Global:
@@ -189,11 +200,14 @@ count reads it back."""
 @dataclasses.dataclass(frozen=True)
 class Ramped:
     """A batch ramp's place over an elastic read (`RAMPED`): its read restored at `source`, and its next
-    read's first `skip` records skipped, it has handed over `records`."""
+    read's first `skip` records skipped, it has handed over `records`; the read's first record the run's
+    `origin`th, where a restart opened it at its start partway through the run (its steps the ramp's from
+    there, `dew.data.ramp.RampedStream`), 0 for one read from the run's start."""
 
     source: bytes
     skip: int
     records: int
+    origin: int = 0
 
 
 type Cursor = Global | Ramped
@@ -226,7 +240,8 @@ def global_of(place: bytes | Cursor) -> Global:
 def encode_ramped(place: Ramped) -> bytes:
     """`place` as the bytes a checkpoint stores for it."""
     return json.dumps({RAMPED: {"source": json.loads(place.source), "skip": place.skip,
-                                "records": place.records}}).encode()
+                                "records": place.records,
+                                **({"origin": place.origin} if place.origin else {})}}).encode()
 
 
 def ramped(position: bytes) -> Ramped | None:
@@ -235,7 +250,8 @@ def ramped(position: bytes) -> Ramped | None:
     if held is None:
         return None
     return Ramped(json.dumps(record(held["source"], "ramped read's position")).encode(),
-                  integer(held["skip"], "records skipped"), integer(held["records"], "records handed over"))
+                  integer(held["skip"], "records skipped"), integer(held["records"], "records handed over"),
+                  integer(held.get("origin", 0), "the run's record the read's first is"))
 
 
 STEP_PHASES = "dew_step_phases"

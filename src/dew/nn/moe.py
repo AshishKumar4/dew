@@ -103,6 +103,7 @@ from .sharding import (
     gathered_whole,
     mapped_part,
     on_shards,
+    placed_for_map,
     resharded_as,
 )
 
@@ -1712,7 +1713,7 @@ def _dispatched[Parameters](
     # binary reducer, and JAX wraps this one's add in a sharding constraint).
     if mesh.shape.get(STAGE_AXIS, 1) > 1 and STAGE_AXIS not in mesh.manual_axes:
         manual.add(STAGE_AXIS)
-    # Where every axis the map holds is Explicit, JAX's map takes an operand only as its type places it.
+    # Where every axis the map holds is Explicit, a parameter's spec is its type's (`_parameter_specs`).
     explicit = manual <= set(mesh.explicit_axes)
     stored, experts = _parameter_specs(parameters, parameter_axes, manual, explicit=explicit)
     held = jax.tree.unflatten(jax.tree.structure(parameters), stored)
@@ -1753,13 +1754,11 @@ def _dispatched[Parameters](
     weighted, counts = None if input_weights is None else routing, None if counted is None else P()
     # The initial term lies as the tokens do, each device's own rows' (`_sorted_locally`'s combine).
     started = None if initial is None else tokens
-    if explicit:
-        # The rows resharded to their specs where their types place them otherwise (`sharding.resharded_as`,
-        # as `manual_map` places its own); the parameters' specs are their types' already.
-        x, indices, input_weights, counted, initial = (
-            resharded_as(spec, operand) for spec, operand in zip(
-                (tokens, routing, weighted, counts, started), (x, indices, input_weights, counted, initial),
-                strict=True))
+    # Every operand placed as the map takes it where an axis it holds is Explicit (`sharding.placed_for_map`,
+    # as `manual_map` places its own): the rows, the initial term and, on a mixed mesh, the parameters.
+    x, indices, parameters, input_weights, initial, counted = placed_for_map(
+        (tokens, routing, held, weighted, started, counts),
+        (x, indices, parameters, input_weights, initial, counted), manual)
     # The kernels carry no manual-axis type, so this map does not check them;
     # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
