@@ -224,6 +224,39 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
                     seeds=SEEDS[label], truth_fn=full(float64(model)))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("budget", [4, 64])
+def test_a_qsa_verify_of_four_tokens_reads_alike_with_its_rows_on_an_explicit_axis(budget):
+    """A QSA decoder over 32 slots, windows of two, its budget four (a verify of four tokens past its budget,
+    each query reading its kept keys, `_gathered`) or 64 (every window seen, the call's own documents read
+    densely), its two rows placed on an Explicit fsdp axis of two: a prompt of 9 then a speculative verify of
+    four tokens, its logits those of the same rows on one device within fp32 roundings."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_within_roundings
+    from test_causal_transformer import VOCAB
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.training import MeshSpec
+
+    fields = {**QSA_FIELDS, "indexer_budget": budget}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32)
+    ids = jnp.asarray(np.random.default_rng(17563).integers(0, VOCAB, (2, 13)), jnp.int32)
+    params = model.init(jax.random.key(0), ids[:, :1])
+
+    def verified(params, ids):
+        held = {"cache": allocated_cache(model, params, ids.shape[0])}
+        _, held = model.apply({**params, **held}, ids[:, :9], decode=True, mutable=["cache"])
+        out, _ = model.apply({**params, **held}, ids[:, 9:], decode=True, mutable=["cache"])
+        return out
+
+    alone = jax.jit(verified)(params, ids)
+    mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
+        placed = jax.jit(verified)(params, jax.device_put(ids, rows))
+    assert_within_roundings(np.asarray(placed), np.asarray(alone), roundings=16, dtype=jnp.float32)
+
+
 SERVED = {
     "served qsa": ((Served(7), Served(5), Served(9)), {"slots": 4, "capacity": 64}, {}),
     "served qsa, paged": ((Served(7), Served(5), Served(9)),
