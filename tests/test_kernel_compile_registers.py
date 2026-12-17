@@ -722,9 +722,10 @@ def test_a_kernel_body_holding_a_linear_map_keeps_a_program_every_process_states
 
 
 def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_apart():
-    """Two kernels' bodies each holding a linear map (`generation.linear_map`) whose function differs from
-    the other's in a keyword default alone (`lambda residuals, x, *, scale=gain: x * scale` at two gains):
-    each a program every process states, and the two keyed apart, as they compute apart."""
+    """Two kernels' bodies each holding a linear map (`generation.linear_map`) whose functions differ from
+    the other's in a keyword default alone (`lambda residuals, x, *, scale=gain: x * scale` and its pullback
+    alike, at two gains, neither closing over it): each a program every process states, and the two keyed
+    apart, as they compute apart."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs
@@ -734,7 +735,8 @@ def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_a
     def keyed(gain: float) -> tuple[str, bool]:
         def body(x_ref, o_ref):
             o_ref[...] = generation.linear_map(lambda residuals, x, *, scale=gain: x * scale,
-                                               lambda residuals, cotangent: cotangent * gain, (), x_ref[...])
+                                               lambda residuals, cotangent, *, scale=gain: cotangent * scale,
+                                               (), x_ref[...])
 
         kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
         closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
