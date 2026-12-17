@@ -330,9 +330,8 @@ class _PerShare(Forwarding, Iterator[Batch]):
                 "the saved position is an elastic read's, and this read is per share; resume it with "
                 ".elastic() on the chain")
         decoded = read()
-        written = record(decoded.get(_position.PLAN), "saved data plan")
+        written, saved = _position.share_parts(decoded)
         self._plan.check(written, resume=self._resume)
-        saved = record(decoded.get("iterator"), "saved Grain iterator")
         rules = record(written.get("rules", {}), "saved data plan rules")
         made = self._open()
         # The rules its read takes as it is made, compared before the read restores anything; refused, the

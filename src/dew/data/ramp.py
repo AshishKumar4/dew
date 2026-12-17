@@ -237,9 +237,11 @@ class RampedStream(Forwarding, Cursored):
         elastic = _position.ramped(state)
         counted = None if elastic is not None else _position.decode(state)
         reads = "an elastic read" if self._elastic else "a global order"
-        if elastic is None and counted is None and _position.replicated(state) is None:
+        if elastic is None and counted is None and _position.elastic_read(state) is None:
             # No position a Dew read writes (a stream's own offset into its shard, or damaged bytes): no
-            # plan's change, which a relaxed resume would start the data again past, but a hard error.
+            # plan's change, which a relaxed resume would start the data again past, but a hard error. Each
+            # kind is read whole, an elastic read's plan and iterator, a ramp's own read's among them
+            # (`_position.ramped`, `elastic_read`), so a damaged one is refused, not taken for another's.
             raise ValueError(f"the saved data position is no Dew read's (a stream's own offset into its "
                              f"shard, or damaged bytes), which this batch ramp over {reads} cannot resume "
                              "from; resume the run that wrote it with the dataset that wrote it")
