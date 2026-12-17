@@ -67,6 +67,7 @@ from dew.sampling.strategies import DecoderState, Speculative, block_step, row_s
 from dew.sampling.text import (
     adapter_field,
     decode_ops,
+    drafting_depths,
     empty_cache,
     prediction_depths,
     prefill_state,
@@ -161,12 +162,6 @@ def _base_rows(model: nn.Module, rows: int) -> jax.Array | None:
 def _rows_of(model: nn.Module, admission: Admission) -> jax.Array | None:
     """The admitted rows' adapters for an adapter set's model, None for a model of no set."""
     return admission.adapters if adapter_names(model) else None
-
-
-def drafting_depths(model: nn.Module, plan: Speculative | None) -> int | None:
-    """The prediction depths a server's decode keeps state for: the model's (`prediction_depths`) where
-    its rows draw speculative blocks (`plan`), else none."""
-    return None if plan is None else prediction_depths(model)
 
 
 _Signature = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]

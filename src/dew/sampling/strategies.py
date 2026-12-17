@@ -101,6 +101,7 @@ Advance = Callable[[DecoderState, jax.Array, jax.Array], DecoderState]
 Commit = Callable[[DecoderState, DecoderState, jax.Array], DecoderState]
 Reindex = Callable[[DecoderState, jax.Array], DecoderState]
 Regrouped = Callable[[DecoderState, jax.Array, jax.Array, jax.Array], DecoderState]
+Shallow = Callable[[DecoderState, jax.Array, jax.Array, int], tuple[DecoderState, jax.Array]]
 
 
 class Verify(Protocol):
@@ -155,6 +156,10 @@ class DecodeOps:
     each row keeps its first `kept` `[rows]` tokens: its caches as they were after them, its coordinates
     moved by them (`dew.nn.kv_cache.committed`); `logits`, `hidden` and the drafting states the
     caller's to set.
+    `shallow(state, token, active, passes)` is `advance` through a looped model's first `passes` passes
+    of its loop, then the layers after it, and its logits `[rows, V]`: a speculative draft of the loop's
+    own (`Speculative.draft_passes`), which reads and writes the caches of those passes and the layers
+    outside the loop alone; None where the model loops none of its layers.
     """
 
     advance: Advance
@@ -170,6 +175,7 @@ class DecodeOps:
     capacity: int | None = None
     regrouped: Regrouped | None = None
     commit: Commit | None = None
+    shallow: Shallow | None = None
 
 
 def regrouped_advance(ops: DecodeOps, state: DecoderState, rows: jax.Array, token: jax.Array,
@@ -762,20 +768,38 @@ class Speculative(_Speculating):
     the same shapes, but cannot be accepted. Calling the strategy on a model
     that has neither prediction depths nor a block drafter raises
     `ValueError`.
+
+    `draft_passes` drafts with a looped model itself (LoopSpec, arXiv
+    2609.17184, without its pipeline): each candidate drawn from the model
+    run through its loop's first `draft_passes` passes and the layers after
+    it (`DecodeOps.shallow`), the distribution an exit after those passes
+    reads. A pass computes as it does in the full model, so the draft's
+    cached keys of those passes are those the verify writes; the verify runs
+    from the state before the draft, whose own state it discards. None drafts
+    with the prediction depths or the block drafter.
     """
 
     block: int = struct.field(pytree_node=False, default=4)
     confidence: float = struct.field(pytree_node=False, default=0.0)
+    draft_passes: int | None = struct.field(pytree_node=False, default=None)
 
     def __post_init__(self) -> None:
         if type(self.block) is not int or self.block < 2:
             raise ValueError("a speculative block proposes at least two candidates")
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence is a probability")
+        if self.draft_passes is not None and (type(self.draft_passes) is not int or self.draft_passes < 1):
+            raise ValueError("draft_passes counts the loop's passes a draft runs, one at least")
 
     def refused(self, ops: DecodeOps) -> None:
-        """Refuse a model with no draft or no verify (`refuse_undrafted`)."""
-        refuse_undrafted(ops)
+        """Refuse a model with no draft or no verify (`refuse_undrafted`), or a draft of a loop's first
+        passes (`draft_passes`) of a model that loops none of its layers."""
+        if self.draft_passes is None:
+            refuse_undrafted(ops)
+        elif ops.verify is None or ops.shallow is None:
+            raise ValueError("a draft of the loop's first passes (draft_passes) drafts with a model that "
+                             "loops its layers, and this model loops none: draft with its prediction depths "
+                             "or block drafter (draft_passes=None)")
 
     @property
     def emits(self) -> int:
@@ -882,7 +906,14 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         return token
 
     drafting = state
-    if ops.draft is not None:
+    if plan.draft_passes is not None:
+        # The loop's own first passes draft (`Speculative.draft_passes`): each candidate after the one
+        # before, from a state the verify, which runs from the state before the draft, never reads.
+        assert ops.shallow is not None, "a draft of the loop's first passes runs the model through them"
+        for depth in range(1, block_size):
+            drafting, logits = ops.shallow(drafting, candidates[depth - 1], reached(depth), plan.draft_passes)
+            drawn_at(depth, logits)
+    elif ops.draft is not None:
         def choose(index: int, logits: jax.Array) -> jax.Array:
             depth = index + 1
             if depth >= block_size:
@@ -1139,7 +1170,7 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     token alone, which it keeps, and draws the one after it as the walk does, so the verify's rebuild is
     the block's one (ledger 3703: two rebuilds a block, each a whole prefill, compiled 27 s of DSpark's
     program): the row walks a token a block until its candidates are past it."""
-    refuse_undrafted(ops)
+    plan.refused(ops)
     verify, block_size = ops.verify, plan.block
     assert verify is not None
     slots = jnp.arange(block_size + 1)[None, :]
