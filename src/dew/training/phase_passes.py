@@ -269,11 +269,15 @@ class PhasePasses[L, E]:
         (`prepare_counts`); None for any other run."""
         return None if self.sampled is None else self.sampled.cap
 
-    def counted(self) -> list[Objective[L, E]] | None:
+    def counted(self) -> list[Objective[L, E] | None] | None:
         """The run's objective at each count from 1 to its cap where it draws one per microbatch, whose work
-        a batch counts at each (`prepare_counts`'s `counts`); None for any other run."""
-        return None if self.sampled is None else [self.objective_for(count)
-                                                  for count in range(1, self.sampled.cap + 1)]
+        a batch counts at each (`prepare_counts`'s `counts`), None at a count its law never draws (a discrete
+        law's outside its choices: row 17414), whose work no microbatch reads; None for any other run."""
+        if self.sampled is None:
+            return None
+        every = range(1, self.sampled.cap + 1)
+        drawn = set(self.sampled.choices if self.sampled.law == "discrete" else every)
+        return [self.objective_for(count) if count in drawn else None for count in every]
 
     def begins(self, programs: Collection[Hashable]) -> bool:
         """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
@@ -503,6 +507,8 @@ class SampledPasses:
         if self.law == "discrete":
             chances = np.zeros(self.cap)
             chances[np.asarray(self.choices) - 1] = self.weights
+            # Over the largest weight first, so finite weights however large sum finite (row 17413).
+            chances /= chances.max()
             cumulative = np.cumsum(chances / chances.sum())
             # From the last count drawn on, 1 but for the sum's rounding, which no uniform draw may pass to a
             # count of no weight.

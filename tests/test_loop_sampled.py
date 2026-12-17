@@ -174,6 +174,49 @@ def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisso
             SampledPasses(**{**dataclasses.asdict(DISCRETE), **stated})
 
 
+def test_a_discrete_law_of_large_finite_weights_draws_each_choice_at_its_share():
+    """A discrete law whose weights are finite but sum past float64's largest draws each choice at its share,
+    their sum taken over the largest (row 17413: the sum overflowed, every chance 0, and the law drew its last
+    choice alone); a run counts a step's work at the counts its law draws alone, none at a count outside
+    its choices (row 17414)."""
+    from dew.training import Trainer
+
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1e308, 1e308))
+    assert law.cumulative().tolist() == [0.5, 0.5, 1.0]
+    trainer = Trainer(LMObjective(looped(steps=CAP), 16), optax.sgd(0.1), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(sampled_passes=law))
+    counted = trainer.phase_passes.counted()
+    assert counted is not None and [each is not None for each in counted] == [True, False, True]
+
+
+def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
+    """A looped decoder's run at its fixed count of passes resumed drawing its count per microbatch by a
+    discrete law, and one drawing it resumed at its fixed count: each is another computation, which a resume
+    refuses, where a run resumed as it ran resumes (row 17412: the fixed run's record named no law, and a
+    resume drawing one differed on no key both records held)."""
+    import itertools
+
+    from dew.data.dataset import Loader, replayed
+    from dew.training import Checkpoints, Trainer
+
+    batch = token_batch()
+    data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
+                  records=None)
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
+    model, optimizer = looped(steps=CAP), optax.sgd(0.1)
+
+    def trainer(name: str, sampled: SampledPasses | None) -> Trainer:
+        return Trainer(LMObjective(model, 16), optimizer, key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path / name)),
+                       advanced=TrainerAdvanced(sampled_passes=sampled))
+
+    for name, written, resumed in (("fixed", None, law), ("drawn", law, None)):
+        trainer(name, written).fit(data, steps=1, checkpoint_every=1, log_every=100)
+        with pytest.raises(ValueError):
+            trainer(name, resumed).fit(data, steps=2, resume="require", log_every=100)
+    assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
+
+
 def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built():
     """A run drawing its pass count per microbatch whose stated layout keeps its variables on the host (a
     host-master run, which no plan of the devices steps) is refused as the trainer is built (rows 8271,
