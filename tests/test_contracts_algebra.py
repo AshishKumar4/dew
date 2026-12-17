@@ -293,7 +293,8 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
 
 
 CALLED = ("traced", "differentiated forward", "differentiated reverse", "by name",
-          "by name past a default", "differentiated by name past a default")
+          "by name past a default", "differentiated by name past a default",
+          "differentiated past its defaults")
 
 
 @pytest.mark.parametrize("called", CALLED)
@@ -303,7 +304,8 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
     a server's weights) as settled within its launch, which reads it ahead of its wait, and the operand it
     states nothing of as not: called plainly, differentiated forward (`jax.jvp`: the rule's tangent) or in
     reverse (`jax.vjp`), and a declared reverse's (`declared_derivative`) called with its operands by name,
-    or with a keyword past a default it omits, plainly and in reverse; its span held by that pattern, a step
+    with a keyword past a default it omits, plainly and in reverse, or in reverse by place with its defaults
+    omitted; its span held by that pattern, a step
     stating the other operand settled tracing it again."""
     from dew.nn import derivative_kinds
     from dew.nn.derivatives import Realization, Statement, bind, declared_derivative
@@ -344,7 +346,8 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
              "by name": lambda x, w: named(x=x, w=w),
              "by name past a default": lambda x, w: defaulted(x, w=w, bias=bias),
              "differentiated by name past a default": lambda x, w: jax.vjp(
-                 lambda x, w: defaulted(x, w=w, bias=bias), x, w)[1](x)}
+                 lambda x, w: defaulted(x, w=w, bias=bias), x, w)[1](x),
+             "differentiated past its defaults": lambda x, w: jax.vjp(defaulted, x, w)[1](x)}
     # Each case's own program (its operands' length), none taking another's held spans.
     length = 4 + CALLED.index(called)
     operands = (jnp.ones(length, jnp.float32), jnp.full(length, 2.0, jnp.float32))

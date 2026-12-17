@@ -975,14 +975,22 @@ class _Provenanced:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        if kwargs:
-            # Every argument at its place, a default the call omits before one it names among them, as JAX
-            # binds a custom rule's call (`resolve_kwargs`), so each of its entries takes them by place.
-            bound = inspect.signature(self.primal).bind(*args, **kwargs)
+        signature = inspect.signature(self.primal)
+        if kwargs or not _complete(signature, len(args)):
+            # Every argument at its place, each default the call omits too, as JAX binds a custom rule's call
+            # (`resolve_kwargs`): each of its entries takes them by place, its forward and its reverse alike.
+            bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             args, kwargs = bound.args, bound.kwargs
         marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
         return self.rule(marks, *args, **kwargs)
+
+
+def _complete(signature: inspect.Signature, given: int) -> bool:
+    """Whether `given` arguments by place are every one `signature` takes, none a default fills."""
+    kinds = [parameter.kind for parameter in signature.parameters.values()]
+    placed = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return inspect.Parameter.VAR_POSITIONAL not in kinds and given == sum(kind in placed for kind in kinds)
 
 
 def _marked(fixed: tuple[int, ...]) -> tuple[int, ...]:
