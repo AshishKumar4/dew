@@ -531,7 +531,8 @@ def test_products_issue_in_place_into_a_carried_accumulator():
         program = jax.make_jaxpr(launch)(spec, spec)
     events = list(equations(program.jaxpr))
     _, use, after = [i for i, eq in enumerate(events) if eq.primitive in (gpu.wgmma_ref_p, gpu.wgmma_p)]
-    rewrite = next(i for i in range(use + 1, after) if events[i].primitive is state.swap_p)
+    # The slot's rewrite: a plain store, or the ordered one a staging block's barriers bracket.
+    rewrite = next(i for i in range(use + 1, after) if events[i].primitive in (state.swap_p, gpu.store_p))
     assert any(eq.primitive is gpu.wgmma_wait_p and eq.params["n"] == 0 for eq in events[use + 1:rewrite])
 
 
