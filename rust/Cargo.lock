@@ -262,6 +262,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "rime-facts",
+ "rime-fs",
  "thiserror",
 ]
 

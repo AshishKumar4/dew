@@ -1135,22 +1135,38 @@ fn algebra_store_verify_verdict_bytes(py: Python<'_>, name: &str, raw: &[u8]) ->
     verify_verdict_payload_json(py, payload)
 }
 
+fn read_verdict_file_confined(path: &Path, key: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let ends_with_sep = matches!(raw.last(), Some(b'/'))
+        || (cfg!(windows) && matches!(raw.last(), Some(b'\\')));
+    if !ends_with_sep
+        && let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && parent.file_name() == Some(std::ffi::OsStr::new(rime_algebra::milp::VERDICTS_SUBDIR))
+    {
+        let root = match parent.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let rel = Path::new(rime_algebra::milp::VERDICTS_SUBDIR).join(file_name);
+        return store::read_bounded_framed_under(root, &rel, key, store::MAX_VERDICT_BYTES);
+    }
+    store::read_bounded_framed_file(path, key, store::MAX_VERDICT_BYTES)
+}
+
 #[pyfunction]
 fn algebra_store_verify_verdict_file(py: Python<'_>, name: &str, path: &str) -> bool {
     let (key, is_binary) = verdict_entry_key(name);
     let path_buf = PathBuf::from(path);
     if is_binary {
         return py.allow_threads(move || {
-            store::read_bounded_framed_file(&path_buf, &key, store::MAX_VERDICT_BYTES)
+            read_verdict_file_confined(&path_buf, &key)
                 .ok()
                 .is_some_and(|payload| {
                     rime_algebra::milp::decode_verdict_payload_any_width(&payload).is_some()
                 })
         });
     }
-    let Ok(payload) = py.allow_threads(move || {
-        store::read_bounded_framed_file(&path_buf, &key, store::MAX_VERDICT_BYTES)
-    }) else {
+    let Ok(payload) = py.allow_threads(move || read_verdict_file_confined(&path_buf, &key)) else {
         return false;
     };
     verify_verdict_payload_json(py, &payload)

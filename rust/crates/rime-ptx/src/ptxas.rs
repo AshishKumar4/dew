@@ -8,14 +8,12 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rime_facts::{AssemblerFingerprint, FactsError, TargetSm};
+use rime_fs::PrivateTempDir;
 
 use crate::PtxError;
 use crate::cubin::{CubinInfo, inspect_cubin};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Structured performance note reported by `ptxas` (for example `C7512`, `C7507`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,23 +79,13 @@ pub fn assemble_ptx(
 
     let assembler = fingerprint_ptxas(ptxas_path, &flags)?;
 
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let work_dir = scratch_dir.join(format!("dew-ptxas-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&work_dir).map_err(|source| PtxError::Io {
-        path: work_dir.display().to_string(),
-        source,
+    let work_dir = PrivateTempDir::new_in(scratch_dir, "dew-ptxas").map_err(|err| PtxError::Io {
+        path: scratch_dir.display().to_string(),
+        source: std::io::Error::other(err.to_string()),
     })?;
 
-    struct Cleanup<'a>(&'a Path);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.0);
-        }
-    }
-    let _cleanup = Cleanup(&work_dir);
-
-    let ptx_path = work_dir.join("kernel.ptx");
-    let cubin_path = work_dir.join("kernel.cubin");
+    let ptx_path = work_dir.path().join("kernel.ptx");
+    let cubin_path = work_dir.path().join("kernel.cubin");
     std::fs::write(&ptx_path, ptx.as_bytes()).map_err(|source| PtxError::Io {
         path: ptx_path.display().to_string(),
         source,

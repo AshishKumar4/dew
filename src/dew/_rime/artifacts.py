@@ -207,8 +207,16 @@ class GemmLaunchPlan:
     ) -> GemmLaunchPlan:
         m, k = a_shape
         k_b, n = b_shape
+        if m < 0 or k < 0 or k_b < 0 or n < 0:
+            raise ValueError(f"gemm_bf16_leaf expects non-negative dimensions: {a_shape} vs {b_shape}")
         if k != k_b:
             raise ValueError(f"gemm_bf16_leaf contracting dimension mismatch: {a_shape} vs {b_shape}")
+        grid_x = math.ceil(n / GEMM_LEAF_TILE)
+        grid_y = math.ceil(m / GEMM_LEAF_TILE)
+        if grid_x > 0xFFFF_FFFF or grid_y > 0xFFFF_FFFF:
+            raise ValueError(
+                f"gemm_bf16_leaf grid ({grid_x}, {grid_y}, 1) exceeds CUDA 32-bit launch dimension limit"
+            )
         a_view = TensorView(
             shape=(m, k),
             dtype=dtype,
@@ -244,7 +252,7 @@ class GemmLaunchPlan:
             input_layouts=tuple(view.jax_ffi_layout() for view in operand_views),
             output_layout=c_view.jax_ffi_layout(),
             input_output_aliases={2: 0} if accumulate_inplace else None,
-            grid=(math.ceil(n / GEMM_LEAF_TILE), math.ceil(m / GEMM_LEAF_TILE), 1),
+            grid=(grid_x, grid_y, 1),
             block=(GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1),
             cluster=(0, 0, 0),
             smem_bytes=GEMM_LEAF_SMEM_BYTES,
@@ -300,11 +308,13 @@ def _installed_dist_version(dist_name: str) -> str | None:
 def resolve_cuda_tools(
     preferred_package: str | None = None,
     *,
+    include_nvdisasm: bool = False,
     nvdisasm_resolver: Callable[[], Path | None] = _default_nvdisasm,
 ) -> tuple[Path, Path | None]:
     """Resolves the pinned `ptxas` executable from the declared installed CUDA wheel distribution
-    (`nvidia.cu13` under `dewml[cuda13]` or `nvidia.cuda_nvcc` under `dewml[cuda12]`) and discovers
-    `nvdisasm` independently via Dew's shared JAX-free `dew._devices.nvdisasm()` helper.
+    (`nvidia.cu13` under `dewml[cuda13]` or `nvidia.cuda_nvcc` under `dewml[cuda12]`).
+    Only probes `nvdisasm` via Dew's shared JAX-free `dew._devices.nvdisasm()` helper when
+    `include_nvdisasm=True` so plain compilation never fails on a broken optional disassembler.
     Never hardcodes host paths and never switches assemblers by parsing errors.
     Compiler-free consumers loading precompiled bundles never call this function."""
     packages = (
@@ -321,7 +331,7 @@ def resolve_cuda_tools(
             ptxas = bin_dir / "ptxas"
             if ptxas.is_file():
                 resolved_ptxas = ptxas.resolve()
-                return resolved_ptxas, nvdisasm_resolver()
+                return resolved_ptxas, nvdisasm_resolver() if include_nvdisasm else None
     raise FileNotFoundError(
         "no pinned CUDA assembler distribution found (`nvidia.cu13` or `nvidia.cuda_nvcc`): "
         "install `dewml[cuda13]` or `dewml[cuda12]` for PTX assembly"
@@ -332,9 +342,13 @@ def resolve_cuda_toolchain(
     ptxas_path: str | None = None,
     *,
     require_compiler: bool = True,
+    need_nvdisasm: bool = False,
     nvdisasm_resolver: Callable[[], Path | None] = _default_nvdisasm,
 ) -> CudaToolchain:
     """Resolves ONE unified CUDA toolchain description (`identity`, `ptxas`, `nvdisasm`).
+
+    `nvdisasm` is probed only when `need_nvdisasm=True` (SASS audit requests) so plain keying and
+    compilation remain usable when an installed disassembler cannot report a release.
 
     Resolution order (shared identically by keying and assembly):
     1. Explicit `ptxas_path` argument OR `DEW_PTXAS` environment variable -> keys by streaming
@@ -363,11 +377,13 @@ def resolve_cuda_toolchain(
             raise ValueError(
                 f"DEW_RIME_TOOLCHAIN={declared!r} does not match explicit ptxas identity {identity!r}"
             )
-        nvdisasm = nvdisasm_resolver()
-        if nvdisasm is None:
-            sibling = explicit_path.with_name("nvdisasm")
-            if sibling.is_file():
-                nvdisasm = sibling.resolve()
+        nvdisasm: Path | None = None
+        if need_nvdisasm:
+            nvdisasm = nvdisasm_resolver()
+            if nvdisasm is None:
+                sibling = explicit_path.with_name("nvdisasm")
+                if sibling.is_file():
+                    nvdisasm = sibling.resolve()
         return CudaToolchain(identity=identity, ptxas=resolved, nvdisasm=nvdisasm)
 
     if declared is not None and not require_compiler:
@@ -386,12 +402,16 @@ def resolve_cuda_toolchain(
             if not require_compiler:
                 return CudaToolchain(identity=identity, ptxas=None, nvdisasm=None)
             ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools(
-                preferred_package=import_pkg, nvdisasm_resolver=nvdisasm_resolver
+                preferred_package=import_pkg,
+                include_nvdisasm=need_nvdisasm,
+                nvdisasm_resolver=nvdisasm_resolver,
             )
             return CudaToolchain(identity=identity, ptxas=ptxas, nvdisasm=nvdisasm)
 
     if require_compiler:
-        ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools(nvdisasm_resolver=nvdisasm_resolver)
+        ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools(
+            include_nvdisasm=need_nvdisasm, nvdisasm_resolver=nvdisasm_resolver
+        )
         identity = f"explicit_ptxas:{blake3_file(str(ptxas))}"
         if declared is not None and declared != identity:
             raise ValueError(
@@ -415,15 +435,19 @@ def _scratch_dir(explicit: str | Path | None = None) -> Path:
 
 
 def sync_persistent_cache_dir() -> str | None:
-    """Syncs Rust `ImageRegistry`'s content-addressed persistent image store with JAX's configured
+    """Syncs Rust `ImageRegistry`'s root-anchored persistent image store with JAX's configured
     persistent compilation cache (`jax_compilation_cache_dir` / `JAX_COMPILATION_CACHE_DIR`), so
-    ordinary-`jit` cache hits reload verified kernel images automatically with zero paths in HLO."""
+    ordinary-`jit` cache hits reload verified kernel images automatically with zero paths in HLO
+    while pinning the configured cache root before opening `rime_images/` handle-relative."""
     import jax
 
     base = jax.config.jax_compilation_cache_dir or os.environ.get("JAX_COMPILATION_CACHE_DIR") or None
     target = str(Path(base) / "rime_images") if base else None
     if target != persistent_cache_dir():
-        set_persistent_cache_dir(target)
+        if base:
+            set_persistent_cache_dir(base, "rime_images")
+        else:
+            set_persistent_cache_dir(None, None)
     return target
 
 
@@ -520,7 +544,10 @@ def compile_gemm_bf16_leaf(
     `CudaToolchain` identity."""
     sync_persistent_cache_dir()
     toolchain = resolve_cuda_toolchain(
-        ptxas_path=ptxas_path, require_compiler=True, nvdisasm_resolver=nvdisasm_resolver
+        ptxas_path=ptxas_path,
+        require_compiler=True,
+        need_nvdisasm=with_sass,
+        nvdisasm_resolver=nvdisasm_resolver,
     )
     assert toolchain.ptxas is not None
     resolved_ptxas = toolchain.ptxas

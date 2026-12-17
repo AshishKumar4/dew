@@ -1,15 +1,23 @@
-//! Handle-relative no-follow, size-bounded filesystem I/O and atomic temp-file publication.
+//! Root-anchored, handle-relative no-follow, size-bounded filesystem I/O, atomic temp-file
+//! publication, and exclusively-created private temporary directories.
 //!
 //! Single audited OS boundary shared by `rime-algebra::store` (`RIMEDER1` derivation records and
-//! `RIMEMLP1`/JSON verdicts) and `rime-ffi::registry` (`.rimekb`/`.rimeref` persistent image cache)
-//! so every store enforces the same parent/entry no-follow contract, exclusive same-directory
-//! temp-file creation, mode preservation, and atomic rename while compiler crates stay
-//! `#![forbid(unsafe_code)]`.
+//! `RIMEMLP1`/JSON verdicts), `rime-ffi::registry` (`.rimekb`/`.rimeref` persistent image cache),
+//! and `rime-ptx` (`ptxas`/`nvdisasm` scratch directories) so every store pins its configured root
+//! first, walks managed subdirectories handle-relative without following symlinks/reparse points,
+//! preserves existing file permissions/DACLs on overwrite, and publishes atomically while compiler
+//! crates remain `#![forbid(unsafe_code)]`.
+
+#[cfg(not(any(unix, windows)))]
+compile_error!(
+    "rime-fs requires Unix (openat/fstatat/renameat) or Windows (NtCreateFile/NtSetInformationFile) handle-relative filesystem primitives"
+);
 
 use std::collections::hash_map::RandomState;
+use std::ffi::OsStr;
 use std::hash::BuildHasher;
-use std::io::Read;
-use std::path::{Component, Path};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
@@ -38,7 +46,65 @@ fn has_trailing_separator(path: &Path) -> bool {
     }
 }
 
-fn split_checked_entry_path(path: &Path) -> Result<(&Path, &std::ffi::OsStr), FsError> {
+/// Strips redundant trailing directory separators from a configured store root path so opening the
+/// root with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` inspects the root link itself rather
+/// than traversing through a trailing separator.
+fn strip_root_trailing_separators(root: &Path) -> PathBuf {
+    let raw = root.as_os_str().as_encoded_bytes();
+    if raw.is_empty() {
+        return PathBuf::from(".");
+    }
+    let mut end = raw.len();
+    while end > 1 {
+        let b = raw[end - 1];
+        let is_sep = if cfg!(windows) {
+            b == b'/' || b == b'\\'
+        } else {
+            b == b'/'
+        };
+        if !is_sep {
+            break;
+        }
+        #[cfg(windows)]
+        if end == 3 && raw[1] == b':' {
+            break;
+        }
+        end -= 1;
+    }
+    // SAFETY: `end` cuts only ASCII `/` or `\` bytes at the end of a valid OsStr encoding.
+    let trimmed = unsafe { OsStr::from_encoded_bytes_unchecked(&raw[..end]) };
+    PathBuf::from(trimmed)
+}
+
+/// Splits a relative entry path beneath a store root into `(managed_subdirs, file_name)`, rejecting
+/// absolute paths, prefixes, `.` / `..` traversal, empty paths, and trailing directory separators.
+fn split_relative_entry_path(rel: &Path) -> Result<(Vec<&OsStr>, &OsStr), FsError> {
+    if rel.as_os_str().is_empty() {
+        return Err(FsError::Refused("relative entry path is empty".into()));
+    }
+    if has_trailing_separator(rel) {
+        return Err(FsError::Refused(
+            "entry path ends with a directory separator".into(),
+        ));
+    }
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) if !seg.is_empty() => parts.push(seg),
+            _ => {
+                return Err(FsError::Refused(
+                    "relative entry path contains non-normal component".into(),
+                ));
+            }
+        }
+    }
+    let Some(file_name) = parts.pop() else {
+        return Err(FsError::Refused("entry path has no normal file name".into()));
+    };
+    Ok((parts, file_name))
+}
+
+fn split_direct_entry_path(path: &Path) -> Result<(&Path, &OsStr), FsError> {
     if has_trailing_separator(path) {
         return Err(FsError::Refused(
             "entry path ends with a directory separator".into(),
@@ -54,14 +120,72 @@ fn split_checked_entry_path(path: &Path) -> Result<(&Path, &std::ffi::OsStr), Fs
     Ok((parent, file_name))
 }
 
-/// Generates a fixed-length hidden ASCII temporary filename mixing OS CSPRNG entropy (via `std`'s
-/// `RandomState`), process ID, monotonic counter, and retry attempt so concurrent writers across
-/// containers/hosts sharing storage and PIDs never share a temp inode or exceed `NAME_MAX`.
-fn unique_tmp_name(pid: u32, attempt: u64) -> String {
+/// Generates a CSPRNG-mixed unique ASCII token incorporating OS entropy (`RandomState`), process
+/// ID, monotonic counter, and retry attempt so concurrent writers across containers/hosts sharing
+/// storage and PIDs never collide.
+fn unique_token(pid: u32, attempt: u64) -> String {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let hi = RandomState::new().hash_one((pid, seq, attempt, 0u8));
     let lo = RandomState::new().hash_one((pid, seq, attempt, 1u8));
-    format!(".rime.{pid}.{seq}.{hi:016x}{lo:016x}.tmp")
+    format!("{pid}.{seq}.{hi:016x}{lo:016x}")
+}
+
+fn unique_tmp_name(pid: u32, attempt: u64) -> String {
+    format!(".rime.{}.tmp", unique_token(pid, attempt))
+}
+
+/// Exclusively-created private temporary directory owned by one RAII guard.
+///
+/// Atomically acquires a fresh directory via `create_dir` (never `create_dir_all` on the leaf,
+/// never reusing an existing directory) with `0o700` permissions on Unix and removes ONLY the
+/// directory it created on `Drop`.
+#[derive(Debug)]
+pub struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    /// Atomically creates a new private temporary directory inside `scratch_root`.
+    pub fn new_in(scratch_root: &Path, prefix: &str) -> Result<Self, FsError> {
+        if prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(FsError::Refused(
+                "temporary directory prefix must be non-empty ASCII [A-Za-z0-9_-]".into(),
+            ));
+        }
+        std::fs::create_dir_all(scratch_root).map_err(|err| FsError::Io(err.to_string()))?;
+        let pid = std::process::id();
+        for attempt in 0..64u64 {
+            let candidate = scratch_root.join(format!("{prefix}-{}", unique_token(pid, attempt)));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(FsError::Io(err.to_string())),
+            }
+        }
+        Err(FsError::Io(
+            "failed to create unique private temporary directory after 64 attempts".into(),
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// Reads an already-opened regular file handle, refusing non-regular files and enforcing
@@ -103,51 +227,222 @@ pub fn read_regular_file(
     }
 }
 
-/// Opens `path` relative to its verified non-symlink parent directory, refuses symlinks and
-/// non-regular files, and reads its bytes (enforcing `max_bytes` when `Some`).
-pub fn read_regular_nofollow(path: &Path, max_bytes: Option<usize>) -> Result<Vec<u8>, FsError> {
-    let file = open_regular_nofollow(path)?;
+/// Pins `root` with no-follow and walks every managed subdirectory component in `subdirs`
+/// handle-relative without following symlinks or reparse points.
+fn open_dir_confined(
+    root: &Path,
+    subdirs: &[&OsStr],
+    create: bool,
+    for_write: bool,
+    missing_display: &Path,
+) -> Result<platform::PinnedDir, FsError> {
+    let normalized_root = strip_root_trailing_separators(root);
+    let mut cur = platform::pin_dir_root(
+        &normalized_root,
+        create,
+        for_write && subdirs.is_empty(),
+        !subdirs.is_empty() && create,
+        missing_display,
+    )?;
+    for (idx, &seg) in subdirs.iter().enumerate() {
+        let is_last = idx + 1 == subdirs.len();
+        cur = cur.open_child_dir(
+            seg,
+            create,
+            for_write && is_last,
+            !is_last && create,
+            missing_display,
+        )?;
+    }
+    Ok(cur)
+}
+
+/// Opens `rel` beneath configured store `root` by pinning `root` first and opening every managed
+/// child directory and the entry file handle-relative with no-follow.
+pub fn open_regular_under(root: &Path, rel: &Path) -> Result<std::fs::File, FsError> {
+    let (subdirs, file_name) = split_relative_entry_path(rel)?;
+    let full_display = root.join(rel);
+    let dir = open_dir_confined(root, &subdirs, false, false, &full_display)?;
+    dir.open_regular_read(file_name, &full_display)
+}
+
+/// Reads `rel` beneath configured store `root`, refusing symlinks/reparse points at `root`, every
+/// managed subdirectory beneath `root`, and the entry itself, enforcing `max_bytes` when `Some`.
+pub fn read_regular_under(
+    root: &Path,
+    rel: &Path,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, FsError> {
+    let file = open_regular_under(root, rel)?;
     read_regular_file(file, max_bytes)
 }
 
-/// Returns `Ok(true)` if `path` exists as a regular file inside a non-symlink parent directory,
-/// `Ok(false)` on a clean miss (`NotFound`), or `Err(FsError::Refused | FsError::Io)` otherwise.
-pub fn exists_regular_nofollow(path: &Path) -> Result<bool, FsError> {
-    match open_regular_nofollow(path) {
+/// Returns `Ok(true)` if `rel` beneath `root` exists as a regular file inside a non-symlink chain
+/// rooted at `root`, `Ok(false)` on a clean miss (`NotFound`), or `Err` on refusal/IO failure.
+pub fn exists_regular_under(root: &Path, rel: &Path) -> Result<bool, FsError> {
+    match open_regular_under(root, rel) {
         Ok(_) => Ok(true),
         Err(FsError::NotFound(_)) => Ok(false),
         Err(err) => Err(err),
     }
 }
 
-#[cfg(all(unix, not(miri)))]
-mod unix_fs_io {
-    use std::ffi::CString;
-    use std::io::Write;
+/// Atomically writes `bytes` to `rel` beneath configured store `root` using ONE unified policy:
+/// 1. Pin `root` with no-follow and open/create every managed subdirectory handle-relative;
+/// 2. Probe any existing destination handle-relative without following links, refusing non-regular
+///    or link targets and capturing existing permissions/DACL (failing closed on access errors);
+/// 3. Exclusively create a hidden temporary file inside the pinned directory, write and flush
+///    `bytes`, apply preserved permissions/DACL, and atomically rename into place (cleaning up the
+///    temp inode on any error).
+pub fn write_atomic_under(root: &Path, rel: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    let (subdirs, file_name) = split_relative_entry_path(rel)?;
+    let full_display = root.join(rel);
+    let dir = open_dir_confined(root, &subdirs, true, true, &full_display)?;
+    let preserved = dir.probe_existing_entry(file_name)?;
+
+    let pid = std::process::id();
+    let mut created: Option<platform::TempFile> = None;
+    for attempt in 0..64u64 {
+        let tmp_name = unique_tmp_name(pid, attempt);
+        match dir.create_exclusive_temp(OsStr::new(&tmp_name), preserved.as_ref()) {
+            Ok(Some(tmp)) => {
+                created = Some(tmp);
+                break;
+            }
+            Ok(None) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let mut tmp = created.ok_or_else(|| {
+        FsError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
+    })?;
+
+    if let Err(err) = tmp.file_mut().write_all(bytes).and_then(|()| tmp.file_mut().flush()) {
+        dir.cleanup_temp(tmp);
+        return Err(FsError::Io(err.to_string()));
+    }
+    dir.publish_temp(tmp, file_name, preserved.as_ref())
+}
+
+/// Opens direct child `path` (`parent / file_name`) relative to its pinned non-symlink parent dir.
+pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
+    let (parent, file_name) = split_direct_entry_path(path)?;
+    open_regular_under(parent, Path::new(file_name))
+}
+
+/// Reads direct child `path` (`parent / file_name`) relative to its pinned non-symlink parent dir.
+pub fn read_regular_nofollow(path: &Path, max_bytes: Option<usize>) -> Result<Vec<u8>, FsError> {
+    let (parent, file_name) = split_direct_entry_path(path)?;
+    read_regular_under(parent, Path::new(file_name), max_bytes)
+}
+
+/// Checks existence of direct child `path` (`parent / file_name`) relative to its pinned parent.
+pub fn exists_regular_nofollow(path: &Path) -> Result<bool, FsError> {
+    let (parent, file_name) = split_direct_entry_path(path)?;
+    exists_regular_under(parent, Path::new(file_name))
+}
+
+/// Atomically writes direct child `path` (`parent / file_name`) relative to its pinned parent dir.
+pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    let (parent, file_name) = split_direct_entry_path(path)?;
+    write_atomic_under(parent, Path::new(file_name), bytes)
+}
+
+/// Packs a Windows `FILE_RENAME_INFO` / `FILE_RENAME_INFORMATION_EX` payload into a `usize`-aligned
+/// word buffer. Compiled on Windows and in tests so Miri verifies the exact pointer layout on Linux.
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct FileRenameInfoHeader {
+    flags_or_replace: u32,
+    root_directory: *mut std::ffi::c_void,
+    file_name_length: u32,
+    file_name: [u16; 1],
+}
+
+#[cfg(any(windows, test))]
+fn pack_rename_info_buffer(
+    root_directory: *mut std::ffi::c_void,
+    target_utf16: &[u16],
+    flags_or_replace: u32,
+) -> (Vec<usize>, usize) {
+    let name_offset = std::mem::offset_of!(FileRenameInfoHeader, file_name);
+    let name_bytes = target_utf16.len() * 2;
+    let payload_bytes = (name_offset + name_bytes).max(std::mem::size_of::<FileRenameInfoHeader>());
+    let word_len = payload_bytes.div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; word_len];
+    let base_ptr = buf.as_mut_ptr().cast::<u8>();
+    let header = FileRenameInfoHeader {
+        flags_or_replace,
+        root_directory,
+        file_name_length: name_bytes as u32,
+        file_name: [0],
+    };
+    // SAFETY: `buf` is `usize`-aligned (matching `align_of::<FileRenameInfoHeader>()`), has byte
+    // capacity `word_len * size_of::<usize>() >= payload_bytes`, which is both
+    // `>= size_of::<FileRenameInfoHeader>()` and `>= name_offset + name_bytes`.
+    unsafe {
+        std::ptr::write(base_ptr.cast::<FileRenameInfoHeader>(), header);
+        std::ptr::copy_nonoverlapping(
+            target_utf16.as_ptr().cast::<u8>(),
+            base_ptr.add(name_offset),
+            name_bytes,
+        );
+    }
+    (buf, payload_bytes)
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::ffi::{CString, OsStr};
+    use std::mem::MaybeUninit;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Path;
 
-    use super::{FsError, split_checked_entry_path, unique_tmp_name};
+    use super::FsError;
 
-    fn open_checked_parent_dir(
-        parent: &Path,
-        missing_display: &Path,
-    ) -> Result<std::fs::File, FsError> {
+    pub struct PinnedDir {
+        file: std::fs::File,
+    }
+
+    pub struct PreservedMeta {
+        mode: u32,
+    }
+
+    pub struct TempFile {
+        c_name: CString,
+        file: std::fs::File,
+    }
+
+    impl TempFile {
+        pub fn file_mut(&mut self) -> &mut std::fs::File {
+            &mut self.file
+        }
+    }
+
+    fn c_component(name: &OsStr) -> Result<CString, FsError> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(FsError::Refused("entry name is not a single component".into()));
+        }
+        CString::new(bytes).map_err(|_| FsError::Refused("entry name contains NUL".into()))
+    }
+
+    fn open_root_nofollow(root: &Path, missing_display: &Path) -> Result<PinnedDir, FsError> {
         match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(parent)
+            .open(root)
         {
-            Ok(dir) => Ok(dir),
+            Ok(file) => Ok(PinnedDir { file }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Err(FsError::NotFound(missing_display.display().to_string()))
             }
             Err(err) => {
                 if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
                     return Err(FsError::Refused(
-                        "entry parent directory is a symlink or non-directory".into(),
+                        "store root directory is a symlink or non-directory".into(),
                     ));
                 }
                 Err(FsError::Io(err.to_string()))
@@ -155,128 +450,186 @@ mod unix_fs_io {
         }
     }
 
-    fn ensure_checked_parent_dir(
-        parent: &Path,
+    pub fn pin_dir_root(
+        root: &Path,
+        create: bool,
+        _for_write: bool,
+        _need_create_child: bool,
         missing_display: &Path,
-    ) -> Result<std::fs::File, FsError> {
-        match open_checked_parent_dir(parent, missing_display) {
+    ) -> Result<PinnedDir, FsError> {
+        match open_root_nofollow(root, missing_display) {
             Ok(dir) => return Ok(dir),
-            Err(FsError::NotFound(_)) => {}
+            Err(FsError::NotFound(_)) if create => {}
             Err(err) => return Err(err),
         }
-        if let Some(grandparent) = parent.parent()
-            && !grandparent.as_os_str().is_empty()
+        if let Some(above) = root.parent()
+            && !above.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(grandparent).map_err(|err| FsError::Io(err.to_string()))?;
+            std::fs::create_dir_all(above).map_err(|err| FsError::Io(err.to_string()))?;
         }
-        match std::fs::create_dir(parent) {
+        match std::fs::create_dir(root) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(FsError::Io(err.to_string())),
         }
-        open_checked_parent_dir(parent, missing_display)
+        open_root_nofollow(root, missing_display)
     }
 
-    pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
-        let (parent, file_name) = split_checked_entry_path(path)?;
-        let c_name = CString::new(file_name.as_bytes())
-            .map_err(|_| FsError::Refused("entry file name contains NUL".into()))?;
-        let dir = open_checked_parent_dir(parent, path)?;
-        // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor and `c_name` is a valid
-        // NUL-terminated C string; on success the returned descriptor is immediately owned by `File`.
-        let raw_fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw_fd < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound {
-                return Err(FsError::NotFound(path.display().to_string()));
-            }
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(FsError::Refused("entry path is a symbolic link".into()));
-            }
-            return Err(FsError::Io(err.to_string()));
-        }
-        // SAFETY: `raw_fd >= 0` was returned by `openat` above and has no other owner.
-        let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
-        let meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
-        if !meta.is_file() {
-            return Err(FsError::Refused("entry path is not a regular file".into()));
-        }
-        Ok(file)
-    }
-
-    pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-        let (parent, file_name) = split_checked_entry_path(path)?;
-        let c_name = CString::new(file_name.as_bytes())
-            .map_err(|_| FsError::Refused("entry file name contains NUL".into()))?;
-        let dir = ensure_checked_parent_dir(parent, path)?;
-
-        // Probe existing destination inside the pinned directory so symlink/non-regular targets
-        // are refused and existing regular-file mode bits (e.g. 0600 or 0400) are preserved.
-        let existing_perms = {
-            // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor and `c_name` is a
-            // valid NUL-terminated C string; on success `raw_fd` is owned solely by `File`.
+    impl PinnedDir {
+        fn open_child_dir_raw(
+            &self,
+            c_name: &CString,
+            missing_display: &Path,
+        ) -> Result<PinnedDir, FsError> {
+            // SAFETY: `self.file` is an open directory fd and `c_name` is a valid C string;
+            // on success `raw_fd` is owned solely by the returned `File`.
             let raw_fd = unsafe {
                 libc::openat(
-                    dir.as_raw_fd(),
+                    self.file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(FsError::NotFound(missing_display.display().to_string()));
+                }
+                if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                    return Err(FsError::Refused(
+                        "managed directory is a symlink or non-directory".into(),
+                    ));
+                }
+                return Err(FsError::Io(err.to_string()));
+            }
+            // SAFETY: `raw_fd >= 0` was freshly returned by `openat`.
+            let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+            Ok(PinnedDir { file })
+        }
+
+        pub fn open_child_dir(
+            &self,
+            name: &OsStr,
+            create: bool,
+            _for_write: bool,
+            _need_create_child: bool,
+            missing_display: &Path,
+        ) -> Result<PinnedDir, FsError> {
+            let c_name = c_component(name)?;
+            match self.open_child_dir_raw(&c_name, missing_display) {
+                Ok(dir) => return Ok(dir),
+                Err(FsError::NotFound(_)) if create => {}
+                Err(err) => return Err(err),
+            }
+            // SAFETY: `self.file` is an open directory fd and `c_name` is a valid C string.
+            let rc = unsafe { libc::mkdirat(self.file.as_raw_fd(), c_name.as_ptr(), 0o777) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(FsError::Io(err.to_string()));
+                }
+            }
+            self.open_child_dir_raw(&c_name, missing_display)
+        }
+
+        pub fn open_regular_read(
+            &self,
+            name: &OsStr,
+            missing_display: &Path,
+        ) -> Result<std::fs::File, FsError> {
+            let c_name = c_component(name)?;
+            // SAFETY: `self.file` is an open directory fd and `c_name` is a valid C string;
+            // on success `raw_fd` is owned solely by `File`.
+            let raw_fd = unsafe {
+                libc::openat(
+                    self.file.as_raw_fd(),
                     c_name.as_ptr(),
                     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 )
             };
-            if raw_fd >= 0 {
-                // SAFETY: `raw_fd >= 0` was returned by `openat` above with no other owner.
-                let existing = unsafe { std::fs::File::from_raw_fd(raw_fd) };
-                let meta = existing
-                    .metadata()
-                    .map_err(|err| FsError::Io(err.to_string()))?;
-                if !meta.is_file() {
-                    return Err(FsError::Refused(
-                        "entry destination is not a regular file".into(),
-                    ));
-                }
-                Some(meta.permissions())
-            } else {
+            if raw_fd < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::NotFound {
-                    None
-                } else if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(FsError::NotFound(missing_display.display().to_string()));
+                }
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(FsError::Refused("entry path is a symbolic link".into()));
+                }
+                return Err(FsError::Io(err.to_string()));
+            }
+            // SAFETY: `raw_fd >= 0` was returned by `openat` with no other owner.
+            let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+            let meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
+            if !meta.is_file() {
+                return Err(FsError::Refused("entry path is not a regular file".into()));
+            }
+            Ok(file)
+        }
+
+        /// Directory-relative no-follow metadata probe (`fstatat(..., AT_SYMLINK_NOFOLLOW)`).
+        /// Only `ENOENT` means absent; write-only (`0o200`) or `0o000` files still return their
+        /// exact mode bits without needing read permission, and symlinks/non-regular entries fail
+        /// closed.
+        pub fn probe_existing_entry(&self, name: &OsStr) -> Result<Option<PreservedMeta>, FsError> {
+            let c_name = c_component(name)?;
+            let mut st = MaybeUninit::<libc::stat>::zeroed();
+            // SAFETY: `self.file` is an open directory fd, `c_name` is a valid C string, and
+            // `st` points to writable aligned storage for `libc::stat`.
+            let rc = unsafe {
+                libc::fstatat(
+                    self.file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if err.raw_os_error() == Some(libc::ELOOP) {
                     return Err(FsError::Refused(
                         "entry destination is a symbolic link".into(),
                     ));
-                } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    // Existing regular entry is unreadable (e.g. mode 0200); proceed without
-                    // cloning mode bits and let `renameat` enforce directory permissions.
-                    None
-                } else {
-                    return Err(FsError::Io(err.to_string()));
                 }
+                return Err(FsError::Io(err.to_string()));
             }
-        };
+            // SAFETY: `fstatat` returned 0 and initialized `st`.
+            let st = unsafe { st.assume_init() };
+            let kind = st.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFLNK {
+                return Err(FsError::Refused(
+                    "entry destination is a symbolic link".into(),
+                ));
+            }
+            if kind != libc::S_IFREG {
+                return Err(FsError::Refused(
+                    "entry destination is not a regular file".into(),
+                ));
+            }
+            Ok(Some(PreservedMeta {
+                mode: (st.st_mode & 0o777) as u32,
+            }))
+        }
 
-        // Never briefly loosen group/other bits on restricted files (e.g. 0600) while ensuring
-        // owner-write succeeds on the fresh temp inode before finalizing exact permissions.
-        let create_mode: libc::c_uint = match existing_perms {
-            Some(ref perms) => ((perms.mode() & 0o777) | 0o200) as libc::c_uint,
-            None => 0o666 as libc::c_uint,
-        };
-
-        let pid = std::process::id();
-        let mut created: Option<(CString, std::fs::File)> = None;
-        for attempt in 0..64u64 {
-            let tmp_name = unique_tmp_name(pid, attempt);
-            let c_tmp = CString::new(tmp_name.as_bytes())
-                .map_err(|_| FsError::Refused("temp file name contains NUL".into()))?;
-            // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor and `c_tmp` is a valid
-            // NUL-terminated C string; on success `tmp_fd` is owned solely by `File`.
-            let tmp_fd = unsafe {
+        pub fn create_exclusive_temp(
+            &self,
+            name: &OsStr,
+            preserved: Option<&PreservedMeta>,
+        ) -> Result<Option<TempFile>, FsError> {
+            let c_name = c_component(name)?;
+            // Never briefly loosen group/other bits on restricted files while ensuring the fresh
+            // temp inode is writable until `fchmod` applies the exact destination mode.
+            let create_mode: libc::c_uint = match preserved {
+                Some(meta) => ((meta.mode & 0o777) | 0o200) as libc::c_uint,
+                None => 0o666 as libc::c_uint,
+            };
+            // SAFETY: `self.file` is an open directory fd and `c_name` is a valid C string.
+            let raw_fd = unsafe {
                 libc::openat(
-                    dir.as_raw_fd(),
-                    c_tmp.as_ptr(),
+                    self.file.as_raw_fd(),
+                    c_name.as_ptr(),
                     libc::O_WRONLY
                         | libc::O_CREAT
                         | libc::O_EXCL
@@ -285,74 +638,80 @@ mod unix_fs_io {
                     create_mode,
                 )
             };
-            if tmp_fd >= 0 {
-                // SAFETY: `tmp_fd >= 0` was returned by `openat` above with no other owner.
-                let file = unsafe { std::fs::File::from_raw_fd(tmp_fd) };
-                created = Some((c_tmp, file));
-                break;
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Ok(None);
+                }
+                return Err(FsError::Io(err.to_string()));
             }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                continue;
+            // SAFETY: `raw_fd >= 0` was returned by `openat` with no other owner.
+            let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+            Ok(Some(TempFile { c_name, file }))
+        }
+
+        pub fn cleanup_temp(&self, tmp: TempFile) {
+            let TempFile { c_name, file } = tmp;
+            drop(file);
+            // SAFETY: `self.file` is open and `c_name` is a valid C string.
+            let _ = unsafe { libc::unlinkat(self.file.as_raw_fd(), c_name.as_ptr(), 0) };
+        }
+
+        pub fn publish_temp(
+            &self,
+            tmp: TempFile,
+            target: &OsStr,
+            preserved: Option<&PreservedMeta>,
+        ) -> Result<(), FsError> {
+            let c_target = c_component(target)?;
+            if let Some(meta) = preserved {
+                // SAFETY: `tmp.file` is a valid open file descriptor owned by `tmp`.
+                let rc = unsafe { libc::fchmod(tmp.file.as_raw_fd(), meta.mode as libc::mode_t) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    self.cleanup_temp(tmp);
+                    return Err(FsError::Io(err.to_string()));
+                }
             }
-            return Err(FsError::Io(err.to_string()));
+            let TempFile { c_name, file } = tmp;
+            drop(file);
+            // SAFETY: `self.file` is open and both `c_name` and `c_target` are valid C strings.
+            let rc = unsafe {
+                libc::renameat(
+                    self.file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    self.file.as_raw_fd(),
+                    c_target.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `self.file` is open and `c_name` is a valid C string.
+                let _ = unsafe { libc::unlinkat(self.file.as_raw_fd(), c_name.as_ptr(), 0) };
+                return Err(FsError::Io(err.to_string()));
+            }
+            Ok(())
         }
-        let (c_tmp, mut tmp_file) = created.ok_or_else(|| {
-            FsError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
-        })?;
-        if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush()) {
-            drop(tmp_file);
-            // SAFETY: `dir` is open and `c_tmp` is a valid NUL-terminated C string.
-            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
-            return Err(FsError::Io(err.to_string()));
-        }
-        if let Some(perms) = existing_perms
-            && let Err(err) = tmp_file.set_permissions(perms)
-        {
-            drop(tmp_file);
-            // SAFETY: `dir` is open and `c_tmp` is a valid NUL-terminated C string.
-            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
-            return Err(FsError::Io(err.to_string()));
-        }
-        drop(tmp_file);
-        // SAFETY: `dir` is open and both `c_tmp` and `c_name` are valid NUL-terminated C strings.
-        let rc = unsafe {
-            libc::renameat(
-                dir.as_raw_fd(),
-                c_tmp.as_ptr(),
-                dir.as_raw_fd(),
-                c_name.as_ptr(),
-            )
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: `dir` is open and `c_tmp` is a valid NUL-terminated C string.
-            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
-            return Err(FsError::Io(err.to_string()));
-        }
-        Ok(())
     }
 }
 
-#[cfg(all(unix, not(miri)))]
-pub use unix_fs_io::{open_regular_nofollow, write_atomic_nofollow};
-
-#[cfg(all(windows, not(miri)))]
-mod win_fs_io {
+#[cfg(windows)]
+mod platform {
     use std::ffi::{OsStr, c_void};
-    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use super::{FsError, split_checked_entry_path, unique_tmp_name};
+    use super::{FsError, pack_rename_info_buffer};
 
     const FILE_ADD_FILE: u32 = 0x0000_0002;
+    const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
     const FILE_TRAVERSE: u32 = 0x0000_0020;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const DELETE: u32 = 0x0001_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const FILE_GENERIC_READ: u32 = 0x0012_0089;
     const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
@@ -362,6 +721,7 @@ mod win_fs_io {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -371,9 +731,13 @@ mod win_fs_io {
 
     const FILE_OPEN: u32 = 1;
     const FILE_CREATE: u32 = 2;
+    const FILE_OPEN_IF: u32 = 3;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 
     const FILE_RENAME_INFORMATION: u32 = 10;
     const FILE_DISPOSITION_INFORMATION: u32 = 13;
@@ -384,9 +748,11 @@ mod win_fs_io {
     const STATUS_STOPPED_ON_SYMLINK: i32 = 0x8000_002D_u32 as i32;
     const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
     const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
     const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
     const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
     const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
+    const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103_u32 as i32;
     const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32 as i32;
     const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
     const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050B_u32 as i32;
@@ -419,14 +785,6 @@ mod win_fs_io {
         delete_file: u8,
     }
 
-    #[repr(C)]
-    struct FileRenameInfo {
-        flags_or_replace: u32,
-        root_directory: *mut c_void,
-        file_name_length: u32,
-        file_name: [u16; 1],
-    }
-
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtCreateFile(
@@ -451,7 +809,35 @@ mod win_fs_io {
             file_information_class: u32,
         ) -> i32;
 
+        fn NtQuerySecurityObject(
+            handle: *mut c_void,
+            security_information: u32,
+            security_descriptor: *mut c_void,
+            length: u32,
+            length_needed: *mut u32,
+        ) -> i32;
+
         fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    pub struct PinnedDir {
+        file: std::fs::File,
+    }
+
+    pub struct PreservedMeta {
+        /// Self-relative Windows `SECURITY_DESCRIPTOR` carrying the destination's DACL (including
+        /// `SE_DACL_PROTECTED` control flags), stored in `usize`-aligned words.
+        sd_words: Vec<usize>,
+    }
+
+    pub struct TempFile {
+        file: std::fs::File,
+    }
+
+    impl TempFile {
+        pub fn file_mut(&mut self) -> &mut std::fs::File {
+            &mut self.file
+        }
     }
 
     fn nt_status_message(status: i32) -> String {
@@ -481,20 +867,27 @@ mod win_fs_io {
         Ok(units)
     }
 
-    fn open_checked_parent_dir(
-        parent: &Path,
-        missing_display: &Path,
+    fn dir_access(for_write: bool, need_create_child: bool) -> u32 {
+        let mut access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        if for_write {
+            access |= FILE_ADD_FILE;
+        }
+        if need_create_child {
+            access |= FILE_ADD_SUBDIRECTORY;
+        }
+        access
+    }
+
+    fn open_root_nofollow(
+        root: &Path,
         for_write: bool,
-    ) -> Result<std::fs::File, FsError> {
-        let access = if for_write {
-            FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_FILE
-        } else {
-            FILE_TRAVERSE | FILE_READ_ATTRIBUTES
-        };
+        need_create_child: bool,
+        missing_display: &Path,
+    ) -> Result<PinnedDir, FsError> {
         let dir = match std::fs::OpenOptions::new()
-            .access_mode(access)
+            .access_mode(dir_access(for_write, need_create_child))
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(parent)
+            .open(root)
         {
             Ok(dir) => dir,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -505,40 +898,46 @@ mod win_fs_io {
         let dir_meta = dir.metadata().map_err(|err| FsError::Io(err.to_string()))?;
         if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(FsError::Refused(
-                "entry parent directory is a reparse point or non-directory".into(),
+                "store root directory is a reparse point or non-directory".into(),
             ));
         }
-        Ok(dir)
+        Ok(PinnedDir { file: dir })
     }
 
-    fn ensure_checked_parent_dir(
-        parent: &Path,
+    pub fn pin_dir_root(
+        root: &Path,
+        create: bool,
+        for_write: bool,
+        need_create_child: bool,
         missing_display: &Path,
-    ) -> Result<std::fs::File, FsError> {
-        match open_checked_parent_dir(parent, missing_display, true) {
+    ) -> Result<PinnedDir, FsError> {
+        match open_root_nofollow(root, for_write, need_create_child, missing_display) {
             Ok(dir) => return Ok(dir),
-            Err(FsError::NotFound(_)) => {}
+            Err(FsError::NotFound(_)) if create => {}
             Err(err) => return Err(err),
         }
-        if let Some(grandparent) = parent.parent()
-            && !grandparent.as_os_str().is_empty()
+        if let Some(above) = root.parent()
+            && !above.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(grandparent).map_err(|err| FsError::Io(err.to_string()))?;
+            std::fs::create_dir_all(above).map_err(|err| FsError::Io(err.to_string()))?;
         }
-        match std::fs::create_dir(parent) {
+        match std::fs::create_dir(root) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(FsError::Io(err.to_string())),
         }
-        open_checked_parent_dir(parent, missing_display, true)
+        open_root_nofollow(root, for_write, need_create_child, missing_display)
     }
 
-    fn nt_open_relative_file(
+    fn nt_open_relative(
         dir: &std::fs::File,
         name_utf16: &mut [u16],
         desired_access: u32,
+        file_attributes: u32,
         share_access: u32,
         create_disposition: u32,
+        create_options: u32,
+        security_descriptor: *mut c_void,
     ) -> Result<std::fs::File, i32> {
         let byte_len = (name_utf16.len() * 2) as u16;
         let mut ustr = UnicodeString {
@@ -551,7 +950,7 @@ mod win_fs_io {
             root_directory: dir.as_raw_handle(),
             object_name: &mut ustr,
             attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-            security_descriptor: null_mut(),
+            security_descriptor,
             security_quality_of_service: null_mut(),
         };
         let mut iosb = IoStatusBlock {
@@ -559,9 +958,8 @@ mod win_fs_io {
             information: 0,
         };
         let mut handle: *mut c_void = null_mut();
-        // SAFETY: `dir` is a live directory handle, `ustr` points to `name_utf16` for the duration
-        // of the call, and `oa`/`iosb`/`handle` are properly aligned stack structs. On NT_SUCCESS
-        // (`status >= 0`) with non-null `handle`, `handle` is wrapped immediately in `File`.
+        // SAFETY: `dir` is a live directory handle, `ustr` borrows `name_utf16` through the call,
+        // and `oa`/`iosb`/`handle` are aligned stack structs; on success `handle` is owned by `File`.
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
@@ -569,10 +967,10 @@ mod win_fs_io {
                 &mut oa,
                 &mut iosb,
                 null_mut(),
-                FILE_ATTRIBUTE_NORMAL,
+                file_attributes,
                 share_access,
                 create_disposition,
-                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                create_options,
                 null_mut(),
                 0,
             )
@@ -584,8 +982,48 @@ mod win_fs_io {
                 STATUS_REPARSE_POINT_ENCOUNTERED
             });
         }
-        // SAFETY: `NtCreateFile` returned success with a fresh owned file handle.
+        // SAFETY: `NtCreateFile` returned success with a fresh owned handle.
         Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    fn nt_query_dacl_sd(file: &std::fs::File) -> Result<Vec<usize>, FsError> {
+        let mut needed: u32 = 0;
+        // SAFETY: Querying required length with null buffer and 0 length is documented by MS-FSA.
+        let status = unsafe {
+            NtQuerySecurityObject(
+                file.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if status != STATUS_BUFFER_TOO_SMALL || needed == 0 {
+            return Err(FsError::Io(format!(
+                "failed to query destination DACL size: {}",
+                nt_status_message(status)
+            )));
+        }
+        let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut words = vec![0usize; word_len];
+        let mut actual: u32 = 0;
+        // SAFETY: `words` is `usize`-aligned and holds at least `needed` bytes.
+        let status = unsafe {
+            NtQuerySecurityObject(
+                file.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                words.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut actual,
+            )
+        };
+        if status < 0 {
+            return Err(FsError::Io(format!(
+                "failed to read destination DACL: {}",
+                nt_status_message(status)
+            )));
+        }
+        Ok(words)
     }
 
     fn nt_mark_delete_on_close(file: &std::fs::File) {
@@ -594,7 +1032,7 @@ mod win_fs_io {
             status_or_ptr: null_mut(),
             information: 0,
         };
-        // SAFETY: `file` is an open handle with `DELETE` access and `info`/`iosb` live through the call.
+        // SAFETY: `file` is open with `DELETE` access and `info`/`iosb` live through the call.
         let _ = unsafe {
             NtSetInformationFile(
                 file.as_raw_handle(),
@@ -613,36 +1051,18 @@ mod win_fs_io {
         flags_or_replace: u32,
         info_class: u32,
     ) -> i32 {
-        let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
-        let name_bytes = target_utf16.len() * 2;
-        let payload_bytes = (name_offset + name_bytes).max(std::mem::size_of::<FileRenameInfo>());
-        let word_len = payload_bytes.div_ceil(std::mem::size_of::<usize>());
-        let mut buf = vec![0usize; word_len];
-        let base_ptr = buf.as_mut_ptr().cast::<u8>();
-        let header = FileRenameInfo {
-            flags_or_replace,
-            root_directory: dir.as_raw_handle(),
-            file_name_length: name_bytes as u32,
-            file_name: [0],
-        };
+        let (buf, payload_bytes) =
+            pack_rename_info_buffer(dir.as_raw_handle(), target_utf16, flags_or_replace);
         let mut iosb = IoStatusBlock {
             status_or_ptr: null_mut(),
             information: 0,
         };
-        // SAFETY: `buf` is `usize`-aligned (matching `align_of::<FileRenameInfo>()`), has size
-        // `>= payload_bytes >= size_of::<FileRenameInfo>()` and `>= name_offset + name_bytes`,
-        // and both `file` and `dir` are live handles for the duration of `NtSetInformationFile`.
+        // SAFETY: `buf` is aligned and populated for `payload_bytes`, and `file`/`dir` are live.
         unsafe {
-            std::ptr::write(base_ptr.cast::<FileRenameInfo>(), header);
-            std::ptr::copy_nonoverlapping(
-                target_utf16.as_ptr().cast::<u8>(),
-                base_ptr.add(name_offset),
-                name_bytes,
-            );
             NtSetInformationFile(
                 file.as_raw_handle(),
                 &mut iosb,
-                base_ptr.cast::<c_void>(),
+                buf.as_ptr().cast::<c_void>(),
                 payload_bytes as u32,
                 info_class,
             )
@@ -684,245 +1104,201 @@ mod win_fs_io {
         Err(ex_status)
     }
 
-    pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
-        let (parent, file_name) = split_checked_entry_path(path)?;
-        let mut name_utf16 = encode_single_utf16_component(file_name)?;
-        let dir = open_checked_parent_dir(parent, path, false)?;
-        let file = match nt_open_relative_file(
-            &dir,
-            &mut name_utf16,
-            FILE_GENERIC_READ | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-        ) {
-            Ok(file) => file,
-            Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                return Err(FsError::NotFound(path.display().to_string()));
+    impl PinnedDir {
+        pub fn open_child_dir(
+            &self,
+            name: &OsStr,
+            create: bool,
+            for_write: bool,
+            need_create_child: bool,
+            missing_display: &Path,
+        ) -> Result<PinnedDir, FsError> {
+            let mut name_utf16 = encode_single_utf16_component(name)?;
+            let disp = if create { FILE_OPEN_IF } else { FILE_OPEN };
+            let child = match nt_open_relative(
+                &self.file,
+                &mut name_utf16,
+                dir_access(for_write, need_create_child),
+                FILE_ATTRIBUTE_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                disp,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                null_mut(),
+            ) {
+                Ok(dir) => dir,
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    return Err(FsError::NotFound(missing_display.display().to_string()));
+                }
+                Err(
+                    STATUS_REPARSE_POINT_ENCOUNTERED
+                    | STATUS_STOPPED_ON_SYMLINK
+                    | STATUS_NOT_A_DIRECTORY,
+                ) => {
+                    return Err(FsError::Refused(
+                        "managed directory is a reparse point or non-directory".into(),
+                    ));
+                }
+                Err(status) => return Err(FsError::Io(nt_status_message(status))),
+            };
+            let meta = child.metadata().map_err(|err| FsError::Io(err.to_string()))?;
+            if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(FsError::Refused(
+                    "managed directory is a reparse point or non-directory".into(),
+                ));
             }
-            Err(
-                STATUS_REPARSE_POINT_ENCOUNTERED
-                | STATUS_STOPPED_ON_SYMLINK
-                | STATUS_FILE_IS_A_DIRECTORY,
-            ) => {
+            Ok(PinnedDir { file: child })
+        }
+
+        pub fn open_regular_read(
+            &self,
+            name: &OsStr,
+            missing_display: &Path,
+        ) -> Result<std::fs::File, FsError> {
+            let mut name_utf16 = encode_single_utf16_component(name)?;
+            let file = match nt_open_relative(
+                &self.file,
+                &mut name_utf16,
+                FILE_GENERIC_READ | SYNCHRONIZE,
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                null_mut(),
+            ) {
+                Ok(file) => file,
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    return Err(FsError::NotFound(missing_display.display().to_string()));
+                }
+                Err(
+                    STATUS_REPARSE_POINT_ENCOUNTERED
+                    | STATUS_STOPPED_ON_SYMLINK
+                    | STATUS_FILE_IS_A_DIRECTORY,
+                ) => {
+                    return Err(FsError::Refused(
+                        "entry path is a reparse point or non-regular file".into(),
+                    ));
+                }
+                Err(status) => return Err(FsError::Io(nt_status_message(status))),
+            };
+            let file_meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
+            if !file_meta.is_file()
+                || (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
                 return Err(FsError::Refused(
                     "entry path is a reparse point or non-regular file".into(),
                 ));
             }
-            Err(status) => return Err(FsError::Io(nt_status_message(status))),
-        };
-        let file_meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
-        if !file_meta.is_file() || (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            return Err(FsError::Refused(
-                "entry path is a reparse point or non-regular file".into(),
-            ));
+            Ok(file)
         }
-        Ok(file)
-    }
 
-    pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-        let (parent, file_name) = split_checked_entry_path(path)?;
-        let target_utf16 = encode_single_utf16_component(file_name)?;
-        let dir = ensure_checked_parent_dir(parent, path)?;
-        let pid = std::process::id();
-        let mut created: Option<std::fs::File> = None;
-        for attempt in 0..64u64 {
-            let tmp_name = unique_tmp_name(pid, attempt);
-            let mut tmp_utf16 = encode_single_utf16_component(OsStr::new(&tmp_name))?;
-            match nt_open_relative_file(
-                &dir,
-                &mut tmp_utf16,
-                FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
-                0,
-                FILE_CREATE,
+        /// Handle-relative destination probe refusing existing reparse points and non-regular
+        /// entries and capturing the destination's self-relative DACL (failing closed if it cannot
+        /// be inspected).
+        pub fn probe_existing_entry(&self, name: &OsStr) -> Result<Option<PreservedMeta>, FsError> {
+            let mut name_utf16 = encode_single_utf16_component(name)?;
+            let existing = match nt_open_relative(
+                &self.file,
+                &mut name_utf16,
+                READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                null_mut(),
             ) {
-                Ok(file) => {
-                    created = Some(file);
-                    break;
+                Ok(file) => file,
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    return Ok(None);
                 }
-                Err(STATUS_OBJECT_NAME_COLLISION) => continue,
                 Err(STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK) => {
                     return Err(FsError::Refused(
-                        "entry parent directory became a reparse point".into(),
+                        "entry destination is a reparse point".into(),
                     ));
                 }
                 Err(status) => return Err(FsError::Io(nt_status_message(status))),
-            }
-        }
-        let mut tmp_file = created.ok_or_else(|| {
-            FsError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
-        })?;
-        if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush()) {
-            nt_mark_delete_on_close(&tmp_file);
-            return Err(FsError::Io(err.to_string()));
-        }
-        if let Err(status) = nt_rename_relative(&tmp_file, &dir, &target_utf16) {
-            nt_mark_delete_on_close(&tmp_file);
-            if matches!(
-                status,
-                STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK
-            ) {
+            };
+            let meta = existing
+                .metadata()
+                .map_err(|err| FsError::Io(err.to_string()))?;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return Err(FsError::Refused(
-                    "entry destination could not be published without reparsing".into(),
+                    "entry destination is a reparse point".into(),
                 ));
             }
-            return Err(FsError::Io(nt_status_message(status)));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(all(windows, not(miri)))]
-pub use win_fs_io::{open_regular_nofollow, write_atomic_nofollow};
-
-// Miri does not implement Linux `O_DIRECTORY`/`O_NOFOLLOW` flags on `open64` or handle-relative
-// `openat`/`renameat` syscalls, so under Miri (and non-Unix/Windows targets) enforce the same
-// symlink/parent refusal and exclusive atomic-rename contract via portable `std::fs` calls.
-#[cfg(any(miri, not(any(unix, windows))))]
-mod fallback_fs_io {
-    use std::io::Write;
-    use std::path::Path;
-
-    use super::{FsError, split_checked_entry_path, unique_tmp_name};
-
-    fn check_parent_dir(parent: &Path, missing_display: &Path) -> Result<(), FsError> {
-        let meta = match std::fs::symlink_metadata(parent) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FsError::NotFound(missing_display.display().to_string()));
+            if !meta.is_file() {
+                return Err(FsError::Refused(
+                    "entry destination is not a regular file".into(),
+                ));
             }
-            Err(err) => return Err(FsError::Io(err.to_string())),
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(FsError::Refused(
-                "entry parent directory is a symlink or non-directory".into(),
-            ));
+            let sd_words = nt_query_dacl_sd(&existing)?;
+            Ok(Some(PreservedMeta { sd_words }))
         }
-        Ok(())
-    }
 
-    fn ensure_parent_dir(parent: &Path, missing_display: &Path) -> Result<(), FsError> {
-        match check_parent_dir(parent, missing_display) {
-            Ok(()) => return Ok(()),
-            Err(FsError::NotFound(_)) => {}
-            Err(err) => return Err(err),
-        }
-        if let Some(grandparent) = parent.parent()
-            && !grandparent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(grandparent).map_err(|err| FsError::Io(err.to_string()))?;
-        }
-        match std::fs::create_dir(parent) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(FsError::Io(err.to_string())),
-        }
-        check_parent_dir(parent, missing_display)
-    }
-
-    pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
-        let (parent, _) = split_checked_entry_path(path)?;
-        check_parent_dir(parent, path)?;
-        let link_meta = match std::fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FsError::NotFound(path.display().to_string()));
+        pub fn create_exclusive_temp(
+            &self,
+            name: &OsStr,
+            preserved: Option<&PreservedMeta>,
+        ) -> Result<Option<TempFile>, FsError> {
+            let mut name_utf16 = encode_single_utf16_component(name)?;
+            // Apply the destination's queried self-relative DACL atomically at creation time via
+            // `OBJECT_ATTRIBUTES.SecurityDescriptor` so the temp file never briefly carries a wider
+            // inherited parent DACL and needs no extra `WRITE_DAC` permission.
+            let sd_ptr = preserved
+                .map(|meta| meta.sd_words.as_ptr().cast_mut().cast::<c_void>())
+                .unwrap_or(null_mut());
+            match nt_open_relative(
+                &self.file,
+                &mut name_utf16,
+                FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+                FILE_CREATE,
+                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                sd_ptr,
+            ) {
+                Ok(file) => Ok(Some(TempFile { file })),
+                Err(STATUS_OBJECT_NAME_COLLISION) => Ok(None),
+                Err(STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK) => Err(
+                    FsError::Refused("entry parent directory became a reparse point".into()),
+                ),
+                Err(status) => Err(FsError::Io(nt_status_message(status))),
             }
-            Err(err) => return Err(FsError::Io(err.to_string())),
-        };
-        if link_meta.file_type().is_symlink() {
-            return Err(FsError::Refused("entry path is a symbolic link".into()));
         }
-        if !link_meta.is_file() {
-            return Err(FsError::Refused("entry path is not a regular file".into()));
-        }
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FsError::NotFound(path.display().to_string()));
-            }
-            Err(err) => return Err(FsError::Io(err.to_string())),
-        };
-        let meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
-        if !meta.is_file() {
-            return Err(FsError::Refused("entry path is not a regular file".into()));
-        }
-        Ok(file)
-    }
 
-    pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-        let (parent, _) = split_checked_entry_path(path)?;
-        ensure_parent_dir(parent, path)?;
-        let existing_perms = match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+        pub fn cleanup_temp(&self, tmp: TempFile) {
+            nt_mark_delete_on_close(&tmp.file);
+            drop(tmp.file);
+        }
+
+        pub fn publish_temp(
+            &self,
+            tmp: TempFile,
+            target: &OsStr,
+            _preserved: Option<&PreservedMeta>,
+        ) -> Result<(), FsError> {
+            let target_utf16 = encode_single_utf16_component(target)?;
+            if let Err(status) = nt_rename_relative(&tmp.file, &self.file, &target_utf16) {
+                self.cleanup_temp(tmp);
+                if matches!(
+                    status,
+                    STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK
+                ) {
                     return Err(FsError::Refused(
-                        "entry destination is a symbolic link".into(),
+                        "entry destination could not be published without reparsing".into(),
                     ));
                 }
-                if !meta.is_file() {
-                    return Err(FsError::Refused(
-                        "entry destination is not a regular file".into(),
-                    ));
-                }
-                Some(meta.permissions())
+                return Err(FsError::Io(nt_status_message(status)));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(FsError::Io(err.to_string())),
-        };
-
-        let pid = std::process::id();
-        let mut created = None;
-        for attempt in 0..64u64 {
-            let tmp_path = parent.join(unique_tmp_name(pid, attempt));
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            if let Some(ref perms) = existing_perms {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                opts.mode((perms.mode() & 0o777) | 0o200);
-            }
-            match opts.open(&tmp_path) {
-                Ok(file) => {
-                    created = Some((tmp_path, file));
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(FsError::Io(err.to_string())),
-            }
+            Ok(())
         }
-        let (tmp_path, mut file) = created.ok_or_else(|| {
-            FsError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
-        })?;
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(FsError::Io(err.to_string()));
-        }
-        if let Some(perms) = existing_perms
-            && let Err(err) = file.set_permissions(perms)
-        {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(FsError::Io(err.to_string()));
-        }
-        drop(file);
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(FsError::Io(err.to_string()));
-        }
-        Ok(())
     }
 }
-
-#[cfg(any(miri, not(any(unix, windows))))]
-pub use fallback_fs_io::{open_regular_nofollow, write_atomic_nofollow};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_root(tag: &str) -> std::path::PathBuf {
+    fn test_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "rime_fs_test_{tag}_{}_{}",
             std::process::id(),
@@ -933,25 +1309,113 @@ mod tests {
     }
 
     #[test]
+    fn path_validation_and_root_normalization_rejects_traversal_and_separators() {
+        let (subs, name) = split_relative_entry_path(Path::new("verdicts/entry.bin")).unwrap();
+        assert_eq!(subs, vec![OsStr::new("verdicts")]);
+        assert_eq!(name, OsStr::new("entry.bin"));
+
+        for bad in ["", "a/", "../x", "a/../b", "./x", "/abs/x"] {
+            assert!(
+                matches!(
+                    split_relative_entry_path(Path::new(bad)),
+                    Err(FsError::Refused(_))
+                ),
+                "expected refusal for {bad:?}"
+            );
+        }
+        assert_eq!(
+            strip_root_trailing_separators(Path::new("/tmp/cache///")),
+            PathBuf::from("/tmp/cache")
+        );
+        assert_eq!(
+            strip_root_trailing_separators(Path::new("/")),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn windows_rename_info_buffer_layout_is_aligned_and_exact() {
+        let target_utf16: Vec<u16> = "verdict.bin".encode_utf16().collect();
+        let fake_handle = std::ptr::without_provenance_mut::<std::ffi::c_void>(0x1234);
+        let (buf, payload_bytes) = pack_rename_info_buffer(fake_handle, &target_utf16, 3);
+        let name_offset = std::mem::offset_of!(FileRenameInfoHeader, file_name);
+        assert_eq!(payload_bytes, name_offset + target_utf16.len() * 2);
+        assert!(buf.len() * std::mem::size_of::<usize>() >= payload_bytes);
+        // SAFETY: `buf` was initialized by `pack_rename_info_buffer` with `FileRenameInfoHeader`
+        // followed by `target_utf16` bytes at `name_offset`.
+        let (flags, root, len, copied) = unsafe {
+            let base = buf.as_ptr().cast::<u8>();
+            let hdr = std::ptr::read(base.cast::<FileRenameInfoHeader>());
+            let mut out = vec![0u16; target_utf16.len()];
+            std::ptr::copy_nonoverlapping(
+                base.add(name_offset),
+                out.as_mut_ptr().cast::<u8>(),
+                target_utf16.len() * 2,
+            );
+            (hdr.flags_or_replace, hdr.root_directory, hdr.file_name_length, out)
+        };
+        assert_eq!(flags, 3);
+        assert_eq!(root, fake_handle);
+        assert_eq!(len as usize, target_utf16.len() * 2);
+        assert_eq!(copied, target_utf16);
+    }
+
+    #[test]
+    fn read_regular_file_enforces_size_bounds_and_private_temp_dir_drops_cleanly() {
+        let scratch = test_root("priv_tmp");
+        let created_path = {
+            let tmp_dir = PrivateTempDir::new_in(&scratch, "dew-tool").unwrap();
+            let p = tmp_dir.path().to_path_buf();
+            assert!(p.is_dir());
+            #[cfg(all(unix, not(miri)))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            let sample = p.join("sample.bin");
+            let payload = b"bounded-reader-payload-0123456789";
+            std::fs::write(&sample, payload).unwrap();
+            let f1 = std::fs::File::open(&sample).unwrap();
+            assert_eq!(read_regular_file(f1, Some(payload.len())).unwrap(), payload);
+            let f2 = std::fs::File::open(&sample).unwrap();
+            assert!(matches!(
+                read_regular_file(f2, Some(payload.len() - 1)),
+                Err(FsError::Refused(_))
+            ));
+            p
+        };
+        assert!(!created_path.exists(), "PrivateTempDir must remove itself on Drop");
+        assert!(matches!(
+            PrivateTempDir::new_in(&scratch, "../bad"),
+            Err(FsError::Refused(_))
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
     fn roundtrip_bounds_existence_and_non_regular_refusal() {
         let root = test_root("roundtrip");
-        let entry = root.join("nested").join("entry.bin");
-        assert!(!exists_regular_nofollow(&entry).unwrap());
+        let rel = Path::new("nested/entry.bin");
+        assert!(!exists_regular_under(&root, rel).unwrap());
         assert!(matches!(
-            read_regular_nofollow(&entry, None),
+            read_regular_under(&root, rel, None),
             Err(FsError::NotFound(_))
         ));
 
         let payload = b"rime-fs-atomic-payload-0123456789";
-        write_atomic_nofollow(&entry, payload).unwrap();
-        assert!(exists_regular_nofollow(&entry).unwrap());
-        assert_eq!(read_regular_nofollow(&entry, None).unwrap(), payload);
+        write_atomic_under(&root, rel, payload).unwrap();
+        assert!(exists_regular_under(&root, rel).unwrap());
+        assert_eq!(read_regular_under(&root, rel, None).unwrap(), payload);
         assert_eq!(
-            read_regular_nofollow(&entry, Some(payload.len())).unwrap(),
+            read_regular_under(&root, rel, Some(payload.len())).unwrap(),
             payload
         );
         assert!(matches!(
-            read_regular_nofollow(&entry, Some(payload.len() - 1)),
+            read_regular_under(&root, rel, Some(payload.len() - 1)),
             Err(FsError::Refused(_))
         ));
 
@@ -973,88 +1437,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     #[test]
-    fn unix_refuses_symlinks_linked_parents_and_preserves_modes() {
+    fn unix_pins_root_refuses_links_at_every_level_and_preserves_write_only_modes() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let root = test_root("unix_nofollow");
-        let real_dir = root.join("real");
-        let outside_dir = root.join("outside");
-        std::fs::create_dir_all(&real_dir).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
+        let base = test_root("unix_confined");
+        let real_root = base.join("real_store");
+        let outside_root = base.join("outside_store");
+        std::fs::create_dir_all(real_root.join("verdicts")).unwrap();
+        std::fs::create_dir_all(outside_root.join("verdicts")).unwrap();
 
-        let outside_file = outside_dir.join("target.bin");
+        let outside_file = outside_root.join("verdicts/target.bin");
         std::fs::write(&outside_file, b"original-outside").unwrap();
 
-        // Symlinked file inside real_dir is refused on read, existence, and write.
-        let linked_file = real_dir.join("link.bin");
+        // 1. Legitimate symlink ABOVE the configured store root is allowed.
+        let host_link = base.join("host_alias");
+        symlink(&real_root, &host_link).unwrap();
+        let store_below_host_link = host_link.join("child_store");
+        write_atomic_under(&store_below_host_link, Path::new("verdicts/ok.bin"), b"ok").unwrap();
+        assert_eq!(
+            read_regular_under(&store_below_host_link, Path::new("verdicts/ok.bin"), None).unwrap(),
+            b"ok"
+        );
+
+        // 2. Configured store root ITSELF being a symlink (even with a real `verdicts/` beneath it,
+        //    and even with a trailing `/`) is refused on both read and write without mutating target.
+        let linked_store_root = base.join("linked_store_root");
+        symlink(&outside_root, &linked_store_root).unwrap();
+        for root_variant in [
+            linked_store_root.clone(),
+            PathBuf::from(format!("{}/", linked_store_root.display())),
+        ] {
+            assert!(matches!(
+                read_regular_under(&root_variant, Path::new("verdicts/target.bin"), None),
+                Err(FsError::Refused(_))
+            ));
+            assert!(matches!(
+                write_atomic_under(&root_variant, Path::new("verdicts/target.bin"), b"mutated"),
+                Err(FsError::Refused(_))
+            ));
+        }
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"original-outside");
+
+        // 3. Managed child directory (`verdicts/`) being a symlink under a real root is refused.
+        let root_with_linked_sub = base.join("root_linked_sub");
+        std::fs::create_dir_all(&root_with_linked_sub).unwrap();
+        symlink(outside_root.join("verdicts"), root_with_linked_sub.join("verdicts")).unwrap();
+        assert!(matches!(
+            read_regular_under(&root_with_linked_sub, Path::new("verdicts/target.bin"), None),
+            Err(FsError::Refused(_))
+        ));
+        assert!(matches!(
+            write_atomic_under(&root_with_linked_sub, Path::new("verdicts/target.bin"), b"mutated"),
+            Err(FsError::Refused(_))
+        ));
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"original-outside");
+
+        // 4. Entry file itself being a symlink under a real root + subdir is refused.
+        let linked_file = real_root.join("verdicts/link.bin");
         symlink(&outside_file, &linked_file).unwrap();
         assert!(matches!(
-            read_regular_nofollow(&linked_file, None),
+            read_regular_under(&real_root, Path::new("verdicts/link.bin"), None),
             Err(FsError::Refused(_))
         ));
         assert!(matches!(
-            exists_regular_nofollow(&linked_file),
+            exists_regular_under(&real_root, Path::new("verdicts/link.bin")),
             Err(FsError::Refused(_))
         ));
         assert!(matches!(
-            write_atomic_nofollow(&linked_file, b"mutated"),
-            Err(FsError::Refused(_))
-        ));
-        assert_eq!(std::fs::read(&outside_file).unwrap(), b"original-outside");
-
-        // Symlinked parent directory is refused on read and write without mutating target.
-        let linked_dir = root.join("linked_parent");
-        symlink(&outside_dir, &linked_dir).unwrap();
-        let through_linked = linked_dir.join("target.bin");
-        assert!(matches!(
-            read_regular_nofollow(&through_linked, None),
-            Err(FsError::Refused(_))
-        ));
-        assert!(matches!(
-            write_atomic_nofollow(&through_linked, b"mutated"),
+            write_atomic_under(&real_root, Path::new("verdicts/link.bin"), b"mutated"),
             Err(FsError::Refused(_))
         ));
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"original-outside");
 
-        // Broken symlink parent is refused without creating its target.
-        let missing_target = root.join("never_created");
-        let broken_link = root.join("broken_parent");
-        symlink(&missing_target, &broken_link).unwrap();
+        // 5. Broken symlink root is refused without creating its target.
+        let missing_target = base.join("never_created");
+        let broken_root = base.join("broken_root");
+        symlink(&missing_target, &broken_root).unwrap();
         assert!(matches!(
-            write_atomic_nofollow(&broken_link.join("x.bin"), b"data"),
+            write_atomic_under(&broken_root, Path::new("verdicts/x.bin"), b"data"),
             Err(FsError::Refused(_))
         ));
         assert!(!missing_target.exists());
 
-        // Atomic overwrite preserves restricted modes (0600 and read-only 0400).
-        for expected_mode in [0o600u32, 0o400u32] {
-            let p = real_dir.join(format!("mode_{expected_mode:o}.bin"));
+        // 6. Atomic overwrite preserves restricted modes including 0600, read-only 0400,
+        //    write-only 0200, and 0000 (via fstatat AT_SYMLINK_NOFOLLOW, never widening to 0644).
+        for expected_mode in [0o600u32, 0o400u32, 0o200u32, 0o000u32] {
+            let rel_name = format!("verdicts/mode_{expected_mode:o}.bin");
+            let rel = Path::new(&rel_name);
+            let p = real_root.join(rel);
             std::fs::write(&p, b"old-torn").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(expected_mode)).unwrap();
-            write_atomic_nofollow(&p, b"repaired-body").unwrap();
-            assert_eq!(read_regular_nofollow(&p, None).unwrap(), b"repaired-body");
-            let actual = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(actual, expected_mode);
+            write_atomic_under(&real_root, rel, b"repaired-body").unwrap();
+            let actual = std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, expected_mode,
+                "mode {expected_mode:o} was altered to {actual:o} on overwrite"
+            );
+            // Restore read bit temporarily to verify the written payload bytes.
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_regular_under(&real_root, rel, None).unwrap(), b"repaired-body");
         }
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn concurrent_writers_leave_valid_payload_and_zero_stray_tmps() {
         let root = test_root("concurrent");
-        let shared = root.join("shared.bin");
-        let (threads, iters) = if cfg!(miri) { (2usize, 2usize) } else { (8usize, 12usize) };
-        let mut handles = Vec::with_capacity(threads);
-        for tid in 0..threads {
-            let p = shared.clone();
+        let rel = Path::new("verdicts/shared.bin");
+        let mut handles = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let r = root.clone();
             handles.push(std::thread::spawn(move || {
                 let body = format!("writer-{tid:02}-{}", "a".repeat(48));
-                for _ in 0..iters {
-                    write_atomic_nofollow(&p, body.as_bytes()).unwrap();
-                    let read_back = read_regular_nofollow(&p, None).unwrap();
+                for _ in 0..12 {
+                    write_atomic_under(&r, rel, body.as_bytes()).unwrap();
+                    let read_back = read_regular_under(&r, rel, None).unwrap();
                     assert!(read_back.starts_with(b"writer-"));
                 }
             }));
@@ -1062,7 +1563,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let leftover_tmps: Vec<_> = std::fs::read_dir(&root)
+        let leftover_tmps: Vec<_> = std::fs::read_dir(root.join("verdicts"))
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))

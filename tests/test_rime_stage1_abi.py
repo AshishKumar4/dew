@@ -809,25 +809,54 @@ def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[
     # CUDA 12 `nvidia.cuda_nvcc` ships no sibling `nvdisasm` yet must discover `nvdisasm` via
     # `dew._devices.nvdisasm()` and assemble `sm_103a` on CUDA 12.9+ without hardcoded gates.
     if importlib.util.find_spec("nvidia.cuda_nvcc") is not None:
-        cu12_ptxas, cu12_nvdisasm = _rime.resolve_cuda_tools(preferred_package="nvidia.cuda_nvcc")
+        cu12_ptxas, cu12_nvdisasm = _rime.resolve_cuda_tools(
+            preferred_package="nvidia.cuda_nvcc", include_nvdisasm=True
+        )
         assert cu12_nvdisasm is not None and cu12_nvdisasm.is_file()
         cu12_img = _rime.compile_gemm_bf16_leaf(
             "sm_103a", ptxas_path=str(cu12_ptxas), scratch_dir=str(tmp_path), with_sass=True
         )
         assert cu12_img.sass is not None and not cu12_img.sass.has_spills
 
-    # Explicit `ptxas` without a sibling `nvdisasm` still resolves `nvdisasm` via `_devices`,
-    # and explicit `with_sass=True` fails loudly when no `nvdisasm` is available.
+    # Explicit `ptxas` without a sibling `nvdisasm` still resolves `nvdisasm` via `_devices` when
+    # auditing SASS, skips `nvdisasm` completely when keying or compiling with `with_sass=False`,
+    # and fails loudly when `with_sass=True` cannot resolve or probe `nvdisasm`.
     iso_bin = tmp_path / "isolated_bin"
     iso_bin.mkdir()
     iso_ptxas = iso_bin / "ptxas"
     iso_ptxas.symlink_to(ptxas_path)
-    iso_tc = _rime.resolve_cuda_toolchain(ptxas_path=str(iso_ptxas), require_compiler=True)
+    iso_tc = _rime.resolve_cuda_toolchain(
+        ptxas_path=str(iso_ptxas), require_compiler=True, need_nvdisasm=True
+    )
     assert iso_tc.nvdisasm is not None and iso_tc.nvdisasm.is_file()
     iso_img = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
     )
     assert iso_img.sass is not None and not iso_img.sass.has_spills
+
+    def _broken_nvdisasm() -> Path | None:
+        raise RuntimeError("nvdisasm version probe failed")
+
+    plain_tc = _rime.resolve_cuda_toolchain(
+        ptxas_path=str(iso_ptxas), require_compiler=True, nvdisasm_resolver=_broken_nvdisasm
+    )
+    assert plain_tc.ptxas == iso_ptxas.resolve() and plain_tc.nvdisasm is None
+    plain_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a",
+        ptxas_path=str(iso_ptxas),
+        scratch_dir=str(tmp_path),
+        with_sass=False,
+        nvdisasm_resolver=_broken_nvdisasm,
+    )
+    assert plain_img.sass is None and plain_img.image_digest == iso_img.image_digest
+    with pytest.raises(RuntimeError, match="nvdisasm version probe failed"):
+        _rime.compile_gemm_bf16_leaf(
+            "sm_90a",
+            ptxas_path=str(iso_ptxas),
+            scratch_dir=str(tmp_path),
+            with_sass=True,
+            nvdisasm_resolver=_broken_nvdisasm,
+        )
 
     with pytest.raises(FileNotFoundError):
         _rime.compile_gemm_bf16_leaf(
@@ -890,7 +919,29 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
     assert plan_tn.input_output_aliases == {2: 0}
     assert plan_tn.operand_views[0].leading_dim() == _M
 
-    ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
+    # 64-bit K >= 2^32 fits in a single-block grid without truncation; grid > u32::MAX fails loudly.
+    plan_large_k = _rime.GemmLaunchPlan.derive(
+        (1, 1 << 32),
+        (1 << 32, 1),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_large_k.grid == (1, 1, 1)
+    with pytest.raises(ValueError, match="32-bit launch dimension"):
+        _rime.GemmLaunchPlan.derive(
+            (1, 16),
+            (16, (1 << 32) * _rime.GEMM_LEAF_TILE),
+            dtype="bfloat16",
+            transpose_a=False,
+            transpose_b=False,
+            accumulate_inplace=False,
+            target_sm="sm_90a",
+        )
+
+    ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools(include_nvdisasm=True)
     assert nvdisasm_path is not None and nvdisasm_path.is_file()
     fp = _rime.probe_ptxas_binary(str(ptxas_path), ["--gpu-name", "sm_90a", "-O3"])
     ver = fp["version"]
@@ -1035,10 +1086,14 @@ def test_preassembly_schedule_keys_and_unified_cuda_toolchain(tmp_path, monkeypa
     k_asm_b = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_b))
 
     with monkeypatch.context() as patched:
+        from dew import _devices
+
+        patched.setattr(_devices, "nvdisasm", lambda: (_ for _ in ()).throw(RuntimeError("broken nvdisasm")))
         patched.setenv("DEW_PTXAS", str(fake_ptxas_a))
         tc_env_a = _rime.resolve_cuda_toolchain(ptxas_path=None, require_compiler=True)
         k_env_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
-    assert tc_env_a == tc_a and k_env_a == k_asm_a
+        k_explicit_broken = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_a))
+    assert tc_env_a == tc_a and k_env_a == k_asm_a and k_explicit_broken == k_asm_a
     assert len({k_default, k_asm_a, k_asm_b}) == 3
 
     # Truly compiler-free runtime-only hosts (zero assembler metadata): cuda13 -> cu13 pinned producer,

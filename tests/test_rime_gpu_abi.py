@@ -216,7 +216,7 @@ def _active_gpu_target_sm():
 
 def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path, monkeypatch) -> None:
     dev, target_sm = _active_gpu_target_sm()
-    ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
+    ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools(include_nvdisasm=True)
     assert nvdisasm_path is not None and nvdisasm_path.is_file()
     compiled_img = _rime.compile_gemm_bf16_leaf(
         target_sm,

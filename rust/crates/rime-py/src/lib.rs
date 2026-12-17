@@ -648,9 +648,9 @@ fn decode_launch_descriptor<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<
 }
 
 #[pyfunction]
-#[pyo3(signature = (dir=None))]
-fn set_persistent_cache_dir(dir: Option<String>) {
-    registry::set_persistent_cache_dir(dir.map(PathBuf::from));
+#[pyo3(signature = (dir=None, subdir=None))]
+fn set_persistent_cache_dir(dir: Option<String>, subdir: Option<String>) {
+    registry::set_persistent_cache_location(dir.map(PathBuf::from), subdir.map(PathBuf::from));
 }
 
 #[pyfunction]

@@ -28,183 +28,96 @@ pub const CANON_VERSION: u32 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
-/// Semantic tag for every canonical graph node kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum NodeKind {
-    Null = 0,
-    Bool = 1,
-    Int = 2,
-    FloatBits = 3,
-    ComplexBits = 4,
-    Str = 5,
-    Bytes = 6,
-    DType = 7,
-    ScalarArray = 8,
-    NdArray = 9,
-    JaxArray = 10,
-    Sequence = 11,
-    Set = 12,
-    Map = 13,
-    MapEntry = 14,
-    Record = 15,
-    NamedField = 16,
-    Named = 17,
-    Class = 18,
-    Own = 19,
-    ClassDef = 20,
-    GeneratedField = 21,
-    Function = 22,
-    FunctionReads = 23,
-    Module = 24,
-    Logger = 25,
-    Partial = 26,
-    Method = 27,
-    Jit = 28,
-    OuterProgram = 29,
-    Native = 30,
-    Stateless = 31,
-    MadeClass = 32,
-    Object = 33,
-    Format = 34,
-    LayoutAuto = 35,
-    Device = 36,
-    DeviceSharding = 37,
-    Traceback = 38,
-    TreeNode = 39,
-    TreeLeaf = 40,
-    TreeNone = 41,
-    Converter = 42,
-    LibrarySentinel = 43,
-    CustomRule = 44,
-    KnownOverride = 45,
-    Missing = 46,
-    Unspecified = 47,
-    UnorderedSet = 48,
-    UnorderedMap = 49,
+macro_rules! define_node_kinds {
+    ( $( $variant:ident => ($name:literal, $tag:literal) ),* $(,)? ) => {
+        /// Semantic tag for every canonical graph node kind.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum NodeKind {
+            $( $variant = $tag ),*
+        }
+
+        impl NodeKind {
+            /// Canonical `(NAME, tag)` table exported once to Python encoders (`dew._stated` and
+            /// `dew._rime.capture`) so `NodeKind` numeric tags have a single Rust owner.
+            pub const ALL_TAGS: &'static [(&'static str, u8)] = &[
+                $( ($name, Self::$variant as u8) ),*
+            ];
+
+            pub const fn from_u8(raw: u8) -> Option<Self> {
+                match raw {
+                    $( $tag => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl NodeKind {
-    /// Canonical `(NAME, tag)` table exported once to Python encoders (`dew._stated` and
-    /// `dew._rime.capture`) so `NodeKind` numeric tags have a single Rust owner.
-    pub const ALL_TAGS: &'static [(&'static str, u8)] = &[
-        ("NULL", Self::Null as u8),
-        ("BOOL", Self::Bool as u8),
-        ("INT", Self::Int as u8),
-        ("FLOAT_BITS", Self::FloatBits as u8),
-        ("COMPLEX_BITS", Self::ComplexBits as u8),
-        ("STR", Self::Str as u8),
-        ("BYTES", Self::Bytes as u8),
-        ("DTYPE", Self::DType as u8),
-        ("SCALAR_ARRAY", Self::ScalarArray as u8),
-        ("ND_ARRAY", Self::NdArray as u8),
-        ("JAX_ARRAY", Self::JaxArray as u8),
-        ("SEQUENCE", Self::Sequence as u8),
-        ("SET", Self::Set as u8),
-        ("MAP", Self::Map as u8),
-        ("MAP_ENTRY", Self::MapEntry as u8),
-        ("RECORD", Self::Record as u8),
-        ("NAMED_FIELD", Self::NamedField as u8),
-        ("NAMED", Self::Named as u8),
-        ("CLASS", Self::Class as u8),
-        ("OWN", Self::Own as u8),
-        ("CLASS_DEF", Self::ClassDef as u8),
-        ("GENERATED_FIELD", Self::GeneratedField as u8),
-        ("FUNCTION", Self::Function as u8),
-        ("FUNCTION_READS", Self::FunctionReads as u8),
-        ("MODULE", Self::Module as u8),
-        ("LOGGER", Self::Logger as u8),
-        ("PARTIAL", Self::Partial as u8),
-        ("METHOD", Self::Method as u8),
-        ("JIT", Self::Jit as u8),
-        ("OUTER_PROGRAM", Self::OuterProgram as u8),
-        ("NATIVE", Self::Native as u8),
-        ("STATELESS", Self::Stateless as u8),
-        ("MADE_CLASS", Self::MadeClass as u8),
-        ("OBJECT", Self::Object as u8),
-        ("FORMAT", Self::Format as u8),
-        ("LAYOUT_AUTO", Self::LayoutAuto as u8),
-        ("DEVICE", Self::Device as u8),
-        ("DEVICE_SHARDING", Self::DeviceSharding as u8),
-        ("TRACEBACK", Self::Traceback as u8),
-        ("TREE_NODE", Self::TreeNode as u8),
-        ("TREE_LEAF", Self::TreeLeaf as u8),
-        ("TREE_NONE", Self::TreeNone as u8),
-        ("CONVERTER", Self::Converter as u8),
-        ("LIBRARY_SENTINEL", Self::LibrarySentinel as u8),
-        ("CUSTOM_RULE", Self::CustomRule as u8),
-        ("KNOWN_OVERRIDE", Self::KnownOverride as u8),
-        ("MISSING", Self::Missing as u8),
-        ("UNSPECIFIED", Self::Unspecified as u8),
-        ("UNORDERED_SET", Self::UnorderedSet as u8),
-        ("UNORDERED_MAP", Self::UnorderedMap as u8),
-    ];
-
-    pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Null),
-            1 => Some(Self::Bool),
-            2 => Some(Self::Int),
-            3 => Some(Self::FloatBits),
-            4 => Some(Self::ComplexBits),
-            5 => Some(Self::Str),
-            6 => Some(Self::Bytes),
-            7 => Some(Self::DType),
-            8 => Some(Self::ScalarArray),
-            9 => Some(Self::NdArray),
-            10 => Some(Self::JaxArray),
-            11 => Some(Self::Sequence),
-            12 => Some(Self::Set),
-            13 => Some(Self::Map),
-            14 => Some(Self::MapEntry),
-            15 => Some(Self::Record),
-            16 => Some(Self::NamedField),
-            17 => Some(Self::Named),
-            18 => Some(Self::Class),
-            19 => Some(Self::Own),
-            20 => Some(Self::ClassDef),
-            21 => Some(Self::GeneratedField),
-            22 => Some(Self::Function),
-            23 => Some(Self::FunctionReads),
-            24 => Some(Self::Module),
-            25 => Some(Self::Logger),
-            26 => Some(Self::Partial),
-            27 => Some(Self::Method),
-            28 => Some(Self::Jit),
-            29 => Some(Self::OuterProgram),
-            30 => Some(Self::Native),
-            31 => Some(Self::Stateless),
-            32 => Some(Self::MadeClass),
-            33 => Some(Self::Object),
-            34 => Some(Self::Format),
-            35 => Some(Self::LayoutAuto),
-            36 => Some(Self::Device),
-            37 => Some(Self::DeviceSharding),
-            38 => Some(Self::Traceback),
-            39 => Some(Self::TreeNode),
-            40 => Some(Self::TreeLeaf),
-            41 => Some(Self::TreeNone),
-            42 => Some(Self::Converter),
-            43 => Some(Self::LibrarySentinel),
-            44 => Some(Self::CustomRule),
-            45 => Some(Self::KnownOverride),
-            46 => Some(Self::Missing),
-            47 => Some(Self::Unspecified),
-            48 => Some(Self::UnorderedSet),
-            49 => Some(Self::UnorderedMap),
-            _ => None,
-        }
-    }
+define_node_kinds! {
+    Null => ("NULL", 0),
+    Bool => ("BOOL", 1),
+    Int => ("INT", 2),
+    FloatBits => ("FLOAT_BITS", 3),
+    ComplexBits => ("COMPLEX_BITS", 4),
+    Str => ("STR", 5),
+    Bytes => ("BYTES", 6),
+    DType => ("DTYPE", 7),
+    ScalarArray => ("SCALAR_ARRAY", 8),
+    NdArray => ("ND_ARRAY", 9),
+    JaxArray => ("JAX_ARRAY", 10),
+    Sequence => ("SEQUENCE", 11),
+    Set => ("SET", 12),
+    Map => ("MAP", 13),
+    MapEntry => ("MAP_ENTRY", 14),
+    Record => ("RECORD", 15),
+    NamedField => ("NAMED_FIELD", 16),
+    Named => ("NAMED", 17),
+    Class => ("CLASS", 18),
+    Own => ("OWN", 19),
+    ClassDef => ("CLASS_DEF", 20),
+    GeneratedField => ("GENERATED_FIELD", 21),
+    Function => ("FUNCTION", 22),
+    FunctionReads => ("FUNCTION_READS", 23),
+    Module => ("MODULE", 24),
+    Logger => ("LOGGER", 25),
+    Partial => ("PARTIAL", 26),
+    Method => ("METHOD", 27),
+    Jit => ("JIT", 28),
+    OuterProgram => ("OUTER_PROGRAM", 29),
+    Native => ("NATIVE", 30),
+    Stateless => ("STATELESS", 31),
+    MadeClass => ("MADE_CLASS", 32),
+    Object => ("OBJECT", 33),
+    Format => ("FORMAT", 34),
+    LayoutAuto => ("LAYOUT_AUTO", 35),
+    Device => ("DEVICE", 36),
+    DeviceSharding => ("DEVICE_SHARDING", 37),
+    Traceback => ("TRACEBACK", 38),
+    TreeNode => ("TREE_NODE", 39),
+    TreeLeaf => ("TREE_LEAF", 40),
+    TreeNone => ("TREE_NONE", 41),
+    Converter => ("CONVERTER", 42),
+    LibrarySentinel => ("LIBRARY_SENTINEL", 43),
+    CustomRule => ("CUSTOM_RULE", 44),
+    KnownOverride => ("KNOWN_OVERRIDE", 45),
+    Missing => ("MISSING", 46),
+    Unspecified => ("UNSPECIFIED", 47),
+    UnorderedSet => ("UNORDERED_SET", 48),
+    UnorderedMap => ("UNORDERED_MAP", 49),
 }
 
 const _: () = {
     // Compile-time guarantee that `NodeKind::ALL_TAGS` covers every tag `0..ALL_TAGS.len()` densely
-    // and matches `NodeKind::from_u8` 1-to-1.
+    // and that every tag round-trips through `NodeKind::from_u8` back to the exact same tag.
     let mut idx = 0usize;
     while idx < NodeKind::ALL_TAGS.len() {
         let (_, tag) = NodeKind::ALL_TAGS[idx];
         assert!(tag as usize == idx);
-        assert!(NodeKind::from_u8(tag).is_some());
+        match NodeKind::from_u8(tag) {
+            Some(kind) => assert!(kind as u8 == tag),
+            None => panic!("missing NodeKind::from_u8 variant"),
+        }
         idx += 1;
     }
     assert!(NodeKind::from_u8(NodeKind::ALL_TAGS.len() as u8).is_none());

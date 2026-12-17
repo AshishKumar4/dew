@@ -446,13 +446,29 @@ unsafe fn extract_gemm_buffers_and_meta(
     let b_dims = unsafe { std::slice::from_raw_parts(buf_b.dims, 2) };
     let c_dims = unsafe { std::slice::from_raw_parts(buf_c.dims, 2) };
 
-    let m = c_dims[0] as u32;
-    let n = c_dims[1] as u32;
-    let k = a_dims[1] as u32;
+    let parse_dim = |v: i64, label: &str| -> Result<u64, String> {
+        u64::try_from(v).map_err(|_| format!("negative GEMM dimension {label}={v}"))
+    };
+    let a_m = parse_dim(a_dims[0], "A[0]")?;
+    let a_k = parse_dim(a_dims[1], "A[1]")?;
+    let b_k = parse_dim(b_dims[0], "B[0]")?;
+    let b_n = parse_dim(b_dims[1], "B[1]")?;
+    let m = parse_dim(c_dims[0], "C[0]")?;
+    let n = parse_dim(c_dims[1], "C[1]")?;
+    let k = a_k;
 
-    if a_dims[0] as u32 != m || b_dims[0] as u32 != k || b_dims[1] as u32 != n {
+    if a_m != m || b_k != k || b_n != n {
         return Err(format!(
             "GEMM shape mismatch: A={a_dims:?}, B={b_dims:?}, C={c_dims:?}"
+        ));
+    }
+
+    let grid_n_cov = u64::from(state.desc.grid[0]).saturating_mul(u64::from(state.desc.block[0]));
+    let grid_m_cov = u64::from(state.desc.grid[1]).saturating_mul(u64::from(state.desc.block[1]));
+    if grid_n_cov < n || grid_m_cov < m {
+        return Err(format!(
+            "GEMM launch grid {:?} x block {:?} does not cover output ({m}, {n})",
+            state.desc.grid, state.desc.block
         ));
     }
 
@@ -881,20 +897,49 @@ pub unsafe extern "C" fn rime_cpu_abi_handler(
                     Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
                 };
 
-            let m = meta.m as usize;
-            let n = meta.n as usize;
-            let k = meta.k as usize;
-            let lda = meta.lda as usize;
-            let ldb = meta.ldb as usize;
-            let ldc = meta.ldc as usize;
+            let m = match usize::try_from(meta.m) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "M exceeds usize") },
+            };
+            let n = match usize::try_from(meta.n) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "N exceeds usize") },
+            };
+            let k = match usize::try_from(meta.k) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "K exceeds usize") },
+            };
+            let lda = match usize::try_from(meta.lda) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "lda exceeds usize") },
+            };
+            let ldb = match usize::try_from(meta.ldb) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "ldb exceeds usize") },
+            };
+            let ldc = match usize::try_from(meta.ldc) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "ldc exceeds usize") },
+            };
+            let (Some(a_len), Some(b_len), Some(c_len)) =
+                (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+            else {
+                return unsafe {
+                    make_error(
+                        api,
+                        XLA_FFI_ERR_INVALID_ARGUMENT,
+                        "GEMM buffer element count overflows usize",
+                    )
+                };
+            };
             let trans_a = (meta.flags & FLAG_TRANSPOSE_A) != 0;
             let trans_b = (meta.flags & FLAG_TRANSPOSE_B) != 0;
             let accumulate = (meta.flags & FLAG_ACCUMULATE_INPLACE) != 0;
 
             // SAFETY: XLA guarantees valid, properly aligned CPU buffers matching validated dims.
-            let a = unsafe { std::slice::from_raw_parts(ptr_a as *const u16, m * k) };
-            let b = unsafe { std::slice::from_raw_parts(ptr_b as *const u16, k * n) };
-            let c = unsafe { std::slice::from_raw_parts_mut(ptr_c as *mut u16, m * n) };
+            let a = unsafe { std::slice::from_raw_parts(ptr_a as *const u16, a_len) };
+            let b = unsafe { std::slice::from_raw_parts(ptr_b as *const u16, b_len) };
+            let c = unsafe { std::slice::from_raw_parts_mut(ptr_c as *mut u16, c_len) };
 
             for row in 0..m {
                 for col in 0..n {
@@ -938,4 +983,163 @@ fn f32_to_bf16_rn(val: f32) -> u16 {
     let lsb = (bits >> 16) & 1;
     let rounding_bias = 0x7fffu32 + lsb;
     ((bits.wrapping_add(rounding_bias)) >> 16) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::tests::minimal_elf_cubin;
+    use rime_facts::TargetSm;
+
+    fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
+        let cubin = minimal_elf_cubin();
+        let digest = *blake3::hash(&cubin).as_bytes();
+        let image = Arc::new(ImageEntry {
+            image_digest: digest,
+            recipe_key: [0x11; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_gemm_bf16_leaf".into(),
+            smem_bytes: 1024,
+            uses_pdl: false,
+            required_features: 0,
+            reg_count: 32,
+            frame_bytes: 0,
+            cubin,
+        });
+        let desc = LaunchDescriptor {
+            abi_version: crate::bundle::LAUNCH_ABI_VERSION,
+            image_digest: digest,
+            recipe_key: [0x11; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_gemm_bf16_leaf".into(),
+            grid,
+            block: [16, 16, 1],
+            cluster: [0, 0, 0],
+            smem_bytes: 1024,
+            flags,
+            num_args: 2,
+            num_rets: 1,
+        };
+        SiteState {
+            desc,
+            image,
+            xla_kernel: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    fn make_buffer(data: *mut c_void, dims: &[i64; 2]) -> XLA_FFI_Buffer {
+        XLA_FFI_Buffer {
+            struct_size: std::mem::size_of::<XLA_FFI_Buffer>(),
+            extension_start: ptr::null_mut(),
+            dtype: XLA_FFI_DTYPE_BF16,
+            data,
+            rank: 2,
+            dims: dims.as_ptr(),
+        }
+    }
+
+    #[test]
+    fn extract_gemm_meta_preserves_64bit_k_at_u32_max_and_2_pow_32_without_truncation() {
+        let state = sample_site_state([1, 1, 1], 0);
+        let mut dummy_a = 0u16;
+        let mut dummy_b = 0u16;
+        let mut dummy_c = 0u16;
+        for k_dim in [i64::from(u32::MAX), 1i64 << 32, (1i64 << 32) + 7] {
+            let a_dims = [1i64, k_dim];
+            let b_dims = [k_dim, 1i64];
+            let c_dims = [1i64, 1i64];
+            let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &a_dims);
+            let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &b_dims);
+            let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &c_dims);
+            let mut arg_types = [XLA_FFI_ARG_TYPE_BUFFER, XLA_FFI_ARG_TYPE_BUFFER];
+            let mut arg_ptrs = [
+                (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+                (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            ];
+            let mut ret_types = [XLA_FFI_RET_TYPE_BUFFER];
+            let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+            let mut frame = XLA_FFI_CallFrame {
+                struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+                extension_start: ptr::null_mut(),
+                api: ptr::null(),
+                ctx: ptr::null_mut(),
+                stage: XLA_FFI_STAGE_EXECUTE,
+                args: XLA_FFI_Args {
+                    struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                    extension_start: ptr::null_mut(),
+                    size: 2,
+                    types: arg_types.as_mut_ptr(),
+                    args: arg_ptrs.as_mut_ptr(),
+                },
+                rets: XLA_FFI_Rets {
+                    struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                    extension_start: ptr::null_mut(),
+                    size: 1,
+                    types: ret_types.as_mut_ptr(),
+                    rets: ret_ptrs.as_mut_ptr(),
+                },
+                attrs: XLA_FFI_Attrs {
+                    struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                    extension_start: ptr::null_mut(),
+                    size: 0,
+                    types: ptr::null_mut(),
+                    names: ptr::null_mut(),
+                    attrs: ptr::null_mut(),
+                },
+            };
+            let (_, _, _, meta) =
+                unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.unwrap();
+            assert_eq!(meta.m, 1);
+            assert_eq!(meta.n, 1);
+            assert_eq!(meta.k, k_dim as u64);
+            assert_eq!(meta.lda, k_dim as u64);
+            assert_eq!(meta.ldb, 1);
+            assert_eq!(meta.ldc, 1);
+        }
+
+        // Mismatch where A[1] = 2^32 vs B[0] = 0 (equal modulo 2^32!) MUST be rejected.
+        let a_dims = [1i64, 1i64 << 32];
+        let b_dims = [0i64, 1i64];
+        let c_dims = [1i64, 1i64];
+        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &a_dims);
+        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &b_dims);
+        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &c_dims);
+        let mut arg_types = [XLA_FFI_ARG_TYPE_BUFFER, XLA_FFI_ARG_TYPE_BUFFER];
+        let mut arg_ptrs = [
+            (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_types = [XLA_FFI_RET_TYPE_BUFFER];
+        let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        let mut frame = XLA_FFI_CallFrame {
+            struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+            extension_start: ptr::null_mut(),
+            api: ptr::null(),
+            ctx: ptr::null_mut(),
+            stage: XLA_FFI_STAGE_EXECUTE,
+            args: XLA_FFI_Args {
+                struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                extension_start: ptr::null_mut(),
+                size: 2,
+                types: arg_types.as_mut_ptr(),
+                args: arg_ptrs.as_mut_ptr(),
+            },
+            rets: XLA_FFI_Rets {
+                struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                extension_start: ptr::null_mut(),
+                size: 1,
+                types: ret_types.as_mut_ptr(),
+                rets: ret_ptrs.as_mut_ptr(),
+            },
+            attrs: XLA_FFI_Attrs {
+                struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                names: ptr::null_mut(),
+                attrs: ptr::null_mut(),
+            },
+        };
+        assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.is_err());
+    }
 }

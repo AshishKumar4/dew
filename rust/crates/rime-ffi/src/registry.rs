@@ -28,9 +28,35 @@ const SCHEDULE_REF_MAGIC: &[u8; 8] = b"RIMEREF1";
 const SCHEDULE_REF_DOMAIN: &[u8] = b"dew.rime.sched_ref.v1";
 const SCHEDULE_REF_LEN: usize = 8 + 32 + 32 + 32;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistentCacheLocation {
+    root: PathBuf,
+    subdir: Option<PathBuf>,
+}
+
+impl PersistentCacheLocation {
+    fn full_dir(&self) -> PathBuf {
+        match &self.subdir {
+            Some(sub) => self.root.join(sub),
+            None => self.root.clone(),
+        }
+    }
+
+    fn entry_rel(&self, filename: &str) -> PathBuf {
+        match &self.subdir {
+            Some(sub) => sub.join(filename),
+            None => PathBuf::from(filename),
+        }
+    }
+
+    fn entry_display(&self, filename: &str) -> PathBuf {
+        self.full_dir().join(filename)
+    }
+}
+
 static REGISTRY: OnceLock<RwLock<HashMap<[u8; 32], Arc<ImageEntry>>>> = OnceLock::new();
 static SCHEDULE_REFS: OnceLock<RwLock<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
-static PERSISTENT_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static PERSISTENT_DIR: OnceLock<RwLock<Option<PersistentCacheLocation>>> = OnceLock::new();
 
 fn table() -> &'static RwLock<HashMap<[u8; 32], Arc<ImageEntry>>> {
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
@@ -40,50 +66,66 @@ fn schedule_ref_table() -> &'static RwLock<HashMap<[u8; 32], [u8; 32]>> {
     SCHEDULE_REFS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn persistent_slot() -> &'static RwLock<Option<PathBuf>> {
+fn persistent_slot() -> &'static RwLock<Option<PersistentCacheLocation>> {
     PERSISTENT_DIR.get_or_init(|| RwLock::new(None))
 }
 
-/// Configures the optional content-addressed persistent image cache directory (e.g.
-/// `<jax_compilation_cache_dir>/rime_images`). Passing `None` disables disk lookup/persistence.
-pub fn set_persistent_cache_dir(dir: Option<PathBuf>) {
-    let mut guard = persistent_slot()
-        .write()
-        .expect("persistent cache dir lock poisoned");
-    *guard = dir;
-}
-
-/// Returns the currently configured persistent image cache directory, if any.
-pub fn persistent_cache_dir() -> Option<PathBuf> {
+fn persistent_location() -> Option<PersistentCacheLocation> {
     persistent_slot()
         .read()
         .expect("persistent cache dir lock poisoned")
         .clone()
 }
 
-fn cache_entry_path(dir: &Path, digest: &[u8; 32]) -> PathBuf {
-    dir.join(format!("{}.rimekb", to_hex(digest)))
+/// Configures the optional content-addressed persistent image cache directory rooted at `root`
+/// (with optional managed relative subdirectory `subdir`, e.g. `root = jax_compilation_cache_dir`,
+/// `subdir = Some("rime_images")`). Passing `None` disables disk lookup/persistence.
+pub fn set_persistent_cache_location(root: Option<PathBuf>, subdir: Option<PathBuf>) {
+    let loc = root.map(|r| PersistentCacheLocation {
+        root: r,
+        subdir: subdir.filter(|s| !s.as_os_str().is_empty()),
+    });
+    let mut guard = persistent_slot()
+        .write()
+        .expect("persistent cache dir lock poisoned");
+    *guard = loc;
 }
 
-fn schedule_ref_path(dir: &Path, schedule_key: &[u8; 32]) -> PathBuf {
-    dir.join(format!("{}.rimeref", to_hex(schedule_key)))
+/// Configures a direct persistent image cache root directory (`subdir = None`).
+pub fn set_persistent_cache_dir(dir: Option<PathBuf>) {
+    set_persistent_cache_location(dir, None);
+}
+
+/// Returns the currently configured persistent image cache directory, if any.
+pub fn persistent_cache_dir() -> Option<PathBuf> {
+    persistent_location().map(|loc| loc.full_dir())
+}
+
+fn cache_entry_filename(digest: &[u8; 32]) -> String {
+    format!("{}.rimekb", to_hex(digest))
+}
+
+fn schedule_ref_filename(schedule_key: &[u8; 32]) -> String {
+    format!("{}.rimeref", to_hex(schedule_key))
 }
 
 fn persist_entry_if_configured(entry: &ImageEntry) -> Result<(), FfiError> {
-    let Some(dir) = persistent_cache_dir() else {
+    let Some(loc) = persistent_location() else {
         return Ok(());
     };
-    let final_path = cache_entry_path(&dir, &entry.image_digest);
-    if rime_fs::exists_regular_nofollow(&final_path)
-        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))?
+    let fname = cache_entry_filename(&entry.image_digest);
+    let rel = loc.entry_rel(&fname);
+    let display = loc.entry_display(&fname);
+    if rime_fs::exists_regular_under(&loc.root, &rel)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))?
     {
         return Ok(());
     }
     let mut single = KernelBundle::new();
     single.entries.insert(entry.image_digest, entry.clone());
     let encoded = single.encode();
-    rime_fs::write_atomic_nofollow(&final_path, &encoded)
-        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))
+    rime_fs::write_atomic_under(&loc.root, &rel, &encoded)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))
 }
 
 fn encode_schedule_ref(schedule_key: &[u8; 32], image_digest: &[u8; 32]) -> [u8; SCHEDULE_REF_LEN] {
@@ -128,18 +170,20 @@ fn persist_schedule_ref_if_configured(
     schedule_key: &[u8; 32],
     image_digest: &[u8; 32],
 ) -> Result<(), FfiError> {
-    let Some(dir) = persistent_cache_dir() else {
+    let Some(loc) = persistent_location() else {
         return Ok(());
     };
-    let final_path = schedule_ref_path(&dir, schedule_key);
-    if rime_fs::exists_regular_nofollow(&final_path)
-        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))?
+    let fname = schedule_ref_filename(schedule_key);
+    let rel = loc.entry_rel(&fname);
+    let display = loc.entry_display(&fname);
+    if rime_fs::exists_regular_under(&loc.root, &rel)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))?
     {
         return Ok(());
     }
     let encoded = encode_schedule_ref(schedule_key, image_digest);
-    rime_fs::write_atomic_nofollow(&final_path, &encoded)
-        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))
+    rime_fs::write_atomic_under(&loc.root, &rel, &encoded)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))
 }
 
 /// Verifies and installs a single kernel image into the registry (and atomically persists it into
@@ -163,11 +207,13 @@ pub fn install_schedule_ref(
     // Ensure the referenced image is installed, verified, and present in the active cache dir.
     let entry = get_verified(image_digest)?;
     persist_entry_if_configured(&entry)?;
-    if let Some(dir) = persistent_cache_dir() {
-        let final_path = schedule_ref_path(&dir, schedule_key);
+    if let Some(loc) = persistent_location() {
+        let fname = schedule_ref_filename(schedule_key);
+        let rel = loc.entry_rel(&fname);
+        let display = loc.entry_display(&fname);
         let encoded = encode_schedule_ref(schedule_key, image_digest);
-        rime_fs::write_atomic_nofollow(&final_path, &encoded)
-            .map_err(|err| FfiError::CachePersist(format!("{}: {err}", final_path.display())))?;
+        rime_fs::write_atomic_under(&loc.root, &rel, &encoded)
+            .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))?;
     }
     let mut guard = schedule_ref_table()
         .write()
@@ -200,17 +246,19 @@ pub fn lookup_schedule_ref_verified(
             return Ok(Some(entry));
         }
     }
-    let Some(dir) = persistent_cache_dir() else {
+    let Some(loc) = persistent_location() else {
         return Ok(None);
     };
-    let ref_path = schedule_ref_path(&dir, schedule_key);
-    let bytes = match rime_fs::read_regular_nofollow(&ref_path, None) {
+    let fname = schedule_ref_filename(schedule_key);
+    let rel = loc.entry_rel(&fname);
+    let display = loc.entry_display(&fname);
+    let bytes = match rime_fs::read_regular_under(&loc.root, &rel, Some(SCHEDULE_REF_LEN)) {
         Ok(bytes) => bytes,
         Err(FsError::NotFound(_)) => return Ok(None),
         Err(err) => {
             return Err(FfiError::InvalidBundle(Cow::Owned(format!(
                 "failed reading persistent schedule ref {}: {err}",
-                ref_path.display()
+                display.display()
             ))));
         }
     };
@@ -252,15 +300,17 @@ pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
             return Ok(Arc::clone(found));
         }
     }
-    if let Some(dir) = persistent_cache_dir() {
-        let path = cache_entry_path(&dir, digest);
-        match rime_fs::read_regular_nofollow(&path, None) {
+    if let Some(loc) = persistent_location() {
+        let fname = cache_entry_filename(digest);
+        let rel = loc.entry_rel(&fname);
+        let display = loc.entry_display(&fname);
+        match rime_fs::read_regular_under(&loc.root, &rel, None) {
             Ok(bytes) => {
                 let bundle = KernelBundle::decode_and_verify(&bytes)?;
                 let entry = bundle.entries.get(digest).cloned().ok_or_else(|| {
                     FfiError::InvalidBundle(Cow::Owned(format!(
                         "persistent image file {} does not hold requested digest {}",
-                        path.display(),
+                        display.display(),
                         to_hex(digest)
                     )))
                 })?;
@@ -273,7 +323,7 @@ pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
             Err(err) => {
                 return Err(FfiError::InvalidBundle(Cow::Owned(format!(
                     "failed reading persistent image cache {}: {err}",
-                    path.display()
+                    display.display()
                 ))));
             }
         }
@@ -342,10 +392,11 @@ mod tests {
         assert!(decode_schedule_ref(&[0x33u8; 32], &encoded).is_err());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn persist_error_propagates_loudly_on_invalid_cache_dir() {
         let _guard = TEST_CACHE_LOCK.lock().unwrap();
-        let prev = persistent_cache_dir();
+        let prev = persistent_location();
         let file_as_dir = std::env::temp_dir().join(format!(
             "rime_not_a_dir_{}.sentinel",
             std::process::id()
@@ -367,7 +418,7 @@ mod tests {
             cubin,
         };
         let res = install_entry(entry);
-        set_persistent_cache_dir(prev);
+        *persistent_slot().write().unwrap() = prev;
         let _ = std::fs::remove_file(&file_as_dir);
 
         assert!(
@@ -376,10 +427,11 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
-    fn switching_persistent_cache_dir_writes_through_in_memory_ref_and_image() {
+    fn switching_persistent_cache_dir_and_oversized_ref_bound() {
         let _guard = TEST_CACHE_LOCK.lock().unwrap();
-        let prev = persistent_cache_dir();
+        let prev = persistent_location();
         let pid = std::process::id();
         let dir_a = std::env::temp_dir().join(format!("rime_cache_switch_a_{pid}"));
         let dir_b = std::env::temp_dir().join(format!("rime_cache_switch_b_{pid}"));
@@ -387,7 +439,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
 
         clear();
-        set_persistent_cache_dir(Some(dir_a.clone()));
+        set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
         let cubin = minimal_elf_cubin();
         let entry = ImageEntry {
             image_digest: *blake3::hash(&cubin).as_bytes(),
@@ -404,47 +456,60 @@ mod tests {
         let sched = [0x55u8; 32];
         let digest = install_entry(entry).unwrap();
         install_schedule_ref(&sched, &digest).unwrap();
-        assert!(cache_entry_path(&dir_a, &digest).is_file());
-        assert!(schedule_ref_path(&dir_a, &sched).is_file());
+        assert!(dir_a.join("rime_images").join(cache_entry_filename(&digest)).is_file());
+        assert!(dir_a.join("rime_images").join(schedule_ref_filename(&sched)).is_file());
 
         // Switch persistent cache dir A -> B in the same process while image+ref remain in memory.
-        set_persistent_cache_dir(Some(dir_b.clone()));
+        set_persistent_cache_location(Some(dir_b.clone()), Some(PathBuf::from("rime_images")));
         let hit = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
         assert_eq!(hit.image_digest, digest);
-        // Both image AND schedule ref MUST now be published into B!
-        assert!(cache_entry_path(&dir_b, &digest).is_file());
-        assert!(schedule_ref_path(&dir_b, &sched).is_file());
+        assert!(dir_b.join("rime_images").join(cache_entry_filename(&digest)).is_file());
+        assert!(dir_b.join("rime_images").join(schedule_ref_filename(&sched)).is_file());
 
         // Clear memory completely (simulating fresh consumer pointed ONLY at B) and verify hit.
         clear();
         let cold_b = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
         assert_eq!(cold_b.image_digest, digest);
 
+        // Oversized `.rimeref` (> SCHEDULE_REF_LEN = 104 bytes) is refused by bounded read.
+        let bloated_sched = [0x77u8; 32];
+        let bloated_path = dir_b
+            .join("rime_images")
+            .join(schedule_ref_filename(&bloated_sched));
+        std::fs::write(&bloated_path, vec![0xABu8; SCHEDULE_REF_LEN + 64]).unwrap();
+        let oversized_err = lookup_schedule_ref_verified(&bloated_sched).unwrap_err();
+        assert!(
+            matches!(oversized_err, FfiError::InvalidBundle(ref msg) if msg.contains("maximum size")),
+            "expected bounded-size refusal on oversized .rimeref, got {oversized_err:?}"
+        );
+
         clear();
-        set_persistent_cache_dir(prev);
+        *persistent_slot().write().unwrap() = prev;
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     #[test]
-    fn symlinked_persistent_cache_dir_is_refused_without_mutating_target() {
+    fn symlinked_persistent_cache_root_and_subdir_are_refused_without_mutating_target() {
         use std::os::unix::fs::symlink;
 
         let _guard = TEST_CACHE_LOCK.lock().unwrap();
-        let prev = persistent_cache_dir();
+        let prev = persistent_location();
         let pid = std::process::id();
         let root = std::env::temp_dir().join(format!("rime_cache_symlink_{pid}"));
         let _ = std::fs::remove_dir_all(&root);
-        let real_dir = root.join("real");
-        let linked_dir = root.join("linked");
-        std::fs::create_dir_all(&real_dir).unwrap();
-        symlink(&real_dir, &linked_dir).unwrap();
+        let real_root = root.join("real_root");
+        let real_sub = real_root.join("rime_images");
+        let linked_root = root.join("linked_root");
+        let root_with_linked_sub = root.join("root_linked_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::create_dir_all(&root_with_linked_sub).unwrap();
+        symlink(&real_root, &linked_root).unwrap();
+        symlink(&real_sub, root_with_linked_sub.join("rime_images")).unwrap();
 
-        clear();
-        set_persistent_cache_dir(Some(linked_dir.clone()));
         let cubin = minimal_elf_cubin();
-        let entry = ImageEntry {
+        let make_entry = || ImageEntry {
             image_digest: *blake3::hash(&cubin).as_bytes(),
             recipe_key: [0xcc; 32],
             target_sm: TargetSm::Sm90a,
@@ -454,18 +519,35 @@ mod tests {
             required_features: 0,
             reg_count: 32,
             frame_bytes: 0,
-            cubin,
+            cubin: cubin.clone(),
         };
         let sched = [0x66u8; 32];
-        assert!(matches!(install_entry(entry), Err(FfiError::CachePersist(_))));
-        assert!(std::fs::read_dir(&real_dir).unwrap().next().is_none());
+
+        // 1. Linked store root above a real `rime_images/` dir is refused on read and write.
+        clear();
+        set_persistent_cache_location(Some(linked_root), Some(PathBuf::from("rime_images")));
+        assert!(matches!(install_entry(make_entry()), Err(FfiError::CachePersist(_))));
+        assert!(std::fs::read_dir(&real_sub).unwrap().next().is_none());
+        assert!(matches!(
+            lookup_schedule_ref_verified(&sched),
+            Err(FfiError::InvalidBundle(_))
+        ));
+
+        // 2. Real store root above a linked `rime_images/` subdir is also refused.
+        clear();
+        set_persistent_cache_location(
+            Some(root_with_linked_sub),
+            Some(PathBuf::from("rime_images")),
+        );
+        assert!(matches!(install_entry(make_entry()), Err(FfiError::CachePersist(_))));
+        assert!(std::fs::read_dir(&real_sub).unwrap().next().is_none());
         assert!(matches!(
             lookup_schedule_ref_verified(&sched),
             Err(FfiError::InvalidBundle(_))
         ));
 
         clear();
-        set_persistent_cache_dir(prev);
+        *persistent_slot().write().unwrap() = prev;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

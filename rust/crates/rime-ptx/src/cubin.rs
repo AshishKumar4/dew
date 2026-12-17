@@ -2,11 +2,10 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use rime_fs::PrivateTempDir;
 
 use crate::PtxError;
-
-static DISASM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
@@ -286,18 +285,12 @@ pub fn audit_sass(
     nvdisasm_path: &Path,
     scratch_dir: &Path,
 ) -> Result<SassAudit, PtxError> {
-    let seq = DISASM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let unique = format!(
-        "dew-disasm-{}-{seq}-{}",
-        std::process::id(),
-        blake3::hash(cubin).to_hex()
-    );
-    let work_dir = scratch_dir.join(unique);
-    std::fs::create_dir_all(&work_dir).map_err(|source| PtxError::Io {
-        path: work_dir.display().to_string(),
-        source,
-    })?;
-    let cubin_path = work_dir.join("kernel.cubin");
+    let work_dir =
+        PrivateTempDir::new_in(scratch_dir, "dew-disasm").map_err(|err| PtxError::Io {
+            path: scratch_dir.display().to_string(),
+            source: std::io::Error::other(err.to_string()),
+        })?;
+    let cubin_path = work_dir.path().join("kernel.cubin");
     std::fs::write(&cubin_path, cubin).map_err(|source| PtxError::Io {
         path: cubin_path.display().to_string(),
         source,
@@ -310,10 +303,8 @@ pub fn audit_sass(
             tool: "nvdisasm",
             path: nvdisasm_path.display().to_string(),
             source,
-        });
-
-    let _ = std::fs::remove_dir_all(&work_dir);
-    let output = output?;
+        })?;
+    drop(work_dir);
     if !output.status.success() {
         return Err(PtxError::DisasmFailed {
             code: output.status.code().unwrap_or(-1),

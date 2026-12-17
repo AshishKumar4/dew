@@ -61,6 +61,7 @@ fn collect_crate(root: &Path, crate_name: &str, out: &mut Vec<(String, PathBuf)>
         return;
     }
     push_file(root, &format!("crates/{crate_name}/Cargo.toml"), out);
+    push_file(root, &format!("crates/{crate_name}/build.rs"), out);
     collect_files(root, &src_dir, out);
     let data_dir = root.join("crates").join(crate_name).join("data");
     if data_dir.is_dir() {

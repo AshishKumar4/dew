@@ -210,6 +210,23 @@ pub fn write_bounded_framed_file(
     Ok(true)
 }
 
+/// Atomically writes one size-bounded `RIMEDER1` frame to relative path `rel` beneath configured
+/// store `root`, pinning `root` first and opening/creating every managed child directory
+/// handle-relative without following symlinks or reparse points.
+pub fn write_bounded_framed_under(
+    root: &Path,
+    rel: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<bool, StoreError> {
+    let Some(encoded) = encode_bounded_entry(key_digest, payload, max_bytes) else {
+        return Ok(false);
+    };
+    rime_fs::write_atomic_under(root, rel, &encoded)?;
+    Ok(true)
+}
+
 /// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` via `rime-fs` (returning
 /// `StoreError::NotFound` if absent and `StoreError::Torn` if truncated/corrupted/wrong-key or
 /// refused as a symlink/non-regular file).
@@ -242,6 +259,19 @@ pub fn read_bounded_framed_file(
     max_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
     let raw = rime_fs::read_regular_nofollow(path, Some(max_bytes))?;
+    Ok(decode_bounded_entry(key_digest, &raw, max_bytes)?.to_vec())
+}
+
+/// Reads and BLAKE3-verifies one size-bounded `RIMEDER1` frame at relative path `rel` beneath
+/// configured store `root`, pinning `root` first and refusing symlinks/reparse points at `root`,
+/// every managed subdirectory beneath `root`, and the entry itself.
+pub fn read_bounded_framed_under(
+    root: &Path,
+    rel: &Path,
+    key_digest: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let raw = rime_fs::read_regular_under(root, rel, Some(max_bytes))?;
     Ok(decode_bounded_entry(key_digest, &raw, max_bytes)?.to_vec())
 }
 

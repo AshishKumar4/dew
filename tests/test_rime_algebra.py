@@ -1107,9 +1107,10 @@ def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
 
 
 def _assert_bin_verdict_and_linked_dir(tmp_path):
-    """Produces a real `RIMEMLP1` `.bin` verdict and verifies linked `verdicts/` stays untouched."""
-    verdicts_dir = tmp_path / stored.VERDICTS
-    verdicts_dir.mkdir(exist_ok=True)
+    """Produces a real `RIMEMLP1` `.bin` verdict and verifies linked store roots and linked
+    `verdicts/` subdirectories stay refused and untouched."""
+    store_root = tmp_path / "store"
+    verdicts_dir = store_root / stored.VERDICTS
     target = setting.target("sm90")
     reg, _, leaves, params, lits, exp, nodes, seeds, roots = _pack_traced_region(
         lambda a, b, c, d: (a + b) + (c + d),
@@ -1119,7 +1120,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
     solved = _rime.native_algebra_saturate_and_extract(
         nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
         leaves, params, root_name="main", exact=True, exact_step_budget=0,
-        literals=lits, expected_roots=exp, verdict_writable_dir=str(verdicts_dir),
+        literals=lits, expected_roots=exp, verdict_writable_dir=str(store_root),
     )
     assert solved["verdict_telemetry"]["solved"] >= 1
     bin_files = sorted(verdicts_dir.glob("*.bin"))
@@ -1136,26 +1137,38 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
     bad_bin_path = verdicts_dir / f"{'1' * 64}.bin"
     bad_bin_path.write_bytes(bytes(tampered_bin))
     assert not _rime.algebra_store_verify_verdict_bytes(bin_stem, bytes(tampered_bin))
-    # Linked `verdicts/` refuses reads/CLI and native MILP persistence never mutates its target.
-    sentinel_dir = tmp_path / "external_target"
-    sentinel_dir.mkdir()
+    # 1) Linked `verdicts/` under a real store root refuses reads/CLI and leaves target untouched.
+    sentinel_store = tmp_path / "external_store"
+    sentinel_dir = sentinel_store / stored.VERDICTS
+    sentinel_dir.mkdir(parents=True)
     sentinel_file = sentinel_dir / bin_path.name
     sentinel_file.write_bytes(bin_raw)
-    linked_root = tmp_path / "linked_root"
-    linked_root.mkdir()
-    linked_verdicts = linked_root / stored.VERDICTS
+    linked_sub_root = tmp_path / "linked_sub_root"
+    linked_sub_root.mkdir()
+    linked_verdicts = linked_sub_root / stored.VERDICTS
     linked_verdicts.symlink_to(sentinel_dir)
     linked_bin = linked_verdicts / bin_path.name
-    res_linked = _rime.native_algebra_saturate_and_extract(
+    res_linked_sub = _rime.native_algebra_saturate_and_extract(
         nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
         leaves, params, root_name="main", exact=True, exact_step_budget=0,
-        literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_verdicts),
+        literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_sub_root),
     )
-    assert res_linked["verdict_telemetry"]["refused"] >= 1
+    assert res_linked_sub["verdict_telemetry"]["refused"] >= 1
+    assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
+    # 2) Linked configured store root ABOVE a real `verdicts/` subdir is also refused consistently.
+    linked_store_root = tmp_path / "linked_store_root"
+    linked_store_root.symlink_to(sentinel_store)
+    linked_root_bin = linked_store_root / stored.VERDICTS / bin_path.name
+    res_linked_root = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
+        leaves, params, root_name="main", exact=True, exact_step_budget=0,
+        literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_store_root),
+    )
+    assert res_linked_root["verdict_telemetry"]["refused"] >= 1
+    assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_root_bin))
     assert sentinel_file.read_bytes() == bin_raw
     assert sorted(p.name for p in sentinel_dir.iterdir()) == [bin_path.name]
-    assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
-    return bin_path, bad_bin_path, linked_bin
+    return verdicts_dir, bin_path, bad_bin_path, linked_bin, linked_root_bin
 
 
 def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
@@ -1173,8 +1186,7 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
         [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
     )
     assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
-    bin_path, bad_bin_path, linked_bin = _assert_bin_verdict_and_linked_dir(tmp_path)
-    verdicts_dir = tmp_path / stored.VERDICTS
+    verdicts_dir, bin_path, bad_bin_path, linked_bin, linked_root_bin = _assert_bin_verdict_and_linked_dir(tmp_path)
     good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
     good_path = verdicts_dir / f"{good_name}.json"
     good_raw = stored._framed(
@@ -1217,7 +1229,7 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
     wrong_ext = verdicts_dir / f"{good_name}.bin"
     wrong_ext.write_bytes(good_raw)
     batch = [
-        str(oversized_path), str(sym_path), str(linked_bin), str(bad_ver_path),
+        str(oversized_path), str(sym_path), str(linked_bin), str(linked_root_bin), str(bad_ver_path),
         str(float_fmt_path), str(bin_path), str(bad_bin_path), str(good_path), str(wrong_ext),
     ]
     cli = subprocess.run(
