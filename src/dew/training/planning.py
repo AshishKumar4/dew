@@ -38,7 +38,7 @@ from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_a
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
-from dew.nn.kernels.templates import compiling, report
+from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -265,7 +265,7 @@ class _ProbeCosts(Costs):
     def backend_call(self, seconds: float, metadata: Mapping[str, str | int], cache: str | None) -> None:
         super().backend_call(seconds, metadata, cache)
         called = called_name(str(metadata.get("fun_name")))
-        role = ("certification" if report.is_certification(called) else
+        role = ("certification" if refusals.is_certification(called) else
                 {"step": "step", "committing": "commit"}.get(called, "other"))
         self.roles[role].heard("compiled", seconds, metadata, cache)
 
@@ -707,9 +707,9 @@ class Planned:
         by `profile` of `runs` runs (`Trials.profiled`) as JAX's jit guides AutoPGLE's (XLA's
         feedback-directed `fdo_profile`, which JAX shares across a pool's processes under AutoPGLE), and held
         to the fit check the plan passed: a schedule the profile guides may keep more alive at once, and one
-        that no longer fits is refused. It compiles through the kernel templates' reports (`report.compiled`),
-        the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`). An empty profile (a
-        backend XLA profiles none of) leaves the executable as it is."""
+        that no longer fits is refused. It compiles through the kernel templates' reports
+        (`compiling.compiled`), the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`).
+        An empty profile (a backend XLA profiles none of) leaves the executable as it is."""
         if not profile:
             return dataclasses.replace(self, profiled=(runs, 0))
         from dew.training._candidates import keeping_last
@@ -783,16 +783,17 @@ def settled(planned: Planned, probes: Sequence[Probe], search: FitSearch,
 
 
 def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> dict[str, JSON]:
-    """A launch config refused for its kernels' spills (`report.refused_launches`), the config by its text."""
+    """A launch config refused for its kernels' spills (`refusals.refused_launches`), the config by its
+    text."""
     kernels: list[JSON] = [*sorted(names)]
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
 
 
-def spill_record(miss: report.Miss) -> dict[str, JSON]:
-    """A kernel a compile refused, or a launch whose program's block XLA refused (`report.Miss`): every field
-    the miss holds, read from its declaration so a field it gains is saved with the plan too, its launch's
-    config by its text."""
+def spill_record(miss: refusals.Miss) -> dict[str, JSON]:
+    """A kernel a compile refused, or a launch whose program's block XLA refused (`refusals.Miss`): every
+    field the miss holds, read from its declaration so a field it gains is saved with the plan too, its
+    launch's config by its text."""
     record = {field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)}
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
@@ -1008,9 +1009,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """Work the first candidate owes to the cold trace used to choose it."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
-    found spilling (`report.misses`, `spill_record`), each launch config they refused
-    (`report.refused_launches`), each region the algebra pass read (`report.rewrites`) and each traced
-    program's whole pass in seconds (`report.passes`), none the registry held before it searched."""
+    found spilling (`refusals.misses`, `spill_record`), each launch config they refused
+    (`refusals.refused_launches`), each region the algebra pass read (`records.rewrites`) and each traced
+    program's whole pass in seconds (`records.passes`), none the registry held before it searched."""
 
     def __post_init__(self):
         if self.remat == "full":
@@ -1058,12 +1059,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         each candidate compiled and judged by XLA's memory analysis of it on the devices' allocators
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
-        held = set(report.refused_launches())
+        held = set(refusals.refused_launches())
         self.cold = cold
-        with report.recording() as recorded:
+        with refusals.recording() as recorded:
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
-        refused: list[JSON] = [refusal_record(*refusal) for refusal in report.refused_launches()
+        refused: list[JSON] = [refusal_record(*refusal) for refusal in refusals.refused_launches()
                                if refusal not in held]
         rewrites: list[JSON] = [rewrite_record(made) for made in recorded.rewritten]
         passes: list[JSON] = list(recorded.passes)
@@ -1137,7 +1138,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         from dew.training._candidates import keeping_last
 
         lower = functools.partial(self.relowering, split)
-        return keeping_last(lambda: report.lowered_aside(lower, lower, lambda candidate: candidate.program),
+        return keeping_last(lambda: refusals.lowered_aside(lower, lower, lambda candidate: candidate.program),
                             lambda candidate: candidate.program)
 
     def relowering(self, split: int) -> Candidate:

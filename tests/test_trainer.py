@@ -5,6 +5,7 @@ Local resume combines Dew's run and data-position policies; Orbax oracles the st
 
 import collections
 import dataclasses
+import itertools
 import os
 import subprocess
 import sys
@@ -207,6 +208,39 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     strict = make_trainer(objective=FailingOnce(), advanced=raising)
     with pytest.raises(RuntimeError):
         strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+
+
+class Halted(BaseException):
+    """A fatal stop of the run's own (as an interrupt is): no evaluation trains past it."""
+
+
+def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt():
+    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation reads
+    its first batch (the admission's warm-up) and whose live scoring then fails to read and is halted as
+    its read closes (an interrupt at the close): the halt ends the run at that evaluation, the read's failure
+    noted on it, and no update follows it, never a note on the recoverable failure the run trains past
+    (`_close_source`, `Evaluator.survived`; rows 17339, 17358)."""
+    reads = itertools.count()
+    unreadable = "a validation batch this run cannot read"
+
+    class Halting(Counting):
+        failed = False
+
+        def __next__(self):
+            if next(reads):
+                self.failed = True
+                raise RuntimeError(unreadable)
+            return super().__next__()
+
+        def close(self) -> None:
+            if self.failed:
+                raise Halted
+
+    tracker = RecordingTracker()
+    with pytest.raises(Halted) as halted:
+        make_trainer(tracker=tracker).fit(dataset(val=Halting), steps=4, log_every=1, eval_every=1)
+    assert any(unreadable in note for note in getattr(halted.value, "__notes__", ()))
+    assert all(step <= 1 for step, _ in tracker.scalars), tracker.scalars
 
 
 class FailingWarm(Regression):

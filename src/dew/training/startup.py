@@ -312,6 +312,10 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
         case dict():
             dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
                        if training.get(field) and field not in now]
+            # The modules that run their own passes whatever the run's count (a frozen teacher's), which a
+            # record before row 17327 holds none of, its run having run them at its count (row 17351).
+            if training.get("own_passes") != now.get("own_passes"):
+                dropped.append("training.own_passes")
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:
                     now = {**now, "phase_passes": trained_counts(saved_counts, counts)}

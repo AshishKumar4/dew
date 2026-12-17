@@ -14,7 +14,8 @@ from dew.nn.kernels import launches
 from dew.nn.kernels.templates import outputs
 
 QUERIES = 64
-"""The queries a program scores."""
+"""The most queries a program scores: a call of fewer scores as many as the least power of two at or past its
+own, 16 at least (an mma.sync tile's rows), so a decode step's one query reads 16 rows, not 64 (row 17334)."""
 KEYS = 128
 """The keys a program scores each of its queries against."""
 
@@ -29,28 +30,29 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
     rows, length, heads, width = query.shape
     total = keys.shape[1]
     reach = max(16, pl.next_power_of_2(width))
+    tile = max(16, min(QUERIES, pl.next_power_of_2(length)))
 
     def kernel(query_ref, keys_ref, out_ref):
-        row, tile, block = pl.program_id(0), pl.program_id(1), pl.program_id(2)
-        lanes, at = jnp.arange(reach), tile * QUERIES + jnp.arange(QUERIES)
+        row, place, block = pl.program_id(0), pl.program_id(1), pl.program_id(2)
+        lanes, at = jnp.arange(reach), place * tile + jnp.arange(tile)
         key = block * KEYS + jnp.arange(KEYS)
         held, within, used = at < length, key < total, (lanes < width)[None, :]
         # The masks read none of the queries, keys or lanes past the operands' own.
         taken = triton.load(keys_ref.at[row, key[:, None], lanes[None, :]], mask=within[:, None] & used,
                             other=0)
         asking = held[:, None] & used
-        summed = jnp.zeros((QUERIES, KEYS), jnp.float32)
+        summed = jnp.zeros((tile, KEYS), jnp.float32)
         for head in range(heads):
             # Its head a traced index, as its row is: an interpreted load reads no Python int's shape.
             asked = triton.load(query_ref.at[row, at[:, None], jnp.int32(head), lanes[None, :]], mask=asking,
                                 other=0)
             summed += jnp.maximum(jnp.dot(asked, taken.T, preferred_element_type=jnp.float32), 0.0)
-        triton.store(out_ref.at[row, pl.ds(tile * QUERIES, QUERIES), pl.ds(block * KEYS, KEYS)],
+        triton.store(out_ref.at[row, pl.ds(place * tile, tile), pl.ds(block * KEYS, KEYS)],
                      summed * scale, mask=held[:, None] & within[None, :])
 
     moved = query.size * query.dtype.itemsize + keys.size * keys.dtype.itemsize + 4 * rows * length * total
     return launches.pallas_call(
-        kernel, name="indexer_scores", grid=(rows, pl.cdiv(length, QUERIES), pl.cdiv(total, KEYS)),
+        kernel, name="indexer_scores", grid=(rows, pl.cdiv(length, tile), pl.cdiv(total, KEYS)),
         out_shape=outputs.output(jnp.float32, outputs.axis(query, 0), outputs.axis(query, 1),
                                  outputs.axis(keys, 1)),
         interpret=interpret,
