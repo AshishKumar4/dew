@@ -194,7 +194,8 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     from .kernels.templates.attention import key_words
 
     batch, length = query.shape[:2]
-    docs = jnp.ones((batch, length), jnp.int32) if documents is None else jnp.asarray(documents)
+    docs = (jnp.ones_like(query[..., 0, 0], dtype=jnp.int32) if documents is None
+            else jnp.asarray(documents))
     real = docs != 0
     if valid is not None:
         real = real & jnp.broadcast_to(valid, real.shape)
@@ -210,7 +211,7 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     chosen = top_k_keys(scores, complete, spec.blocks)
     # The tail starts after the last complete window, even when that window was discarded.
     start = _tail_starts(windows, ends, docs)
-    own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
+    own = jnp.stack((start, jnp.zeros_like(start) + slots[..., 0] + 1), axis=-1)
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
     words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
     # Its keys' bits against `kept` (`key_words`), not the word past them `bits_words` appends (no key's): a
@@ -228,11 +229,18 @@ def _tail_starts(windows, ends, docs) -> jax.Array:
     windows ordered before (its document, its place + 1) less its count before its document, the last of
     them its own. O(S log T), where the reduction over each query's every window read `[B, S, T]` (row
     16992: 155.6 ms a step at 32768 tokens on 8x B300), whatever the documents' layout."""
+    if not ends.shape[1]:
+        return jnp.zeros_like(docs, dtype=jnp.int32)
+    # Each row's searches its own: on each shard of rows an Explicit axis splits.
+    return row_shards(_tail_starts_of_rows, windows.live, windows.document, ends, docs)
+
+
+def _tail_starts_of_rows(live, document, ends, docs) -> jax.Array:
+    """`_tail_starts` of rows whose windows' liveness `live`, documents `document` and ends `ends` `[B, T]`
+    and queries' documents `docs` `[B, S]` are their own."""
     batch, length = docs.shape
     entries = ends.shape[1]
-    if not entries:
-        return jnp.zeros((batch, length), jnp.int32)
-    live = jnp.sum(windows.live, axis=1, dtype=jnp.int32)[:, None]
+    live = jnp.sum(live, axis=1, dtype=jnp.int32)[:, None]
     places = jnp.arange(1, length + 1, dtype=jnp.int32)[None]
 
     def counted(before: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
@@ -241,7 +249,7 @@ def _tail_starts(windows, ends, docs) -> jax.Array:
         for _ in range(entries.bit_length()):
             mid = (lo + hi) // 2
             at = jnp.minimum(mid, entries - 1)
-            taken = before(jnp.take_along_axis(windows.document, at, axis=1),
+            taken = before(jnp.take_along_axis(document, at, axis=1),
                            jnp.take_along_axis(ends, at, axis=1))
             active = lo < hi
             lo, hi = jnp.where(active & taken, mid + 1, lo), jnp.where(active & ~taken, mid, hi)

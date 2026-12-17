@@ -47,6 +47,42 @@ CALLS = (
 from a call taking none (its slots -1)."""
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_qsa_decoder_over_packed_documents_trains_alike_with_its_rows_on_an_explicit_axis():
+    """A QSA decoder (windows of two, a budget of four) over rows of packed documents, its tokens and their
+    documents' ids placed by row on an Explicit fsdp axis of two (a gathered loop's batch): its logits and
+    its parameters' gradients those of the same rows on one device within fp32 roundings, where the
+    documents' runs, their windows and each query's last complete window (`document_windows`,
+    `qsa._tail_starts`) formed their row constants unplaced and refused to trace beside the placed ids."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_within_roundings
+    from test_causal_transformer import VOCAB
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.training import MeshSpec
+
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=16)
+    rng = np.random.default_rng(17562)
+    ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
+    # Two documents in the first row, three in the second, the second row's last two tokens padding.
+    segments = jnp.asarray([[1] * 9 + [2] * 7, [1] * 5 + [2] * 6 + [3] * 3 + [0] * 2], jnp.int32)
+    params = model.init(jax.random.key(0), ids)
+
+    def step(params, ids, segments):
+        def loss(params):
+            logits = model.apply(params, ids, segment_ids=segments)
+            return jnp.mean(logits.astype(jnp.float32) ** 2), logits
+        return jax.grad(loss, has_aux=True)(params)
+
+    alone = jax.jit(step)(params, ids, segments)
+    mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
+        placed = jax.jit(step)(params, jax.device_put(ids, rows), jax.device_put(segments, rows))
+    for each, other in zip(jax.tree.leaves(placed), jax.tree.leaves(alone), strict=True):
+        assert_within_roundings(np.asarray(each), np.asarray(other), roundings=16, dtype=jnp.float32)
+
+
 def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps():
     """A cache's documents' first slots carried call by call (`call_starts`) and its windows written as each
     call's keys close them (`cached_windows`), over `CALLS`: a long document, one opening mid-row off the

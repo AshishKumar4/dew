@@ -204,7 +204,7 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     keep = jnp.broadcast_to(keep, scores.shape)
     count = min(top_k, entries)
     if count == 0:
-        return jnp.zeros(scores.shape, bool)
+        return jnp.zeros_like(scores, dtype=bool)
     scores = jax.lax.stop_gradient(scores)
     wide = at_least_fp32(scores.dtype).itemsize > 4
     found = _top_k_xla if select(TOP_K, TopKCase(entries, count, wide)).kernel == 'xla' else _top_k_found
