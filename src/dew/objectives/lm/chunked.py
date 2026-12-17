@@ -1361,23 +1361,45 @@ def logits_cross_entropy(logits, targets, *, predict: bool = True, temperature: 
     return losses, jnp.argmax(logits, axis=-1) if predict else None, log_z
 
 
-def head_divergence(hidden, head: OutputTable, reference, reference_head: OutputTable, kept, temperature, *,
-                    tile: tuple[int, int]) -> tuple[jax.Array, jax.Array]:
-    """Each position's `KL(q || p)`, `[B, S]`: `p` the categorical of `head`'s logits of the final states
-    `hidden`, `q` of `reference_head`'s of `reference` (a frozen teacher's, which take no gradient), both over
-    `temperature` (a scalar or `[B, S]`); and `kept` where the reference's logits are all finite too, the
-    reference's logits 0 at a position it leaves out, whose KL is so finite (row 10984).
+class Distilled(NamedTuple):
+    """A frozen teacher's reading beside a student's own terms, its head and the student's scored in one pass
+    (`head_distillation`): the teacher's per-position cross entropy, each position's `KL(q || p)` at the
+    distillation's temperature, and where the teacher's scores are finite."""
 
-    Each row is taken whole over the vocabulary through `dew.nn.categorical.kl_divergence` (Optax's, its
-    derivative autodiff's `p - q`), the positions sliced, over every row at a time, each slice recomputed in
-    the backward (row 10978). A slice holds as many positions as `tile`'s area allows logits of (`tile[0] *
-    tile[1]` over the vocabulary, every local row at least one position): neither model's `[B, S, vocab]`
-    logits are held. A logit is the head's tiles' (`_tile_logits`, the per-column terms, the cap). On a mesh
-    each device scores its own tokens against both tables gathered whole, which a whole row reads, the head's
-    gradient reduce-scattered (`_sharded_head`)."""
+    reference_losses: jax.Array
+    divergence: jax.Array
+    finite: jax.Array
+
+
+HeadRead = Callable[[jax.Array, jax.Array, jax.Array, bool], tuple[Terms, Distilled]]
+"""A student's head scored by its caller (`dew.objectives.base.Objective.predict`'s `terms`): from the final
+states, the targets, their weights and whether the top-1 column is asked, each target's `Terms`, with the
+teacher's reading beside them (`Distilled`)."""
+
+
+def head_distillation(hidden, head: OutputTable, targets, weights, reference, reference_head: OutputTable,
+                      kept, temperature, *, tile: tuple[int, int], predict: bool,
+                      excluded: int | None = None) -> tuple[Terms, Distilled]:
+    """Both heads read in one pass, each a slice of positions at a time: the student's per-token `Terms` of
+    `targets` from `head`'s logits of its final states `hidden`, as `chunked_cross_entropy` takes them (the
+    top-1 column only where `predict` asks), and `Distilled`: the frozen teacher's cross entropy from
+    `reference_head`'s logits of `reference` (which take no gradient), and each position's `KL(q || p)`, `p`
+    and `q` the student's and the teacher's categoricals over `temperature` (a scalar or `[B, S]`), where
+    `kept` (the teacher's states finite before its head) holds and the teacher's logits are all finite too,
+    the teacher's logits 0 at a position it leaves out, whose terms are so finite (row 10984). A column
+    `excluded` takes no mass on either side.
+
+    Each side's head is applied once (row 17327: the student's loss, the teacher's and the KL each applied
+    them again): a slice holds as many positions as `tile`'s area allows logits of (`tile[0] * tile[1]` over
+    the vocabulary, every local row at least one position), so neither model's `[B, S, vocab]` logits are
+    held, and is recomputed in the backward. A slice whose `weights` are all 0 (a prompt every row starts
+    with) scores nothing, its terms 0, as every loss and report weighs them at nothing. Each row is taken
+    whole over the vocabulary (`dew.nn.categorical.label_terms`, `kl_divergence`, autodiff's derivatives). On
+    a mesh each device scores its own tokens against both tables gathered whole before the slices, the
+    head's gradient reduce-scattered (`_sharded_head`)."""
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
-    if hidden.shape[:-1] != kept.shape or reference.shape[:-1] != kept.shape:
-        raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {kept.shape} positions")
+    if hidden.shape[:-1] != targets.shape or reference.shape[:-1] != targets.shape:
+        raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {targets.shape} targets")
     table, other = (side.scored_matrix() if side.vocab_major else side.scored_matrix().T
                     for side in (head, reference_head))
     if table.shape[0] != other.shape[0]:
@@ -1389,12 +1411,11 @@ def head_divergence(hidden, head: OutputTable, reference, reference_head: Output
     # The temperature at its own width, at least fp32: a float64 one under x64 kept whole, as the whole
     # logits' KL divides by it (row 10978's review: one cast to fp32 states turned 1e-50 into 0).
     temperature = jnp.asarray(temperature)
-    temperatures = jnp.broadcast_to(temperature.astype(at_least_fp32(temperature.dtype)), kept.shape)
+    temperatures = jnp.broadcast_to(temperature.astype(at_least_fp32(temperature.dtype)), targets.shape)
 
-    def scored(hidden, table, targets, excluded, cap, columns, reference_table):
-        del excluded
-        kept, temperatures, reference = targets
-        rows, positions = kept.shape
+    def scored(hidden, table, read, excluded, cap, columns, reference_table):
+        targets, weights, kept, temperatures, reference = read
+        rows, positions = targets.shape
         per = max(1, min(positions, tile[0] * tile[1] // table.shape[0] // rows))
         chunks = -(-positions // per)
 
@@ -1407,40 +1428,60 @@ def head_divergence(hidden, head: OutputTable, reference, reference_head: Output
                  (padded(reference),
                   reference_table[0].astype(_operand_dtype(products[1], at_least_fp32(reference.dtype))),
                   reference_head.softcap, reference_table[1], products[1]))
-        # The tail past the positions held at temperature 1, its logits finite: its KL is dropped, and over a
-        # temperature of 0 its cotangent, though 0, would reach the head's gradient as 0 / 0.
-        kept, temperatures = padded(kept), padded(temperatures, 1)
+        # The tail past the positions held at weight 0, so it scores nothing, and temperature 1, its logits
+        # finite: over a temperature of 0 its cotangent, though 0, would reach the head's gradient as 0 / 0.
+        targets, weights, kept, temperatures = (padded(targets), padded(weights), padded(kept),
+                                                padded(temperatures, 1))
 
         def logits(start, states, matrix, cap, columns, product):
             sliced = jax.lax.dynamic_slice_in_dim(states, start, per, axis=1)
             raw = _tile_logits(sliced.reshape(-1, sliced.shape[-1]).astype(matrix.dtype), matrix, product)
-            return capped_logits(columns.logits(raw), cap).reshape(rows, per, -1)
+            return _without(capped_logits(columns.logits(raw), cap).reshape(rows, per, -1), 0, excluded)
+
+        def read_slice(start):
+            labels, kept_here, over = (jax.lax.dynamic_slice_in_dim(values, start, per, axis=1)
+                                       for values in (targets, kept, temperatures))
+            own, theirs = (logits(start, *side) for side in sides)
+            losses, log_z = label_terms(own, labels)
+            taught = jax.lax.stop_gradient(label_terms(theirs, labels)[0])
+            finite = kept_here & jnp.all(jnp.isfinite(theirs), axis=-1) & jnp.isfinite(taught)
+            held = jnp.where(finite[..., None], theirs, 0)
+            divergence = kl_divergence(own / over[..., None], held / over[..., None])
+            top = jnp.argmax(own, axis=-1).astype(labels.dtype) if predict else jnp.zeros_like(labels)
+            return losses, top, log_z, jnp.where(finite, taught, 0), divergence, finite
+
+        # A slice's terms as a read of it takes them, which a slice weighed at nothing holds at 0.
+        *terms, _ = jax.eval_shape(read_slice, jax.ShapeDtypeStruct((), jnp.int32))
+
+        def skipped(start):
+            return (*(jnp.zeros(term.shape, term.dtype) for term in terms),
+                    jax.lax.dynamic_slice_in_dim(kept, start, per, axis=1))
 
         @jax.checkpoint
         def one(at):
             start = at * per
-            own, theirs = (logits(start, *side) for side in sides)
-            finite = (jax.lax.dynamic_slice_in_dim(kept, start, per, axis=1)
-                      & jnp.all(jnp.isfinite(theirs), axis=-1))
-            held = jnp.where(finite[..., None], theirs, 0)
-            over = jax.lax.dynamic_slice_in_dim(temperatures, start, per, axis=1)[..., None]
-            return kl_divergence(own / over, held / over), finite
+            weighed = jnp.any(jax.lax.dynamic_slice_in_dim(weights, start, per, axis=1) != 0)
+            return jax.lax.cond(weighed, read_slice, skipped, start)
 
         def positioned(values: jax.Array) -> jax.Array:
             return jnp.moveaxis(values, 0, 1).reshape(rows, chunks * per)[:, :positions]
 
-        divergence, finite = jax.lax.map(one, jnp.arange(chunks))
-        return positioned(divergence), positioned(finite)
+        losses, top, log_z, taught, divergence, finite = map(positioned, jax.lax.map(one, jnp.arange(chunks)))
+        return losses, top if predict else None, log_z, taught, divergence, finite
 
     columns = _Columns.of(head, work)
     reference_table = (jax.lax.stop_gradient(other),
                        jax.lax.stop_gradient(_Columns.of(reference_head, at_least_fp32(reference.dtype))))
-    targets = (kept, temperatures, reference)
+    read = (targets, weights, kept, temperatures, reference)
+    left_out = None if excluded is None else jnp.asarray(excluded, jnp.int32)
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
-        return scored(hidden, table, targets, None, cap, columns, reference_table)
-    return _sharded_head(mesh, hidden, table, targets, None, cap, columns, scored, None, predict=False,
-                         reference=reference_table)
+        outputs = scored(hidden, table, read, left_out, cap, columns, reference_table)
+    else:
+        outputs = _sharded_head(mesh, hidden, table, read, left_out, cap, columns, scored, None,
+                                predict=predict, reference=reference_table)
+    losses, top, log_z, taught, divergence, finite = outputs
+    return (losses, top, log_z), Distilled(taught, divergence, finite)
 
 
 @overload
@@ -1455,7 +1496,8 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
 
 @overload
 def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, column_logits: None, *,
-                  predict: bool, reference: tuple[jax.Array, _Columns]) -> tuple[jax.Array, jax.Array]: ...
+                  predict: bool, reference: tuple[jax.Array, _Columns]
+                  ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
 def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, column_logits, *,
@@ -1467,8 +1509,8 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
     (`fused_head_loss`), each device's share of it out along the token axes,
     and gathers the head whole. `targets` may be a tuple of arrays whose leading `[batch, length]`
     dimensions are alike, split alike. A `reference`, a second head's vocabulary-major table and its
-    per-column terms (`head_divergence`'s), is gathered whole as the head is, `head` takes it last and
-    returns two per-token arrays."""
+    per-column terms (`head_distillation`'s), is gathered whole as the head is, `head` takes it last and
+    returns the student's terms and the teacher's reading per token."""
     sums = column_logits is None and reference is None
     operands = (hidden, table, targets, excluded, cap, columns, *(() if reference is None else (reference,)))
     spec = token_spec(jax.tree.leaves(targets)[0].shape)
@@ -1503,7 +1545,7 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
     group, widths = held(table)
     other = None if reference is None else held(reference[0])
     size = math.prod(mesh.shape[axis] for axis in group)
-    # A whole row is what a reference's head reads (`head_divergence`), so its heads are never split.
+    # A whole row is what a reference's head reads (`head_distillation`), so its heads are never split.
     split = not sums and reference is None and bool(group) and (hidden.size // math.prod(
         mesh.shape[axis] for axis in axes) * size * hidden.dtype.itemsize
         < table.size * table.dtype.itemsize)
@@ -1542,7 +1584,7 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
         vocabulary, features = (entry or None for entry in held(table))
         return P(naming(vocabulary), features), jax.tree.map(lambda terms: P(naming(vocabulary)), columns)
 
-    outputs = (spec, spec) if reference is not None else (spec, spec if predict else None, spec)
+    outputs = (spec, spec if predict else None, spec, *((spec,) * 3 if reference is not None else ()))
     inputs = (P(naming(spec[0]), *spec[1:], None), placed(table, columns)[0], spec, P(), P(),
               placed(table, columns)[1], *(() if reference is None else (placed(*reference),)))
     return jax.shard_map(local, in_specs=inputs,

@@ -73,31 +73,28 @@ def phase_of(batch: Batch) -> int:
 
 
 def _counting[L, E](objective: Objective[L, E]) -> list[nn.Module]:
-    """`objective`'s program modules the run's count of passes runs (`Objective.counted_programs`): those
-    its counts are admitted against, copied at and priced by."""
-    return [entry.module for entry, counted in zip(objective.program_key(), objective.counted_programs(),
-                                                   strict=True) if counted]
+    """`objective`'s program modules the run's count of passes runs (`ProgramModule.counted`): those its
+    counts are admitted against, copied at and priced by."""
+    return [entry.module for entry in objective.program_key() if entry.counted]
 
 
 def _horizons[L, E](objective: Objective[L, E]) -> tuple[int | None, ...]:
     """The final passes each of `objective`'s modules (`program_key`) trains through
     (`Loop.backprop_steps`), None for one that loops through every pass, loops not at all or runs its own
-    passes (`Objective.counted_programs`)."""
-    return tuple(entry.module.loop.backprop_steps if counted and _looped(entry.module) else None
-                 for entry, counted in zip(objective.program_key(), objective.counted_programs(),
-                                           strict=True))
+    passes (`ProgramModule.counted`)."""
+    return tuple(entry.module.loop.backprop_steps if entry.counted and _looped(entry.module) else None
+                 for entry in objective.program_key())
 
 
 def _counted[L, E](objective: Objective[L, E], passes: int,
                    horizons: Sequence[int | None]) -> list[nn.Module]:
     """`objective`'s modules (`program_key`) with each looped one the run's count runs
-    (`Objective.counted_programs`) run `passes` times, each training through its run's configured final
+    (`ProgramModule.counted`) run `passes` times, each training through its run's configured final
     passes (`horizons`, `_horizons` of the run's own objective) or all of them where `passes` is fewer: a
     module a rung restored at another count keeps the run's horizon, not the one that count clamped it to;
     every other module as it is."""
-    return [_passed(entry.module, passes, horizon) if counted else entry.module
-            for entry, counted, horizon in zip(objective.program_key(), objective.counted_programs(),
-                                               horizons, strict=True)]
+    return [_passed(entry.module, passes, horizon) if entry.counted else entry.module
+            for entry, horizon in zip(objective.program_key(), horizons, strict=True)]
 
 
 def _passed(module: nn.Module, passes: int, trained: int | None) -> nn.Module:
@@ -257,8 +254,15 @@ class PhasePasses[L, E]:
         its fit's `trained`), each other up to the last of them null: a resume may append phases or change
         those its run has not trained, as its data's position allows; a
         checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
-        which a resume compares apart (`numerics_differs`)."""
-        return {**objective.training_record(), **self.passes_record(trained=trained)}
+        which a resume compares apart (`numerics_differs`). Where the run counts passes, the looped modules
+        that run their own whatever its count (`ProgramModule.counted`, a frozen teacher's) by their places
+        among `objective`'s (`own_passes`): a checkpoint written before row 17327 holds none, and its run
+        ran them at its count, which a resume refuses as another computation (row 17351)."""
+        own = [place for place, entry in enumerate(objective.program_key())
+               if not entry.counted and _looped(entry.module)]
+        counting = self.sampled is not None or bool(self.counts)
+        return {**objective.training_record(), **self.passes_record(trained=trained),
+                **({"own_passes": own} if own and counting else {})}
 
     def passes_record(self, *, trained: Collection[int] | None = None) -> dict[str, JSON]:
         """The passes part of its `training_record`, the law a count is drawn by and each phase's count,

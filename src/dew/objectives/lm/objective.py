@@ -140,6 +140,8 @@ from dew.objectives.lm.adaptation import (
     decoded_alone,
 )
 from dew.objectives.lm.chunked import (
+    Distilled,
+    HeadRead,
     final_read,
     fused_head_loss,
     logits_cross_entropy,
@@ -560,6 +562,9 @@ class Scores(NamedTuple):
     refinement: dict | None = None
     """What the forward sowed of its residual-read walk (`dew.nn.protocols.REFINEMENT`), where `token_scores`
     was asked for it (`refinement`), else None."""
+    distilled: Distilled | None = None
+    """A frozen teacher's reading its caller's head scoring gave beside the losses (`token_scores`'
+    `terms`, `chunked.head_distillation`), else None."""
 
 
 def _refuse_stacked(collections: Sequence[str], *, depths: bool, layers: Sequence[int], routes,
@@ -1047,7 +1052,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                      predict: bool | None = None, z_loss: float | None = None, logits: bool = False,
                      progress: Progress = END, rows: jax.Array | None = None, exits: bool = False,
                      loop_passes: jax.Array | None = None, amax: bool = False, refinement: bool = False,
-                     refined_at: jax.Array | None = None):
+                     refined_at: jax.Array | None = None, terms: HeadRead | None = None):
         """Score per-token next-token cross entropy over a `[B, seq_len + 1]` batch.
 
         Returns `Scores`: the losses, the weight of each target, whether each prediction was right, the states
@@ -1089,7 +1094,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
         `logits` scores the losses from the whole `[B, seq_len, vocab]`
         logits and returns them (`Scores.logits`), for a caller that reads
-        every column, so the head is applied once.
+        every column, so the head is applied once. `terms` scores the final states through the head in
+        its caller's own pass (a distillation's over both heads, `chunked.head_distillation`), whose reading
+        `Scores.distilled` holds; a prediction depth or an earlier pass is scored as ever.
 
         `progress` is the run's progress a model whose computation changes over
         a run reads (`dew.nn.progress`), which a training loss passes
@@ -1134,9 +1141,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         table = self.fused_head(params) if z_loss is not None else None
         weights = self._target_weights(prepared, roles, at_least_fp32(hidden.dtype), rows)
         exited, shares = self._exited(gathered, table, weights.dtype) if exits else (None, None)
-        total, (losses, predicted, log_z), whole, moved = self._head_scores(
+        total, (losses, predicted, log_z), whole, moved, distilled = self._head_scores(
             params, hidden, targets, weights, prepared, table, predict=predict, z_loss=z_loss, logits=logits,
-            share=None if shares is None else shares[-1])
+            share=None if shares is None else shares[-1], terms=terms)
         weights = weights.astype(losses.dtype)
         correct = None if predicted is None else (predicted == targets).astype(losses.dtype)
         depth_scores = []
@@ -1153,7 +1160,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         passes, total = (None, total) if exited is None else self._exit_scores(
             params, exited, targets, (losses, correct, total), before, table, weights, shares)
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
-                      whole, inspected, moved, passes, recorded, walked)
+                      whole, inspected, moved, passes, recorded, walked, distilled)
 
     def _predecessors(self, prepared, depths: bool) -> jax.Array | None:
         """Each target's predecessor's slot among the inputs where the rows' coordinates carry forks or a
@@ -1259,28 +1266,34 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return scores, gathered
 
     def _head_scores(self, params, hidden, targets, weights, prepared, table, *, predict: bool,
-                     z_loss: float | None, logits: bool, share: jax.Array | float | None = None):
+                     z_loss: float | None, logits: bool, share: jax.Array | float | None = None,
+                     terms: HeadRead | None = None):
         """The head's scores of `targets` from final states `hidden`: the weighted sum where a fused
         head took it (`table`), its cross entropy at its `share` of a loss over a looped decoder's passes
         beside its z-loss whole (`_exit_scores`), each target's loss, top-1 column and log partition, and
         the whole logits where asked; through the continuum level stepped in context (`adaptation`), the
-        whole logits, the fused head or the tiled head; how far a carried level moved (`Adapted.moved`)."""
+        whole logits, its caller's pass (`terms`, with the reading it gives), the fused head or the tiled
+        head; how far a carried level moved (`Adapted.moved`)."""
         if self.adaptation is not None:
             # The level steps window by window over these targets, weighted as the loss weighs them.
             adapted = adapted_scores(self.model, params, hidden, targets, weights,
                                      _inputs(prepared).token_fields, self.adaptation,
                                      predict=predict, logits=logits)
-            return None, (adapted.losses, adapted.predicted, adapted.log_z), adapted.logits, adapted.moved
+            return (None, (adapted.losses, adapted.predicted, adapted.log_z), adapted.logits, adapted.moved,
+                    None)
         if logits:
             whole = model_logits(self.model, params, hidden)
-            return None, logits_cross_entropy(whole, targets, predict=predict), whole, None
+            return None, logits_cross_entropy(whole, targets, predict=predict), whole, None, None
+        if terms is not None:
+            scored, distilled = terms(hidden, targets, weights, predict)
+            return None, scored, None, None, distilled
         if table is not None:
             total, scores = fused_head_loss(
                 hidden, table, targets, weights if share is None else weights * share,
                 z_loss=float(z_loss or 0.0), z_weights=None if share is None else weights,
                 tile=self.head_tile, predict=predict)
-            return total, scores, None, None
-        return None, self.head_terms(self.model, params, hidden, targets, predict=predict), None, None
+            return total, scores, None, None, None
+        return None, self.head_terms(self.model, params, hidden, targets, predict=predict), None, None, None
 
     def _row_weights(self, prepared, roles, dtype):
         """Weight the targets the row itself scores (`scored_targets`), and
@@ -1863,7 +1876,8 @@ class LMObjective(TokenScorer):
         return self.adaptation is None
 
     def predict(self, params, batch, step: Step, *, train: bool, layers: Sequence[int] = (),
-                logits: bool = True) -> tuple[Ratio | RoutedStatistics, Aux[Variables], Prediction]:
+                logits: bool = True, terms: HeadRead | None = None
+                ) -> tuple[Ratio | RoutedStatistics, Aux[Variables], Prediction]:
         """Return the loss with the logits, target weights and `layers` outputs behind it.
 
         A teacher compares these (`Objective.predict`). The logits are the whole
@@ -1878,17 +1892,33 @@ class LMObjective(TokenScorer):
         if self._warmup:
             raise ValueError("the indexer warm-up scores no token, so it has no prediction")
         statistics, aux, scores, _ = self._scored_loss(params, batch, step, train=train, layers=layers,
-                                                       logits=logits)
+                                                       logits=logits, terms=terms)
         assert scores.logits is not None or not logits
         whole = None if scores.logits is None else constrain(scores.logits, LOGITS)
         # Its final states and their head where its scores are the model's head's alone; an adaptation
         # scores through more than that head (`ChunkAdaptation`), which a caller reading the states would
         # leave out.
         return statistics, aux, Prediction(whole, scores.losses, scores.weights, scores.layers,
-                                           final=scores.hidden if self.predicts_by_head else None)
+                                           final=scores.hidden if self.predicts_by_head else None,
+                                           distilled=scores.distilled)
+
+    def final_states(self, params, batch, step: Step, *, layers: Sequence[int] = ()
+                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+        """The final states its head scores `batch`'s targets from in evaluation mode at `step`, each target's
+        its predecessor's where forks give them, and the states of `layers`, no head applied
+        (`Objective.final_states`)."""
+        prepared = self._text(batch)
+        self._refuse_blocks(prepared, False)
+        inputs, _ = self._rows(prepared)
+        hidden, gathered = self._hidden_states(thaw(params), inputs, False, None, [],
+                                               _inputs(prepared).kwargs(), layers, self.progress(step))
+        before = self._predecessors(prepared, False)
+        return (hidden if before is None else _predicted(hidden, before),
+                tuple(self._layer_states().layer_state(gathered, index) for index in layers))
 
     def _scored_loss(self, params, batch, step: Step, *, train: bool, layers: Sequence[int] = (),
-                     summed: bool = False, logits: bool = False, predict: bool | None = None) -> _Scored:
+                     summed: bool = False, logits: bool = False, predict: bool | None = None,
+                     terms: HeadRead | None = None) -> _Scored:
         """Score real rows and compute each token's contribution at its target weight.
         Training also includes refinement, whether the caller reads only summed losses,
         full logits, or a student's predictions."""
@@ -1911,8 +1941,10 @@ class LMObjective(TokenScorer):
             watched=step.watched is not None,
             z_loss=self.z_loss if summed and self.fuses_head() else None, logits=logits,
             predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax,
-            refinement=refining, refined_at=refined_at)
-        losses, weights, log_z, correct, _, _, routing, depths, qk, kls, sums, _, _, _, passes, _, _ = scores
+            refinement=refining, refined_at=refined_at, terms=terms)
+        losses, weights, log_z, correct, routing, depths = (scores.losses, scores.weights, scores.log_z,
+                                                            scores.correct, scores.routing, scores.depths)
+        qk, kls, sums, passes = scores.qk, scores.indexer, scores.total, scores.exits
         width, length = at_least_fp32(losses.dtype), losses.shape[1]
 
         def shares(values: jax.Array, counts: jax.Array) -> jax.Array:
