@@ -234,11 +234,15 @@ class RampedStream(Forwarding, Cursored):
         # position another read saved differs from (`PlanChanged`), which a relaxed resume starts the data
         # again past (`restarted`, from the run's progress) and an exact one refuses (row 17437: a plain
         # error ended a relaxed resume a source or ramp changed under).
-        place = _position.ramped(state) if self._elastic else _position.read(state)
-        if place is None:
-            raise _position.PlanChanged(("lowering",), "this batch ramp reads an elastic read, and the saved "
-                                        "position is no ramp's over one; resume it with the chain and ramp "
-                                        "that saved it")
+        elastic = _position.ramped(state)
+        if (elastic is None) == self._elastic:
+            # A ramp over an elastic read's position resumed over a global order, or the reverse: another
+            # lowering's (row 17437: read as a global count, the elastic one was refused plainly).
+            read = ("an elastic read, and the saved position is no ramp's over one" if self._elastic
+                    else "a global order, and the saved position is a ramp's over an elastic read")
+            raise _position.PlanChanged(("lowering",), f"this batch ramp reads {read}; resume it with the "
+                                        "chain and ramp that saved it")
+        place = elastic if elastic is not None else _position.read(state)
         stage = self._stage(place.records)
         if (place.records - stage.records) % stage.batch:
             raise _position.PlanChanged(
