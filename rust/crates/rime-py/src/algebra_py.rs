@@ -2300,30 +2300,34 @@ fn algebra_store_read_from_dirs<'py>(
     }
 }
 
-#[cfg(unix)]
-fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd};
+static VERDICT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let Some(file_name) = path.file_name() else {
-        return Err(store::StoreError::Torn("entry path has no file name".into()));
+fn split_checked_entry_path(path: &Path) -> Result<(&Path, &std::ffi::OsStr), store::StoreError> {
+    let Some(std::path::Component::Normal(file_name)) = path.components().next_back() else {
+        return Err(store::StoreError::Torn("entry path has no normal file name".into()));
     };
-    let c_name = CString::new(file_name.as_bytes())
-        .map_err(|_| store::StoreError::Torn("entry file name contains NUL".into()))?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let dir = match std::fs::OpenOptions::new()
+    Ok((parent, file_name))
+}
+
+#[cfg(unix)]
+fn open_checked_parent_dir(
+    parent: &Path,
+    missing_display: &Path,
+) -> Result<std::fs::File, store::StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(parent)
     {
-        Ok(dir) => dir,
+        Ok(dir) => Ok(dir),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(store::StoreError::NotFound(path.display().to_string()));
+            Err(store::StoreError::NotFound(missing_display.display().to_string()))
         }
         Err(err) => {
             if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
@@ -2331,9 +2335,45 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError
                     "entry parent directory is a symlink or non-directory".into(),
                 ));
             }
-            return Err(store::StoreError::Io(err.to_string()));
+            Err(store::StoreError::Io(err.to_string()))
         }
-    };
+    }
+}
+
+#[cfg(unix)]
+fn ensure_checked_parent_dir(
+    parent: &Path,
+    missing_display: &Path,
+) -> Result<std::fs::File, store::StoreError> {
+    match open_checked_parent_dir(parent, missing_display) {
+        Ok(dir) => return Ok(dir),
+        Err(store::StoreError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(grandparent) = parent.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(grandparent)
+            .map_err(|err| store::StoreError::Io(err.to_string()))?;
+    }
+    match std::fs::create_dir(parent) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(store::StoreError::Io(err.to_string())),
+    }
+    open_checked_parent_dir(parent, missing_display)
+}
+
+#[cfg(unix)]
+fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let (parent, file_name) = split_checked_entry_path(path)?;
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| store::StoreError::Torn("entry file name contains NUL".into()))?;
+    let dir = open_checked_parent_dir(parent, path)?;
     // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor and `c_name` is a valid
     // NUL-terminated C string; on success the returned descriptor is immediately owned by `File`.
     let raw_fd = unsafe {
@@ -2359,26 +2399,103 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError
     Ok(unsafe { std::fs::File::from_raw_fd(raw_fd) })
 }
 
+#[cfg(unix)]
+fn write_bounded_nofollow_file(
+    path: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<bool, store::StoreError> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::sync::atomic::Ordering;
+
+    let Some(frame) = store::encode_bounded_entry(key_digest, payload, max_bytes) else {
+        return Ok(false);
+    };
+    let (parent, file_name) = split_checked_entry_path(path)?;
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| store::StoreError::Torn("entry file name contains NUL".into()))?;
+    let dir = ensure_checked_parent_dir(parent, path)?;
+    let pid = std::process::id();
+    let mut created: Option<(CString, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = VERDICT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_bytes = Vec::with_capacity(file_name.len() + 32);
+        tmp_bytes.push(b'.');
+        tmp_bytes.extend_from_slice(file_name.as_bytes());
+        tmp_bytes.extend_from_slice(format!(".{pid}.{seq}.tmp").as_bytes());
+        let c_tmp = CString::new(tmp_bytes)
+            .map_err(|_| store::StoreError::Torn("entry file name contains NUL".into()))?;
+        // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor and `c_tmp` is a valid
+        // NUL-terminated C string; on success `tmp_fd` is owned solely by `File`.
+        let tmp_fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666 as libc::c_uint,
+            )
+        };
+        if tmp_fd >= 0 {
+            // SAFETY: `tmp_fd >= 0` was returned by `openat` above with no other owner.
+            let file = unsafe { std::fs::File::from_raw_fd(tmp_fd) };
+            created = Some((c_tmp, file));
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(store::StoreError::Io(err.to_string()));
+    }
+    let (c_tmp, mut tmp_file) = created.ok_or_else(|| {
+        store::StoreError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
+    })?;
+    if let Err(err) = tmp_file.write_all(&frame).and_then(|()| tmp_file.flush()) {
+        drop(tmp_file);
+        // SAFETY: `dir` is open and `c_tmp` is a valid NUL-terminated C string.
+        let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err(store::StoreError::Io(err.to_string()));
+    }
+    drop(tmp_file);
+    // SAFETY: `dir` is open and both `c_tmp` and `c_name` are valid NUL-terminated C strings.
+    let rc = unsafe { libc::renameat(dir.as_raw_fd(), c_tmp.as_ptr(), dir.as_raw_fd(), c_name.as_ptr()) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `dir` is open and `c_tmp` is a valid NUL-terminated C string.
+        let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err(store::StoreError::Io(err.to_string()));
+    }
+    Ok(true)
+}
+
 #[cfg(windows)]
-fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
+fn open_checked_parent_dir(
+    abs_parent: &Path,
+    missing_display: &Path,
+) -> Result<std::fs::File, store::StoreError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    // Omit `FILE_SHARE_DELETE` so Windows holds `abs_parent` (and its ancestor chain) against
+    // deletion or rename for the lifetime of the returned handle.
     let dir = match std::fs::OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(parent)
+        .open(abs_parent)
     {
         Ok(dir) => dir,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(store::StoreError::NotFound(path.display().to_string()));
+            return Err(store::StoreError::NotFound(missing_display.display().to_string()));
         }
         Err(err) => return Err(store::StoreError::Io(err.to_string())),
     };
@@ -2388,10 +2505,49 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError
             "entry parent directory is a reparse point or non-directory".into(),
         ));
     }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn ensure_checked_parent_dir(
+    abs_parent: &Path,
+    missing_display: &Path,
+) -> Result<std::fs::File, store::StoreError> {
+    match open_checked_parent_dir(abs_parent, missing_display) {
+        Ok(dir) => return Ok(dir),
+        Err(store::StoreError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(grandparent) = abs_parent.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(grandparent)
+            .map_err(|err| store::StoreError::Io(err.to_string()))?;
+    }
+    match std::fs::create_dir(abs_parent) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(store::StoreError::Io(err.to_string())),
+    }
+    open_checked_parent_dir(abs_parent, missing_display)
+}
+
+#[cfg(windows)]
+fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let (parent, file_name) = split_checked_entry_path(path)?;
+    let abs_parent = std::path::absolute(parent)
+        .map_err(|err| store::StoreError::Io(err.to_string()))?;
+    let _dir = open_checked_parent_dir(&abs_parent, path)?;
+    let child_path = abs_parent.join(file_name);
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(&child_path)
     {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -2408,6 +2564,65 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError
     Ok(file)
 }
 
+#[cfg(windows)]
+fn write_bounded_nofollow_file(
+    path: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<bool, store::StoreError> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::Ordering;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let Some(frame) = store::encode_bounded_entry(key_digest, payload, max_bytes) else {
+        return Ok(false);
+    };
+    let (parent, file_name) = split_checked_entry_path(path)?;
+    let abs_parent = std::path::absolute(parent)
+        .map_err(|err| store::StoreError::Io(err.to_string()))?;
+    let _dir = ensure_checked_parent_dir(&abs_parent, path)?;
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = VERDICT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".{pid}.{seq}.tmp"));
+        let tmp_path = abs_parent.join(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(store::StoreError::Io(err.to_string())),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        store::StoreError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
+    })?;
+    if let Err(err) = tmp_file.write_all(&frame).and_then(|()| tmp_file.flush()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(store::StoreError::Io(err.to_string()));
+    }
+    drop(tmp_file);
+    let final_path = abs_parent.join(file_name);
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(store::StoreError::Io(err.to_string()));
+    }
+    Ok(true)
+}
+
 #[cfg(not(any(unix, windows)))]
 fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
     match std::fs::File::open(path) {
@@ -2417,6 +2632,20 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError
         }
         Err(err) => Err(store::StoreError::Io(err.to_string())),
     }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_bounded_nofollow_file(
+    path: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<bool, store::StoreError> {
+    if store::encode_bounded_entry(key_digest, payload, max_bytes).is_none() {
+        return Ok(false);
+    }
+    store::write_framed_file(path, key_digest, payload)?;
+    Ok(true)
 }
 
 fn extract_finite_json_number(val: &Bound<'_, PyAny>) -> Option<f64> {
@@ -2519,7 +2748,7 @@ fn algebra_store_write_verdict_file(
     let path_buf = PathBuf::from(path);
     let owned = payload.to_vec();
     py.allow_threads(move || {
-        store::write_bounded_framed_file(&path_buf, &key, &owned, store::MAX_VERDICT_BYTES)
+        write_bounded_nofollow_file(&path_buf, &key, &owned, store::MAX_VERDICT_BYTES)
     })
     .map_err(store_err)
 }

@@ -238,19 +238,17 @@ pub fn write_framed_file(
     Ok(())
 }
 
-/// Writes one `RIMEDER1` frame atomically if its framed size is within `max_bytes`, returning
-/// `Ok(true)` when written and `Ok(false)` without touching disk when it exceeds `max_bytes`.
-pub fn write_bounded_framed_file(
-    path: &Path,
+/// Encodes one `RIMEDER1` frame if its framed size fits within `max_bytes`, returning `None`
+/// without allocating a frame when it exceeds `max_bytes`.
+pub fn encode_bounded_entry(
     key_digest: &[u8; 32],
     payload: &[u8],
     max_bytes: usize,
-) -> Result<bool, StoreError> {
+) -> Option<Vec<u8>> {
     if payload.len().saturating_add(HEADER_BYTES + CHECKSUM_BYTES) > max_bytes {
-        return Ok(false);
+        return None;
     }
-    write_framed_file(path, key_digest, payload)?;
-    Ok(true)
+    Some(encode_entry(key_digest, payload))
 }
 
 /// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` (returning `StoreError::NotFound` if

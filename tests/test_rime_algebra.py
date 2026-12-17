@@ -823,6 +823,28 @@ def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
     )
 
 
+def _assert_linked_verdicts_dir_refused(tmp_path, monkeypatch, good_name: str, good_raw: bytes):
+    """Verifies symlinked `verdicts/` refuses valid reads/CLI and `keep_verdict` leaves its target intact."""
+    sentinel_dir = tmp_path / "external_target"
+    sentinel_dir.mkdir()
+    sentinel_file = sentinel_dir / f"{good_name}.json"
+    sentinel_file.write_bytes(good_raw)
+    linked_root = tmp_path / "linked_root"
+    linked_root.mkdir()
+    (linked_root / stored.VERDICTS).symlink_to(sentinel_dir)
+    linked_path = linked_root / stored.VERDICTS / f"{good_name}.json"
+    with monkeypatch.context() as mp:
+        mp.setenv("DEW_DERIVED_DIR", str(linked_root))
+        stored.keep_verdict(good_name, 9.5, np.asarray([1.0, 2.0]), dual_bound=9.0)
+        assert stored.verdict(good_name, 2) == stored.Verdict(None, refused=True)
+    assert sentinel_file.read_bytes() == good_raw
+    assert sorted(p.name for p in sentinel_dir.iterdir()) == [f"{good_name}.json"]
+    with pytest.raises(_rime.StoreTornError):
+        _rime.algebra_store_write_verdict_file(good_name, str(linked_path), b"{}")
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(linked_path))
+    return linked_path
+
+
 def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     """`_rime` verifies `RIMEDER1` verdict bytes/files and `python -m _rime_store verify` runs
     without importing `jax`, `numpy`, or `dew` in a fresh interpreter."""
@@ -870,12 +892,8 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     sym_target.write_bytes(stored._framed(sym_id, {"format": fmt, "optimum": 1.0, "chosen": [1.0]}))
     sym_path = tmp_path / stored.VERDICTS / f"{sym_id}.json"
     sym_path.symlink_to(sym_target)
-    linked_root = tmp_path / "linked_root"
-    linked_root.mkdir()
-    (linked_root / stored.VERDICTS).symlink_to(tmp_path / stored.VERDICTS)
-    linked_dir_verdict = linked_root / stored.VERDICTS / f"{good_name}.json"
+    linked_dir_verdict = _assert_linked_verdicts_dir_refused(tmp_path, monkeypatch, good_name, good_raw)
     assert not _rime.algebra_store_verify_verdict_file(sym_id, str(sym_path))
-    assert not _rime.algebra_store_verify_verdict_file(good_name, str(linked_dir_verdict))
     assert stored.verdict(sym_id, 1) == stored.Verdict(None, refused=True)
     oversized_id = "e" * 40
     oversized_payload = (

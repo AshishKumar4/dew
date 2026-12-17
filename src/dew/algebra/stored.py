@@ -470,7 +470,7 @@ def keep_verdict(
                 name,
                 _rime.ALGEBRA_MAX_VERDICT_BYTES,
             )
-    except (OSError, Unstated) as error:
+    except (_rime.StoreTornError, OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
 
