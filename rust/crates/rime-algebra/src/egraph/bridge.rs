@@ -597,7 +597,9 @@ pub fn build_native_token_affine_graph(
         if !sig.extractable || !matches!(sig.ret, Sort::Token | Sort::Affine) {
             continue;
         }
-        let ret_si = sig.ret.eq_sort_index().unwrap();
+        let Some(ret_si) = sig.ret.eq_sort_index() else {
+            return Err(format!("token/affine ctor {} has non-EQ return sort {:?}", sig.name, sig.ret));
+        };
         for (row_idx, row) in egraph.ctors[i].rows.iter().enumerate() {
             if !row.alive {
                 continue;
@@ -619,7 +621,9 @@ pub fn build_native_token_affine_graph(
     for (orig_enode, ctor, row_idx) in live_rows {
         let row = &egraph.ctors[ctor as usize].rows[row_idx];
         let sig = ctor.sig();
-        let ret_si = sig.ret.eq_sort_index().unwrap();
+        let Some(ret_si) = sig.ret.eq_sort_index() else {
+            return Err(format!("token/affine ctor {} has non-EQ return sort {:?}", sig.name, sig.ret));
+        };
         let owner_ec = egraph.uf[ret_si].find_const(row.out as u32);
         let owner = eclass_to_class[ret_si][owner_ec as usize]
             .ok_or_else(|| format!("missing dense class for {:?} eclass {owner_ec}", sig.ret))?;
@@ -883,7 +887,9 @@ pub fn reconstruct_native_checked_dag(
                         let raw_val = row.cols.vals[arg_i];
                         match arg_sort {
                             Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
-                                let si = arg_sort.eq_sort_index().unwrap();
+                                let Some(si) = arg_sort.eq_sort_index() else {
+                                    return Err(format!("expected EQ-sort index for {arg_sort:?}"));
+                                };
                                 let ch_ec = self.egraph.uf[si].find_const(raw_val as u32);
                                 let ch_cls = self
                                     .bundle
@@ -950,7 +956,9 @@ pub fn reconstruct_native_checked_dag(
                     let raw_val = row.cols.vals[arg_i];
                     let child_node = match arg_sort {
                         Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
-                            let si = arg_sort.eq_sort_index().unwrap();
+                            let Some(si) = arg_sort.eq_sort_index() else {
+                                return Err(format!("expected EQ-sort index for {arg_sort:?}"));
+                            };
                             let ch_ec = self.egraph.uf[si].find_const(raw_val as u32);
                             let ch_cls = self
                                 .bundle

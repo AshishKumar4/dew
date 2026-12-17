@@ -83,20 +83,6 @@ class Saturated:
     limited: bool
 
 
-def split_rulesets(
-    admitted: Sequence[rules.Rules],
-) -> tuple[list[str], list[tuple[str, str, str]]]:
-    """Splits built-in Rust ruleset names from runtime-declared `Rules.declared(...)` rulesets."""
-    builtin: list[str] = []
-    extra: list[tuple[str, str, str]] = []
-    for group in admitted:
-        if group.egglog_source is not None:
-            extra.append((group.name, group.ruleset, group.egglog_source))
-        else:
-            builtin.append(group.name)
-    return builtin, extra
-
-
 def split_native_rulesets(
     admitted: Sequence[rules.Rules],
 ) -> tuple[list[str], list[tuple[str, _rime.RimeCompiledRuleset]]]:
@@ -266,29 +252,6 @@ def emit_bundle(
     return bundle, resolved
 
 
-def price_traced_fused(
-    region_program: str,
-    target: targets.GpuTarget,
-    leaves_payload: Mapping[int, Mapping[str, object]],
-    params_payload: Sequence[Mapping[str, object]],
-    *,
-    literals: Sequence[tuple[Sequence[int], str]] | None = None,
-    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
-) -> cost.Seconds:
-    """Prices an already-emitted unsaturated `region_program` under the fused schedule."""
-    traced = _rime.algebra_price_traced_region(
-        region_program,
-        target,
-        "fused",
-        leaves_payload,
-        params_payload,
-        root_name="main",
-        literals=literals,
-        expected_roots=expected_roots,
-    )
-    return cost.Seconds(traced["work"], cost.fused(target), float(traced["cost"][0]["added"]))
-
-
 def saturate_and_extract_native(
     nodes: Sequence[tuple[object, ...]],
     seeds: Sequence[tuple[object, ...]],
@@ -307,6 +270,7 @@ def saturate_and_extract_native(
     exact: bool = False,
     exact_if_fired: str | None = None,
     checked: bool = False,
+    exact_step_budget: int = 50_000,
     per_root_variants: int = 0,
     literals: Sequence[tuple[Sequence[int], str]] | None = None,
     expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
@@ -332,6 +296,7 @@ def saturate_and_extract_native(
         exact=exact,
         exact_if_fired=exact_if_fired,
         checked=checked,
+        exact_step_budget=exact_step_budget,
         extra_rulesets=extra,
         root_name=root_name,
         compute_before=compute_before,
