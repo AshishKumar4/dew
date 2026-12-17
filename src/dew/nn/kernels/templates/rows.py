@@ -1203,10 +1203,12 @@ class _Columns:
         return triton.load(ref.at[t, self.cols], mask=self.cols < self.width, other=0).astype(
             jnp.float32)[None, :]
 
-    def scalar(self, ref, place, k: int):
+    def scalar(self, ref, row, per: int, k: int):
+        """Value `k` of row `row`'s scalars, their ref's row `row // per`; on the masked launch none past the
+        rows' `size` (a padded row's place may lie past the scalars' rows)."""
         if self.direct:
-            return ref[place, k].astype(jnp.float32)
-        return triton.load(ref.at[place, k], mask=place < self.size, other=0).astype(jnp.float32)[:, None]
+            return ref[row // per, k].astype(jnp.float32)
+        return triton.load(ref.at[row // per, k], mask=row < self.size, other=0).astype(jnp.float32)[:, None]
 
     def store(self, ref, row, shift: int, value) -> None:
         if self.direct:
@@ -1254,7 +1256,9 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
 
     Returns the outputs (a tuple), the row sums `[R, tiles, sums]` (fp32, a column tile's each: the caller
     sums them along their tiles; None where it sums none) and each accumulated table's partials
-    `[G, t, width]` (fp32, a program's each; a tuple)."""
+    `[G, t, width]` (fp32, a program's each; a tuple). On the warpgroups every program walks the rows'
+    count over the programs' and the first of them one row more, under a predicate uniform across the
+    program, so no row count shrinks the grid (a prime count of rows its programs')."""
     reference = rowed[0]
     size = reference.shape[0]
     target = _target()
@@ -1266,10 +1270,6 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     height = 1 if direct else max(1, min(32, capacity // columns))
     blocks = pl.cdiv(size, height)
     programs = min(wanted, blocks)
-    if direct:
-        # Every program walks as many rows: the rows' count a multiple of the programs'.
-        while size % programs:
-            programs -= 1
     trips = pl.cdiv(blocks, programs)
     m = outputs.axis(reference, 0)
     out_type = (*(outputs.output(dtype, m, outputs.axis(reference, 1).sized(parts * width))
@@ -1297,7 +1297,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
             row = block if direct else block * height + jnp.arange(height)
             parts_read = tuple(tuple(at.row(ref, row, part * width) for part in range(parts))
                                for ref, parts in zip(sources, walk.rowed, strict=True))
-            values = tuple(tuple(at.scalar(ref, row // per, k) for k in range(count))
+            values = tuple(tuple(at.scalar(ref, row, per, k) for k in range(count))
                            for ref, per, count in zip(held, pers, walk.scalars, strict=True))
             outs, summands, contributions = body(parts_read, values, table_tiles)
             for ref, (parts, _), tiles_out in zip(written, walk.outputs, outs, strict=True):
@@ -1311,19 +1311,36 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
                 else jnp.zeros((columns,), jnp.float32))
         initial = tuple(zero for rows in walk.accumulated for _ in range(rows))
-        if direct:
-            final = lax.fori_loop(0, trips, step, initial)
-        else:
+        flat_refs = [(ref, t) for ref, rows in zip(accumulators, walk.accumulated, strict=True)
+                     for t in range(rows)]
+
+        def partials(final) -> None:
+            for (ref, t), value in zip(flat_refs, final, strict=True):
+                at.partial(ref, program, t, value)
+
+        if not direct:
             def guarded(i, accumulated):
                 return lax.cond(i * programs + program < blocks, lambda: step(i, accumulated),
                                 lambda: accumulated)
-            final = lax.fori_loop(0, trips, guarded, initial)
-        flat_refs = [(ref, t) for ref, rows in zip(accumulators, walk.accumulated, strict=True)
-                     for t in range(rows)]
-        for (ref, t), value in zip(flat_refs, final, strict=True):
-            at.partial(ref, program, t, value)
+            partials(lax.fori_loop(0, trips, guarded, initial))
+            return
+        # Every program's whole trips, then the first `rest` programs' one row more.
+        whole, rest = divmod(size, programs)
+        final = lax.fori_loop(0, whole, step, initial)
+        if not rest:
+            partials(final)
+            return
 
-    operands = (*rowed, *scalars, *tables)
+        @pl.when(program < rest)
+        def last_row():
+            partials(step(whole, final))
+
+        if flat_refs:
+            @pl.when(program >= rest)
+            def no_last_row():
+                partials(final)
+
+    operands = tuple(varied_alike((*rowed, *scalars, *tables)))
     grid = (programs, tiles)
     if direct:
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
