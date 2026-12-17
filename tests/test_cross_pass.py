@@ -753,7 +753,7 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
 @pytest.mark.mesh(devices=3)
 @pytest.mark.parametrize("tracked", ["every leaf", "the core read's biases", "two groups' every leaf"])
 def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(
-        tmp_path, monkeypatch, tracked):
+        tmp_path, tracked):
     """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
     before row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>`
     of every knot, its merges' clocks and core read's queries and biases a row a knot, the average's as byte
@@ -818,22 +818,12 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
             assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
             assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
     if groups == 1:
-        from jax.core import Tracer
-
         from dew.inference import TextGeneration
         from dew.sampling import Sampling, generate
 
-        traced, made = [], jax.random.key
-
-        def key(seed):
-            drawn = made(seed)
-            traced.append(isinstance(drawn, Tracer))
-            return drawn
-
-        with monkeypatch.context() as patched:
-            patched.setattr(jax.random, "key", key)
+        # The stored tree's shapes alone: no array moves to or from a device to read them.
+        with jax.transfer_guard("disallow"):
             SavedRun.pinned(directory).stored(ema=False)
-        assert traced and all(traced), traced
 
         greedy, prompt = Sampling(temperature=0.0), np.arange(4, dtype=np.int32)[None] % VOCAB
         drawn = np.asarray(generate(model, jax.device_get(state.variables), jnp.asarray(prompt), 4,

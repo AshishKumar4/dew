@@ -217,6 +217,37 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
     assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
 
 
+def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
+    """A multimodal wrapper over a looped decoder (`MultimodalTransformer`, its forward naming the count of
+    passes a call runs) trains drawing its count per microbatch (`sampled_passes`) and resumes as it ran:
+    its forward read as counted where its count was handed on by keyword alone and refused (row 17583)."""
+    import itertools
+
+    from dew.data.dataset import Loader, replayed
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import GemmaProjector, SiglipVision
+    from dew.training import Checkpoints, Trainer
+
+    batch = token_batch()
+    data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
+                  records=None)
+    decoder = looped(steps=CAP)
+    model = MultimodalTransformer(
+        decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
+                              patch_size=4),
+        GemmaProjector(text_width=decoder.emb_features, patches_per_side=2, tokens_per_side=1),
+        family="gemma3", image_token_id=1)
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
+
+    def trainer() -> Trainer:
+        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path / "run")),
+                       advanced=TrainerAdvanced(sampled_passes=law))
+
+    trainer().fit(data, steps=1, checkpoint_every=1, log_every=100)
+    assert int(trainer().fit(data, steps=2, resume="require", log_every=100).step) == 2
+
+
 def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built():
     """A run drawing its pass count per microbatch whose stated layout keeps its variables on the host (a
     host-master run, which no plan of the devices steps) is refused as the trainer is built (rows 8271,

@@ -480,10 +480,12 @@ class MultimodalTransformer(DecoderWrapper):
         self.language_model.init_mtp_cache(batch_size)
 
 
-    def hidden_states(self, tokens, **fields):
+    def hidden_states(self, tokens, loop_passes=None, **fields):
         """Run the decoder over text with the media embeddings spliced in: its final states
-        (`hidden_and_mtp_inputs`'s first)."""
-        return self.hidden_and_mtp_inputs(tokens, **fields)[0]
+        (`hidden_and_mtp_inputs`'s first), its loop at the count of passes a call gives (`loop_passes`),
+        named among its parameters as the language model's forward names it, so a run drawing a count per
+        microbatch reads the wrapper's forward as counted (`phase_passes._takes_counts`)."""
+        return self.hidden_and_mtp_inputs(tokens, loop_passes=loop_passes, **fields)[0]
 
     @nn.compact
     def hidden_and_mtp_inputs(self, tokens, train: bool = False, decode: bool = False, image_indices=None,
