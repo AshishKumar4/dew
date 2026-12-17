@@ -671,17 +671,16 @@ def test_an_updates_leaves_past_one_launchs_parameters_run_as_the_fewest_launche
     from contract_support import normal_drawn
     from reference_error import assert_as_exact
 
-    from dew.algebra import leaves
     from dew.nn.programs import NATIVE_KERNELS, entrywise, equations
 
-    # Each leaf's three arrays and two outputs a pointer each, eight bytes: ten leaves past what one launch
-    # holds, its own pointers aside.
-    bound = leaves.LAUNCH_PARAMETER_BYTES // 8
+    # CUDA's kernel parameter space (12.1 on: 32,764 bytes) of eight-byte pointers, each leaf's three arrays
+    # and two outputs a pointer each: ten leaves past what one launch holds, its own pointers aside.
+    bound = 32764 // 8
     sizes = ((), *[(16,)] * 3 * (bound // 5 + 10))
     with generation.assumed("sm90"):
         rewritten = algebra.rewritten(momentum_updates, kernels=True)
         assert_as_exact(jax.jit(rewritten), jax.jit(momentum_updates), normal_drawn(16803, *sizes),
-                        "an update past one launch's parameters under the pass", seeds=2)
+                        "an update past one launch's parameters under the pass", seeds=8)
         program = jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
     assert not [each for each in program.jaxpr.eqns if entrywise(each.primitive)]
     # Each launch's pointers its arrays and outputs and Triton's two: two launches, a leaf apart at most.
