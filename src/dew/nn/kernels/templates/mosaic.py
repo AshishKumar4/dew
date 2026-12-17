@@ -925,9 +925,12 @@ class Transport[Allocated, Opened](abc.ABC):
         through its consumers' own loads (mma.sync's) has nothing to publish."""
         plgpu.commit_smem()
 
-    def stage_output(self, value: jax.Array, smem) -> None:
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
         """Write an epilogue tile `value` into `smem` in its dtype (unoptimized on cp.async where
-        layout inference rejects narrow decode tiles, row 5272)."""
+        layout inference rejects narrow decode tiles, row 5272). `ordered`: a write `stored` orders (a
+        `stores.StagedWriter.ordered` writer's), which a family storing by TMA takes with no barrier of its
+        own (`ring_family`); every other family keeps its own."""
+        del ordered
         smem[...] = value.astype(smem.dtype)
 
     @abc.abstractmethod

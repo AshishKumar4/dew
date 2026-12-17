@@ -49,6 +49,7 @@ from dew.nn.kernels.templates.stores import (
     output_staging,
     staged_chunks,
     stored,
+    written,
 )
 
 if TYPE_CHECKING:
@@ -570,6 +571,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 plgpu.barrier_wait(barrier)
 
         return awaited
+
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
+        # Ordered, a write `stores.stored` brackets with its own barrier and commit (`stores.written`).
+        written(smem, value, ordered=ordered)
 
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         # An add still reading `smem` (`added`) done first, unless the caller defers and so waits itself

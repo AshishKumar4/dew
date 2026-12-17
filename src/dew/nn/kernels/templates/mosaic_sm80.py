@@ -1667,7 +1667,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                               copy=swizzling.narrowed if wider else swizzling.coalesced,
                               widest=resources.copied_rows(smem.shape[1], smem.dtype))
 
-    def stage_output(self, value: jax.Array, smem) -> None:
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
+        # Its copies read the tile through its threads' loads, so its write keeps its barriers.
+        del ordered
         if launches.interpreting():
             smem[...] = value.astype(smem.dtype)
         else:
