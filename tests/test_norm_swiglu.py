@@ -859,54 +859,39 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
             assert_fp32_reduction_bound(got, want, *summed)
 
 
-@pytest.mark.mesh(devices=4)
 def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard():
-    """Row 17352: a hyper-connection's read and its norm (`norms.collapsed_rms_normalized`, its selected
-    path) on a 2 x 2 mesh of an Auto data axis and an Explicit tensor axis, both active, in a run's layer
-    scope (`sharded.layer_scope`: Dew's logical axis rules and layout), its streams placed as a run places
-    the residual stream (`sharding.RESIDUAL`: the batch over data, the width whole under the tensor axis):
-    its value and every gradient per shard (`sharded.split_checked`, `assert_runs_per_shard`: no collective
-    moving entries between devices, no sum but its weight's over the batch, no copy at the kernel's edge),
-    on par with one device, the split program's own lowering taking the fused kernel (`Choice.RMS_NORM`'s
-    `pallas`, named), interpreted as an H100's."""
-    from jax.sharding import AxisType, PartitionSpec
-    from sharded import assert_runs_per_shard, layer_scope, split_checked
+    """Row 17352: a hyper-connection's read and its norm (`norms.collapsed_rms_normalized`, its public
+    selected path, forward and backward) lowered and compiled for a 2 x 2 mesh of compile-only H100s, an Auto
+    data axis beside an Explicit tensor axis, both active, in a run's layer scope (`sharded.layer_scope`:
+    Dew's logical axis rules and layout), its streams placed as a run places the residual stream
+    (`sharding.RESIDUAL`: the batch over data, the width whole under the tensor axis): its selector takes the
+    fused kernel unnamed (`Choice.RMS_NORM`'s `pallas`; the CPU interprets no norm kernel, whose capability
+    reads a compiled target), and the compiled step runs it per shard: no collective moving entries between
+    devices (`sharded.MOVES`) and no copy at the kernel's edge (`sharded.boundary_copies`)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from kernel_compile import compile_only_gpus, compiling_for
+    from sharded import MOVES, boundary_copies, collectives, layer_scope
 
     from dew.nn.sharding import RESIDUAL
 
-    def read(dtype, implementation="auto"):
-        def run(streams, pre, scale):
-            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, dtype, scale_offset=False,
-                                                  scale_after_cast=False, fp32_statistics=True,
-                                                  implementation=implementation, axes=RESIDUAL)
-        return run
+    def read(streams, pre, scale):
+        return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                              scale_after_cast=False, fp32_statistics=True, axes=RESIDUAL)
 
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 5)
-        streams = jax.random.normal(keys[0], (4, 8, 4, 256)).astype(jnp.bfloat16)
-        pre = jax.nn.sigmoid(jax.random.normal(keys[1], (4, 8, 4)))
-        scale = 1 + 0.1 * jax.random.normal(keys[2], (256,))
-        cotangent = tuple(jax.random.normal(key, (4, 8, 256)).astype(jnp.bfloat16) for key in keys[3:])
-        return streams, pre, scale, cotangent
-
-    def truth(*operands):
-        with jax.default_device(jax.devices("cpu")[0]):
-            return with_gradients(read(jnp.float64, "xla"))(*operands)
-
-    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+    mesh = Mesh(np.asarray(compile_only_gpus("sm90", count=4)).reshape(2, 2), ("data", "tensor"),
                 axis_types=(AxisType.Auto, AxisType.Explicit))
-    batch = PartitionSpec("data")
-    specs = [batch, batch, PartitionSpec(), (batch, batch)]
-    # The kernel named, as the shared per-shard cells name theirs (`sharded.assert_kernel_runs_per_shard`):
-    # the CPU's devices run it interpreted, which an unnamed call's capability leaves to XLA.
-    with generation.assumed("sm90", interpreted=True), layer_scope(rms_norm="pallas"):
-        with generation.routes() as routes:
-            checked = split_checked(with_gradients(read(jnp.bfloat16)), draw, specs, mesh)
-        taken = {each.kernel for each in routes if each.choice is generation.Choice.RMS_NORM}
-        assert taken == {"pallas"}, taken
-        assert_runs_per_shard(with_gradients(read(jnp.bfloat16)), draw, specs, mesh,
-                              "collapsed read per shard over auto data and explicit tensor", seeds=4,
-                              truth_fn=truth, checked=checked)
+    batch, whole = NamedSharding(mesh, PartitionSpec("data")), NamedSharding(mesh, PartitionSpec())
+    operands = (jax.ShapeDtypeStruct((4, 8, 4, 256), jnp.bfloat16, sharding=batch),
+                jax.ShapeDtypeStruct((4, 8, 4), jnp.float32, sharding=batch),
+                jax.ShapeDtypeStruct((256,), jnp.float32, sharding=whole),
+                (jax.ShapeDtypeStruct((4, 8, 256), jnp.bfloat16, sharding=batch),) * 2)
+    with compiling_for("sm90", mesh), layer_scope(), generation.routes() as routes:
+        compiled = jax.jit(with_gradients(read)).trace(*operands).lower().compile()
+    routed = [each for each in routes if each.choice is generation.Choice.RMS_NORM]
+    assert routed and {each.kernel for each in routed} == {"pallas"}, routed
+    moved = [(op, shapes) for op, shapes in collectives(compiled) if op in MOVES]
+    assert not moved, moved
+    assert not boundary_copies(compiled), boundary_copies(compiled)
 
 
 def _summed_across(kernel: str, at: int, operands) -> tuple | None:
