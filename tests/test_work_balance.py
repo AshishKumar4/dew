@@ -709,6 +709,54 @@ def test_an_elastic_ramped_read_whose_batches_move_resumes_where_its_filter_had_
     assert not any(index % 5 == 0 for step in given for index in step), given
 
 
+class GrowingRead(pygrain.DatasetIterator):
+    """Its parent's batches as they come, its position gaining a field once it has read one, as a Grain
+    stage of a chain's own may write it (`Pipeline.grain`)."""
+
+    def __init__(self, parent: pygrain.DatasetIterator):
+        super().__init__(parent)
+        self._held, self._read = parent, 0
+
+    def __next__(self):
+        value = next(self._held)
+        self._read += 1
+        return value
+
+    def get_state(self):
+        return {"parent": self._held.get_state(), **({"read": self._read} if self._read else {})}
+
+    def set_state(self, state):
+        self._held.set_state(state["parent"])
+        self._read = state.get("read", 0)
+
+
+class Growing(pygrain.IterDataset):
+    """Its parent read through `GrowingRead`."""
+
+    def __init__(self, parent: pygrain.IterDataset):
+        super().__init__(parent)
+        self._held = parent
+
+    def __iter__(self):
+        return GrowingRead(self._held.__iter__())
+
+
+def test_the_delivered_batches_resume_a_position_whose_batches_gained_a_field_as_they_read():
+    """The delivered batches' cursor (`dew.data.balance._WholeBatches`) over batches whose own position
+    gains a field once they have read one, as a Grain stage of a chain's own may: saved past a batch and
+    restored on a fresh read, the read goes on with the batch after, its batches' position theirs to restore
+    (row 17477: a position whose fields under the batches differed from those the read opened with was
+    refused)."""
+    from dew.data.balance import _WholeBatches
+
+    delivered = _WholeBatches(Growing(pygrain.MapDataset.source(
+        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2)
+    read, again = delivered.__iter__(), delivered.__iter__()
+    next(read)
+    again.set_state(read.get_state())
+    assert next(again) == next(read)
+
+
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
 def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and
