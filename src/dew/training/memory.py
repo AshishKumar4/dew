@@ -46,7 +46,7 @@ from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.kernels.templates import compiling, report
+from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
 from dew.nn.sharding import boxed, looked_up
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -247,59 +247,31 @@ def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
 def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
                         refusals: list[Exception], *, relower: Callable[[], jax.stages.Lowered],
                         first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
-    """Return `program` compiled under `options`, or None if XLA refuses it for memory (`refused_for_memory`).
+    """Return `program` compiled under `options`, or None if XLA refuses it for device memory
+    (`compiling.out_of_device_memory`).
 
-    It compiles through the kernel templates' reports (`report.compiled`): where a launch's kernel
+    It compiles through the kernel templates' reports (`compiling.compiled`): where a launch's kernel
     spills, its config is refused and the step lowered afresh (`relower`), its derivation taking the
     next config, and compiled once more. A refusal is appended to `refusals`. XLA:TPU checks a
     program's temporaries against HBM while it compiles and raises RESOURCE_EXHAUSTED instead of
     returning an executable whose memory `step_fits` could read, so the refusal means the step does
     not fit. For example, on a v6e, Qwen3-0.6B at 16 x 1024
-    tokens asked for 38.47G of temporaries next to 31.24G of HBM. A program its admission refuses is a miss
-    too (`admitted_or_missed`). Any other compile error is raised. `first` is its first compile where
-    another thread made it (`compiling.attempts`).
+    tokens asked for 38.47G of temporaries next to 31.24G of HBM. A GPU left a fraction of its memory for a
+    decoder's step refuses it at the whole head's GEMM, every autotuned config short of room: the step at a
+    rung that holds less compiles. A program its admission refuses is a miss too (`admitted_or_missed`). Any
+    other compile error is raised, what a compile's audits raise once XLA has compiled the program among
+    them (row 16010: `report.Uninspected`). `first` is its first compile where another thread made it
+    (`compiling.attempts`).
     """
     try:
-        return admitted_or_missed(lambda: report.compiled(program, options, relower=relower, first=first),
+        return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
     except jax.errors.JaxRuntimeError as error:
-        if not refused_for_memory(error.error_code_string, str(error)):
+        if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
             raise
         _log.info("XLA refused the step for memory: %s", error)
         refusals.append(error)
         return None
-
-
-AUTOTUNED_FAILURES = re.compile(r"^Failures \((\d+)\):$", re.MULTILINE)
-"""The head of a GPU GEMM autotuner's list of what failed (XLA's `PickBestConfig`, config_selector.cc): every
-config's failure (`ConfigRunner::Failure::ToString`, config_runner.cc: `EXECUTION FAILED`, `COMPILATION
-FAILED`, `REDZONE CHECK FAILED` or `WRONG RESULTS`, then its status) and every excluded backend's line, one
-a line, as many as the head counts."""
-
-EXECUTED_OUT_OF_MEMORY = re.compile(r"^EXECUTION FAILED: RESOURCE_EXHAUSTED: ", re.MULTILINE)
-
-UNSERIALIZED = "Failed to serialize message"
-"""What protobuf's serializer says where a message passes its 2 GiB ceiling, an executable's proto among them
-(`GpuExecutableProto`), which XLA raises as RESOURCE_EXHAUSTED: a program too large to serialize, which holds
-no less device memory at a rung that holds less."""
-
-
-def refused_for_memory(code: str, message: str) -> bool:
-    """Whether XLA refused a program it compiled for memory, by its error's status `code` and `message`:
-    RESOURCE_EXHAUSTED but a message too large to serialize (`UNSERIALIZED`), or on a GPU its GEMM autotuner
-    finding no config it could profile (NOT_FOUND) where each of the failures it lists (`AUTOTUNED_FAILURES`)
-    is a config's execution out of device memory. One that failed to compile, failed its redzone check or gave
-    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. A GPU
-    left a fraction of its memory for a decoder's step refuses it so at the whole head's GEMM, every config
-    short of room: the step at a rung that holds less compiles. What a compile's audits raise once XLA has
-    compiled the program (`report.compiled`'s) is theirs, never a refusal (row 16010)."""
-    if code == 'RESOURCE_EXHAUSTED':
-        return UNSERIALIZED not in message
-    failures = AUTOTUNED_FAILURES.search(message)
-    if code != 'NOT_FOUND' or failures is None:
-        return False
-    count = int(failures.group(1))
-    return count > 0 and len(EXECUTED_OUT_OF_MEMORY.findall(message, failures.end())) == count
 
 
 def split_share(params: Variables) -> float:
@@ -1607,9 +1579,9 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
 
 def rewrite_record(made) -> dict[str, JSON]:
     """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
-    `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
-    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier window
-    of its structure derived it."""
+    `records.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes
+    and limits, its price before and after, its seconds, the roots its splice took, and whether an earlier
+    window of its structure derived it."""
     fired: dict[str, JSON] = dict(made.fired)
     limits: list[JSON] = list(made.limits)
     admitted: list[JSON] = list(made.admitted)

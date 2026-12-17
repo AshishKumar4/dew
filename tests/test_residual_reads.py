@@ -1433,3 +1433,20 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
                    for each in hlo.instructions(module))
 
     assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)
+
+
+def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
+    """A span's sub-block program (`spanned._staged`) is staged from the types of its stacked rows: banks of
+    weights and of keys given as their shapes alone stage the program a row of them then runs (row 17398: an
+    eager call read a row of each bank on its device to stage it)."""
+    from dew.nn.backbones import spanned
+
+    def row(index, others, rng, metadata, weights, rows, stream, initial, fixed, row_weights, read):
+        return stream * weights
+
+    stream = jnp.ones(3)
+    banks = (jax.ShapeDtypeStruct((2, 3), jnp.float32), {}, jax.ShapeDtypeStruct((2,), jnp.int32), None)
+    program, hoisted = spanned._staged(row, (*banks, stream, None, None, None), [], (), forward=False)
+    ran = program(jnp.zeros((), jnp.int32), {}, jnp.zeros((), jnp.int32), [], jnp.full(3, 2.0), None, stream,
+                  None, None, None, [], *hoisted)
+    np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))

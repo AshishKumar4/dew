@@ -51,6 +51,7 @@ from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand, twice_scaled
 from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
 from dew.nn.sharding import (
+    auto_part,
     automatic_axes,
     constrained,
     explicit_placement,
@@ -205,11 +206,14 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 
 
 def _recipe_axis(rows: jax.Array):
-    """A recipe follows its matrix's Explicit row partition or the automatic batch split."""
-    if (placed := explicit_spec(rows)) is not None:
-        return placed.spec[0]
-    split = rows_split(rows)
-    return None if split is None else split[0]
+    """The axes a recipe's map runs its rows' shards along, the first row dimension's, in the order its
+    shards' rows lie (`_local_sizes`): its merged placement (`sharding.rows_on_mesh`: its Explicit axes and
+    the Auto axes its layout lays it on that divide what they leave, rows typed `P("fsdp")` beside an Auto
+    data axis split on both, where each data shard's rows ran twice, row 17368), every other active axis
+    replicating a device's rows (four decode rows on fsdp and data, which a sequence axis splits no
+    further); None where none splits them."""
+    split = rows_on_mesh(rows)
+    return split[0] if len(split) else None
 
 
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
@@ -569,15 +573,18 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
                                   x.dtype, interpret, (cotangent, w))
     rows_t, rows_t_scales = rows_quantized(x.T)
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
+    # One group is every row (its rows 128 times its blocks, `blockwise_fp8_projection`): a dense call's.
+    dense = group_blocks.shape == (1,)
     grouped = block_scaled_gradient_takes(
         MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, BLOCKWISE_MX,
-        whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, interpret_on_cpu=interpret)
+        whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, dense=dense,
+        interpret_on_cpu=interpret)
     if grouped is not None:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
         d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales, tiled=True),
                                     as_mx(dy_t, dy_t_scales, tiled=True), group_blocks, BLOCKWISE_MX,
-                                    out_dtype=w.dtype, interpret_on_cpu=interpret, taken=grouped)
+                                    out_dtype=w.dtype, interpret_on_cpu=interpret, taken=grouped, dense=dense)
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=w.dtype, interpret_on_cpu=interpret)
@@ -1553,22 +1560,36 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     if layout is None or (split := rows_split(lhs)) is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
-    if axes := frozenset(stacked_axes(mesh, mesh.explicit_axes)):
-        gathered = {}
-        for index, matrix in enumerate(matrices, start=1):
-            weight = explicit_placement(jax.typeof(matrix))
-            held = axes if matrix.ndim == 2 else frozenset()
-            if (weight is None or matrix.ndim not in (1, 2) or weight.spec.reduced != held
-                    or weight.spec.unreduced or any(weight.spec.partitions)):
-                return None
-            gathered[index] = weight.spec
-    else:
-        # Read the stored path, or a scanned layer can reshard its full bank every iteration.
-        gathered = {index: layout.leaf_spec(mesh, stored_path(path), each)
-                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}
+    gathered = {}
+    for index, (path, matrix) in enumerate(zip(paths, matrices, strict=True), start=1):
+        # Each Explicit axis as the weight's type states it, partitioned (gathered in the map) or whole,
+        # reduced where a gathered loop holds it (row 17369); a partial sum still to take is no weight's.
+        typed = explicit_placement(jax.typeof(matrix)) if mesh.explicit_axes else None
+        spec = jax.sharding.PartitionSpec() if typed is None else typed.spec
+        if spec.unreduced or (typed is not None and matrix.ndim not in (1, 2)):
+            return None
+        if mesh.auto_axes:
+            # Each Auto axis as the layout places it, read at the stored path (a scanned layer's run would
+            # reshard its whole bank every iteration).
+            spec = _placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
+                                  matrix.ndim)
+        gathered[index] = spec
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
     return split, gathered, rows
+
+
+def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
+                   ndim: int) -> jax.sharding.PartitionSpec:
+    """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
+    dimension's Explicit axes: the weight's one placement on a mesh of both, its sums kept."""
+    def entry(dimension: int):
+        axes = [*mesh_axes(spec[dimension] if dimension < len(spec) else None)]
+        axes += [axis for axis in mesh_axes(auto[dimension] if dimension < len(auto) else None)
+                 if axis not in axes]
+        return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
+
+    return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
 
 
 def kernel_path(layer) -> tuple:

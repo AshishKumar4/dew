@@ -2,9 +2,11 @@
 
 import collections
 import contextlib
+import dataclasses
 import functools
 import itertools
 import json
+from pathlib import Path
 
 import grain.python as pygrain
 import jax
@@ -15,7 +17,7 @@ from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
 from dew.data import Loading, Memory, WorkBalance
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
-from dew.data.pipeline import Pipeline
+from dew.data.pipeline import Pipeline, Rejected
 from dew.data.sources import Files
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
@@ -594,6 +596,165 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
         assert all(len(step["augmented"]) == len(step["index"]) for step in steps)
         for step in given:
             assert_strata(step, lambda index: lengths[index], 1)
+
+
+def drawn_per_batch(batch, rng):
+    """`batch` with one draw of its own on every row (`draw`): what a random step written after the batch
+    draws for it."""
+    return {**batch, "draw": np.full(len(batch["index"]), int(rng.integers(1 << 30)))}
+
+
+def drawn_beside(batch, rng):
+    """`batch` with a draw of its own (`beside`) mixed into the one the random step before it made."""
+    return {**batch, "beside": np.asarray(batch["draw"]) ^ int(rng.integers(1 << 30))}
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["indexed", "elastic"])
+def test_a_balanced_reads_payloads_run_in_written_order_on_the_batches_it_deals(elastic):
+    """A read of 48 records balanced three batches of 8 at a time, with two random steps, the second reading
+    the first's draw, and a shuffle of its batches written after its batch, by index and elastic (its filter
+    reads it per share), each step drawing once a batch (docs/design/data.md, the `balance` rule).
+    Unramped, every stage after the batch runs in its written order on the batches the balance deals: each
+    draws for its batch where the balance dealt it, which the shuffle then moves. Ramped from 4 records a
+    step, the shuffle moves the read's batches before the balance deals the ramp's steps out of them, and
+    the random steps run in their written order on the batches it deals, at their places in that order:
+    each draws there whatever rows the shuffle moved into it, and a resume at any step continues those
+    draws (row 17317)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(3).integers(1, 9, 48)
+    if elastic:
+        records = [{"index": np.asarray(index), "length": np.asarray(length)}
+                   for index, length in enumerate(lengths)]
+        head = Pipeline(Memory(records)).repeat(1).filter(kept).map(texted)
+    else:
+        head = Pipeline(Memory(rows(48, lengths))).repeat(1)
+
+    def opened(seed: int, ramp: Ramp | None):
+        chain = (head.batch(8, balance=WorkBalance(steps=3)).random_map(drawn_per_batch)
+                 .random_map(drawn_beside).shuffle(seed, window=2))
+        data = (compile(chain.elastic(), loading=READ) if elastic
+                else compile(chain, read="indexed", loading=READ))
+        return (data if ramp is None else ramped(data, ramp)).train
+
+    def draws(steps) -> list[tuple[int, int]]:
+        return [drawn for step in steps for drawn in zip(np.asarray(step["draw"]).tolist(),
+                                                         np.asarray(step["beside"]).tolist(), strict=True)]
+
+    def read(seed: int, ramp: Ramp | None) -> list[tuple[int, int]]:
+        with contextlib.closing(opened(seed, ramp)(DataPartition())) as stream:
+            return draws(stream)
+
+    ramp = Ramp(start=4, increment=4, samples=8)
+    dealt = [read(seed, ramp) for seed in range(4)]
+    assert len(dealt[0]) == 48 and len({*dealt[0]}) == 6, dealt[0]
+    assert all(len({*dealt[0][at:at + 8]}) == 1 for at in range(0, 48, 8)), dealt[0]
+    assert all(each == dealt[0] for each in dealt), dealt
+    moved = [read(seed, None) for seed in range(4)]
+    assert all(sorted(each) == sorted(dealt[0]) for each in moved), moved
+    assert any(each != dealt[0] for each in moved), moved
+    train = opened(0, ramp)
+    for at in (1, 3):
+        with contextlib.closing(train(DataPartition())) as saving:
+            given = draws(itertools.islice(saving, at))
+            state = saving.get_state()
+        with contextlib.closing(train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            assert given + draws(resumed) == dealt[0], at
+
+
+@pytest.mark.parametrize("main", ["0efc8f38f", "6dff56b2a"])
+def test_a_position_main_saved_of_an_elastic_ramped_read_whose_batches_move_resumes_as_it_was_read(main):
+    """A position main saved of an elastic balanced read ramped from 4 records a step, whose batches a
+    shuffle moves with no count held there (`saved_positions_support.elastic_ramped_moved`): at 0efc8f38f,
+    while its read gave the batches' rows on and batched them again before the shuffle, and at 6dff56b2a,
+    which handed the batches on as they came: this Dew resumes either and reads what a read of the same chain
+    stopped where it stopped reads after it (`dew.data.balance._WholeBatches`, row 17393: the first was
+    refused, and the second once the first was read)."""
+    from resumed_support import resumed_as_read
+    from saved_positions_support import SAVED
+
+    loader, steps = SAVED["elastic_ramped_moved"]
+    saved = (Path(__file__).with_name("fixtures") / "positions" / f"main-{main}"
+             / "elastic_ramped_moved.position")
+    stopped, restored = resumed_as_read(loader, steps, saved.read_bytes(),
+                                        lambda batch: np.asarray(batch["id"]).tolist(), 6)
+    assert restored == stopped and stopped
+
+
+@dataclasses.dataclass(frozen=True)
+class FifthsRefused:
+    """Every row but each fifth, which is refused (`Pipeline.filter_map`): its corpus counts each refusal
+    under its reason."""
+
+    def __call__(self, row):
+        return Rejected("fifth") if int(row["index"]) % 5 == 0 else row
+
+
+def test_an_elastic_ramped_read_whose_batches_move_resumes_where_its_filter_had_refused_rows():
+    """An elastic balanced read ramped from 4 records a step, whose batches a shuffle moves, read past rows
+    its filter refused, so the counts its position holds under the shuffle name the refusal's reason, which
+    a fresh read's do not: it resumes at each step saved as it was read (`dew.data.balance._WholeBatches`,
+    row 17393's review: a position's layout read off its whole shape refused this Dew's own position)."""
+    from resumed_support import resumed_pass
+
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    chain = (Pipeline(Memory(rows(64))).repeat().filter_map(FifthsRefused())
+             .batch(8, balance=WorkBalance(steps=1)).shuffle(9, window=2).elastic())
+    loader = ramped(compile(chain, loading=READ), Ramp(start=4, increment=4, samples=8))
+    given = resumed_pass(loader, 8, (2, 3, 5), lambda batch: np.asarray(batch["index"]).tolist())
+    assert not any(index % 5 == 0 for step in given for index in step), given
+
+
+class GrowingRead(pygrain.DatasetIterator):
+    """Its parent's batches as they come, its position gaining a field once it has read one, as a Grain
+    stage of a chain's own may write it (`Pipeline.grain`)."""
+
+    def __init__(self, parent: pygrain.DatasetIterator):
+        super().__init__(parent)
+        self._held, self._read = parent, 0
+
+    def __next__(self):
+        value = next(self._held)
+        self._read += 1
+        return value
+
+    def get_state(self):
+        return {"parent": self._held.get_state(), **({"read": self._read} if self._read else {})}
+
+    def set_state(self, state):
+        self._held.set_state(state["parent"])
+        self._read = state.get("read", 0)
+
+
+class Growing(pygrain.IterDataset):
+    """Its parent read through `GrowingRead`."""
+
+    def __init__(self, parent: pygrain.IterDataset):
+        super().__init__(parent)
+        self._held = parent
+
+    def __iter__(self):
+        return GrowingRead(self._held.__iter__())
+
+
+def test_the_delivered_batches_resume_a_position_whose_batches_gained_a_field_as_they_read():
+    """The delivered batches' cursor (`dew.data.balance._WholeBatches`) over batches whose own position
+    gains a field once they have read one, as a Grain stage of a chain's own may: saved past a batch and
+    restored on a fresh read, the read goes on with the batch after, its batches' position theirs to restore
+    (row 17477: a position whose fields under the batches differed from those the read opened with was
+    refused)."""
+    from dew.data.balance import _WholeBatches
+
+    delivered = _WholeBatches(Growing(pygrain.MapDataset.source(
+        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2)
+    read, again = delivered.__iter__(), delivered.__iter__()
+    next(read)
+    again.set_state(read.get_state())
+    assert next(again) == next(read)
 
 
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])

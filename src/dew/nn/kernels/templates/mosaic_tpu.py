@@ -41,7 +41,7 @@ from dew.nn.kernels.templates import (
     outputs as stated_outputs,
     persistent,
     product,
-    report,
+    refusals,
     resources,
     rings,
     stores,
@@ -602,8 +602,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             raise NotImplementedError("a TPU program has no dependent launch, role waits or early reads")
         _one(consumers, clustered=cluster > 1)
         # Its VMEM limit at the bytes its own plan states its program scopes (`shared`), else its launch's
-        # statement (`report.staged`).
-        limit = _scoped_limit(report.staged() if shared is None else shared, generation.gpu_target())
+        # statement (`refusals.staged`).
+        limit = _scoped_limit(refusals.staged() if shared is None else shared, generation.gpu_target())
 
         def named(*refs):
             # The grid's axes by name while the entry traces (`program_index`): Pallas TPU numbers them.
@@ -772,7 +772,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 # Its tile visit marked (`persistent.tile_index`), so a count takes what a tile waits once a
                 # tile, not at each of its walk's steps (row 16684).
                 index = _unravel(program + persistent.tile_index(turn) * programs, tiles)
-                active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
+                scheduled = persistent.Scheduled(*schedule(index))
+                active, steps, views, tile, once_views = (scheduled.active, scheduled.steps, scheduled.views,
+                                                          scheduled.tile, scheduled.once)
                 opened, _, _ = self.walked_once(streams, views, once, once_views)
                 coming = Ahead.read(ahead, functools.partial(
                     _following, self, streams, schedule, ahead, tiles, program + (turn + 1) * programs,
@@ -1050,7 +1052,7 @@ MXU = Mxu()
 
 def _scoped_limit(stated: int | None, target: targets.GpuTarget) -> int | None:
     """The VMEM limit a TPU kernel states (`CompilerParams.vmem_limit_bytes`) where its launch's statement
-    (`report.staged`) passes XLA's default (`GpuTarget.scoped_vmem`), as the planner may plan it to
+    (`refusals.staged`) passes XLA's default (`GpuTarget.scoped_vmem`), as the planner may plan it to
     (`targets.shared_budget`): the statement in whole MiB, within the core's VMEM, a tile its compile refuses
     there a statement short of what it holds. None where it stays within the default or no launch states
     one, so a kernel that fits it compiles as it did: a raised limit alone, the kernel otherwise the same,

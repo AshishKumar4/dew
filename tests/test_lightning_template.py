@@ -10,13 +10,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from fla_sites import LIGHTNING_LEAVES, chunk_of, sites, the_template_is_as_exact_as_fla
+from generation_support import COMPILES_ON_CPU, lowers
 from process_support import fresh
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import MOST_DOCUMENTS, chunk_on, draw as hooked_draw, formed, token_by_token
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import kernel_names
 from dew.nn.kernels.templates.recurrence import template
 from dew.nn.programs import NATIVE_KERNELS, equations
 
@@ -87,11 +88,11 @@ def test_lightning_attentions_fast_forms_are_as_exact_as_fla_interpreted():
 def _launch_outputs(fn, *operands) -> dict[str, list[int]]:
     """Each native launch's outputs in `fn`'s trace over `operands` (`programs.NATIVE_KERNELS`: a grid's
     call and a Mosaic GPU kernel's core map), its sub-programs' included (`programs.equations`), by kernel
-    name less its launch's digest (`assembled.kernel_of`): a launch's count each time it is traced."""
+    name less its launch's digest (`kernel_names.kernel_of`): a launch's count each time it is traced."""
     found: dict[str, list[int]] = {}
     for equation in equations(jax.make_jaxpr(fn)(*operands).jaxpr):
         if equation.primitive in NATIVE_KERNELS:
-            name = assembled.kernel_of(str(equation.params["name"]))[0]
+            name = kernel_names.kernel_of(str(equation.params["name"]))[0]
             found.setdefault(name, []).append(len(equation.outvars))
     return found
 
@@ -154,6 +155,44 @@ def test_an_fp32_lightning_training_step_traces_on_an_h100s_template():
 
     with generation.assumed('sm90'):
         jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), given.query, given.key, given.value)
+
+
+@COMPILES_ON_CPU
+@lowers('sm90')
+@pytest.mark.parametrize(('length', 'heads'), [pytest.param(256, 2, id='one wave'),
+                                               pytest.param(4096, 8, id='looping')])
+def test_an_h100s_lightning_training_under_the_accurate_forms_compiles_spilling_nothing(length, heads):
+    """MiniMax-Text-01's lightning layer (heads of 128 keys and values, a head's decay held) in bf16 under
+    the run's accurate forms, its values passed between launches in fp32's three bf16 parts, its training
+    step compiled for a compile-only H100 as a start compiles it (`kernel_compile.compile_mosaic_kernels`):
+    the template's fast backward takes it, every build's launches compiled spilling nothing at the tiles its
+    derivation steps to (row 17164). At one wave (two heads of 256 tokens: eight local-backward tiles, a
+    program each) its 128-wide local backward spilled at the registers its model held, which the narrowing
+    rung relieves (`template.Mosaic._narrowed`); looping (eight heads of 4096 tokens: 512 tiles past an
+    H100's programs), each program carries its next tile (`mainloop._walk_laid`), which its fit counted
+    nowhere, so the launch stated past a consumer's registers and the template refused the call."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, uncompiled
+
+    (given,) = hooked_draw(HOOKS, packed=False, seed=0, length=length, key_heads=heads, value_heads=heads,
+                           key_width=128, value_width=128)
+    given = dataclasses.replace(given, **{name: getattr(given, name).astype(jnp.bfloat16)
+                                          for name in ('query', 'key', 'value')})
+    run = formed('accurate', functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64))
+
+    def loss(query, key, value):
+        out, final = run(dataclasses.replace(given, query=query, key=key, value=value))
+        return out.astype(jnp.float32).sum() + final.sum()
+
+    trained = jax.grad(loss, argnums=(0, 1, 2))
+    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (given.query, given.key, given.value))
+    case = KernelCase("an H100's lightning training under the accurate forms", lambda: (trained, shapes))
+    with generation.chosen(gated_delta_rule='mosaic_gpu'):
+        found = compile_mosaic_kernels([case], 'sm90')
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+    # Every build's fast backward launches compiled, not the portable math's gradient beside a Mosaic forward.
+    backward = ("recurrence_reverse", "recurrence_local_back", "recurrence_query_key")
+    assert not (missing := uncompiled(found, backward)), missing
 
 
 def _live_gradients(rule):
@@ -381,7 +420,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals, report
 from dew.nn.mixers.lightning import LIGHTNING
 
 shapes = [jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)] * 3
@@ -394,7 +433,7 @@ def loss(q, k, v):
 
 
 with (generation.chosen(gated_delta_rule="mosaic_gpu"),
-      report.certifying(compile_only_gpus("sm80")[0]), report.certifying_aside()):
+      refusals.certifying(compile_only_gpus("sm80")[0]), refusals.certifying_aside()):
     lowered = lowered_for(jax.value_and_grad(loss, argnums=(0, 1, 2)), shapes, "sm80")
 pulled = [each for each in report.certifications() if each.pulled and not each.refused]
 certified = sorted({module for each in pulled for module, _ in each.kernels.values()})

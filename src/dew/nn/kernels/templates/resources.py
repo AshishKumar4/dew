@@ -762,8 +762,8 @@ class RegisterModel:
         """Where its registers take its emission's count (`emitted`), what each count of the kernel `took`
         records (`emission.costed`'s `counting`): its consumer warpgroups' most live registers
         (`Launched.live`, consumers first, `handoffs.Schedule`) beside the scalars its family holds
-        (`Family.scalar_registers`), on the launch tracing it (`report.counted`); else None."""
-        from dew.nn.kernels.templates import report
+        (`Family.scalar_registers`), on the launch tracing it (`launch_names.counted`); else None."""
+        from dew.nn.kernels.templates import launch_names
 
         if took is None or not self.emitted or self.family is None:
             return None
@@ -771,7 +771,7 @@ class RegisterModel:
 
         def counted(launched: "emission.Launched") -> None:
             held = max(launched.live[:self.consumers], default=0)
-            report.counted(took, dataclasses.replace(self, registers=held + scalars))
+            launch_names.counted(took, dataclasses.replace(self, registers=held + scalars))
 
         return counted
 

@@ -477,22 +477,36 @@ def end_group(process: subprocess.Popen, grace: float = 0.0, interrupt: int = si
 
 
 @contextlib.contextmanager
+def exited(cleanup: Callable[[BaseException | None], None]) -> Iterator[None]:
+    """The block, then `cleanup` of the block's own failure, None where it ended: never an exception an
+    enclosing handler holds (which `sys.exception()` reads there), so a body that ends inside its caller's
+    handler raises its cleanup's failure as its own. The one exit scope of every cleanup that tells its
+    body's failure apart (a subprocess's ending, a validation source's close, a fit's, a run's), each
+    keeping its own policy in `cleanup` (row 17359)."""
+    failed: BaseException | None = None
+    try:
+        yield
+    except BaseException as raised:
+        failed = raised
+        raise
+    finally:
+        cleanup(failed)
+
+
+@contextlib.contextmanager
 def _ending(started: Callable[[], subprocess.Popen], end: Callable[[subprocess.Popen], None]
             ) -> Iterator[subprocess.Popen]:
     """The process `started` returns, `end`ed with the block on every exit, a success's too, and its pipes
     closed after it, each step attempted whichever fail (`attempted`)."""
     process = started()
-    # The block's own failure, never one an enclosing handler holds.
-    failed: BaseException | None = None
-    try:
-        yield process
-    except BaseException as raised:
-        failed = raised
-        raise
-    finally:
+
+    def ended(failed: BaseException | None) -> None:
         streams = [stream for stream in (process.stdin, process.stdout, process.stderr) if stream is not None]
         attempted([("end the process group", lambda: end(process)),
                    *((f"close {stream!r}", stream.close) for stream in streams)], primary=failed)
+
+    with exited(ended):
+        yield process
 
 
 def owned_group(command: Sequence[str], *, grace: float = 0.0, interrupt: int = signal.SIGTERM,

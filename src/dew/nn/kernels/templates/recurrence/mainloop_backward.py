@@ -35,7 +35,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     f32,
     final_memory_landing,
     finished_form,
-    fitting_block,
     fp32_operand,
     head_names,
     held_tile,
@@ -48,6 +47,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     named,
     prefix_reader,
     product_fragments,
+    registers_fit,
     role_tiles,
     sequence_live,
     sequence_walk,
@@ -523,8 +523,30 @@ def _local_values(call: Call, *, gates: bool) -> Operand:
     return finished_form(call, once=True) if gates or call.unit_write else _value_grads(call)
 
 
+def narrowable(call: Call, vb: int, halves: bool = False) -> int | None:
+    """Value block `vb` as a launch states it to the narrowing rung (`template.Mosaic._narrowed`, which caps
+    it at half, `Call.keys`): where a narrower one is left, halves of it where its fit takes them (`halves`),
+    else whole value tiles narrower than it; None at the value tile, whose cap the fit would walk past at the
+    tile, stating it again, its ladder (`Mosaic._ladder`) stepping to the same tiles without end."""
+    return vb if halves or vb > call.value_block else None
+
+
+def walk_laid(call: Call, name: str, held: Held, blocks: dict, grid: dict,
+              staged: tuple) -> tuple[bool, Laid]:
+    """A persistent launch `name` over `grid` (its axes by name) laid as `launch_kernel` lays it
+    (`laid_launch`, its claims among it), so it states the registers its walk carries where it walks more
+    tiles than its programs (`mainloop._walk_laid`), and whether it fits: a multiprocessor holding a program
+    of it (its shared memory a block's) and its stated registers a consumer thread's."""
+    laid = laid_launch(call, name, held, blocks, tuple(grid.values()), 1, staging=staged[0],
+                       landing=staged[1], persistent=True, grid_names=tuple(grid))
+    return laid.plan is not None and registers_fit(call.family, laid.registers), laid
+
+
 def _local_slab(call: Call, *, gates: bool):
-    """The widest value slab whose streamed operands, score staging and landing fit the CTA."""
+    """`(slab, block, streams, staging, landing, laid)`: the widest value slab whose launch fits the CTA as
+    `launch_kernel` lays it (`walk_laid`) at the widest value block within it, at most the block a compile's
+    spill narrowed it to (`Call.keys`, `template.Mosaic._narrowed`), whose registers fit; the narrowest
+    slab's narrowest block where none does, which the launch then refuses."""
     whole = not call.walks_values
     base = stream_blocks(queries=((call.chunk, call.width), call.given),
                          keys=((call.chunk, call.width), call.given))
@@ -532,15 +554,26 @@ def _local_slab(call: Call, *, gates: bool):
              | vector_blocks(call, *head_names(call, column=True), rows=call.chunk))
     held = functools.partial(_local_back_held, call)
     staged = functools.partial(_local_back_staged, call, gates=gates)
-    unit = call.value_block
+    unit, name = call.value_block, "recurrence_local_back"
+    cap = call.keys.of(named(name, call)) or call.value_width
     for span in whole_blocks(call.value_width, unit):
         blocks = base | stream_blocks(out=((call.chunk, span), call.given),
                                       **({'leaving': ((call.width, span), call.entered)} if whole else {}),
                                       **({'values': ((call.chunk, span), call.given)} if gates else {}))
-        vb = fitting_block(call, held, staged, span, unit)
-        staging, landing = staged(vb)
-        if span == unit or launch_fits(call, held(vb), (staging, landing), blocks):
-            return span, vb, blocks, staging, landing
+        # Its persistent walk's grid: chunks and heads, and the value slabs where a slab is narrower.
+        grid = {'chunks': call.chunks, 'heads': call.heads,
+                **({'values': call.value_width // span} if span < call.value_width else {})}
+
+        def laid_at(vb, blocks=blocks, grid=grid):
+            staging, landing = staged(vb)
+            return vb, staging, landing, *walk_laid(call, name, held(vb), blocks, grid, (staging, landing))
+
+        # The widest block within the cap whose laid registers fit, else the narrowest (`unit`, the last).
+        vb, staging, landing, holds, laid = next(
+            each for each in map(laid_at, (vb for vb in whole_blocks(span, unit) if vb <= cap or vb == unit))
+            if each[0] == unit or registers_fit(call.family, each[4].registers))
+        if span == unit or holds:
+            return span, vb, blocks, staging, landing, laid
     raise ValueError('the padded value width contains no value block')
 
 
@@ -602,7 +635,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
     given, grads = call.given, _local_values(call, gates=gates)
     # A value row a block at a time, from the whole width down to whole value tiles (`Call.value_block`).
-    slab, vb, tiles, staged, lands = _local_slab(call, gates=gates)
+    slab, vb, tiles, staged, lands, laid = _local_slab(call, gates=gates)
 
     def program(at, q_ref, k_ref, do_ref, *refs, streams, staging, landing):
         limbs = call.prefix_limbs
@@ -699,7 +732,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
                              grid_names=tuple(grid), blocks=tiles, stages=1,
                              live=chunk_liveness(3 + 2 * len(prefix)),
                              steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
-                             landing=lands, persistent=True)(*inputs)
+                             landing=lands, persistent=True, laid=laid, block=narrowable(call, vb))(*inputs)
     return launched if whole else launched[0]
 
 
@@ -1343,12 +1376,11 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one
     deep, its landing). Natively as interpreted: ptxas's fold of the weights' gradient's sign flip into a
     zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
-    blocks = _query_key_blocks(call)
     splits = query_key_splits(call)
     if not splits:
         # Where none fits, the launch plans itself as it lowers.
-        return call.value_block, blocks[0], query_key_launch(call, call.value_block, blocks[0])._replace(
-            laid=None)
+        vb = _query_key_blocks(call, call.value_block)[0]
+        return call.value_block, vb, query_key_launch(call, call.value_block, vb)._replace(laid=None)
     # A family of resident warps (mma.sync, no producer) takes the widest split that fits, its warps hiding
     # latency whatever the split (ranked, a Nemotron-H SSD's derived chunk moved on an A100); another ranks.
     candidates = [max(splits)] if call.family.warpgroups(1) == 1 else list(splits)
@@ -1363,8 +1395,8 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
 def query_key_splits(call: Call) -> dict[int, int]:
     """`_query_key_chosen`'s candidates: each value split of whole value tiles whose streams fit, with the
     widest value block that holds them (`_query_key_blocks`, `_query_key_fits`)."""
-    blocks = _query_key_blocks(call)
-    fitting = {vq: next((vb for vb in blocks if _query_key_fits(call, vq, vb, holds=False)), None)
+    fitting = {vq: next((vb for vb in _query_key_blocks(call, vq)
+                         if _query_key_fits(call, vq, vb, holds=False)), None)
                for vq in whole_blocks(call.value_width, call.value_block)}
     return {vq: vb for vq, vb in fitting.items() if vb is not None}
 
@@ -1415,7 +1447,7 @@ class QueryKeyLaunch(NamedTuple):
     def plan(self) -> resources.LaunchPlan | None:
         """Its laid launch's plan (`mainloop.laid_launch`'s first): None where none holds it, or where it
         plans itself as it lowers (`laid` None)."""
-        return None if self.laid is None else self.laid[0]
+        return None if self.laid is None else self.laid.plan
 
 
 def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
@@ -1432,10 +1464,13 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     family, splits = call.family, call.value_width // vq
     tiles, once = walked_once(call, _query_key_streams(call, vq), _query_key_shared(call))
     grid = (call.width // call.block, call.chunks, call.heads // call.group)
+    # A program walks every split (`_walks_splits`) or takes one, the value splits a grid axis.
+    axes = ("blocks", "chunks", "heads") if _walks_splits(call) or splits == 1 else ("values", "blocks",
+                                                                                     "chunks", "heads")
 
     def launch(*, holds: bool) -> QueryKeyLaunch:
         return QueryKeyLaunch(holds, {"stages": (1, min(2, _query_key_steps(call, vq))),
-                "grid": grid if _walks_splits(call) or splits == 1 else (splits, *grid),
+                "grid": grid if len(axes) == 3 else (splits, *grid), "grid_names": axes,
                 "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
                 "swizzles": _query_key_swizzles(call, vq, vb),
                 "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),
@@ -1454,15 +1489,16 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     return held if found is not None and found.programs >= (without.programs if without else 0) else unheld
 
 
-def _query_key_blocks(call: Call) -> list[int]:
-    """The value blocks `_query_key`'s products may step over, widest first: the value tile
-    (`Call.value_block`), then where products read registers each half of it down to the narrowest columns
-    a family stages (`value_unit`), their operands' fragments and the memories' parts' a block's (a limbed
-    call's two, `Call.limbed`), which a 64-wide value tile holds past 255 registers on a consumer
-    Blackwell where a 32-wide block's fit. Products reading shared memory hold no fragments a block narrows.
-    Capped by `Call.keys` where a compile spilled at wider blocks
-    (`template.Mosaic._narrowed`)."""
-    blocks = [call.value_block]
+def _query_key_blocks(call: Call, vq: int) -> list[int]:
+    """The value blocks `_query_key`'s products may step over at value split `vq`, widest first: where they
+    read shared memory, each whole number of value tiles (`Call.value_block`) dividing the split, a product as
+    wide as its registers hold (a Nemotron-H 4B SSD's 80-wide heads at its states' 16-wide tile issued 16-wide
+    warpgroup products, 0.96 of its training step's 2.08 ms on an H100); where they read registers, the
+    value tile, then each half of it down to the narrowest columns a family stages (`value_unit`), their
+    operands' fragments and the memories' parts' a block's (a limbed call's two, `Call.limbed`), which a
+    64-wide value tile holds past 255 registers on a consumer Blackwell where a 32-wide block's fit. Capped
+    by `Call.keys` where a compile spilled at wider blocks (`template.Mosaic._narrowed`)."""
+    blocks = [call.value_block] if call.family.operands_in_registers else whole_blocks(vq, call.value_block)
     while call.family.operands_in_registers and blocks[-1] // 2 >= value_unit(call.family):
         blocks.append(blocks[-1] // 2)
     cap = call.keys.of("recurrence_query_key")
@@ -1614,9 +1650,9 @@ def _query_key_sliced(call: Call, vq: int) -> dict:
 
 def _query_key_swizzles(call: Call, vq: int, vb: int) -> dict[str, int]:
     """`_query_key`'s value-sliced streams' parts (`_query_key_sliced`), each staged at the widest swizzle a
-    value block `vb` wide fills, as `_weighted_swizzles` stages a block's, so a block is whole swizzle rows:
-    a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) leaves each block
-    half a swizzle row, which an sm80's register products load whole."""
+    value block `vb` wide fills, as `weighted._weighted_swizzles` stages a block's, so a block is whole
+    swizzle rows: a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) leaves
+    each block half a swizzle row, which an sm80's register products load whole."""
     return {part: resources.widest_swizzle(dtype, vb)
             for part, (_, dtype) in stream_blocks(**_query_key_sliced(call, vq)).items()}
 
@@ -1760,12 +1796,10 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
 
     dq, dk, *rest = launch_kernel(
         program, call, rows=0, out_type=_query_key_outputs(call, vq, _query_key_summed(call, splits, holds)),
-        live=chunk_liveness(7 + (ds is not None) + len(prefix)),
-        grid_names=("blocks", "chunks", "heads") if walked > 1 or splits == 1 else ("values", "blocks",
-                                                                                     "chunks", "heads"),
-        steps=steps, model=(_query_key_model(call) * walked / splits
-                            + (2 * chunk * chunk * value_width if ds is None else 0)),
-        block=vb if family.operands_in_registers else None, laid=launched.laid, **launched.arguments)(
+        live=chunk_liveness(7 + (ds is not None) + len(prefix)), steps=steps,
+        model=(_query_key_model(call) * walked / splits
+               + (2 * chunk * chunk * value_width if ds is None else 0)),
+        block=narrowable(call, vb, family.operands_in_registers), laid=launched.laid, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), *prefix, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
     weights, decayed = rest[:call.delta], rest[call.delta:]

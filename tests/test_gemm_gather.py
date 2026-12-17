@@ -16,7 +16,7 @@ from map_judge import marked_seeds
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
-from dew.nn.kernels.templates import product, rings
+from dew.nn.kernels.templates import product, refusals, rings
 from dew.nn.kernels.templates.gemm import Gather, mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -353,7 +353,7 @@ def test_a_launch_reads_a_sorts_order_as_its_tokens_with_no_table_formed(name):
     """A gathered step over a router's sorted slots (`Gather(order, slots=8, in_range=True)`), compiled for a
     compile-only Blackwell `name`: its forward's launch reads the order as the sort left it, no int32 table
     of its entries formed between (the same step gathering `order // 8` forms one), and no compile of its
-    launches refuses (a spill, `report.refused`: each load warp bounding and dividing its entries)."""
+    launches refuses (a spill, `refusals.refused`: each load warp bounding and dividing its entries)."""
     in_range = _sorted_slots_step(lambda order: Gather(order, 8, in_range=True))
     operands = in_range.call()[1][:3]
 
@@ -469,18 +469,17 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
     settles on a rung the launch does not take, at a depth tiles divide and one they pad (row 12972:
     the refused tile offered again, its offer refused, the call Exhausted)."""
     from dew.nn.activations import gated_hook, rounded_gated
-    from dew.nn.kernels.templates import report
     from dew.nn.kernels.templates.gemm import producers
 
     op, ba = _gathered_pair(Hook(rounded_gated(gated_hook("swiglu"), jnp.bfloat16)), depth)
-    with generation.assumed("sm90"), report.refusals():
+    with generation.assumed("sm90"), refusals.scope():
         target = generation.gpu_target()
         tile = op.derived(ba, target)
-        identity = report._identity(op, ba, target)
-        report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+        identity = refusals._identity(op, ba, target)
+        refusals.refuse([(identity, tile, frozenset({op.KERNEL}))])
         rungs = list(producers.rungs(op, ba, tile, target))[:3]
         assert rungs, "a gathered tile's producer steps"
-        report.refuse([(identity, rung, frozenset({op.KERNEL})) for rung in rungs])
+        refusals.refuse([(identity, rung, frozenset({op.KERNEL})) for rung in rungs])
         refused = [tile, *rungs]
         offered = op.remaining(ba)
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
@@ -621,13 +620,13 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     holding it keeps the tile. Its top first, the consumers' entry share below their model, an H100's every
     rung spilled to 128 and the one that held, at 120, was past the model's, the call stepped down."""
     from dew.nn.activations import gated_hook, rounded_gated
-    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates import resources
     from dew.nn.kernels.templates.gemm import producers
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     gated = ColumnLocal(rounded_gated(gated_hook("swiglu"), jnp.bfloat16), rows_local=True)
     op, ba = _gathered_pair(Hook(gated), 2048)
-    with generation.assumed("sm90"), report.refusals():
+    with generation.assumed("sm90"), refusals.scope():
         target = generation.gpu_target()
         derived = op.derived(ba, target)
         assert derived is not None
@@ -635,7 +634,7 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
                                    producers=resources.Producers())
         needed = op.registers(ba, tile, target)
         assert needed > resources.entry_registers(3), needed
-        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        refusals.refuse([(refusals._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
         first = next(producers.rungs(op, ba, tile, target))
         assert op.legal(ba, first, target), (needed, first.producers)
 
@@ -663,17 +662,17 @@ def test_a_b200_gathered_tile_entering_its_roles_at_the_raise_ceiling_walks_no_p
     role enters past the raise ceiling (`resources.role_moves`: its products issued by a warp of their own,
     no register moves): its producer starts at no cap (`producers.started`) and a compile refusing it
     spilling walks no setmaxnreg rung (`producers.rungs`), each of which compiled the same program again."""
-    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates import resources
     from dew.nn.kernels.templates.gemm import producers
 
     op, ba = _gathered_launch("sm100")
-    with generation.assumed("sm100"), report.refusals():
+    with generation.assumed("sm100"), refusals.scope():
         target = generation.gpu_target()
         tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
         family = pricing.family_of(tile, jnp.bfloat16, target)
         assert resources.entry_registers(family.warpgroups(1)) >= resources.raise_ceiling()
         assert producers.started(op, ba, tile, target).producers.of(op.KERNEL) is None
-        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        refusals.refuse([(refusals._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
         assert not list(producers.rungs(op, ba, tile, target))
 
 
@@ -686,7 +685,7 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_bu
     walk took or was refused at, the refused tile's own among them (`resources.raised_registers`, the
     setmaxnreg step of a producer each other step of theirs, `producers.rungs`)."""
     from dew.nn.activations import gated_hook, rounded_gated
-    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates import resources
     from dew.nn.kernels.templates.gemm import producers
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
@@ -694,19 +693,19 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_bu
     modelled = start == "stated-model"
     op, ba = _gathered_pair(Hook(ColumnLocal(gated, rows_local=True) if modelled else gated),
                             2048 if modelled else 512)
-    with generation.assumed("sm90"), report.refusals():
+    with generation.assumed("sm90"), refusals.scope():
         target = generation.gpu_target()
         derived = op.derived(ba, target)
         assert derived is not None
         tile = dataclasses.replace(derived, warpgroups=2, producers=resources.Producers(),
                                    **({"block_n": 128, "stages": 3, "grid_block_n": 4} if modelled else {}))
-        identity = report._identity(op, ba, target)
+        identity = refusals._identity(op, ba, target)
         if start != "unstated":
-            report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+            refusals.refuse([(identity, tile, frozenset({op.KERNEL}))])
             cap = 152 if start == "stated-152" else next(producers.rungs(op, ba, tile, target)).producers.of(
                 op.KERNEL)
             tile = dataclasses.replace(tile, producers=resources.Producers().held({op.KERNEL: cap}))
-        report.refuse([(identity, tile, frozenset({op.KERNEL}))])
+        refusals.refuse([(identity, tile, frozenset({op.KERNEL}))])
         family = pricing.family_of(tile, jnp.bfloat16, target)
         raised = tile.warpgroups + mosaic_gpu.rewriters(family, op.rewritten(ba, family))
         caps = [*([] if start == "unstated" else [tile.producers.of(op.KERNEL)]),

@@ -759,3 +759,127 @@ def test_an_elastic_read_of_a_volatile_source_over_several_shares_is_refused(kin
     with pytest.raises(ValueError):
         reader(chain, 0, 2)
     assert len(listed(reader(chain, 0, 1), 2)) == 2
+
+
+def damaged(state: bytes, damage: str) -> bytes:
+    """`state`, an elastic read's or a ramp's over one, damaged as `damage` names: cut short, replaced by
+    bytes no Dew read writes, its read's data plan or Grain iterator dropped, its iterator emptied, its
+    plan's version dropped or no integer; or its plan's version an older one (`older`, 14), which is no
+    damage."""
+    if damage == "truncated":
+        return state[: len(state) // 2]
+    if damage == "foreign":
+        return b"\x00shard offset 7"
+    held = json.loads(state)
+    read = (held[_position.RAMPED]["source"] if _position.RAMPED in held else held)[_position.REPLICATED]
+    if damage in ("unplanned", "uniterated"):
+        del read[_position.PLAN if damage == "unplanned" else "iterator"]
+    elif damage == "emptied":
+        read["iterator"] = {}
+    elif damage == "unversioned":
+        del read[_position.PLAN]["version"]
+    else:
+        read[_position.PLAN]["version"] = {"misversioned": "fourteen", "older": 14}[damage]
+    return json.dumps(held).encode()
+
+
+@pytest.mark.parametrize(("saved", "target", "damage"), [
+    ("ramped", "elastic", "truncated"), ("ramped", "elastic", "foreign"), ("bare", "elastic", "unplanned"),
+    ("bare", "elastic", "uniterated"), ("ramped", "global", "unplanned"), ("bare", "global", "uniterated"),
+    ("ramped", "global", "emptied"), ("bare", "elastic", "emptied"), ("ramped", "global", "unversioned"),
+    ("bare", "global", "misversioned")])
+def test_a_ramp_refuses_a_damaged_elastic_position_as_no_plans_change(saved, target, damage):
+    """A ramp handed an elastic read's position (`saved`: a ramp's over one, or one's that no ramp read)
+    damaged, cut short, replaced by bytes no Dew read writes, or its read's plan or iterator dropped, over an
+    elastic read or a global order (`target`), refuses it as a damaged position, not another plan's
+    (`PlanChanged`), which a relaxed resume would start the data again past, the run's place lost (row 17437:
+    a ramp took every position not its own kind, and any object under an elastic read's envelope, for
+    another lowering's or ramp's; row 17475: an emptied iterator, or a plan of no version, too)."""
+    from dew.data.plan import PlanChanged
+
+    with pytest.raises(ValueError) as refused:
+        restored_over(target, damaged(written_by(saved), damage))
+    assert not isinstance(refused.value, PlanChanged)
+
+
+def test_a_global_ramp_takes_an_elastic_ramps_position_of_an_older_plan_for_another_lowerings():
+    """An elastic ramp's position whose plan is an older version (14), whole, handed to a ramp over a global
+    order: another lowering's position (`PlanChanged`), which a relaxed resume starts the data again past, as
+    one of this Dew's version is, never damage (row 17475's review: a version is checked as an integer, an
+    older one the plan's change)."""
+    from dew.data.plan import PlanChanged
+
+    with pytest.raises(PlanChanged):
+        restored_over("global", damaged(written_by("ramped"), "older"))
+
+
+@pytest.mark.parametrize("damage", ["emptied", "unversioned", "older"])
+def test_a_per_share_read_refuses_a_damaged_elastic_position_and_takes_a_whole_one_as_its_change(damage):
+    """An elastic read's position past its first step restored by the same chain read per share, with no
+    ramp: its iterator emptied or its plan's version dropped, it is damage (`ValueError`), never the
+    topology's change (`PlanChanged`) a relaxed resume starts the data again past; whole, its plan an older
+    version, it is that change (row 17475: the per-share read compared its kind before reading it whole)."""
+    from dew.data.plan import PlanChanged
+
+    state = damaged(written_by("bare"), damage)
+    shared = compile(stream(elastic=False), loading=READ, seed=3)
+    with (contextlib.closing(shared.train(DataPartition())) as read,
+          pytest.raises(PlanChanged if damage == "older" else ValueError) as refused):
+        read.set_state(state)
+    assert isinstance(refused.value, PlanChanged) == (damage == "older")
+
+
+@pytest.mark.parametrize("saved", ["ramp", "phases", "global", "whole global", "phases unpositioned",
+                                   "phases unencoded"])
+def test_an_elastic_read_refuses_another_reads_damaged_position_and_takes_a_whole_one_as_its_change(saved):
+    """An elastic read handed a position of another read Dew writes: a ramp's, phases' or a global order's
+    holding no record of its own, or phases' written by their read but for the position of their phase's
+    reader or how it is encoded, it is damage (`ValueError`), never the lowering's change (`PlanChanged`) a
+    relaxed resume starts the data again past; a global order's whole, written by its read, it is that
+    change (row 17475: a recognized key was taken for the whole position)."""
+    from saved_positions_support import SAVED
+
+    from dew.data.plan import PlanChanged
+
+    if saved.startswith("phases "):
+        loader, steps = SAVED["step_phases"]
+        with contextlib.closing(loader().train(DataPartition())) as written:
+            for _ in range(steps):
+                next(written)
+            held = json.loads(written.get_state())
+        del held[_position.STEP_PHASES]["position" if saved == "phases unpositioned" else "encoded"]
+        state = json.dumps(held).encode()
+    elif saved == "whole global":
+        with contextlib.closing(compile(Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH),
+                                        loading=READ, seed=3).train(DataPartition())) as written:
+            next(written)
+            state = written.get_state()
+    else:
+        key = {"ramp": _position.RAMPED, "phases": _position.STEP_PHASES, "global": _position.ENVELOPE}[saved]
+        state = json.dumps({key: {} if saved != "ramp" else "a ramp"}).encode()
+    elastic = compile(stream(), loading=READ, seed=3)
+    with (contextlib.closing(elastic.train(DataPartition())) as read,
+          pytest.raises(PlanChanged if saved == "whole global" else ValueError) as refused):
+        read.set_state(state)
+    assert isinstance(refused.value, PlanChanged) == (saved == "whole global")
+
+
+RAMP = Ramp(start=4, increment=4, samples=16)
+"""The ramp of the damaged-position witnesses' reads."""
+
+
+def written_by(saved: str) -> bytes:
+    """The position an elastic read writes past its first step, ramped (`saved` "ramped") or not ("bare")."""
+    source = compile(stream(), loading=READ, seed=3)
+    written = ramped(source, RAMP) if saved == "ramped" else source
+    with contextlib.closing(written.train(DataPartition())) as read:
+        next(read)
+        return read.get_state()
+
+
+def restored_over(target: str, state: bytes) -> None:
+    """`state` restored by a ramp over an elastic read (`target` "elastic") or a global order ("global")."""
+    globally = Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH)
+    target_read = ramped(compile(stream() if target == "elastic" else globally, loading=READ, seed=3), RAMP)
+    with contextlib.closing(target_read.train(DataPartition())) as read:
+        read.set_state(state)

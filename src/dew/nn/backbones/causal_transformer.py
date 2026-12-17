@@ -398,6 +398,10 @@ class CausalTransformer(LinearProducts):
     """The residual streams of the prediction depths. None gives the depths
     plain residuals and normalized trunk inputs. Setting it opts the depth into
     streams, separately from the trunk's `hyper_connections`."""
+    mtp_final_norm: bool = True
+    """Whether each prediction depth norms its output before the shared head
+    (`MTPBlock.normed`), apart from the trunk's `final_norm`: Qwen4-Exp's
+    depth, as its trunk, holds none."""
     altup: AltUp | None = None             # Gemma 3n's residual copies (`dew.nn.gemma3n`); None disables
     laurel_rank: int | None = None         # Gemma 3n's learned augmented residual; None disables
     hyper_connections: HyperConnections | None = None  # mHC's stack of residual streams; None disables
@@ -1473,7 +1477,9 @@ class CausalTransformer(LinearProducts):
         - `loop_passes`, a traced int32 scalar the same on every device, is
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
-          microbatch. None runs every pass.
+          microbatch. A cached call's is a Python int, the loop's first passes
+          a speculative draft runs (`Speculative.draft_passes`), every other
+          pass's cache as it stands. None runs every pass.
         - `loop_refining`, a time a token `[B, S]` (a row's `[B]` or one scalar)
           for a loop of residual reads by time, asks the forward the refined
           query at it after its walk, under the block's copy its passes read,
@@ -1517,9 +1523,10 @@ class CausalTransformer(LinearProducts):
                   whole_blocks: bool = False, progress: Progress | None = None):
         """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
         inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
-        if decode and coordinates is not None and coordinates.max_segments > 1:
-            # A cache keeps a packed row's real tokens alone (`real_slots`): its padding writes no key and
-            # moves no recurrent state, its documents' starts counted over its real tokens.
+        if decode and coordinates is not None and coordinates.segments is not None:
+            # A cache keeps a laid-out row's real tokens alone (`real_slots`), however many documents its
+            # bound states (a chunk of one document padded by segment 0 among them): its padding writes no
+            # key and moves no recurrent state, its documents' starts counted over its real tokens.
             laid = {COORDINATES_FIELD: coordinates}
             coordinates = with_validity(laid, real_slots(laid, tokens.shape[:2]))[COORDINATES_FIELD]
         attention_metadata = call_metadata(

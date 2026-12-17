@@ -107,7 +107,7 @@ class _Launch(tuning.Relieved[Tiles]):
     def variants(self, ba) -> tuple[Tiles, ...]:
         """Its derived config, then, for a call of bf16 operands, the scan `MEASURED` timed, mamba_ssm's own
         autotuner's picks on an A100 for its kernel, fitted to the call and the summing kernels' heads the
-        derived config's: a tuning run's candidates (`tuning.tune`), each held to the port's gate
+        derived config's: a tuning run's candidates (`tuning_run.tune`), each held to the port's gate
         (tests/test_mamba_ssd.py, whose bf16 case pins each). Offered an fp32 call, a pick no run measured at
         fp32 took the tuning run's choice past every gate the fp32 cases hold (row 10882); an fp16 call, which
         takes bf16's heuristic picks (`_picked`), no measured one either (row 11835)."""

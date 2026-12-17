@@ -17,7 +17,7 @@ import inspect
 import itertools
 import math
 from collections.abc import Collection, Hashable, Iterator, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import numpy as np
@@ -256,8 +256,10 @@ class PhasePasses[L, E]:
         checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
         which a resume compares apart (`numerics_differs`). Where the run counts passes, the looped modules
         that run their own whatever its count (`ProgramModule.counted`, a frozen teacher's) by their places
-        among `objective`'s (`own_passes`): a checkpoint written before row 17327 holds none, and its run
-        ran them at its count, which a resume refuses as another computation (row 17351)."""
+        among `objective`'s (`own_passes`), which a resume compares as it compares any setting, where both
+        records state it (`differing_records`): a checkpoint naming other modules ran another computation
+        (row 17351), and one naming none was written by a run that ran them so, row 17327's, which resumes
+        (row 17392: a resume refused it)."""
         own: list[JSON] = [place for place, entry in enumerate(objective.program_key())
                            if not entry.counted and _looped(entry.module)]
         counting = self.sampled is not None or bool(self.counts)
@@ -268,7 +270,7 @@ class PhasePasses[L, E]:
         """The passes part of its `training_record`, the law a count is drawn by and each phase's count,
         which a run states as it is built, before its start is laid out (a configured run's admission,
         `dew.training.startup.passes_differ`)."""
-        sampled = {} if self.sampled is None else {"sampled_passes": asdict(self.sampled)}
+        sampled = {} if self.sampled is None else {"sampled_passes": self.sampled.record()}
         counts: list[JSON] = (list(self.counts) if trained is None else
                               [count if index in trained else None
                                for index, count in enumerate(self.counts[:max(trained, default=-1) + 1])])
@@ -283,11 +285,15 @@ class PhasePasses[L, E]:
         (`prepare_counts`); None for any other run."""
         return None if self.sampled is None else self.sampled.cap
 
-    def counted(self) -> list[Objective[L, E]] | None:
+    def counted(self) -> list[Objective[L, E] | None] | None:
         """The run's objective at each count from 1 to its cap where it draws one per microbatch, whose work
-        a batch counts at each (`prepare_counts`'s `counts`); None for any other run."""
-        return None if self.sampled is None else [self.objective_for(count)
-                                                  for count in range(1, self.sampled.cap + 1)]
+        a batch counts at each (`prepare_counts`'s `counts`), None at a count its law never draws
+        (`SampledPasses.drawn`), whose work no microbatch reads; None for any other run."""
+        if self.sampled is None:
+            return None
+        drawn = set(self.sampled.drawn)
+        return [self.objective_for(count) if count in drawn else None
+                for count in range(1, self.sampled.cap + 1)]
 
     def begins(self, programs: Collection[Hashable]) -> bool:
         """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
@@ -430,33 +436,87 @@ class SampledPasses:
     the unbounded law's mass the cap holds. A draw is a function of the run's key and the microbatch's global
     position alone,
     its place among every microbatch the run dispatched: every process draws alike, and a resume, a replan
-    or a step of another split draws on as the run would have."""
+    or a step of another split draws on as the run would have. `law` 'discrete' draws each of `choices`
+    (counts 1 to `cap`) with chance its `weight` over their sum (row 17375: `{1, 2, 4}` at weights of one's
+    choosing). Each law takes its own parameters alone: a log-normal Poisson count its `mean` and
+    `dispersion`, in their places as written before the discrete law (`SampledPasses(4.0, 0.5, 8)`), a
+    discrete one its `choices` and `weights`, by name. Its `cap` is stated (0, none, is refused)."""
 
-    mean: float
-    dispersion: float
-    cap: int
+    mean: float | None = None
+    dispersion: float | None = None
+    cap: int = 0
     law: str = "lognormal-poisson"
+    _: KW_ONLY
+    choices: tuple[int, ...] = ()
+    weights: tuple[float, ...] = ()
 
-    LAWS: ClassVar[tuple[str, ...]] = ("lognormal-poisson",)
+    LAWS: ClassVar[tuple[str, ...]] = ("lognormal-poisson", "discrete")
 
     def __post_init__(self) -> None:
         if self.law not in self.LAWS:
             raise ValueError(f"a sampled pass count follows one of the laws {list(self.LAWS)}, "
                              f"not {self.law!r}")
+        if self.cap < 1:
+            raise ValueError(f"a sampled pass count's cap is at least one pass, not {self.cap}")
+        if self.law == "discrete":
+            self._discrete()
+            return
+        if self.choices or self.weights:
+            raise ValueError("a log-normal Poisson pass count draws from its mean and dispersion, and takes "
+                             f"no choices or weights, not {self.choices} and {self.weights}")
+        if self.mean is None or self.dispersion is None:
+            raise ValueError("a log-normal Poisson pass count draws from its mean and its dispersion, "
+                             f"not {self.mean} and {self.dispersion}")
         if not (math.isfinite(self.mean) and self.mean > 1):
             raise ValueError("a log-normal Poisson pass count's mean is above 1, its least count, "
                              f"not {self.mean}")
         if not (math.isfinite(self.dispersion) and self.dispersion >= 0):
             raise ValueError("a log-normal Poisson pass count's dispersion is at least 0, "
                              f"not {self.dispersion}")
-        if self.cap < 1:
-            raise ValueError(f"a sampled pass count's cap is at least one pass, not {self.cap}")
+
+    def _discrete(self) -> None:
+        """Refuse a discrete law whose choices or weights draw no count: each choice a count of 1 to `cap`,
+        once, each weight finite and not negative, one a choice, their sum above 0; and one given a mean or
+        a dispersion, which it draws by neither."""
+        if self.mean is not None or self.dispersion is not None:
+            raise ValueError("a discrete pass count draws from its choices and weights, and takes no mean or "
+                             f"dispersion, not {self.mean} and {self.dispersion}")
+        if not self.choices or len(self.choices) != len(self.weights):
+            raise ValueError(f"a discrete pass count draws its choices {self.choices} each at a weight of "
+                             f"its own, not {self.weights}")
+        if len(set(self.choices)) != len(self.choices) or not all(
+                isinstance(choice, int) and 1 <= choice <= self.cap for choice in self.choices):
+            raise ValueError(f"a discrete pass count's choices are counts of 1 to its cap {self.cap}, each "
+                             f"once, not {self.choices}")
+        finite = all(math.isfinite(weight) and weight >= 0 for weight in self.weights)
+        if not finite or sum(self.weights) <= 0:
+            raise ValueError(f"a discrete pass count's weights are finite and not negative, their sum above "
+                             f"0, not {self.weights}")
+
+    def record(self) -> dict[str, JSON]:
+        """The law as a checkpoint's training record holds it (`PhasePasses.passes_record`): its cap and law
+        and the parameters it draws by alone, a log-normal Poisson count's mean and dispersion, as its runs
+        recorded them before the discrete law, a discrete one's choices and weights."""
+        if self.law == "discrete":
+            return {"cap": self.cap, "law": self.law, "choices": list(self.choices),
+                    "weights": list(self.weights)}
+        return {"mean": self.mean, "dispersion": self.dispersion, "cap": self.cap, "law": self.law}
 
     def count(self, key: Sequence[int], position: int) -> int:
         """The pass count of the run's microbatch at global `position` under the run's `key` (its words,
         `jax.random.key_data`): the bounded law's inverse cumulative (`cumulative`) at one uniform draw."""
         draws = np.random.Generator(np.random.Philox(np.random.SeedSequence([*map(int, key), int(position)])))
         return 1 + int(np.searchsorted(self.cumulative, draws.random(), side="right"))
+
+    @property
+    def drawn(self) -> tuple[int, ...]:
+        """The counts the law draws at a chance above 0, what a run counts a step's work at
+        (`PhasePasses.counted`): a discrete law's choices of positive weight, a log-normal Poisson law's
+        every count from 1 to its cap (row 17414)."""
+        if self.law == "discrete":
+            return tuple(choice for choice, weight in zip(self.choices, self.weights, strict=True)
+                         if weight > 0)
+        return tuple(range(1, self.cap + 1))
 
     @functools.cached_property
     def cumulative(self) -> np.ndarray:
@@ -469,23 +529,35 @@ class SampledPasses:
         the peak's derivative in `n` is the mode less `digamma(n + 1)`), so no count's peak is the difference
         of the exponential's large values; and its integral about its own mode scaled by the peak
         (`_about_mode`), never about `location`, from which a cap low beside the mean moves each count's mass
-        far. Then conditioned on the cap."""
+        far. Then conditioned on the cap. A discrete law's, each choice's weight over their sum."""
+        if self.law == "discrete":
+            chances = np.zeros(self.cap)
+            chances[np.asarray(self.choices) - 1] = self.weights
+            # Over the largest weight first, so finite weights however large sum finite (row 17413).
+            chances /= chances.max()
+            cumulative = np.cumsum(chances / chances.sum())
+            # From the last count drawn on, 1 but for the sum's rounding, which no uniform draw may pass to a
+            # count of no weight.
+            cumulative[int(np.flatnonzero(chances)[-1]):] = 1.0
+            return cumulative
+        assert self.mean is not None and self.dispersion is not None, "a log-normal Poisson law holds both"
+        mean, dispersion = self.mean, self.dispersion
         below = np.arange(self.cap)
         factorials = np.array([math.lgamma(n + 1) for n in below])
-        location = math.log(self.mean - 1) - self.dispersion * self.dispersion / 2
+        location = math.log(mean - 1) - dispersion * dispersion / 2
         if location == -math.inf:
             # A dispersion whose square float64 cannot hold: a count past one is drawn with chance
             # exp(-dispersion² / 8) or less (its rate past its least value), 0 in float64.
             return np.ones(self.cap)
-        if self.dispersion == 0:
+        if dispersion == 0:
             logs = below * location - factorials
         else:
             nodes, weights = np.polynomial.legendre.leggauss(MODE_NODES)
             counts = below[1:, None] + (nodes[None, :] - 1) / 2
-            units = _mode(counts, location, self.dispersion) @ (weights / 2)
-            modes = _mode(below.astype(float), location, self.dispersion)
+            units = _mode(counts, location, dispersion) @ (weights / 2)
+            modes = _mode(below.astype(float), location, dispersion)
             logs = (np.concatenate([[0.0], np.cumsum(units)]) - factorials
-                    + np.array([_about_mode(float(mode), self.dispersion) for mode in modes]))
+                    + np.array([_about_mode(float(mode), dispersion) for mode in modes]))
         probabilities = np.exp(logs - logs.max())
         cumulative = np.cumsum(probabilities / probabilities.sum())
         # The sum's last partial is 1 but for its rounding, which a uniform draw past it must not reach.

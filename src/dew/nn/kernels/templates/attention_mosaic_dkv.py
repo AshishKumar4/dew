@@ -22,7 +22,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    report,
+    refusals,
     resources,
     rings,
     stacked,
@@ -475,10 +475,10 @@ def dq_reader_climbed(op, ba, config: BackwardTiles, target: targets.GpuTarget) 
     (`dq_reader_rungs`), the one its certification climbed to (`tuning.KernelOp._certified`): a derivation
     reading its refusals (`MosaicBackward.walked`) offers that walk again at that rung, not another in its
     stead (a B200's d128 causal step, its one-CTA walk's reader refused, took the pair, then two launches)."""
-    if not report.refused(op, ba, config, target):
+    if not refusals.refused(op, ba, config, target):
         return config
     return next((rung for rung in dq_reader_rungs(config, ba.arguments["query"], target)
-                 if not report.refused(op, ba, rung, target)), config)
+                 if not refusals.refused(op, ba, rung, target)), config)
 
 
 def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype, halves: tuple[int, ...],
@@ -497,9 +497,18 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
         # Its turn laid in its collective layout, whose tiles take a power-of-two step of queries: a width-64
         # walk's 192-query step did not lower (its tiling's `(3, 64)` rows).
         return False
-    return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
-                                                   else widths[:1])["products"]) <= (target.tmem_columns or 0)
+    return all(_walk_columns(each, placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
+                                                  else widths[:1])["products"]) <= (target.tmem_columns or 0)
                for each in placed.launch_walks(family, apart=apart))
+
+
+@functools.cache
+def _walk_columns(family: mosaic.Family, products: tuple) -> int:
+    """`family.product_columns(products)`, the tensor memory its walk's scratch allocates, a function of the
+    two alone, formed once: a backward's derivation weighs a few walks' scratch over thousands of candidate
+    tilings (`walked_held`: 8762 forms, 18 s of a hooked B200 training step's 46 s trace, each building its
+    every turn's tensor-memory refs)."""
+    return family.product_columns(products)
 
 
 def launch_products(layout: mosaic.Family, tiles: BackwardTiles, widths: tuple[int, int], dtype, *,

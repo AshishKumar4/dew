@@ -111,3 +111,200 @@ def test_prompt_repetition_penalty_reads_only_the_prompt(penalty):
 
 
 PENALTIES = recording(Path(__file__).resolve().parent / "fixtures" / "decoding" / "penalties.npz")
+
+
+def _in_turn(logits, k: int, p: float):
+    """`logits` filtered by `TopK` of `k` and then `TopP` of `p`, each as it filters alone."""
+    kept = decoding.TopK(k)(None, logits).astype(jnp.float32)
+    return decoding.TopP.apply(1.0 - p, None, kept)
+
+
+def _near_the_bound(logits, k: int, p: float) -> np.ndarray:
+    """Each entry whose cumulative mass, as `TopP` sums it after `TopK`, straddles the mass `TopP` leaves
+    out within the bound two float32 sums of it in other orders differ by (`reduction_straddles`): an entry
+    the fused filter, which sums the kept entries alone, may decide otherwise, every other alike."""
+    from reference_error import reduction_straddles
+
+    kept = np.asarray(decoding.TopK(k)(None, logits).astype(jnp.float32))
+    order = np.argsort(kept, axis=-1, kind="stable")
+    ascending = np.take_along_axis(kept, order, axis=-1).astype(np.float64)
+    shares = np.exp(ascending - ascending.max(axis=-1, keepdims=True))
+    mass = np.cumsum(shares / shares.sum(axis=-1, keepdims=True), axis=-1)
+    near = np.zeros(kept.shape, bool)
+    # An entry the top-k filtered, of no mass, filtered by both.
+    straddles = reduction_straddles(mass, 1.0 - p, kept.shape[-1]) & np.isfinite(ascending)
+    np.put_along_axis(near, order, straddles, axis=-1)
+    return near
+
+
+def _widest(shape) -> int:
+    """A compiled instruction's `shape`'s widest dimension, its tuple's parts' among them."""
+    return max([*shape.dimensions, *(_widest(part) for part in shape.tuple_shapes)], default=0)
+
+
+def _assert_as_in_turn(got, logits, k: int, p: float, where: str) -> None:
+    """`got` the fused filter of `logits` as `TopK` then `TopP` filter it in turn, entry for entry, but where
+    an entry's cumulative mass lies within a rounding of the bound (`_near_the_bound`), those few."""
+    want = np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, k, p))
+    near = _near_the_bound(logits, k, p)
+    assert np.count_nonzero(near) <= near.shape[0], where
+    np.testing.assert_array_equal(np.asarray(got)[~near], want[~near], err_msg=where)
+    assert np.isfinite(np.asarray(got)).any(axis=-1).all(), where
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float64"])
+@pytest.mark.parametrize("tied", [False, True], ids=["drawn", "tied"])
+def test_a_top_k_followed_by_a_top_p_filters_as_one_as_the_two_filter_in_turn(tied, dtype):
+    """A chain whose top-k a top-p follows (`decoding.LogitsChain`, `top_k_top_p_kept`) keeps every entry the
+    two keep in turn (`TopK` then `TopP`'s sort of the whole row), its entries their own and every other
+    filtered, but where an entry's cumulative mass lies within a rounding of the bound: over drawn rows, and
+    over rows of few values, ties at the `k`th kept by top-k and the tail's ties left out from the lowest
+    index, at a top-k past the row's width and a top-p of one among the choices; in float64, scores a float32
+    rounds alike kept or filtered as top-k compares them, in their own dtype (row 17288's review: they were
+    cast first, so more ties at the cutoff survived); no sort of the row (row 17288: the top-p sorted every
+    entry, the `k` kept and every filtered one). A subclass of either keeps its own call, in turn."""
+    rng = np.random.default_rng(17288)
+    width = 97
+    drawn = rng.integers(-3, 4, (64, width)) if tied else rng.normal(scale=2.0, size=(64, width))
+    with jax.enable_x64(dtype == "float64"):
+        if dtype == "float64":
+            # Scores a float32 rounds alike: their own dtype tells them apart.
+            drawn = drawn + rng.integers(0, 3, drawn.shape) * 2.0 ** -40
+        logits = jnp.asarray(drawn, dtype)
+        for k in (1, 4, 13, width + 3):
+            for p in (0.15, 0.6, 0.93, 1.0):
+                chained = decoding.chain((decoding.TopK(k), decoding.as_pytree(decoding.TopP(p))))
+                _assert_as_in_turn(jax.jit(chained)(None, logits), logits, k, p, f"k {k}, p {p}")
+
+    class Own(decoding.TopK):
+        def __call__(self, state, logits):
+            return jnp.where(jnp.arange(logits.shape[-1]) % 2 == 0, decoding.FILTER, logits)
+
+    chained = decoding.chain((Own(4), decoding.TopP(0.6)))
+    odd = np.asarray(jax.jit(chained)(None, jnp.asarray(rng.normal(size=(4, width)), jnp.float32)))
+    assert np.isneginf(odd[:, ::2]).all()
+
+
+def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_two_in_turn():
+    """The fused filter (`top_k_top_p_kept`) keeps what `TopK` then `TopP` keep in turn where float32 rounds
+    float64 scores onto the cutoff from above, the tied entries left out by their places, not by top-k's
+    ranking of their own values; and a row keeping a NaN or an infinity, whose nucleus `TopP` finds none of,
+    keeps it for a later transform to repair (`RemoveInvalidValues`) (row 17288's review: the fused filter
+    left out the coalesced entries by top-k's order, and filtered the NaN, which the repair then read as the
+    float floor rather than zero); and ties at the cutoff whose share of the mass rounds to none, a cold
+    row's, left out as their cumulative sum of zero leaves them, under a top-p of one too (row 17384's
+    review: their count was read as zero over zero)."""
+    with jax.enable_x64():
+        logits = jnp.asarray([[1.0, 1.0, 1.00000001]], jnp.float64)
+        chained = decoding.chain((decoding.TopK(2), decoding.as_pytree(decoding.TopP(0.25))))
+        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)),
+                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, 2, 0.25)))
+    cold = jnp.asarray([[0.0, -120.0, -120.0, -130.0], [-120.0, 0.0, -120.0, -120.0]], jnp.float32)
+    for p in (1.0, 0.9):
+        chained = decoding.chain((decoding.TopK(3), decoding.as_pytree(decoding.TopP(p))))
+        np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, cold)),
+                                      np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(cold, 3, p)))
+    drawn = np.random.default_rng(17288).normal(scale=2.0, size=(2, 31))
+    drawn[0, 5], drawn[1, 3] = np.nan, np.inf
+    logits = jnp.asarray(drawn, jnp.float32)
+    repaired = decoding.RemoveInvalidValues()
+    chained = decoding.chain((decoding.TopK(4), decoding.as_pytree(decoding.TopP(0.6)), repaired))
+    in_turn = repaired(None, jax.jit(_in_turn, static_argnums=(1, 2))(logits, 4, 0.6))
+    np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)), np.asarray(in_turn))
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_where_it_lies(rows_axis):
+    """A chain whose top-k a top-p follows (`top_k_top_p_kept`) over logits a served batch's rows and an
+    Explicit axis its vocabulary split, the rows' axis Explicit too or Auto (a mixed mesh's data), filters
+    each entry where it lies, as the two in turn filter the whole row off the mesh: over drawn rows, and rows
+    whose ties at the cutoff span both vocabulary shards, the tail's left out by their places across the
+    shards in one pass; its collectives gather no row's vocabulary, only the shards' `k` candidates and
+    their counts, and it loops over nothing, each entry compared where it lies with its row's last left out
+    (row 17288's review: a map over the rows alone gathered every row's vocabulary onto each device; row
+    17384: a map over every axis gathered the Auto axis's rows; row 17387: the tied tail's places were found
+    by a search a vocabulary scan and a collective a step; row 17468: what it left out was scattered into a
+    mask its shard wide)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(17289)
+    width, k = 212, 9
+    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, width)), rng.integers(-2, 2, (4, width))])
+    logits = jnp.asarray(drawn, jnp.float32)
+    chained = decoding.chain((decoding.TopK(k), decoding.as_pytree(decoding.TopP(0.8))))
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(logits, NamedSharding(mesh, P("data", "tensor")))
+        step = jax.jit(lambda logits: chained(None, logits))
+        compiled = step.lower(rows).compile()
+        got = step(rows)
+    _assert_as_in_turn(jax.device_get(got), logits, k, 0.8, "split")
+
+    ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
+    gathered = [(each.opcode, _widest(each.proto.shape)) for each in ops
+                if each.opcode.startswith("all-gather")]
+    assert gathered and all(size < width // 2 for _, size in gathered), gathered
+    assert not [each.opcode for each in ops if each.opcode in ("while", "scatter")]
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(rows_axis):
+    """A sampling policy's top-p with no top-k (`Sampling(top_p=)`'s chain, `TopP` alone) over logits a
+    served batch's rows and an Explicit axis its vocabulary split, the rows' axis Explicit too or Auto,
+    filters each entry where it lies as `TopP` filters the whole row off the mesh (`nucleus_kept`): over drawn
+    rows, and rows whose ties span both vocabulary shards; in the scores' own precision, float64 scores a
+    float32 rounds alike kept apart as `TopP` keeps them, and of bfloat16 rows of one tied score at a top-p
+    of zero the last entry kept; its collectives gather no row's vocabulary (row 17469: its sort of the row
+    was refused the split axis; its review: the fused filter's every entry a candidate gathered each row's
+    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.sampling import Sampling
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(17469)
+    width = 212
+    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, width)), rng.integers(-2, 2, (4, width))])
+    logits = jnp.asarray(drawn, jnp.float32)
+    chained = decoding.chain(Sampling(temperature=1.0, top_p=0.8).transforms())
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(logits, NamedSharding(mesh, P("data", "tensor")))
+        step = jax.jit(lambda logits: chained(None, logits))
+        compiled = step.lower(rows).compile()
+        got = step(rows)
+    # Its top-k keeping every entry, `TopP` alone off the mesh.
+    _assert_as_in_turn(jax.device_get(got), logits, width, 0.8, "top-p alone, split")
+    ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
+
+    # A shard's vocabulary is half the row's: no gather holds as many.
+    gathered = [(each.opcode, _widest(each.proto.shape)) for each in ops
+                if each.opcode.startswith("all-gather") and _widest(each.proto.shape) >= width // 2]
+    assert not gathered, gathered
+    with jax.enable_x64():
+        # Each shard one of a row's two scores, which a float32 rounds alike: the higher kept, as off it.
+        close = jnp.asarray([[1.00000001, 1.0], [1.0, 1.00000001]], jnp.float64)
+        nucleus = decoding.TopP(0.4)
+        with jax.set_mesh(mesh):
+            split = jax.jit(lambda logits: nucleus(None, logits))(
+                jax.device_put(close, NamedSharding(mesh, P("data", "tensor"))))
+        whole = nucleus(None, close)
+        assert split.dtype == whole.dtype == jnp.float64
+        np.testing.assert_array_equal(np.asarray(split), np.asarray(whole))
+        assert np.isfinite(np.asarray(whole)).tolist() == [[True, False], [False, True]]
+    # Rows of one tied score whose share, in bfloat16, fits every entry: each row's last kept alone.
+    tied, every = jnp.zeros((2, 512), jnp.bfloat16), decoding.TopP(0.0)
+    with jax.set_mesh(mesh):
+        split = jax.jit(lambda logits: every(None, logits))(
+            jax.device_put(tied, NamedSharding(mesh, P("data", "tensor"))))
+    whole = every(None, tied)
+    assert split.dtype == whole.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(split, np.float32), np.asarray(whole, np.float32))
+    kept = [np.flatnonzero(np.isfinite(row)).tolist() for row in np.asarray(whole, np.float32)]
+    assert kept == [[511], [511]], kept

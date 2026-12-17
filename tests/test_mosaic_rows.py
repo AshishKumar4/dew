@@ -12,7 +12,7 @@ from kernel_compile import lowered_for
 from dew.nn import programs
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.lowered import kernel_calls, mosaic_grid
-from dew.nn.kernels.templates import assembled, emission, outputs, report, rows
+from dew.nn.kernels.templates import assembled, compiling, emission, outputs, refusals, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
@@ -23,7 +23,7 @@ def _check(call, args, expected, chip="sm90"):
     assert jax.tree.structure(got) == jax.tree.structure(expected)
     for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(expected), strict=True):
         np.testing.assert_array_equal(a, b, strict=True)
-    with generation.assumed(chip), report.refusals():
+    with generation.assumed(chip), refusals.scope():
         def lower():
             return lowered_for(lambda *xs: call(*xs, interpret=False), tuning.shapes(args), chip)
 
@@ -31,8 +31,8 @@ def _check(call, args, expected, chip="sm90"):
         # Each Mosaic GPU launch states its cost to XLA's analysis (its `cost_estimate_json`).
         assert all(call.flops is not None for call in kernel_calls(lowered, unrun=True)
                    if call.kind == "mosaic_gpu")
-        executable = report.compiled(lowered, relower=lower)
-        assert not report.misses()
+        executable = compiling.compiled(lowered, relower=lower)
+        assert not refusals.misses()
         return assembled.binaries(executable)
 
 
@@ -193,6 +193,46 @@ def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width)
     total = x.sum(1, keepdims=True)
     dx = x - (x * np.tile(weight, (4, 1))).sum(1, keepdims=True)
     _check(launch, (x, weight), (x + total, dx, x + total, x[:6] + x[6:]))
+
+
+@pytest.mark.parametrize(("width", "parts"), [(128, 4), (2560, 4), (128, 1)])
+def test_a_row_reductions_formed_operand_is_formed_from_its_sides_at_each_tile(width, parts):
+    """A row reduction's first operand formed in the kernel from its sides (`reduce_rows`' `formed`), never
+    read: a hyper-connection's mixed streams, each `bf16(post[k] * out) + bf16(sum_j comb[j, k] * old[j])` in
+    fp32, formed from the streams it mixes (a row's parts side by side), the branch, each part's weight and
+    the mixing matrix a row (its rows `parts` values operands), summed whole and mapped back, the formed
+    streams written as a row's parts (`Parted`), as its sum and map both read them; one stream's too (a
+    hyper-connection of one, its residual weighted)."""
+
+    def rounded(value):
+        return value.astype(jnp.bfloat16).astype(jnp.float32)
+
+    def launch(old, out, post, *comb, interpret):
+        def form(old, out, post, *comb):
+            return tuple(rounded(post[k] * out) + rounded(sum((comb[j][k] * old[j] for j in range(1, parts)),
+                                                              comb[0][k] * old[0]))
+                         for k in range(parts))
+
+        def terms(formed, *, weight, statistic, mask):
+            return sum(each * each for each in formed), formed
+
+        def finish(formed, total):
+            return (tuple(each + total[:, None] for each in formed),), total
+
+        return rows.reduce_rows((old, out, post, *comb), terms, finish, name="mixed", interpret=interpret,
+                                dtypes=(rows.Parted(jnp.float32),), parts=parts,
+                                parted=("rows", None, "values", *("values",) * parts),
+                                formed=(form, 3 + parts))
+
+    rng = np.random.default_rng(5)
+    old = rng.integers(-2, 3, (12, parts, width)).astype(np.float32)
+    out, post = (rng.integers(-2, 3, shape).astype(np.float32) for shape in ((12, width), (12, parts)))
+    comb = rng.integers(-1, 2, (12, parts, parts)).astype(np.float32)
+    formed = post[:, :, None] * out[:, None, :] + np.einsum("rjk,rjw->rkw", comb, old)
+    total = (formed * formed).sum((1, 2))
+    expected = ((formed + total[:, None, None]).reshape(12, parts * width), total)
+    _check(launch, (old.reshape(12, parts * width).astype(jnp.bfloat16), out.astype(jnp.bfloat16), post,
+                    *(comb[:, j] for j in range(parts))), expected)
 
 
 def test_a_whole_bfloat16_rows_norm_gradient_keeps_each_programs_partial():
@@ -448,7 +488,7 @@ def test_a_gathered_sum_over_more_tokens_than_a_grids_y_takes_launches_them_alon
     def combined(*operands):
         return rows.gather_sum(*operands, name="combine", interpret=False)
 
-    with generation.assumed("sm100"), report.refusals():
+    with generation.assumed("sm100"), refusals.scope():
         lowered = lowered_for(combined, args, "sm100")
     grids = [mosaic_grid(call.ir) for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
     assert grids and all(x >= tokens and y <= launches.CUDA_GRID[1] and z <= launches.CUDA_GRID[2]

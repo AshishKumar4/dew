@@ -119,10 +119,10 @@ class Placement:
 
     @classmethod
     def mapped(cls, device, held: jax.sharding.AbstractMesh, checked: bool) -> "Placement":
-        """A map's placement on `device`'s GPU where it was staged on no concrete mesh (`jax.shard_map`
+        """A map's placement on `device`'s GPU or TPU where it was staged on no concrete mesh (`jax.shard_map`
         under a compile point with no `jax.set_mesh` around it, `report._certifying_placement`): its
         abstract mesh `held`'s axes and sizes, each of its own type but those it holds manual, which the
-        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors."""
+        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors (`mesh`)."""
         manual = jax.sharding.AxisType.Manual
         return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
                    tuple(range(held.size)), tuple(held.axis_sizes), tuple(held.axis_names),
@@ -134,10 +134,17 @@ class Placement:
         return Certifying(self.mesh(), self.manual, self.concrete, self.checked)
 
     def mesh(self) -> jax.sharding.Mesh:
-        """Its mesh over compile-only devices of its GPU, each by its own device id."""
-        devices = {device.id: device for device in generation.compile_only_gpus(
-            self.generation, max(self.ids) + 1, multiprocessors=self.multiprocessors,
-            device_kind=self.device_kind)}
+        """Its mesh over compile-only devices of its generation, each by its own device id: a GPU's
+        (`generation.compile_only_gpus`), or a TPU's, the chips in turn of the smallest topology of its
+        generation holding them all (`generation.tpu_topology`, `compile_only_tpus`), which no CUDA target
+        states the facts of."""
+        count = max(self.ids) + 1
+        if generation.gpu_target(self.generation).compile_topology is None:
+            devices = {device.id: device for device in generation.compile_only_gpus(
+                self.generation, count, multiprocessors=self.multiprocessors, device_kind=self.device_kind)}
+        else:
+            devices = dict(enumerate(generation.compile_only_tpus(generation.tpu_topology(self.generation,
+                                                                                         count))))
         return jax.sharding.Mesh(np.array([devices[at] for at in self.ids]).reshape(self.shape),
                                  self.axis_names, axis_types=self.axis_types)
 
@@ -561,9 +568,9 @@ def _pickled(value, named: tuple) -> bytes:
 
 @dataclasses.dataclass(frozen=True)
 class _Placed:
-    """A device a launch's state holds (the device it certifies on, `report.certifying`) as its recipe carries
-    it, which no pickle does: by its id among its placement's devices, its worker's compile-only device of
-    that id in its place (`_unplaced`)."""
+    """A device a launch's state holds (the device it certifies on, `refusals.certifying`) as its recipe
+    carries it, which no pickle does: by its id among its placement's devices, its worker's compile-only
+    device of that id in its place (`_unplaced`)."""
 
     id: int
 
@@ -627,7 +634,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     import tokamax
     from flax import linen as nn
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names, report
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
@@ -635,7 +642,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
                                                               jax.sharding.AxisType.Manual))
     arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
         lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf, recipe.arguments))
-    provider = _Making(recipe.directory, report.kernel_identity)
+    provider = _Making(recipe.directory, launch_names.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}
 
