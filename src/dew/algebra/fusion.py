@@ -136,9 +136,8 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
 
     # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
     # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
-    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`).
-    # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
-    # leaf's, is no update of leaves, and a launch inside it maps no shards.
+    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`), never within a launch's own body
+    # (`launches.interpreting`: a leaf map's transform, a tile one leaf's, updates none, maps no shards).
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
@@ -156,11 +155,13 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
-    # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
-    dots = xla_dots.written(index, held) if launches.interpreting() is None else []
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`): first each forming
+    # a side from a product XLA would write (`xla_dots.written`), then, after XLA's products, every other.
+    outside = launches.interpreting() is None
+    hooks = hooked.written(index, held, base, products=True) if outside else []
+    dots = xla_dots.written(index, held) if outside else []
     held.update(place for region in dots for place in region.places)
-    # A launch's pullback and its first result's consumers in its hook (`hooked.written`).
-    hooks = hooked.written(index, held, base) if launches.interpreting() is None else []
+    hooks += hooked.written(index, held, base) if outside else []
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
@@ -1864,8 +1865,7 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
     """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
     (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
     the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the
-    launch."""
+    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the launch."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
