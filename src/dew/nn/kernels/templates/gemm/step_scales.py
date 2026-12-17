@@ -94,8 +94,9 @@ def within(loads: ScaleLoads, spare: int, tiles: Tiles, columns: int) -> ScaleLo
         held = dataclasses.replace(loads, windows=windows)
         return held.slots * windows * tiles.warpgroups * 4 * (tiles.share + columns)
 
-    fits = [windows for windows in range(1, loads.windows + 1) if taken(windows) - taken(1) <= spare]
-    return dataclasses.replace(loads, windows=fits[-1])
+    # One window a load where even it overflows the block: the planner refuses that depth.
+    return dataclasses.replace(loads, windows=max((windows for windows in range(1, loads.windows + 1)
+                                                   if taken(windows) - taken(1) <= spare), default=1))
 
 
 def window_buffers(family: mosaic.Family, tiles: Tiles, columns: int, loads: ScaleLoads) -> list:
