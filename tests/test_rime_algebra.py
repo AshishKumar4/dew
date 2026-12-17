@@ -221,13 +221,9 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         "test",
     )
     assert runtime_rs.compiled is not None
-    neg_closed = jax.make_jaxpr(lambda x: -(-x))(jax.ShapeDtypeStruct((16,), jnp.float32))
-    neg_region = terms.region(neg_closed)
-    neg_leaves, neg_params = cost.region_payload(neg_region, target_h100)
-    tb_neg = TypedJobBuilder()
-    _, neg_roots = engine.emit_bundle(tb_neg, neg_region, root_name="main")
-    neg_lits, neg_exp = cost.region_contract(neg_region, roots=neg_roots)
-    nn, ns, nr = tb_neg.build()
+    neg_region, _, neg_leaves, neg_params, neg_lits, neg_exp, nn, ns, nr = _pack_traced_region(
+        lambda x: -(-x), (jax.ShapeDtypeStruct((16,), jnp.float32),), target_h100
+    )
     without_rt = _rime.native_algebra_saturate_and_extract(
         nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
         neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
@@ -255,6 +251,49 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     with pytest.raises(TypeError):
         cost.schedule_name(object())
     assert isinstance(carry.CARRIED.ruleset, str)
+
+
+def _pack_traced_region(fn, avals, target):
+    closed = jax.make_jaxpr(fn)(*avals)
+    reg = terms.region(closed)
+    leaves, params = cost.region_payload(reg, target)
+    tb = TypedJobBuilder()
+    _, roots = engine.emit_bundle(tb, reg, root_name="main")
+    lits, exp = cost.region_contract(reg, roots=roots)
+    nodes, seeds, root_bindings = tb.build()
+    return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
+
+
+def _assert_gil_detach_overlap(job, admitted, target):
+    import threading
+
+    started = threading.Event()
+    done = threading.Event()
+    worker_errors: list[BaseException] = []
+    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
+
+    def _bg_saturate() -> None:
+        try:
+            started.set()
+            for _ in range(16):
+                _rime.native_algebra_saturate_and_extract(
+                    nodes, seeds, root_bindings, eqs, depth, admitted, target, "fused",
+                    leaves, params, root_name="main", literals=lits, expected_roots=exp,
+                )
+        except BaseException as exc:
+            worker_errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_bg_saturate)
+    worker.start()
+    assert started.wait(timeout=5.0)
+    fg_ticks = 0
+    while not done.is_set():
+        fg_ticks += 1
+    worker.join(timeout=30.0)
+    assert not worker_errors, worker_errors
+    assert fg_ticks > 0
 
 
 def test_algebra_smt_audit_and_mandatory_z3_proofs():
@@ -714,7 +753,10 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
         t15 = t14.dot(t1, 1)
         tb.emit_set("reach", (), 126)
         tb.emit_relation("plain", 0)
-        for node, shp in ((t1, (16, 8)), (t10, (8, 6, 16)), (t13, (8, 6, 16)), (t14, (8, 6, 16)), (t15, (8, 6, 8))):
+        typed_shapes = (
+            (t1, (16, 8)), (t10, (8, 6, 16)), (t13, (8, 6, 16)), (t14, (8, 6, 16)), (t15, (8, 6, 8)),
+        )
+        for node, shp in typed_shapes:
             tb.emit_set("shape", (node,), shp)
             tb.emit_set("dtype", (node,), "float32")
         tb.emit_root("main", Term.bundle((t15,)))
@@ -724,15 +766,11 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
     expected_ok = [([8, 6, 8], "float32")]
 
     # Distinct A -> B -> A semantic isolation across different shapes, params, and rulesets.
-    closed_b = jax.make_jaxpr(lambda a, b, c: (a * c) + (b * c))(
-        *(jax.ShapeDtypeStruct((16, 32), jnp.bfloat16) for _ in range(3))
+    reg_b, _, leaves_b, params_b, lits_b, exp_b, b_nodes, b_seeds, b_roots = _pack_traced_region(
+        lambda a, b, c: (a * c) + (b * c),
+        tuple(jax.ShapeDtypeStruct((16, 32), jnp.bfloat16) for _ in range(3)),
+        target,
     )
-    reg_b = terms.region(closed_b)
-    leaves_b, params_b = cost.region_payload(reg_b, target)
-    tb_b = TypedJobBuilder()
-    _, roots_b = engine.emit_bundle(tb_b, reg_b, root_name="main")
-    lits_b, exp_b = cost.region_contract(reg_b, roots=roots_b)
-    b_nodes, b_seeds, b_roots = tb_b.build()
 
     res_a1 = _rime.native_algebra_saturate_and_extract(
         a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
@@ -855,7 +893,7 @@ def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_p
         xs = jnp.ones((4, 8), dtype=dt)
         out = fn(xs)
         assert out.shape == (4,) and out.dtype == jnp.float32
-        assert np.allclose(np.asarray(out), 8.0)
+        assert np.array_equal(np.asarray(out), np.full((4,), 8.0, dtype=np.float32))
 
     # 2. Runtime rule compiler checks declared PatternVar sorts and rejects unbound RHS vars.
     x_int = var("x", int)
@@ -902,8 +940,6 @@ def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_p
 def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
     `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
-    import threading
-
     from dew.nn.precision_values import dtype_lossless_in
 
     target = setting.target("sm90")
@@ -933,14 +969,9 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     ]
     built_jobs = []
     for _label, fn, avals in workloads:
-        closed = jax.make_jaxpr(fn)(*avals)
-        reg = terms.region(closed)
-        tb = TypedJobBuilder()
-        _, roots = engine.emit_bundle(tb, reg, root_name="main", include_summed=True)
-        leaves, params = cost.region_payload(reg, target)
-        lits, exp = cost.region_contract(reg, roots=roots)
-        n_nodes, n_seeds, n_roots = tb.build()
-
+        reg, roots, leaves, params, lits, exp, n_nodes, n_seeds, n_roots = _pack_traced_region(
+            fn, avals, target
+        )
         out = _rime.native_algebra_saturate_and_extract(
             n_nodes, n_seeds, n_roots, reg.equations, reg.depth, admitted, target,
             "fused", leaves, params, root_name="main", compute_before=True,
@@ -949,15 +980,13 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
         assert decode_checked_dag(out["dag"]) is not None
         assert out["total_cost"][0]["valued"] > 0.0
         assert out["before_cost"] is not None
-        assert out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"] + 1e-12
+        assert out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"]
         assert len(out["per_root_variants"]) == len(roots)
         p_nat = _rime.native_algebra_price_traced_region(
             n_nodes, n_seeds, n_roots, target, "fused", leaves, params, root_name="main",
             literals=lits, expected_roots=exp,
         )
-        assert np.isclose(
-            p_nat["cost"][0]["valued"], out["before_cost"][0]["valued"], rtol=0.0, atol=1e-12
-        )
+        assert p_nat["cost"][0]["valued"] == out["before_cost"][0]["valued"]
         built_jobs.append((n_nodes, n_seeds, n_roots, reg.equations, reg.depth, leaves, params, lits, exp))
 
     # 2. Equivalence checking (bounded distributivity `a*c + b*c == (a+b)*c`, vs distinct `a`).
@@ -989,7 +1018,9 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
     tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
     tn, ts, tr = tb_tok.build()
-    tok_res = _rime.native_algebra_derive_scan_token(False, tn, ts, tr, 4, ["update", "readout"])
+    tok_res = _rime.native_algebra_derive_scan_token(
+        coupled=False, nodes=tn, seeds=ts, roots=tr, chain_depth=4, root_names=["update", "readout"],
+    )
     assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
     assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
     assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
@@ -1005,8 +1036,10 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
         tb_ch.emit_set("columns_of", (val_node,), cols)
     cn, cs, cr = tb_ch.build()
     ch_res = _rime.native_algebra_derive_scan_chunk(
-        False, False, 0, False, False, False, 64, 32, 32, 1, 1,
-        target, "fused", ["default"], True, None, cn, cs, cr, 4,
+        corrects=False, values_read=False, apart=0, across=False, before=False, erased=False,
+        tokens=64, keys=32, values=32, decay_keys=1, readout_stride=1,
+        target=target, schedule="fused", precision_names=["default"], asks_default=True,
+        dot_arith=None, nodes=cn, seeds=cs, roots=cr, root_depth=4,
     )
     assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
     assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
@@ -1035,30 +1068,4 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
         assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
         assert sess.node_count() > 0
 
-    started = threading.Event()
-    done = threading.Event()
-    worker_errors: list[BaseException] = []
-    n0, s0, r0_refs, eq0, dep0, lv0, pm0, lt0, ex0 = built_jobs[1]
-
-    def _bg_saturate() -> None:
-        try:
-            started.set()
-            for _ in range(16):
-                _rime.native_algebra_saturate_and_extract(
-                    n0, s0, r0_refs, eq0, dep0, admitted, target, "fused", lv0, pm0,
-                    root_name="main", literals=lt0, expected_roots=ex0,
-                )
-        except BaseException as exc:
-            worker_errors.append(exc)
-        finally:
-            done.set()
-
-    worker = threading.Thread(target=_bg_saturate)
-    worker.start()
-    assert started.wait(timeout=5.0)
-    fg_ticks = 0
-    while not done.is_set():
-        fg_ticks += 1
-    worker.join(timeout=30.0)
-    assert not worker_errors, worker_errors
-    assert fg_ticks > 0
+    _assert_gil_detach_overlap(built_jobs[1], admitted, target)

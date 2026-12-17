@@ -17,7 +17,7 @@ from jax._src import ad_util
 
 import _rime
 from dew._rime import algebra_proofs as _rime_proofs
-from dew._rime.algebra import ArenaValue, TypedJobBuilder
+from dew._rime.algebra import ArenaValue, TypedJobBuilder, TypedNodeEntry, TypedSeedEntry
 from dew.algebra import cost, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -244,16 +244,13 @@ def emit_bundle(
     resolved = list(region.roots()) if roots is None else list(roots)
     emit_region(builder, region, include_summed=include_summed)
     bundle = terms.Term.bundle(resolved)
-    if isinstance(builder, TypedJobBuilder):
-        builder.emit_root(root_name, bundle)
-    else:
-        builder.emit_root("rime_root", root_name, bundle)
+    builder.emit_root(root_name, bundle)
     return bundle, resolved
 
 
 def saturate_and_extract_native(
-    nodes: Sequence[tuple[object, ...]],
-    seeds: Sequence[tuple[object, ...]],
+    nodes: Sequence[TypedNodeEntry],
+    seeds: Sequence[TypedSeedEntry],
     roots: Sequence[tuple[str, int]],
     region: terms.Region,
     admitted: Sequence[rules.Rules],
@@ -310,8 +307,8 @@ def saturate_and_extract_native(
 
 
 def price_traced_fused_native(
-    nodes: Sequence[tuple[object, ...]],
-    seeds: Sequence[tuple[object, ...]],
+    nodes: Sequence[TypedNodeEntry],
+    seeds: Sequence[TypedSeedEntry],
     roots: Sequence[tuple[str, int]],
     target: targets.GpuTarget,
     leaves_payload: Mapping[int, Mapping[str, object]],

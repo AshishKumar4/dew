@@ -107,7 +107,7 @@ def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str
 def resolve_native_outcome(
     outcome: _rime.NativeExtractedRegionDict,
 ) -> tuple[ArenaValue, list[CostLevelPayload], Work, Work, float]:
-    """Resolves a native Rust `NativeExtractedRegionDict` into `(node, levels, main_work, seq_work, extra)`."""
+    """Resolves a `NativeExtractedRegionDict` into `(node, levels, main_work, seq_work, extra)`."""
     record_verdict_telemetry(outcome["verdict_telemetry"])
     return (
         _rime_algebra.decode_checked_dag(outcome["dag"]),

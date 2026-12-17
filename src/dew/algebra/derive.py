@@ -371,6 +371,38 @@ def _derived_afresh(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> _Forms:
         return _derived_on(session, tile, admitted, plan)
 
 
+def _unpack_held_forms(
+    planned: _rime.NativeDerivationPlanDict,
+    held_forms: Sequence[Term],
+    reduction_count: int,
+) -> tuple[
+    tuple[tuple[Term | None, Term, Term] | None, ...],
+    tuple[tuple[Term, Term, Term] | None, ...],
+    tuple[tuple[Term, Term] | None, ...],
+]:
+    accumulating = set(planned["accumulating"])
+    adding = set(planned["adding"])
+    rescaling = set(planned["rescaling"])
+    merging = set(planned["merging"])
+    held = iter(held_forms)
+    accumulated: list[tuple[Term | None, Term, Term] | None] = []
+    added: list[tuple[Term, Term, Term] | None] = []
+    for index in range(reduction_count):
+        if index in accumulating:
+            accumulated.append(((next(held) if index in rescaling else None), next(held), next(held)))
+            added.append(None)
+        elif index in adding:
+            accumulated.append(None)
+            added.append((next(held), next(held), next(held)))
+        else:
+            accumulated.append(None)
+            added.append(None)
+    merged = tuple(
+        (next(held), next(held)) if index in merging else None for index in range(reduction_count)
+    )
+    return tuple(accumulated), tuple(added), merged
+
+
 def _derived_on(
     session: _rime.RimeNativeSession,
     tile: _Tile,
@@ -451,27 +483,7 @@ def _derived_on(
     chosen = engine.extract_bundle_forms(chosen_bundle)
     after = cost.Seconds(total_work, schedule, total_extra)
 
-    accumulating = set(planned["accumulating"])
-    adding = set(planned["adding"])
-    rescaling = set(planned["rescaling"])
-    merging = set(planned["merging"])
-    held = iter(chosen[len(roots):])
-    accumulated: list[tuple[Term | None, Term, Term] | None] = []
-    added: list[tuple[Term, Term, Term] | None] = []
-    for index in range(len(reductions)):
-        if index in accumulating:
-            accumulated.append(((next(held) if index in rescaling else None), next(held), next(held)))
-            added.append(None)
-        elif index in adding:
-            accumulated.append(None)
-            added.append((next(held), next(held), next(held)))
-        else:
-            accumulated.append(None)
-            added.append(None)
-    merged = [
-        (next(held), next(held)) if index in merging else None
-        for index in range(len(reductions))
-    ]
+    accumulated, added, merged = _unpack_held_forms(planned, chosen[len(roots):], len(reductions))
     chosen = chosen[:len(roots)]
     if not math.isfinite(after.value):
         unwritten = next(
@@ -495,8 +507,7 @@ def _derived_on(
         raise Refused(unread)
     return _Forms(
         region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
-        walked_leaves, tuple(closed.consts), report, tuple(accumulated), tuple(added),
-        tuple(merged), floors,
+        walked_leaves, tuple(closed.consts), report, accumulated, added, merged, floors,
     )
 
 

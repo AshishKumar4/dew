@@ -99,7 +99,8 @@ def _manifest_entries(directory: Path) -> frozenset[str] | None:
         return None
     try:
         record = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        print(f"ignoring unreadable catalogue manifest {manifest_path}: {exc}", file=sys.stderr)
         return None
     if (not isinstance(record, dict) or record.get("owner") != CATALOGUE_OWNER
             or record.get("format") != 1 or not isinstance(record.get("entries"), list)):
