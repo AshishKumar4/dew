@@ -1322,3 +1322,35 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
 
     scoped = met("intermediates")
     assert scoped and met() == scoped, (met(), scoped)
+
+
+def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
+    """A recomputed loop's bf16 training step reading its residuals three layers at a time, compiled for a
+    GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
+    (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
+    checkpoint (`decoder_block.span_phase`), so the step holds no more fusions than under the list alone
+    (row 17115's review: the forward ran as no rung does, nine fusions more)."""
+    from jax.sharding import Mesh
+    from test_loop import tiny
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry import hlo
+
+    listed = REMAT_POLICIES["minimal"]
+    ids = jnp.zeros((4, 128), jnp.int32)
+
+    def fusions(rung) -> int:
+        loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
+        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
+
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
+            compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
+        return sum(each.opcode == "fusion" for module in hlo.compiled_modules(compiled)
+                   for each in hlo.instructions(module))
+
+    assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)
