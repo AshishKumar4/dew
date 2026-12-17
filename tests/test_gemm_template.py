@@ -416,10 +416,9 @@ def test_a_96_deep_product_runs_its_last_step_partial_rather_than_copy_its_opera
               jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
         traced = jax.make_jaxpr(product)(*shapes)
-    [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert launch.config.block_k == 64, launch.config
-    padded = [eq.outvars[0].aval.shape for eq in programs.equations(traced.jaxpr)
-              if eq.primitive.name == "pad"]
+    [tile] = [each.config for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert isinstance(tile, tiling.Tiles) and tile.block_k == 64, tile
+    padded = [str(eq) for eq in programs.equations(traced.jaxpr) if eq.primitive.name == "pad"]
     assert not padded, padded
 
 
