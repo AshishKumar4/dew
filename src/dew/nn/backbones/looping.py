@@ -811,9 +811,6 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         return _piece(model, x, piece, driven, inputs)
     if refining is not None:
         _refuse_refining(model, decode=decode, driven=driven)
-    if loop is not None and not loop.walk.latest and passes is not None:
-        raise ValueError(f"the {loop.sampler!r} sampler walks every evaluation its steps plan "
-                         "(`pass_rules.evaluation_plan`), which a count given per call would cut short")
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
@@ -981,7 +978,7 @@ def count_refusal(loop: Loop, *, traced: bool = False) -> str | None:
     if loop.exit_threshold is not None or loop.blocks is not None:
         return ("a count of passes given per call runs that many of one block's passes: not under an exit "
                 "threshold, which chooses each token's, or over several blocks")
-    if traced and residual_reads(loop) is not None and not loop.walk.latest:
+    if traced and not loop.walk.latest:
         return (f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
                 "evaluations, a count it knows as it traces (`_Passes.sampled`)")
     return None
