@@ -4,14 +4,16 @@
 //! is computed here from earlier steps, and the seeds are what the verdict holds under.
 
 use super::kernel::{
-    CheckedDag, CheckedOp, binary_code, check_layout, compare_code, names_str, reduce_code,
-    shaped_code, spans_ok, unary_code,
+    BinaryPrim, CheckedDag, CheckedOp, UnaryPrim, binary_code, check_layout, compare_code,
+    names_str, reduce_code, shaped_code, spans_ok, unary_code,
 };
 
 /// How closely two terms agree: bit for bit (`Exact`); as exact real values, their rounding
-/// reordered within a policy's range-dominance guards (`Reorders`); within a candidate's measured
-/// error (`Bounded`); or by the `Token`/`Affine` and `Chunk` languages' own symbolic laws, which no
-/// table row states yet.
+/// reordered within a policy's range-dominance guards (`Reorders`); through a rule set only an error
+/// measurement admits (`Bounded`, as `RoundingClass::Bounded`), which the replay records as the
+/// rewriting alone and never as a numerical bound, so a claim at this level stands only once the
+/// final candidate's measured error admits it; or by the `Token`/`Affine` and `Chunk` languages'
+/// own symbolic laws, which no table row states yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Exact,
@@ -137,39 +139,48 @@ pub enum CertStep {
     FactCong(usize),
 }
 
-/// A seed the certificate assumes (its arguments `seed_args[seed_indptr[f]..seed_indptr[f + 1]]`):
-/// a fact of a kind, or a union the caller declared (its two terms).
+/// A seed the caller vouches for (its arguments `seed_args[seed_indptr[f]..seed_indptr[f + 1]]`): a
+/// fact of a kind, or a union of its two terms at the level the caller vouches for (`Exact` only for
+/// a bitwise premise; terms equal only in the reals at `Reorders`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seed {
     Fact(u16),
-    Union,
+    Union(Level),
 }
 
-/// A claimed agreement: step `step` concludes that `source` agrees with `extracted`.
+/// An agreement the caller expects: a source term and the output returned for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claim {
     pub source: usize,
     pub extracted: usize,
-    pub step: usize,
 }
 
-/// An equational certificate over the terms of one node table.
+/// What the caller asks a certificate to prove, over the term arena the caller anchors to its frozen
+/// job: the seeds it vouches for and, in order, the claims it expects. A certificate supplies none
+/// of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EquationalCert {
+pub struct Statement {
     pub terms: CheckedDag,
-    pub steps: Vec<CertStep>,
-    pub step_indptr: Vec<usize>,
-    pub step_args: Vec<usize>,
     pub seeds: Vec<Seed>,
     pub seed_indptr: Vec<usize>,
     pub seed_args: Vec<usize>,
     pub claims: Vec<Claim>,
 }
 
+/// An equational certificate for a statement: steps over the statement's terms, and the step
+/// proving each of its claims, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquationalCert {
+    pub steps: Vec<CertStep>,
+    pub step_indptr: Vec<usize>,
+    pub step_args: Vec<usize>,
+    pub proofs: Vec<usize>,
+}
+
 /// Why a certificate is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertFault {
-    /// The term table, or the step or seed spans, are malformed.
+    /// The statement's terms or seed spans, or the certificate's step spans, are malformed.
     Layout,
     /// The rule table is malformed: a span out of shape, a pattern string it does not hold, or a
     /// row's guard or head argument outside the row's pattern nodes.
@@ -184,11 +195,12 @@ pub enum CertFault {
     Binding,
     /// A primitive guard that does not hold.
     Prim,
-    /// A fact moved across, or concluded through equality guards, looser than it survives.
+    /// A fact moved across, or concluded through equality guards, looser than it survives; or a
+    /// congruence over an operand agreeing only in the reals where its operator reads more of it.
     Level,
     /// A rule outside the table (a runtime rule, or a language whose rows are unproved).
     Uncertified,
-    /// A claim its step does not conclude.
+    /// A claim its proof step does not conclude, or a proof step not given for every claim.
     Claim,
 }
 
@@ -248,11 +260,62 @@ fn agreement(replay: &Replay, i: usize, s: usize) -> Result<(usize, usize, Level
     }
 }
 
+/// Whether operator `op`'s result keeps the real value it has when operand `j` changes for one
+/// equal to it in the reals: only where `op` is known to read no more of that operand than its real
+/// value. A divisor's, `pow`'s base's, `atan2`'s, `rsqrt`'s and `integer_pow`'s zero sign, and a
+/// bitcast's or a bitwise operator's bits, are read; so is anything not listed.
+fn respects_reals(op: CheckedOp, j: usize) -> bool {
+    match op {
+        CheckedOp::TermBinary(p) => match p {
+            BinaryPrim::Add | BinaryPrim::Sub | BinaryPrim::Mul | BinaryPrim::Max | BinaryPrim::Min => {
+                true
+            }
+            BinaryPrim::Div => j != 1,
+            _ => false,
+        },
+        CheckedOp::TermUnary(p) => matches!(
+            p,
+            UnaryPrim::Sign
+                | UnaryPrim::Square
+                | UnaryPrim::ErfInv
+                | UnaryPrim::IsFinite
+                | UnaryPrim::OptimizationBarrier
+                | UnaryPrim::Neg
+                | UnaryPrim::Abs
+                | UnaryPrim::Exp
+                | UnaryPrim::Exp2
+                | UnaryPrim::Log
+                | UnaryPrim::Log2
+                | UnaryPrim::Log1p
+                | UnaryPrim::Expm1
+                | UnaryPrim::Sqrt
+                | UnaryPrim::Tanh
+                | UnaryPrim::Logistic
+                | UnaryPrim::Sin
+                | UnaryPrim::Cos
+                | UnaryPrim::Erf
+                | UnaryPrim::Floor
+                | UnaryPrim::Ceil
+                | UnaryPrim::Round
+        ),
+        CheckedOp::TermCompare(_)
+        | CheckedOp::TermSelect
+        | CheckedOp::TermClamp
+        | CheckedOp::TermConvert
+        | CheckedOp::TermShaped(_)
+        | CheckedOp::TermReduce(_)
+        | CheckedOp::TermDot => true,
+        _ => false,
+    }
+}
+
 /// The level joining the agreements of steps `args` cited by step `i`, child `j` of `a` agreeing
-/// with child `j` of `b`.
+/// with child `j` of `b`, under operator `op`: an operand agreeing only in the reals where `op`
+/// reads more of it than its real value lifts to nothing.
 fn cong_level(
     replay: &Replay,
     i: usize,
+    op: CheckedOp,
     left: &[usize],
     right: &[usize],
     args: &[usize],
@@ -263,11 +326,13 @@ fn cong_level(
     while fault.is_none() && j < args.len() {
         match agreement(replay, i, args[j]) {
             Ok((x, y, l)) => {
-                if x == left[j] && y == right[j] {
+                if x != left[j] || y != right[j] {
+                    fault = Some(CertFault::Premise);
+                } else if matches!(l, Level::Reorders) && !respects_reals(op, j) {
+                    fault = Some(CertFault::Level);
+                } else {
                     level = join(level, l);
                     j += 1;
-                } else {
-                    fault = Some(CertFault::Premise);
                 }
             }
             Err(f) => fault = Some(f),
@@ -281,26 +346,27 @@ fn cong_level(
 
 /// `Cong(a, b)` at step `i`.
 fn cong(
+    stmt: &Statement,
     cert: &EquationalCert,
     replay: &Replay,
     i: usize,
     a: usize,
     b: usize,
 ) -> Result<Concl, CertFault> {
-    let n = cert.terms.ops.len();
+    let n = stmt.terms.ops.len();
     if a >= n || b >= n {
         return Err(CertFault::Index);
     }
-    let left = children(&cert.terms, a);
-    let right = children(&cert.terms, b);
+    let left = children(&stmt.terms, a);
+    let right = children(&stmt.terms, b);
     let args = step_args(cert, i);
-    if !same_ops(cert.terms.ops[a], cert.terms.ops[b])
+    if !same_ops(stmt.terms.ops[a], stmt.terms.ops[b])
         || left.len() != right.len()
         || args.len() != left.len()
     {
         return Err(CertFault::Cong);
     }
-    let level = cong_level(replay, i, left, right, args)?;
+    let level = cong_level(replay, i, stmt.terms.ops[a], left, right, args)?;
     Ok(Concl::Eq(a, b, level))
 }
 
@@ -721,6 +787,7 @@ fn survives(table: &RuleTable, kind: u16, level: Level) -> bool {
 
 /// `Rule(r, dir)` at step `i`.
 fn rule(
+    stmt: &Statement,
     cert: &EquationalCert,
     table: &RuleTable,
     replay: &mut Replay,
@@ -738,11 +805,11 @@ fn rule(
         return Err(CertFault::Binding);
     }
     let bound = &args[0..np];
-    if !binds(&cert.terms, table, base, bound) {
+    if !binds(&stmt.terms, table, base, bound) {
         return Err(CertFault::Binding);
     }
     let level = guards_level(
-        &cert.terms,
+        &stmt.terms,
         table,
         replay,
         i,
@@ -783,12 +850,12 @@ fn rule(
 }
 
 /// `Seed(f)`.
-fn seed(cert: &EquationalCert, replay: &mut Replay, f: usize) -> Result<Concl, CertFault> {
-    if f >= cert.seeds.len() {
+fn seed(stmt: &Statement, replay: &mut Replay, f: usize) -> Result<Concl, CertFault> {
+    if f >= stmt.seeds.len() {
         return Err(CertFault::Index);
     }
-    let args = &cert.seed_args[cert.seed_indptr[f]..cert.seed_indptr[f + 1]];
-    let n = cert.terms.ops.len();
+    let args = &stmt.seed_args[stmt.seed_indptr[f]..stmt.seed_indptr[f + 1]];
+    let n = stmt.terms.ops.len();
     let mut j = 0;
     while j < args.len() && args[j] < n {
         j += 1;
@@ -796,10 +863,10 @@ fn seed(cert: &EquationalCert, replay: &mut Replay, f: usize) -> Result<Concl, C
     if j < args.len() {
         return Err(CertFault::Index);
     }
-    match cert.seeds[f] {
-        Seed::Union => {
+    match stmt.seeds[f] {
+        Seed::Union(level) => {
             if args.len() == 2 {
-                Ok(Concl::Eq(args[0], args[1], Level::Exact))
+                Ok(Concl::Eq(args[0], args[1], level))
             } else {
                 Err(CertFault::Binding)
             }
@@ -867,6 +934,7 @@ fn fact_cong(
 
 /// Step `i`'s conclusion.
 fn step(
+    stmt: &Statement,
     cert: &EquationalCert,
     table: &RuleTable,
     replay: &mut Replay,
@@ -874,7 +942,7 @@ fn step(
 ) -> Result<Concl, CertFault> {
     match cert.steps[i] {
         CertStep::Refl(a) => {
-            if a < cert.terms.ops.len() {
+            if a < stmt.terms.ops.len() {
                 Ok(Concl::Eq(a, a, Level::Exact))
             } else {
                 Err(CertFault::Index)
@@ -893,9 +961,9 @@ fn step(
                 Err(CertFault::Premise)
             }
         }
-        CertStep::Cong(a, b) => cong(cert, replay, i, a, b),
-        CertStep::Rule(r, dir) => rule(cert, table, replay, i, r, dir),
-        CertStep::Seed(f) => seed(cert, replay, f),
+        CertStep::Cong(a, b) => cong(stmt, cert, replay, i, a, b),
+        CertStep::Rule(r, dir) => rule(stmt, cert, table, replay, i, r, dir),
+        CertStep::Seed(f) => seed(stmt, replay, f),
         CertStep::FactCong(s) => fact_cong(cert, table, replay, i, s),
     }
 }
@@ -960,21 +1028,25 @@ fn table_laid(t: &RuleTable) -> bool {
     ok
 }
 
-/// The level each claim holds at, under the certificate's seeds: every step's conclusion recomputed
-/// from the steps before it and the table, each claim's step concluding that its source agrees with
-/// its extracted term.
-pub fn check_cert(cert: &EquationalCert, table: &RuleTable) -> Result<Vec<Level>, CertRejected> {
+/// The level each of the statement's claims holds at, under its seeds: every step's conclusion
+/// recomputed from the steps before it and the table, each claim's proof step concluding that its
+/// source agrees with its extracted term.
+pub fn check_cert(
+    stmt: &Statement,
+    cert: &EquationalCert,
+    table: &RuleTable,
+) -> Result<Vec<Level>, CertRejected> {
     if !table_laid(table) {
         return Err(CertRejected {
             step: 0,
             fault: CertFault::Table,
         });
     }
-    let laid_out = check_layout(&cert.terms).is_ok()
+    let laid_out = check_layout(&stmt.terms).is_ok()
         && spans_ok(&cert.step_indptr, cert.step_args.len())
         && cert.step_indptr.len() - 1 == cert.steps.len()
-        && spans_ok(&cert.seed_indptr, cert.seed_args.len())
-        && cert.seed_indptr.len() - 1 == cert.seeds.len();
+        && spans_ok(&stmt.seed_indptr, stmt.seed_args.len())
+        && stmt.seed_indptr.len() - 1 == stmt.seeds.len();
     if !laid_out {
         return Err(CertRejected {
             step: 0,
@@ -988,7 +1060,7 @@ pub fn check_cert(cert: &EquationalCert, table: &RuleTable) -> Result<Vec<Level>
     let mut fault = None;
     let mut i = 0;
     while fault.is_none() && i < cert.steps.len() {
-        match step(cert, table, &mut replay, i) {
+        match step(stmt, cert, table, &mut replay, i) {
             Ok(c) => {
                 replay.concls.push(c);
                 i += 1;
@@ -999,16 +1071,20 @@ pub fn check_cert(cert: &EquationalCert, table: &RuleTable) -> Result<Vec<Level>
     if let Some(f) = fault {
         return Err(CertRejected { step: i, fault: f });
     }
-    claims(cert, &replay)
+    claims(stmt, cert, &replay)
 }
 
-/// The level each claim holds at.
-fn claims(cert: &EquationalCert, replay: &Replay) -> Result<Vec<Level>, CertRejected> {
+/// The level each of the statement's claims holds at, by the proof step the certificate gives it.
+fn claims(
+    stmt: &Statement,
+    cert: &EquationalCert,
+    replay: &Replay,
+) -> Result<Vec<Level>, CertRejected> {
     let mut levels = Vec::new();
-    let mut ok = true;
+    let mut ok = cert.proofs.len() == stmt.claims.len();
     let mut c = 0;
-    while ok && c < cert.claims.len() {
-        match claim_level(replay, cert.claims[c]) {
+    while ok && c < stmt.claims.len() {
+        match claim_level(replay, stmt.claims[c], cert.proofs[c]) {
             Some(l) => {
                 levels.push(l);
                 c += 1;
@@ -1026,12 +1102,12 @@ fn claims(cert: &EquationalCert, replay: &Replay) -> Result<Vec<Level>, CertReje
     }
 }
 
-/// The level `claim`'s step concludes its source agrees with its extracted term at.
-fn claim_level(replay: &Replay, claim: Claim) -> Option<Level> {
-    if claim.step >= replay.concls.len() {
+/// The level step `proof` concludes `claim`'s source agrees with its extracted term at.
+fn claim_level(replay: &Replay, claim: Claim, proof: usize) -> Option<Level> {
+    if proof >= replay.concls.len() {
         return None;
     }
-    match replay.concls[claim.step] {
+    match replay.concls[proof] {
         Concl::Eq(a, b, l) => {
             if a == claim.source && b == claim.extracted {
                 Some(l)
@@ -1046,13 +1122,12 @@ fn claim_level(replay: &Replay, claim: Claim) -> Option<Level> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validate::kernel::{BinaryPrim, UnaryPrim};
 
     const IS_ZERO: u16 = 0;
     const SHAPE: u16 = 1;
     const ADD: Pat = Pat::Op(CheckedOp::TermBinary(BinaryPrim::Add));
 
-    /// Row 0: `x + z = x` where `z` is zero (a fact), exact. Row 1: `a + b = b + a`, reordered.
+    /// Row 0: `x + z = x` over integers where `z` is zero (a fact), exact. Row 1: `a + b = b + a`, reordered.
     fn table() -> RuleTable {
         RuleTable {
             levels: vec![Level::Exact, Level::Reorders],
@@ -1084,7 +1159,8 @@ mod tests {
     }
 
     /// Terms: 0 `0`, 1 `x = leaf(0)`, 2 `1`, 3 `z = literal(1)`, 4 param `0`, 5 `x + z`, 6 `z + x`,
-    /// 7 `sign(x + z)`, 8 `sign(x)`.
+    /// 7 `sign(x + z)`, 8 `sign(x)`, 9 `2`, 10 `p = literal(2)`, 11 `3`, 12 `n = literal(3)`,
+    /// 13 `x / p`, 14 `x / n`, 15 `p / x`, 16 `n / x`.
     fn terms() -> CheckedDag {
         let ops = vec![
             CheckedOp::IntLit(0),
@@ -1096,8 +1172,16 @@ mod tests {
             CheckedOp::TermBinary(BinaryPrim::Add),
             CheckedOp::TermUnary(UnaryPrim::Sign),
             CheckedOp::TermUnary(UnaryPrim::Sign),
+            CheckedOp::IntLit(2),
+            CheckedOp::TermLiteral,
+            CheckedOp::IntLit(3),
+            CheckedOp::TermLiteral,
+            CheckedOp::TermBinary(BinaryPrim::Div),
+            CheckedOp::TermBinary(BinaryPrim::Div),
+            CheckedOp::TermBinary(BinaryPrim::Div),
+            CheckedOp::TermBinary(BinaryPrim::Div),
         ];
-        let kids: [&[usize]; 9] = [
+        let kids: [&[usize]; 17] = [
             &[],
             &[0],
             &[],
@@ -1107,6 +1191,14 @@ mod tests {
             &[3, 1, 4],
             &[5, 4],
             &[1, 4],
+            &[],
+            &[9],
+            &[],
+            &[11],
+            &[1, 10, 4],
+            &[1, 12, 4],
+            &[10, 1, 4],
+            &[12, 1, 4],
         ];
         let mut child_indptr = vec![0];
         let mut child_indices = Vec::new();
@@ -1124,7 +1216,12 @@ mod tests {
         }
     }
 
-    fn cert(steps: Vec<(CertStep, Vec<usize>)>, claims: Vec<Claim>) -> EquationalCert {
+    /// A statement over `terms()`, under its seeds, of each claim `(source, extracted, _)`; and a
+    /// certificate of `steps` proving each claim by the step its third entry names.
+    fn case(
+        steps: Vec<(CertStep, Vec<usize>)>,
+        claims: Vec<(usize, usize, usize)>,
+    ) -> (Statement, EquationalCert) {
         let mut step_indptr = vec![0];
         let mut step_args = Vec::new();
         let mut kinds = Vec::new();
@@ -1133,34 +1230,45 @@ mod tests {
             step_args.extend(args);
             step_indptr.push(step_args.len());
         }
-        EquationalCert {
+        // Seeds: 0 `z` is zero, 1 `x + z` has a shape, 2 `x + z` is zero, 3 `z + x` and `x + z`
+        // equal in the reals, 4 `p` (+0) and `n` (−0) equal in the reals.
+        let statement = Statement {
             terms: terms(),
+            seeds: vec![
+                Seed::Fact(IS_ZERO),
+                Seed::Fact(SHAPE),
+                Seed::Fact(IS_ZERO),
+                Seed::Union(Level::Reorders),
+                Seed::Union(Level::Reorders),
+            ],
+            seed_indptr: vec![0, 1, 2, 3, 5, 7],
+            seed_args: vec![3, 5, 5, 6, 5, 10, 12],
+            claims: claims
+                .iter()
+                .map(|&(source, extracted, _)| Claim { source, extracted })
+                .collect(),
+        };
+        let cert = EquationalCert {
             steps: kinds,
             step_indptr,
             step_args,
-            seeds: vec![Seed::Fact(IS_ZERO), Seed::Fact(SHAPE), Seed::Fact(IS_ZERO)],
-            seed_indptr: vec![0, 1, 2, 3],
-            seed_args: vec![3, 5, 5],
-            claims,
-        }
+            proofs: claims.iter().map(|&(_, _, proof)| proof).collect(),
+        };
+        (statement, cert)
     }
 
-    fn check(c: &EquationalCert) -> Result<Vec<Level>, CertRejected> {
-        check_cert(c, &table())
+    fn check((stmt, cert): &(Statement, EquationalCert)) -> Result<Vec<Level>, CertRejected> {
+        check_cert(stmt, cert, &table())
     }
 
     #[test]
     fn replays_a_guarded_rule_under_its_seed() {
-        let c = cert(
+        let c = case(
             vec![
                 (CertStep::Seed(0), vec![]),
                 (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
             ],
-            vec![Claim {
-                source: 5,
-                extracted: 1,
-                step: 1,
-            }],
+            vec![(5, 1, 1)],
         );
         assert_eq!(check(&c), Ok(vec![Level::Exact]));
     }
@@ -1169,7 +1277,7 @@ mod tests {
     fn congruence_and_chains_join_levels() {
         // 0: z is zero; 1: x + z = x; 2: x + z = z + x (reordered); 3: z + x = x;
         // 4: param = param; 5: sign(x + z) = sign(x).
-        let c = cert(
+        let c = case(
             vec![
                 (CertStep::Seed(0), vec![]),
                 (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
@@ -1179,16 +1287,8 @@ mod tests {
                 (CertStep::Cong(7, 8), vec![1, 4]),
             ],
             vec![
-                Claim {
-                    source: 7,
-                    extracted: 8,
-                    step: 5,
-                },
-                Claim {
-                    source: 6,
-                    extracted: 1,
-                    step: 3,
-                },
+                (7, 8, 5),
+                (6, 1, 3),
             ],
         );
         // Step 3 chains `z + x = x + z` backwards: rejected, step 2's ends do not meet step 1's.
@@ -1199,7 +1299,7 @@ mod tests {
                 fault: CertFault::Premise
             })
         );
-        let c = cert(
+        let c = case(
             vec![
                 (CertStep::Seed(0), vec![]),
                 (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
@@ -1209,25 +1309,63 @@ mod tests {
                 (CertStep::Cong(7, 8), vec![1, 4]),
             ],
             vec![
-                Claim {
-                    source: 7,
-                    extracted: 8,
-                    step: 5,
-                },
-                Claim {
-                    source: 6,
-                    extracted: 1,
-                    step: 3,
-                },
+                (7, 8, 5),
+                (6, 1, 3),
             ],
         );
         assert_eq!(check(&c), Ok(vec![Level::Exact, Level::Reorders]));
     }
 
     #[test]
+    fn a_union_seed_concludes_at_the_level_its_caller_states() {
+        // Seed 3: `z + x` and `x + z` declared equal in the reals only.
+        let c = case(
+            vec![(CertStep::Seed(3), vec![]), (CertStep::Symm(0), vec![])],
+            vec![
+                (6, 5, 0),
+                (5, 6, 1),
+            ],
+        );
+        assert_eq!(check(&c), Ok(vec![Level::Reorders, Level::Reorders]));
+    }
+
+    #[test]
+    fn congruence_lifts_real_agreement_only_through_operands_read_for_their_value() {
+        // Seed 4: `p` (+0) and `n` (−0) agree in the reals. `x / p` and `x / n` are opposite
+        // infinities at x = 1, so a divisor agreeing only in the reals lifts to nothing.
+        let divisor = case(
+            vec![
+                (CertStep::Refl(1), vec![]),
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(4), vec![]),
+                (CertStep::Cong(13, 14), vec![0, 1, 2]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            check(&divisor),
+            Err(CertRejected {
+                step: 3,
+                fault: CertFault::Level
+            })
+        );
+        // `p / x` and `n / x`: the dividends agree in the reals, the divisor bit for bit.
+        let dividend = case(
+            vec![
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(1), vec![]),
+                (CertStep::Refl(4), vec![]),
+                (CertStep::Cong(15, 16), vec![0, 1, 2]),
+            ],
+            vec![(15, 16, 3)],
+        );
+        assert_eq!(check(&dividend), Ok(vec![Level::Reorders]));
+    }
+
+    #[test]
     fn rejects_a_table_whose_rows_reach_outside_their_spans() {
-        let c = cert(vec![(CertStep::Refl(4), vec![])], vec![]);
-        assert_eq!(check_cert(&c, &table()), Ok(vec![]));
+        let c = case(vec![(CertStep::Refl(4), vec![])], vec![]);
+        assert_eq!(check(&c), Ok(vec![]));
         let mut head_past_row = table();
         head_past_row.head_args[1] = 4;
         let mut guard_past_row = table();
@@ -1238,7 +1376,7 @@ mod tests {
         row_without_head.heads.pop();
         for t in [head_past_row, guard_past_row, unheld_string, row_without_head] {
             assert_eq!(
-                check_cert(&c, &t),
+                check_cert(&c.0, &c.1, &t),
                 Err(CertRejected {
                     step: 0,
                     fault: CertFault::Table
@@ -1249,7 +1387,7 @@ mod tests {
 
     #[test]
     fn rejects_bindings_rules_and_claims_the_steps_do_not_support() {
-        let bad_binding = cert(
+        let bad_binding = case(
             vec![
                 (CertStep::Seed(0), vec![]),
                 (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 6, 0]),
@@ -1263,7 +1401,7 @@ mod tests {
                 fault: CertFault::Binding
             })
         );
-        let missing_fact = cert(
+        let missing_fact = case(
             vec![
                 (CertStep::Seed(1), vec![]),
                 (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
@@ -1277,7 +1415,7 @@ mod tests {
                 fault: CertFault::Premise
             })
         );
-        let runtime_rule = cert(vec![(CertStep::Rule(2, Dir::Fwd), vec![])], vec![]);
+        let runtime_rule = case(vec![(CertStep::Rule(2, Dir::Fwd), vec![])], vec![]);
         assert_eq!(
             check(&runtime_rule),
             Err(CertRejected {
@@ -1285,7 +1423,7 @@ mod tests {
                 fault: CertFault::Uncertified
             })
         );
-        let forward = cert(vec![(CertStep::Symm(0), vec![])], vec![]);
+        let forward = case(vec![(CertStep::Symm(0), vec![])], vec![]);
         assert_eq!(
             check(&forward),
             Err(CertRejected {
@@ -1293,16 +1431,12 @@ mod tests {
                 fault: CertFault::Index
             })
         );
-        let swapped = cert(
+        let swapped = case(
             vec![
                 (CertStep::Seed(0), vec![]),
                 (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
             ],
-            vec![Claim {
-                source: 1,
-                extracted: 5,
-                step: 1,
-            }],
+            vec![(1, 5, 1)],
         );
         assert_eq!(
             check(&swapped),
@@ -1311,12 +1445,21 @@ mod tests {
                 fault: CertFault::Claim
             })
         );
+        let mut unproved = case(vec![(CertStep::Refl(4), vec![])], vec![(4, 4, 0)]);
+        unproved.1.proofs.clear();
+        assert_eq!(
+            check(&unproved),
+            Err(CertRejected {
+                step: 1,
+                fault: CertFault::Claim
+            })
+        );
     }
 
     #[test]
     fn a_fact_moves_only_across_agreements_it_survives() {
         // shape(x + z) moves to z + x across a reordering; is_zero(x + z) cannot cross one.
-        let shape = cert(
+        let shape = case(
             vec![
                 (CertStep::Seed(1), vec![]),
                 (CertStep::Rule(1, Dir::Fwd), vec![1, 3, 4, 5, 6]),
@@ -1325,7 +1468,7 @@ mod tests {
             vec![],
         );
         assert_eq!(check(&shape), Ok(vec![]));
-        let zero = cert(
+        let zero = case(
             vec![
                 (CertStep::Seed(2), vec![]),
                 (CertStep::Rule(1, Dir::Fwd), vec![1, 3, 4, 5, 6]),

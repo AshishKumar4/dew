@@ -345,7 +345,7 @@ inductive validate.kernel.Language where
 | Chunk : validate.kernel.Language
 
 /-- [rime_algebra::validate::replay::Level]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 16:0-22:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 18:0-24:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.Level where
@@ -356,7 +356,7 @@ inductive validate.replay.Level where
 | ChunkAlgebraic : validate.replay.Level
 
 /-- [rime_algebra::validate::replay::Dir]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 42:0-45:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 44:0-47:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.Dir where
@@ -364,7 +364,7 @@ inductive validate.replay.Dir where
 | Bwd : validate.replay.Dir
 
 /-- [rime_algebra::validate::replay::PrimId]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 50:0-65:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 52:0-67:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.PrimId where
@@ -377,7 +377,7 @@ inductive validate.replay.PrimId where
 | VecGet : validate.replay.PrimId
 
 /-- [rime_algebra::validate::replay::Pat]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 69:0-72:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 71:0-74:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.Pat where
@@ -385,7 +385,7 @@ inductive validate.replay.Pat where
 | Op : validate.kernel.CheckedOp → validate.replay.Pat
 
 /-- [rime_algebra::validate::replay::Guard]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 77:0-81:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 79:0-83:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.Guard where
@@ -394,7 +394,7 @@ inductive validate.replay.Guard where
 | Prim : validate.replay.PrimId → validate.replay.Guard
 
 /-- [rime_algebra::validate::replay::Head]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 86:0-89:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 88:0-91:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.Head where
@@ -402,7 +402,7 @@ inductive validate.replay.Head where
 | Fact : Std.U16 → validate.replay.Head
 
 /-- [rime_algebra::validate::replay::RuleTable]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 102:0-118:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 104:0-120:1
     Visibility: public -/
 structure validate.replay.RuleTable where
   levels : alloc.vec.Vec validate.replay.Level
@@ -422,7 +422,7 @@ structure validate.replay.RuleTable where
   str_indptr : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::replay::CertStep]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 130:0-138:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 132:0-140:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.CertStep where
@@ -435,36 +435,41 @@ inductive validate.replay.CertStep where
 | FactCong : Std.Usize → validate.replay.CertStep
 
 /-- [rime_algebra::validate::replay::Seed]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 143:0-146:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 146:0-149:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.Seed where
 | Fact : Std.U16 → validate.replay.Seed
-| Union : validate.replay.Seed
+| Union : validate.replay.Level → validate.replay.Seed
 
 /-- [rime_algebra::validate::replay::Claim]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 150:0-154:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 153:0-156:1
     Visibility: public -/
 structure validate.replay.Claim where
   source : Std.Usize
   extracted : Std.Usize
-  step : Std.Usize
 
-/-- [rime_algebra::validate::replay::EquationalCert]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 158:0-167:1
+/-- [rime_algebra::validate::replay::Statement]
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 162:0-168:1
     Visibility: public -/
-structure validate.replay.EquationalCert where
+structure validate.replay.Statement where
   terms : validate.kernel.CheckedDag
-  steps : alloc.vec.Vec validate.replay.CertStep
-  step_indptr : alloc.vec.Vec Std.Usize
-  step_args : alloc.vec.Vec Std.Usize
   seeds : alloc.vec.Vec validate.replay.Seed
   seed_indptr : alloc.vec.Vec Std.Usize
   seed_args : alloc.vec.Vec Std.Usize
   claims : alloc.vec.Vec validate.replay.Claim
 
+/-- [rime_algebra::validate::replay::EquationalCert]
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 173:0-178:1
+    Visibility: public -/
+structure validate.replay.EquationalCert where
+  steps : alloc.vec.Vec validate.replay.CertStep
+  step_indptr : alloc.vec.Vec Std.Usize
+  step_args : alloc.vec.Vec Std.Usize
+  proofs : alloc.vec.Vec Std.Usize
+
 /-- [rime_algebra::validate::replay::CertFault]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 171:0-193:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 182:0-205:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.CertFault where
@@ -480,14 +485,14 @@ inductive validate.replay.CertFault where
 | Claim : validate.replay.CertFault
 
 /-- [rime_algebra::validate::replay::CertRejected]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 198:0-201:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 210:0-213:1
     Visibility: public -/
 structure validate.replay.CertRejected where
   step : Std.Usize
   fault : validate.replay.CertFault
 
 /-- [rime_algebra::validate::replay::Concl]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 206:0-209:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 218:0-221:1 -/
 @[discriminant isize]
 inductive validate.replay.Concl where
 | Eq :
@@ -498,7 +503,7 @@ inductive validate.replay.Concl where
 | Holds : Std.U16 → Std.Usize → Std.Usize → validate.replay.Concl
 
 /-- [rime_algebra::validate::replay::Replay]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 213:0-216:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 225:0-228:1 -/
 structure validate.replay.Replay where
   concls : alloc.vec.Vec validate.replay.Concl
   concl_args : alloc.vec.Vec Std.Usize
