@@ -222,7 +222,9 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     )
     assert runtime_rs.compiled is not None
     neg_region, _, neg_leaves, neg_params, neg_lits, neg_exp, nn, ns, nr = _pack_traced_region(
-        lambda x: -(-x), (jax.ShapeDtypeStruct((16,), jnp.float32),), target_h100
+        lambda x: jax.lax.neg(jax.lax.neg(x)),
+        (jax.ShapeDtypeStruct((16,), jnp.float32),),
+        target_h100,
     )
     without_rt = _rime.native_algebra_saturate_and_extract(
         nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
@@ -937,11 +939,76 @@ def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_p
         pass
 
 
+def _assert_native_scan_and_session(target) -> None:
+    from dew.nn.precision_values import dtype_lossless_in
+
+    # Scan token affine recognition via `TypedJobBuilder.bind_form_of` (FormOf excluded from CheckedDag).
+    tok_update = Token.scalar(Token.exp(Token.value(0))).times(Token.state()).plus(
+        Token.column(Token.value(1)).times(Token.row(Token.value(2)))
+    )
+    tok_read = Token.read(Token.value(3), Token.state())
+    tb_tok = TypedJobBuilder()
+    tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
+    tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
+    tn, ts, tr = tb_tok.build()
+    tok_res = _rime.native_algebra_derive_scan_token(
+        coupled=False, nodes=tn, seeds=ts, roots=tr, chain_depth=4, root_names=["update", "readout"],
+    )
+    assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
+    assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
+    assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
+
+    # Scan chunk derivation.
+    extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
+    chunk_loop = Chunk.plain(Chunk.token("U"))
+    chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
+    tb_ch = TypedJobBuilder()
+    tb_ch.emit_root("root", chunk_root)
+    for val_node, (rows, cols) in linear_scan._leaf_shapes(extents).items():
+        tb_ch.emit_set("rows_of", (val_node,), rows)
+        tb_ch.emit_set("columns_of", (val_node,), cols)
+    cn, cs, cr = tb_ch.build()
+    ch_res = _rime.native_algebra_derive_scan_chunk(
+        corrects=False, values_read=False, apart=0, across=False, before=False, erased=False,
+        tokens=64, keys=32, values=32, decay_keys=1, readout_stride=1,
+        target=target, schedule="fused", precision_names=["default"], asks_default=True,
+        dot_arith=None, nodes=cn, seeds=cs, roots=cr, root_depth=4,
+    )
+    assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
+    assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
+
+    # Unified lossless dtype containment matches Rust `DtypeInfo::lossless_in` (incl. FP8/FP6/complex).
+    lossless_cases = (
+        (jnp.bfloat16, jnp.float32, True),
+        (jnp.float16, jnp.bfloat16, False),
+        (jnp.float6_e2m3fn, jnp.float32, True),
+        (jnp.float6_e3m2fn, jnp.float16, True),
+        (jnp.float32, jnp.complex64, True),
+        (jnp.complex64, jnp.float32, False),
+        (jnp.int16, jnp.float32, False),
+        (jnp.int32, jnp.int32, True),
+    )
+    for src_dt, dst_dt, expected in lossless_cases:
+        assert dtype_lossless_in(src_dt, dst_dt) is expected
+
+    # Interactive `RimeNativeSession` delta ingestion and O(1) queries.
+    with _rime.RimeNativeSession() as sess:
+        tb_s = TypedJobBuilder()
+        x = Term.leaf(0)
+        x_id = tb_s.bind(x)
+        tb_s.emit_set("walked", (x,), 1)
+        tb_s.emit_relation("local", x)
+        dn, ds, dr = tb_s.take_delta()
+        sess.ingest_delta(dn, ds, dr)
+        assert sess.check_rel(rel_id("local"), [x_id]) is True
+        assert sess.has_func(func_id("walked"), [x_id]) is True
+        assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
+        assert sess.node_count() > 0
+
+
 def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
     `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
-    from dew.nn.precision_values import dtype_lossless_in
-
     target = setting.target("sm90")
     admitted = [rs.name for rs in rules.admitted(accurate=False)]
 
@@ -1009,63 +1076,5 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
         [("lhs", "rhs"), ("lhs", "other")],
     ) == [True, False]
 
-    # 3. Scan token affine recognition via `TypedJobBuilder.bind_form_of` (FormOf excluded from CheckedDag).
-    tok_update = Token.scalar(Token.exp(Token.value(0))).times(Token.state()).plus(
-        Token.column(Token.value(1)).times(Token.row(Token.value(2)))
-    )
-    tok_read = Token.read(Token.value(3), Token.state())
-    tb_tok = TypedJobBuilder()
-    tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
-    tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
-    tn, ts, tr = tb_tok.build()
-    tok_res = _rime.native_algebra_derive_scan_token(
-        coupled=False, nodes=tn, seeds=ts, roots=tr, chain_depth=4, root_names=["update", "readout"],
-    )
-    assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
-    assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
-    assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
-
-    # 4. Scan chunk derivation.
-    extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
-    chunk_loop = Chunk.plain(Chunk.token("U"))
-    chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
-    tb_ch = TypedJobBuilder()
-    tb_ch.emit_root("root", chunk_root)
-    for val_node, (rows, cols) in linear_scan._leaf_shapes(extents).items():
-        tb_ch.emit_set("rows_of", (val_node,), rows)
-        tb_ch.emit_set("columns_of", (val_node,), cols)
-    cn, cs, cr = tb_ch.build()
-    ch_res = _rime.native_algebra_derive_scan_chunk(
-        corrects=False, values_read=False, apart=0, across=False, before=False, erased=False,
-        tokens=64, keys=32, values=32, decay_keys=1, readout_stride=1,
-        target=target, schedule="fused", precision_names=["default"], asks_default=True,
-        dot_arith=None, nodes=cn, seeds=cs, roots=cr, root_depth=4,
-    )
-    assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
-    assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
-
-    # 5. Unified lossless dtype containment matches Rust `DtypeInfo::lossless_in` (incl. FP8/FP6/complex).
-    assert dtype_lossless_in(jnp.bfloat16, jnp.float32) is True
-    assert dtype_lossless_in(jnp.float16, jnp.bfloat16) is False
-    assert dtype_lossless_in(jnp.float6_e2m3fn, jnp.float32) is True
-    assert dtype_lossless_in(jnp.float6_e3m2fn, jnp.float16) is True
-    assert dtype_lossless_in(jnp.float32, jnp.complex64) is True
-    assert dtype_lossless_in(jnp.complex64, jnp.float32) is False
-    assert dtype_lossless_in(jnp.int16, jnp.float32) is False
-    assert dtype_lossless_in(jnp.int32, jnp.int32) is True
-
-    # 6. Interactive `RimeNativeSession` delta ingestion, O(1) queries, and GIL detach overlap.
-    with _rime.RimeNativeSession() as sess:
-        tb_s = TypedJobBuilder()
-        x = Term.leaf(0)
-        x_id = tb_s.bind(x)
-        tb_s.emit_set("walked", (x,), 1)
-        tb_s.emit_relation("local", x)
-        dn, ds, dr = tb_s.take_delta()
-        sess.ingest_delta(dn, ds, dr)
-        assert sess.check_rel(rel_id("local"), [x_id]) is True
-        assert sess.has_func(func_id("walked"), [x_id]) is True
-        assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
-        assert sess.node_count() > 0
-
+    _assert_native_scan_and_session(target)
     _assert_gil_detach_overlap(built_jobs[1], admitted, target)

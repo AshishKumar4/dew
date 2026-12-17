@@ -28,7 +28,6 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray, eval_jaxpr
 from jax.extend import core as jcore
 
-import _rime
 from dew import _cache, _code
 from dew._cache import ALGEBRA
 from dew._facts import Held
