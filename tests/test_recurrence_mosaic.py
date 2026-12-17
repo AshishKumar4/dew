@@ -1824,10 +1824,9 @@ def test_the_query_key_launchs_value_split_holds_programs_at_its_tiles_and_under
                          if launch.name == "recurrence_query_key"]
             # Under each cap the launch's plan holds programs at its split, and the cap holds.
             call = mainloop_backward.query_key_call(dataclasses.replace(observed, residents=config.residents))
-            launched = {split: mainloop_backward.query_key_launch(call, split, vb)
-                        for split, vb in mainloop_backward.query_key_splits(call).items()}
-            plans = {split: mainloop.laid_launch(call, "recurrence_query_key", **given.arguments)[0]
-                     for split, given in launched.items()}
+            splits = mainloop_backward.query_key_splits(call)
+            launched = {split: given for split, (_, given) in splits.items()}
+            plans = {split: given.plan for split, given in launched.items()}
             ranks = mainloop_backward.query_key_ranks(launched, plans)
             taken = mainloop_backward._query_key_split(call)[0]
             assert launch.resident > 0, (target, config.residents, launch)

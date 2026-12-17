@@ -1460,6 +1460,10 @@ class Laid(NamedTuple):
     producer: int | None
     """The registers its producer lowers to (`Call.producers`, a claimer's `CLAIMING_REGISTERS` up)."""
 
+    def holds(self, family: mosaic.Family) -> bool:
+        """Whether a multiprocessor holds a program of it and a consumer thread its stated registers."""
+        return self.plan is not None and registers_fit(family, self.registers)
+
 
 def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, *, staging: tuple = (),
                  landing: dict | None = None, once: dict | None = None, consumers: int = 1,
