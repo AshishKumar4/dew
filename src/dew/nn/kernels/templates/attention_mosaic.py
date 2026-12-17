@@ -44,6 +44,7 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     OutputResiduals,
     Split,
+    accurate_form,
     gradients,
     head_width,
     kept_dtype,
@@ -412,6 +413,9 @@ class MosaicForward(_Mainloop[Tiles]):
     bounded: bool = False
     in_key: bool = False
     rescued: bool = True
+    accurate: bool = False
+    """Whether the call states the accurate form (`algebra.Forward.accurate`: its natural rescale
+    compensated)."""
     """Whether a walk whose sums or folded logits could pass fp32's range rewalks them (the scaled op over
     `algebra.may_scale`'s values, the natural rewalk past a fold's reach): the accurate forms' and fp32's
     (`rescues`); a fast form's 16-bit call takes none, FlashAttention's way, such values ±2^100 and past."""
@@ -510,7 +514,8 @@ class MosaicForward(_Mainloop[Tiles]):
             by_width = {w: self._products(ba, dataclasses.replace(config, columns=w), target)
                         for w in dict.fromkeys(widths)}
             products = tuple(by_width[w] for w in widths)
-        form = {"scale": self.scale, "natural": self.natural, "rescued": self.rescued, "tiles": config,
+        form = {"scale": self.scale, "natural": self.natural, "rescued": self.rescued,
+                "accurate": self.accurate, "tiles": config,
                 "interpret": interpret, "counts": True if pricing else not self.scaled,
                 "registered": registered, "tmem_columns": target.tmem_columns}
         scaled = self._scaled_walk(table, sources, scales) and not decides
@@ -1233,7 +1238,7 @@ class MosaicForward(_Mainloop[Tiles]):
         subtracted = self.subtracted and residuals is not Kept.SPLIT
         return folded_form(self.form, self.keys, ids=False, dtype=query.dtype, width=query.shape[-1],
                            scale=self.scale, natural=self.natural, score_mod=self.score_mod,
-                           subtracted=subtracted, rescued=self.rescued)
+                           subtracted=subtracted, rescued=self.rescued, accurate=self.accurate)
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      decides: bool | None = None) -> int:
@@ -1571,6 +1576,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     parts = product.bf16_part_count(accurate=True) if fp32 else 1
     # Its operands' own dtype decides its rescue, an fp32 call's before its parts stack as bf16.
     rescued = rescues(query.dtype, accurate)
+    stated = accurate_form(accurate)
     if hooks.query.fn is not None and (parts > 1 or head_width(query.shape[3]) != query.shape[3]):
         # A query prologue its consumers cannot take where they load the query: an fp32 call's query enters as
         # program before the launch takes it.
@@ -1590,7 +1596,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                          head_width(value.shape[3])),
                        score_reduces=hook_reduces(hooks), masked=masked, splits=splits,
                        subtracted=subtracted, per_span=spans.per_span, parts=parts, rounds=hooks.rounds,
-                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued,
+                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued, accurate=stated,
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)
@@ -1682,7 +1688,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
              drop=None, offset=None, bits=None, *, interpret: bool, config: BackwardTiles,
              return_residuals: bool = False):
-        finish = query_gradient if self.query_only else functools.partial(gradients, rounded=self.rounded)
+        finish = (query_gradient if self.query_only
+                  else functools.partial(gradients, rounded=self.rounded, accurate=self.accurate))
         cotangents = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
                                          score_params, initial, residuals, drop, offset, bits,
                                          interpret=interpret, config=config)
@@ -1707,8 +1714,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """Visibility and geometry spec shared by `_fwd` emission and `_scopes` VMEM planning."""
         padded_queries, padded_keys = _padded(queries, keys, config)
         return algebra.Forward(self.form, self.keys, ids=ids, scale=self.scale,
-                               score_mod=self.score_mod, natural=self.natural, initial=initial,
-                               queries=queries if padded_queries > queries else None,
+                               score_mod=self.score_mod, natural=self.natural, accurate=self.accurate,
+                               initial=initial, queries=queries if padded_queries > queries else None,
                                walked_keys=padded_keys if padded_keys > self.keys else None)
 
     UNBUNDLED: ClassVar[str] = ("the Mosaic backward runs on no bundle of {name}'s: its launches scope no "
@@ -2495,6 +2502,7 @@ def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans
     # Its kernels named and refused as its own launch's (`launch_names.launching`), as a call's are.
     with launch_names.launching(op, ba, config):
         def finish(launch, *args, **params) -> tuple[Gradients, BackwardRows]:
-            return gradients(launch, *args, rounded=op.rounded, certify=True, **params)
+            return gradients(launch, *args, rounded=op.rounded, certify=True, accurate=op.accurate,
+                             **params)
         found, rows = op._gradient_call(finish, *ba.args, config=config, certify=True, **kwargs)
         return found, rows, config

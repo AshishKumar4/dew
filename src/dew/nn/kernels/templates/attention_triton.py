@@ -37,6 +37,7 @@ from dew.nn.kernels.templates.attention import (
     KeySpans,
     Kind,
     Split,
+    accurate_form,
     band_origins_of,
     block_map,
     by_power,
@@ -265,6 +266,8 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
     output_width: int = TRACED_TILE
     scale: float = 1.0
     natural: bool = NATURAL
+    accurate: bool = False
+    """Whether the call states the accurate form (`algebra.Forward.accurate`)."""
     scaled: bool = False
     largest: DTypeLike | None = None
     excluded: bool = True
@@ -362,6 +365,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         headroom = scaled and algebra.headroom(value.dtype)
         spec = algebra.Forward(self.form, keys if self.keys is None else self.keys, ids, scale,
                                self.score_mod, self.natural, headroom, initial, prescale=power,
+                               accurate=self.accurate,
                                largest=self.largest, narrowed=algebra.narrowed_of(stored),
                                excluded=self.excluded, kept_rows=residuals is not Kept.NONE)
         kernel = functools.partial(
@@ -578,11 +582,13 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
 
 
 def bind_forward(query, key, value, spans, hooks, *, scale, natural, out_dtype, residuals: Kept,
-                 interpret: bool = False):
-    """Bind the ordinary walk once for both admission and execution."""
+                 interpret: bool = False, accurate: bool | None = None):
+    """Bind the ordinary walk once for both admission and execution; `accurate`, the call's resolved form
+    where it states one, else the run's (`generation.numerics`)."""
     query, key, hooks = prologues_taken(query, key, hooks)
     op, args, queries = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
                                      out_dtype=out_dtype)
+    op = dataclasses.replace(op, accurate=accurate_form(accurate))
     bound = op.bind(*args, residuals=residuals, interpret=interpret)
 
     def unfitted(*, certified: bool):
@@ -962,7 +968,7 @@ def bind_backward(query, key, value, spans, hooks, dout, *, residuals, scale, na
     arrays, params, finish = program.bind_backward(
         functools.partial(forward, scale=scale, residuals=Kept.SPLIT, natural=natural, interpret=interpret),
         query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale, rounded=rounded,
-        offset=offset)
+        offset=offset, accurate=accurate)
     how = program.recompute_for(params["scale"], params["score_mod"], natural=natural,
                                 initial=hooks is not None and hooks.initial is not None,
                                 prescale=params["prescale"])

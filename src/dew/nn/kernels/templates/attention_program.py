@@ -156,7 +156,7 @@ def backward_program(query, key, value, dout, start, end, query_ids, key_ids, sc
 
 
 def bind_backward(forward: Callable, query, key, value, spans, hooks, dout, residuals, *,
-                  block: int, scale: float | None, rounded: bool, offset):
+                  block: int, scale: float | None, rounded: bool, offset, accurate: bool):
     """Prepare one call for both admission and execution, including the cotangent offset."""
     query, key, hooks = prologues_taken(query, key, hooks or Hooks())
     if residuals is None:
@@ -166,7 +166,7 @@ def bind_backward(forward: Callable, query, key, value, spans, hooks, dout, resi
                                              block=block, scale=scale, offset=offset)
 
     def finish(outputs):
-        return restored_gradients(outputs, query, key, value, held, rounded=rounded)[0]
+        return restored_gradients(outputs, query, key, value, held, rounded=rounded, accurate=accurate)[0]
 
     return arrays, params, finish
 

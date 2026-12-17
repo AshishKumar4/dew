@@ -100,6 +100,9 @@ class Forward:
     """Whether its rows' maximum and denominator are kept past the walk (a training forward's residuals, which
     a backward and the template's contract read as the row's own maximum and its sum): its maximum lags
     none (`lag`)."""
+    accurate: bool = False
+    """Whether its natural form's rescale is compensated (`carried`, `natural_carried`): an accurate call's; a
+    fast one's rescales as the reference's does."""
 
     @property
     def reach(self) -> float:
@@ -790,8 +793,13 @@ def peaked(spec: Forward, m: jax.Array, new: jax.Array) -> tuple[jax.Array, jax.
 
 
 def carried(spec: Forward, m: jax.Array, safe: jax.Array) -> jax.Array:
+    """A walk's rescale of its sums from maximum `m` to `safe`: its power (`Forward.power`) in folded form;
+    in natural form `exp(m - safe)` as the reference's rescale takes it, compensated (`natural_carried`) in an
+    accurate call alone (`Forward.accurate`)."""
     if not spec.natural:
         return spec.power(m - safe)
+    if not spec.accurate:
+        return natural_exp(m - safe, scale=spec.scale) if spec.raw else natural_exp(m - safe)
     return natural_carried(m, safe, raw=spec.raw, scale=spec.scale)
 
 
