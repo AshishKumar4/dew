@@ -345,8 +345,7 @@ def pass_entries(loop: Loop, layers: int, runs: Sequence[tuple[int, int]] | None
         (pass_offset(loop, layers, step) + start - first, start, count)
         for step in range(1, loop.steps) for start, count in block]
     if loop.exiting and loop.exit_at == "coda" and end < layers:
-        # A gate on the block's output runs a cached call's coda once, on the states it selects
-        # (`Loop.exit_at`): no exit's coda keeps a cache.
+        # A gate on the block's output runs a cached call's coda once (`Loop.exit_at`), no exit's caching.
         entries += [(exit_offset(loop, layers, step) + start - end, start, count)
                     for step in range(loop.steps - 1) if loop.exits_at(step) for start, count in coda]
     return tuple(entries)
@@ -970,6 +969,11 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     return x
 
 
+def _integrates(plan) -> bool:
+    """Whether a walk of `plan`'s evaluations, any prefix of its loop's, moves an integration's state."""
+    return any(evaluation.moves != "estimate" for evaluation in plan)
+
+
 def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
     run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
@@ -988,9 +992,10 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
-    if known:  # Its first passes run as every pass does (`_Passes.fixed`, `sampled`), no scan of them all.
+    # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
+    if known or (not loop.walk.latest and type(passes) is int):
         return
-    if not loop.walk.latest and type(passes) is not int:
+    if not loop.walk.latest:
         raise ValueError(f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
                          "evaluations, a count it knows as it traces (`_Passes.sampled`)")
     if captures_any_method(model):
@@ -1804,7 +1809,7 @@ class _Passes:
             # One evaluation, its first pass: no offsets formed where none are read or sown.
             return x, first
         assert reads is not None and first is not None
-        if loop.walk.integrates and len(plan) > 1 and _coda_reads_block(module, self.span):
+        if _integrates(plan) and _coda_reads_block(module, self.span):
             # Its coda reads the state its integration ends at, which no evaluation's layers published.
             raise ValueError(f"under the {loop.sampler!r} sampler the coda reads the integration's endpoint, "
                              "which no evaluation of the block published: a coda reading what the block's "
@@ -1819,7 +1824,7 @@ class _Passes:
         else:
             scanned = range(1, 1)
         if len(scanned) == len(plan):
-            return self.integrated(module, x, latest, len(plan))
+            return self.integrated(module, x, latest, plan)
 
         def evaluate(index, evaluation, point):
             nonlocal x
@@ -1830,15 +1835,14 @@ class _Passes:
         # The walk finished before its state is read: each evaluation moves it (`evaluate`).
         latest = walk(plan, first, evaluate, start=len(scanned), walked=(latest, slope), rows=rows,
                       observe=self.remember if self.mid is not None else None)
-        return self.integrated(module, x, latest, len(plan))
+        return self.integrated(module, x, latest, plan)
 
-    def integrated(self, module, x, latest, evaluations: int):
-        """The state the coda reads after a walk of `evaluations` later evaluations ending at `latest`
+    def integrated(self, module, x, latest, plan):
+        """The state the coda reads after a walk of `plan`'s later evaluations ending at `latest`
         (`sampled`): an estimating sampler's last evaluation's own `x`; an integration's, the block's input
         plus its endpoint's offsets (one Euler step's, its one evaluation's own, never rebuilt from its
         offsets)."""
-        loop = self.loop
-        if loop.walk.integrates and evaluations > 1:
+        if _integrates(plan):
             wide = at_least_fp32(x.dtype)
             assert self.injected is not None
             endpoint = self.injected.astype(wide) + jnp.sum(bank_point(latest), axis=0)
