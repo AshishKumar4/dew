@@ -527,13 +527,9 @@ class ScaleRing(CommittedRing):
         return self._step(rings.opaque(held.slot), within)
 
     def _step(self, slot, within):
-        """A step's tiles of a spanned slot (`[tiles, span, step, 32, 16]`), each tile of rows' its own
-        contiguous `[1, step, 32, 16]` (tcgen05.cp reads a contiguous source alone): the one ref of a slot of
-        one tile of rows, else a tuple of them, each copied to its rows of the step's tensor memory apart
-        (`Tcgen05Issuer.scaled_products`)."""
-        tiles = self.smem.shape[1]
-        each = tuple(self.smem.at[slot, at, pl.ds(within, 1)] for at in range(tiles))
-        return each[0] if tiles == 1 else each
+        """A step's tiles of a spanned slot (`[1, span, step, 32, 16]`, one tile of rows,
+        `Tcgen05Rings.spanned`) as tcgen05.cp reads them, a contiguous `[1, step, 32, 16]`."""
+        return self.smem.at[slot, 0, pl.ds(within, 1)]
 
     def release(self, turn: rings.Turn) -> None:
         """`CommittedRing.release`; spanned, the slot's at its last step (its products' commit covering every
@@ -883,15 +879,9 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         `b_scale`)."""
         (a_tiles, a_scale), (b_tiles, b_scale) = scales
         issuer.issuing()
-        # Over a pair, each copy is the leader's collective one: every CTA's tiles into its own tensor memory;
-        # a spanned slot's step of several tiles of rows a copy a tile, each tile's rows of tensor memory.
-        for tiles, scale in ((a_tiles, a_scale), (b_tiles, b_scale)):
-            if not isinstance(tiles, tuple):
-                plgpu.async_copy_scales_to_tmem(tiles, scale, **self.topology.issued())
-                continue
-            for at, each in enumerate(tiles):
-                rows = scale.at[pl.ds(at * SCALE_ROWS, SCALE_ROWS), :]
-                plgpu.async_copy_scales_to_tmem(each, rows, **self.topology.issued())
+        # Over a pair, each copy is the leader's collective one: every CTA's tiles into its own tensor memory.
+        plgpu.async_copy_scales_to_tmem(a_tiles, a_scale, **self.topology.issued())
+        plgpu.async_copy_scales_to_tmem(b_tiles, b_scale, **self.topology.issued())
         plgpu.tcgen05_mma(_tensor_memory(acc), lhs, rhs, a_scale=a_scale, b_scale=b_scale,
                           accumulate=acc.accumulate, **self.topology.issued())
         return dataclasses.replace(acc, accumulate=True)
@@ -962,17 +952,19 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     scale_spans: mosaic.ScaleSpans = mosaic.STEPPED
     """The steps a slot of each of its block-scale rings holds (`ScaleRing.span`), its tile's (`spanned`)."""
 
-    def spanned(self, span: int) -> "Tcgen05Rings | None":
+    def spanned(self, span: int, extents: tuple[int, int]) -> "Tcgen05Rings | None":
         """`mosaic.Family.spanned`: any span a slot's one copy boxes, its span axis at most a tensor map box's
         (`copies.BOX_ELEMENTS`; the walk's steps and the launch's resources bound it further: `scale_spans`,
-        `mosaic_gpu.spanned_refused`), each stream's alike: a step of a slot of several tiles of rows (a
-        256-column product's matrix scales) copied to tensor memory a tile at a time, each tile's step
-        contiguous where the span's slot holds each tile's steps together (`scales_tiled`'s order; tcgen05.cp
-        reads a contiguous source alone: `ScaleRing.acquire`, `scaled_products`). One family a layout
-        (`_spanned`), as caches keyed by it ask."""
+        `mosaic_gpu.spanned_refused`), on each stream whose step's scales are one tile of rows (of
+        `extents`, a CTA's rows and its products' columns), a step a slot where several (a 256-column pair's
+        matrix scales): a spanned step of several tiles of rows would lie apart in its slot, copied to tensor
+        memory a tcgen05.cp a tile (which reads a contiguous source alone), more issues a step than its
+        stepped slot's one (row 16429 review). One family a layout (`_spanned`), as caches keyed by it ask."""
         if not 1 <= span <= copies.BOX_ELEMENTS:
             return None
-        spans = mosaic.ScaleSpans(span, span, self.scale_spans.ragged)
+        rows, columns = extents
+        spans = mosaic.ScaleSpans(span if rows == SCALE_ROWS else 1, span if columns == SCALE_ROWS else 1,
+                                  self.scale_spans.ragged)
         return self if spans == self.scale_spans else _spanned(self, spans)
 
     def ragged_spans(self) -> "Tcgen05Rings":

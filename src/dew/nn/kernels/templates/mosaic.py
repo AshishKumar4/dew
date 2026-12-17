@@ -1147,9 +1147,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     scale_spans = STEPPED
     """The steps a slot of each of its block-scale rings holds (`spanned`): a step each."""
 
-    def spanned(self, span: int) -> "Family | None":
-        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`), each
-        stream's span its `scale_spans`: itself at one, a step's, else None."""
+    def spanned(self, span: int, extents: tuple[int, int]) -> "Family | None":
+        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`, its
+        `extents` a CTA's rows and its products' columns), each stream's span its `scale_spans`: itself at
+        one, a step's, else None."""
+        del extents
         return self if span == 1 else None
 
     def ragged_spans(self) -> "Family":

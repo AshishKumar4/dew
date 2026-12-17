@@ -214,11 +214,19 @@ def _tgmm_family(tiles: Tiles, lhs, rhs, exact_sums: bool, parts: tuple) -> tupl
     family that forms them, of no prologue, scales, rows-contiguous layout or cotangents beside (`parts`,
     `mosaic_gpu.formed_on`); else none, its family its rows' dtype's."""
     formed = formed_count(lhs.dtype, rhs.dtype, exact_sums)
-    family = family_of(tiles, lhs.dtype if formed is None else jnp.bfloat16)
+    family = walked_family(tiles, lhs.dtype if formed is None else jnp.bfloat16)
     if formed is not None and not formed_on(family, parts):
         raise ValueError(f"an fp32 gradient's bf16 parts form on {family.name}'s consumers alone, of no "
                          "prologue, scales, rows-contiguous layout or cotangents beside")
     return family, formed
+
+
+def walked_family(tiles: Tiles, dtype, target=None) -> mosaic.Family:
+    """Dew: the family a kernel gradient at `tiles` runs on (`pricing.family_of`), its scale rings' slots each
+    walk's own (`mosaic.Family.ragged_spans`, `ScaleSpans.ragged`: a group's rows set its walks as they run):
+    the one statement of its spans' mode, which its planner's legality and price (`grouped_mosaic_tgmm`'s
+    `_span_family`), its layout's refusal (`_layout_refused`), its streams and its schedule read."""
+    return family_of(tiles, dtype, target).ragged_spans()
 
 
 def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prologue, scales: tuple,
@@ -243,8 +251,8 @@ def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prolo
                    *scales, beside or None, tiles.splits > 1 or None)
     _mx_refused(mx_scales, tiles, family, transpose_rhs=k_major, plain=not exact_sums and not beside
                 and all(part is None for part in (prologue, step_scales, gather)))
-    # Its walks' slots each its own (`mosaic.ScaleSpans.ragged`): a group's whole steps from its first.
-    spanned_refused(tiles, None, mx_scales, ragged=True)
+    # Its walks' slots each its own (`walked_family`): a group's whole steps from its first.
+    spanned_refused(tiles, None, mx_scales, ragged=family.scale_spans.ragged)
 
 
 def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis: int, multiple: int,
@@ -448,7 +456,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     `beside_operands` past `rhs`; `mx_scales`, block scales its products read; `epilogue`, each tile stored
     through it, `formed` its operands' parts, `slots` its tables' entries' divisors (`tgmm`'s)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
-    family = family_of(tiles, lhs.dtype if formed is None else jnp.bfloat16).ragged_spans()
+    family = walked_family(tiles, lhs.dtype if formed is None else jnp.bfloat16)
     rewritten = rewrites(family, k_major, unstaged)
     (rows, m, n, g), consumers, block_n, block_k = shape, tiles.warpgroups, tiles.block_n, tiles.block_k
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
@@ -822,7 +830,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     g_i, snaked, start, count, gathered = _segmented(tail, index, programs, grid[0] * grid[1], order_gmem,
                                                      sizes_gmem.shape[0])
     m_i, n_i = tail_of.planar_snake(snaked, grid, 1, tiles.grid_block_n)
-    family = family_of(tiles, lhs_gmem.dtype).ragged_spans()
+    family = walked_family(tiles, lhs_gmem.dtype)
     rows, width = tile_rows(tiles, family), tile_columns(tiles, family)
     # This multiprocessor's rows of its tile (its pair's, `tile_rows`) and the tile's columns, its
     # accumulators' (a pair's both, `tile_columns`).

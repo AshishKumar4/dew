@@ -40,7 +40,8 @@ def turned(family: mosaic.Family, tiles: "Tiles") -> mosaic.Family | None:
     scale span (`Tiles.scale_span`, `mosaic.Family.spanned`) the tile holds: itself where the tile states
     neither; None where it takes no such count."""
     turned = family if tiles.turns is None else family.turned(tiles.turns)
-    return None if turned is None else turned.spanned(tiles.scale_span)
+    return None if turned is None else turned.spanned(tiles.scale_span,
+                                                      (tiles.block_m, tile_columns(tiles, turned)))
 
 
 def tile_columns(tiles: "Tiles", family: mosaic.Family) -> int:

@@ -234,6 +234,8 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
         family = pricing.family_of(config, jnp.float8_e4m3fn)
         assert family.pairs_product, config
         assert op.legal(arguments, config, generation.gpu_target()), config
+        # Its matrix's scales two tiles of rows a step: a step a slot, one tcgen05.cp a step (row 16429).
+        assert family.scale_spans.b_scales == 1, (config, family.scale_spans)
 
 
 def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_turn():
@@ -281,13 +283,14 @@ def test_an_mxfp8_projection_derives_its_scale_rings_a_span_of_steps_a_slot(gene
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-@pytest.mark.parametrize("groups", [1, 16], ids=["dense", "grouped"])
+@pytest.mark.parametrize("groups", [1, 16, 48], ids=["dense", "grouped", "short-walks"])
 def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_steps(generation_name, groups):
     """Row 16429: the 4B's up projection's MXFP8 kernel gradient (12,288 rows into 2560 by 9216) derives a
-    tile whose scale rings hold a span of its walks' steps a slot (`MosaicMxTgmm._spanned`), the launch legal
-    at it: as a dense call, a whole divisor of the 96 128-row steps every tile walks; as 16 groups whose
-    sizes it reads as it runs, at most a group's 6 steps, each walk's slots its own
-    (`mosaic.ScaleSpans.ragged`)."""
+    tile whose scale rings hold the span of its walks' steps a slot its copies take least time at
+    (`MosaicMxTgmm._spanned`, `_span_seconds`), the launch legal at it: as a dense call, a whole divisor of
+    the 96 128-row steps every tile walks; as 16 groups whose sizes it reads as it runs, at most a group's 6
+    steps, each walk's slots its own (`mosaic.ScaleSpans.ragged`); as 48 groups of two steps, none, each
+    walk's last box read whole past its steps at a copy saved no fewer than it adds (row 16429 review)."""
     from dew.nn.kernels import formats, grouped_quantized
 
     rows, depth, width = 12288, 2560, 9216
@@ -306,7 +309,10 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
         [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
                                      if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
         assert isinstance(config, tiling.Tiles), config
-        assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
+        if steps <= 2:
+            assert config.scale_span == 1, config
+        else:
+            assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 

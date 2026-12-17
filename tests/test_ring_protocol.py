@@ -512,10 +512,10 @@ def scaled_walk(stages: int, span: int, tiles: tuple, ragged: bool = False, colu
     block-scaled product (`Tcgen05Issuer.scaled_products`: its scale tiles copied to tensor memory, then the
     product reading them) into one accumulator, the products' commit giving back each slot, its tiles' steps
     `tiles` (each whole spans; `ragged`, any, each walk's slots its own: `mosaic.ScaleSpans.ragged`), its
-    products `columns` wide (256: the matrix's scales two tiles of rows a step, each copied apart); each
-    program, the epilogue warpgroup's and each of the issuing warpgroup's warps', and the barriers'
-    arrivals."""
-    family = mosaic_sm100.RINGS.spanned(span)
+    products `columns` wide (256: the matrix's scales two tiles of rows a step, its stream a step a slot,
+    `Tcgen05Rings.spanned`); each program, the epilogue warpgroup's and each of the issuing warpgroup's
+    warps', and the barriers' arrivals."""
+    family = mosaic_sm100.RINGS.spanned(span, (mosaic_sm100.SCALE_ROWS, columns))
     family = family.ragged_spans() if ragged else family
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     wide = columns // mosaic_sm100.SCALE_ROWS
@@ -558,10 +558,13 @@ def scaled_walk(stages: int, span: int, tiles: tuple, ragged: bool = False, colu
         kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                                grid_names=("programs",), consumers=1, interpret=False, name="scaled_model")
         # Spanned, each step its own axis (`mosaic_sm100.spanned_scales`), a ragged span's read past the last.
-        split = (steps,) if span == 1 else (steps + (span - 1 if ragged else 0), 1)
+        def split(spanned: int) -> tuple:
+            return (steps,) if spanned == 1 else (steps + (spanned - 1 if ragged else 0), 1)
+
         codes = (jax.ShapeDtypeStruct((rows, steps * 128), jnp.float8_e4m3fn) for rows in (128, columns))
-        scales = (jax.ShapeDtypeStruct((each, *split, *mosaic_sm100.SCALE_TILE), jnp.float8_e8m0fnu)
-                  for each in (1, wide))
+        laid = ((1, "a_scales"), (wide, "b_scales"))
+        scales = (jax.ShapeDtypeStruct((each, *split(family.scale_spans.at(name)), *mosaic_sm100.SCALE_TILE),
+                                       jnp.float8_e8m0fnu) for each, name in laid)
         operands = (*codes, *scales)
         return programs(kernel, *operands, threads=2)
 
@@ -575,7 +578,7 @@ whole spans, an empty tile among them; a span of three, its place among a slot's
 operand rings' slots are not whole spans of it, a constant of the unrolled rotation's where they are) and
 whether its walks' slots are their own (ragged: walks of any steps, a slot cut at a walk's last step, as a
 grouped kernel gradient's groups' rows set them), and its products' columns (256: two tiles of matrix scales
-a step)."""
+a step, that stream a step a slot beside the rows' spanned one)."""
 
 
 @pytest.mark.parametrize(("stages", "span", "tiles", "ragged", "columns"), SCALED_CASES, ids=[
@@ -590,11 +593,12 @@ def test_a_block_scaled_walk_of_spanned_scale_rings_holds_every_property_in_ever
     held: no copy into a slot (or a step's tensor memory) a product or scale copy still reads, no early or
     missing arrival, every slot's last release seen by the producer's drain. Each slot is one copy of its
     span's steps; ragged, each walk's whole spans and a cut one past them, its last given back at its last
-    step."""
+    step; a stream of two tiles of rows a step (a 256-column product's matrix scales) a step a slot."""
     threads, arrivals = scaled_walk(stages, span, tiles, ragged, columns)
-    steps, slots = sum(tiles), sum(-(-each // span) for each in tiles)
+    spans = (span, span if columns == mosaic_sm100.SCALE_ROWS else 1)
+    slots = sum(-(-each // spanned) for spanned in spans for each in tiles)
     loads = sum(event.kind == "load" for program in threads for event in program)
-    assert loads == 2 * steps + 2 * slots
+    assert loads == 2 * sum(tiles) + slots
     assert explore(threads, arrivals) > 0
 
 
