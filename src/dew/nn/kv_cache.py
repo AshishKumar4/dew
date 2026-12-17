@@ -39,7 +39,7 @@ import functools
 import logging
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, Protocol, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, get_args, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -1996,10 +1996,105 @@ def cache_positions(module: nn.Module, batch: int, length: int, valid) -> jax.Ar
     if valid.shape != (batch, length):
         raise ValueError(f"cache validity must be {(batch, length)}, got {valid.shape}")
     index = cache_variables(module, cursor(batch))[CURSOR]
-    positions = index.value[:, None] + prefix_sum(valid, dtype=jnp.int32) - 1
-    positions = jnp.where(valid, positions, -1)
+    positions = _appended(index.value, valid)
     kept(index, index.value + jnp.sum(valid, axis=1, dtype=jnp.int32), CURSOR)
     return positions
+
+
+def _appended(index: jax.Array, valid: jax.Array) -> jax.Array:
+    """Each real token's (`valid`, `[rows, tokens]`) slot after its row's cursor `index` `[rows]`, its row's
+    tokens in order, -1 for padding (`cache_positions`)."""
+    return jnp.where(valid, index[:, None] + prefix_sum(valid, dtype=jnp.int32) - 1, -1)
+
+
+class CallTokens(NamedTuple):
+    """A cached call's tokens as its writes place them (`written_slots`): their `shape` `[B, S]`, which are
+    real (`valid`, every one where None), a serving step's mixed call's admission (`admitted`,
+    `dew.nn.inputs.Admitted`, its tokens `[1, rows + A * W]`), and its paged pool's groups
+    (`KVCache.groups`)."""
+
+    shape: tuple[int, int]
+    valid: jax.Array | None = None
+    admitted: Admitted | None = None
+    groups: int = 1
+
+
+def written_slots(index: jax.Array, call: CallTokens) -> tuple[jax.Array, jax.Array]:
+    """Each of `call`'s tokens' row and slot its cache write takes, `[tokens]` each, a slot of -1 where it
+    writes none, from its rows' cursors `index` `[rows]` as the call found them: each row's real tokens
+    after its cursor (`cache_positions`'s), or a mixed call's, a decoding row's token at its row and an
+    admitted piece's at its slot (`mixed_positions`'s)."""
+    rows = index.shape[0]
+    valid = jnp.ones(call.shape, bool) if call.valid is None else jnp.asarray(call.valid, bool)
+    if call.admitted is None:
+        owners = jnp.broadcast_to(jnp.arange(rows)[:, None], call.shape)
+        return owners.reshape(-1), _appended(index, valid).reshape(-1)
+    pieces = AdmittedRows.of(call.admitted, rows, call.shape[1])
+    owners = jnp.concatenate([jnp.arange(rows), jnp.repeat(call.admitted.slots, pieces.width)])
+    return owners, mixed_positions(index, call.admitted, valid)[0]
+
+
+def kept_rows(held: Mapping, latest: Mapping, exited: jax.Array, entering: Mapping | None = None,
+              call: CallTokens | None = None) -> dict:
+    """`latest`, a decode cache's entries by name, with each `exited` row's (`[B]`) as `held` holds them: a
+    leaf by its rows (`row_axis`), a paged store's pool (`POOLED`), which holds no row, at the slots the
+    call's tokens of those rows took (`written_slots`: from the store's cursors as the call found them,
+    `entering`, and its tokens, `call`) through the pages their rows' tables name; a leaf `held` holds as
+    `latest` does as it is. A pool whose call states neither is refused (row 17480: a pool of pages kept no
+    row's own, so a count over a cache its passes share, or an exit, was refused over one)."""
+    leaves, structure = jax.tree_util.tree_flatten_with_path(dict(latest))
+    named = dict(leaves)
+    found = {} if entering is None else dict(jax.tree_util.tree_leaves_with_path(dict(entering)))
+    stores = {path[:-1] for path in named if leaf_name(path) == TABLE}
+    kept = []
+    for (path, last), old in zip(leaves, structure.flatten_up_to(dict(held)), strict=True):
+        if last is old:
+            kept.append(last)
+        elif path[:-1] in stores and leaf_name(path) in POOLED:
+            cursor = found.get((*path[:-1], jax.tree_util.DictKey(CURSOR)))
+            if cursor is None or call is None:
+                raise ValueError("a cached call keeping each row's own last pass's cache (an early exit's, a "
+                                 "count's over a cache its passes share) keeps a pool of pages at the slots "
+                                 "its tokens took, which this call states none of")
+            table = named[(*path[:-1], jax.tree_util.DictKey(TABLE))]
+            kept.append(_slots_kept(last, old, table, cursor, exited, call, banked=bool(row_axis(path))))
+        else:
+            kept.append(_row_kept(last, old, exited, row_axis(path)))
+    return jax.tree_util.tree_unflatten(structure, kept)
+
+
+def _row_kept(last: jax.Array, held: jax.Array, exited: jax.Array, axis: int) -> jax.Array:
+    """`last` with each `exited` row's (on `axis`, after its layers under a run's bank) as `held` holds it
+    (`kept_rows`); a leaf of no rows as it is."""
+    batch = exited.shape[0]
+    if last.ndim <= axis:
+        return last
+    if last.shape[axis] != batch:
+        raise ValueError("a cached call keeping each row's own last pass's cache (an early exit's, a count's "
+                         f"over a cache its passes share) keeps it by its rows, and an entry of shape "
+                         f"{last.shape} holds no row of its {batch}")
+    return jnp.where(exited.reshape(*(1,) * axis, batch, *(1,) * (last.ndim - axis - 1)), held, last)
+
+
+def _slots_kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array, exited: jax.Array,
+                call: CallTokens, *, banked: bool) -> jax.Array:
+    """The pool leaf `last` `[heads, pages, page_size, ...]` (its layers first under a run's bank) with each
+    of `call`'s tokens of an `exited` row at its slot as `held` holds it: the page its row's `table`
+    names, `table[row, slot // page_size]` in its group's part, at `slot % page_size` (`KVStore._paged`'s
+    place), its slot after the row's cursor `index` (`written_slots`) (`kept_rows`)."""
+    def kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array) -> jax.Array:
+        rows, positions = written_slots(index, call)
+        pages, size = last.shape[1], last.shape[2]
+        safe = jnp.maximum(positions, 0)
+        inside = ((positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
+                  & exited[jnp.minimum(rows, exited.shape[0] - 1)])
+        row = jnp.where(inside, rows, 0)
+        # A grouped pool's table indexes its group's part (`grouped`).
+        page = table[row, jnp.where(inside, safe // size, 0)] + row // (table.shape[0] // call.groups) * (
+            pages // call.groups)
+        at = (slice(None), jnp.where(inside, page, DROPPED), safe % size)
+        return last.at[at].set(held.at[at].get(mode="clip"), mode="drop")
+    return on_device(kept, last, held, table, index, banked=banked)
 
 
 def mixed_positions(index: jax.Array, admitted: Admitted, valid) -> jax.Array:

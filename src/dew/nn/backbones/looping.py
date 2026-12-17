@@ -62,7 +62,7 @@ from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, Span
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
-from ..kv_cache import row_axis
+from ..kv_cache import CallTokens, kept_rows
 from ..moe import pass_weighed, passed_with
 from ..pass_rules import (
     MemoryBank,
@@ -2031,7 +2031,7 @@ class _Passes:
             nonlocal chosen
             _, self.left = state
             if chosen is not None:
-                chosen = self.kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0])
+                chosen = self.kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0], x.shape[:2])
 
         state = ((x, bank), self.left)
         # The passes after the stop's first read under one scan (`stop_scanned`), but where a pass's writes
@@ -2121,33 +2121,18 @@ class _Passes:
             name: value for name, value in module.variables.get('cache', {}).items()
             if (run := group_layers(name)) is not None and first <= run.start and run.stop <= end})
 
-    @staticmethod
-    def kept_rows(chosen: dict, latest: dict, exited: jax.Array) -> dict:
+    def kept_rows(self, chosen: dict, latest: dict, exited: jax.Array, tokens: tuple[int, int]) -> dict:
         """The block cache each row's own last pass leaves (its exiting pass, `exit_choice`, one pass a row
         under `exit_by='row'`; the last its count reaches over a cache its passes share,
         `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
-        already `exited` (or past their count), `latest`'s, this pass's, for the rest; a later call's tokens
+        already `exited` (or past their count), `latest`'s, this pass's, for the rest, a pool of pages at the
+        slots the call's `tokens` `[B, S]` of those rows took (`kv_cache.kept_rows`); a later call's tokens
         read each earlier row's last pass's keys, values and states. One cache beside the working one, never
-        one a pass (row 13059). An entry holding no row axis (a pool of pages) keeps no row's pass, and is
-        refused."""
-        batch = exited.shape[0]
-
-        def kept(axis: int, held, last):
-            # `axis` an entry's rows: after its layers in a banked run's (`row_axis`).
-            if last is held or last.ndim <= axis:
-                return last
-            if last.shape[axis] != batch:
-                raise ValueError("a cached call keeping each row's own last pass's cache (an early exit's, "
-                                 "a count's over a cache its passes share) keeps it by its rows, and an "
-                                 f"entry of shape {last.shape} holds no row of its {batch}: a pool of pages; "
-                                 "serve it over a dense cache")
-            rows = exited.reshape(*(1,) * axis, batch, *(1,) * (last.ndim - axis - 1))
-            return jnp.where(rows, held, last)
-        def entry(name: str, entries):
-            return jax.tree_util.tree_map_with_path(
-                lambda path, held, last: kept(row_axis((jax.tree_util.DictKey(name), *path)), held, last),
-                chosen[name], entries)
-        return {name: entry(name, entries) for name, entries in latest.items()}
+        one a pass (row 13059)."""
+        metadata = self.inputs.get('attention_metadata')
+        call = CallTokens(tokens, self.valid, None if metadata is None else metadata.admitted,
+                          self.model.kv_cache.groups)
+        return kept_rows(chosen, latest, exited, None if self.shared is None else self.shared.entering, call)
 
     def own_view(self, step: int):
         first, end = self.span

@@ -175,6 +175,30 @@ def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
                     truth_fn=scored(model.clone(dtype=jnp.float64), captured=True))
 
 
+def test_an_exit_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_cache():
+    """A looped decoder exiting each row at its gate's threshold over one cache its passes share
+    (`Loop.shared_cache`), its weights drawn off their initialization so its rows exit at other passes,
+    generating over a pool of pages (`KVCache(page_size=...)`) draws the tokens it draws over a dense cache:
+    each row's exiting pass's keys and values kept at its tokens' slots, through the pages its table names
+    (`kv_cache.kept_rows`), its recurrent states by its row (row 17480: a pool of pages kept no row's own,
+    and the exit was refused over one)."""
+    from test_confidence_exit import _perturbed
+
+    from dew.nn.kernels import generation
+    from dew.nn.kv_cache import KVCache
+    from dew.sampling import Sampling, generate
+
+    model = _tokens_exiting(shared_cache=True, exit_threshold=0.5)
+    variables, ids = model_draw(model, (2, 4), model.vocab_size)(0)
+    variables = _perturbed(variables, jax.random.key(17480))
+    paged = model.with_kv_cache(KVCache(page_size=4))
+    # The paged decode reads its gathered rows through the layer's attention, the dense cache's arithmetic.
+    with generation.chosen(paged_decode="gathered"):
+        drawn = [np.asarray(generate(held, variables, ids, 6, key=jax.random.key(0),
+                                     sampling=Sampling(temperature=0.0)).tokens) for held in (model, paged)]
+    np.testing.assert_array_equal(drawn[1], drawn[0])
+
+
 def test_a_cached_block_gate_collects_exits_where_no_earlier_coda_runs():
     """A cached call collecting every pass's exit under a gate on the block's output runs where no earlier
     pass runs a coda (a loop over the stack's last layers); one capturing every method's output, which no
