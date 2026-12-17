@@ -2632,8 +2632,9 @@ mod kani_proofs {
     /// zero, the chosen nodes' peaks and its finished summed piece (a NaN among them winning), plus
     /// its finished added sum — for any peaks and any finishes of any class, every chosen sequence
     /// of length `1..=3` over three nodes, against an oracle written apart from its loop. The one
-    /// pair left out is a `+inf` candidate and a `-inf` added sum: the level is then their IEEE
-    /// sum, a NaN made by addition, which Kani's NaN check stops.
+    /// pair left out is `+inf` with `-inf`, as a level's candidate and its added sum or as a node's
+    /// peak and added amount: their IEEE sum is a NaN made by addition, which Kani's NaN check
+    /// stops.
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
     #[kani::stub(ExactSum::finish, ExactSum::kani_finish_noted)]
@@ -2642,6 +2643,10 @@ mod kani_proofs {
         let peak: [f64; 3] = kani::any();
         let added: [f64; 3] = kani::any();
         kani::assume(peak[0] != 0.0 && added[0] != 0.0);
+        let opposed = |p: f64, a: f64| p == f64::INFINITY && a == f64::NEG_INFINITY;
+        kani::assume(
+            !opposed(peak[0], added[0]) && !opposed(peak[1], added[1]) && !opposed(peak[2], added[2]),
+        );
         let mut g = ExtractGraph::with_capacity(3, 3, 1);
         let mut c = 0usize;
         while c < 3 {
@@ -2660,10 +2665,11 @@ mod kani_proofs {
         ExactSum::kani_will_finish(0, piece);
         ExactSum::kani_will_finish(1, sum);
         let infinite = |v: f64| v == f64::INFINITY;
-        let peaked = infinite(peak[seq[0]])
+        let top = infinite(piece)
+            || infinite(peak[seq[0]])
             || (k > 1 && infinite(peak[seq[1]]))
             || (k > 2 && infinite(peak[seq[2]]));
-        kani::assume(!(sum == f64::NEG_INFINITY && (infinite(piece) || peaked)));
+        kani::assume(!(top && sum == f64::NEG_INFINITY));
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
 
