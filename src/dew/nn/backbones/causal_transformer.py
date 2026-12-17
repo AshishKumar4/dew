@@ -1337,6 +1337,11 @@ class CausalTransformer(LinearProducts):
         """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
         return self.dspark is not None or self.block_draft is not None
 
+    @property
+    def drafts_by_visits(self) -> bool:
+        """Whether its block drafter reads the target's visits in order (`block_draft`; `BlockDrafting`)."""
+        return self.block_draft is not None
+
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:
         """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), the

@@ -613,7 +613,7 @@ def passes_refusal(model: nn.Module, strategy: Strategy | None) -> str | None:
     assert isinstance(model, Looped) and model.loop is not None, "a count of passes is a looped model's"
     refusal = count_refusal(model.loop)
     visits = (drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
-              and model.drafts_blocks and getattr(model, "block_draft", None) is not None)
+              and model.drafts_blocks and model.drafts_by_visits)
     return VISITS_SKIPPED if refusal is None and visits else refusal
 
 
