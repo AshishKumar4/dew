@@ -192,7 +192,7 @@ def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_o
     passes' recompute is, resumes a run that read it otherwise (`DecoderRunConfig._resumed_as`), where a loop
     of other passes does not (row 17557: a run stating its block gathered could not resume one whose plan
     read it where it lay)."""
-    from dew.config import LMRunConfig
+    from dew.config.lm import LMRunConfig
     from dew.nn.backbones.decoder_stack import Loop
 
     def resumed(loop):
