@@ -224,7 +224,8 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
     `lhs` and its side operands, its operand weighed (the kernel gradient's rows), and each route's weight's
     cotangent summed from its slot's block sums: `(d_lhs, d_sides, weighed rows, d_weights)`, as
     `combined.pulled` and `gemm._prologue_cotangents` give them, its weights' sums in another order; no
-    `[slots, depth]` wide product stored. None where a block names the prologue's pullback apart
+    `[slots, depth]` wide product stored; `options`, the forward's call options (`gemm._pulled`'s, its
+    rows read at the slots' table). None where a block names the prologue's pullback apart
     (`generation.Choice.PROLOGUE_PULLBACK`), the call is no plain product's in `compute` (a pair or matrices
     beside, rows or a cotangent of another dtype), the rows' width holds no `WEIGHT_BLOCKS`, or the hook
     would move the product off its plain launch at every block (`_pulled_launch`)."""
@@ -236,6 +237,8 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
         return None
     outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype,
             jnp.dtype(jnp.float32))
+    # The input gradient's product: `d` times the matrix the forward multiplied, its orientation turned.
+    options = {**options, 'transpose_rhs': not options['transpose_rhs']}
     found = next((made for made in (_pulled_launch(
         prologue, PulledCombined(_meaning_of(prologue), dtype, prior=False, grouped=not options['dense'],
                                  emit_operand=True, gradients=1 + len(arrays), block=block),
