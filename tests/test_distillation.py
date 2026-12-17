@@ -669,7 +669,7 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
     assert now["teacher_recipe"] is None
     for policy, differs in ((FP8, ["training.teacher_recipe"]), (Numerics("bf16-mixed"), [])):
         with generation.run_precision(policy):
-            assert training_differs({**legacy, "numerics": numerics_record()}, now) == differs, policy
+            assert training_differs({**legacy, **numerics_record()}, now) == differs, policy
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():
