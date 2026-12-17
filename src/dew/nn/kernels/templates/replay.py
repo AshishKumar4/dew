@@ -11,7 +11,7 @@ import numpy as np
 from jax._src import config as jax_config
 from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.lowering_workers import Certifying
@@ -38,7 +38,7 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     if len(shapes) > 1:
         return None
     (shape,), abstract = shapes, meshes[0]
-    held = (mesh_lib.get_concrete_mesh(), report._TARGETED.get())
+    held = (mesh_lib.get_concrete_mesh(), refusals._TARGETED.get())
     found = next((mesh for mesh in held if mesh is not None and not mesh.empty
                   and tuple(mesh.shape.items()) == shape), None)
     # A shard_map's axes are manual within it alone: the replay's own shard_map makes them so again, over
@@ -87,9 +87,9 @@ def typed_map(run, avals: Sequence, mesh: jax.sharding.Mesh, manual: frozenset, 
     spec, on axes the map's mesh then states Explicit, as JAX states those only on; varying by JAX's cast);
     the boundary checking variance where the call's map did (`checked`, as its trace recorded it) or any
     operand is of a type (a checked map's variance an unchecked one within it keeps), the launch itself traced
-    under the call's own check, so its kernels are named and keyed as the program's (`report._named`); each
-    output stated whole (reduced cast to vary, varying summed, unreduced finished by its kind's collective).
-    The one construction both certifications of a launch in a map lower (`report.lowered_launch`,
+    under the call's own check, so its kernels are named and keyed as the program's (`launch_names._named`);
+    each output stated whole (reduced cast to vary, varying summed, unreduced finished by its kind's
+    collective). The one construction both certifications of a launch in a map lower (`report.lowered_launch`,
     `replayed`)."""
     typed = [aval.mat for aval in avals]
     along = frozenset().union(*(each.reduced | each.unreduced for each in typed))
@@ -136,6 +136,7 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
     from jax.extend import core as jax_core
 
     from dew.nn.kernels.options import owned_program
+    from dew.nn.kernels.templates import report
     from dew.nn.programs import meshless
 
     # Its constants (a hook's closed-over operand) its arguments, a closed program of none (`type(closed)`).

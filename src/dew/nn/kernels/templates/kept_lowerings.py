@@ -1,7 +1,7 @@
 """Dew's Pallas lowerings kept for every process, Mosaic GPU's and Pallas Triton's (`PallasLowerings`, the
 provider each of JAX's lowerings asks, `dew._cache.keep_lowerings`): each by its full key (`lowering_key`),
-its kernel's identity as its launch named it (`report.kernel_identity`), what the lowering is given and reads,
-and the installed JAX (`_builds`)."""
+its kernel's identity as its launch named it (`launch_names.kernel_identity`), what the lowering is given and
+reads, and the installed JAX (`_builds`)."""
 
 import collections
 import contextlib
@@ -588,9 +588,9 @@ def key_parts(request, identity: str | None) -> dict[str, str]:
 
 def lowering_key(request, identity: str | None) -> str | None:
     """The full key of the lowering `request` asks for (`PallasLowerings`): its kind (`_kind`), its kernel's
-    identity (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code
-    it runs), what the lowering is given and reads of the process (`_given`), and the installed JAX, jaxlib
-    and CUDA plugins (`dew._builds.installation`). None
+    identity (`launch_names.kernel_identity`: the launch that named it, all its body is traced from and Dew's
+    code it runs), what the lowering is given and reads of the process (`_given`), and the installed JAX,
+    jaxlib and CUDA plugins (`dew._builds.installation`). None
     where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
     given of no exact form (`_typed`)."""
     keyed = _keyed(request, identity)

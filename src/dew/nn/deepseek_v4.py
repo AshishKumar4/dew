@@ -71,6 +71,7 @@ from dew.nn.kv_cache import (
     cached_validity,
     compute_dtype,
     cursor,
+    is_staged,
     kept,
     open_kv_cache,
     write_cache,
@@ -201,7 +202,8 @@ def entries_visible(positions, entries: int, rate: int):
     return jnp.arange(entries)[None, None, :] < threshold[:, :, None]
 
 
-def append_windows(kv, gate, slots, places, buffers, previous, origin, rate: int, width: int):
+def append_windows(kv, gate, slots, places, buffers, previous, origin, rate: int, width: int, *,
+                   stepped: bool = False):
     """Pool newly closed windows without reprojecting old tokens.
 
     The incomplete window survives a call boundary, and so does its rotary
@@ -210,7 +212,9 @@ def append_windows(kv, gate, slots, places, buffers, previous, origin, rate: int
     277-291); a first window has no previous Ca contribution. Slots are
     compact per-row cache positions, with -1 marking an invalid token.
     Returns the pooled windows, the window each is (-1 for none) and its
-    origin, and the carried buffers, Ca series and origin.
+    origin, and the carried buffers, Ca series and origin, or where `stepped`
+    those after each token, a leading axis of them (a staged call's,
+    `kv_cache.staged`), from the one scan.
     """
     batch, length, _ = kv.shape
     maximum = (length + rate - 1) // rate
@@ -248,12 +252,15 @@ def append_windows(kv, gate, slots, places, buffers, previous, origin, rate: int
 
         prior, values, indices, starts, count = jax.lax.cond(
             jnp.any(closed), emit, lambda state: state, (prior, values, indices, starts, count))
-        return (buffered, prior, values, indices, starts, origin, count), None
+        carried = (buffered, prior, values, indices, starts, origin, count)
+        return carried, (buffered, prior, origin) if stepped else None
 
     fields = (kv, gate, slots, jnp.broadcast_to(places, slots.shape))
-    (buffers, previous, pooled, emitted, origins, origin, _), _ = jax.lax.scan(
+    (buffers, previous, pooled, emitted, origins, origin, _), each = jax.lax.scan(
         step, (buffers, previous, pooled, emitted, origins, origin, counts),
         tuple(jnp.swapaxes(field, 0, 1) for field in fields))
+    if each is not None:
+        buffers, previous, origin = each
     return pooled, emitted, origins, buffers, previous, origin
 
 
@@ -399,9 +406,11 @@ class CompressedEntries(FakeQuantizing):
             for name, written in (("buffer_kv", kv), ("buffer_gate", gate)):
                 written_as(name, held[name].value.dtype, written.dtype)
             prior = (held["overlap_kv"].value, held["overlap_gate"].value) if self.overlap else None
+            # A staged call's open window after each token it feeds (`kv_cache.staged`, row 17289), from the
+            # one scan that pools its windows.
             pooled, emitted, origins, buffered, prior, origin = append_windows(
                 kv, gate, slots, places, (held["buffer_kv"].value, held["buffer_gate"].value), prior,
-                held["buffer_origin"].value, self.rate, self.width)
+                held["buffer_origin"].value, self.rate, self.width, stepped=is_staged())
             kept(held["buffer_kv"], buffered[0], "buffer_kv")
             kept(held["buffer_gate"], buffered[1], "buffer_gate")
             kept(held["buffer_origin"], origin, "buffer_origin")
@@ -411,7 +420,8 @@ class CompressedEntries(FakeQuantizing):
             latents = self._normed(pooled, x.dtype)
         stored = self._stored(latents, origins)
         written_as("compressed", held["compressed"].value.dtype, stored.dtype)
-        kept(held["compressed"], write_cache(held["compressed"].value, stored, emitted), "compressed")
+        kept(held["compressed"], write_cache(held["compressed"].value, stored, emitted), "compressed",
+             positioned=True)
         return held["compressed"].value, latents, emitted, origins
 
 
@@ -772,7 +782,7 @@ class DeepseekV4Attention(FakeQuantizing):
                                                              rope_scaling=self.rope_scaling,
                                                              dtype=at_least_fp32(latents.dtype)))
             written_as(CSA2_INDEX_KEYS, held.value.dtype, fresh.dtype)
-            kept(held, write_cache(held.value, fresh, windows), CSA2_INDEX_KEYS)
+            kept(held, write_cache(held.value, fresh, windows), CSA2_INDEX_KEYS, positioned=True)
             keys = held.value
         seen = (entries_visible(positions, entries.shape[1], rate) if by_document is None
                 else by_document.visible(rate))

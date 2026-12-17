@@ -68,7 +68,7 @@ from dew.nn.kernels import recurrence, recurrence_algebra
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, compute_dtype
+from dew.nn.kv_cache import Opened, compute_dtype, is_staged
 from dew.nn.linear import (
     DepthwiseConv1d,
     Heads,
@@ -412,21 +412,25 @@ class Mamba2(nn.Module):
                                    for width, factor in zip(widths, self.section_multipliers, strict=True)])
         return projected * factors
 
-    def _fused_token(self, taps, bias, dt, valid, starts, dtype):
-        """A decode token's conv, step and skip in one launch (`linear.fused_token` under `FUSED`): its
-        x, B and C convolved, with their bias where the module has one (`use_conv_bias`), the step through
-        softplus with its bias and limit, the decay `exp(A dt)`; the gated norm over its groups after
-        (`_gated`). Its output in `dtype`, the layer's compute dtype, as the scan's (`_ssd`); its history and
-        state in their cache's, as `held_scan` keeps them."""
+    def _fused_token(self, taps, bias, dtype):
+        """A decode token's conv, step and skip in one launch (`linear.fused_token` under `FUSED`),
+        `held_scan`'s `token` over a token's own step (its `sides`): its x, B and C convolved, with their
+        bias where the module has one (`use_conv_bias`), the step through softplus with its bias and limit,
+        the decay `exp(A dt)`; the gated norm over its groups after (`_gated`). Its output in `dtype`, the
+        layer's compute dtype, as the scan's (`_ssd`); its history and state in their cache's, as
+        `held_scan` keeps them."""
         assert FUSED.conv is not None, "the fused step convolves its token"
         conv = dataclasses.replace(FUSED.conv, bias=self.use_conv_bias)
         hooks = dataclasses.replace(FUSED, conv=conv,
                                     gates=recurrence.Gates(write='step', limit=self.time_step_limit))
-        return fused_token(hooks, taps, heads=(self.n_groups, self.n_groups, self.num_heads),
-                           widths=(self.state_size, self.state_size, self.head_dim),
-                           per_row={'gate': dt[:, 0]},
-                           per_head={'log_a': self.A_log, 'bias': self.dt_bias, 'skip': self.D},
-                           weight=None, valid=valid, dtype=dtype, starts=starts, conv_bias=bias)
+
+        def built(dt, valid, starts):
+            return fused_token(hooks, taps, heads=(self.n_groups, self.n_groups, self.num_heads),
+                               widths=(self.state_size, self.state_size, self.head_dim),
+                               per_row={'gate': dt[:, 0]},
+                               per_head={'log_a': self.A_log, 'bias': self.dt_bias, 'skip': self.D},
+                               weight=None, valid=valid, dtype=dtype, starts=starts, conv_bias=bias)
+        return built
 
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
@@ -472,11 +476,14 @@ class Mamba2(nn.Module):
             return self.out_proj(self._gated(out, gate).astype(gate.dtype))
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
-        # An initialization runs the general path, where the layer makes its parameters.
-        if decode and length == 1 and tokens.forks is None and not self.is_initializing() and decode_kernel(
+        # A decode call's one token, and a staged call's each token (`kv_cache.staged`, `held_scan`), runs as
+        # a decode token, through the token kernel a decode token takes; an initialization runs the general
+        # path, where the layer makes its parameters.
+        tokenwise = decode and tokens.forks is None and (length == 1 or is_staged())
+        if tokenwise and not self.is_initializing() and decode_kernel(
                 jax.ShapeDtypeStruct((batch, *state), wide), groups=self.n_groups, fuses=True,
                 normed=False) == 'fused':
-            token = self._fused_token(taps, bias, dt, valid, tokens.starts, compute)
+            token = self._fused_token(taps, bias, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training
         # step of more than a token, which the chunked scan's output launch takes, no forks, no decode or

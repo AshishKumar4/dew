@@ -1420,11 +1420,11 @@ class CausalSelfAttention(nn.Module):
             placed = jnp.broadcast_to(rotary[..., None] if rotary.ndim == 2 and axes else rotary,
                                       (B, S, *axes))
             # Each row's tokens at its own slots (`write_cache`, a scatter the rows batch, which a split of
-            # the rows splits with no gather).
+            # the rows splits with no gather), keyed by their places (`kept`'s `positioned`).
             keys = write_cache(held[INDEX_KEYS].value, raw, append.positions)
             key_places = write_cache(held[INDEX_PLACES].value, placed, append.positions)
-            kept(held[INDEX_KEYS], keys, INDEX_KEYS)
-            kept(held[INDEX_PLACES], key_places, INDEX_PLACES)
+            kept(held[INDEX_KEYS], keys, INDEX_KEYS, positioned=True)
+            kept(held[INDEX_PLACES], key_places, INDEX_PLACES, positioned=True)
         # Every complete block consumes a disjoint set of slots, and QSA always
         # keeps the tail. A decode query sees the cache's extent, not its own.
         assert self.qsa is not None
@@ -1483,7 +1483,7 @@ class CausalSelfAttention(nn.Module):
         """The call's keys' documents' first slots `[B, S]` (`call_starts`), kept at their slots."""
         starts = call_starts(append.store.read_slots(DOCUMENTS), append.positions, held[INDEX_STARTS].value)
         written = write_cache(held[INDEX_STARTS].value, starts, append.positions)
-        kept(held[INDEX_STARTS], written, INDEX_STARTS)
+        kept(held[INDEX_STARTS], written, INDEX_STARTS, positioned=True)
         return starts
 
     def _windows_closed(self, held, keys, slots, starts, turn) -> tuple[jax.Array, jax.Array]:
@@ -1492,8 +1492,11 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         windows, firsts = cached_windows(self.qsa, held[INDEX_WINDOWS].value, held[INDEX_FIRSTS].value, keys,
                                          slots, starts, turn, self.indexer)
-        kept(held[INDEX_WINDOWS], windows, INDEX_WINDOWS)
-        kept(held[INDEX_FIRSTS], firsts, INDEX_FIRSTS)
+        # Keyed by their first slots: a window a rejected token closed is read by no step before a token at
+        # its last slot closes it again (`decode_slots` reads the windows it sees whole), so the staged
+        # commit's cursor sets them back (`kept`).
+        kept(held[INDEX_WINDOWS], windows, INDEX_WINDOWS, positioned=True)
+        kept(held[INDEX_FIRSTS], firsts, INDEX_FIRSTS, positioned=True)
         return windows, firsts
 
     def _gathered(self, masking: _Masking, query, windows, firsts, start, append) -> _Masking:

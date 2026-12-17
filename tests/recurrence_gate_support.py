@@ -12,7 +12,7 @@ import jax
 import kernel_compile
 
 from dew.nn import programs
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import assembled, kernel_names
 
 
 def probed_case(case, target: str, owners: Set[str]):
@@ -40,7 +40,7 @@ def probed_case(case, target: str, owners: Set[str]):
             if programs.opaque(eqn):
                 meshes = eqn.params.get("meshes") if eqn.primitive is mpmd.mpmd_map_p else None
                 name = meshes[0].kernel_name if meshes else eqn.params.get("name")
-                if isinstance(name, str) and assembled.kernel_of(name)[0] in owners:
+                if isinstance(name, str) and kernel_names.kernel_of(name)[0] in owners:
                     matched.append((eqn, name))
                 continue
             for inner in programs.bodies(eqn):
@@ -94,7 +94,7 @@ def compiled_rung(cases, target: str, build: str, owners=None) -> Iterator[list[
 def refused_kernels(record: dict, launches) -> set[str]:
     """Match a planned launch and any suffixed copies the compiler emitted."""
     return {kernel["kernel"] for kernel in record.get("kernels", ()) for name in launches
-            if kernel["kernel"] == name or kernel["kernel"].startswith(f"{name}__")}
+            if kernel_compile.of_launch(kernel["kernel"], name)}
 
 
 def rejected(record, apart=()) -> set[str]:
