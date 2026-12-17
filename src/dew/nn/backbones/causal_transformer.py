@@ -398,6 +398,10 @@ class CausalTransformer(LinearProducts):
     """The residual streams of the prediction depths. None gives the depths
     plain residuals and normalized trunk inputs. Setting it opts the depth into
     streams, separately from the trunk's `hyper_connections`."""
+    mtp_final_norm: bool = True
+    """Whether each prediction depth norms its output before the shared head
+    (`MTPBlock.normed`), apart from the trunk's `final_norm`: Qwen4-Exp's
+    depth, as its trunk, holds none."""
     altup: AltUp | None = None             # Gemma 3n's residual copies (`dew.nn.gemma3n`); None disables
     laurel_rank: int | None = None         # Gemma 3n's learned augmented residual; None disables
     hyper_connections: HyperConnections | None = None  # mHC's stack of residual streams; None disables

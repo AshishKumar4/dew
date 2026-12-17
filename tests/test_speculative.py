@@ -247,3 +247,17 @@ def pair_law(model):
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
         second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
+
+
+def test_a_prediction_depths_final_norm_is_its_own_whatever_the_trunks():
+    """A prediction depth norms its output before the shared head as its own setting says (`mtp_final_norm`),
+    whatever the trunk's `final_norm`: a trunk with none keeps its depth's norm, and a depth stated normless
+    (Qwen4-Exp's) holds none (row 17290's review: the depth's norm followed the trunk's, a run's learned depth
+    norm dropped on its resume)."""
+    ids = jnp.zeros((1, 4), jnp.int32)
+
+    def normed(**fields) -> bool:
+        params = jax.eval_shape(predictor("attention", **fields).init, jax.random.key(0), ids)["params"]
+        return "final_norm" in params["mtp_0"]
+
+    assert normed(final_norm=False) and not normed(mtp_final_norm=False)

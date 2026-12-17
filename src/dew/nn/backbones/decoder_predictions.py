@@ -57,7 +57,7 @@ def depths(decoder: CausalTransformer, types: Sequence[str], kinds: dict[str, Re
             mixer=mtp_mixer, feedforward=mtp_feedforward,
             emb_features=decoder.emb_features,
             hyper_connections=decoder.mtp_hyper_connections,
-            normed=decoder.final_norm,
+            normed=decoder.mtp_final_norm,
             norm_eps=decoder.norm_eps,
             scale_offset=decoder.scale_offset,
             scale_after_cast=decoder.scale_after_cast,
