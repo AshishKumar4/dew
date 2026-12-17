@@ -14,7 +14,7 @@ from jax.sharding import PartitionSpec as P
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, logical_spec, mesh_axes
 
 from .attention_masks import KeyBits, repeat_kv_heads, structural_mask
-from .sharding import HEADS, KV_HEADS, SCORES, manual_map
+from .sharding import HEADS, KV_HEADS, SCORES, explicit_spec, manual_map
 
 
 def pad_rows(x, rows: int):
@@ -54,6 +54,15 @@ def unstripe(x, shards: int, axis: int = 1):
     first = jax.lax.index_in_dim(pairs, 0, axis=axis + 1, keepdims=False)
     second = jnp.flip(jax.lax.index_in_dim(pairs, 1, axis=axis + 1, keepdims=False), axis=axis)
     return jnp.concatenate([first, second], axis=axis).reshape(x.shape)
+
+
+def _spec_of(x: jax.Array, axes) -> P:
+    """Where a sequence exchange maps `x` (`[B, S, heads, width]`, its dimensions `axes`) and puts its
+    output: as its type places it where an Explicit axis splits it (`sharding.explicit_spec`: the caller's
+    placement, every axis it names kept, one of size one too, so the output's type is the queries'), else as
+    the logical rules in context give it (`logical_spec`)."""
+    placed = explicit_spec(x)
+    return logical_spec(axes, x.shape) if placed is None else placed.spec
 
 
 def sequence_parallel_attention(kernel, query, key, value, shards: int, *, causal,
@@ -258,7 +267,7 @@ def _splits(query, dimension: int) -> int:
     """How many ways the mesh's axes split the query's `dimension` (its rows' 0, its heads' 2)."""
     mesh = jax.sharding.get_abstract_mesh()
     return math.prod(mesh.shape[axis]
-                     for axis in mesh_axes(_entry(logical_spec(HEADS, query.shape), dimension)))
+                     for axis in mesh_axes(_entry(_spec_of(query, HEADS), dimension)))
 
 
 def shard_heads(query) -> int:
@@ -311,7 +320,7 @@ def on_attention_shards(local, query, key, value, *, coordinates: bool = False, 
     the rows and heads alone.
     """
     given = {name: pair for name, pair in extras.items() if pair[0] is not None}
-    queries, keys = logical_spec(HEADS, query.shape), logical_spec(KV_HEADS, key.shape)
+    queries, keys = _spec_of(query, HEADS), _spec_of(key, KV_HEADS)
     query_axes, key_axes = mesh_axes(_entry(queries, 2)), mesh_axes(_entry(keys, 2))
     row_axes = mesh_axes(_entry(queries, 0))
     if key_axes and query_axes[: len(key_axes)] != key_axes:
@@ -395,7 +404,7 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
 
     mesh = jax.sharding.get_abstract_mesh()
     heads = query.shape[2]
-    queries = logical_spec(HEADS, query.shape)
+    queries = _spec_of(query, HEADS)
     tensor = mesh_axes(_entry(queries, 2))
     split = shards * math.prod(mesh.shape[axis] for axis in tensor)
     if heads % split or query.shape[1] % shards or key.shape[1] % shards:
@@ -406,7 +415,7 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
             "not divide. `gathered_keys_attention` takes any head count and key "
             "length; `sequence_parallel_attention` picks it for such a call.")
     key, value = split_with_queries(key, value, split)
-    keys = logical_spec(KV_HEADS, key.shape)
+    keys = _spec_of(key, KV_HEADS)
 
     # After the all-to-all a shard holds its tensor shard's heads split again
     # over the sequence axis; a mask, a bias or sinks with a head dimension
@@ -512,7 +521,7 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
     # A key length the shards do not divide takes no sequence axis, and
     # arrives whole instead of gathered; so do no keys, whose all-gather
     # does not lower.
-    queries, keys = logical_spec(HEADS, query.shape), logical_spec(KV_HEADS, key.shape)
+    queries, keys = _spec_of(query, HEADS), _spec_of(key, KV_HEADS)
     if not kv_len:
         keys = P(_entry(keys, 0), None, *keys[2:])
     gathered = SEQUENCE_AXIS in mesh_axes(_entry(keys, 1))
