@@ -57,3 +57,31 @@ def test_a_step_compiled_ahead_over_a_resume_opens_its_shares_stream_once(tmp_pa
 
 
 
+
+
+def test_a_ramped_run_resumed_under_a_ramp_no_step_of_which_ends_at_its_position_restarts_or_is_refused(
+        tmp_path):
+    """A run whose batch ramps from 2 records a step, checkpointed at its first step's 2 records, resumed
+    under a ramp from 4, no step of which ends there: a relaxed resume starts its data again and trains on to
+    its steps, an exact one refuses the position as another plan's (`PlanChanged`, row 17437: the ramp's
+    refusal was no plan's, which ended the relaxed resume too)."""
+    import pytest
+
+    from dew.data.compile import compile
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+
+    def fit(ramp: Ramp, steps: int, data_resume: str):
+        loader = ramped(compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(BATCH)), ramp)
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
+                          advanced=TrainerAdvanced(data_resume=data_resume))
+        return trainer.fit(loader, steps=steps, log_every=1, checkpoint_every=1)
+
+    fit(Ramp(start=2, increment=6, samples=2), 1, "relaxed")
+    other = Ramp(start=4, increment=4, samples=8)
+    with pytest.raises(PlanChanged):
+        fit(other, 3, "exact")
+    assert int(fit(other, 3, "relaxed").step) == 3

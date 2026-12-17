@@ -230,14 +230,19 @@ class RampedStream(Forwarding, Cursored):
 
     def set_state(self, state: bytes) -> None:
         # Every check before its read restores, which is taken last (`_restored`): a position refused leaves
-        # the ramp reading as it stood, its buffer and count its own.
+        # the ramp reading as it stood, its buffer and count its own. Each refusal is the plan's that a
+        # position another read saved differs from (`PlanChanged`), which a relaxed resume starts the data
+        # again past (`restarted`, from the run's progress) and an exact one refuses (row 17437: a plain
+        # error ended a relaxed resume a source or ramp changed under).
         place = _position.ramped(state) if self._elastic else _position.read(state)
         if place is None:
-            raise ValueError("this batch ramp reads an elastic read, and the saved position is no ramp's "
-                             "over one; resume it with the chain and ramp that saved it")
+            raise _position.PlanChanged(("lowering",), "this batch ramp reads an elastic read, and the saved "
+                                        "position is no ramp's over one; resume it with the chain and ramp "
+                                        "that saved it")
         stage = self._stage(place.records)
         if (place.records - stage.records) % stage.batch:
-            raise ValueError(
+            raise _position.PlanChanged(
+                ("ramp",),
                 f"the saved data position is {place.records} records in, and this "
                 f"ramp reads {stage.batch} records a step from record "
                 f"{stage.records} on, so no step of it ends there: the checkpoint "
@@ -245,8 +250,9 @@ class RampedStream(Forwarding, Cursored):
             )
         if isinstance(place, _position.Ramped):
             if place.skip % self._partition.count:
-                raise ValueError(f"the saved ramp's next read skips {place.skip} records, which "
-                                 f"{self._partition.count} readers cannot share evenly")
+                raise _position.PlanChanged(("topology",), f"the saved ramp's next read skips {place.skip} "
+                                            f"records, which {self._partition.count} readers cannot share "
+                                            "evenly")
             self._restored(place.origin, place.source)
             skip, origin = place.skip, place.origin
         elif self._phases is not None:
@@ -255,8 +261,9 @@ class RampedStream(Forwarding, Cursored):
             # records before the count skipped.
             skip, origin = self._phases.skipped(state), self._origin
             if skip % self._partition.count:
-                raise ValueError(f"the saved ramp's position is {skip} records into a batch of its phase, "
-                                 f"which {self._partition.count} readers cannot share evenly")
+                raise _position.PlanChanged(("topology",), f"the saved ramp's position is {skip} records "
+                                            f"into a batch of its phase, which {self._partition.count} "
+                                            "readers cannot share evenly")
             self._phases.resumed(state)
         else:
             self._restored(place.origin, _position.encode(dataclasses.replace(
