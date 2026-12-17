@@ -2808,21 +2808,28 @@ def validate.kernel.vec_of
     | validate.kernel.NodeType.Chunk =>
       ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
+/-- [rime_algebra::validate::kernel::names_str]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1291:0-1293:1 -/
+def validate.kernel.names_str
+  (dag : validate.kernel.CheckedDag) (s : Std.U32) : Result Bool := do
+  let i ← lift (UScalar.cast .Usize s)
+  let i1 := alloc.vec.Vec.len dag.str_indptr
+  let i2 ← i1 - 1#usize
+  ok (i < i2)
+
 /-- [rime_algebra::validate::kernel::str_atom]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1291:0-1297:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1296:0-1302:1 -/
 def validate.kernel.str_atom
   (dag : validate.kernel.CheckedDag) (s : Std.U32) :
   Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
   := do
-  let i ← lift (UScalar.cast .Usize s)
-  let i1 := alloc.vec.Vec.len dag.str_indptr
-  let i2 ← i1 - 1#usize
-  if i < i2
+  let b ← validate.kernel.names_str dag s
+  if b
   then ok (core.result.Result.Ok validate.kernel.NodeType.Str)
   else ok (core.result.Result.Err validate.kernel.Fault.Str)
 
 /-- [rime_algebra::validate::kernel::term_node]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1300:0-1489:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1305:0-1494:1 -/
 def validate.kernel.term_node
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract)
   (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
@@ -3820,7 +3827,7 @@ def validate.kernel.term_node
     ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop_body]
 def validate.kernel.roots_match_loop0.body
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3841,7 +3848,7 @@ def validate.kernel.roots_match_loop0.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop]
 def validate.kernel.roots_match_loop0
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3853,7 +3860,7 @@ def validate.kernel.roots_match_loop0
     i
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop_body]
 def validate.kernel.roots_match_loop1.body
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3874,7 +3881,7 @@ def validate.kernel.roots_match_loop1.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop]
 def validate.kernel.roots_match_loop1
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3886,7 +3893,7 @@ def validate.kernel.roots_match_loop1
     i
 
 /-- [rime_algebra::validate::kernel::roots_match]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1493:0-1503:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1498:0-1508:1 -/
 def validate.kernel.roots_match
   (c : validate.kernel.TermContract) (got : Slice validate.kernel.Aval) :
   Result Bool
@@ -3909,7 +3916,7 @@ def validate.kernel.roots_match
         ok (i2 = n)
 
 /-- [rime_algebra::validate::kernel::root_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1507:0-1516:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1512:0-1521:1 -/
 def validate.kernel.root_ok
   (c : validate.kernel.TermContract) (root : validate.kernel.NodeType) :
   Result Bool
@@ -3953,7 +3960,7 @@ def validate.kernel.root_ok
   | validate.kernel.NodeType.Chunk => ok false
 
 /-- [rime_algebra::validate::kernel::type_nodes]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1525:4-1534:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1530:4-1539:5 -/
 @[rust_loop_body]
 def validate.kernel.type_nodes_loop.body
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4004,7 +4011,7 @@ def validate.kernel.type_nodes_loop.body
   else ok (done (types, fault, i1))
 
 /-- [rime_algebra::validate::kernel::type_nodes]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1525:4-1534:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1530:4-1539:5 -/
 @[rust_loop]
 def validate.kernel.type_nodes_loop
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4022,7 +4029,7 @@ def validate.kernel.type_nodes_loop
     (types, fault, i1)
 
 /-- [rime_algebra::validate::kernel::type_nodes]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1519:0-1548:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1524:0-1553:1 -/
 def validate.kernel.type_nodes
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
   Result (core.result.Result (alloc.vec.Vec validate.kernel.NodeType)
@@ -4055,7 +4062,7 @@ def validate.kernel.type_nodes
       validate.kernel.Rejected) residual
 
 /-- [rime_algebra::validate::kernel::own_sides]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1551:0-1563:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1556:0-1568:1 -/
 def validate.kernel.own_sides
   (dag : validate.kernel.CheckedDag) (op : validate.kernel.CheckedOp)
   (ch : Slice Std.Usize) :
@@ -4299,7 +4306,7 @@ def validate.kernel.own_sides
   ok { first := (side = 0#i64), second := (side = 1#i64) }
 
 /-- [rime_algebra::validate::kernel::joined]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1566:0-1571:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1571:0-1576:1 -/
 def validate.kernel.joined
   (a : validate.kernel.Sides) (b : validate.kernel.Sides) :
   Result validate.kernel.Sides
@@ -4312,7 +4319,7 @@ def validate.kernel.joined
   else ok { b1 with first := b2 }
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1582:8-1585:9 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1587:8-1590:9 -/
 @[rust_loop_body]
 def validate.kernel.node_sides_loop0_loop0.body
   (reads : alloc.vec.Vec validate.kernel.Sides) (ch : Slice Std.Usize)
@@ -4333,7 +4340,7 @@ def validate.kernel.node_sides_loop0_loop0.body
   else ok (done r)
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1582:8-1585:9 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1587:8-1590:9 -/
 @[rust_loop]
 def validate.kernel.node_sides_loop0_loop0
   (reads : alloc.vec.Vec validate.kernel.Sides) (ch : Slice Std.Usize)
@@ -4346,7 +4353,7 @@ def validate.kernel.node_sides_loop0_loop0
     (r, k)
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1578:4-1588:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1583:4-1593:5 -/
 @[rust_loop_body]
 def validate.kernel.node_sides_loop0.body
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4388,7 +4395,7 @@ def validate.kernel.node_sides_loop0.body
   else ok (done reads)
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1578:4-1588:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1583:4-1593:5 -/
 @[rust_loop]
 def validate.kernel.node_sides_loop0
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4403,7 +4410,7 @@ def validate.kernel.node_sides_loop0
     (reads, i1)
 
 /-- [rime_algebra::validate::kernel::node_sides]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1574:0-1590:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1579:0-1595:1 -/
 def validate.kernel.node_sides
   (dag : validate.kernel.CheckedDag) :
   Result (alloc.vec.Vec validate.kernel.Sides)
@@ -4414,7 +4421,7 @@ def validate.kernel.node_sides
     validate.kernel.Sides) 0#usize
 
 /-- [rime_algebra::validate::kernel::within]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1593:0-1595:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1598:0-1600:1 -/
 def validate.kernel.within
   (got : validate.kernel.Sides) (allowed : validate.kernel.Sides) :
   Result Bool
@@ -4431,7 +4438,7 @@ def validate.kernel.within
        else ok true
 
 /-- [rime_algebra::validate::kernel::within_each]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1603:4-1605:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1608:4-1610:5 -/
 @[rust_loop_body]
 def validate.kernel.within_each_loop.body
   (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
@@ -4452,7 +4459,7 @@ def validate.kernel.within_each_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::kernel::within_each]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1603:4-1605:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1608:4-1610:5 -/
 @[rust_loop]
 def validate.kernel.within_each_loop
   (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
@@ -4464,7 +4471,7 @@ def validate.kernel.within_each_loop
     j
 
 /-- [rime_algebra::validate::kernel::within_each]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1598:0-1607:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1603:0-1612:1 -/
 def validate.kernel.within_each
   (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
   (allowed : Slice validate.kernel.Sides) :
@@ -4480,7 +4487,7 @@ def validate.kernel.within_each
     ok (j = i2)
 
 /-- [rime_algebra::validate::kernel::phases_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1611:0-1627:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1616:0-1632:1 -/
 def validate.kernel.phases_ok
   (dag : validate.kernel.CheckedDag) (allowed : Slice validate.kernel.Sides) :
   Result Bool
@@ -5220,7 +5227,7 @@ def validate.kernel.phases_ok
     else ok false
 
 /-- [rime_algebra::validate::kernel::type_term_dag]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1632:0-1647:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1637:0-1652:1
     Visibility: public -/
 def validate.kernel.type_term_dag
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
@@ -5247,7 +5254,7 @@ def validate.kernel.type_term_dag
       validate.kernel.Rejected) residual
 
 /-- [rime_algebra::validate::kernel::wanted]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1659:0-1668:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1664:0-1673:1 -/
 def validate.kernel.wanted
   (want : validate.kernel.Want) (t : validate.kernel.NodeType) :
   Result Bool
@@ -5320,7 +5327,7 @@ def validate.kernel.wanted
     | validate.kernel.NodeType.Chunk => ok true
 
 /-- [rime_algebra::validate::kernel::sorts]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1676:4-1678:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1681:4-1683:5 -/
 @[rust_loop_body]
 def validate.kernel.sorts_loop.body
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -5341,7 +5348,7 @@ def validate.kernel.sorts_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::sorts]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1676:4-1678:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1681:4-1683:5 -/
 @[rust_loop]
 def validate.kernel.sorts_loop
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -5353,7 +5360,7 @@ def validate.kernel.sorts_loop
     i
 
 /-- [rime_algebra::validate::kernel::sorts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1671:0-1684:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1676:0-1689:1 -/
 def validate.kernel.sorts
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
   (wants : Slice validate.kernel.Want) :
@@ -5371,43 +5378,43 @@ def validate.kernel.sorts
     else ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::NONE]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1686:0-1686:27 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1691:0-1691:27 -/
 @[global_simps, irreducible]
 def validate.kernel.NONE : Array validate.kernel.Want 0#usize :=
   Std.Array.empty validate.kernel.Want
 
 /-- [rime_algebra::validate::kernel::INT]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1687:0-1687:35 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1692:35 -/
 @[global_simps, irreducible]
 def validate.kernel.INT : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Int ]
 
 /-- [rime_algebra::validate::kernel::FLOAT]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1688:0-1688:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1693:0-1693:39 -/
 @[global_simps, irreducible]
 def validate.kernel.FLOAT : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Float ]
 
 /-- [rime_algebra::validate::kernel::STR]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1689:0-1689:35 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1694:0-1694:35 -/
 @[global_simps, irreducible]
 def validate.kernel.STR : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Str ]
 
 /-- [rime_algebra::validate::kernel::TOKEN]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1690:0-1690:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1695:0-1695:39 -/
 @[global_simps, irreducible]
 def validate.kernel.TOKEN : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Token ]
 
 /-- [rime_algebra::validate::kernel::TOKEN2]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1691:0-1691:53 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1696:0-1696:53 -/
 @[global_simps, irreducible]
 def validate.kernel.TOKEN2 : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Token, validate.kernel.Want.Token ]
 
 /-- [rime_algebra::validate::kernel::DECAYED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1692:89 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1697:0-1697:89 -/
 @[global_simps, irreducible]
 def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
   Array.make 5#usize [
@@ -5417,7 +5424,7 @@ def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CORRECTED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1693:0-1700:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1698:0-1705:2 -/
 @[global_simps, irreducible]
 def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
   Array.make 6#usize [
@@ -5427,7 +5434,7 @@ def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::ERASED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1701:0-1709:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1706:0-1714:2 -/
 @[global_simps, irreducible]
 def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
   Array.make 7#usize [
@@ -5438,7 +5445,7 @@ def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::COUPLED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1710:0-1718:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1715:0-1723:2 -/
 @[global_simps, irreducible]
 def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
   Array.make 7#usize [
@@ -5449,19 +5456,19 @@ def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CHUNK]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1719:0-1719:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1724:0-1724:39 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::CHUNK2]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1720:0-1720:53 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1725:0-1725:53 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK2 : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Chunk, validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::CHUNK3]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1721:0-1721:66 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1726:0-1726:66 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
   Array.make 3#usize [
@@ -5470,7 +5477,7 @@ def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CHUNK4]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1722:0-1722:79 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1727:0-1727:79 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
   Array.make 4#usize [
@@ -5479,13 +5486,13 @@ def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::NAMED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1723:0-1723:50 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1728:0-1728:50 -/
 @[global_simps, irreducible]
 def validate.kernel.NAMED : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Str, validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::GRAM]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1724:0-1724:75 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1729:0-1729:75 -/
 @[global_simps, irreducible]
 def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
   Array.make 4#usize [
@@ -5494,7 +5501,7 @@ def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::sort_node]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1736:0-1875:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1741:0-1880:1 -/
 def validate.kernel.sort_node
   (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language)
   (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
@@ -6391,7 +6398,7 @@ def validate.kernel.sort_node
           validate.kernel.Fault) residual
 
 /-- [rime_algebra::validate::kernel::root_sorted]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1878:0-1883:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1883:0-1888:1 -/
 def validate.kernel.root_sorted
   (lang : validate.kernel.Language) (root : validate.kernel.NodeType) :
   Result Bool
@@ -6425,7 +6432,7 @@ def validate.kernel.root_sorted
     | validate.kernel.NodeType.Chunk => ok true
 
 /-- [rime_algebra::validate::kernel::sort_dag]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1893:4-1902:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1898:4-1907:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.sort_dag_loop.body
@@ -6477,7 +6484,7 @@ def validate.kernel.sort_dag_loop.body
   else ok (done (types, fault, i1))
 
 /-- [rime_algebra::validate::kernel::sort_dag]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1893:4-1902:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1898:4-1907:5
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.sort_dag_loop
@@ -6496,7 +6503,7 @@ def validate.kernel.sort_dag_loop
     (types, fault, i1)
 
 /-- [rime_algebra::validate::kernel::sort_dag]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1887:0-1916:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1892:0-1921:1
     Visibility: public -/
 def validate.kernel.sort_dag
   (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language) :
@@ -9503,10 +9510,8 @@ def validate.replay.same_op
     | validate.kernel.CheckedOp.IntLit _ => validate.replay.same_ops got want
     | validate.kernel.CheckedOp.FloatLit _ => validate.replay.same_ops got want
     | validate.kernel.CheckedOp.StrLit b =>
-      let i ← lift (UScalar.cast .Usize a)
-      let i1 ← i + 1#usize
-      let i2 := alloc.vec.Vec.len dag.str_indptr
-      if i1 < i2
+      let b1 ← validate.kernel.names_str dag a
+      if b1
       then
         let s := alloc.vec.Vec.deref dag.str_bytes
         let s1 := alloc.vec.Vec.deref dag.str_indptr

@@ -477,21 +477,26 @@ theorem term_ty (o : Option (alloc.vec.Vec Std.Usize)) (d : Std.U32) :
       ty = (o.map vdims).map fun dims => .term (dims, d.val) := by
   cases o <;> rfl
 
-theorem str_atom_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.length) :
-    str_atom dag s ⦃ r =>
-      r = if s.val < dag.str_indptr.length - 1 then .Ok .Str else .Err .Str ⦄ := by
-  unfold str_atom
+theorem names_str_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.length) :
+    names_str dag s ⦃ b => b = decide (s.val < dag.str_indptr.length - 1) ⦄ := by
+  unfold names_str
   simp only [lift, bind_ok]
   have h1 : 1 ≤ (alloc.vec.Vec.len dag.str_indptr).val := by
     rw [alloc.vec.Vec.len_val]; omega
   step as ⟨i2, hi2⟩
   rw [alloc.vec.Vec.len_val] at hi2
+  simp only [decide_eq_decide]
+  rw [UScalar.lt_equiv, u32_usize, hi2]
+
+theorem str_atom_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.length) :
+    str_atom dag s ⦃ r =>
+      r = if s.val < dag.str_indptr.length - 1 then .Ok .Str else .Err .Str ⦄ := by
+  unfold str_atom
+  step with names_str_spec dag s h as ⟨b, hb⟩
   by_cases hl : s.val < dag.str_indptr.length - 1
-  · rw [if_pos' ((UScalar.lt_equiv _ _).mpr (by rw [u32_usize, hi2]; exact hl)), if_pos' hl]
+  · rw [if_pos' (by rw [hb]; exact decide_eq_true hl), if_pos' hl]
     simp only [WP.spec_ok]
-  · rw [if_neg' (fun e => hl (by
-        have := (UScalar.lt_equiv _ _).mp e; rwa [u32_usize, hi2] at this)),
-      if_neg' hl]
+  · rw [if_neg' (by rw [hb]; exact fun e => hl (of_decide_eq_true e)), if_neg' hl]
     simp only [WP.spec_ok]
 
 theorem convert_target_eq (p : ParamContract) :

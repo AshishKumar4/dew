@@ -4,8 +4,8 @@
 //! is computed here from earlier steps, and the seeds are what the verdict holds under.
 
 use super::kernel::{
-    CheckedDag, CheckedOp, binary_code, check_layout, compare_code, reduce_code, shaped_code,
-    spans_ok, unary_code,
+    CheckedDag, CheckedOp, binary_code, check_layout, compare_code, names_str, reduce_code,
+    shaped_code, spans_ok, unary_code,
 };
 
 /// How closely two terms agree: bit for bit (`Exact`); as exact real values, their rounding
@@ -461,7 +461,7 @@ fn same_bytes(x: &[u8], y: &[u8]) -> bool {
 fn same_op(dag: &CheckedDag, table: &RuleTable, got: CheckedOp, want: CheckedOp) -> bool {
     match (got, want) {
         (CheckedOp::StrLit(a), CheckedOp::StrLit(b)) => {
-            (a as usize) + 1 < dag.str_indptr.len()
+            names_str(dag, a)
                 && same_bytes(
                     str_at(&dag.str_bytes, &dag.str_indptr, a),
                     str_at(&table.str_bytes, &table.str_indptr, b),

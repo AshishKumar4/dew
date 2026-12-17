@@ -327,7 +327,7 @@ structure validate.kernel.Rejected where
   fault : validate.kernel.Fault
 
 /-- [rime_algebra::validate::kernel::Want]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1651:0-1657:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1656:0-1662:1 -/
 @[discriminant isize]
 inductive validate.kernel.Want where
 | Int : validate.kernel.Want
@@ -337,7 +337,7 @@ inductive validate.kernel.Want where
 | Chunk : validate.kernel.Want
 
 /-- [rime_algebra::validate::kernel::Language]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1728:0-1733:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1733:0-1738:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.Language where
