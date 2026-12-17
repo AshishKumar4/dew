@@ -117,6 +117,19 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     assert any(name.startswith("val/") for name in names), sorted(names)
 
 
+@pytest.mark.parametrize("tuned", [True, False], ids=["tuned", "warmed"])
+def test_a_run_whose_validation_compiles_on_the_live_path_saves_its_step_first(tmp_path, tuned):
+    """A run whose validation programs no warm compiled beside training (its kernels tuned) saves its step
+    whole and durably before its first evaluation compiles them on the live path, though no checkpoint is due
+    there: a failing compile then loses no training (row 17535: an 8 x B300 run's first evaluation ran out
+    of memory with only its unsaved steps behind it). A run its warm compiled them for saves at its cadence
+    alone."""
+    trainer = make_trainer(tmp_path, advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
+    trainer.fit(dataset(val=val_batches(3)), steps=4, eval_every=3, checkpoint_every=4)
+    saved = sorted(int(step) for step in trainer.checkpoints._open().all_steps())
+    assert saved == ([3, 4] if tuned else [4]), saved
+
+
 class RowMeanRegression(Regression):
     """`Regression` whose loss is a mean over the batch's real rows (`Objective.row_mean`), which adds across
     a batch's parts as across a step's microbatches."""

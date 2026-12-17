@@ -593,7 +593,12 @@ class FitRun:
     (`dew.training.cooldown.Pending`): one its checkpoints kept unfinished, as the pool agreed it, or
     one due at its last step, which runs after the step's final save (`Trainer._wind_down`)."""
     warmed: JSON = None
-    """The last rung whose scoring programs were prepared."""
+    """The last rung a warm of its scoring programs was asked at (`Trainer._warmed`), beside training or
+    not."""
+    compiled_at: JSON = None
+    """The last rung whose every suite's scoring programs a warm beside training (`Evaluator.warmed`) or an
+    evaluation of every suite compiled: an evaluation at another compiles its own on the live path, which
+    the loop saves the step whole before (row 17535)."""
     validation_shapes: dict[str, list[Batch]] | None = None
 
     def replaying(self, current: int, taken: Callable[[], None]) -> bool:

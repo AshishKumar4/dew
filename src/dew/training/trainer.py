@@ -1018,7 +1018,7 @@ class Trainer(Generic[Loss, Effects]):
             return
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
-        warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
+        warm = functools.partial(self._evaluator().warmed, run, plan, rung, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
         run.startup.warm.start(warm)
@@ -2014,12 +2014,19 @@ class Trainer(Generic[Loss, Effects]):
         paused = not ending and pausing
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
-        if saving and (evaluation_due or scored) and checkpoints is not None:
-            # Its save landed before the evaluation scoring it, which then loses no training if it fails.
-            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
-            checkpoints.wait()
         if not ending and (evaluation_due or scored):
             run.wait_for_evaluation(interval)
+            # An evaluation whose programs no warm or earlier evaluation compiled at this rung compiles them
+            # on the live path, beside the step's buffers and the communicators' outside XLA's pool, where no
+            # warm beside training could (`_warmed`; row 17535: an 8 x B300 run's first one ran out of memory
+            # with no checkpoint behind it): the step saved whole first, where no durable save holds it.
+            rung = self._compiler.current()
+            live = run.compiled_at != rung and interval.resumable != current
+            if (saving or live) and checkpoints is not None:
+                # Its save landed before the evaluation scoring it, which then loses no training if it fails.
+                self._saves(plan, run, interval, state, position, {}, evaluation_due=False,
+                            full=paused or live)
+                checkpoints.wait()
             read_taken(self, run)
             with run.outside_window(), run.held(), region("evaluate"):
                 ranked = plan.saved_suites(paused=paused) if scored else ()
@@ -2027,6 +2034,9 @@ class Trainer(Generic[Loss, Effects]):
                 scored, state = self._evaluator().midway(
                     run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
                     examples=self._consumed(interval))
+                if scored and names is None:
+                    # Every suite's programs compiled at this rung, which later evaluations read again.
+                    run.compiled_at = rung
                 evaluation_due = scored and evaluation_due
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)

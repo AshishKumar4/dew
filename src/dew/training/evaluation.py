@@ -32,6 +32,7 @@ from dew._coordination import (
     broadcast_from_process_zero,
     from_every_process,
 )
+from dew._records import JSON
 from dew.artifacts import Artifact, Artifacts, FixedRows
 from dew.batch import VALID_ROWS, Batch, Variables
 from dew.collective import collective_host
@@ -1416,15 +1417,18 @@ class Evaluator[L, E]:
         self._survived(gone_past, run, step, phase)
         return None
 
-    def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-               links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
-        """`warm`, whose failure (its compile's or admission's, agreed on every process as `_admitting`
+    def warmed(self, run: FitRun, plan: FitPlan, rung: JSON, state: TrainState,
+               shardings: Placement[TrainState], links: Mapping[str, Link],
+               batches: Mapping[str, list[Batch]]) -> None:
+        """`warm` at `rung`, which the run then holds its programs compiled at (`FitRun.compiled_at`), and
+        whose failure (its compile's or admission's, agreed on every process as `_admitting`
         agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
         for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
         process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
         A warm beside training runs off the loop's thread, which says nothing and runs no collective."""
         try:
             self.warm(plan, state, shardings, links, batches)
+            run.compiled_at = rung
         except Exception as failure:
             if not self.survives:
                 raise
