@@ -392,11 +392,11 @@ mod tests {
                 Err(StoreError::Torn(_))
             ));
         }
+        assert!(encode_bounded_entry(&derived, payload, 16).is_none());
         assert_eq!(
-            write_bounded_framed_file(&dir_a.join("too_big.json"), &derived, payload, 16).unwrap(),
-            false
+            encode_bounded_entry(&derived, payload, MAX_VERDICT_BYTES),
+            Some(encode_entry(&derived, payload))
         );
-        assert!(!dir_a.join("too_big.json").exists());
         assert!(matches!(
             decode_bounded_entry(&key, &encoded, encoded.len() - 1),
             Err(StoreError::Torn(_))
