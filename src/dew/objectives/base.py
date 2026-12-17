@@ -1043,15 +1043,12 @@ class Objective(ABC, Generic[Loss, Effects]):
     bases'; an attribute no class names here enters the key."""
     saved_task: ClassVar[type[SavedTask] | None] = None
     settings: ClassVar[type[DataclassInstance] | None] = None
-    """The dataclass of what a saved run records beside its objective and model
-    (`task_settings`), the one list of those fields: the objective writes an
-    instance, its `saved_task` reads it back, and a record holding any other
-    field is refused (`dew.inference.tasks.SavedRun.pinned`). None records nothing
-    more."""
+    """The dataclass of what a saved run records beside its objective and model (`task_settings`), the one
+    list of those fields: the objective writes an instance, its `saved_task` reads it back, and a record
+    holding any other field is refused (`dew.inference.tasks.SavedRun.pinned`). None records nothing more."""
     """The task class a saved run of this objective loads as, which `dew.pipeline` builds from the run.
 
-    A subclass inherits its parent's. None means a saved run of this
-    objective loads as no task."""
+    A subclass inherits its parent's. None means a saved run of this objective loads as no task."""
     passes_progress: bool = False
     """Whether its training loss passes the run's progress (`progress`) to a model that reads it
     (`dew.nn.progress.ReadsProgress`); an objective that passes none refuses such a model, which would
@@ -1067,15 +1064,11 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its training loss reads a looped program module by (`program_key`), which takes the
-        count of passes a call runs where its loss reads counts (`reads_pass_counts`); None where it reads
-        none."""
+        count of passes a call runs where its loss reads counts (`reads_pass_counts`), else None."""
         return None
 
     def counted_programs(self) -> tuple[bool, ...]:
-        """For each of its program modules (`program_key`), in order, whether the run's count of passes runs
-        it (a phase's, or a microbatch's drawn count, `dew.training.phase_passes`): the one selection the
-        run's admission of its counts, its copies at each count and their work read. Every module by
-        default; a frozen teacher runs its own passes (`DistillationObjective`)."""
+        """Whether the run's pass count runs each `program_key` module (`dew.training.phase_passes`)."""
         return (True,) * len(self.program_key())
     resumable: ClassVar[tuple[str, ...]] = ()
     """The arguments that weigh how the objective learns rather than say what it trains, which a run resumed
