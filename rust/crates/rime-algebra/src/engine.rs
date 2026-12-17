@@ -4087,7 +4087,7 @@ mod tests {
         };
 
         let mut g = ExtractGraph::new(3, 4);
-        let na_root = g.add_node(0, "TermStepped", vec![1], spec.work_to_cost(&work_a_seq, 0.0, true));
+        let na_root = g.add_node(0, "TermClamp", vec![1, 1, 1], spec.work_to_cost(&work_a_seq, 0.0, true));
         let nc_root = g.add_node(0, "TermLeaf", vec![2], spec.work_to_cost(&work_c_seq, 0.0, true));
         let na_main = g.add_node(
             1,
