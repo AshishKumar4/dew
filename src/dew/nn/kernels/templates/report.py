@@ -24,12 +24,7 @@ from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
 from dew.algebra import records
 from dew.nn.kernels import generation, targets, verdict_store
-from dew.nn.kernels.templates import (
-    assemblers,
-    compiling,
-    lowering_workers,
-    lowerings,
-)
+from dew.nn.kernels.templates import assemblers, compiling, lowering_workers, lowerings
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
     Binary,
