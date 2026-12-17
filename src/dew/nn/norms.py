@@ -536,37 +536,30 @@ class RMSNorm(nn.Module):
         owns the add and the stream's cotangent (`stream_rms_normalized`); a
         grouped norm's `Injected` branch written into each group."""
         # An injected write is formed in the stream's dtype (`Injected`).
-        stream_dtype = (x.dtype if branch is None or isinstance(branch, Injected)
-                        else jnp.result_type(x, branch))
+        injected = isinstance(branch, Injected)
+        stream_dtype = x.dtype if branch is None or injected else jnp.result_type(x, branch)
         epsilon = (float(jnp.finfo(at_least_fp32(stream_dtype)).eps) if self.epsilon is None
                    else self.epsilon)
         scale = self.weight(x.shape[-1])
         dtype = (self.dtype if self.dtype is not None
                  else scale.dtype if self.weight_dtype_reads and scale is not None else x.dtype)
-        if self.groups == 1 and not isinstance(branch, Injected):
-            return stream_rms_normalized(x, branch, scale, epsilon, dtype, self.scale_offset,
-                                         self.scale_after_cast, self.fp32_statistics,
-                                         implementation=self.implementation, axes=axes,
-                                         activation=self.activation)
-        def grouped(value):
-            return None if value is None else value.reshape(*value.shape[:-1], self.groups, -1)
+        shape = None
+        if self.groups != 1 or injected:
+            # A plain residual summed first, as it broadcasts; then the groups' own last axis, which the one
+            # norm body reduces over under the weight laid out alike, the width's logical axis naming the
+            # groups and each group's own span none. An injected write joins each group in the launch.
+            def grouped(value):
+                return None if value is None else value.reshape(*value.shape[:-1], self.groups, -1)
 
-        grouped_axes = None if axes is None else (*axes, None)
-        if isinstance(branch, Injected):
-            stream, normed = stream_rms_normalized(
-                grouped(x), branch, grouped(scale), epsilon, dtype, self.scale_offset, self.scale_after_cast,
-                self.fp32_statistics, implementation=self.implementation, axes=grouped_axes,
-                activation=self.activation)
-            return stream.reshape(x.shape), normed.reshape(x.shape)
-        # The residual summed first, as it broadcasts; then the groups' own last axis, which the one
-        # norm body reduces over under the weight laid out alike, the width's logical axis naming
-        # the groups and each group's own span none.
-        stream = x if branch is None else x + branch
-        _, normed = stream_rms_normalized(
-            grouped(stream), None, grouped(scale), epsilon, dtype, self.scale_offset,
-            self.scale_after_cast, self.fp32_statistics, implementation=self.implementation,
-            axes=grouped_axes, activation=self.activation)
-        return stream, normed.reshape(stream.shape)
+            if not injected:
+                x, branch = (x if branch is None else x + branch), None
+            shape, x, scale = x.shape, grouped(x), grouped(scale)
+            axes = None if axes is None else (*axes, None)
+        stream, normed = stream_rms_normalized(x, branch, scale, epsilon, dtype, self.scale_offset,
+                                               self.scale_after_cast, self.fp32_statistics,
+                                               implementation=self.implementation, axes=axes,
+                                               activation=self.activation)
+        return (stream, normed) if shape is None else (stream.reshape(shape), normed.reshape(shape))
 
     def collapsed(self, streams, pre, *, axes=None):
         """A hyper-connection's read of `streams` `[..., H, D]` by `pre` `[..., H]`
