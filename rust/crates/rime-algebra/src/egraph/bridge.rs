@@ -1930,31 +1930,30 @@ mod tests {
         use crate::egraph::session::{NativeSession, TypedArg};
 
         // Probe `log2_bound(x) == -1` as a non-seed join (high bit of `-1i64 as u64` is 1)
-        // and probe `TermLiteral(-1.0)` (sign bit of `-1.0f64.to_bits()` is 1).
+        // and probe `TokenLiteral(-1.0)` (sign bit of `-1.0f64.to_bits()` is 1).
         let x = Expr::var("x");
         let p = Expr::var("p");
         let r_neg_i64 = RuleSpec::rule(
             vec![
-                Fact::eq(Expr::var("t"), Expr::call("TermUnary", vec![x.clone(), Expr::str_lit("abs"), p.clone()])),
+                Fact::eq(Expr::var("t"), Expr::call("TermUnary", vec![x.clone(), Expr::str_lit("abs"), p])),
                 Fact::eq(Expr::call("log2_bound", vec![x.clone()]), Expr::int(-1)),
             ],
-            vec![Action::expr(Expr::call("positive", vec![x.clone()]))],
+            vec![Action::expr(Expr::call("positive", vec![x]))],
         );
         let r_neg_f64 = RuleSpec::rule(
             vec![
-                Fact::eq(Expr::var("u"), Expr::call("TermUnary", vec![Expr::var("y"), Expr::str_lit("neg"), p])),
-                Fact::eq(Expr::var("y"), Expr::call("TermLiteral", vec![Expr::float(-1.0)])),
+                Fact::eq(Expr::var("u"), Expr::call("TokenExp", vec![Expr::var("y")])),
+                Fact::eq(Expr::var("y"), Expr::call("TokenLiteral", vec![Expr::float(-1.0)])),
             ],
-            vec![Action::expr(Expr::call("positive", vec![Expr::var("u")]))],
+            vec![Action::expr(Expr::call("free", vec![Expr::var("u")]))],
         );
         let mut s1 = BTreeMap::new();
         s1.insert("t".into(), Sort::Term);
         s1.insert("x".into(), Sort::Term);
         s1.insert("p".into(), Sort::I64);
         let mut s2 = BTreeMap::new();
-        s2.insert("u".into(), Sort::Term);
-        s2.insert("y".into(), Sort::Term);
-        s2.insert("p".into(), Sort::I64);
+        s2.insert("u".into(), Sort::Token);
+        s2.insert("y".into(), Sort::Token);
         let rs = compile_runtime_native_ruleset("neg_keys", &[(r_neg_i64, s1), (r_neg_f64, s2)])
             .expect("compile negative-scalar join rules");
 
@@ -1970,13 +1969,10 @@ mod tests {
             .unwrap();
 
         let (lit_neg, _) = sess
-            .intern_node(CtorId::TermLiteral, &[TypedArg::Float((-1.0_f64).to_bits())])
+            .intern_node(CtorId::TokenLiteral, &[TypedArg::Float((-1.0_f64).to_bits())])
             .unwrap();
-        let (neg_lit, _) = sess
-            .intern_node(
-                CtorId::TermUnary,
-                &[TypedArg::Term(lit_neg), TypedArg::Str("neg".into()), TypedArg::Int(1)],
-            )
+        let (exp_neg, _) = sess
+            .intern_node(CtorId::TokenExp, &[TypedArg::Token(lit_neg)])
             .unwrap();
 
         let mut cursor = 0u32;
@@ -1987,8 +1983,8 @@ mod tests {
             "probe on negative i64 scalar key log2_bound(x) == -1 must match"
         );
         assert!(
-            sess.egraph.has_rel(RelId::Positive, &[neg_lit as u64]),
-            "probe on negative f64 scalar key -1.0 must match"
+            sess.egraph.has_rel(RelId::Free, &[exp_neg as u64]),
+            "probe on negative f64 scalar key TokenLiteral(-1.0) must match"
         );
     }
 
