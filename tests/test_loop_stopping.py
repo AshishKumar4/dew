@@ -3,6 +3,7 @@ each of its documents, and each later pass run over the documents still looping 
 repacked into the fewest rows of its device's (`compacted`)."""
 
 import dataclasses
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -61,7 +62,7 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices):
         return devices * repacked, devices * kept
 
     ordered = np.sort(chances.ravel())
-    middles = [float(low + high) / 2 for low, high in zip(ordered, ordered[1:], strict=False)]
+    middles = [float(low + high) / 2 for low, high in itertools.pairwise(ordered)]
     threshold = next(middle for middle in middles if widths(middle)[0] < widths(middle)[1])
     expected, _ = widths(threshold)
     looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold))
