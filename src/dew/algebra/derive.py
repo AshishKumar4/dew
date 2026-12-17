@@ -420,7 +420,13 @@ def _derived_on(
     schedule = cost.walk(tile.target)
     floors = _floors(session, builder, region, reductions)
     leaves_payload, params_payload = cost.region_payload(region, tile.target)
-    literals_contract, _ = cost.region_contract(region)
+    primary_root_terms = [
+        *reductions,
+        *reductions,
+        *(term for term, is_along in zip(outputs, along, strict=True)
+          if term is not None and not is_along),
+    ]
+    literals_contract, expected_roots = cost.region_contract(region, roots=primary_root_terms)
     states_contract = cost.region_states(region, reductions)
     checked = ALGEBRA.value.checked
     builtin, extra = engine.split_native_rulesets(admitted)
@@ -433,6 +439,7 @@ def _derived_on(
         extra_rulesets=extra,
         growth=tile.saturation.growth, iter_depth=tile.saturation.depth,
         exact=tile.declaration.exact, checked=checked, literals=literals_contract,
+        expected_roots=expected_roots,
         states=states_contract, rescaled_ops=sorted(tile.rescaled),
         oracle_options=list(ALGEBRA.value.oracle),
         verdict_writable_dir=writable_dir,

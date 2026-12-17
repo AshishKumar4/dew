@@ -12,7 +12,11 @@
 //! Replaces all `declare_*_language()` s-expression strings, `parse_checked_op`, `is_extractable_op`,
 //! and string-keyed `EGraphFactTables` parsing with one compile-time table.
 
-use crate::validate::CheckedOp;
+use crate::validate::{
+    CheckedOp, binary_prim_str, compare_prim_str, parse_binary_prim, parse_compare_prim,
+    parse_reduce_prim, parse_shaped_prim, parse_unary_prim, reduce_prim_str, shaped_prim_str,
+    unary_prim_str,
+};
 
 /// Closed value and equivalence-class sort system of Dew's algebra languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -263,21 +267,35 @@ impl CtorId {
         &CTOR_SIGS[self as usize]
     }
 
-    /// Maps an extractable constructor to its closed `CheckedOp` (returns `None` ONLY for
-    /// non-extractable `CtorId::FormOf`).
+    /// Whether this constructor carries its primitive/monoid symbol at e-graph arg index 1, which
+    /// is lifted into the closed `CheckedOp` enum in `validate::kernel::CheckedDag`.
     #[inline]
-    pub const fn to_checked_op(self) -> Option<CheckedOp> {
+    pub const fn has_embedded_prim(self) -> bool {
+        matches!(
+            self,
+            Self::TermBinary
+                | Self::TermCompare
+                | Self::TermUnary
+                | Self::TermShaped
+                | Self::TermReduce
+        )
+    }
+
+    /// Maps an extractable constructor (and its primitive/monoid symbol for the 5 prim-bearing
+    /// term ops) to its closed Lean-proved [`CheckedOp`] (returns `None` for non-extractable
+    /// `CtorId::FormOf` or an unrecognized primitive symbol).
+    pub fn to_checked_op_with_prim(self, prim: Option<&str>) -> Option<CheckedOp> {
         match self {
             Self::TermLeaf => Some(CheckedOp::TermLeaf),
             Self::TermLiteral => Some(CheckedOp::TermLiteral),
-            Self::TermBinary => Some(CheckedOp::TermBinary),
-            Self::TermCompare => Some(CheckedOp::TermCompare),
-            Self::TermUnary => Some(CheckedOp::TermUnary),
+            Self::TermBinary => prim.and_then(parse_binary_prim).map(CheckedOp::TermBinary),
+            Self::TermCompare => prim.and_then(parse_compare_prim).map(CheckedOp::TermCompare),
+            Self::TermUnary => prim.and_then(parse_unary_prim).map(CheckedOp::TermUnary),
             Self::TermSelect => Some(CheckedOp::TermSelect),
             Self::TermClamp => Some(CheckedOp::TermClamp),
             Self::TermConvert => Some(CheckedOp::TermConvert),
-            Self::TermShaped => Some(CheckedOp::TermShaped),
-            Self::TermReduce => Some(CheckedOp::TermReduce),
+            Self::TermShaped => prim.and_then(parse_shaped_prim).map(CheckedOp::TermShaped),
+            Self::TermReduce => prim.and_then(parse_reduce_prim).map(CheckedOp::TermReduce),
             Self::TermDot => Some(CheckedOp::TermDot),
             Self::TermState => Some(CheckedOp::TermState),
             Self::TermHeld => Some(CheckedOp::TermHeld),
@@ -338,76 +356,77 @@ impl CtorId {
         }
     }
 
-    /// Maps a closed [`CheckedOp`] back to its [`CtorId`] (returns `None` for atoms and vectors).
+    /// Maps a closed [`CheckedOp`] back to its [`CtorId`] and optional embedded primitive/monoid
+    /// string (returns `None` for atoms and vectors).
     #[inline]
-    pub const fn from_checked_op(op: CheckedOp) -> Option<Self> {
+    pub const fn from_checked_op(op: CheckedOp) -> Option<(Self, Option<&'static str>)> {
         match op {
-            CheckedOp::TermLeaf => Some(Self::TermLeaf),
-            CheckedOp::TermLiteral => Some(Self::TermLiteral),
-            CheckedOp::TermBinary => Some(Self::TermBinary),
-            CheckedOp::TermCompare => Some(Self::TermCompare),
-            CheckedOp::TermUnary => Some(Self::TermUnary),
-            CheckedOp::TermSelect => Some(Self::TermSelect),
-            CheckedOp::TermClamp => Some(Self::TermClamp),
-            CheckedOp::TermConvert => Some(Self::TermConvert),
-            CheckedOp::TermShaped => Some(Self::TermShaped),
-            CheckedOp::TermReduce => Some(Self::TermReduce),
-            CheckedOp::TermDot => Some(Self::TermDot),
-            CheckedOp::TermState => Some(Self::TermState),
-            CheckedOp::TermHeld => Some(Self::TermHeld),
-            CheckedOp::TermStepped => Some(Self::TermStepped),
-            CheckedOp::TermMerged => Some(Self::TermMerged),
-            CheckedOp::TermFinished => Some(Self::TermFinished),
-            CheckedOp::TermBundle => Some(Self::TermBundle),
-            CheckedOp::TokenState => Some(Self::TokenState),
-            CheckedOp::TokenSecond => Some(Self::TokenSecond),
-            CheckedOp::TokenPair => Some(Self::TokenPair),
-            CheckedOp::TokenValue => Some(Self::TokenValue),
-            CheckedOp::TokenLiteral => Some(Self::TokenLiteral),
-            CheckedOp::TokenZero => Some(Self::TokenZero),
-            CheckedOp::TokenScalar => Some(Self::TokenScalar),
-            CheckedOp::TokenColumn => Some(Self::TokenColumn),
-            CheckedOp::TokenRow => Some(Self::TokenRow),
-            CheckedOp::TokenTimes => Some(Self::TokenTimes),
-            CheckedOp::TokenPlus => Some(Self::TokenPlus),
-            CheckedOp::TokenRead => Some(Self::TokenRead),
-            CheckedOp::TokenApplied => Some(Self::TokenApplied),
-            CheckedOp::TokenExp => Some(Self::TokenExp),
-            CheckedOp::TokenExp2 => Some(Self::TokenExp2),
-            CheckedOp::AffineDecayed => Some(Self::AffineDecayed),
-            CheckedOp::AffineDecayedAcross => Some(Self::AffineDecayedAcross),
-            CheckedOp::AffineCorrected => Some(Self::AffineCorrected),
-            CheckedOp::AffineErasedBefore => Some(Self::AffineErasedBefore),
-            CheckedOp::AffineCorrectedBefore => Some(Self::AffineCorrectedBefore),
-            CheckedOp::AffineCoupled => Some(Self::AffineCoupled),
-            CheckedOp::AffineReadout => Some(Self::AffineReadout),
-            CheckedOp::AffineApplied => Some(Self::AffineApplied),
-            CheckedOp::ChunkToken => Some(Self::ChunkToken),
-            CheckedOp::ChunkEntering => Some(Self::ChunkEntering),
-            CheckedOp::ChunkPrefix => Some(Self::ChunkPrefix),
-            CheckedOp::ChunkDecay => Some(Self::ChunkDecay),
-            CheckedOp::ChunkAcrossPrefix => Some(Self::ChunkAcrossPrefix),
-            CheckedOp::ChunkAcross => Some(Self::ChunkAcross),
-            CheckedOp::ChunkLoop => Some(Self::ChunkLoop),
-            CheckedOp::ChunkPlain => Some(Self::ChunkPlain),
-            CheckedOp::ChunkPair => Some(Self::ChunkPair),
-            CheckedOp::ChunkOutputs => Some(Self::ChunkOutputs),
-            CheckedOp::ChunkState => Some(Self::ChunkState),
-            CheckedOp::ChunkGram => Some(Self::ChunkGram),
-            CheckedOp::ChunkRows => Some(Self::ChunkRows),
-            CheckedOp::ChunkTimes => Some(Self::ChunkTimes),
-            CheckedOp::ChunkMatmul => Some(Self::ChunkMatmul),
-            CheckedOp::ChunkPlus => Some(Self::ChunkPlus),
-            CheckedOp::ChunkMinus => Some(Self::ChunkMinus),
-            CheckedOp::ChunkSpread => Some(Self::ChunkSpread),
-            CheckedOp::ChunkWeighed => Some(Self::ChunkWeighed),
-            CheckedOp::ChunkColumns => Some(Self::ChunkColumns),
-            CheckedOp::ChunkApplied => Some(Self::ChunkApplied),
-            CheckedOp::ChunkDecayed => Some(Self::ChunkDecayed),
-            CheckedOp::ChunkWritten => Some(Self::ChunkWritten),
-            CheckedOp::ChunkSolve => Some(Self::ChunkSolve),
-            CheckedOp::ChunkDoubled => Some(Self::ChunkDoubled),
-            CheckedOp::ChunkSubstituted => Some(Self::ChunkSubstituted),
+            CheckedOp::TermLeaf => Some((Self::TermLeaf, None)),
+            CheckedOp::TermLiteral => Some((Self::TermLiteral, None)),
+            CheckedOp::TermBinary(p) => Some((Self::TermBinary, Some(binary_prim_str(p)))),
+            CheckedOp::TermCompare(p) => Some((Self::TermCompare, Some(compare_prim_str(p)))),
+            CheckedOp::TermUnary(p) => Some((Self::TermUnary, Some(unary_prim_str(p)))),
+            CheckedOp::TermSelect => Some((Self::TermSelect, None)),
+            CheckedOp::TermClamp => Some((Self::TermClamp, None)),
+            CheckedOp::TermConvert => Some((Self::TermConvert, None)),
+            CheckedOp::TermShaped(p) => Some((Self::TermShaped, Some(shaped_prim_str(p)))),
+            CheckedOp::TermReduce(p) => Some((Self::TermReduce, Some(reduce_prim_str(p)))),
+            CheckedOp::TermDot => Some((Self::TermDot, None)),
+            CheckedOp::TermState => Some((Self::TermState, None)),
+            CheckedOp::TermHeld => Some((Self::TermHeld, None)),
+            CheckedOp::TermStepped => Some((Self::TermStepped, None)),
+            CheckedOp::TermMerged => Some((Self::TermMerged, None)),
+            CheckedOp::TermFinished => Some((Self::TermFinished, None)),
+            CheckedOp::TermBundle => Some((Self::TermBundle, None)),
+            CheckedOp::TokenState => Some((Self::TokenState, None)),
+            CheckedOp::TokenSecond => Some((Self::TokenSecond, None)),
+            CheckedOp::TokenPair => Some((Self::TokenPair, None)),
+            CheckedOp::TokenValue => Some((Self::TokenValue, None)),
+            CheckedOp::TokenLiteral => Some((Self::TokenLiteral, None)),
+            CheckedOp::TokenZero => Some((Self::TokenZero, None)),
+            CheckedOp::TokenScalar => Some((Self::TokenScalar, None)),
+            CheckedOp::TokenColumn => Some((Self::TokenColumn, None)),
+            CheckedOp::TokenRow => Some((Self::TokenRow, None)),
+            CheckedOp::TokenTimes => Some((Self::TokenTimes, None)),
+            CheckedOp::TokenPlus => Some((Self::TokenPlus, None)),
+            CheckedOp::TokenRead => Some((Self::TokenRead, None)),
+            CheckedOp::TokenApplied => Some((Self::TokenApplied, None)),
+            CheckedOp::TokenExp => Some((Self::TokenExp, None)),
+            CheckedOp::TokenExp2 => Some((Self::TokenExp2, None)),
+            CheckedOp::AffineDecayed => Some((Self::AffineDecayed, None)),
+            CheckedOp::AffineDecayedAcross => Some((Self::AffineDecayedAcross, None)),
+            CheckedOp::AffineCorrected => Some((Self::AffineCorrected, None)),
+            CheckedOp::AffineErasedBefore => Some((Self::AffineErasedBefore, None)),
+            CheckedOp::AffineCorrectedBefore => Some((Self::AffineCorrectedBefore, None)),
+            CheckedOp::AffineCoupled => Some((Self::AffineCoupled, None)),
+            CheckedOp::AffineReadout => Some((Self::AffineReadout, None)),
+            CheckedOp::AffineApplied => Some((Self::AffineApplied, None)),
+            CheckedOp::ChunkToken => Some((Self::ChunkToken, None)),
+            CheckedOp::ChunkEntering => Some((Self::ChunkEntering, None)),
+            CheckedOp::ChunkPrefix => Some((Self::ChunkPrefix, None)),
+            CheckedOp::ChunkDecay => Some((Self::ChunkDecay, None)),
+            CheckedOp::ChunkAcrossPrefix => Some((Self::ChunkAcrossPrefix, None)),
+            CheckedOp::ChunkAcross => Some((Self::ChunkAcross, None)),
+            CheckedOp::ChunkLoop => Some((Self::ChunkLoop, None)),
+            CheckedOp::ChunkPlain => Some((Self::ChunkPlain, None)),
+            CheckedOp::ChunkPair => Some((Self::ChunkPair, None)),
+            CheckedOp::ChunkOutputs => Some((Self::ChunkOutputs, None)),
+            CheckedOp::ChunkState => Some((Self::ChunkState, None)),
+            CheckedOp::ChunkGram => Some((Self::ChunkGram, None)),
+            CheckedOp::ChunkRows => Some((Self::ChunkRows, None)),
+            CheckedOp::ChunkTimes => Some((Self::ChunkTimes, None)),
+            CheckedOp::ChunkMatmul => Some((Self::ChunkMatmul, None)),
+            CheckedOp::ChunkPlus => Some((Self::ChunkPlus, None)),
+            CheckedOp::ChunkMinus => Some((Self::ChunkMinus, None)),
+            CheckedOp::ChunkSpread => Some((Self::ChunkSpread, None)),
+            CheckedOp::ChunkWeighed => Some((Self::ChunkWeighed, None)),
+            CheckedOp::ChunkColumns => Some((Self::ChunkColumns, None)),
+            CheckedOp::ChunkApplied => Some((Self::ChunkApplied, None)),
+            CheckedOp::ChunkDecayed => Some((Self::ChunkDecayed, None)),
+            CheckedOp::ChunkWritten => Some((Self::ChunkWritten, None)),
+            CheckedOp::ChunkSolve => Some((Self::ChunkSolve, None)),
+            CheckedOp::ChunkDoubled => Some((Self::ChunkDoubled, None)),
+            CheckedOp::ChunkSubstituted => Some((Self::ChunkSubstituted, None)),
             CheckedOp::IntLit(_)
             | CheckedOp::FloatLit(_)
             | CheckedOp::StrLit(_)

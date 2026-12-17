@@ -945,14 +945,30 @@ pub fn reconstruct_native_checked_dag(
                     continue;
                 }
 
-                let op = nref.ctor.to_checked_op().ok_or_else(|| {
+                let prim_str: Option<&str> = if nref.ctor.has_embedded_prim() {
+                    let sid = row.cols.vals[1] as u32;
+                    let s = self
+                        .egraph
+                        .strings
+                        .get(sid as usize)
+                        .ok_or_else(|| format!("invalid interned prim string ID {sid}"))?;
+                    Some(s.as_str())
+                } else {
+                    None
+                };
+                let op = nref.ctor.to_checked_op_with_prim(prim_str).ok_or_else(|| {
                     format!(
-                        "non-extractable constructor {} in chosen DAG",
-                        nref.ctor.sig().name
+                        "non-extractable constructor {} (prim {:?}) in chosen DAG",
+                        nref.ctor.sig().name,
+                        prim_str
                     )
                 })?;
+                let skip_prim_arg = nref.ctor.has_embedded_prim();
                 let mut arg_nodes = Vec::with_capacity(sig.args.len());
                 for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
+                    if skip_prim_arg && arg_i == 1 {
+                        continue;
+                    }
                     let raw_val = row.cols.vals[arg_i];
                     let child_node = match arg_sort {
                         Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
@@ -1477,13 +1493,13 @@ mod tests {
             &extracted.chosen_by_class,
         )
         .expect("reconstruct CheckedDag");
-        validate_checked_term_dag_with_spec(&checked_dag, &spec, None)
+        validate_checked_term_dag_with_spec(&checked_dag, &spec, None, false)
             .expect("native CheckedDag must pass boundary validator");
         // Verify factored form `a * (b + c)` saved one `TermBinary` (2 binary ops instead of 3).
         let binary_count = checked_dag
             .ops
             .iter()
-            .filter(|&&op| op == CheckedOp::TermBinary)
+            .filter(|&&op| matches!(op, CheckedOp::TermBinary(_)))
             .count();
         assert_eq!(binary_count, 2, "expected factored a*(b+c) with 2 TermBinary ops");
 
@@ -1686,7 +1702,7 @@ mod tests {
         use crate::egraph::session::{NativeSession, TypedArg};
         use crate::engine::Saturation;
 
-        assert!(CtorId::FormOf.to_checked_op().is_none());
+        assert!(CtorId::FormOf.to_checked_op_with_prim(None).is_none());
 
         let run_native = || -> (NativeSession, u32, u32) {
             let mut s = NativeSession::new();

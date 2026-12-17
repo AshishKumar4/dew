@@ -115,10 +115,11 @@ fn reconstruct_and_validate_term(
     chosen: &BTreeMap<usize, usize>,
     spec: &RegionPriceSpec,
     expected_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
+    trailing_roots: bool,
 ) -> Result<CheckedDag, AlgebraError> {
     let (dag, _) = reconstruct_native_checked_dag(egraph, bundle, root_cls, chosen)
         .map_err(AlgebraError::ExtractionFailed)?;
-    let _ = validate_checked_term_dag_with_spec(&dag, spec, expected_override)?;
+    let _ = validate_checked_term_dag_with_spec(&dag, spec, expected_override, trailing_roots)?;
     Ok(dag)
 }
 
@@ -137,6 +138,7 @@ pub fn native_extract_from_egraph(
     exact_step_budget: usize,
     max_variants: usize,
     per_root_variants: usize,
+    trailing_roots: bool,
     oracle_cfg: NativeOracleConfig<'_>,
 ) -> Result<NativeExtractedRegion, AlgebraError> {
     let facts = NativePricingFacts::from_egraph(egraph);
@@ -269,6 +271,7 @@ pub fn native_extract_from_egraph(
         &final_choices,
         price_spec,
         None,
+        trailing_roots,
     )?;
 
     let stable_dag = if also_extract_stable && !price_spec.stable {
@@ -293,6 +296,7 @@ pub fn native_extract_from_egraph(
             &s_res.chosen_by_class,
             &stable_spec,
             None,
+            trailing_roots,
         )?;
         Some((s_dag, s_res.total_cost))
     } else {
@@ -315,6 +319,7 @@ pub fn native_extract_from_egraph(
                 &res.chosen_by_class,
                 price_spec,
                 None,
+                trailing_roots,
             )?;
             if !seen.contains(&vdag) {
                 seen.push(vdag.clone());
@@ -348,6 +353,7 @@ pub fn native_extract_from_egraph(
                     &res.chosen_by_class,
                     price_spec,
                     exp_one.as_deref(),
+                    false,
                 )?;
                 if !seen_elem.contains(&edag) {
                     seen_elem.push(edag.clone());
@@ -459,6 +465,7 @@ pub fn native_saturate_and_extract_region_full(
         exact_step_budget,
         max_variants,
         per_root_variants,
+        false,
         oracle_cfg,
     )
 }
@@ -514,6 +521,7 @@ pub fn native_saturate_and_extract_multi_roots(
             ext.exact_step_budget,
             1,
             0,
+            false,
             oracle_cfg,
         )?;
         results.push(extracted);
@@ -543,6 +551,7 @@ pub fn native_price_traced_region(
         0,
         1,
         0,
+        false,
         NativeOracleConfig::default(),
     )
 }
@@ -1096,6 +1105,7 @@ impl NativeSession {
             exact_step_budget,
             1,
             0,
+            true,
             oracle_cfg,
         )?;
 

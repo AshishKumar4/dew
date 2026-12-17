@@ -300,10 +300,13 @@ pub(crate) fn checked_dag_to_py<'py>(
             CheckedOp::VecEmpty => nodes.append((3u8,))?,
             CheckedOp::VecOf => nodes.append((4u8, children.to_vec()))?,
             other => {
-                let ctor = CtorId::from_checked_op(other).ok_or_else(|| {
+                let (ctor, prim_str) = CtorId::from_checked_op(other).ok_or_else(|| {
                     val_err(format!("unmapped CheckedOp {other:?} in checked_dag_to_py"))
                 })?;
-                nodes.append((5u8, ctor.sig().name, children.to_vec()))?;
+                match prim_str {
+                    Some(prim) => nodes.append((6u8, ctor.sig().name, prim, children.to_vec()))?,
+                    None => nodes.append((5u8, ctor.sig().name, children.to_vec()))?,
+                }
             }
         }
     }
@@ -515,6 +518,7 @@ impl PyRimeNativeSession {
         checked=false,
         exact_step_budget=50_000,
         literals=None,
+        expected_roots=None,
         states=None,
         rescaled_ops=None,
         oracle_options=None,
@@ -544,6 +548,7 @@ impl PyRimeNativeSession {
         checked: bool,
         exact_step_budget: usize,
         literals: Option<Vec<(Vec<usize>, String)>>,
+        expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
         states: Option<Vec<(Vec<usize>, String)>>,
         rescaled_ops: Option<Vec<String>>,
         oracle_options: Option<&Bound<'_, PyList>>,
@@ -563,7 +568,7 @@ impl PyRimeNativeSession {
             leaves,
             params,
             literals,
-            None,
+            expected_roots,
         )?;
         if let Some(st) = states {
             spec.states = st;

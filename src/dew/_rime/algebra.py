@@ -902,6 +902,15 @@ def decode_checked_dag(payload: CheckedDagPayload | Mapping[str, object]) -> Are
             if not isinstance(op, str) or not isinstance(child_ids, list):
                 raise TypeError(f"malformed CheckedDag ctor at index {idx}: {entry!r}")
             decoded[idx] = _OP_TO_CLS[op](op, tuple(_as_node_arg(decoded[int(c)]) for c in child_ids))
+        elif tag == 6:
+            op = entry[1]
+            prim = entry[2]
+            child_ids = entry[3]
+            if not isinstance(op, str) or not isinstance(prim, str) or not isinstance(child_ids, list):
+                raise TypeError(f"malformed CheckedDag prim ctor at index {idx}: {entry!r}")
+            args: list[NodeArg] = [_as_node_arg(decoded[int(c)]) for c in child_ids]
+            args.insert(1, prim)
+            decoded[idx] = _OP_TO_CLS[op](op, tuple(args))
         else:
             raise ValueError(f"unknown CheckedDag node tag {tag!r} at index {idx}")
     return decoded[root_index]
@@ -1018,9 +1027,16 @@ def build_region_price_payload(
     for leaf_index in range(leaf_count):
         leaf_term = Term.leaf(leaf_index)
         extent = extents.get(leaf_term)
-        if extent is None:
+        raw_dtype = dtypes.get(leaf_term)
+        if extent is None or raw_dtype is None:
+            leaves[leaf_index] = {
+                "shape": [int(dim) for dim in extent] if extent is not None else [],
+                "dtype": "token",
+                "itemsize": 0,
+                "outside_work": None,
+            }
             continue
-        dtype_name, itemsize = _rime_proofs.dtype_name_and_bytes(dtypes[leaf_term])
+        dtype_name, itemsize = _rime_proofs.dtype_name_and_bytes(raw_dtype)
         outside_work: Work | None = None
         outside = made_by.get(leaf_index)
         if outside is not None and entrywise_fn(outside.equation.primitive):

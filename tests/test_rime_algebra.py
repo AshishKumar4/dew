@@ -680,8 +680,7 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
     `TermDot`/leaf/literal/root outputs at the Rust boundary before returning to Python."""
     target = setting.target("sm90")
     leaves_a = {
-        1: {"shape": [8, 6, 16], "dtype": "float32"},
-        2: {"shape": [8, 6, 16], "dtype": "float32"},
+        **{i: {"shape": [8, 6, 16], "dtype": "float32"} for i in range(6)},
         6: {"shape": [16, 8], "dtype": "float32"},
     }
     params_a = [
