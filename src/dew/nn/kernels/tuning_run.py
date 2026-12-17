@@ -478,8 +478,8 @@ def _partitioned(path: str, held: bytes | None) -> tuple[_Store, list]:
 
 
 def _stored(path: str, held: bytes | None) -> list:
-    """The entries of the store at `path` holding `held` (`tuning._contents`), as JSON; none where it is missing or
-    no store."""
+    """The entries of the store at `path` holding `held` (`tuning._contents`), as JSON; none where it is
+    missing or no store."""
     if held is None:
         return []
     try:
