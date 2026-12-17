@@ -290,6 +290,15 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+    # A store a memory read made running that step (`dew.data.materialize._Memory.fingerprint`): Dew's facts
+    # of it name the step it ran, read as the plan's steps are (row 17385: read as a store's own).
+    made = {"materialized": {"name": "test"}, "derived": {}, "steps": [encode.semantic()]}
+    memory = Plan("global", Manifest({"sources": [made]}, ()), {"seed": 0}, {})
+    held = json.loads(json.dumps(memory.record()))
+    (ran,) = held["manifest"]["source"]["sources"][0]["steps"]
+    encoder = ran["dependencies"]["encoder"]
+    encoder["class"] = encoder["class"].replace("dew.interop.", "dew.inputs.")
+    assert memory.check(held) == ()
     # A step configured with a token layout's bound, saved before the layout left `dew.batch` (row 17332).
     bounded = StepIdentity("bound", "{}", exact=True, dependencies={
         "bound": {"class": "dew.layout:SegmentBound", "fields": {"max_segments": 4}}})
