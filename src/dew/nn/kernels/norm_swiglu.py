@@ -457,14 +457,13 @@ def _norm_whole(x, scale, inject) -> int:
 @dataclasses.dataclass(frozen=True)
 class NormCase:
     """A norm call as the norm selector reads it (`NORM`): the `dtypes` it reads and writes (its input,
-    its output, its weight's and its gate's where it has them), its `width` (0 without a feature axis)
-    and whether it is `empty`; whether its weight is a vector over the features (`scale_fits`), a
+    its output, its weight's and its gate's where it has them) and whether it is `empty` (no rows or no
+    feature axis); whether its weight is a vector over the features (`scale_fits`), a
     residual branch is the input's shape and adds in its dtype (`branch_fits`) and a gate its shape
     (`gate_fits`), and its operands' mesh placement fits (`placed`); whether an activation the kernel does
     not apply follows it (`activated`: none `elementwise`), its statistics are fp32's and a gated norm's
     `activation` (None for a plain one); every gated form (`GATED_FORMS`) the kernels take alike."""
     dtypes: tuple[np.dtype, ...]
-    width: int
     empty: bool
     scale_fits: bool
     branch_fits: bool
@@ -501,7 +500,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
-        width=x.shape[-1] if x.shape else 0, empty=not x.shape or x.size == 0,
+        empty=not x.shape or x.size == 0,
         scale_fits=scale is None or scale.shape == x.shape[-1:] or (scale.ndim == 2 and x.ndim >= 2
                                                                     and scale.shape == x.shape[-2:]),
         # A branch no wider than the stream: its sum the stream's dtype, as an fp32 residual stream and a
@@ -538,8 +537,6 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
     *_dtype_requirements('RMSNorm', NormCase),
     Requirement('empty', lambda case: not case.empty, "RMSNorm needs nonempty rows with a feature axis",
-                row=INHERENT),
-    Requirement('width', lambda case: case.width > 0, "RMSNorm needs a feature axis of some width",
                 row=INHERENT),
     Requirement('scale', lambda case: case.scale_fits,
                 "the kernel takes a vector scale over the features, or one a row of each period of rows "
