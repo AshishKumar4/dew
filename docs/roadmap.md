@@ -42,6 +42,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Stacks, scans and looped models. [15351]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805]
 - Saved runs carried across. [17436]
+- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17450]
 - Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
@@ -67,7 +68,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17288, 17450]
 - A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [17290, 17376]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17291]
 - Serving and RL measured where users run them. [5315, 5568]
@@ -77,7 +77,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [17439]
 - algebra.md and the engine agree. [17447, 17448]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
@@ -94,7 +93,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17435, 17437]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17435, 17437, 17460]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406, 17442, 17444]
 - P0 findings. [16588]

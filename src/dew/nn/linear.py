@@ -290,9 +290,10 @@ def real_tail(x, valid, segments, width: int):
 
 
 def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_padded: bool = False,
-                parts=None, dtype=None, activation: bool = True):
+                parts=None, dtype=None, activation: bool = True, each: bool = False):
     """`[B, S, D]` convolved causally after the `held` history, `[B, K - 1, D]`
-    or None for none, and the history the next call holds: a linear-attention
+    or None for none, and the history the next call holds, or with `each` the
+    one after each token (`stream_histories`, a staged call's): a linear-attention
     or state-space layer's conv over its decode cache, padded slots read and
     advanced by none (`_masked_conv1d`). `bias` is added before the silu, and
     packed `segments` convolve each document alone; `parts`, `dtype` and
@@ -316,26 +317,12 @@ def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_
     width = kernel.shape[-1] - 1
     if valid is not None and not right_padded:
         return _masked_conv1d(x, kernel, valid, held, bias=bias, segments=segments, parts=parts, dtype=dtype,
-                              activation=activation)
+                              activation=activation, each=each)
     valid = None if valid is None else jnp.asarray(valid, bool)
-    history = _stream(x, width, valid, held, segments, right_padded=True).history
-    return _behind(x, kernel=kernel, held=held, bias=bias, valid=valid, segments=segments, parts=parts,
-                   dtype=dtype, activation=activation), history
-
-
-def staged_histories(x, width: int, valid, held) -> jax.Array:
-    """The history `held_conv1d` leaves after each of `x`'s `[B, S, D]` tokens from the `held`
-    `[B, width, D]`, a leading axis of them `[S, B, width, D]`: a staged call's (`kv_cache.staged`), whose
-    speculative block keeps any prefix of its candidates (row 17289), each read off the call's one stream
-    (`_stream`) at the `width` entries ending at its own count of real tokens, a padding token leaving it
-    as the token before did."""
-    real = None if valid is None else jnp.asarray(valid, bool)
-    stream = _stream(x, width, real, held, None, right_padded=real is None).stream
-    counts = (jnp.broadcast_to(jnp.arange(1, x.shape[1] + 1), x.shape[:2]) if real is None
-              else prefix_sum(real, dtype=jnp.int32))
-    rows = counts[:, :, None] + jnp.arange(width)
-    windows = jnp.take_along_axis(stream[:, None], rows[..., None], axis=2)
-    return jnp.moveaxis(windows, 1, 0)
+    read = _stream(x, width, valid, held, segments, right_padded=True)
+    convolved = _behind(x, kernel=kernel, held=held, bias=bias, valid=valid, segments=segments, parts=parts,
+                        dtype=dtype, activation=activation)
+    return convolved, stream_histories(read, width, valid) if each else read.history
 
 
 class _Stream(NamedTuple):
@@ -392,9 +379,30 @@ def _stream(x, width: int, valid, held, segments, *, right_padded: bool) -> _Str
     return _Stream(stream, owners, rank, history)
 
 
-def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_padded: bool = False):
+def stream_histories(read: _Stream, width: int, valid) -> jax.Array:
+    """The history a held convolution's stream `read` (`_stream`) leaves after each of its call's tokens, a
+    leading axis of them `[S, B, width, D]`: a staged call's (`kv_cache.staged`), whose speculative block
+    keeps any prefix of its candidates (row 17289), each the `width` entries ending at the token's own count
+    of real tokens (`valid`), of its document alone where the stream is packed, as the call's own history
+    keeps the last token's, a padding token's the token's before (row 17421: a second stream, unpacked and
+    padded its own way, read them)."""
+    batch, length = read.stream.shape[0], read.stream.shape[1] - width
+    counts = (jnp.broadcast_to(jnp.arange(1, length + 1), (batch, length)) if valid is None
+              else prefix_sum(jnp.asarray(valid, bool), dtype=jnp.int32))
+    rows = counts[:, :, None] + jnp.arange(width)
+    windows = jnp.take_along_axis(read.stream[:, None], rows[..., None], axis=2)
+    if read.owners is not None:
+        held = jnp.take_along_axis(read.owners[:, None], rows, axis=2)
+        last = jnp.take_along_axis(read.owners, counts + width - 1, axis=1)
+        windows = jnp.where((held == last[:, :, None])[..., None], windows, 0)
+    return jnp.moveaxis(windows, 1, 0)
+
+
+def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_padded: bool = False,
+                 each: bool = False):
     """The `kernel_size` inputs each token of `x` `[B, S, D]` reads under a causal depthwise convolution
-    behind `held`, oldest first, the token itself last (`[B, S, D, K]`), and the history the next call holds:
+    behind `held`, oldest first, the token itself last (`[B, S, D, K]`), and the history the next call holds,
+    or with `each` the one after each token (`stream_histories`):
     `held_conv1d`'s stream (`_stream`), so a padding slot, a gap, another packed document's input and the
     held history read as its convolution reads them, a padding slot's window zero."""
     width = kernel_size - 1
@@ -408,7 +416,7 @@ def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_
         windows = jnp.take_along_axis(windows, jnp.maximum(read.rank, 0)[:, :, None, None], axis=1)
     if valid is not None:
         windows = jnp.where(jnp.asarray(valid, bool)[:, :, None, None], windows, 0)
-    return windows, read.history
+    return windows, stream_histories(read, width, valid) if each else read.history
 
 
 def _held_first(segments, width: int):
@@ -981,7 +989,7 @@ def sequence_delta_rule(mixed, taps, g, beta, coordinates, valid, *, shards: int
 
 
 def _masked_conv1d(x, kernel, valid, state=None, bias=None, segments=None, parts=None, dtype=None,
-                   activation=True):
+                   activation=True, each: bool = False):
     """Convolve real tokens without advancing a paused row's history.
 
     The j-th real token of a row reads the K-1 real tokens before it, whatever
@@ -992,12 +1000,13 @@ def _masked_conv1d(x, kernel, valid, state=None, bias=None, segments=None, parts
     (`causal_conv1d`); the held `state` belongs to the first real token's
     document. Masking an ordinary convolution's input instead reads the zeros in
     a gap (5.0 off in fp32 on nine slots with holes at 2, 5 and 6). `parts` and `dtype` are
-    `causal_conv1d`'s, applied to the real tokens' outputs.
+    `causal_conv1d`'s, applied to the real tokens' outputs; with `each`, the history after each token
+    (`stream_histories`).
     """
     width = kernel.shape[1] - 1
     valid = jnp.asarray(valid, bool)
     read = _stream(x, width, valid, state, segments, right_padded=False)
-    rank, history = read.rank, read.history
+    rank, history = read.rank, stream_histories(read, width, valid) if each else read.history
     assert rank is not None, "a gapped row's stream gathers its real tokens"
     # The history in front carries the K-1 taps the first real token reads, so row width + j of the
     # convolution is the output of real token j.

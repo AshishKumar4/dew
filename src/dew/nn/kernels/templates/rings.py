@@ -330,8 +330,9 @@ def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None,
     producer's wait (`waited`, `bodies.dependent`'s `roles`), then the others' and its later steps after it:
     each copy at its own step's turn into its slot's first fill, which waits for no release (`Ring.free`),
     one arrival at its slot's load barrier (a joined pair's every member's, `Ring.copy`), so the copies
-    are the ones a plain walk issues, earlier."""
+    are the ones a plain walk issues, earlier. Each ring loads at the tile (`Ring.on_tile`)."""
     active, steps = scheduled.active, scheduled.steps
+    rings = {name: ring.on_tile(counter, scheduled.spanned, steps) for name, ring in rings.items()}
     walked = jnp.where(active, steps, 0)
     if settled:
         if waited is None:
@@ -526,8 +527,29 @@ class Ring:
     full: jax.Ref
     consumed: jax.Ref
 
+    span = 1
+    """The steps a slot holds: one (a spanned ring's several, `mosaic_sm100.ScaleRing`)."""
+
+    def on_tile(self, counter, turned, steps) -> "Ring":
+        """The ring at a persistent tile of `steps` steps from step `counter`, its ragged slots' walks
+        before it `turned` turns (`persistent.Scheduled.spanned`): itself; a ring whose slots each walk holds
+        from its own first step bound to the tile (`mosaic_sm100.ScaleRing`'s ragged spans)."""
+        del counter, turned, steps
+        return self
+
+    def drained_turns(self, end, turned=None):
+        """The slot turns its loads took over `end` steps, the slots' turns carried (`turned`) where its
+        walks' slots are their own: a step's each; a spanned ring's its own (`mosaic_sm100.ScaleRing`)."""
+        del turned
+        return end
+
     @property
     def stages(self) -> int:
+        """The walk's turns of the ring a rotation: its slots, a step's each."""
+        return self.slots
+
+    @property
+    def slots(self) -> int:
         """The ring's slots: its allocation's leading dimension."""
         return int(self.smem.shape[0])
 
@@ -587,8 +609,9 @@ class Ring:
 
     def free(self, turn: Turn, slot) -> None:
         """The producer's wait for `turn`'s slot (`slot`, its index `opaque`) to be free: released by the last
-        rotation's step, whose parity is the other; none for a slot's first fill."""
-        pl.when(turn.counter >= self.stages)(lambda: plgpu.barrier_wait(
+        rotation's step, whose parity is the other; none for a slot's first fill (`turn` a turn of its
+        `slots`, a spanned ring's slot's own: `mosaic_sm100.ScaleRing`)."""
+        pl.when(turn.counter >= self.slots)(lambda: plgpu.barrier_wait(
             self.consumed.at[slot], phase=turn.rotation - 1))
 
     def copy(self, slot, view) -> None:
@@ -644,9 +667,12 @@ class Ring:
         """A consumer's wait for `turn`'s load: its slot. Each load is waited for by each consumer, as every
         phase of a barrier is by each thread that waits on it; a wait again for the same turn returns at
         once, its slot not refilled until released."""
-        slot = opaque(turn.slot)
-        plgpu.barrier_wait(self.full.at[slot], phase=turn.rotation)
-        return self.smem.at[slot]
+        self.loaded(turn)
+        return self.smem.at[opaque(turn.slot)]
+
+    def loaded(self, turn: Turn) -> None:
+        """A consumer's wait for `turn`'s load alone (`acquire`'s)."""
+        plgpu.barrier_wait(self.full.at[opaque(turn.slot)], phase=turn.rotation)
 
     def release(self, turn: Turn) -> None:
         """A consumer's release of `turn`'s slot, whose reads (and MMAs) are done."""
@@ -719,13 +745,19 @@ def split(swizzle: int | None, rows: int) -> bool:
             and rows % swizzling.TILE_ROWS != 0)
 
 
-def drain(rings: Iterable[Ring], end) -> None:
+def drain(rings: Iterable[Ring], end, turned=None) -> None:
     """The producer's wait, after its last load (step `end - 1`), for the consumers' release of each slot of
     `rings` it filled last, so no slot is freed (or reallocated) while a consumer still reads it, and every
     release is seen: the rings of a depth drained together (`drained`)."""
     rings = tuple(_lead(group) for group in held_together(_keyed(rings)))
-    for stages in sorted({ring.stages for ring in rings}):
-        drained(tuple(ring.consumed for ring in rings if ring.stages == stages), end, stages)
+    # Each ring's last fills by its slots' own turns (`Ring.drained_turns`: a step's each, a spanned ring's
+    # whole spans of them or each walk's share where its walks' slots are their own, `turned`), the rings of
+    # one span and depth drained together.
+    together: dict[tuple[int, int], list[Ring]] = {}
+    for ring in rings:
+        together.setdefault((ring.span, ring.slots), []).append(ring)
+    for (_, slots), group in sorted(together.items()):
+        drained(tuple(ring.consumed for ring in group), group[0].drained_turns(end, turned), slots)
 
 
 def drained(barriers: Sequence, end, stages: int) -> None:
