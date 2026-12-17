@@ -13,13 +13,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from egglog import EGraph
 from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
+import _rime
 from dew import algebra
 from dew._rime import facts as kernel_cost
-from dew.algebra import cost, engine, program, records, setting, stored, terms
+from dew._rime.algebra import ProgramBuilder, shape_sexpr
+from dew.algebra import cost, engine, extract, program, records, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
 from dew.nn.kernels.templates import report
@@ -28,37 +29,43 @@ from dew.nn.kernels.templates import report
 def test_each_contraction_states_its_own_length():
     """Two products of one parameters' index contracting 2 and 4096 elements each state their own length (row
     3577)."""
-    from egglog import EGraph, eq, get_callable_args, i64
-
     closed = jax.make_jaxpr(lambda b, c, a, x: (jnp.dot(b, c), jnp.dot(a, x)))(
         *rows(1, (8, 2), (2, 16), (8, 4096), (4096, 16)))
     region = terms.region(closed)
-    graph = EGraph()
-    engine.stated(graph, region)
-    short, long = (term for term, _ in region.shapes if get_callable_args(term, terms.Term.dot) is not None)
-    assert graph.check_bool(eq(algebra.rules.contracted_length(short)).to(i64(1)))
-    assert graph.check_bool(eq(algebra.rules.contracted_length(long)).to(i64(12)))
+    session = _rime.RimeEGraph(_rime.algebra_term_header([]))
+    try:
+        builder = ProgramBuilder()
+        engine.emit_region(builder, region)
+        session.run(builder.build())
+        short, long = (term for term, _ in region.shapes if terms.args_of(term, terms.Term.dot) is not None)
+        assert session.check(f"(= (contracted_length {builder.handle_of(short)}) 1)")
+        assert session.check(f"(= (contracted_length {builder.handle_of(long)}) 12)")
+    finally:
+        session.close()
 
 
 def test_a_terms_constructor_read_once_answers_as_egglog_deconstructing_it():
-    """Compare the term readers with egglog's `get_callable_args` on every term in a region,
-    through a derivation's method and function, under every constructor (row 14214)."""
-    from egglog import get_callable_args, i64
-
-    from dew.algebra.derive import summand
-
+    """Compare the term readers with direct `AlgebraNode` deconstruction on every term in a region,
+    under every constructor (row 14214)."""
     closed = jax.make_jaxpr(lambda x, w: (jnp.sum(x * w, -1), jnp.max(x, -1) + 2.0,
                                           (x @ w.T).astype(jnp.bfloat16)))(*rows(1, (4, 8), (4, 8)))
     region = terms.region(closed)
     found = [term for term, _ in region.shapes]
-    readings = [read for term in found for read in (term.stepped(), summand(term))]
-    constructors = (*terms.LANGUAGE, terms.Term.leaf, terms.Term.literal, terms.Term.stepped, summand)
+    readings = [term.stepped() for term in found]
+    constructors = (*terms.LANGUAGE, terms.Term.leaf, terms.Term.literal, terms.Term.stepped)
 
     def keys(args):
         return None if args is None else tuple(map(terms.key, args))
 
-    for term in [*found, *readings, i64(3)]:
-        asked = {constructor: keys(get_callable_args(term, constructor)) for constructor in constructors}
+    for term in [*found, *readings, 3]:
+        asked = {
+            constructor: (
+                keys(term.args)
+                if isinstance(term, terms.Term) and term.op == terms.ref(constructor)
+                else None
+            )
+            for constructor in constructors
+        }
         assert {constructor: keys(terms.args_of(term, constructor)) for constructor in constructors} == asked
         assert keys(terms.args_of(term, terms.LANGUAGE_REFS)) == next(
             (asked[constructor] for constructor in terms.LANGUAGE if asked[constructor] is not None), None)
@@ -72,19 +79,30 @@ def test_a_terms_constructor_read_once_answers_as_egglog_deconstructing_it():
 
 def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     """A row scale lifted past a matrix product is priced at the product's extent (row 3581)."""
-    from egglog import Vec, eq, i64
-
     closed = jax.make_jaxpr(lambda x, y, s: (x * s[:, None]) @ y)(*rows(1, (64, 32), (32, 16), (64,)))
     # Operands of declared magnitudes, so the lift's products stay under the program's reach (`dominated`).
     region = terms.region(closed, {0: 1.0, 1: 1.0, 2: 1.0})
-    graph = EGraph()
-    engine.graphed(region, graph)
-    done = engine.saturate(graph, region, (algebra.rules.RULES["linear"],), algebra.SATURATION)
-    assert done.fired["linear"] > 0
-    scale = terms.Term.leaf(i64(2))
-    lift = graph.extract(algebra.rules.lifted(Vec[i64](i64(64), i64(16)), i64(0)))
-    broadcast = scale.shaped("broadcast_in_dim", lift)
-    assert graph.check_bool(eq(algebra.rules.shape(broadcast)).to(Vec[i64](i64(64), i64(16))))
+    session = _rime.RimeEGraph(_rime.algebra_term_header(["linear"]))
+    try:
+        builder = ProgramBuilder()
+        engine.emit_region(builder, region)
+        session.run(builder.build())
+        report_dict = session.saturate(
+            "(run-schedule (saturate rs_facts))", [("linear", "rs_linear")], region.equations, region.depth,
+            growth=algebra.SATURATION.growth, iter_depth=algebra.SATURATION.depth,
+        )
+        assert report_dict["fired"]["linear"] > 0
+        lift_id = session.lookup_i64(f"(lifted {shape_sexpr((64, 16)).text} 0)")
+        assert lift_id is not None
+        scale = terms.Term.leaf(2)
+        broadcast = scale.shaped("broadcast_in_dim", lift_id)
+        b2 = ProgramBuilder(prefix="q")
+        h_bc = b2.bind(broadcast)
+        session.run(b2.build())
+        session.run("(run-schedule (saturate rs_facts))")
+        assert session.check(f"(= (shape {h_bc}) {shape_sexpr((64, 16)).text})")
+    finally:
+        session.close()
 
 
 def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike():
@@ -718,10 +736,10 @@ import sys
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import eq, i64, rule, union, var
 from jax.core import eval_jaxpr
 
 from dew import algebra
+from dew._rime.algebra import eq, rule, union, var
 from dew.algebra import program, rules
 from dew.algebra.terms import Term
 
@@ -753,7 +771,7 @@ def computed():
 
 
 before = computed()
-variable, root, params = var("x", Term), var("root", Term), var("params", i64)
+variable, root, params = var("x", Term), var("root", Term), var("params", int)
 rewritten = rule(eq(variable.unary("exp", params)).to(root)).then(union(root).with_(variable))
 exponential = rules.RuleFamily("the exponential as its argument", (rewritten,), (jnp.exp, lambda x: x, None))
 rules.register(rules.Rules.declared("registered after", "reorders", (exponential,), "a test's"))
@@ -764,11 +782,16 @@ print(json.dumps({"before": before, "after": computed()}))
 
 
 def written_price(region: terms.Region, schedule) -> cost.Seconds:
-    """`region`'s price as written under `schedule`: its e-graph's greedy extraction, no rule run."""
-    graph = EGraph()
-    bundle, _ = engine.graphed(region, graph)
-    return graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                         cost_model=cost.model(region, schedule))[1]
+    """`region`'s price as written under `schedule`: native Rust greedy extraction, no rule run."""
+    builder = ProgramBuilder()
+    engine.emit_bundle(builder, region)
+    leaves, params = cost.region_payload(region, schedule.facts)
+    raw = _rime.algebra_saturate_and_extract(
+        builder.build(), region.equations, region.depth, [], schedule.facts, cost.schedule_name(schedule),
+        leaves, params,
+    )
+    _, _, total_work, _, total_extra = extract.resolve_outcome(raw)
+    return cost.Seconds(total_work, schedule, total_extra)
 
 
 def _scanned(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):

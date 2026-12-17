@@ -648,10 +648,12 @@ def test_a_b200_gathered_tile_entering_its_roles_at_the_raise_ceiling_walks_no_p
         assert not list(producers.rungs(op, ba, tile, target))
 
 
-def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_raising_its_consumers():
-    """Row 17326: an H100's gathered pair tile of two consumers a compile refused spilling: each rung its
-    producer's ladder steps down to raises its consumers' registers past the rung above it
-    (`resources.raised_registers`), the setmaxnreg step of a producer each other step of theirs, so no rung
+@pytest.mark.parametrize("start", [None, 152], ids=["unstated", "stated-152"])
+def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_raising_its_consumers(start):
+    """Rows 17326, 17348: an H100's gathered pair tile of two consumers a compile refused spilling, its
+    producer unstated or already at a cap (152, its consumers' 176): each rung its producer's ladder steps
+    down to raises its consumers' registers past the rung above it, the refused tile's own among them
+    (`resources.raised_registers`, the setmaxnreg step of a producer each other step of theirs), so no rung
     is one the last compile ran with its producer's registers fewer."""
     from dew.nn.activations import gated_hook, rounded_gated
     from dew.nn.kernels.templates import report, resources
@@ -662,10 +664,12 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_raising_its_
         target = generation.gpu_target()
         derived = op.derived(ba, target)
         assert derived is not None
-        tile = dataclasses.replace(derived, warpgroups=2, producers=resources.Producers())
+        stated = resources.Producers() if start is None else resources.Producers().held({op.KERNEL: start})
+        tile = dataclasses.replace(derived, warpgroups=2, producers=stated)
         report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
         consumers = tile.warpgroups + op.rewritten(ba, pricing.family_of(tile, jnp.bfloat16, target))
-        caps = [rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target)]
+        caps = [*([] if start is None else [start]),
+                *(rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target))]
         raised = [resources.raised_registers(consumers, tile.programs, producer=cap) for cap in caps]
     steps = list(zip(caps, raised, strict=True))
     descents = [(above, below) for above, below in itertools.pairwise(steps) if below[0] < above[0]]

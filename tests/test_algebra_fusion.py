@@ -1242,10 +1242,10 @@ def projected_flat_rows_with_a_column_bias(x, w, bias):
     return (product + bias.astype(jnp.float32)).astype(jnp.bfloat16)
 
 
-@pytest.mark.mesh(devices=2)
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
                                                  ("Explicit", "rows in one axis"),
-                                                 ("Explicit", "unit row bias"),
+                                                 ("Explicit", "unit row bias"), ("Mixed", "rows in one axis"),
                                                  ("Auto", "permuted"), ("Auto", "its matrix"),
                                                  ("Auto", "column bias"), ("Auto", "scalar"),
                                                  ("Auto", "widened rows"), ("Auto", "widened 8-bit rows")])
@@ -1259,7 +1259,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
     split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
     region mapped; rows held in one axis, placed Explicit, a column bias as wide as they are many or a unit
-    row's (`[1, C]`), the region mapped, its bias whole (`fusion.along_rows`); an epilogue scaling by a
+    row's (`[1, C]`), the region mapped, its bias whole (`fusion.along_rows`), and on four devices of an
+    Auto data axis beside the Explicit fsdp one, each device's 64 rows (`sharding.rows_on_mesh`, the one
+    decision a router's logits and a model's projections read too); an epilogue scaling by a
     traced scalar's reciprocal formed in a call, which the launch's analysis runs inlined under the map's
     own mesh (`programs.bound`), the region mapped; and a B300's bare
     fp32 product of bf16 or 8-bit rows widened before it reads them narrow, one part of them (its widening
@@ -1271,14 +1273,18 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     from jax.extend.core import jaxpr_as_fun
     from jax.sharding import AxisType, NamedSharding
 
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import tuning
+    from dew.mesh import DEFAULT_RULES, spec_axes
+    from dew.nn.kernels import projections, tuning
     from dew.nn.programs import equations
+    from dew.nn.sharding import automatic_axes
+    from dew.training import MeshSpec
 
-    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(getattr(AxisType, axis_type),),
-                         devices=jax.devices()[:2])
+    # Mixed: four devices, an Auto data axis beside an Explicit fsdp one, both splitting whole rows.
+    mesh = (MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:4]) if axis_type == "Mixed" else
+            jax.make_mesh((2,), ("fsdp",), axis_types=(getattr(AxisType, axis_type),),
+                          devices=jax.devices()[:2]))
     x, w, _, drawn = draw()
-    rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
+    rows = None if axis_type == "Auto" else NamedSharding(mesh, P("fsdp"))
     layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
              "scalar": projected_over_a_scalar, "column bias": projected_with_a_column_bias,
              "widened rows": projected_from_widened_rows, "widened 8-bit rows": projected_from_widened_rows,
@@ -1314,6 +1320,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
             return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
 
         assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
+        if axis_type != "Auto" and term == "rows in one axis":
+            # A router's logits and a model's projection rows read the one decision (`moe.Router.routed`,
+            # `projections.shard_placement`): every active axis splitting whole rows, Auto and Explicit,
+            # an Explicit one past the first two row dimensions too (a router's `[B, H, W, D]` on `W`).
+            for shape, spec in (((4, 64, 8), P("fsdp")), ((4, 2, 64, 8), P(None, None, "fsdp"))):
+                split = projections.rows_split(jax.ShapeDtypeStruct(shape, jnp.float32,
+                                                                    sharding=NamedSharding(mesh, spec)))
+                assert split is not None and set(spec_axes(split)) == set(automatic_axes()), (spec, split)
     if term.startswith("widened"):
         # Each device's launches count its bf16 or 8-bit rows one part, computed in fp32: their terms walk
         # the rows once for each of the matrix's three parts, never against a widened copy's three parts.
@@ -1328,7 +1342,7 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
                      if "tokens" in observed.arguments.arguments}
-        assert rows_read == {128}, launches
+        assert rows_read == {x.shape[0] // mesh.devices.size}, launches
 
 
 def exact_products_over_a_scalar(x, scale, *matrices):

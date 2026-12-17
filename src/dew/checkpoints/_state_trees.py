@@ -373,6 +373,36 @@ def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPa
     return deltas
 
 
+def _logical_averages(tree, deltas: Mapping[TreePath, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]):
+    """`tree` (a step's shapes, or Orbax's metadata of it) with each leaf an average stores as byte planes
+    (`_ema_deltas`) the shape and dtype of the weight it holds the difference from, its own: what a reader of
+    the leaves themselves (`SavedRun.stored`, a migration's derivation, row 17315) reads, not their planes."""
+    for path, held in deltas.items():
+        tree = _with(tree, path, jax.tree_util.tree_map_with_path(
+            lambda keys, leaf, held=held: held.get(keys, leaf), _at(tree, path)))
+    return tree
+
+
+def _plane_templates(state_tree, deltas):
+    """`state_tree` (a restore's template) with each average the step stores as byte planes (`_ema_deltas`)
+    asked as its planes (`_plane_template`), and the leaves each average's planes decode into."""
+    targets = {}
+    for path, planes in deltas.items():
+        if _at(state_tree, path) is not None:
+            templated, targets[path] = _plane_template(_at(state_tree, path), planes)
+            state_tree = _with(state_tree, path, templated)
+    return state_tree, targets
+
+
+def _fields_of(template, fields: Mapping[str, object]) -> dict | None:
+    """`template`'s tree of each of `fields`' names (a restore's template: a mapping of state fields or a
+    state holding them), None without a template."""
+    if template is None:
+        return None
+    return {name: template.get(name) if isinstance(template, Mapping) else getattr(template, name, None)
+            for name in fields}
+
+
 @runtime_checkable
 class _MetadataTree(Protocol):
     """The state tree exposed by Orbax's PyTree metadata wrapper."""

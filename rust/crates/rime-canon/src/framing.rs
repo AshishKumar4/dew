@@ -64,6 +64,12 @@ impl DigestWriter {
         self.bytes_written += bytes.len() as u64;
     }
 
+    /// `write_bytes(&bytes[from..to])`: a field held in a shared buffer.
+    #[inline]
+    pub fn write_range(&mut self, bytes: &[u8], from: usize, to: usize) {
+        self.write_bytes(&bytes[from..to]);
+    }
+
     #[inline]
     pub fn write_str(&mut self, text: &str) {
         self.write_bytes(text.as_bytes());
@@ -85,30 +91,61 @@ pub fn blake3_domain(domain: &[u8], data: &[u8]) -> [u8; 32] {
     writer.finalize().0
 }
 
-/// Formats a 32-byte digest as lowercase hex.
+/// Formats a 32-byte digest as lowercase hex (`hex_digits`, each an ASCII character).
 pub fn to_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digits = hex_digits(digest);
     let mut out = String::with_capacity(64);
-    for &byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+    let mut i = 0;
+    while i < 64 {
+        out.push(char::from(digits[i]));
+        i += 1;
     }
     out
 }
 
+/// The lowercase hex digits of a 32-byte digest: two a byte, high nibble first.
+pub fn hex_digits(digest: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        out[2 * i] = hex_digit(digest[i] >> 4);
+        out[2 * i + 1] = hex_digit(digest[i] & 0x0f);
+        i += 1;
+    }
+    out
+}
+
+/// The lowercase hex digit of a nibble (`0..16`).
+#[inline]
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + (nibble - 10)
+    }
+}
+
 /// Parses a 64-character hex string into a 32-byte digest.
 pub fn from_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
+    from_hex_digits(hex.as_bytes())
+}
+
+/// The digest 64 hex digits (either case) spell, high nibble first; `None` for any other bytes.
+pub fn from_hex_digits(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 64 {
         return None;
     }
-    let bytes = hex.as_bytes();
     let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[2 * i])?;
-        let lo = hex_nibble(bytes[2 * i + 1])?;
-        *slot = (hi << 4) | lo;
+    let mut valid = true;
+    let mut i = 0;
+    while valid && i < 32 {
+        match (hex_nibble(bytes[2 * i]), hex_nibble(bytes[2 * i + 1])) {
+            (Some(hi), Some(lo)) => out[i] = (hi << 4) | lo,
+            _ => valid = false,
+        }
+        i += 1;
     }
-    Some(out)
+    if valid { Some(out) } else { None }
 }
 
 #[inline]

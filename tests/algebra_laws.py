@@ -34,7 +34,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import sympy
-from egglog import declarations
 from jax.extend import core as jcore
 from sympy.core.exprtools import factor_terms
 from sympy.core.function import expand
@@ -45,6 +44,7 @@ from sympy.core.sorting import default_sort_key
 from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
 
+from dew._rime.algebra import AlgebraNode
 from dew.algebra import SATURATION, forms, terms, walks
 from dew.nn import programs
 
@@ -160,30 +160,28 @@ def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
         return terms.parameters_key(primitive, {k: v for k, v in params.items() if k not in SHAPES})
 
     def root(term):
-        return None if term is None else walk(term.__egg_typed_expr__.expr)
+        return None if term is None else walk(term)
 
     @functools.cache
     def walk(node):
-        if not isinstance(node, declarations.CallDecl):
+        if not isinstance(node, AlgebraNode):
             return node
-        ref = node.callable
-        args = tuple(arg.expr for arg in node.args)
-        if isinstance(ref, (declarations.MethodRef, declarations.ClassMethodRef)):
-            if (ref.method_name in ("leaf", "literal") and isinstance(args[0], declarations.LitDecl)
-                    and isinstance(index := args[0].value, int)):
-                if ref.method_name == "literal":
-                    return ref, terms.parameter_key(region.literals[index])
-                if (opaque := region.made_by.get(index)) is not None:
-                    eqn = opaque.equation
-                    values = tuple(root(term) if term is not None else terms.parameter_key(value)
-                                   for term, value in zip(opaque.inputs, opaque.literals, strict=True))
-                    return operation(eqn.primitive, eqn.params), values, opaque.outputs.index(index)
-                if index < len(made.consts):
-                    return ref, index, terms.parameter_key(made.consts[index])
-            if (ref.method_name in PARAMETERS and isinstance(args[-1], declarations.LitDecl)
-                    and isinstance(slot := args[-1].value, int)):
-                return ref, tuple(map(walk, args[:-1])), operation(*region.params[slot])
-        return ref, tuple(map(walk, args))
+        op = node.op
+        args = node.args
+        if op in ("TermLeaf", "TermLiteral") and isinstance(args[0], int):
+            index = args[0]
+            if op == "TermLiteral":
+                return op, terms.parameter_key(region.literals[index])
+            if (opaque := region.made_by.get(index)) is not None:
+                eqn = opaque.equation
+                values = tuple(root(term) if term is not None else terms.parameter_key(value)
+                               for term, value in zip(opaque.inputs, opaque.literals, strict=True))
+                return operation(eqn.primitive, eqn.params), values, opaque.outputs.index(index)
+            if index < len(made.consts):
+                return op, index, terms.parameter_key(made.consts[index])
+        if op in PARAMETER_OPS and args and isinstance(args[-1], int):
+            return op, tuple(map(walk, args[:-1])), operation(*region.params[args[-1]])
+        return op, tuple(map(walk, args))
 
     return (made.mapped, made.floors, tuple(map(terms.parameter_key, region.literal_outputs)),
             *(tuple(map(root, group)) for group in (made.steps, made.merges, made.finishes, made.outputs)))
@@ -191,6 +189,7 @@ def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
 
 SHAPES = frozenset({"shape", "new_sizes", "sizes"})
 PARAMETERS = {op.constructor for op in terms.WRITTEN.values() if op.arity != 3}
+PARAMETER_OPS = frozenset(terms.Term._CONSTRUCTOR_OPS[name] for name in PARAMETERS)
 
 
 def certified(declaration, shapes: Mapping, made) -> None:
