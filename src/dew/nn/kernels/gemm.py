@@ -238,20 +238,18 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     call = _Call(before, prologue_axes, after, epilogue_axes, dtypes, several, compute, plain,
                  kept_outputs(named, residuals), retained is not None)
 
-    def backward(saved, operands, cotangent, live, **hooked):
-        # A residual output takes no cotangent: no caller reads it; a hook on the rows' its consumers.
-        cotangent = (None,) * residuals + tuple(cotangent) if residuals else cotangent
-        return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), cotangent, live, saved,
-                       **hooked)
+    def backward(saved, operands, cotangent, live, **hook):
+        given = (None,) * residuals + tuple(cotangent) if residuals else cotangent  # none a residual's
+        return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), given, live, saved, **hook)
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
     # Bound by its meaning, the portable program, its launch the realization stating its own pullback (the
-    # templates' products, `_pulled`) and its forward, a named residual the forward's (`Realization.nested`).
+    # templates' products, `_pulled`, hooked too) and its forward, a named residual the forward's (`nested`).
+    pulled = _grouped_bound(backward)
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=_grouped_bound(backward), zero_cotangents=True,
-        unread=(9,) if retained is None else (), nested=not any(named), primal=primal,
-        hooked=_grouped_bound(backward)))
+        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, zero_cotangents=True,
+        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
@@ -391,12 +389,16 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     d_products, works = _worked(d_accs, narrow, compute)
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, operand, d_weights = None, (), None, None
-    laid = None if hook is None else pulled_sides(hook.sides, tokens.shape)
-    if hook is not None and (laid is None or hook.fn is None or len(matrices) > 1 or d_products[0] is None
-                             or any(part is not None for part in (prologue, gather, scatter, applied))):
-        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
-            "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
-            "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
+    consumers = None
+    if hook is not None:
+        laid = pulled_sides(hook.sides, tokens.shape)
+        if laid is None or hook.fn is None or len(matrices) > 1 or d_products[0] is None or any(
+                part is not None for part in (prologue, gather, scatter, applied)):
+            raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+                "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
+                "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
+        consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name), *laid,
+                     tuple(map(jnp.dtype, stored_as)))
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
@@ -417,8 +419,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
             d_lhs, d_prologue, operand = _input_cotangents(
                 pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied,
-                consumers=None if hook is None else (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name),
-                                                     *laid, tuple(map(jnp.dtype, stored_as))))
+                consumers=consumers)
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
