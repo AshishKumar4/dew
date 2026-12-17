@@ -878,13 +878,22 @@ fn eval_build_expr(
         }
         BuildExpr::FuncLookup { func, args } => {
             let mut arg_vals = [0u64; MAX_ARITY];
+            let mut raw_vals = [0u64; MAX_ARITY];
             let mut changed = false;
             for (i, a) in args.iter().enumerate() {
                 let (cv, _, c) = eval_build_expr(egraph, a, env)?;
                 arg_vals[i] = cv;
+                raw_vals[i] = match a {
+                    BuildExpr::Var { var, .. } => env[*var as usize],
+                    _ => cv,
+                };
                 changed |= c;
             }
-            let found = egraph.lookup_func(*func, &arg_vals[..args.len()])?;
+            let found = egraph.lookup_func_mid_apply(
+                *func,
+                &arg_vals[..args.len()],
+                &raw_vals[..args.len()],
+            )?;
             let ret_sort = func.sig().ret;
             let orig = if ret_sort.is_eq_sort() {
                 egraph.rep_enode(ret_sort, found as u32) as Val
@@ -1088,6 +1097,9 @@ fn apply_rule_actions(
                     continue;
                 };
                 changed |= rc;
+                if egraph.has_func_key(*func, &arg_vals[..args.len()]) {
+                    continue;
+                }
                 let (subst_start, subst_len, premise_start, premise_len) =
                     record_pools(egraph, &mut pools_recorded);
                 let witness = FactWitness::RuleDerived {
@@ -1127,6 +1139,9 @@ fn apply_rule_actions(
                     }
                 }
                 if !ok {
+                    continue;
+                }
+                if egraph.has_rel(*rel, &arg_vals[..args.len()]) {
                     continue;
                 }
                 let (subst_start, subst_len, premise_start, premise_len) =

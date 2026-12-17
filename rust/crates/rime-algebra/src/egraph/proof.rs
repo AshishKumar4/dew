@@ -381,6 +381,30 @@ impl<'a> CertEmitter<'a> {
         }
     }
 
+    fn emit_term_vec_congruence(&mut self, vu: Val, vv: Val) -> Result<usize, String> {
+        let eu = &self.egraph.term_vecs[vu as usize].orig_enodes;
+        let ev = &self.egraph.term_vecs[vv as usize].orig_enodes;
+        if eu.len() != ev.len() {
+            return Err("TermVec congruence length mismatch".into());
+        }
+        let mut elem_steps = Vec::with_capacity(eu.len());
+        for (&a_e, &b_e) in eu.iter().zip(ev.iter()) {
+            elem_steps.push(self.prove_enodes_equal(a_e, b_e)?);
+        }
+        let lhs_tv = self.lower_val(Sort::TermVec, vu);
+        let rhs_tv = self.lower_val(Sort::TermVec, vv);
+        let r_start = self.ref_steps.len();
+        self.ref_steps.extend_from_slice(&elem_steps);
+        let tv_step = self.steps.len();
+        self.steps.push(CertStep::Cong {
+            lhs: lhs_tv,
+            rhs: rhs_tv,
+            ref_start: r_start,
+            ref_len: elem_steps.len(),
+        });
+        Ok(tv_step)
+    }
+
     fn emit_congruence(&mut self, u: u32, v: u32) -> Result<usize, String> {
         let nu = &self.egraph.orig_enodes[u as usize];
         let nv = &self.egraph.orig_enodes[v as usize];
@@ -398,28 +422,7 @@ impl<'a> CertEmitter<'a> {
             if arg_sort.is_eq_sort() {
                 child_eq_steps.push(self.prove_enodes_equal(vu as u32, vv as u32)?);
             } else if arg_sort == Sort::TermVec {
-                // Element-by-element congruence over immutable `TermVecEntry::orig_enodes`.
-                let eu = &self.egraph.term_vecs[vu as usize].orig_enodes;
-                let ev = &self.egraph.term_vecs[vv as usize].orig_enodes;
-                if eu.len() != ev.len() {
-                    return Err("TermVec congruence length mismatch".into());
-                }
-                let mut elem_steps = Vec::with_capacity(eu.len());
-                for (&a_e, &b_e) in eu.iter().zip(ev.iter()) {
-                    elem_steps.push(self.prove_enodes_equal(a_e, b_e)?);
-                }
-                let lhs_tv = self.lower_val(Sort::TermVec, vu);
-                let rhs_tv = self.lower_val(Sort::TermVec, vv);
-                let r_start = self.ref_steps.len();
-                self.ref_steps.extend_from_slice(&elem_steps);
-                let tv_step = self.steps.len();
-                self.steps.push(CertStep::Cong {
-                    lhs: lhs_tv,
-                    rhs: rhs_tv,
-                    ref_start: r_start,
-                    ref_len: elem_steps.len(),
-                });
-                child_eq_steps.push(tv_step);
+                child_eq_steps.push(self.emit_term_vec_congruence(vu, vv)?);
             } else {
                 if vu != vv {
                     return Err(format!("congruence value mismatch at arg {i}"));
@@ -559,6 +562,8 @@ impl<'a> CertEmitter<'a> {
             }
             if s.is_eq_sort() {
                 eq_steps.push(self.prove_enodes_equal(orig_v as u32, tgt_v as u32)?);
+            } else if s == Sort::TermVec {
+                eq_steps.push(self.emit_term_vec_congruence(orig_v, tgt_v)?);
             } else {
                 if orig_v != tgt_v {
                     return Err(format!("non-EQ fact congruence mismatch at arg {i}"));
@@ -577,6 +582,8 @@ impl<'a> CertEmitter<'a> {
                 }
                 if rs.is_eq_sort() {
                     eq_steps.push(self.prove_enodes_equal(ov as u32, tv as u32)?);
+                } else if rs == Sort::TermVec {
+                    eq_steps.push(self.emit_term_vec_congruence(ov, tv)?);
                 } else {
                     if ov != tv {
                         return Err("non-EQ fact congruence output mismatch".into());

@@ -1029,6 +1029,43 @@ impl NativeEGraph {
         Some(self.canonical_val_const(sig.ret, row.out))
     }
 
+    /// Looks up a function entry by canonical args first, falling back to un-canonicalized
+    /// pre-rebuild `raw_args` when `dirty_sorts` is non-empty mid-apply.
+    pub fn lookup_func_mid_apply(&self, func: FuncId, canon_args: &[Val], raw_args: &[Val]) -> Option<Val> {
+        let sig = func.sig();
+        let key = TupleKey::from_slice(canon_args);
+        if let Some(&row_idx) = self.funcs[func as usize].key_to_row.get(&key) {
+            let row = &self.funcs[func as usize].rows[row_idx];
+            if row.alive {
+                return Some(self.canonical_val_const(sig.ret, row.out));
+            }
+        }
+        if self.dirty_sorts.iter().any(|&d| d) && raw_args != canon_args {
+            let raw_key = TupleKey::from_slice(raw_args);
+            if let Some(&row_idx) = self.funcs[func as usize].key_to_row.get(&raw_key) {
+                let row = &self.funcs[func as usize].rows[row_idx];
+                if row.alive {
+                    return Some(self.canonical_val_const(sig.ret, row.out));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_func_key(&self, func: FuncId, raw_args: &[Val]) -> bool {
+        let sig = func.sig();
+        debug_assert_eq!(raw_args.len(), sig.args.len());
+        let mut canon_vals = [0u64; MAX_ARITY];
+        for (i, &arg_sort) in sig.args.iter().enumerate() {
+            canon_vals[i] = self.canonical_val_const(arg_sort, raw_args[i]);
+        }
+        let key = TupleKey::from_slice(&canon_vals[..sig.args.len()]);
+        match self.funcs[func as usize].key_to_row.get(&key) {
+            Some(&row_idx) => self.funcs[func as usize].rows[row_idx].alive,
+            None => false,
+        }
+    }
+
     pub fn has_rel(&self, rel: RelId, raw_args: &[Val]) -> bool {
         let sig = rel.sig();
         debug_assert_eq!(raw_args.len(), sig.args.len());
