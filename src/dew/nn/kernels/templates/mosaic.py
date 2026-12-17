@@ -934,21 +934,24 @@ class Transport[Allocated, Opened](abc.ABC):
         smem[...] = value.astype(smem.dtype)
 
     @abc.abstractmethod
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         """Each of `parts` (a register array or `StagedWriter`) written whole to its view of `views`, through
         `smem` where the family stores so. Unless `wait`, the last copy out of `smem` stays in flight as the
-        next work overlaps it, and the caller owns `smem`'s reuse: it waits (`store_wait`) before writing
-        `smem` again, an earlier deferred store's or an add's (`added`) reads of it included, so stores into
-        other tiles stay in flight past the call (`store_wait(stores - 1)` keeps one a tile). A call of
+        next work overlaps it, and the caller owns `smem`'s reuse: it waits (`store_wait`, or the call's own
+        `pending`: at most that many of its deferred stores still reading their tiles before it writes)
+        before writing `smem` again, an earlier deferred store's or an add's (`added`) reads of it included,
+        so stores into other tiles stay in flight past the call (`pending=stores - 1` keeps one a tile). A
+        wait the call makes itself orders its writes, where one its caller made before it would take a
+        barrier of the call's own after it (`stores.stored`'s `entered`). A call of
         several parts through one tile still waits for each part's reads, every earlier store group with it,
         before writing the next; `smem` a tuple of distinct tiles, one a part, each part whole in its own,
         writes them all before their copies, one store group (`stores.stored`)."""
 
-    def stored_apart(self, parts, views, tiles: tuple, *, wait: bool) -> None:
+    def stored_apart(self, parts, views, tiles: tuple, *, wait: bool, pending: int | None = None) -> None:
         """`stored` of `parts` through a tile of each one's own (`tiles`), a part at a time through its own:
         a family whose copies a store group takes writes them all first (`stores.stored`)."""
-        for part, view, tile in zip(parts, views, tiles, strict=True):
-            self.stored((part,), (view,), smem=tile, wait=wait)
+        for index, (part, view, tile) in enumerate(zip(parts, views, tiles, strict=True)):
+            self.stored((part,), (view,), smem=tile, wait=wait, pending=None if index else pending)
 
     def store_wait(self, pending: int, *, landed: bool = False) -> None:
         """Waits until at most `pending` of this thread's deferred stores (`stored(wait=False)`) still read
@@ -1247,7 +1250,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             yield
             return
         if self.staged_ordered:
-            synced(launches.interpreting())
+            synced(bool(launches.interpreting()))
         with _records.scoped(STAGING, value=True):
             yield
         self.published()

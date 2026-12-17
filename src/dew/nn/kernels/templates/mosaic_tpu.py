@@ -987,12 +987,15 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # Its products read VMEM by its own loads: nothing to publish.
         pass
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # Each part staged in `smem` and copied out, each copy awaited before the next part is staged, the
         # last left in flight where `wait` is false and `smem` is a tile its program scope defers the copies
         # of (`_Landings`), whose copy in flight is awaited before `smem` is written.
         if isinstance(smem, tuple):
-            return self.stored_apart(parts, views, smem, wait=wait)
+            self.stored_apart(parts, views, smem, wait=wait, pending=pending)
+            return
+        if pending is not None:
+            self.store_wait(pending)
         _refused_in_flight("stores")
         landings, slot = _landing(smem)
         started = None

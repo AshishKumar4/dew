@@ -1635,7 +1635,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             layout = self.lhs if len(ref.shape) > 1 else self.row if follows == ('rows',) else self.column
             ref[...] = plgpu.load(view, layout=layout, optimized=False)
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # Through `smem` where given, copied out in row blocks as `persist`'s stores are (`store_rows`): an
         # MMA-layout tile stored from registers writes partial 32-byte sectors, which JAX 0.12's global
         # transfers refuse, and its row-sliced copies lay out whole ones. Its copies go through registers,
@@ -1643,8 +1643,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         # A vector (a row's per-row statistics, attention's `[bq]` and `[bk]`) is stored whole from its
         # registers: reloaded from shared memory it takes no layout Mosaic GPU's inference finds (a 64-entry
         # one has no strided layout, which wants a multiple of 128), where its registers keep their own.
+        del pending  # nothing it stores stays in flight
         if isinstance(smem, tuple):
-            return self.stored_apart(parts, views, smem, wait=wait)
+            self.stored_apart(parts, views, smem, wait=wait)
+            return
         for part, view in zip(parts, views, strict=True):
             if smem is None or len(smem.shape) == 1:
                 if isinstance(part, stores.StagedWriter):

@@ -576,12 +576,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Ordered, a write `stores.stored` brackets with its own barrier and commit (`stores.written`).
         written(smem, value, ordered=ordered)
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # An add still reading `smem` (`added`) done first, unless the caller defers and so waits itself
-        # (`Family.stored`): waiting here would drain its other tiles' deferred stores too.
-        if wait:
-            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-        stored(parts, views, smem=smem, wait=wait, entered=wait)
+        # (`Family.stored`, here where it states `pending`): waiting for every store here would drain its
+        # other tiles' deferred stores too. A wait made here, its barrier past every earlier read, orders the
+        # writes.
+        ahead = 0 if wait else pending
+        if ahead is not None:
+            plgpu.wait_smem_to_gmem(ahead, wait_read_only=True)
+        stored(parts, views, smem=smem, wait=wait, entered=ahead is not None)
 
     def store_wait(self, pending: int, *, landed: bool = False) -> None:
         plgpu.wait_smem_to_gmem(pending, wait_read_only=not landed)

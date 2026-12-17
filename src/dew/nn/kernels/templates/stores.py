@@ -324,7 +324,7 @@ def _met() -> None:
     from dew.nn.kernels import launches
     from dew.nn.kernels.templates import mosaic  # it builds on this module
 
-    mosaic.synced(launches.interpreting())
+    mosaic.synced(bool(launches.interpreting()))
 
 
 EXCHANGED_COLUMNS = 32
