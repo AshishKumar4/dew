@@ -207,14 +207,13 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 
 def _recipe_axis(rows: jax.Array):
     """The axes a recipe's map runs its rows' shards along, the first row dimension's, in the order its
-    shards' rows lie (`_local_sizes`): their merged split where every active axis splits them (`rows_split`,
-    Explicit and Auto together: rows typed `P("fsdp")` beside an Auto data axis ran each data shard's rows
-    twice, row 17368), else their Explicit placement's, the other axes replicating a device's rows (two
-    decode rows on fsdp, which an Auto data axis splits no further); None where neither splits them."""
-    if (split := rows_split(rows)) is not None:
-        return split[0]
-    placed = explicit_spec(rows)
-    return None if placed is None else placed.spec[0]
+    shards' rows lie (`_local_sizes`): its merged placement (`sharding.rows_on_mesh`: its Explicit axes and
+    the Auto axes its layout lays it on that divide what they leave, rows typed `P("fsdp")` beside an Auto
+    data axis split on both, where each data shard's rows ran twice, row 17368), every other active axis
+    replicating a device's rows (four decode rows on fsdp and data, which a sequence axis splits no
+    further); None where none splits them."""
+    split = rows_on_mesh(rows)
+    return split[0] if len(split) else None
 
 
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,

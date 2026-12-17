@@ -621,6 +621,36 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
     np.testing.assert_array_equal(np.asarray(d_matrix), np.sum([leaves[2] for leaves in each], axis=0))
 
 
+def test_a_recipe_projection_of_decode_rows_maps_them_on_every_axis_splitting_them():
+    """Row 17368 review: four decode rows typed on an Explicit fsdp axis beside Auto data and sequence ones
+    (`MeshSpec(fsdp=2, sequence=2, explicit=("fsdp",))`): the recipe's map runs them along fsdp and data,
+    which their layout lays them on (`sharding.rows_on_mesh`), the sequence axis replicating this rank-two
+    call's rows, where it ran each data shard's rows twice; each device's rows their product alone, integers
+    so every quantization and sum is exact."""
+    from dew.mesh import DEFAULT_RULES, spec_axes
+    from dew.nn.programs import equations as program_equations
+
+    rng = np.random.default_rng(31)
+    rows = jnp.asarray(rng.integers(-3, 4, size=(4, 256)), jnp.float32)
+    matrix = jnp.asarray(rng.integers(-3, 4, size=(256, 256)), jnp.float32)
+
+    def decoded(rows, matrix):
+        with generation.run_precision(FP8), projection_role("mlp"):
+            return projections.dot_general(jax.lax.dot_general)(rows, matrix, (((1,), (0,)), ((), ())))
+
+    alone = np.concatenate([np.asarray(jax.jit(decoded)(rows[i:i + 1], matrix)) for i in range(4)])
+    mesh = MeshSpec(fsdp=2, sequence=2, explicit=("fsdp",)).build(jax.devices()[:8])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None))
+        placed = jax.device_put(rows, split)
+        traced = jax.make_jaxpr(decoded)(placed, matrix).jaxpr
+        value = jax.jit(decoded)(placed, matrix)
+    specs = [spec for eq in program_equations(traced) if eq.primitive.name == "shard_map"
+             for spec in eq.params["in_specs"]]
+    assert [spec_axes(spec) for spec in specs if spec_axes(spec)] == [{"data", "fsdp"}], specs
+    np.testing.assert_array_equal(np.asarray(value), alone)
+
+
 def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_share_of_each_group():
     """Row 4859: `projections._local_sizes`, cutting sizes that count every device's rows to its share.
     Integers: every quantization and sum exact."""
