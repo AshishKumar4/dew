@@ -467,13 +467,17 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
         return jax.lax.while_loop(lambda carry: carry[0] < 3, body, (0, jnp.zeros((), jnp.bfloat16)))[1]
 
     def while_carried(params, x):
-        # The kernel carried as it entered, each iteration reading it.
+        # The kernel carried as it entered, each iteration reading it; its predicate reads it too, so JAX
+        # keeps it a carry (`while_loop` makes a carry its body forwards and its predicate never reads a
+        # constant).
         def body(carry):
             step, kernel, total = carry
             return step + 1, kernel, total + (narrow(x) @ narrow(kernel)).sum()
 
-        return jax.lax.while_loop(lambda carry: carry[0] < 3, body,
-                                  (0, params["kernel"], jnp.zeros((), jnp.bfloat16)))[2]
+        def going(carry):
+            return (carry[0] < 3) & (narrow(carry[1])[0, 0] > -jnp.inf)
+
+        return jax.lax.while_loop(going, body, (0, params["kernel"], jnp.zeros((), jnp.bfloat16)))[2]
 
     def mapped(params, x):
         mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
