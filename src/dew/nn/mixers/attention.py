@@ -377,8 +377,9 @@ class _Masking(NamedTuple):
     query_places: jax.Array | None
     query_slots: jax.Array | None = None
     reads: jax.Array | None = None
-    """A decode step's count of its keys `[B]` where they are the keys it reads alone, in their slots' order
-    (a QSA step's kept keys, `_gathered`), which its decode route reads as a cache's lengths."""
+    """A cached call's count of each query's keys `[B, S]` where its keys `[B, S, K, kv_heads, width]` are
+    each query's own, the keys it reads alone in their slots' order (a QSA call's kept keys, `_gathered`),
+    which its decode route reads as a cache's lengths, a query a row."""
 
 
 INDEX_KEYS, INDEX_PLACES = "index_keys", "index_places"
@@ -1459,8 +1460,8 @@ class CausalSelfAttention(nn.Module):
             # The cache keeps the windows its keys' documents close, whatever this call sees or observes.
             starts = self._starts_written(store, append.positions)
             self._windows_closed(store, append.positions, starts)
-            if gathers and S == 1 and masking.mask is masking.cursor:
-                return self._gathered(masking, query, store, starts[:, 0], append, turn)
+            if gathers and self._gathers_each(masking, S):
+                return self._gathered(masking, query, store, starts, append, turn)
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
             bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
@@ -1514,28 +1515,47 @@ class CausalSelfAttention(nn.Module):
             return rotate(blocks, cos, sin)
         return turn
 
-    def _gathered(self, masking: _Masking, query, store: KVStore, start, append, turn) -> _Masking:
-        """A decode step's attention over its kept keys alone (`decode_slots`, the cache's windows normed and
-        turned by `turn` as this call's indexer norms them): its cache's keys and values at their slots,
-        their count its reads (`_attended`), the decode route's over them (Mosaic GPU's FlashDecode split
-        where it runs), so neither its selection nor its attention passes over the cache's capacity."""
-        key, value, reads = self._kept(store, query, start, append.positions[:, 0], turn)
+    def _gathers_each(self, masking: _Masking, queries: int) -> bool:
+        """Whether a cached call's queries each read the keys they keep alone (`_gathered`): a decode step's
+        one, its cache's decode masks its own; or a cached call's several (a speculative block, a short
+        continuation) in documents of their own, no fork's ancestors among their keys, while its queries'
+        kept keys are fewer than a row's slots (`[B, S, K]` gathered against `[B, S, capacity]` masked). A
+        query sees its own document's keys alone either way, its windows and prefix all of them where its
+        document holds no more windows than it keeps."""
+        assert self.qsa is not None
+        if queries == 1:
+            return masking.mask is masking.cursor
+        kept = self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
+        return (masking.mask is None and masking.runs is None and masking.query_slots is None
+                and queries * kept <= self.ctx.max_seq_len)
+
+    def _gathered(self, masking: _Masking, query, store: KVStore, starts, append, turn) -> _Masking:
+        """A cached call's attention, each query over its kept keys alone (`decode_slots`, the cache's
+        windows normed and turned by `turn` as this call's indexer norms them, each query's document's from
+        `starts` `[B, S]`): its cache's keys and values at their slots `[B, S, K, kv_heads, width]`, their
+        counts its reads (`_attended`), each query's the decode route's over its own (Mosaic GPU's
+        FlashDecode split where it runs), so neither its selection nor its attention passes over the cache's
+        capacity or masks it."""
+        key, value, reads = self._kept(store, query, starts, append.positions, turn)
         return masking._replace(key=key, value=value, causal=False, window=None,
                                 mask=None, documents=None, max_segments=None, cursor=None, starts=None,
                                 groups=_Groups(), valid=None, runs=None, query_places=None, reads=reads)
 
     def _kept(self, store: KVStore, query, start, place, turn):
-        """Decoding rows' kept keys and values (`decode_slots`, their indexer queries `query` `[B, 1, heads,
-        width]` at slots `place` `[B]` of documents from `start` `[B]`, the cache's windows turned by
-        `turn`), read where they lie, a paged cache's through its rows' tables (`KVStore.gather`), and their
-        count."""
+        """Decoding queries' kept keys and values `[B, Q, K, kv_heads, width]` (`decode_slots`, their indexer
+        queries `query` `[B, Q, heads, width]` at slots `place` `[B, Q]` of documents from `start` `[B, Q]`,
+        the cache's windows turned by `turn`), read where they lie, a paged cache's through its rows' tables
+        (`KVStore.gather`), and their counts `[B, Q]`."""
         assert self.qsa is not None
-        # A padding row (its slot -1) keeps nothing past its slot 0, and reads it, so its (unused) output
+        # A padding query (its slot -1) keeps nothing past its slot 0, and reads it, so its (unused) output
         # stays finite.
         start = jnp.where(place >= 0, start, 0)
         windows, firsts = store.entries(INDEX_WINDOWS), store.entries(INDEX_FIRSTS)
         slots, count = decode_slots(self.qsa, query, windows, firsts, start, place, turn, self.indexer)
-        return *store.gather(slots), jnp.maximum(count, 1)
+        batch, queries, kept = slots.shape
+        key, value = (read.reshape(batch, queries, kept, *read.shape[2:])
+                      for read in store.gather(slots.reshape(batch, queries * kept)))
+        return key, value, jnp.maximum(count, 1)
 
     @property
     def _reads_places(self) -> bool:
@@ -1549,7 +1569,16 @@ class CausalSelfAttention(nn.Module):
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
          key_places, groups, valid, runs, query_places, query_slots, reads) = masking
         if reads is not None:
-            return self._decode_attention(query, key, value, reads, None, sinks, gate=gate)
+            # Each query over its own kept keys (`_gathered`): a row of the decode route's a query.
+            B, S = query.shape[:2]
+
+            def apart(x):
+                return None if x is None else x.reshape(B * S, 1, *x.shape[2:])
+
+            keys, values = (x.reshape(B * S, *x.shape[2:]) for x in (key, value))
+            attention = self._decode_attention(apart(query), keys, values, reads.reshape(-1), None, sinks,
+                                               gate=apart(gate))
+            return attention.reshape(B, S, *attention.shape[2:])
         B, S = query.shape[:2]
         blocks, images = groups.block_groups, groups.image_groups
         held = (None if (valid is None and runs is None) or window is None
@@ -1745,8 +1774,9 @@ class CausalSelfAttention(nn.Module):
         piece_starts = self._starts_written(store, prompt, owners)
         self._windows_closed(store, prompt, piece_starts, owners)
         turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES))
-        kept_keys = self._kept(store, indexed[:rows, None], started[:, 0], positions[:rows], turn)
-        decoded = self._decode_attention(query[0, :rows, None], *kept_keys, None, self.sinks)
+        key, value, reads = self._kept(store, indexed[:rows, None], started, decoding, turn)
+        decoded = self._decode_attention(query[0, :rows, None], key[:, 0], value[:, 0], reads[:, 0], None,
+                                         self.sinks)
         real = filled_slots(held[owners], capacity)
         windows = store.entries(INDEX_WINDOWS, rows=owners), store.entries(INDEX_FIRSTS, rows=owners)
         bits = piece_bits(self.qsa, indexed[rows:].reshape(pieces, width, *indexed.shape[1:]), *windows,

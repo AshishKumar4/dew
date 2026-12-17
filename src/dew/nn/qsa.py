@@ -345,16 +345,20 @@ def window_slots(spec: QSA, firsts) -> jax.Array:
 
 
 def decode_slots(spec: QSA, query, blocks, firsts, start, place, turn, indexer: QSAIndexer):
-    """A decoding query's keys (the module doc's step 3) as the cache's slots `[B, budget + ratio - 1]` it
-    reads and their count `[B]`, its query `[B, 1, heads, width]` turned already, at slot `place` `[B]` of a
-    document from slot `start` `[B]`: the windows of its document it sees whole among the cache's (their
-    means `blocks` and first slots `firsts`, `closed_windows`' entries, each at its own: a paged cache's
-    entry another row left names another), normed and turned by `turn` (`_block_keys`, the call's own),
-    scored and kept as `qsa_bits` keeps a query's, then its unfinished prefix, in slot order, the slots past
-    the count 0. The windows' scores and choice `[B, 1, G]` sown as every indexer sows its own (`_sown`)."""
-    chosen = _windows_chosen(spec, query, blocks, firsts, start[:, None], place[:, None], turn, indexer)[:, 0]
-    return rows_mapped(functools.partial(_kept_slots, ratio=spec.indexer_compress_ratio, kept=spec.blocks),
-                       chosen, firsts, start, place)
+    """Each decoding query's keys (the module doc's step 3) as the cache's slots `[B, Q, budget + ratio - 1]`
+    it reads and their counts `[B, Q]`, its queries `[B, Q, heads, width]` turned already, each at slot
+    `place` `[B, Q]` (-1 none) of a document from slot `start` `[B, Q]`: the windows of its document it sees
+    whole among its row's (their means `blocks` and first slots `firsts`, `closed_windows`' entries, each at
+    its own: a paged cache's entry another row left names another), normed and turned by `turn`
+    (`_block_keys`, the call's own), scored and kept as `qsa_bits` keeps a query's (`_windows_chosen`), then
+    its unfinished prefix, in slot order, the slots past the count 0: a decode step's one query, or a cached
+    call's several (a speculative block's), each over its own."""
+    batch, count = place.shape
+    chosen = _windows_chosen(spec, query, blocks, firsts, start, place, turn, indexer)
+    kept = functools.partial(_kept_slots, ratio=spec.indexer_compress_ratio, kept=spec.blocks)
+    slots, held = rows_mapped(kept, chosen.reshape(batch * count, -1), jnp.repeat(firsts, count, axis=0),
+                              start.reshape(-1), place.reshape(-1))
+    return slots.reshape(batch, count, -1), held.reshape(batch, count)
 
 
 def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, turn, indexer: QSAIndexer) -> jax.Array:

@@ -13,7 +13,8 @@ from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from serving_support import Served, assert_served_as_exact
-from test_causal_transformer import decoded_against_full, tiny as decoder
+from reference_error import assert_as_exact
+from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration
 from dew.inference.serving import PagedKV
@@ -37,7 +38,8 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 on."""
 
 SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
-         "served qsa": 16, "served qsa, paged": 16, "served qsa, paged in pieces": 16}
+         "qsa blocked decode": 16, "qsa blocked decode, gated and paged": 16, "served qsa": 16,
+         "served qsa, paged": 16, "served qsa, paged in pieces": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -94,7 +96,8 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
 
     def stepped(module, blocks, firsts, keys, documents, place, start, query):
         start = jnp.where(place >= 0, start, 0)
-        kept, count = decode_slots(spec, query, blocks, firsts, start, place, turn, module)
+        kept, count = (each[:, 0] for each in decode_slots(spec, query, blocks, firsts, start[:, None],
+                                                            place[:, None], turn, module))
         own = jnp.take_along_axis(documents, jnp.maximum(place, 0)[:, None], axis=1)
         visible = (jnp.arange(capacity)[None] <= place[:, None]) & (documents == own)
         return kept, count, qsa_selection(spec, query, keys, visible[:, None], turn, module)[:, 0]
@@ -150,6 +153,36 @@ def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
 
 
 @attending("reference")
+@pytest.mark.parametrize("label", ["qsa blocked decode", "qsa blocked decode, gated and paged"])
+def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_passes(label):
+    """A decoder of QSA layers over 32 slots, prefilled with three tokens and continued by cached calls of
+    four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_gathered`:
+    `[B, 4, K]` gathered, where the call masked `[B, 4, 32]` and scored every slot), its output gated or not,
+    its cache dense or in pages of 8: on par with its full passes (check 1), its queries discarding windows
+    from six keys on."""
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32,
+                    kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
+                    output_gate="gated" in label)
+    prompt, block, length = 3, 4, 19
+
+    def blocked(params, ids):
+        cache = allocated_cache(model, params, ids.shape[0])
+        out, held = model.apply({**params, "cache": cache}, ids[:, :prompt], decode=True, mutable=["cache"])
+        logits = [out[:, -1:]]
+        for begin in range(prompt, length, block):
+            out, held = model.apply({**params, "cache": held["cache"]}, ids[:, begin:begin + block],
+                                    decode=True, mutable=["cache"])
+            logits.append(out)
+        return jnp.concatenate(logits, axis=1)
+
+    def full(model):
+        return jax.jit(lambda params, ids: model.apply(params, ids)[:, prompt - 1:])
+
+    assert_as_exact(jax.jit(blocked), full(model), drawn(model, batch=4, length=length), label,
+                    seeds=SEEDS[label], truth_fn=full(float64(model)))
+
+
+@attending("reference")
 @pytest.mark.parametrize("label", ["served qsa", "served qsa, paged", "served qsa, paged in pieces"])
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
     """A server of four rows over a QSA decoder, its prompts admitted in the step its rows decode in (a mixed
@@ -165,19 +198,22 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
                            seeds=(SEEDS[label],) * 2, budget=8)
 
 
-def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_capacity():
-    """A QSA decoder's cached step over 96 slots (48 windows, of which a query keeps two and its prefix), the
-    work its outputs read (dead code dropped): its indexer scores the cache's windows and its attention the
-    five keys it keeps, so no product reads the cache's 96 keys (where its selection scored every slot and
-    its attention read them all), and its documents' first slots are carried by the slots it writes and
-    its document continues the slot's before it, so no running scan, sort, top-k or reduction reads them
-    (where each step ran a running maximum over the cache's documents, and a maximum over its row's)."""
+@pytest.mark.parametrize("queries", [1, 4])
+def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_capacity(queries):
+    """A QSA decoder's cached step over 96 slots (48 windows, of which a query keeps two and its prefix), or
+    its cached call of four queries (a speculative block's verify, row 17377), the work its outputs read
+    (dead code dropped): its indexer scores the cache's windows and its attention each query's five kept
+    keys, so no product reads the cache's 96 keys (where its selection scored every slot and its attention
+    read them all through a `[B, S, 96]` mask), and its documents' first slots are carried by the slots it
+    writes and its document continues the slot's before it, so no running scan, sort, top-k or reduction
+    reads them (where each step ran a running maximum over the cache's documents, and a maximum over its
+    row's)."""
     from jax._src.interpreters import partial_eval
 
     capacity = 96
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
-    ids = jnp.zeros((2, 1), jnp.int32)
-    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    ids = jnp.zeros((2, queries), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
     cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
 
     def step(params, cache, ids):
@@ -340,11 +376,13 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
 
 
 @COMPILES_ON_CPU
-def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_rows():
-    """A decode step's window writes (`cached`) and kept keys (`decode_slots`) over four rows an
-    Explicit fsdp axis splits beside two Auto data replicas, lowered for B300s: each of their maps over rows
-    (`rows_mapped`, the top-k mask's own) places its rows on both axes, each device's one row its own, so
-    no device computes a row its data replica holds as well."""
+@pytest.mark.parametrize("queries", [1, 4])
+def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_rows(queries):
+    """A decode step's (or a cached call's of four queries, a speculative block's) window writes (`cached`)
+    and kept keys (`decode_slots`) over four rows an Explicit fsdp axis splits beside two Auto data replicas,
+    lowered for B300s: each of their maps over rows (`rows_mapped`, the top-k mask's own) places its rows on
+    both axes, each device's own row's queries alone, so no device computes a row its data replica holds as
+    well."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -360,14 +398,14 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
 
     def step(module, blocks, firsts, starts, keys, documents, slots, query):
         blocks, firsts, _, at = cached(spec, blocks, firsts, starts, keys, documents, slots)
-        return decode_slots(spec, query, blocks, firsts, at[:, 0], slots[:, 0], turn, module)
+        return decode_slots(spec, query, blocks, firsts, at, slots, turn, module)
 
     variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
                                                     method=lambda module, x: module.pooled(module(x)[1])))
     shapes = (((rows, windows, 16), jnp.bfloat16), ((rows, windows), jnp.int32),
               ((rows, capacity), jnp.int32), ((rows, capacity, 16), jnp.bfloat16),
-              ((rows, capacity), jnp.int32), ((rows, 1), jnp.int32),
-              ((rows, 1, 2, 16), jnp.bfloat16))
+              ((rows, capacity), jnp.int32), ((rows, queries), jnp.int32),
+              ((rows, queries, 2, 16), jnp.bfloat16))
     devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
     mixed = Mesh(devices, ("data", "fsdp"), axis_types=(AxisType.Auto, AxisType.Explicit))
     with nn.logical_axis_rules(DEFAULT_RULES), compiling_for("sm103", mixed), jax.set_mesh(mixed):
@@ -379,4 +417,4 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
         traced.lower()
     maps = [(eq.params["in_specs"][0][0], eq.params["jaxpr"].invars[0].aval.shape[0])
             for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive.name == "shard_map"]
-    assert maps and all(each == (("data", "fsdp"), 1) for each in maps), maps
+    assert maps and all(spec == ("data", "fsdp") and held in (1, queries) for spec, held in maps), maps
