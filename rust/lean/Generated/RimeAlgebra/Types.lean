@@ -464,11 +464,12 @@ structure validate.replay.EquationalCert where
   claims : alloc.vec.Vec validate.replay.Claim
 
 /-- [rime_algebra::validate::replay::CertFault]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 171:0-190:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 171:0-193:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.replay.CertFault where
 | Layout : validate.replay.CertFault
+| Table : validate.replay.CertFault
 | Index : validate.replay.CertFault
 | Premise : validate.replay.CertFault
 | Cong : validate.replay.CertFault
@@ -479,14 +480,14 @@ inductive validate.replay.CertFault where
 | Claim : validate.replay.CertFault
 
 /-- [rime_algebra::validate::replay::CertRejected]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 195:0-198:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 198:0-201:1
     Visibility: public -/
 structure validate.replay.CertRejected where
   step : Std.Usize
   fault : validate.replay.CertFault
 
 /-- [rime_algebra::validate::replay::Concl]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 203:0-206:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 206:0-209:1 -/
 @[discriminant isize]
 inductive validate.replay.Concl where
 | Eq :
@@ -497,7 +498,7 @@ inductive validate.replay.Concl where
 | Holds : Std.U16 → Std.Usize → Std.Usize → validate.replay.Concl
 
 /-- [rime_algebra::validate::replay::Replay]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 210:0-213:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 213:0-216:1 -/
 structure validate.replay.Replay where
   concls : alloc.vec.Vec validate.replay.Concl
   concl_args : alloc.vec.Vec Std.Usize

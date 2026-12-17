@@ -1287,14 +1287,14 @@ fn vec_of(types: &[NodeType], ch: &[usize]) -> Result<NodeType, Fault> {
     }
 }
 
-/// Whether `s` names one of the DAG's strings (its string spans laid out, so never empty).
-pub(crate) fn names_str(dag: &CheckedDag, s: u32) -> bool {
-    (s as usize) < dag.str_indptr.len() - 1
+/// Whether `s` names one of the strings `str_indptr` lays out (laid out, so never empty).
+pub(crate) fn names_str(str_indptr: &[usize], s: u32) -> bool {
+    (s as usize) < str_indptr.len() - 1
 }
 
 /// A string atom: its index names one of the DAG's strings.
 fn str_atom(dag: &CheckedDag, s: u32) -> Result<NodeType, Fault> {
-    if names_str(dag, s) {
+    if names_str(&dag.str_indptr, s) {
         Ok(NodeType::Str)
     } else {
         Err(Fault::Str)

@@ -304,10 +304,10 @@ def guarantees : List Guarantee := [
       out, every node fits its language's signatures and its root has the language's sort" },
   -- The solver boundary's certificates: a replayed certificate proves its claims.
   { entry := `rime_algebra.validate.replay.check_cert, proof := `Rime.Algebra.check_cert_sound
-    domain := "every certificate over a laid-out rule table whose steps, each appending at most \
-      its seed's, step's and head's arguments, fit a usize: in every model of agreement where \
-      the table's rows are sound and the certificate's seeds hold, each accepted claim's source \
-      and extracted terms agree at the level reported" },
+    domain := "every rule table and every certificate whose steps, each appending at most its \
+      seed's, step's and head's arguments, fit a usize: in every model of agreement where the \
+      table's rows are sound and the certificate's seeds hold, each accepted claim's source and \
+      extracted terms agree at the level reported" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"

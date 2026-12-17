@@ -171,6 +171,9 @@ pub struct EquationalCert {
 pub enum CertFault {
     /// The term table, or the step or seed spans, are malformed.
     Layout,
+    /// The rule table is malformed: a span out of shape, a pattern string it does not hold, or a
+    /// row's guard or head argument outside the row's pattern nodes.
+    Table,
     /// A step, seed, term or claim index out of range, or a step citing a later one.
     Index,
     /// A step whose premise concludes the wrong kind of thing, or the wrong terms.
@@ -461,7 +464,7 @@ fn same_bytes(x: &[u8], y: &[u8]) -> bool {
 fn same_op(dag: &CheckedDag, table: &RuleTable, got: CheckedOp, want: CheckedOp) -> bool {
     match (got, want) {
         (CheckedOp::StrLit(a), CheckedOp::StrLit(b)) => {
-            names_str(dag, a)
+            names_str(&dag.str_indptr, a)
                 && same_bytes(
                     str_at(&dag.str_bytes, &dag.str_indptr, a),
                     str_at(&table.str_bytes, &table.str_indptr, b),
@@ -897,10 +900,76 @@ fn step(
     }
 }
 
+/// Whether every index in `xs` is below `n`.
+fn all_below(xs: &[usize], n: usize) -> bool {
+    let mut k = 0;
+    while k < xs.len() && xs[k] < n {
+        k += 1;
+    }
+    k == xs.len()
+}
+
+/// Whether every pattern string of the table is one of its strings.
+fn pat_strs_named(t: &RuleTable) -> bool {
+    let mut ok = true;
+    let mut g = 0;
+    while ok && g < t.pats.len() {
+        if let Pat::Op(CheckedOp::StrLit(b)) = t.pats[g] {
+            ok = names_str(&t.str_indptr, b);
+        }
+        g += 1;
+    }
+    ok
+}
+
+/// Whether row `r`'s guard and head arguments are all among its pattern nodes.
+fn row_args_closed(t: &RuleTable, r: usize) -> bool {
+    let np = t.pat_rows[r + 1] - t.pat_rows[r];
+    let mut ok = true;
+    let mut g = t.guard_rows[r];
+    while ok && g < t.guard_rows[r + 1] {
+        ok = all_below(&t.guard_args[t.guard_indptr[g]..t.guard_indptr[g + 1]], np);
+        g += 1;
+    }
+    ok && all_below(&t.head_args[t.head_indptr[r]..t.head_indptr[r + 1]], np)
+}
+
+/// Whether the table is laid out: its pattern, guard and head spans well formed over its rows,
+/// every pattern string one of its strings and each row's guard and head arguments among the row's
+/// pattern nodes.
+fn table_laid(t: &RuleTable) -> bool {
+    let rows = t.levels.len();
+    let mut ok = spans_ok(&t.pat_rows, t.pats.len())
+        && t.pat_rows.len() - 1 == rows
+        && spans_ok(&t.pat_indptr, t.pat_children.len())
+        && t.pat_indptr.len() - 1 == t.pats.len()
+        && spans_ok(&t.str_indptr, t.str_bytes.len())
+        && spans_ok(&t.guard_rows, t.guards.len())
+        && t.guard_rows.len() - 1 == rows
+        && spans_ok(&t.guard_indptr, t.guard_args.len())
+        && t.guard_indptr.len() - 1 == t.guards.len()
+        && t.heads.len() == rows
+        && spans_ok(&t.head_indptr, t.head_args.len())
+        && t.head_indptr.len() - 1 == rows
+        && pat_strs_named(t);
+    let mut r = 0;
+    while ok && r < rows {
+        ok = row_args_closed(t, r);
+        r += 1;
+    }
+    ok
+}
+
 /// The level each claim holds at, under the certificate's seeds: every step's conclusion recomputed
 /// from the steps before it and the table, each claim's step concluding that its source agrees with
 /// its extracted term.
 pub fn check_cert(cert: &EquationalCert, table: &RuleTable) -> Result<Vec<Level>, CertRejected> {
+    if !table_laid(table) {
+        return Err(CertRejected {
+            step: 0,
+            fault: CertFault::Table,
+        });
+    }
     let laid_out = check_layout(&cert.terms).is_ok()
         && spans_ok(&cert.step_indptr, cert.step_args.len())
         && cert.step_indptr.len() - 1 == cert.steps.len()
@@ -1153,6 +1222,29 @@ mod tests {
             ],
         );
         assert_eq!(check(&c), Ok(vec![Level::Exact, Level::Reorders]));
+    }
+
+    #[test]
+    fn rejects_a_table_whose_rows_reach_outside_their_spans() {
+        let c = cert(vec![(CertStep::Refl(4), vec![])], vec![]);
+        assert_eq!(check_cert(&c, &table()), Ok(vec![]));
+        let mut head_past_row = table();
+        head_past_row.head_args[1] = 4;
+        let mut guard_past_row = table();
+        guard_past_row.guard_args[0] = 4;
+        let mut unheld_string = table();
+        unheld_string.pats[0] = Pat::Op(CheckedOp::StrLit(0));
+        let mut row_without_head = table();
+        row_without_head.heads.pop();
+        for t in [head_past_row, guard_past_row, unheld_string, row_without_head] {
+            assert_eq!(
+                check_cert(&c, &t),
+                Err(CertRejected {
+                    step: 0,
+                    fault: CertFault::Table
+                })
+            );
+        }
     }
 
     #[test]

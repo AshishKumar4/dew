@@ -477,14 +477,14 @@ theorem term_ty (o : Option (alloc.vec.Vec Std.Usize)) (d : Std.U32) :
       ty = (o.map vdims).map fun dims => .term (dims, d.val) := by
   cases o <;> rfl
 
-theorem names_str_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.length) :
-    names_str dag s ⦃ b => b = decide (s.val < dag.str_indptr.length - 1) ⦄ := by
+theorem names_str_spec (ip : Slice Std.Usize) (s : Std.U32) (h : 0 < ip.length) :
+    names_str ip s ⦃ b => b = decide (s.val < ip.length - 1) ⦄ := by
   unfold names_str
   simp only [lift, bind_ok]
-  have h1 : 1 ≤ (alloc.vec.Vec.len dag.str_indptr).val := by
-    rw [alloc.vec.Vec.len_val]; omega
+  have h1 : 1 ≤ (Slice.len ip).val := by
+    rw [Slice.len_val]; omega
   step as ⟨i2, hi2⟩
-  rw [alloc.vec.Vec.len_val] at hi2
+  rw [Slice.len_val] at hi2
   simp only [decide_eq_decide]
   rw [UScalar.lt_equiv, u32_usize, hi2]
 
@@ -492,7 +492,9 @@ theorem str_atom_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.l
     str_atom dag s ⦃ r =>
       r = if s.val < dag.str_indptr.length - 1 then .Ok .Str else .Err .Str ⦄ := by
   unfold str_atom
-  step with names_str_spec dag s h as ⟨b, hb⟩
+  step with names_str_spec (alloc.vec.Vec.deref dag.str_indptr) s (by rw [deref_length]; exact h)
+    as ⟨b, hb⟩
+  rw [deref_length] at hb
   by_cases hl : s.val < dag.str_indptr.length - 1
   · rw [if_pos' (by rw [hb]; exact decide_eq_true hl), if_pos' hl]
     simp only [WP.spec_ok]
