@@ -209,6 +209,22 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
         strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
 
 
+def test_a_fit_called_inside_its_callers_handler_raises_the_failure_its_own_close_meets():
+    """A fit its caller runs inside a handler of the caller's own failure, which trains to its end and then
+    fails to close its training stream: the close's failure is the fit's, raised, never noted on the
+    caller's failure as on a failure of the run's own (`Trainer._closed`: the run's own failure handed to
+    it, never one an enclosing handler holds)."""
+    class Unclosable(Counting):
+        def close(self) -> None:
+            raise OSError("a stream this run cannot close")
+
+    with pytest.raises(OSError, match="cannot close"):
+        try:
+            raise LookupError("a failure the caller is handling")
+        except LookupError:
+            make_trainer().fit(dataset(Unclosable), steps=1, log_every=1)
+
+
 class FailingWarm(Regression):
     """A regression whose validation programs fail to compile over shapes (a warm's), as a device refusing a
     program would, and score as any do over the live weights."""
