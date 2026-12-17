@@ -36,7 +36,7 @@ from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, row_streams
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
-from .decoder_block import RematPolicy, Rematted, SpanPhase, scanned_remat, span_phase
+from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -97,11 +97,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     and a plain run's in a pass the loop recomputes (`bank` None, `carry` its stream alone) reading none.
     It returns the stream past the last sub-block, beside the state past it where `carry` holds one, each
     sub-block's offset written in the state's dtypes (`SpanState.closed`'s). Under a rung saying so
-    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint, as
-    the forward keeping the endpoints alone runs it (`decoder_block.span_phase`). What the layers sow is
-    stacked on the run's iteration axis, as the run's scan stacks it, a box its module made naming that axis
-    none (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters and collections, a
-    box's names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them (row 16971).
+    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint, by
+    the one program the forward keeping the endpoints alone runs (`decoder_block.span_forward`). What the
+    layers sow is stacked on the run's iteration axis, as the run's scan stacks it, a box its module made
+    naming that axis none (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters
+    and collections, a box's names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them
+    (row 16971).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
@@ -158,7 +159,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         if policy is not None:
             row = jax.checkpoint(fixed_remat(row), policy=policy, prevent_cse=False)
 
-        def scanned(weights, others, rngs, rows, stream, initial, fixed, row_weights, metadata, hoisted, held,
+        def scanned(weights, others, rngs, rows, stream, initial, fixed, row_weights, metadata, hoisted,
                     *, pulled: bool):
             # Each sub-block's endpoint and sows, a row each, by the staged program over what it closes over
             # (`hoisted`), and where `pulled` its pullback, theirs among its cotangents.
@@ -190,17 +191,15 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
 
         operands = (weights, others, rngs, rows, stream, initial, fixed, (read_weights, _cache.ambient()))
         # The sub-block's program, staged in the forward's context, and the values it closes over that a
-        # derivative moves (an interceptor's trainable coefficient), operands of the span's rule each: one
-        # keeping its pullbacks, or where the reverse recomputes it, the forward's and the replay's apart
-        # (`span_phase`, row 17115's review), each its own values beside it.
-        staged = functools.partial(_staged, row, operands, arrays, moving)
-        program, hoisted = staged(phase=None if pulled else 'forward')
-        replay, held = (program, hoisted) if pulled else staged(phase='replay')
-        reverse = functools.partial(_pulled, _row_of(replay), count, moving)
+        # derivative moves (an interceptor's trainable coefficient), operands of the span's rule: one keeping
+        # its pullbacks, or where the reverse recomputes it, the one program its forward runs and its reverse
+        # replays (`span_forward`), so the replay recomputes the endpoints the forward kept exactly.
+        program, hoisted = _staged(row, operands, arrays, moving, forward=not pulled)
+        reverse = functools.partial(_pulled, _row_of(program), count, moving)
         spanned = bind(
             Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
             Realization(value, forward=forward, nested=False, pulled=reverse))
-        return spanned(*operands, arrays, list(hoisted), list(held))
+        return spanned(*operands, arrays, list(hoisted))
 
     endpoints, sown = applied_in_scope(run, spanning)
     for name, tree in with_stacked_axes(sown, 1).items():
@@ -210,30 +209,30 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
 
 
 def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, ...], *,
-            phase: SpanPhase | None) -> tuple[Callable, list]:
-    """The program of a span's sub-block `row` that its reverse recomputes (`_pulled`), staged where the
-    forward calls it (`jax.closure_convert`) over the first of the span's stacked `operands` (its weights,
-    collections, streams and rows; its stream, initial offsets, fixed sources and row weights whole), in the
-    forward's own context: the method interceptors installed around the call and a quantization's hooks (a
-    direct `qwix.quantize_model`'s, installed for the model's call alone), which a reverse run after that call
-    returned no longer meets (row 17115's review); in a `phase` of a span whose reverse recomputes it, its
-    layers outside their checkpoint where their rung says so (`span_phase`). The program, and the values it
-    closes over that a derivative moves, which the span's rule takes as operands, their cotangents its own."""
+            forward: bool) -> tuple[Callable, list]:
+    """The program of a span's sub-block `row`, staged where the forward calls it (`jax.closure_convert`)
+    over the first of the span's stacked `operands` (its weights, collections, streams and rows; its stream,
+    initial offsets, fixed sources and row weights whole), in the forward's own context: the method
+    interceptors installed around the call and a quantization's hooks (a direct `qwix.quantize_model`'s,
+    installed for the model's call alone), which a reverse run after that call returned no longer meets (row
+    17115's review). In the `forward` of a span whose reverse recomputes it, its layers run outside their
+    checkpoint where their rung says so (`span_forward`), bound into the staged callable, which the reverse
+    replays. The program, and the values it closes over that a derivative moves, which the span's rule takes
+    as operands, their cotangents its own."""
     weights, others, rngs, rows, stream, initial, fixed, row_weights = operands
     first = functools.partial(jax.tree.map, lambda leaf: leaf[0])
-    return jax.closure_convert(row if phase is None else _in_phase(row, phase), jnp.zeros((), jnp.int32),
-                               first(others), first(rngs), metadata, first(weights), first(rows), stream,
-                               initial, fixed, row_weights, [metadata[place] for place in moving])
+    return jax.closure_convert(_in_forward(row) if forward else row, jnp.zeros((), jnp.int32), first(others),
+                               first(rngs), metadata, first(weights), first(rows), stream, initial, fixed,
+                               row_weights, [metadata[place] for place in moving])
 
 
-def _in_phase(row: Callable, phase: SpanPhase) -> Callable:
-    """`row` traced in `phase` (`span_phase`), a callable of its own: closure conversion caches a staged
-    program by its callable and operands, not by the phase around it, so the forward's and the replay's
-    each stage apart (row 17115's review: the replay took the forward's program)."""
-    def phased(*given):
-        with span_phase(phase):
+def _in_forward(row: Callable) -> Callable:
+    """`row` traced as a span's forward (`span_forward`), the phase bound into a callable of its own, which
+    closure conversion keys its staged program on."""
+    def forward(*given):
+        with span_forward():
             return row(*given)
-    return phased
+    return forward
 
 
 def _row_of(program: Callable) -> Callable:
@@ -262,15 +261,12 @@ def _opened(stream: jax.Array, endpoints: jax.Array) -> jax.Array:
 
 def _pulled(replayed, count: int, moving: tuple[int, ...], saved, operands, cotangent, live) -> tuple:
     """`spanned_run`'s reverse over its `count` sub-blocks, each one's derivative its saved pullback, or its
-    sub-block recomputed by the replay the forward staged (`replayed`, `_row_of`: the module's docstring),
-    what the program it pulls back closes over (`hoisted`, the forward's, or `held`, the replay's) an
-    operand whose cotangent sums over the sub-blocks: every live operand's cotangent, its leaves in the
-    operands' order. A span reading no finished offsets (`initial` None: a first pass's, a plain run's)
-    passes no cotangent through them."""
+    sub-block recomputed by the program the forward staged and ran (`replayed`, `_row_of`: the module's
+    docstring), what it closes over (`hoisted`) an operand whose cotangent sums over the sub-blocks: every
+    live operand's cotangent, its leaves in the operands' order. A span reading no finished offsets
+    (`initial` None: a first pass's, a plain run's) passes no cotangent through them."""
     endpoints, pulls = saved
-    weights, others, rngs, rows, stream, initial, fixed, row_weights, metadata, own, held = operands
-    # The values the pullbacks close over: the saved ones', the forward's; the replay's, its own.
-    hoisted = held if pulls is None else own
+    weights, others, rngs, rows, stream, initial, fixed, row_weights, metadata, hoisted = operands
     d_endpoints, d_sown = cotangent
     sdt = stream.dtype
     opened_all = _opened(stream, endpoints)
@@ -330,10 +326,8 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], saved, operands, cota
     # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
     d_hoisted = [each if _differentiable(leaf) else zero_from_primal(leaf)
                  for each, leaf in zip(d_hoisted, hoisted, strict=True)]
-    # Each value the replay or the forward closes over its cotangent in its own slot, the other slot zero.
-    pair = (_zeros(own), d_hoisted) if pulls is None else (d_hoisted, _zeros(held))
     formed = (d_weights, _zeros(others), _zeros(rngs), d_rows, d_stream, d_initial, d_fixed,
-              d_row_weights, d_metadata, *pair)
+              d_row_weights, d_metadata, d_hoisted)
     leaves = jax.tree.leaves(formed)
     return tuple(leaves[index] for index in live)
 
