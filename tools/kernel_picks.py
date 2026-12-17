@@ -6,7 +6,7 @@ GPU's generation), so a model this GPU cannot hold still lowers, and each
 Pallas launch the step holds is measured here and stored beside the
 compilation cache (`dew._cache.kernel_picks_path`), where every later tuning run
 (`tune_kernels`) on a GPU of this model and jax reads it. Each stored launch whose derived config
-lost is printed last as a gap in the derivation (`tuning.gaps`), a row for its
+lost is printed last as a gap in the derivation (`tuning_run.gaps`), a row for its
 family's maintainers. FSDP splits the parameters, not the rows a norm
 or an expert matmul reads, so one device at a pool's per-device batch holds
 the launches each of the pool's devices runs. It prints the step's kernel
@@ -31,7 +31,7 @@ from benchmark_cases import checkpoint_fields
 from dew import _cache
 from dew.interop import sources
 from dew.nn.backbones import CausalTransformer
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning_run
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer, TrainerAdvanced
 from dew.training._lowering import Lowered
@@ -77,17 +77,17 @@ def main() -> None:
             return lowered.lowered
         raise AssertionError("a trainer under lower_for raises its lowered step")
 
-    tuned = tuning.tuned(step, measure=True)
+    tuned = tuning_run.tuned(step, measure=True)
     print(json.dumps({"kernels": reports[-1].record()}))
     # The step's distinct launches a run may make, as its last lowering traced them and the pool decided each
-    # once (`tuning.tuned`'s reach): the step lowered no third time to count them.
+    # once (`tuning_run.tuned`'s reach): the step lowered no third time to count them.
     if tuned.reached is None:
         raise SystemExit("this process's device runs no kernel the tuner times")
     launches = tuned.reached.launches
     # A store exists once a launch has been measured on this GPU model: a step with no Pallas launch
     # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none, read as none (a bucket's too).
     path = _cache.kernel_picks_path(jax.devices()[0].device_kind)
-    stored, _ = tuning._read(path)
+    stored, _ = tuning_run._read(path)
     for ba, _, timings in stored.values():
         if timings:
             config = timings.fastest_config
@@ -96,7 +96,7 @@ def main() -> None:
     # The step's launches beside the store's: a launch none of whose configs ran is in the first count
     # alone, and takes its heuristic config in every run.
     print(json.dumps({"store": path, "launches": len(stored), "step_launches": len(launches)}))
-    for gap in tuning._gaps(stored):
+    for gap in tuning_run._gaps(stored):
         print(json.dumps({"gap": gap.kernel, "key": gap.key, "derived": str(gap.derived),
                           "picked": str(gap.picked), "derived_ms": gap.derived_ms, "picked_ms": gap.picked_ms,
                           "gain": gap.gain}))

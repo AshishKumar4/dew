@@ -1571,6 +1571,23 @@ class _RegionEncoder:
         const_tok, _ = self._scan_const(atom.val)
         return ("lit", aval_slot, const_tok)
 
+    @staticmethod
+    def _scan_effects(local_vars: Mapping[int, int], effects) -> tuple[str, ...]:
+        from jax._src import effects as jax_effects
+
+        if not effects:
+            return ()
+        encoded: list[str] = []
+        for eff in effects:
+            if isinstance(eff, jax_effects.JaxprInputEffect):
+                place = local_vars.get(id(eff.input))
+                if place is not None:
+                    encoded.append(f"in:{type(eff).__module__}.{type(eff).__qualname__}:{place}")
+                    continue
+            encoded.append(f"raw:{type(eff).__module__}.{type(eff).__qualname__}:{eff}")
+        encoded.sort()
+        return tuple(encoded)
+
     def _scan_jaxpr(self, jaxpr: jax_core.Jaxpr, consts: Sequence) -> int:
         from jax._src import core as jax_core
 
@@ -1618,7 +1635,7 @@ class _RegionEncoder:
                 else:
                     param_entries.append(("P", pname_bytes, self._need_param_root(pval)))
 
-            eqn_effects = tuple(sorted(str(eff) for eff in eqn.effects))
+            eqn_effects = self._scan_effects(local_vars, eqn.effects)
             okind = _opaque_kind_for(prim_name)
             replay_slot: int | None = None
             if okind is not None:
@@ -1641,7 +1658,7 @@ class _RegionEncoder:
             )
 
         out_atoms = tuple(self._scan_atom(local_vars, var_aval_slots, atom) for atom in jaxpr.outvars)
-        region_effects = tuple(sorted(str(eff) for eff in jaxpr.effects))
+        region_effects = self._scan_effects(local_vars, jaxpr.effects)
         region_slot = len(self._scanned_regions)
         self._scanned_regions.append(
             _ScannedRegion(

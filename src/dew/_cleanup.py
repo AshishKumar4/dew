@@ -482,12 +482,17 @@ def _ending(started: Callable[[], subprocess.Popen], end: Callable[[subprocess.P
     """The process `started` returns, `end`ed with the block on every exit, a success's too, and its pipes
     closed after it, each step attempted whichever fail (`attempted`)."""
     process = started()
+    # The block's own failure, never one an enclosing handler holds.
+    failed: BaseException | None = None
     try:
         yield process
+    except BaseException as raised:
+        failed = raised
+        raise
     finally:
         streams = [stream for stream in (process.stdin, process.stdout, process.stderr) if stream is not None]
         attempted([("end the process group", lambda: end(process)),
-                   *((f"close {stream!r}", stream.close) for stream in streams)], primary=sys.exception())
+                   *((f"close {stream!r}", stream.close) for stream in streams)], primary=failed)
 
 
 def owned_group(command: Sequence[str], *, grace: float = 0.0, interrupt: int = signal.SIGTERM,

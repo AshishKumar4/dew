@@ -72,6 +72,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     _workspace,
     formed_count,
     formed_on,
+    launch_roles,
     launched,
     ranged_refs,
     ranged_refused,
@@ -446,7 +447,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     through it, `formed` its operands' parts, `slots` its tables' entries' divisors (`tgmm`'s)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype if formed is None else jnp.bfloat16)
-    rewritten = rewrites(family, k_major, unstaged)
+    roles = launch_roles(tiles, family, rewritten := rewrites(family, k_major, unstaged), TGMM)
     (rows, m, n, g), consumers, block_n, block_k = shape, tiles.warpgroups, tiles.block_n, tiles.block_k
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
@@ -516,7 +517,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                            in_flight=family.in_flight, pingpong=tiles.pingpong,
                            unrolled=_gradient_unrolled(family, unstaged=unstaged, exact_sums=exact_sums,
                                                        scaled=scaled),
-                           producer=tiles.producers.of(TGMM), exchanged=allocations.exchanged,
+                           producer=roles.producer, exchanged=allocations.exchanged,
                            chunks=tiles.stated(allocations.outputs, family), whole=allocations.whole,
                            **_summed(family, tiles, exact_sums, allocations.held),
                            **stage_rewrite(rewritten, family, starts_gmem, ends_gmem, block_k, prologue and (
@@ -535,9 +536,9 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     called = (groups, lhs, rhs, *(table for table in tables if table is not None),
               *beside_operands, *(step_scales or ()), *(mx_scales or ()), *prologue_operands)
     kernel = family.kernel(body, out_type=(*partials_out, *out_type), grid=(1 if interpret else pairs,),
-                           grid_names=("programs",), consumers=consumers + rewritten, interpret=interpret,
-                           approx_math=APPROX_MATH, name=TGMM, cluster=pair, registers=registers,
-                           producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
+                           grid_names=("programs",), consumers=consumers + roles.rewriting,
+                           interpret=interpret, approx_math=APPROX_MATH, name=TGMM, cluster=pair,
+                           registers=registers, producer=roles.producer, shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=1, model_flops=2 * rows * m * n,
                            cost=walk.stated(*called, *partials_out, *out_type, alike=alike(
                                tiles, family, rewriting=rewritten, tail=tail is not None,

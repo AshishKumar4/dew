@@ -762,8 +762,8 @@ class RegisterModel:
         """Where its registers take its emission's count (`emitted`), what each count of the kernel `took`
         records (`emission.costed`'s `counting`): its consumer warpgroups' most live registers
         (`Launched.live`, consumers first, `handoffs.Schedule`) beside the scalars its family holds
-        (`Family.scalar_registers`), on the launch tracing it (`report.counted`); else None."""
-        from dew.nn.kernels.templates import report
+        (`Family.scalar_registers`), on the launch tracing it (`launch_names.counted`); else None."""
+        from dew.nn.kernels.templates import launch_names
 
         if took is None or not self.emitted or self.family is None:
             return None
@@ -771,7 +771,7 @@ class RegisterModel:
 
         def counted(launched: "emission.Launched") -> None:
             held = max(launched.live[:self.consumers], default=0)
-            report.counted(took, dataclasses.replace(self, registers=held + scalars))
+            launch_names.counted(took, dataclasses.replace(self, registers=held + scalars))
 
         return counted
 
@@ -826,6 +826,20 @@ def moves_registers(registers: int | None, warpgroups: int, consumers: int, prog
     return registers is None or registers > entry or any(need > entry for need in needs)
 
 
+def role_moves(family: "Family", warpgroups: int, consumers: int, registers: int | None, programs: int = 1, *,
+               needs: Collection[int] = (), stated: bool | None = None) -> bool:
+    """Whether a program of `family` moves registers between its roles (setmaxnreg), the one rule its register
+    model (`register_model`) and a producer's ladder (`gemm.producers.rungs`) read: never where its consumers
+    issue no products (`Family.issues_in_consumers`: a tensor-memory epilogue and its issuing warpgroup) and a
+    thread enters at the raise ceiling or past it (`raise_ceiling`), every role already holding its most and
+    each `setmaxnreg` rung compiling the same program; else as `stated`, else `moves_registers`."""
+    if not family.issues_in_consumers and entry_registers(warpgroups, programs) >= raise_ceiling():
+        return False
+    if stated is not None:
+        return stated
+    return moves_registers(registers, warpgroups, consumers, programs, needs=needs)
+
+
 @dataclasses.dataclass(frozen=True)
 class Counted:
     """A launch's consumer registers as its emission counts its body (`Family.kernel`'s `registers`): its
@@ -857,17 +871,13 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
             most = shared_programs(most, shared, targets.shared_budget(target))
         if tmem:
             most = min(most, (target.tmem_columns or 0) // tensor_memory_allocated(tmem))
-        # A tensor-memory epilogue and its issuing warpgroup can each enter with the full
-        # register file share. A forced raise then only caps the consumer and drops the
-        # producer to its minimum, leaving registers unused on both sides.
-        if not family.issues_in_consumers and entry_registers(groups, programs) >= raise_ceiling():
-            moves = False
-        elif moves is None:
-            # The joined roles' needs where they state them, and the lowered warpgroup's floor, which a
-            # move raises past the entry share where its warps hold more (a fused pair's issuer).
-            needs = [role.registers for role, _ in joined if role.registers is not None]
-            moves = moves_registers(live, groups, raised, programs,
-                                    needs=[*needs, producer] if producer is not None else needs)
+        # A tensor-memory epilogue and its issuing warpgroup can each enter with the full register file
+        # share: a forced raise only caps the consumer and drops the producer to its minimum (`role_moves`).
+        # Else the joined roles' needs where they state them, and the lowered warpgroup's floor, which a
+        # move raises past the entry share where its warps hold more (a fused pair's issuer).
+        needs = [role.registers for role, _ in joined if role.registers is not None]
+        moves = role_moves(family, groups, raised, live, programs, stated=moves,
+                           needs=[*needs, producer] if producer is not None else needs)
         floor = _producer_registers(groups, raised, producer)
         budget = family.registers(consumers, producer=producer, joined=joined)
         return RegisterModel(live, budget, consumers, most, family.register_step, floor, shared, family,
