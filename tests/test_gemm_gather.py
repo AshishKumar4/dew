@@ -600,7 +600,8 @@ def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
     def product(x, w):
         return gemm.gemm(x, w, sizes, compute=bf16, out_dtype=bf16, gather=table)
 
-    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16))
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16),
+              jax.ShapeDtypeStruct((experts, depth, width), bf16))
     with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
         jax.make_jaxpr(product)(*shapes)
     mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
