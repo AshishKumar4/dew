@@ -558,7 +558,7 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int)
                     target.at[row, first].set(jnp.where(fit, at, -1)), missed | ~fit)
 
         held = (jnp.zeros(rows, jnp.int32), jnp.zeros(rows, jnp.int32),
-                jnp.full((rows, length), -1, jnp.int32), jnp.asarray(False))
+                jnp.full((rows, length), -1, jnp.int32), jnp.zeros((), bool))
         row_end, _, target, missed = jax.lax.fori_loop(0, jnp.sum(starting), place, held)
         placed = jnp.where(looping, target[owner, heads], -1)
         source = jnp.full((rows, length), -1, jnp.int32).at[jnp.where(placed >= 0, placed, rows), slots].set(
