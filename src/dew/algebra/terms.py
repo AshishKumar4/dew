@@ -945,11 +945,21 @@ _TRANSFORMATION_RULES: dict[jcore.Primitive, frozenset[str]] = {
 batching rule; a custom JVP's thunk JAX makes afresh at each trace): it lowers by its others alone."""
 
 
-def _rules_unread() -> bool:
-    """Whether no transformation follows a body's rewrite (`fusion.LOWERED_AS_REWRITTEN`): its
-    `_TRANSFORMATION_RULES` keyed as unread, its whole-body key one of its own (`_BODY_KEYS`)."""
-    from dew.algebra.fusion import LOWERED_AS_REWRITTEN  # fusion imports this module
+LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
+                                                                            default=False)
+"""Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
+point's (`program.rewritten_program`), not a program rewritten as it traces (`program.rewritten`: a jit of
+Dew's under an eager transformation or within another trace), which a `jax.jvp` outside it may differentiate
+in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
+cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
+kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
+written takes. Set, it is a context variable every held decision's key reads
+(`options.trace_context`)."""
 
+
+def _rules_unread() -> bool:
+    """Whether no transformation follows a body's rewrite (`LOWERED_AS_REWRITTEN`): its
+    `_TRANSFORMATION_RULES` keyed as unread, its whole-body key one of its own (`_BODY_KEYS`)."""
     return LOWERED_AS_REWRITTEN.get()
 
 
