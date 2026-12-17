@@ -1405,11 +1405,14 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     rows = {"set mesh": 128, "map alone": 192, "map alone on fewer SMs": 384, "unchecked map": 256,
             "nested map": 320}[placed]
     nested = placed == "nested map"
+    # As many launches past the block's first few as start the lowering workers (`lowering_workers.STARTING`):
+    # the float32 products two bf16 parts each over three widths, the nested map's bf16 ones one over four.
+    widths = (32, 48, 64, 96) if nested else (32, 48, 64)
     typed = (jax.ShapeDtypeStruct((2 * rows, 512) if nested else (2, rows, 512), jnp.bfloat16,
                                   sharding=NamedSharding(mesh, P("fsdp"))),
              jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
              *(jax.ShapeDtypeStruct((512, width), jnp.bfloat16 if nested else jnp.float32, sharding=whole)
-               for width in (32, 48, 64)))
+               for width in widths))
     # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`), each launch certified on
     # the mesh its program's call runs on; or the map alone naming its mesh, none set around it, each
     # certified on the map's abstract mesh over compile-only GPUs of its kind, set as no concrete mesh
@@ -1420,8 +1423,8 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     with (compiling_for("sm103", mesh), around(),
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as found, kept_lowerings.watched() as ledger):
-        mapped = functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
-                                   out_specs=P("fsdp"))
+        mapped = functools.partial(jax.shard_map, mesh=mesh, out_specs=P("fsdp"),
+                                   in_specs=(P("fsdp"), *(P(),) * (1 + len(widths))))
         if nested:
             within = jax.shard_map(narrow_products_over_a_scalar, in_specs=P(), out_specs=P(),
                                    axis_names={"tensor"}, check_vma=False)

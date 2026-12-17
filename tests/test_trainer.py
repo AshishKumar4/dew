@@ -5,6 +5,7 @@ Local resume combines Dew's run and data-position policies; Orbax oracles the st
 
 import collections
 import dataclasses
+import itertools
 import os
 import subprocess
 import sys
@@ -214,22 +215,32 @@ class Halted(BaseException):
 
 
 def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt():
-    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation read
-    fails recoverably and is then halted as its read closes (an interrupt at the close): the halt ends the
-    run, the read's failure noted on it, never a note on the recoverable failure the run trains past
-    (`_close_source`, row 17339)."""
-    class Halting:
-        def __iter__(self):
-            return self
+    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation reads
+    its first batch (the admission's warm-up) and whose live scoring then fails to read and is halted as
+    its read closes (an interrupt at the close): the halt ends the run at that evaluation, the read's failure
+    noted on it, and no update follows it, never a note on the recoverable failure the run trains past
+    (`_close_source`, `Evaluator.survived`; rows 17339, 17358)."""
+    reads = itertools.count()
+    unreadable = "a validation batch this run cannot read"
+
+    class Halting(Counting):
+        failed = False
 
         def __next__(self):
-            raise RuntimeError("a validation batch this run cannot read")
+            if next(reads):
+                self.failed = True
+                raise RuntimeError(unreadable)
+            return super().__next__()
 
         def close(self) -> None:
-            raise Halted
+            if self.failed:
+                raise Halted
 
-    with pytest.raises(Halted):
-        make_trainer().fit(dataset(val=Halting), steps=2, log_every=1, eval_every=1)
+    tracker = RecordingTracker()
+    with pytest.raises(Halted) as halted:
+        make_trainer(tracker=tracker).fit(dataset(val=Halting), steps=4, log_every=1, eval_every=1)
+    assert any(unreadable in note for note in getattr(halted.value, "__notes__", ()))
+    assert all(step <= 1 for step, _ in tracker.scalars), tracker.scalars
 
 
 class FailingWarm(Regression):

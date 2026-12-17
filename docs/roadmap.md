@@ -37,6 +37,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
+- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17450, 17480]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
@@ -67,7 +68,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17288, 17450]
 - A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [17290, 17376]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17291]
 - Serving and RL measured where users run them. [5315, 5568]
@@ -95,7 +95,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17435, 17437]
 - XLA:CPU edges. [14456, 14606]
-- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406, 17442, 17444]
+- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - P0 findings. [16588]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
