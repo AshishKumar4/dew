@@ -292,16 +292,18 @@ fn verify_highs_license(src_dir: &Path) {
         .join("..")
         .join("licenses")
         .join("highs-LICENSE");
-    if repo_license.is_file() {
-        println!("cargo:rerun-if-changed={}", repo_license.display());
-        let shipped = fs::read_to_string(&repo_license)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", repo_license.display()));
-        assert_eq!(
-            shipped.replace("\r\n", "\n").trim(),
-            upstream.replace("\r\n", "\n").trim(),
-            "licenses/highs-LICENSE must match pinned HiGHS LICENSE.txt verbatim"
-        );
-    }
+    println!("cargo:rerun-if-changed={}", repo_license.display());
+    let shipped = fs::read_to_string(&repo_license).unwrap_or_else(|e| {
+        panic!(
+            "shipped HiGHS license notice missing or unreadable at {}: {e}",
+            repo_license.display()
+        )
+    });
+    assert_eq!(
+        shipped.replace("\r\n", "\n").trim(),
+        upstream.replace("\r\n", "\n").trim(),
+        "licenses/highs-LICENSE must match pinned HiGHS LICENSE.txt verbatim"
+    );
 }
 
 fn main() {
