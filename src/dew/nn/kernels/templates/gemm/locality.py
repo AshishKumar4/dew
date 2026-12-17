@@ -83,10 +83,11 @@ def restored(tile, axes: tuple, rows: int, columns: int):
 
 
 def _unplaced(jaxpr: core.Jaxpr) -> core.Jaxpr:
-    """`jaxpr` without its placements (`programs.MOVES`: a reshard, a sharding constraint, a mesh cast, each
-    handing its operands on as they are), each read of one's results reading its operands: the program a
-    fragment restricts (`RowProgram`), its arithmetic as its caller's mesh traced it, where an Explicit
-    mesh's trace interleaves reshards no block spec pulls through (`fuser.pull_block_spec`)."""
+    """`jaxpr` without its value-preserving placements (`_preserves`), each read of one's results reading its
+    operands: the program a fragment restricts (`RowProgram`), its arithmetic as its caller's mesh traced it,
+    where an Explicit mesh's trace interleaves reshards no block spec pulls through
+    (`fuser.pull_block_spec`). A placement that sums (a reshard of an unreduced operand) stays, which no
+    block spec pulls through, so no fragment holds."""
     renamed: dict = {}
 
     def value(atom):
@@ -94,11 +95,23 @@ def _unplaced(jaxpr: core.Jaxpr) -> core.Jaxpr:
 
     kept = []
     for eqn in jaxpr.eqns:
-        if eqn.primitive.name in programs.MOVES and len(eqn.invars) == len(eqn.outvars):
+        if _preserves(eqn):
             renamed.update(zip(eqn.outvars, map(value, eqn.invars), strict=True))
             continue
         kept.append(eqn.replace(invars=[value(atom) for atom in eqn.invars]))
     return jaxpr.replace(eqns=kept, outvars=[value(atom) for atom in jaxpr.outvars])
+
+
+def _preserves(eqn: core.JaxprEqn) -> bool:
+    """Whether `eqn` hands its operands on as they are (`programs.MOVES`: a name, a reshard, a sharding
+    constraint, a mesh cast, a device put, a varying mark): one for one, no result holding fewer of its
+    operand's unreduced axes (a reshard of an unreduced operand to a reduced placement sums its partials)."""
+    def unreduced(atom) -> frozenset:
+        return frozenset(atom.aval.sharding.spec.unreduced)
+
+    return (eqn.primitive.name in programs.MOVES and len(eqn.invars) == len(eqn.outvars)
+            and all(unreduced(out) >= unreduced(given)
+                    for given, out in zip(eqn.invars, eqn.outvars, strict=True)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,15 +122,18 @@ class RowProgram(FieldHook):
     inputs: tuple
     axes: tuple
     unit: int
+    placed: tuple = ()
+    """The operands' own abstract values, their placements kept (an Explicit split's), which the whole
+    program is traced on so its branches read them as its caller's does (`whole`); `inputs` where none."""
 
     def __reduce__(self):
-        return type(self), (self.function, self.inputs, self.axes, self.unit)
+        return type(self), (self.function, self.inputs, self.axes, self.unit, self.placed)
 
     @functools.cached_property
     def whole(self):
         from dew.nn.kernels.fused_gemm import _evaluated
 
-        closed, outputs = jax.make_jaxpr(self.function, return_shape=True)(*self.inputs)
+        closed, outputs = jax.make_jaxpr(self.function, return_shape=True)(*(self.placed or self.inputs))
         flat = _unplaced(programs.flattened(closed.jaxpr)[0])
         tree = jax.tree.structure(outputs)
         def inlined(*args):

@@ -1080,10 +1080,11 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
 @pytest.mark.mesh(devices=2)
 def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_whole_vjps():
     """Row 16796: a prologue scaling its operand by its mesh's fsdp extent (`jax.sharding.get_abstract_mesh`),
-    pulled back on the rows' launch (`pulled.launched`) over two Explicit fsdp devices splitting its rows:
-    its whole program traced in its caller's mesh, the placements alone set aside for its tiles
-    (`locality.RowProgram`), so each gradient halves as the whole VJP's does, where a program traced on no
-    mesh scaled by one."""
+    and one branching on its rows' own Explicit split (their type's), pulled back on the rows' launch
+    (`pulled.launched`) over two Explicit fsdp devices splitting its rows: its whole program traced in its
+    caller's mesh on the operands' own abstract values (`RowProgram.placed`), the value-preserving
+    placements alone set aside for its tiles (`locality._preserves`), so each gradient is the whole VJP's,
+    where a program traced on no mesh scaled by one and one on unplaced operands took the unsplit branch."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.templates.gemm import pulled
@@ -1095,15 +1096,21 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
         extent = jax.sharding.get_abstract_mesh().shape.get("fsdp", 1)
         return (rows.astype(jnp.float32) / extent).astype(rows.dtype)
 
+    def placed(rows):
+        # A branch on the rows' own placement (their type's Explicit split), doubling them where split.
+        split = tuple(jax.typeof(rows).sharding.spec)[:1] == ("fsdp",)
+        return (rows.astype(jnp.float32) * (2.0 if split else 1.0)).astype(rows.dtype)
+
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
     with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh), generation.routes() as routes:
         rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
         x, d = (jax.device_put(each, rows) for each in (x, d))
-        found = jax.jit(lambda d, x: pulled.launched(shared, jnp.bfloat16, d, x, (), None))(d, x)
-        (expected,) = jax.jit(lambda x, d: jax.vjp(shared, x)[1](d))(x, d)
+        pulls = [(jax.jit(lambda d, x, fn=fn: pulled.launched(fn, jnp.bfloat16, d, x, (), None))(d, x),
+                  jax.jit(lambda x, d, fn=fn: jax.vjp(fn, x)[1](d))(x, d)[0]) for fn in (shared, placed)]
     taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
-    assert taken == {"pallas"} and found is not None, taken
-    np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
+    assert taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
+    for found, expected in pulls:
+        np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
 
 
 def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():

@@ -75,10 +75,18 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     # The fused epilogue's arithmetic, a grouped call's unrouted rows zeros by its row mask (a value a row),
     # as one program of the whole operands, each tile its restriction.
     masks = (jax.ShapeDtypeStruct((lhs.shape[0], 1), jnp.int32),) if grouped else ()
+    # The program traced on the operands' own abstract values (their placements its branches may read, a
+    # row mask placed on the rows as the rows are), restricted to each tile as unplaced ones.
+    held = jax.typeof(lhs).sharding
+    placed = (*(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=jax.typeof(each).sharding)
+                for each in floating),
+              *(jax.ShapeDtypeStruct(mask.shape, mask.dtype, sharding=jax.sharding.NamedSharding(
+                  held.mesh, jax.sharding.PartitionSpec(held.spec[0] if held.spec else None, None)))
+                for mask in masks))
     program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
                                         emit_operand=False),
                          (*(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in floating), *masks),
-                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1)
+                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1, placed)
     case = PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
                       frozenset(jnp.dtype(each.dtype) for each in floating), program)
     if select(PULLED, case).kernel != 'pallas':
