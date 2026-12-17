@@ -432,22 +432,22 @@ def _spine(state: Mapping[str, object]) -> list[frozenset[str]]:
     return [frozenset(state)]
 
 
-def _legacy(state: Mapping[str, object], live: Mapping[str, object]) -> bool:
+def _legacy(state: Mapping[str, object], spine: list[frozenset[str]]) -> bool:
     """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
-    batches' own, `live` their position as the live read opened them: its fields `LEGACY`'s, then, down its
-    parent, the batches' own iterators' as `live`'s through the first that is no flat map's (`_spine`: a
-    batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there), never deeper,
-    where a stage's fields may grow as it reads."""
-    spine = _spine(live)
+    batches' own, `spine` the fields of their position as the live read opened them (`_spine`): its fields
+    `LEGACY`'s, then, down its parent, the batches' own iterators' as the spine's through the first that is
+    no flat map's (a batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there),
+    never deeper, where a stage's fields may grow as it reads."""
     return _fields(state, len(spine) + 1) == [LEGACY, *spine]
 
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
     def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int, *, owned: bool):
         super().__init__(parent)
-        self._batches, self._size, self._owned = parent, size, owned
-        # The batches' position as the read opened them, which an untagged position is told by (`_legacy`).
-        self._opened = parent.get_state()
+        self._batches, self._size = parent, size
+        # The fields of the batches' position as the read opened them, which an untagged position is told by
+        # (`_legacy`), where the boundary owns them; none where a stage of the chain's own may write them.
+        self._opened = _spine(parent.get_state()) if owned else None
 
     def __next__(self) -> list[Batch]:
         return next(self._batches)
@@ -464,12 +464,12 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
                                  "them; resume it with the chain that saved it")
             self._batches.set_state(parent)
             return
-        if set(state) == LEGACY and not self._owned:
+        if set(state) == LEGACY and self._opened is None:
             raise ValueError("the saved position at this read's delivered batches holds a flat map's fields, "
                              "which a read that batched their rows again published around them and a Grain "
                              "stage of the chain's own may write as its own: this Dew cannot tell which; "
                              "resume it with the Dew that wrote it")
-        if not _legacy(state, self._opened):
+        if self._opened is None or not _legacy(state, self._opened):
             # An earlier Dew's position of the batches' own, untagged: theirs to restore.
             self._batches.set_state(state)
             return
