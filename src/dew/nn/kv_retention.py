@@ -1,10 +1,12 @@
 """How a looped decoder's cached call keeps each row's cache as the pass it exits at left it: a row's own
-entries by its rows, and a paged store's pool at the slots its tokens' writes took (`kept_rows`), each
-placed as the write placed it (`kv_cache.paged_places`, `kv_cache.in_groups`)."""
+entries by its rows, and a paged store's pool at the slots its tokens' writes took, a slot leaf's at the
+entries its tokens closed (`kept_rows`), each placed as the write placed it (`kv_cache.paged_places`,
+`kv_cache.in_groups`)."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import functools
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -17,6 +19,8 @@ from dew.nn.kv_cache import (
     SLOT_LEAVES,
     TABLE,
     AdmittedRows,
+    CacheSpec,
+    Opened,
     appended_slots,
     grouped,
     in_groups,
@@ -59,17 +63,21 @@ def written_slots(index: jax.Array, call: CallTokens) -> tuple[jax.Array, jax.Ar
 
 
 def kept_rows(held: Mapping, latest: Mapping, exited: jax.Array, entering: Mapping | None = None,
-              call: CallTokens | None = None) -> dict:
+              call: CallTokens | None = None, stated: Callable[[], CacheSpec] | None = None) -> dict:
     """`latest`, a decode cache's entries by name, with each `exited` row's (`[B]`) as `held` holds them: a
     leaf by its rows (`row_axis`), a paged store's pool (`POOLED`), which holds no row, at the slots the
     call's tokens of those rows took (`written_slots`: from the store's cursors as the call found them,
-    `entering`, and its tokens, `call`) through the pages their rows' tables name; a leaf `held` holds as
-    `latest` does as it is; a slot leaf's (`SlotLeaf`: an entry a run of slots, written where a run closes)
-    by the whole pages those tokens' slots lie in, each a row's own, so its entries are as `held` holds
-    them wherever its runs closed. A pool whose call states neither is refused (row 17480: a pool of pages
-    kept no row's own, so a count over a cache its passes share, or an exit, was refused over one)."""
+    `entering`, and its tokens, `call`) through the pages their rows' tables name, a slot leaf's at the
+    entries those tokens wrote, its writes' footprint as the cache's holders state it (`stated`, the cache's
+    `CacheSpec`, read for a slot leaf alone: `Opened.per`): an entry of a run of slots where its run's last
+    slot's token wrote it (`kv_cache.paged_places`); a leaf `held` holds as `latest` does as it is. A pool
+    whose call states neither is refused, as is a slot leaf whose footprint none states (row 17480: a pool
+    of pages kept no row's own, so a count over a cache its passes share, or an exit, was refused over one;
+    its review: a window's entry was restored at a slot's place)."""
     leaves, structure = jax.tree_util.tree_flatten_with_path(dict(latest))
     named = dict(leaves)
+    # Read once, where a slot leaf asks it.
+    stated = None if stated is None else functools.cache(stated)
     found = {} if entering is None else dict(jax.tree_util.tree_leaves_with_path(dict(entering)))
     stores = {path[:-1] for path in named if leaf_name(path) == TABLE}
     kept = []
@@ -86,11 +94,27 @@ def kept_rows(held: Mapping, latest: Mapping, exited: jax.Array, entering: Mappi
             banked = bool(row_axis(path))
             # The pool's pages' slots, its keys' (a slot leaf's entries are fewer a page, `SlotLeaf`).
             size = named[(*path[:-1], jax.tree_util.DictKey("cached_key"))].shape[3 if banked else 2]
+            per = _run(stated, path) if leaf_name(path) in SLOT_LEAVES else 1
             kept.append(_slots_kept(last, old, table, cursor, exited, call, banked=banked, size=size,
-                                    pages=leaf_name(path) in SLOT_LEAVES))
+                                    per=per))
         else:
             kept.append(_row_kept(last, old, exited, row_axis(path)))
     return jax.tree_util.tree_unflatten(structure, kept)
+
+
+def _run(stated: Callable[[], CacheSpec] | None, path: tuple) -> int:
+    """The run of slots an entry of the slot leaf at `path` holds, as the cache's holders state it
+    (`stated`, `Opened.per`); refused where none states it."""
+    if stated is None:
+        raise ValueError(f"a cached call keeping each row's own last pass's cache keeps its slot leaf "
+                         f"{leaf_name(path)!r} at the entries its tokens wrote, whose footprint (a run of "
+                         f"slots an entry) the cache's holders state, and this call states none")
+    spec = stated()
+    for key in path:
+        spec = spec.get(getattr(key, "key", key)) if isinstance(spec, Mapping) else None
+    if not isinstance(spec, Opened):
+        raise ValueError(f"the cache's holders state no slot leaf at {jax.tree_util.keystr(path)}")
+    return spec.per
 
 
 def _row_kept(last: jax.Array, held: jax.Array, exited: jax.Array, axis: int) -> jax.Array:
@@ -107,38 +131,38 @@ def _row_kept(last: jax.Array, held: jax.Array, exited: jax.Array, axis: int) ->
 
 
 def _slots_kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array, exited: jax.Array,
-                call: CallTokens, *, banked: bool, size: int, pages: bool) -> jax.Array:
-    """The pool leaf `last` `[heads, pages, page_size, ...]` (its layers first under a run's bank) with each
-    of `call`'s tokens of an `exited` row at its slot as `held` holds it (`kept_rows`): its slot after its
-    row's cursor `index` (`written_slots`), placed as its write placed it (`paged_places`, `in_groups`) in
-    pages of `size` slots; with `pages` (a slot leaf's) the whole page each lies in. An offloaded pool's
-    (`KVCache.offloaded`) a token's slot or page at a time where it lies, so no other page crosses to the
-    device (`_host_slots_kept`)."""
+                call: CallTokens, *, banked: bool, size: int, per: int) -> jax.Array:
+    """The pool leaf `last` `[heads, pages, entries a page, ...]` (its layers first under a run's bank) with
+    each of `call`'s tokens of an `exited` row at its entry as `held` holds it (`kept_rows`): its slot
+    after its row's cursor `index` (`written_slots`), placed as its write placed it (`paged_places`,
+    `in_groups`) in pages of `size` slots; a slot leaf's of runs of `per` slots (`Opened.per`) where a
+    token's slot closes its run, its entry's place, every other token restoring none. An offloaded pool's
+    (`KVCache.offloaded`) a token's entry at a time where it lies, so no page crosses to the device
+    (`_host_slots_kept`)."""
     axis = 2 if banked else 1
 
     def places(table: jax.Array, index: jax.Array) -> tuple[jax.Array, jax.Array]:
         rows, positions = written_slots(index, call)
-        exiting = exited[jnp.minimum(rows, exited.shape[0] - 1)]
-        return paged_places(table, rows, jnp.where(exiting, positions, -1), size)
+        exiting = exited[jnp.minimum(rows, exited.shape[0] - 1)] & ((positions + 1) % per == 0)
+        return paged_places(table, rows, jnp.where(exiting, positions, -1), size, per=per)
 
     def restored(last: jax.Array, held: jax.Array, page: jax.Array, offset: jax.Array) -> jax.Array:
-        at = (slice(None), page) if pages else (slice(None), page, offset)
+        at = (slice(None), page, offset)
         return last.at[at].set(held.at[at].get(mode="clip"), mode="drop")
 
     if on_host(last):
         page, offset = jax.vmap(places)(table, index) if banked else places(table, index)
-        return _host_slots_kept(last, held, page, None if pages else offset, call.groups, axis)
+        return _host_slots_kept(last, held, page, offset, call.groups, axis)
 
     def kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array) -> jax.Array:
         return in_groups(restored, (last, held), places(table, index), call.groups, 1)
     return on_device(kept, last, held, table, index, banked=banked)
 
 
-def _host_slots_kept(last: jax.Array, held: jax.Array, page: jax.Array, offset: jax.Array | None,
-                     groups: int, axis: int) -> jax.Array:
+def _host_slots_kept(last: jax.Array, held: jax.Array, page: jax.Array, offset: jax.Array, groups: int,
+                     axis: int) -> jax.Array:
     """`_slots_kept` of an offloaded pool `last` (its pages on `axis`, after its layers under a run's bank):
-    each token's slot (`page` in its group's part, `offset`, `[tokens]`, a layer's `[layers, tokens]`;
-    its whole page where `offset` is None) copied
+    each token's entry (`page` in its group's part, `offset`, `[tokens]`, a layer's `[layers, tokens]`) copied
     from `held` to `last` where they lie, the slot alone (`fetched_at`, `stored_at` at its layer, page and
     offset), no page read to the device and none written back; a token restoring none (its page
     `DROPPED`) writes nothing (`stored_at`'s `kept`), a loop's one form of a host write a count decides
@@ -148,14 +172,13 @@ def _host_slots_kept(last: jax.Array, held: jax.Array, page: jax.Array, offset: 
     page = jnp.where(page == DROPPED, DROPPED, (grouped(page, page.ndim - 1, groups) + starts).reshape(
         page.shape))
     banked = axis == 2
-    axes = ((0, 2) if banked else (1,)) if offset is None else ((0, 2, 3) if banked else (1, 2))
+    axes = (0, 2, 3) if banked else (1, 2)
 
     def layer_kept(layer: jax.Array, pool: jax.Array) -> jax.Array:
-        pages = page[layer] if banked else page
-        offsets = None if offset is None else offset[layer] if banked else offset
+        pages, offsets = (page[layer], offset[layer]) if banked else (page, offset)
 
         def token(index: jax.Array, pool: jax.Array) -> jax.Array:
-            slot = (jnp.minimum(pages[index], last_page), *(() if offsets is None else (offsets[index],)))
+            slot = (jnp.minimum(pages[index], last_page), offsets[index])
             at = (layer, *slot) if banked else slot
             return stored_at(pool, fetched_at(held, at, axes), at, axes, kept=pages[index] <= last_page)
 

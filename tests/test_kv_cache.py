@@ -333,72 +333,84 @@ def test_a_retention_restores_each_exited_rows_written_slots_where_its_table_pla
 
 
 @pytest.mark.parametrize("offloaded", [False, True], ids=["device", "offloaded"])
-def test_a_retention_restores_a_slot_leafs_windows_its_exited_rows_tokens_closed(offloaded):
-    """A retention (`kv_retention.kept_rows`) of a paged store's slot leaf of an entry a run of four slots
-    (`SlotLeaf(per=4)`, a QSA indexer's compressed windows, `INDEX_WINDOWS`) in pages of eight slots, two
-    entries a page: an exited row's tokens closing a window at slot 7 and running into slot 8 have its
-    entries as the held pass left them at the pages those slots lie in, the window slot 7 closed at its
-    page's second entry (`kv_cache._entry_at`), on the device or offloaded; a running row's, and every other
-    page's, as the latest pass left them (row 17480's review: a retention read a slot leaf's entries as a
-    page's slots, its window at another's entry)."""
-    from dew.nn.kv_cache import CURSOR, INDEX_WINDOWS, TABLE
+def test_a_retention_restores_a_slot_leafs_entries_its_exited_rows_tokens_wrote(offloaded):
+    """A retention (`kv_retention.kept_rows`) of a paged store's slot leaves, as the cache's holders state
+    them (`Opened.per`): a QSA indexer's raw keys, an entry a slot (`INDEX_KEYS`), and its compressed windows,
+    an entry a run of four slots (`INDEX_WINDOWS`, `SlotLeaf(per=4)`), in pages of eight slots. An exited
+    row's tokens at slots 6, 7 and 8 have its raw keys at those three slots and its one window they closed,
+    slot 7's, at its page's second entry (`kv_cache.paged_places`), as the held pass left them, on the device
+    or offloaded; every other entry, a running row's window its token closed and the rest of the exited
+    row's pages among them, as the latest pass left it (row 17480's review: a window's entry was restored at a
+    slot's place, then a slot leaf's whole pages for a token's entry)."""
+    from dew.nn.kv_cache import CURSOR, INDEX_KEYS, INDEX_WINDOWS, TABLE, Opened
     from dew.nn.kv_retention import CallTokens, kept_rows
 
     pages, size, per, width = 4, 8, 4, 3
     keys = jnp.zeros((1, pages, size, 2), jnp.float32)
-    entries = (1, pages, size // per, width)
-    held = jnp.arange(np.prod(entries), dtype=jnp.float32).reshape(entries) + 1
-    latest = -held
+    shapes = {INDEX_KEYS: (1, pages, size, width), INDEX_WINDOWS: (1, pages, size // per, width)}
+    held = {name: jnp.arange(np.prod(shape), dtype=jnp.float32).reshape(shape) + 1
+            for name, shape in shapes.items()}
+    latest = {name: -leaf for name, leaf in held.items()}
     if offloaded:
         held, latest = (jax.device_put(each, jax.memory.Space.Host) for each in (held, latest))
     table = jnp.asarray([[2, 0], [1, 3]], jnp.int32)
     entering = jnp.asarray([6, 2], jnp.int32)
 
-    def store(windows, cursor):
-        return {"layers_0": {"attention": {"cached_key": keys, INDEX_WINDOWS: windows, TABLE: table,
-                                           CURSOR: cursor}}}
+    def store(leaves, cursor):
+        return {"layers_0": {"attention": {"cached_key": keys, **leaves, TABLE: table, CURSOR: cursor}}}
 
+    stated = {"layers_0": {"attention": {INDEX_KEYS: Opened(shapes[INDEX_KEYS], jnp.float32),
+                                         INDEX_WINDOWS: Opened(shapes[INDEX_WINDOWS], jnp.float32, per=per)}}}
     kept = kept_rows(store(held, entering + 3), store(latest, entering + 3), jnp.asarray([True, False]),
-                     store(held, entering), CallTokens((2, 3)))
-    windows = np.asarray(jax.device_get(kept["layers_0"]["attention"][INDEX_WINDOWS]))
-    expected = np.asarray(jax.device_get(latest)).copy()
-    # Row 0's tokens at slots 6, 7 and 8: its first page (2) whole, the window slot 7 closed its second entry,
-    # and its second page (0), slot 8's.
-    for page in (2, 0):
-        expected[:, page] = np.asarray(jax.device_get(held))[:, page]
-    np.testing.assert_array_equal(windows, expected)
-    np.testing.assert_array_equal(windows[:, 2, 7 % size // per], np.asarray(jax.device_get(held))[:, 2, 1])
+                     store(held, entering), CallTokens((2, 3)), lambda: stated)["layers_0"]["attention"]
+    expected = {name: np.asarray(jax.device_get(leaf)).copy() for name, leaf in latest.items()}
+    source = {name: np.asarray(jax.device_get(leaf)) for name, leaf in held.items()}
+    # Row 0's slots 6 and 7 in its first page (2), slot 8 first in its second (0); the window slot 7 closed,
+    # its first page's second entry. Row 1's token at slot 3 closed its own first window: running, kept.
+    for page, offset in ((2, 6), (2, 7), (0, 0)):
+        expected[INDEX_KEYS][:, page, offset] = source[INDEX_KEYS][:, page, offset]
+    expected[INDEX_WINDOWS][:, 2, 1] = source[INDEX_WINDOWS][:, 2, 1]
+    for name in shapes:
+        np.testing.assert_array_equal(np.asarray(jax.device_get(kept[name])), expected[name], err_msg=name)
 
 
 def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     """A retention of each exited row's last pass in a pool a run's bank keeps in host memory
     (`kv_retention.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
-    compile-only H100, moves a slot at a time between host and device memory: every value it places in either
-    memory (`device_put`) is a slot of one layer's page, `[1, heads, 1, 1, head_dim]`, none a page or a
-    layer's pool (row 17480's review: each token read its page twice and wrote it back whole)."""
+    compile-only H100, moves an entry at a time between host and device memory: every value it places in
+    either memory (`device_put`) is one entry of one layer's page, a key's slot `[1, heads, 1, 1, head_dim]`
+    or a slot leaf's entry `[1, 1, 1, 1, width]`, a QSA indexer's raw key's (an entry a slot) and its window's
+    (an entry a run of two, `Opened.per`) alike, none a page or a layer's pool (row 17480's review: each token
+    read its page twice and wrote it back whole; then a slot leaf's whole page a token)."""
     from jax.core import ShapedArray
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for
 
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kv_cache import CURSOR, TABLE
+    from dew.nn.kv_cache import CURSOR, INDEX_KEYS, INDEX_WINDOWS, TABLE, Opened
     from dew.nn.kv_retention import CallTokens, kept_rows
     from dew.nn.programs import equations
 
-    layers, heads, pages, size, dim, rows = 2, 2, 8, 4, 16, 2
+    layers, heads, pages, size, dim, rows, width, per = 2, 2, 8, 4, 16, 2, 8, 2
     mesh = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 1)), ("rows",))
     host, device = NamedSharding(mesh, P(), memory_kind="pinned_host"), NamedSharding(mesh, P())
-    bank = jax.ShapeDtypeStruct((layers, heads, pages, size, dim), jnp.bfloat16, sharding=host)
+    shapes = {"cached_key": (layers, heads, pages, size, dim), INDEX_KEYS: (layers, 1, pages, size, width),
+              INDEX_WINDOWS: (layers, 1, pages, size // per, width)}
+    bank = {name: jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=host) for name, shape in shapes.items()}
+    stated = {"layers_0_1": {"attention": {
+        INDEX_KEYS: Opened(shapes[INDEX_KEYS], jnp.bfloat16),
+        INDEX_WINDOWS: Opened(shapes[INDEX_WINDOWS], jnp.bfloat16, per=per)}}}
     table = jax.ShapeDtypeStruct((layers, rows, pages // rows), jnp.int32, sharding=device)
     cursor = jax.ShapeDtypeStruct((layers, rows), jnp.int32, sharding=device)
     exited = jax.ShapeDtypeStruct((rows,), jnp.bool_, sharding=device)
 
     def retained(held, latest, table, cursor, exited):
-        def store(pool):
+        def store(pools):
             # A run of two layers' bank (`row_axis`), its table and cursors beside it.
-            return {"layers_0_1": {"attention": {"cached_key": pool, TABLE: table, CURSOR: cursor}}}
-        return kept_rows(store(held), store(latest), exited, store(held),
-                         CallTokens((rows, 1)))["layers_0_1"]["attention"]["cached_key"]
+            return {"layers_0_1": {"attention": {**pools, TABLE: table, CURSOR: cursor}}}
+        kept = kept_rows(store(held), store(latest), exited, store(held), CallTokens((rows, 1)),
+                         lambda: stated)
+        return {name: kept["layers_0_1"]["attention"][name] for name in shapes}
 
     with compiling_for("sm90", mesh):
         traced = jax.jit(retained, out_shardings=host).trace(bank, bank, table, cursor, exited)
@@ -407,4 +419,4 @@ def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     placed = {tuple(var.aval.shape) for equation in equations(traced.jaxpr)
               if equation.primitive.name == "device_put" for var in equation.outvars
               if isinstance(var.aval, ShapedArray)}
-    assert placed == {(1, heads, 1, 1, dim)}, placed
+    assert placed == {(1, heads, 1, 1, dim), (1, 1, 1, 1, width)}, placed

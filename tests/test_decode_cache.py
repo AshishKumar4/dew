@@ -452,6 +452,34 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     np.testing.assert_array_equal(later, generated((2, 1)))
 
 
+def test_a_count_over_a_paged_qsa_pool_its_passes_share_generates_as_over_a_dense_cache():
+    """A looped QSA decoder whose passes share one cache (`Loop.shared_cache`), generating each prompt at its
+    own count of passes over a pool of pages, on the device or in host memory, draws the tokens it draws over
+    a dense cache: each row's last pass's raw index keys kept at its tokens' slots and its compressed windows
+    at the entries its tokens closed, as the model's cache states their runs (`kv_retention.kept_rows`,
+    `Opened.per`; row 17480's review: a window's entry was restored at a slot's place, then a slot leaf's
+    whole pages a token)."""
+    from dew.nn.kernels import generation
+    from dew.nn.kv_cache import KVCache
+    from dew.sampling import Sampling, generate
+
+    kinds = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
+        "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 2, "indexer_compress_ratio": 2}}}}
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, num_kv_heads=2,
+                              dtype="float32", layer_types=("full_attention",) * 3, kinds=kinds,
+                              loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    for offloaded in (False, True):
+        paged = model.with_kv_cache(KVCache(page_size=4, offloaded=offloaded))
+        with generation.chosen(paged_decode="gathered", layer_scan="scanned" if offloaded else "plain"):
+            for counts in ([1, 3], [3, 2]):
+                drawn = [np.asarray(generate(held, params, prompts, 6, key=jax.random.key(0),
+                                             sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
+                         for held in (model, paged)]
+                np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=f"{counts}, offloaded={offloaded}")
+
+
 def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_cache():
     """A looped decoder whose passes share one cache (`Loop.shared_cache`), generating each prompt at its own
     count of passes (`generate`'s `loop_passes`) over a pool of pages (`KVCache(page_size=...)`), draws the

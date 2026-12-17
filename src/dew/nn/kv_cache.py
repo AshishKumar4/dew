@@ -155,11 +155,14 @@ class Opened:
     paged cache's page table). Each holder states its leaves so, its `cache_spec`, and both its decode's
     first write and `init_cache` open them from that statement (`cache_variables`, `materialized`), so
     neither can open a leaf the other does not. The dtype is the one the holder's writes carry, which
-    `kept` holds them to."""
+    `kept` holds them to. A slot leaf's entry holds a run of `per` slots (`SlotLeaf.per`), written where
+    its run's last slot is (`paged_places`): the footprint a retention restores (`kv_retention.kept_rows`);
+    1 for every other leaf."""
 
     shape: tuple[int, ...]
     dtype: jax.typing.DTypeLike
     fill: float | int | bool | Callable[[], jax.Array] = 0
+    per: int = 1
 
     def __post_init__(self) -> None:
         _typed(self)
@@ -222,13 +225,14 @@ def stacked_spec(specs: Sequence[CacheSpec]) -> CacheSpec:
     axis as a scanned run's bank keeps it (`dew.nn.backbones.decoder_stack.StackView`)."""
     def stacked(*leaves: Opened) -> Opened:
         first = leaves[0]
-        if any(leaf.shape != first.shape or leaf.dtype != first.dtype for leaf in leaves):
+        if any(leaf.shape != first.shape or leaf.dtype != first.dtype or leaf.per != first.per
+               for leaf in leaves):
             raise ValueError(f"a run's layers keep alike caches, got {leaves}")
         fill = first.fill
         if callable(fill) or any(leaf.fill != fill for leaf in leaves):
             # Each layer's own fill, a page table's among them, stacked.
             fill = functools.partial(lambda held: jnp.stack([leaf() for leaf in held]), leaves)
-        return Opened((len(leaves), *first.shape), first.dtype, fill)
+        return Opened((len(leaves), *first.shape), first.dtype, fill, first.per)
 
     return jax.tree.map(stacked, *specs)
 
@@ -1044,7 +1048,7 @@ class KVSpec:
             # unfinished tail, which takes none); a page's those whose last slots it holds (`_entry_at`).
             entries = ((self.rows, self.capacity // leaf.per) if layout.page_size is None
                        else (1, shape[1], -(-layout.page_size // leaf.per)))
-            leaves[name] = Opened((*entries, *leaf.shape), leaf.dtype, leaf.fill)
+            leaves[name] = Opened((*entries, *leaf.shape), leaf.dtype, leaf.fill, leaf.per)
         return leaves
 
 
