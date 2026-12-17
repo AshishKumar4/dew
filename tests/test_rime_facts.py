@@ -267,6 +267,40 @@ def test_nvgpu_lean_rtx_operating_point_and_h100_pcie_reconciliation() -> None:
         facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90")
 
 
+def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
+    cal = facts.ResidualCalibrator.fit_ridge(
+        [
+            (1.0e-5, 1.08e-5, [0.0]),
+            (2.0e-5, 2.24e-5, [1.0]),
+            (4.0e-5, 4.68e-5, [2.0]),
+            (8.0e-5, 9.72e-5, [3.0]),
+        ],
+        ridge_lambda=1.0,
+    )
+    pure_est = facts.ResidualCalibrator.pure_physics().predict(2.5e-6)
+    assert pure_est.mu_seconds == 2.5e-6 and pure_est.sigma_seconds == 0.0
+    in_est = cal.predict(2.0e-5, [1.5])
+    ood_est = cal.predict(2.0e-5, [10.0])
+    assert in_est.mu_seconds > 2.0e-5 and in_est.sigma_seconds > 0.0
+    assert ood_est.log_sigma > in_est.log_sigma
+
+    b300_summary = facts.sku_bounds_summary("b300")
+    assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148
+    assert b300_summary["pipes"]["MUFU.EX2"] == (148 * 4, 4)
+    assert b300_summary["pipes"]["MUFU.EX2.F16x2"] == (148 * 4, 8)
+    b300_bound = facts.sku_roofline_bound(
+        "b300",
+        "softmax-tile",
+        dram_bytes=16 * 1024 * 1024,
+        macs_16=64 * 1024 * 1024,
+        pipe_warps={"MUFU.EX2": 100_000},
+        chain_latencies=[63, 332],
+    )
+    assert b300_bound["binding"] == "DRAM"
+    assert b300_bound["cycles"] > 0 and b300_bound["seconds"] > 0.0
+    return cal
+
+
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     """Native Rust `Work`/`Chain`/`Rates`/`UnitSeconds`/`Serial`/`Multiprocessor` values preserve
     pricing semantics, handle modified `GpuTarget` copies cleanly, and round-trip through pickle,
@@ -342,37 +376,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert control is not None
     h100_part = h100.part
     assert h100_part is not None
-    cal = facts.ResidualCalibrator.fit_ridge(
-        [
-            (1.0e-5, 1.08e-5, [0.0]),
-            (2.0e-5, 2.24e-5, [1.0]),
-            (4.0e-5, 4.68e-5, [2.0]),
-            (8.0e-5, 9.72e-5, [3.0]),
-        ],
-        ridge_lambda=1.0,
-    )
-    pure_est = facts.ResidualCalibrator.pure_physics().predict(2.5e-6)
-    assert pure_est.mu_seconds == 2.5e-6 and pure_est.sigma_seconds == 0.0
-    in_est = cal.predict(2.0e-5, [1.5])
-    ood_est = cal.predict(2.0e-5, [10.0])
-    assert in_est.mu_seconds > 2.0e-5 and in_est.sigma_seconds > 0.0
-    assert ood_est.log_sigma > in_est.log_sigma
-
-    b300_summary = facts.sku_bounds_summary("b300")
-    assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148
-    assert b300_summary["pipes"]["MUFU.EX2"] == (148 * 4, 4)
-    assert b300_summary["pipes"]["MUFU.EX2.F16x2"] == (148 * 4, 8)
-    b300_bound = facts.sku_roofline_bound(
-        "b300",
-        "softmax-tile",
-        dram_bytes=16 * 1024 * 1024,
-        macs_16=64 * 1024 * 1024,
-        pipe_warps={"MUFU.EX2": 100_000},
-        chain_latencies=[63, 332],
-    )
-    assert b300_bound["binding"] == "DRAM"
-    assert b300_bound["cycles"] > 0 and b300_bound["seconds"] > 0.0
-
+    cal = _assert_bounds_and_residual_calibration()
     samples = [
         facts.SETMAXNREG,
         control,

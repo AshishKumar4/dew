@@ -1253,3 +1253,12 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
         [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
         capture_output=True, text=True, check=False, env=env,
     ).returncode != 0
+    limit_cli = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "limit"],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert limit_cli.returncode == 0 and limit_cli.stdout == f"{_rime.ALGEBRA_MAX_VERDICT_BYTES}\n"
+    assert subprocess.run(
+        [sys.executable, "-m", "_rime_store", "limit", "extra"],
+        capture_output=True, text=True, check=False, env=env,
+    ).returncode != 0

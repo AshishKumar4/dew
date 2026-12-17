@@ -78,13 +78,9 @@ impl<'a, 'py> ArgReader<'a, 'py> {
         }
     }
 
-    fn next_or<T>(&mut self, name: &str, default: T) -> PyResult<T>
-    where
-        T: for<'b> FromPyObject<'b, 'py>,
-        for<'b> <T as FromPyObject<'b, 'py>>::Error: Into<PyErr>,
-    {
+    fn next_or<T: FromPyObject<'py>>(&mut self, name: &str, default: T) -> PyResult<T> {
         match self.next_raw(name)? {
-            Some(v) => v.extract().map_err(Into::into),
+            Some(v) => v.extract(),
             None => Ok(default),
         }
     }
@@ -1800,10 +1796,10 @@ impl PyArchitecture {
                 r.whole_reduction_requests_per_clock.into_pyobject(py)?.into_any(),
                 r.pair_reduction_requests_per_clock.into_pyobject(py)?.into_any(),
                 r.l2_reduction_bytes_per_clock.into_pyobject(py)?.into_any(),
-                r.l2_shares_reductions.into_pyobject(py)?.into_any(),
+                r.l2_shares_reductions.into_pyobject(py)?.to_owned().into_any(),
                 ctrl.into_pyobject(py)?.into_any(),
-                l.tma.into_pyobject(py)?.into_any(),
-                l.dependent_launch.into_pyobject(py)?.into_any(),
+                l.tma.into_pyobject(py)?.to_owned().into_any(),
+                l.dependent_launch.into_pyobject(py)?.to_owned().into_any(),
                 l.tmem_columns.into_pyobject(py)?.into_any(),
                 l.scoped_vmem.into_pyobject(py)?.into_any(),
                 l.vmem_bytes.into_pyobject(py)?.into_any(),
@@ -1811,10 +1807,10 @@ impl PyArchitecture {
                 l.cluster.into_pyobject(py)?.into_any(),
                 l.portable_max_cluster_ctas.into_pyobject(py)?.into_any(),
                 l.nonportable_max_cluster_ctas.into_pyobject(py)?.into_any(),
-                l.block_scales.into_pyobject(py)?.into_any(),
-                l.float16.into_pyobject(py)?.into_any(),
-                l.fp32_by_bf16_precise.into_pyobject(py)?.into_any(),
-                l.accurate_exp.into_pyobject(py)?.into_any(),
+                l.block_scales.into_pyobject(py)?.to_owned().into_any(),
+                l.float16.into_pyobject(py)?.to_owned().into_any(),
+                l.fp32_by_bf16_precise.into_pyobject(py)?.to_owned().into_any(),
+                l.accurate_exp.into_pyobject(py)?.to_owned().into_any(),
             ],
         )?;
         (cls, args).into_pyobject(py)

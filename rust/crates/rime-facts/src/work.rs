@@ -1289,10 +1289,23 @@ impl UnitSeconds {
     }
 }
 
-/// Each unit's amounts and their rates, unit by unit (`seconds_of`'s ranges): the one table both a
-/// work's seconds and its unpriced amounts read. `quad_reductions` and `unpriced_operations` price
-/// at no rate.
-fn unit_items(
+/// Slice ranges `(from, to)` partitioning `unit_items` into the 9 `UnitSeconds` buckets.
+pub const UNIT_ITEM_RANGES: [(usize, usize); 9] = [
+    (0, 5),
+    (5, 8),
+    (8, 9),
+    (9, 11),
+    (11, 13),
+    (13, 14),
+    (14, 20),
+    (20, 21),
+    (21, 22),
+];
+
+/// Each unit's amounts and their rates, unit by unit (`UNIT_ITEM_RANGES`): the one table read by
+/// canonical pricing (`units_seconds_scalars`), unpriced reporting (`units`), and MILP lower bounds.
+/// `quad_reductions` and `unpriced_operations` price at no rate.
+pub fn unit_items(
     work: &ScalarWork,
     quad_reductions: f64,
     unpriced_operations: f64,
@@ -1343,15 +1356,15 @@ fn priced(items: &[(f64, Option<Rate>); 22], from: usize, to: usize) -> f64 {
 /// Each unit's seconds over `unit_items`' table.
 fn seconds_of(items: &[(f64, Option<Rate>); 22]) -> UnitSeconds {
     UnitSeconds {
-        tensor: priced(items, 0, 5),
-        cuda: priced(items, 5, 8),
-        special: priced(items, 8, 9),
-        on_chip: priced(items, 9, 11),
-        device: priced(items, 11, 13),
-        integer: priced(items, 13, 14),
-        reductions: priced(items, 14, 20),
-        issue: priced(items, 20, 21),
-        unpriced: priced(items, 21, 22),
+        tensor: priced(items, UNIT_ITEM_RANGES[0].0, UNIT_ITEM_RANGES[0].1),
+        cuda: priced(items, UNIT_ITEM_RANGES[1].0, UNIT_ITEM_RANGES[1].1),
+        special: priced(items, UNIT_ITEM_RANGES[2].0, UNIT_ITEM_RANGES[2].1),
+        on_chip: priced(items, UNIT_ITEM_RANGES[3].0, UNIT_ITEM_RANGES[3].1),
+        device: priced(items, UNIT_ITEM_RANGES[4].0, UNIT_ITEM_RANGES[4].1),
+        integer: priced(items, UNIT_ITEM_RANGES[5].0, UNIT_ITEM_RANGES[5].1),
+        reductions: priced(items, UNIT_ITEM_RANGES[6].0, UNIT_ITEM_RANGES[6].1),
+        issue: priced(items, UNIT_ITEM_RANGES[7].0, UNIT_ITEM_RANGES[7].1),
+        unpriced: priced(items, UNIT_ITEM_RANGES[8].0, UNIT_ITEM_RANGES[8].1),
     }
 }
 
