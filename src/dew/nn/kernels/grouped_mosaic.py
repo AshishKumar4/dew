@@ -629,7 +629,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 and (not tabled or (family.gathers_rows and family.gathers_alone))
                 and (family.issues_in_consumers or not prepared)
                 and (family.takes_prologue_tiles or not _prologue_tiled(ba))
-                and (family.takes_pairs or ba.arguments.get('paired') is None))
+                and (family.takes_pairs or ba.arguments.get('paired') is None)
+                and (family.takes_exact_sums or not ba.arguments.get('exact_sums')))
 
     @abc.abstractmethod
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:

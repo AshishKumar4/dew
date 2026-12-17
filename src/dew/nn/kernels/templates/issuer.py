@@ -524,6 +524,10 @@ class Issuer[Accumulator](abc.ABC):
     (`persist`'s `summed`), each window's products in an accumulator of their own promoted into the running
     sum by an IEEE add: a step then needs no consumer issuing its products (`summed_apart`)."""
 
+    takes_exact_sums: bool = True
+    """Whether it sums an exactly summed launch's steps exactly at all (in its persist or its walk): a 64-row
+    tcgen05 tile's half-lane accumulators hold no running sums (`mosaic_sm100.Tcgen05Rings64`)."""
+
     serial_sums: bool = False
     """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's products
     before adding their partial into its running sum in fp32 (`mosaic_gpu._walked_products`), its step priced

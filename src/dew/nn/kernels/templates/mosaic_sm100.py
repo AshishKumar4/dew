@@ -1306,6 +1306,7 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     turns: int = 1
     fixes_up = False
     fixes_up_in_tensor_memory = False
+    takes_exact_sums = False
     block_formats = ()
 
     def turned(self, turns: int) -> "Tcgen05Rings | None":
