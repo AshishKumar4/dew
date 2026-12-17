@@ -341,8 +341,6 @@ def test_a_retention_restores_a_slot_leafs_windows_its_exited_rows_tokens_closed
     page's second entry (`kv_cache._entry_at`), on the device or offloaded; a running row's, and every other
     page's, as the latest pass left them (row 17480's review: a retention read a slot leaf's entries as a
     page's slots, its window at another's entry)."""
-    from jax.sharding import SingleDeviceSharding
-
     from dew.nn.kv_cache import CURSOR, INDEX_WINDOWS, TABLE
     from dew.nn.kv_retention import CallTokens, kept_rows
 
@@ -352,8 +350,7 @@ def test_a_retention_restores_a_slot_leafs_windows_its_exited_rows_tokens_closed
     held = jnp.arange(np.prod(entries), dtype=jnp.float32).reshape(entries) + 1
     latest = -held
     if offloaded:
-        host = SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
-        held, latest = jax.device_put(held, host), jax.device_put(latest, host)
+        held, latest = (jax.device_put(each, jax.memory.Space.Host) for each in (held, latest))
     table = jnp.asarray([[2, 0], [1, 3]], jnp.int32)
     entering = jnp.asarray([6, 2], jnp.int32)
 
