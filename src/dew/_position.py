@@ -337,8 +337,11 @@ def phased(held: Mapping[str, object]) -> Phased:
         # inside a whole envelope was taken for another lowering's position).
         if encoded:
             reader_position(own)
-        else:
-            json.loads(own)
+        elif not isinstance(json.loads(own), dict):
+            # A stream's position is the mapping of its state it wrote (`StepPhases.get_state`); JSON of
+            # anything else (`null`, a list) is damage, never another process count's plan (row 17543).
+            raise MalformedPosition("a saved phase's stream position holds no mapping of its reader's state: "
+                                    "it was written by dew and is damaged")
     steps = integer(held.get("steps"), "the saved steps")
     tokens = tuple(listed(held.get("tokens", []), "saved phase tokens", read=integer,
                           what="a list of committed tokens"))
