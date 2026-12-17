@@ -274,6 +274,14 @@ def test_dependency_change_preserves_global_resume_only_when_derived_order_match
         changed.check(plan.record())
 
 
+def conditioned(facts):
+    """The step depending on an encoder (`conditioned_step.Conditioned`), configured from a store's facts."""
+    from conditioned_step import Conditioned
+
+    del facts
+    return Conditioned()
+
+
 def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_naming_its_path_now():
     """A position saved before the encoders that bind a released checkpoint moved to dew.interop (row 5996)
     names an encoder step's dependency by its dew.inputs path: its plan reads as one naming the path it has
@@ -290,6 +298,17 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+    # A read into memory through a step configured from its store's facts, which depends on the encoder: the
+    # memory read runs it over the store, and the facts Dew writes of the store it made name the step it ran,
+    # read as the plan's steps are (row 17385: read as a store's own).
+    rows = Pipeline(Memory([{"id": index} for index in range(4)], identity="ids"))
+    memory = compile(rows.map(Configured(conditioned, needs=())).batch(2), read="memory").plan
+    assert memory is not None
+    held = json.loads(json.dumps(memory.record()))
+    (ran,) = held["manifest"]["source"]["sources"][0]["steps"]
+    encoder = ran["dependencies"]["encoder"]
+    encoder["class"] = encoder["class"].replace("dew.interop.", "dew.inputs.")
+    assert memory.check(held) == ()
     # A step configured with a token layout's bound, saved before the layout left `dew.batch` (row 17332).
     bounded = StepIdentity("bound", "{}", exact=True, dependencies={
         "bound": {"class": "dew.layout:SegmentBound", "fields": {"max_segments": 4}}})
@@ -625,3 +644,20 @@ def test_a_saved_plan_reads_moved_classes_its_steps_describe_and_leaves_its_fact
     labelled = plan_of("dew.batch.SegmentBound@1", "dew.batch.SegmentBound@1",
                        {"class": "dew.batch.Coordinates"})
     assert labelled.check(json.loads(json.dumps(labelled.record()))) == ()
+
+
+def test_a_store_whose_facts_hold_a_plans_shape_resumes_with_them_as_written():
+    """A store whose own facts (`Source.fingerprint`, its lineage) hold a list named `steps` of records
+    shaped as a plan's step identities, one naming a moved class's earlier path, and one whose facts are
+    keyed as a memory read's are: a saved plan reads and hashes a store's facts as written, never as a
+    plan's steps, where no memory read of this process made the store, so the plan that wrote them resumes
+    as it is (row 17385: the facts were read as steps and the moved class's path rewritten)."""
+    lineage = {"steps": [{"name": "dew.batch.Coordinates", "config": "dew.batch.Coordinates",
+                          "declared": None, "exact": True}]}
+    # Its own facts as a memory read's are keyed, a store it read, the facts it derived and its steps.
+    made = {"materialized": {"store": "upstream"}, "derived": {}, **lineage}
+    for facts in ({"store": "lineage", "lineage": lineage}, made):
+        plan = Plan("global", Manifest({"sources": [facts]}, ()), {"seed": 0}, {})
+        held = json.loads(json.dumps(plan.record()))
+        assert plan.check(held) == ()
+
