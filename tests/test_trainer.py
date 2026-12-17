@@ -122,10 +122,10 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
 def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):
     """A run whose validation programs no warm compiled beside training (its kernels tuned) lands a whole
     save of its step before its first evaluation compiles them on the live path, though no checkpoint is due
-    there, and none before a later evaluation of the suites it compiled at that rung: a failing compile then
-    loses no training (row 17535: an 8 x B300 run's first evaluation ran out of memory with only its unsaved
-    steps behind it). Where that save landed short of room (`Landing`), the evaluation is not run, and the
-    next one lands its own first. A run its warm compiled them for saves at its cadence alone. What had
+    there, and a later evaluation of the suites it compiled at that rung compiles nothing: a failing compile
+    then loses no training (row 17535: an 8 x B300 run's first evaluation ran out of memory with only its
+    unsaved steps behind it). Where that save landed short of room (`Landing`), the evaluation is not run,
+    and the next one lands its own first. A run its warm compiled them for compiles none midway. What had
     committed is read as each compile traces its scoring (`_validation_report`)."""
     from room_support import Landing
 
@@ -140,8 +140,10 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                       advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
     trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
-    assert landed == ({(4,)} if short else {(2,)} if tuned else {()}), landed
-    assert checkpoints.committed() == ([4, 5] if short else [2, 5] if tuned else [5])
+    # The warm's and the midway evaluations' traces; the final evaluation's follows the run's last save, 5.
+    # Each scored step is saved after its evaluation as its keep's candidate, as any run's is.
+    midway = {committed for committed in landed if 5 not in committed}
+    assert midway == ({(4,)} if short else {(2,)} if tuned else {()}), landed
 
 
 class RowMeanRegression(Regression):
