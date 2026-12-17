@@ -226,7 +226,8 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
     as a kernel's context states it (`options.price_context`'s `provenance`, `kernel_context`'s), two as a
     program's price does, whose XLA compile tunes on an attached GPU alone. A kernel's context stated where
     each device ran, so a parent on its own GPUs named every kernel its workers lowered apart from theirs,
-    and lowered each again."""
+    and lowered each again. A map staged on a TPU's abstract mesh is rebuilt over compile-only TPUs of its
+    generation."""
     from dew.nn.kernels import options
 
     parent = kc._device("sm90")
@@ -236,6 +237,16 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
                                      devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
     assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)
     assert options._price_mesh(attached) != options._price_mesh(rebuilt)
+    # A map staged on a TPU's abstract mesh is certified over its generation's compile-only TPUs (row 17416:
+    # a CUDA target was asked for a v5e's compile facts).
+    from jax.experimental import topologies
+
+    tpu = topologies.get_topology_desc(kc.TPU_TOPOLOGIES["v5e"], "tpu").devices[0]
+    manual = jax.sharding.AxisType.Manual
+    held = jax.sharding.AbstractMesh((2,), ("x",), axis_types=(manual,))
+    mapped = lowering_workers.Placement.mapped(tpu, held, checked=False).mesh()
+    assert mapped.shape == {"x": 2} and {device.device_kind for device in mapped.devices.flat} == {
+        tpu.device_kind}
 
 
 _PRICED_AFTER = """

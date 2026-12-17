@@ -119,10 +119,10 @@ class Placement:
 
     @classmethod
     def mapped(cls, device, held: jax.sharding.AbstractMesh, checked: bool) -> "Placement":
-        """A map's placement on `device`'s GPU where it was staged on no concrete mesh (`jax.shard_map`
+        """A map's placement on `device`'s GPU or TPU where it was staged on no concrete mesh (`jax.shard_map`
         under a compile point with no `jax.set_mesh` around it, `report._certifying_placement`): its
         abstract mesh `held`'s axes and sizes, each of its own type but those it holds manual, which the
-        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors."""
+        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors (`mesh`)."""
         manual = jax.sharding.AxisType.Manual
         return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
                    tuple(range(held.size)), tuple(held.axis_sizes), tuple(held.axis_names),
@@ -134,10 +134,23 @@ class Placement:
         return Certifying(self.mesh(), self.manual, self.concrete, self.checked)
 
     def mesh(self) -> jax.sharding.Mesh:
-        """Its mesh over compile-only devices of its GPU, each by its own device id."""
-        devices = {device.id: device for device in generation.compile_only_gpus(
-            self.generation, max(self.ids) + 1, multiprocessors=self.multiprocessors,
-            device_kind=self.device_kind)}
+        """Its mesh over compile-only devices of its generation, each by its own device id: a GPU's
+        (`generation.compile_only_gpus`), or a TPU's, its generation's compile-only topology's chips in turn
+        (`targets.GpuTarget.compile_topology`, as libtpu describes them on any host), which no CUDA target
+        states the facts of."""
+        topology = generation.gpu_target(self.generation).compile_topology
+        if topology is None:
+            devices = {device.id: device for device in generation.compile_only_gpus(
+                self.generation, max(self.ids) + 1, multiprocessors=self.multiprocessors,
+                device_kind=self.device_kind)}
+        else:
+            from jax.experimental import topologies
+
+            chips = topologies.get_topology_desc(topology, "tpu").devices
+            if len(chips) <= max(self.ids):
+                raise ValueError(f"a map over {max(self.ids) + 1} {self.generation} devices is certified on "
+                                 f"{topology}'s {len(chips)}, the generation's compile-only topology")
+            devices = dict(enumerate(chips))
         return jax.sharding.Mesh(np.array([devices[at] for at in self.ids]).reshape(self.shape),
                                  self.axis_names, axis_types=self.axis_types)
 
