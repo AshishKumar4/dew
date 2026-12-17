@@ -307,10 +307,10 @@ def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
     assert kernel["spilled"] == 0 and kernel["cap"] * scan.THREADS * 6 <= held, kernel
 
 
-@pytest.mark.parametrize("target, length", [("sm103", 4096), ("sm90", 4096), ("sm103", 48)])
+@pytest.mark.parametrize("target, length", [("sm103", 4096), ("sm90", 4096), ("sm103", 49)])
 def test_a_training_rows_forward_holds_two_stages_of_its_inputs_in_flight(target, length):
-    """A conv forward over packed documents (Qwen3.5's pieces: a training row's 4,096 tokens, and a 48-token
-    prefill's three whole stages) copies its inputs into shared memory a stage ahead of its walk
+    """A conv forward over packed documents (Qwen3.5's pieces: a training row's 4,096 tokens, and a 49-token
+    prefill's three whole stages and a token) copies its inputs into shared memory a stage ahead of its walk
     (`conv._forward_planned`): compiled for a B300 and an H100, its program holds two stages' inputs (each 16
     tokens and the 3 before them, 512 channels of bf16) and runs unspilled at five programs a multiprocessor.
     Reading global memory a turn ahead, its loads in flight its registers' few words, a B300 ran a 32k-token

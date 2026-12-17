@@ -25,6 +25,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -452,11 +453,11 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
     operands = [x, taps, bias, valid, documents]
     target = generation.interpreted_target() if interpret else generation.gpu_target()
-    stage, staging, resident = _forward_planned(x, count, tokens, lanes_, family, target,
-                                                biased=bias is not None, packed=documents is not None,
-                                                normed=any(head is not None for _, head in parts))
+    staged, resident = _forward_planned(x, count, tokens, lanes_, family, target, biased=bias is not None,
+                                        packed=documents is not None,
+                                        normed=any(head is not None for _, head in parts))
 
-    def walk(piece: _Piece, out_ref, exchanged, head: int | None, ring):
+    def walk(piece: _Piece, out_ref, exchanged, head: int | None, stage_walk: Callable | None):
         group = _group(head, lanes_)
 
         def emit(t, out, _):
@@ -464,17 +465,18 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
                 out = out * scan.inverse_norm(out, eps, exchanged, group=group, interpret=interpret)
             stored_where(out_ref, (piece.row, t, piece.local), _kept(piece.kept(t), out), t < length)
 
-        if ring is None or stage is None:
+        if stage_walk is None:
             _walked(piece, tokens=tokens, activation=activation, emit=emit)
         else:
-            _staged_forward(piece, ring, stage, activation=activation, emit=emit)
+            stage_walk(piece, activation=activation, emit=emit)
 
     def entry(*refs):
-        *given, exchanged = refs[:len(refs) - bool(staging)]
-        ring = rings.Ring(**refs[-1]) if staging else None
+        *given, exchanged = refs[:len(refs) - (staged is not None)]
+        stage_walk = None if staged is None else functools.partial(
+            _staged_forward, ring=rings.Ring(**refs[-1]), stage=staged.stage)
         given, out_refs = given[:-len(parts)], given[-len(parts):]
         _dispatched(operands, given, parts, lanes_,
-                    lambda index, piece, head: walk(piece, out_refs[index], exchanged, head, ring),
+                    lambda index, piece, head: walk(piece, out_refs[index], exchanged, head, stage_walk),
                     length=length, count=count, tokens=tokens, interpret=interpret, approx_math=approx_math)
 
     # Each piece's rows and tokens `x`'s, its width its own (a share of the channels the config sets).
@@ -484,29 +486,38 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call. Its
     # pieces' walks, each a channel range's under its own predicate, are each counted whole, a program
     # running one: a bound where there are several (`Stated.bounded`).
+    scratch = (scan.scratch(), *([] if staged is None else [_stage_ring(staged.tile)]))
     launched = mosaic.kernel(entry, out_type=out_type, grid=grid,
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
                              family=family.name,
                              compiled=mosaic.compiler_params(approx_math=approx_math, resident=resident),
                              name=_named("short_conv", parts),
-                             scratch=(scan.scratch(), *([] if staging is None else [_stage_ring(staging)])),
+                             scratch=scratch,
                              cost=cost.Stated(math.prod(grid), bounded=len(parts) > 1))
     return tuple(launched(*(operand for operand in operands if operand is not None)))
 
 
+class Staged(NamedTuple):
+    """A forward walk staged through shared memory (`_forward_planned`): the tokens a `stage` walks, and its
+    `tile` (`_stage_tile`: the stage's tokens and the K-1 before them), two slots of which its ring holds."""
+
+    stage: int
+    tile: tuple
+
+
 def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Family, target, *, biased: bool,
-                     normed: bool, packed: bool) -> tuple[int | None, tuple | None, int]:
-    """A forward program's plan, `(stage, staging, resident)`: of its walks, the one with the most input bytes
-    in flight a multiprocessor of `target`, each at the most programs a multiprocessor holds of it by its
+                     normed: bool, packed: bool) -> tuple[Staged | None, int]:
+    """A forward program's plan, `(staged, resident)`: of its walks, the one with the most input bytes in
+    flight a multiprocessor of `target`, each at the most programs a multiprocessor holds of it by its
     registers (`forward_registers`, `resources.thread_programs`) and its shared memory. Its walk of global
-    memory (`stage` and `staging` None) holds its next turn's loads in its registers (`ahead_turns`); where
-    the family copies asynchronously (`Family.copy_extent`), a walk of each of `STAGES` that walks its tokens
-    in at least two whole stages holds a stage's copies in flight beside the one it walks (`_staged_forward`):
-    its stage tile (`_stage_tile`, the stage's tokens and the K-1 before them, the backward's inputs' tile) in
-    each of its ring's two slots beside its scan's exchange, priced once, its registers reading a stage's
-    slot. Walking global memory a turn at a time, its loads in flight its registers' words, a B300 ran a
-    2048-wide gated delta net's conv over two 32k-token rows in 0.81 ms a call for its 2.1 GB of HBM
-    traffic, 0.28 ms at the part's bandwidth."""
+    memory (`staged` None) holds its next turn's loads in its registers (`ahead_turns`); where the family
+    copies asynchronously (`Family.copy_extent`), a walk of each of `STAGES` whose program's tokens span two
+    stages at least (its last a part of one where they do not divide) holds a stage's copies in flight beside
+    the one it walks (`_staged_forward`): its stage tile (`_stage_tile`, the backward's inputs' tile) in each
+    of its ring's two slots beside its scan's exchange, priced once, its registers reading a stage's slot.
+    Walking global memory a turn at a time, its loads in flight its registers' words, a B300 ran a 2048-wide
+    gated delta net's conv over two 32k-token rows in 0.81 ms a call for its 2.1 GB of HBM traffic, 0.28 ms
+    at the part's bandwidth."""
     itemsize, length, extent = jnp.dtype(x.dtype).itemsize, x.shape[1], family.copy_extent
 
     def held(walked: int, *, staged: bool) -> int:
@@ -515,34 +526,34 @@ def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Fam
         return max(1, resources.thread_programs(target, scan.THREADS, registers))
 
     unrolled, direct = _unrolled(tokens), held(tokens, staged=False)
-    ahead = ahead_turns(tokens // unrolled, staged=False)
-    plans: list[tuple[int, int | None, tuple | None, int]] = [
-        (direct * ahead * unrolled * lanes_ * itemsize, None, None, direct)]
-    with generation.as_target(target):
-        budget = targets.shared_budget(target)
-        for stage in STAGES if extent is not None else ():
-            if extent is None or tokens % stage or tokens < 2 * stage:
-                continue
-            staging = _stage_tile(length, lanes_, extent, stage + count - 1, x.dtype)
-            shared = resources.shared_bytes(family, resources.Scope(program=(scan.scratch(),
-                                                                              _stage_ring(staging))))
-            resident = next((resident for resident in range(held(stage, staged=True), 0, -1)
-                             if shared <= resources.program_shared(budget, resident)), None)
-            if resident is not None:
-                chunks, rows, chunk, _ = staging
-                plans.append((resident * chunks * rows * chunk * itemsize, stage, staging, resident))
-    _, stage, staging, resident = max(plans, key=lambda plan: plan[0])
-    return stage, staging, resident
+    plans: list[tuple[int, Staged | None, int]] = [
+        (direct * ahead_turns(tokens // unrolled, staged=False) * unrolled * lanes_ * itemsize, None, direct)]
+    if extent is not None:
+        with generation.as_target(target):
+            budget = targets.shared_budget(target)
+            # A stage with a successor to copy while it walks.
+            for stage in (stage for stage in STAGES if stage < tokens):
+                tile = _stage_tile(length, lanes_, extent, stage + count - 1, x.dtype)
+                shared = resources.shared_bytes(family, resources.Scope(program=(scan.scratch(),
+                                                                                  _stage_ring(tile))))
+                resident = next((resident for resident in range(held(stage, staged=True), 0, -1)
+                                 if shared <= resources.program_shared(budget, resident)), None)
+                if resident is not None:
+                    chunks, rows, chunk, _ = tile
+                    plans.append((resident * chunks * rows * chunk * itemsize, Staged(stage, tile), resident))
+    _, staged, resident = max(plans, key=lambda plan: plan[0])
+    return staged, resident
 
 
-def _staged_forward(piece: _Piece, ring: rings.Ring, stage: int, *, activation: bool, emit: Callable) -> None:
-    """A program's tokens walked `stage` a stage (`_walked`), each stage's inputs and the K-1 before them read
-    from its slot of `ring` (`_staged_at`, the tile within the row, `_tile_start`), which the program's one
-    warpgroup copies in while the stage before it walks (`fed.Feed`: both slots primed, each refilled once
-    given back)."""
+def _staged_forward(piece: _Piece, *, ring: rings.Ring, stage: int, activation: bool, emit: Callable) -> None:
+    """A program's tokens walked `stage` a stage (`_walked`), its last stage the part of one left where they
+    do not divide, each stage's inputs and the K-1 before them read from its slot of `ring` (`_staged_at`,
+    the tile within the row, `_tile_start`), which the program's one warpgroup copies in while the stage
+    before it walks (`fed.Feed`: both slots primed, each refilled once given back)."""
     from dew.nn.kernels.templates.fed import Feed
 
     count, length, rows = piece.count, piece.length, ring.block[1]
+    whole, part = divmod(piece.tokens, stage)
 
     def first_of(index):
         return piece.start + index * stage
@@ -551,20 +562,20 @@ def _staged_forward(piece: _Piece, ring: rings.Ring, stage: int, *, activation: 
         return first_of(index) - count + 1
 
     view = _tile_view(piece.x_ref, ring.block, piece.columns, piece.row, tile_first, length)
-    stages = piece.tokens // stage
-    feed = Feed({"inputs": ring}, {"inputs": view}, lo=jnp.int32(0), hi=jnp.int32(stages),
+    feed = Feed({"inputs": ring}, {"inputs": view}, lo=jnp.int32(0), hi=jnp.int32(whole + bool(part)),
                 loads=jnp.ones((), bool))
     feed.primed()
 
-    def walked(index, carry):
+    def walked(index, tokens: int) -> None:
         slot, start = ring.acquire(ring.turn(index)), _tile_start(tile_first(index), length, rows)
-        _walked(piece, tokens=stage, activation=activation, emit=emit, first=first_of(index),
+        _walked(piece, tokens=tokens, activation=activation, emit=emit, first=first_of(index),
                 read=lambda t: (_staged_at(slot, start, t, length), piece.owner(t)))
         ring.release(ring.turn(index))
         feed.refilled(index)
-        return carry
 
-    lax.fori_loop(0, stages, walked, None)
+    lax.fori_loop(0, whole, lambda index, carry: walked(index, stage), None)
+    if part:
+        walked(jnp.int32(whole), part)
     feed.drained()
 
 
