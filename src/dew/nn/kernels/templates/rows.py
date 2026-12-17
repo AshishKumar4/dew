@@ -1081,7 +1081,8 @@ class _Reduction:
         totaling = dict(zip(across.pair_totaling(PAIRED_TILE), scratch[self.staged:], strict=True)
                         ) if self.paired else None
         *written, extra = refs[inputs + 2:len(refs) - self.scratched]
-        destinations, alongs = written[:len(written) - len(self.along)], written[len(written) - len(self.along):]
+        cut = len(written) - len(self.along)
+        destinations, alongs = written[:cut], written[cut:]
         index = lax.axis_index("rows") if self.direct else pl.program_id(0)
         group, residue = index // self.period, index % self.period
         steps = pl.cdiv(self.width, self.columns)
