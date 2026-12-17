@@ -1683,6 +1683,65 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
         assert_equal(dew.jit(step)(*operands), jax.jit(step)(*operands))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", ["one device", "tokens split"])
+def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient(placed):
+    """The next site's mapping (`hyper_connections.stream_mixes`: each token's streams widened, flattened and
+    mapped, over their norm's inverse deviation) pulled back through its compile point (`dew.jit`): on an
+    H100 (compile-only, lowered) its reverse one launch (`stream_map.mixes_reverse`, `statistics._reversed`),
+    no product writing the widened row's cotangent `[*rows, parts * columns]` in fp32 left to XLA; on a CPU
+    (the reverse's XLA arm, its sums of the map's gradient ordered by the rows it walks) holding check 1
+    against the step as written; on two devices splitting the tokens, each device's own rows, the map's
+    gradient summed over them. Its float32 products summed in float32 (`precision.FP32_SUMS`), as an
+    accelerator sums them."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+    from reference_error import assert_as_exact
+    from test_lowering import _operations
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.precision import FP32_SUMS
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(streams, fn, cotangent):
+        _, pull = jax.vjp(lambda each, table: hyper_connections.stream_mixes(each, table, 1e-6), streams, fn)
+        return pull(cotangent)
+
+    streamed = (2, 8, 4, 64)
+    split = placed == "tokens split"
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if split else None
+
+    def drawn(seed):
+        keys = jax.random.split(jax.random.key(17575 + seed), 3)
+        operands = (jax.random.normal(keys[0], streamed).astype(bf16),
+                    jax.random.normal(keys[1], (24, math.prod(streamed[2:]))),
+                    jax.random.normal(keys[2], (*streamed[:2], 24)))
+        return operands if mesh is None else jax.device_put(operands, NamedSharding(mesh, P()))
+
+    hopper = MeshSpec(fsdp=2 if split else 1).build(compile_only_gpus("sm90", 2 if split else 1))
+    typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
+                  for each in drawn(0))
+    with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS)):
+        lowered = dew.jit(step).trace(*typed).lower()
+    calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+    assert calls.count("stream_map_reverse") == 1, calls
+    wide = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"
+            and any(shape[-1:] == (math.prod(streamed[2:]),) and kind == "f32" for shape, kind in op[3])]
+    assert not wide, wide
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS),
+          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
+        assert_as_exact(dew.jit(step), jax.jit(step), drawn, "the next site's map's reverse", seeds=8)
+
+
 def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_statistic_launch():
     """A hyper-connection's write (`hyper_connections.mix_streams`) of as many tokens as batches, each token's
     streams flattened by a reshape that transposes the batch and the token first (`jax.lax.reshape`'s

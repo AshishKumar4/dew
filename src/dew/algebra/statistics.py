@@ -11,6 +11,11 @@ columns), writes them once and sums each row's squares of them as rounded (`writ
 product of the same widened row with its learned map (`stream_mixes`' `[mixes, parts * columns]` table,
 `_tabled`) runs in that launch too, its sums beside the squares', where the program reads the row nowhere
 else: the streams read once, by the collapse that follows.
+
+The mapping's reverse (`_reversed`) XLA writes as the widened row's cotangent, `[*rows, parts * columns]` in
+fp32 (its cotangent's product with the map plus its norm's term in the row), then reads the row again for
+the map's gradient: one launch (`stream_map.mixes_reverse`) walks the streams once for both, the row's
+cotangent rounded once to the streams' dtype as the program rounds it.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from jax._src import ad_util
 from jax.extend import core as jcore
 
 from dew.algebra import forms, parted
@@ -40,8 +47,9 @@ def written(index: Index, held: set[int], base) -> list[Written]:
         return []
     found = []
     for place, equation in enumerate(index.jaxpr.eqns):
-        if place in held or equation.primitive is not jax.lax.reduce_sum_p or (
-                region := _summed(index, place, held)) is None:
+        recognized = (_summed if equation.primitive is jax.lax.reduce_sum_p
+                      else _reversed if equation.primitive is jax.lax.dot_general_p else None)
+        if place in held or recognized is None or (region := recognized(index, place, held)) is None:
             continue
         try:
             fusion._held_trace(region, base)
@@ -192,3 +200,158 @@ def _call(formed: parted.Forming, dtype, split: jax.sharding.PartitionSpec,
     # Each output led by the rows, as `split` places them; the table whole on every shard.
     return on_shards(launched, split, values, whole=() if product is None else (len(sides),),
                      out_specs=(split,) * (2 if product is None else 3))
+
+
+def _only_reader(index: Index, var) -> int | None:
+    """The one equation reading `var`, where the program returns it nowhere and nothing else reads it."""
+    readers = index.readers.get(var, set())
+    if not isinstance(var, jcore.Var) or var in index.escaping or len(readers) != 1:
+        return None
+    (at,) = readers
+    return at
+
+
+def _scaled_by(index: Index, value, held: set[int]) -> tuple[jcore.Var, float, jcore.Var, list[int]] | None:
+    """`value` as a row's vector times a constant times a widened row (`vector * c * row`, as JAX transposes
+    a norm's mean square of it): the vector of the rows, the constant, the row and the places of the
+    equations making it that read nothing else; None where it is no such product (`_reversed`)."""
+    jaxpr = index.jaxpr
+    at = _producer(index, value)
+    if at is None or at in held or jaxpr.eqns[at].primitive is not jax.lax.mul_p:
+        return None
+    places, scale, vector, row = [at], 1.0, None, None
+    for operand in jaxpr.eqns[at].invars:
+        made = _producer(index, operand)
+        equation = None if made is None else jaxpr.eqns[made]
+        alone = made is not None and made not in held and _only_reader(index, operand) == at
+        if equation is not None and equation.primitive is jax.lax.broadcast_in_dim_p:
+            vector, places = equation.invars[0], places + [made] * alone
+        elif equation is not None and equation.primitive is jax.lax.mul_p and (
+                constant := next((each for each in equation.invars if isinstance(each, jcore.Literal)
+                                  and np.ndim(each.val) == 0), None)) is not None:
+            scale *= float(constant.val)
+            row = next(each for each in equation.invars if each is not constant)
+            places += [made] * alone
+        else:
+            row = operand
+    return None if vector is None or row is None else (vector, scale, row, places)
+
+
+def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
+    """The reverse of the next site's map of a widened row at `place` (`stream_mixes`' as JAX transposes
+    it): its cotangent `scaled @ table` (`[*rows, mixes]` against `[mixes, parts * columns]`, the table read
+    through its transpose) plus a row's vector times the widened row (its norm's term), rounded to the
+    streams' dtype and laid `[*rows, parts, columns]`, beside the map's gradient `scaled.T @ row` summed over
+    the rows (and any transposes of it), one launch (`stream_map.mixes_reverse`) where its walk fits
+    (`stream_map.fits`); None where any of that fails."""
+    from dew.nn.kernels import stream_map
+
+    jaxpr = index.jaxpr
+    product = jaxpr.eqns[place]
+    scaled, laid = product.invars
+    (contracted, taken), batches = product.params["dimension_numbers"]
+    rows = len(shape_of(scaled)) - 1
+    if (any(batches) or tuple(contracted) != (rows,) or len(shape_of(laid)) != 2
+            or forms.aval(product.outvars[0]).dtype != jnp.float32):
+        return None
+    flipped = _producer(index, laid)
+    if flipped is not None and jaxpr.eqns[flipped].primitive is jax.lax.transpose_p and tuple(taken) == (1,):
+        table = jaxpr.eqns[flipped].invars[0]
+    elif tuple(taken) == (0,):
+        table = laid
+    else:
+        return None
+    summed = _only_reader(index, product.outvars[0])
+    if summed is None or summed in held or jaxpr.eqns[summed].primitive not in _ADDS:
+        return None
+    term = next(var for var in jaxpr.eqns[summed].invars if var is not product.outvars[0])
+    rounded = _only_reader(index, jaxpr.eqns[summed].outvars[0])
+    laid_out = None if rounded is None else _only_reader(index, jaxpr.eqns[rounded].outvars[0])
+    if (found := _scaled_by(index, term, held)) is None or laid_out is None or (
+            jaxpr.eqns[rounded].primitive is not jax.lax.convert_element_type_p
+            or jaxpr.eqns[laid_out].primitive is not jax.lax.reshape_p):
+        return None
+    vector, scale, row, made = found
+    widened = _producer(index, row)
+    flattened = None if widened is None else _producer(index, jaxpr.eqns[widened].invars[0])
+    if (flattened is None or jaxpr.eqns[widened].primitive is not jax.lax.convert_element_type_p
+            or jaxpr.eqns[flattened].primitive is not jax.lax.reshape_p):
+        return None
+    streams, out = jaxpr.eqns[flattened].invars[0], jaxpr.eqns[laid_out].outvars[0]
+    held_shape, (mixes, wide) = shape_of(streams), shape_of(table)
+    if (not isinstance(streams, jcore.Var) or held_shape != shape_of(out) or len(held_shape) != rows + 2
+            or forms.aval(streams).dtype != forms.aval(out).dtype or shape_of(vector) != held_shape[:rows]
+            or math.prod(held_shape[rows:]) != wide or not stream_map.fits(held_shape[rows], mixes)):
+        return None
+    from dew.algebra import shards
+
+    if (split := shards.value_split(streams, rows)) is None:
+        return None
+    gradient = _gradient(index, scaled, row, rows, held)
+    places = tuple(sorted({place, summed, rounded, laid_out, *made,
+                           *(() if gradient is None else gradient[0])}))
+    outputs = (out, *(() if gradient is None else (gradient[1],)))
+    inputs = (streams, scaled, vector, table)
+    at = max((index.producer[var] + 1 for var in inputs if var in index.producer), default=0)
+    if any(reader < at for var in outputs for reader in index.readers.get(var, ()) if reader not in places):
+        return None
+    call = functools.partial(_reverse_call, scale, forms.aval(out).dtype, split,
+                             None if gradient is None else gradient[2])
+    return Written(places, inputs, outputs, at, call,
+                   ("mixes reverse", scale, index.structure(inputs, places, outputs)))
+
+
+_ADDS = (jax.lax.add_p, ad_util.add_jaxvals_p)
+"""The sums a reverse's two terms take: an add, or JAX's own of two cotangents (`add_any`)."""
+
+
+def _gradient(index: Index, scaled, row, rows: int, held: set[int]
+              ) -> tuple[tuple[int, ...], jcore.Var, bool] | None:
+    """The map's gradient `scaled.T @ row` summed over every row (its places, its last value and whether
+    that is transposed, `[parts * columns, mixes]`), through any transposes of it each read alone; None where
+    the program makes none."""
+    jaxpr = index.jaxpr
+    for at in index.readers.get(scaled, ()):
+        equation = jaxpr.eqns[at]
+        if (at in held or equation.primitive is not jax.lax.dot_general_p
+                or tuple(equation.invars) != (scaled, row)):
+            continue
+        (lhs, rhs), batches = equation.params["dimension_numbers"]
+        if any(batches) or not tuple(lhs) == tuple(rhs) == tuple(range(rows)):
+            continue
+        places, value, transposed = [at], equation.outvars[0], False
+        while (after := _only_reader(index, value)) is not None and after not in held and (
+                jaxpr.eqns[after].primitive is jax.lax.transpose_p):
+            places.append(after)
+            value, transposed = jaxpr.eqns[after].outvars[0], not transposed
+        return tuple(places), value, transposed
+    return None
+
+
+def _reverse_call(scale: float, dtype, split: jax.sharding.PartitionSpec, transposed: bool | None, *values):
+    """The map's reverse over the region's values (`_reversed`: the streams, the scaled cotangent, the rows'
+    vector and the table): the streams' cotangent and, where the program makes it (`transposed` not None),
+    the map's gradient as it lays it (`[parts * columns, mixes]` where `transposed`), one launch
+    (`stream_map.mixes_reverse`), on each device's own rows where `split` splits them
+    (`shards.value_split`, `sharding.on_shards`; the table whole on each, its gradient summed over them)."""
+    from dew.nn.kernels import stream_map
+    from dew.nn.sharding import on_shards
+
+    def launched(streams, scaled, vector, table):
+        return stream_map.mixes_reverse(streams, scaled, vector * scale, table, dtype=dtype)
+
+    if not split:
+        dstreams, dtable = launched(*values)
+    else:
+        axes = tuple(axis for entry in split if entry
+                     for axis in ((entry,) if isinstance(entry, str) else entry))
+
+        def local(*own):
+            dstreams, dtable = launched(*own)
+            return dstreams, jax.lax.psum(dtable, axes)
+
+        dstreams, dtable = on_shards(local, split, values, whole=(3,),
+                                     out_specs=(split, jax.sharding.PartitionSpec()))
+    if transposed is None:
+        return (dstreams,)
+    return dstreams, dtable.T if transposed else dtable
