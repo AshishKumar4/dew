@@ -962,7 +962,8 @@ class _Reduction:
     formed: tuple[Callable, int] | None = None
     uneven: bool = False
     """Whether a warpgroup's programs walk their residue's rows unevenly: its last trip a row of the first
-    ones alone, the others' writing nothing and adding nothing to their partials (`run`)."""
+    ones alone, the others' walking their residue's first row again, its outputs written again as they are
+    and nothing of it added to their partials (`run`)."""
 
     def span(self, start) -> _Span:
         """The tile of a row's columns from `start` (`_Span`)."""
@@ -1078,19 +1079,14 @@ class _Reduction:
 
         def step(i, accumulated):
             first = (i * self.groups + group) * self.height * self.period + residue
-            # On an uneven walk's last trip, a program past its residue's rows reads its first row again and
-            # writes and adds nothing of it, under a predicate the whole program shares.
-            walks = first < self.size if self.uneven else None
-            if walks is not None:
+            # On an uneven walk's last trip, a program past its residue's rows walks its residue's first row
+            # again: its outputs written again as they are (no predicate around its stores, which held a
+            # gated norm's reverse's whole row live and spilled it), nothing of it added to its partial.
+            weighed = 1.0
+            if self.uneven:
+                walks = first < self.size
                 first = jnp.where(walks, first, residue)
-            weighed = 1.0 if walks is None else jnp.where(walks, 1.0, 0.0)
-
-            def written(write: Callable[[], None]) -> None:
-                if walks is None:
-                    write()
-                else:
-                    pl.when(walks)(write)
-
+                weighed = jnp.where(walks, 1.0, 0.0)
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
                                      held_from=held_from, weights=weights)
@@ -1134,7 +1130,7 @@ class _Reduction:
                     else:
                         triton.store(extra.at[row], other, mask=row < self.size)
 
-                written(outputs)
+                outputs()
                 if saved is not None and partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
@@ -1147,14 +1143,11 @@ class _Reduction:
             started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in alongs))
             held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
 
-            def along() -> None:
-                for out, value in zip(alongs, sums, strict=True):
-                    if self.direct:
-                        out[row] = value[0]
-                    else:
-                        triton.store(out.at[row], value, mask=row < self.size)
-
-            written(along)
+            for out, value in zip(alongs, sums, strict=True):
+                if self.direct:
+                    out[row] = value[0]
+                else:
+                    triton.store(out.at[row], value, mask=row < self.size)
             return held
 
         if partial and steps > 1:
