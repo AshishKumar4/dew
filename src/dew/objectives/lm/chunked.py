@@ -92,6 +92,7 @@ from dew.nn.protocols import (
     head_table,
     logits_width,
 )
+from dew.nn.sharding import manual_map
 
 
 def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:
@@ -1052,9 +1053,7 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     # A traced cap keeps `final_logit_softcap` differentiable; the head is
     # held vocabulary-major so a column tile is a row slice.
     cap = None if head.softcap is None else jnp.asarray(head.softcap, at_least_fp32(hidden.dtype))
-    # Read through the step's compute copy where the tiles round it to bf16 (`OutputTable.product_matrix`).
-    held = head.product_matrix(hidden)
-    table = held if vocab_major else held.T
+    table = _read_table(head, hidden)
     product = _observed(_head_product(head, hidden))
 
     def scored(hidden, table, targets, excluded, cap, columns, *, picked: bool = False,
@@ -1300,8 +1299,7 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
                          f"{[each.shape for each in weighing]} weights")
     states = head.states(hidden)
     precision = _observed(_head_product(head, states))
-    held = head.product_matrix(states)
-    table = held if head.vocab_major else held.T
+    table = _read_table(head, states)
     columns = _Columns.of(head, at_least_fp32(states.dtype))
     statics = (float(z_loss), head.softcap)
 
@@ -1377,6 +1375,15 @@ states, the targets, their weights and whether the top-1 column is asked, each t
 teacher's reading beside them (`Distilled`)."""
 
 
+def _read_table(head: OutputTable, states: jax.Array) -> jax.Array:
+    """`head`'s table vocabulary-major, as a product over `states` reads it (`OutputTable.product_matrix`):
+    through the step's compute copy where the product rounds it to bf16, which a mesh gathers as it is held,
+    the stored matrix otherwise. Every head's one read of its table (row 17397: a distillation read the
+    stored fp32 matrix past the copy and gathered it whole)."""
+    held = head.product_matrix(states)
+    return held if head.vocab_major else held.T
+
+
 def head_distillation(hidden, head: OutputTable, targets, weights, reference, reference_head: OutputTable,
                       kept, temperature, *, tile: tuple[int, int], predict: bool,
                       excluded: int | None = None) -> tuple[Terms, Distilled]:
@@ -1400,8 +1407,7 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
     if hidden.shape[:-1] != targets.shape or reference.shape[:-1] != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {targets.shape} targets")
-    table, other = (side.scored_matrix() if side.vocab_major else side.scored_matrix().T
-                    for side in (head, reference_head))
+    table, other = _read_table(head, hidden), _read_table(reference_head, reference)
     if table.shape[0] != other.shape[0]:
         raise ValueError(f"the KL compares two distributions column by column, and the head scores "
                          f"{table.shape[0]} ids where the reference's scores {other.shape[0]}")
@@ -1409,12 +1415,14 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     products = _head_product(head, hidden), _head_product(reference_head, reference)
     cap = None if head.softcap is None else jnp.asarray(head.softcap, work)
     # The temperature at its own width, at least fp32: a float64 one under x64 kept whole, as the whole
-    # logits' KL divides by it (row 10978's review: one cast to fp32 states turned 1e-50 into 0).
+    # logits' KL divides by it (row 10978's review: one cast to fp32 states turned 1e-50 into 0). A scalar
+    # one goes into a mesh's map whole and is spread over each device's own tokens there (row 17396).
     temperature = jnp.asarray(temperature)
-    temperatures = jnp.broadcast_to(temperature.astype(at_least_fp32(temperature.dtype)), targets.shape)
+    temperature = temperature.astype(at_least_fp32(temperature.dtype))
 
     def scored(hidden, table, read, excluded, cap, columns, reference_table):
         targets, weights, kept, temperatures, reference = read
+        temperatures = jnp.broadcast_to(temperatures, targets.shape)
         rows, positions = targets.shape
         per = max(1, min(positions, tile[0] * tile[1] // table.shape[0] // rows))
         chunks = -(-positions // per)
@@ -1474,7 +1482,7 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     columns = _Columns.of(head, work)
     reference_table = (jax.lax.stop_gradient(other),
                        jax.lax.stop_gradient(_Columns.of(reference_head, at_least_fp32(reference.dtype))))
-    read = (targets, weights, kept, temperatures, reference)
+    read = (targets, weights, kept, temperature, reference)
     left_out = None if excluded is None else jnp.asarray(excluded, jnp.int32)
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
@@ -1516,6 +1524,8 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
     sums = column_logits is None and reference is None
     operands = (hidden, table, targets, excluded, cap, columns, *(() if reference is None else (reference,)))
     spec = token_spec(jax.tree.leaves(targets)[0].shape)
+    # Each of `targets` split as the tokens are, but a scalar one (a distillation's temperature), whole.
+    read = jax.tree.map(lambda each: spec if jnp.ndim(each) else P(), targets)
     axes = spec_axes(spec)
     if not axes:
         return head(*operands)
@@ -1587,11 +1597,12 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
         return P(naming(vocabulary), features), jax.tree.map(lambda terms: P(naming(vocabulary)), columns)
 
     outputs = (spec, spec if predict else None, spec, *((spec,) * 3 if reference is not None else ()))
-    inputs = (P(naming(spec[0]), *spec[1:], None), placed(table, columns)[0], spec, P(), P(),
+    inputs = (P(naming(spec[0]), *spec[1:], None), placed(table, columns)[0], read, P(), P(),
               placed(table, columns)[1], *(() if reference is None else (placed(*reference),)))
-    return jax.shard_map(local, in_specs=inputs,
-                         out_specs=(P(tuple(sorted(axes)) + alone), outputs) if sums else outputs,
-                         axis_names=set(mesh.axis_names) - set(mesh.manual_axes), check_vma=False)(*operands)
+    # Each operand placed as its spec reads it where an axis is Explicit (`manual_map`): a replicated one
+    # the tokens split is resharded first, never refused as placed otherwise (row 17396).
+    returned = (P(tuple(sorted(axes)) + alone), outputs) if sums else outputs
+    return manual_map(local, inputs, returned)(*operands)
 
 
 def _vocabulary_split(hidden, table, targets, excluded, cap, columns, group: tuple[str, ...],

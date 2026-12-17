@@ -356,24 +356,39 @@ def test_a_looped_teacher_distills_at_its_own_depth_whatever_count_its_student_d
     assert held == expected
 
 
-def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another_computation():
-    """A run drawing its student's passes beside a looped teacher records the teacher's own passes, so a
-    checkpoint written before row 17327, whose run ran the teacher at the student's count and recorded
-    nothing of it, differs from it as another computation, which an exact resume refuses; the run's own
-    record does not (row 17351: the two read as one)."""
-    import optax
+@pytest.mark.parametrize("own", [None, [0]], ids=["unnamed", "others"])
+def test_a_run_resumes_a_checkpoint_whose_teacher_ran_its_own_passes_and_no_other(tmp_path, monkeypatch, own):
+    """A run drawing its 3-pass student's count beside a frozen teacher looping 5, resumed from a checkpoint
+    whose record names the modules that ran their own passes otherwise than this run derives (`own_passes`):
+    one that names none, as a run written after row 17327 and before its record named them did, resumes,
+    its teacher run its own passes as this one's is (row 17392: refused as another computation); one that
+    names other modules ran another computation, which a resume refuses (row 17351)."""
+    from dew.training.phase_passes import PhasePasses, SampledPasses
 
-    from dew.training import Trainer
-    from dew.training.phase_passes import SampledPasses
-    from dew.training.startup import training_differs
+    written = PhasePasses.training_record
+
+    def writing(self, objective, **trained):
+        record = {name: value for name, value in written(self, objective, **trained).items()
+                  if name != "own_passes"}
+        return record if own is None else {**record, "own_passes": own}
 
     objective = DistillationObjective(LMObjective(looped(3), 16, ema_decay=None),
-                                      LMObjective(looped(3), 16, ema_decay=None))
-    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=TrainerAdvanced(
-        sampled_passes=SampledPasses(mean=2.0, dispersion=0.5, cap=3)))
-    record = trainer.phase_passes.training_record(objective)
-    earlier = {name: value for name, value in record.items() if name != "own_passes"}
-    assert training_differs(earlier, record) and not training_differs(record, record)
+                                      LMObjective(looped(5), 16, ema_decay=None))
+    tokens = {TEXT_KEY: jax.random.randint(jax.random.key(1), (jax.device_count(), 9), 1, 64, jnp.int32)}
+    optimizer = optax.sgd(0.1)
+
+    def trainer() -> Trainer:
+        return Trainer(objective, optimizer, key=jax.random.key(0), checkpoints=Checkpoints(str(tmp_path)),
+                       advanced=TrainerAdvanced(sampled_passes=SampledPasses(2.0, 0.5, 3)))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PhasePasses, "training_record", writing)
+        trainer().fit(fixed(tokens), steps=1, checkpoint_every=1, log_every=100)
+    if own is None:
+        assert int(trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100).step) == 2
+        return
+    with pytest.raises(ValueError):
+        trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100)
 
 
 def traced_head_products(jaxpr) -> int:
@@ -427,6 +442,86 @@ def test_a_tiled_distillation_reads_each_head_once_and_leaves_out_what_its_whole
         {**params, "params": trainable}, batch, step_at())[0]))(params["params"])
     assert whole > 0 and float(jax.jit(nonfinite)(params)) == whole
     assert all(bool(np.all(np.isfinite(leaf))) for leaf in jax.tree.leaves(gradient))
+
+
+def gathered_dtypes(jaxpr, size: int) -> list:
+    """The dtypes of what `jaxpr` gathers (`all_gather`) at any depth, of operands of two dimensions and
+    `size` elements: a head's table as each device holds its share of it."""
+    found = []
+    for equation in jaxpr.eqns:
+        operand = equation.invars[0].aval if equation.invars else None
+        if equation.primitive.name == "all_gather" and operand.ndim == 2 and operand.size == size:
+            found.append(operand.dtype)
+        inner = [getattr(held, "jaxpr", held) for param in equation.params.values()
+                 for held in (param if isinstance(param, (tuple, list)) else (param,))]
+        found += [dtype for held in inner if hasattr(held, "eqns") for dtype in gathered_dtypes(held, size)]
+    return found
+
+
+def mesh_distillation(tied: bool):
+    """A bf16 distillation over fp32 parameters, its student's head tiled (tied to its embeddings where
+    `tied`), and a batch of four rows: what the mesh witnesses below score."""
+    def model(width):
+        return CausalTransformer(vocab_size=64, emb_features=width, num_layers=2, num_heads=2,
+                                 mlp_features=2 * width, max_seq_len=16, tie_embeddings=tied,
+                                 dtype=jnp.bfloat16)
+
+    objective = DistillationObjective(LMObjective(model(32), 8, ema_decay=None),
+                                      LMObjective(model(48), 8, ema_decay=None))
+    assert objective.tile_head((4, 64)) is not None
+    params = nn.unbox(objective.init(jax.random.key(0)))
+    tokens = jax.random.randint(jax.random.key(1), (4, 9), 1, 64, jnp.int32)
+    return objective, params, {TEXT_KEY: tokens}
+
+
+def distilled_gradient(objective):
+    def gradient(params, batch):
+        return jax.value_and_grad(lambda trainable: objective.scalar_loss(
+            {**params, "params": trainable}, batch, step_at())[0])(params["params"])
+    return gradient
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_tiled_distillation_scores_on_a_mesh_whose_data_axis_is_explicit():
+    """A tiled distillation at its scalar temperature, its loss and gradient taken on two devices whose data
+    axis is Explicit (`MeshSpec(explicit=("data",))`), its rows split there and its parameters whole: the
+    one device's (row 17396: the temperature spread over the tokens entered the head's map replicated
+    where its spec split it, which an Explicit axis refused)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    objective, params, batch = mesh_distillation(tied=False)
+    expected = jax.jit(distilled_gradient(objective))(params, batch)
+    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        rows, whole = NamedSharding(mesh, P("data")), NamedSharding(mesh, P())
+        split = jax.jit(distilled_gradient(objective))(jax.device_put(params, whole),
+                                                       jax.device_put(batch, rows))
+    for got, want in zip(jax.tree.leaves(split), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32),
+                                   rtol=2e-2, atol=1e-5)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_tiled_distillation_gathers_its_tied_students_table_as_its_products_read_it():
+    """A bf16 tiled distillation whose student's head is its embeddings, split over two devices: its head
+    gathers the table as its products read it, narrowed to bf16 (`OutputTable.product_matrix`), never the
+    fp32 parameter whole (row 17397: the distillation read the stored matrix past the narrow read)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    objective, params, batch = mesh_distillation(tied=True)
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+
+    def placed(leaf):
+        spec = [None] * leaf.ndim
+        if 64 in leaf.shape:
+            spec[leaf.shape.index(64)] = "fsdp"
+        return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
+
+    with jax.set_mesh(mesh):
+        traced = jax.make_jaxpr(distilled_gradient(objective))(
+            jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp"))))
+    gathered = gathered_dtypes(traced.jaxpr, 64 * 32 // 2)
+    assert gathered and all(dtype == jnp.bfloat16 for dtype in gathered), gathered
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():
