@@ -671,11 +671,12 @@ def resumed_stepping[L, E](stepping: Stepping[L, E], window_size: int, *, held: 
 
 @dataclasses.dataclass
 class DrawingStep:
-    """The step of a run that draws its looped model's pass count per microbatch (`sampled`): the one
+    """The step of a run that draws its looped model's pass count per microbatch (`draw`): the one
     program at its cap (`run`), each of a call's `split` microbatches handed its drawn count as its rows'
     `LOOP_PASSES`, which the model runs its block that many times by (row 11951's design: one program
-    where each count was one, compiled serially for hours at 4B). Each call's counts are drawn at the
-    global positions of its microbatches under the run's `key` (`SampledPasses.count`), from the position
+    where each count was one, compiled serially for hours at 4B), a batch that holds its rows' own (a
+    rollout's, `dew.training.rollout.PassDrawing`) kept at them. Each call's counts are drawn at the
+    global positions of its microbatches under the run's key (`PhasePasses.draw`), from the position
     it holds (`position`): a fit draws them before the call from the microbatches the run dispatched
     (`drawn`), and a call no fit drew for, as `Trainer.compile`'s caller makes (`dew inspect`, a step
     called by hand), draws its own from where it stands, its first at its state's step's microbatches.
