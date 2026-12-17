@@ -1776,7 +1776,7 @@ def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_r
             dew.jit(step).trace(*draw(0))
         # Its truth the step of the read's portable arithmetic, the launches' own no float64 clone takes.
         assert_as_exact(dew.jit(step), jax.jit(step), draw, "a write's reverse summed in the read's", seeds=8,
-                        truth_fn=reading(_portable_read))
+                        truth_fn=reading(functools.partial(_portable_read, dtype=jnp.float64)))
     stored = [kind for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
               for kind in each.arguments.arguments.get("stored_as", ())]
     assert {type(kind) for kind in stored} >= {formed_rows.Row, formed_rows.RowSums}, stored
