@@ -24,7 +24,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._position import unplaced
-from dew._records import JSON, integer, json_value, record
+from dew._records import JSON, integer, json_value, record, spelled_now
 from dew.batch import Batch
 from dew.data.analysis import (
     _VIEWS,
@@ -308,10 +308,12 @@ class _Facts(View[Source]):
         return self.stated_label
 
     def describe(self) -> str:
-        return self.stated_description
+        return self.source.describe() if spelled_now() else self.stated_description
 
     def fingerprint(self) -> Mapping[str, object]:
-        return self.stated_snapshot
+        """Its snapshot as pinning took it; within `dew._records.spelled(now=True)` its store's own, which
+        hashes what it holds as Dew wrote it then (a plan compared as Dew wrote it then, `Plan.check`)."""
+        return self.source.fingerprint() if spelled_now() else self.stated_snapshot
 
     def metadata(self) -> Mapping[str, object]:
         return self._metadata
