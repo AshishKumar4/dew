@@ -219,7 +219,7 @@ class EpisodeInference(Protocol):
     def bind(self, variables: Variables, /, progress: Progress | None = None) -> EpisodeInference: ...
 
     def __call__(self, inputs: ModelInputs | Sequence[Sequence[int]], max_new_tokens: int, /,
-                 *, key: jax.Array, sampling: Sampling) -> Generation: ...
+                 *, key: jax.Array, sampling: Sampling, loop_passes: int | None = None) -> Generation: ...
 
 
 class EpisodeFailure(RuntimeError):
@@ -673,8 +673,10 @@ class EpisodeCollector:
         return run, bound
 
     def _turns(self, slots: list[EpisodeProgress], policy: EpisodeInference, key: jax.Array,
-               run: JournalRun | None, policy_step: int, binding_id: str, sampling: Sampling) -> None:
-        """Run the cohort turn by turn until every rank's slots are finished.
+               run: JournalRun | None, policy_step: int, binding_id: str, sampling: Sampling,
+               passes: int | None = None) -> None:
+        """Run the cohort turn by turn until every rank's slots are finished, each generation at a looped
+        model's `passes` where given (`Snapshot.loop_passes`).
 
         A turn packs the contexts, agrees on whether any slot is still
         running, generates for the whole cohort and steps the environments.
@@ -691,7 +693,7 @@ class EpisodeCollector:
                     break
                 generation = agreed("episode generation", lambda inputs=inputs, turn=turn: policy(
                     inputs, self.max_new_tokens,
-                    key=jax.random.fold_in(key, turn), sampling=sampling))
+                    key=jax.random.fold_in(key, turn), sampling=sampling, loop_passes=passes))
                 agreed("episode tool step", lambda generation=generation, turn=turn: self._advance(
                     slots, generation, policy_step, binding_id, turn, run, sampling))
             agreed("episode verification", lambda: self._verify(slots, policy_step, binding_id, run))
@@ -759,7 +761,8 @@ class EpisodeCollector:
                 if self.journal is not None:
                     run, binding_id = self._bound_journal(
                         journal_stack, snapshot, ids, signature, processes, rank, binding_id)
-                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling)
+                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling,
+                            snapshot.loop_passes)
         except BaseException as failure:
             error = failure
         try:
@@ -981,7 +984,7 @@ class _ServedTurns:
         raise TypeError("a served cohort is bound to its snapshot when it is made; bind the policy instead")
 
     def __call__(self, inputs: ModelInputs | Sequence[Sequence[int]], max_new_tokens: int, /,
-                 *, key: jax.Array, sampling: Sampling) -> Generation:
+                 *, key: jax.Array, sampling: Sampling, loop_passes: int | None = None) -> Generation:
         if sampling != self.sampling:
             raise ValueError("a served cohort draws under the policy its server was made with, the "
                              "collector's over its task's")
@@ -999,7 +1002,7 @@ class _ServedTurns:
             if history is not None and not continues and not standing:
                 _log.warning("served episode row %d's context does not continue its last turn's history; "
                              "it is prefilled whole", row)
-        drawn = self.server(held, max_new_tokens, key=key, first=self.first)
+        drawn = self.server(held, max_new_tokens, key=key, first=self.first, loop_passes=loop_passes)
         out = np.full((len(drawn), max_new_tokens), sampling.pad, np.int32)
         behavior = np.zeros((len(drawn), max_new_tokens), np.float32)
         raw = np.zeros((len(drawn), max_new_tokens), np.float32)

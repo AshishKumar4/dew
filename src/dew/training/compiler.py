@@ -93,7 +93,7 @@ from dew.training.memory import (
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
 from dew.training.narrow import handed_in, holds_copies, narrowing
-from dew.training.phase_passes import PhasePasses, SampledPasses
+from dew.training.phase_passes import PhasePasses
 from dew.training.planning import (
     Candidate,
     FitSearch,
@@ -683,9 +683,8 @@ class DrawingStep:
     are each microbatch's at its count (`dew.training.model_flops.step_counts`)."""
 
     split: int
-    sampled: SampledPasses
-    key: tuple[int, ...]
-    """The run's key's words (`jax.random.key_data`), which every draw reads."""
+    draw: Callable[[int], int]
+    """The run's count at a microbatch's global position (`PhasePasses.draw`)."""
     flops: StepFlops | None
     """The cap's program's FLOPs a step."""
     run: CompiledStep | None = None
@@ -714,7 +713,7 @@ class DrawingStep:
     def _draw(self) -> None:
         """The next call's counts, drawn at `position`, which moves past them."""
         assert self.position is not None
-        self.counts = [self.sampled.count(self.key, self.position + part) for part in range(self.split)]
+        self.counts = [self.draw(self.position + part) for part in range(self.split)]
         self.position += self.split
 
     def __call__(self, state: TrainState, batch: Batch, /, sampled: bool = False):
@@ -725,7 +724,8 @@ class DrawingStep:
                 self.position = int(state.step) * self.split
             self._draw()
         self.pending = False
-        return self.run(state, loop_passes(batch, self.counts), sampled)
+        # A batch a rollout drew at its own count (`dew.training.rollout.PassDrawing`) trains at it.
+        return self.run(state, batch if LOOP_PASSES in batch else loop_passes(batch, self.counts), sampled)
 
 
 def loop_passes(batch: Batch, counts: Sequence[int]) -> Batch:
@@ -1215,10 +1215,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         step's whole batch read each part at its own count, cut from the whole batch that carries them
         (`Transaction._step_attempt`'s `part_at`; row 12867, where both were refused, rows 7884 and
         10770)."""
-        sampled, planned = self.phase_passes.sampled, cap.planned
-        assert sampled is not None and planned is not None and cap.step is not None
-        words = tuple(int(word) for word in np.asarray(jax.random.key_data(key)).ravel())
-        return DrawingStep(planned.split, sampled, words, cap.step_flops, run=cap.step)
+        draw, planned = self.phase_passes.draw(key), cap.planned
+        assert draw is not None and planned is not None and cap.step is not None
+        return DrawingStep(planned.split, draw, cap.step_flops, run=cap.step)
 
     def whole_program(self) -> OuterProgram:
         """The program a split step's whole runs on its microbatches' outputs (`whole_step_program`), each

@@ -148,8 +148,8 @@ import numpy as np
 
 from dew._cleanup import attempted
 from dew._coordination import agreed, agreed_count, from_every_process
-from dew.batch import VALID_ROWS, Batch, Variables
-from dew.data.dataset import DataPartition, Loader, tapped
+from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables
+from dew.data.dataset import DataPartition, Loader, rows_of, tapped
 from dew.distributed.batches import first_reader_batch, shard_batch
 from dew.nn.inputs import local_rows, mesh_of
 from dew.nn.precision import at_least_fp32
@@ -279,6 +279,8 @@ class _Group:
     real: bool = True
     """Whether its task comes of a real row of its batch, not a repeat that fills the batch out
     (`VALID_ROWS`), which is neither admitted nor trained on."""
+    passes: int | None = None
+    """The count of a looped model's passes its samples draw at (`_Entry.passes`)."""
 
 
 @dataclass
@@ -295,6 +297,10 @@ class _Entry:
     packs: _Entry | None = None
     """The entry whose rows this one's groups pack into: a call's first, for a batch it drew further
     (`RolloutScheduler.generation_batches`); None for its own."""
+    passes: int | None = None
+    """The count of a looped model's passes its groups draw at and its rows train at, the run's draw at
+    the step it trains at (`RolloutScheduler.draws_passes`), its home's where it packs into another's;
+    None for every pass."""
 
 
 @dataclass
@@ -375,7 +381,9 @@ class Synchronous:
         share, and its collector returns nothing past it (`sessions.Collector`)."""
         # Every session was submitted when the collection began.
         began = time.perf_counter()
-        collected = self.collector.collect(snapshot, entry.tasks, samples)
+        # The entry's count of a looped model's passes the collector draws at (`Snapshot.loop_passes`).
+        counted = dataclasses.replace(snapshot, loop_passes=entry.passes)
+        collected = self.collector.collect(counted, entry.tasks, samples)
         if not collected:
             return
         for row, (task, sessions) in enumerate(zip(entry.tasks, collected, strict=True)):
@@ -519,7 +527,7 @@ class Asynchronous:
         if entry.groups:
             return
         for row, task in enumerate(entry.tasks):
-            group = _Group(task, f"{entry.serial}/{row}", real=entry.real[row])
+            group = _Group(task, f"{entry.serial}/{row}", real=entry.real[row], passes=entry.passes)
             entry.groups.append(group)
             # A repeat that fills the batch out draws nothing: no process draws its rows with another.
             if group.real:
@@ -531,7 +539,9 @@ class Asynchronous:
         version = self.weights.version
         key = jax.random.fold_in(self._key, self._submissions)
         self._submissions += 1
-        futures = self.source.submit(group.task, len(samples), version=version, key=key)
+        # A count of a looped model's passes the source is handed where the run draws one.
+        counted = {} if group.passes is None else {"loop_passes": group.passes}
+        futures = self.source.submit(group.task, len(samples), version=version, key=key, **counted)
         group.live.extend(_Sample(index, attempt, version, future)
                           for (index, attempt), future in zip(samples, futures, strict=True))
 
@@ -675,6 +685,8 @@ class RolloutScheduler:
             raise ValueError("overlong is (L_max, L_cache), a positive cache within the budget")
         self.overlong = overlong
         self.generation_batches = generation_batches
+        self._draw: Callable[[int], int] | None = None
+        """The run's count of a looped model's passes at a step (`draws_passes`), None where it draws none."""
         if (isinstance(acquisition, Synchronous) and isinstance(acquisition.collector, EpisodeCollector)
                 and scorer is None):
             raise ValueError("an episode collector draws from a policy bound when it was built; name the "
@@ -1005,6 +1017,12 @@ class RolloutScheduler:
             raise RuntimeError(f"no group of batch {home.serial} completed: every one was abandoned")
         return home.complete[:self._target(home)]
 
+    def draws_passes(self, draw: Callable[[int], int]) -> None:
+        """Draw each batch at the run's count of a looped model's passes at the step it trains at (`draw`,
+        `dew.training.rollout.PassDrawing`): every group of it, a batch drawn further for it among them, and
+        its rows' scoring, the rescoring and the step's microbatches at that count (`LOOP_PASSES`)."""
+        self._draw = draw
+
     def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
         """Whether a call for `objective` reads its reference (`reads_reference`, the average a run's state
         holds), which the trainer copies onto the devices it samples on for it alone
@@ -1035,6 +1053,11 @@ class RolloutScheduler:
                             objective)
         self.acquisition.begin(snapshot, partition)
         entries = _within(mesh, "rollout preparation", lambda: self.acquisition.entries(batch, self.tasks_of))
+        if self._draw is not None:
+            # The call's batch and each opened ahead of it (`Asynchronous.entries`) at the step it trains at.
+            for offset, entry in enumerate(entries):
+                if entry.passes is None:
+                    entry.passes = self._draw(snapshot.step + offset)
         acquiring = self.acquisition.acquires(partition)
         rollouts, latencies, groups, tally, waited, drawn = self._admitted(
             mesh, entries, snapshot, partition, acquiring, further)
@@ -1100,6 +1123,11 @@ class RolloutScheduler:
         def drawn_entries(batch: Batch) -> list[_Entry]:
             opened = self.acquisition.entries(batch, self.tasks_of)
             opened[0].packs = home
+            if opened[0].passes != home.passes:
+                # Its rows train at its home's count: a batch opened ahead at another is drawn again at it.
+                self.acquisition.cancel([sample for group in opened[0].groups for sample in group.live])
+                opened[0].groups.clear()
+                opened[0].passes = home.passes
             return opened
 
         opened: Sequence[_Entry] = entries
@@ -1170,6 +1198,9 @@ class RolloutScheduler:
                       estimator=self.estimator, truncation=self.truncation, credit=self.credit,
                       support_capacity=self.support_capacity, overlong=self.overlong, whitening=whitening,
                       share=self.share)
+        if entry.passes is not None:
+            # Every row at the count its groups drew at, which its scoring and its step's microbatches read.
+            packed[LOOP_PASSES] = np.full(rows_of(packed), entry.passes, np.int32)
         if not self.acquisition.rescores:
             packed[OLD_LOG_PROBS_KEY] = sampled_values(
                 packed, lambda index, call: _recorded(rollouts[index], call))

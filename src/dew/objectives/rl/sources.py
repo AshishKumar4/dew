@@ -117,7 +117,10 @@ class EnvironmentSource:
         self._handles: dict[Future[Session], _Handle] = {}
         self._serial = 0
 
-    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array) -> list[Future[Session]]:
+    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
+               loop_passes: int | None = None) -> list[Future[Session]]:
+        """`samples` episodes of `task` under policy `version`, each turn drawn at a looped model's
+        `loop_passes` where given (`RolloutServer.submit`'s)."""
         with self._lock:
             serial = self._serial
             self._serial += 1
@@ -126,7 +129,7 @@ class EnvironmentSource:
             handle = _Handle()
             drawn = jax.random.fold_in(key, sample)
             identity = EpisodeId(serial, 0, sample, tuple(int(word) for word in jax.random.key_data(drawn)))
-            future = self._pool.submit(self._run, task, identity, version, drawn, handle)
+            future = self._pool.submit(self._run, task, identity, version, drawn, handle, loop_passes)
             with self._lock:
                 self._handles[future] = handle
             future.add_done_callback(self._forget)
@@ -155,12 +158,14 @@ class EnvironmentSource:
         with self._lock:
             self._handles.pop(future, None)
 
-    def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle) -> Future[Draw] | None:
-        """One call on the server, finished, or None when the session is cancelled while it runs."""
+    def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle,
+              passes: int | None = None) -> Future[Draw] | None:
+        """One call on the server, at a looped model's `passes` where given, finished, or None when the
+        session is cancelled while it runs."""
         handle.wake.clear()
         if handle.cancelled:
             return None
-        pending = self.server.submit(context, self.max_new_tokens, key=key)
+        pending = self.server.submit(context, self.max_new_tokens, key=key, loop_passes=passes)
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
         if handle.cancelled and not pending.done():
@@ -168,14 +173,15 @@ class EnvironmentSource:
         return pending
 
     def _play(self, episode: EpisodeProgress, environment: Environment, key: jax.Array,
-              handle: _Handle) -> None:
-        """Run the episode's turns, each a draw on the server and an environment step."""
+              handle: _Handle, passes: int | None = None) -> None:
+        """Run the episode's turns, each a draw on the server at a looped model's `passes` where given and
+        an environment step."""
         episode.begin(environment.reset())
         for turn in range(self.max_turns):
             context = episode.next_context(max_prompt_tokens=self.max_prompt_tokens)
             if context is None:
                 return
-            drawn = self._draw(context, jax.random.fold_in(key, turn), handle)
+            drawn = self._draw(context, jax.random.fold_in(key, turn), handle, passes)
             if drawn is None:
                 episode.stop(EpisodeStatus.CANCELLED, "cancelled by the scheduler")
                 return
@@ -189,14 +195,15 @@ class EnvironmentSource:
             episode.pending = draw
             episode.commit(draw, step_action(environment, draw))
 
-    def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle) -> Session:
+    def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
+             passes: int | None = None) -> Session:
         episode = EpisodeProgress(identity, self.server.sampling)
         binding = uuid4().hex
         broken = False
         try:
             with self.environment(task, identity) as environment:
                 try:
-                    self._play(episode, environment, key, handle)
+                    self._play(episode, environment, key, handle, passes)
                 except INFRASTRUCTURE:
                     raise
                 except BaseException:
@@ -251,10 +258,13 @@ class PromptSource:
         self.server, self.reward, self.decode, self.max_new_tokens = server, reward, decode, max_new_tokens
         self._scorers = ThreadPoolExecutor(max_workers=scorers, thread_name_prefix="dew-reward")
 
-    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array) -> list[Future[Session]]:
+    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
+               loop_passes: int | None = None) -> list[Future[Session]]:
+        """`samples` draws of `task`'s prompt under policy `version`, at a looped model's `loop_passes`
+        where given (`RolloutServer.submit`'s)."""
         prompt = PromptTask.of(task)
-        return [self._scored(task, prompt, version, self.server.submit(prompt.ids, self.max_new_tokens,
-                                                                       key=jax.random.fold_in(key, k)))
+        return [self._scored(task, prompt, version, self.server.submit(
+            prompt.ids, self.max_new_tokens, key=jax.random.fold_in(key, k), loop_passes=loop_passes))
                 for k in range(samples)]
 
     def cancel(self, futures: Sequence[Future[Session]]) -> None:

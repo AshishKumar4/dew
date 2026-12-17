@@ -331,7 +331,9 @@ class Snapshot:
     keeps what a collector records of a branch's calls apart from the run's at the same step and key
     (an `EpisodeJournal`'s cohorts), and the `objective` the step trains, its phase's (a looped model's
     pass count, `dew.training.phase_passes`), whose policy a collector draws from: None for a snapshot
-    no step took, whose collector draws from no policy (a scripted one's)."""
+    no step took, whose collector draws from no policy (a scripted one's). `loop_passes` is the count of a
+    looped model's passes the call's batch draws at, the run's sampled one (`RolloutScheduler.draws_passes`);
+    None for every pass."""
 
     variables: Variables
     step: int
@@ -339,6 +341,7 @@ class Snapshot:
     key: jax.Array
     branch: str | None = None
     objective: Objective[Any, Any] | None = None
+    loop_passes: int | None = None
 
 
 class Collector(Protocol):
@@ -374,12 +377,15 @@ class SessionSource(Protocol):
     `version` and returns one future per session. A source that makes its
     sessions' draws makes session k's under `fold_in(key, k)` and no other
     seed, so the trainer's checkpointed key is the one authority over what
-    a run samples; an external harness's draws (Harbor) are its own.
+    a run samples; an external harness's draws (Harbor) are its own. A
+    source given `loop_passes` draws every call of its sessions at that count
+    of a looped model's passes (`RolloutServer.submit`'s), which a run that
+    samples its count hands it (`RolloutScheduler.draws_passes`).
     `cancel` stops the sessions whose results are no longer wanted.
     """
 
-    def submit(self, task: Task, samples: int, *, version: int,
-               key: jax.Array) -> Sequence[Future[Session]]: ...
+    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
+               loop_passes: int | None = None) -> Sequence[Future[Session]]: ...
 
     def cancel(self, futures: Sequence[Future[Session]]) -> None: ...
 

@@ -107,6 +107,25 @@ class Rollout(Protocol):
                                   objective: Objective[LossT, EffectsT]) -> Batch: ...
 
 
+@runtime_checkable
+class PassDrawing(Protocol):
+    """A rollout that draws each of its batches at the count of a looped model's passes the run draws for
+    it (`TrainerAdvanced(sampled_passes=)`, `dew.training.phase_passes.SampledPasses`), which every
+    microbatch of the batch then trains at: its batch holds the count (`dew.batch.LOOP_PASSES`), which the
+    run's drawing step keeps (`dew.training.compiler.DrawingStep`). `draws_passes(draw)`, which the trainer
+    calls once a fit, before its first step, hands it the run's count at a global position
+    (`PhasePasses.draw`), which it reads at the step a batch trains at, so a resume draws alike."""
+
+    def draws_passes(self, draw: Callable[[int], int]) -> None: ...
+
+
+def passes_drawn(rollout: Rollout | None, draw: Callable[[int], int] | None) -> None:
+    """Hand `rollout` the run's count of a looped model's passes at a global position (`PassDrawing`) where
+    the run draws one (`draw`) and the rollout draws its batches at it."""
+    if draw is not None and isinstance(rollout, PassDrawing):
+        rollout.draws_passes(draw)
+
+
 def _rollout_metrics(rollout: Rollout) -> Mapping[str, float]:
     """The rollout's report of its latest call. A rollout is any callable,
     and a plain function reports nothing, so the trainer reads `metrics` at this boundary."""

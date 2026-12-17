@@ -183,7 +183,7 @@ from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
 from dew.training.restoring import admit_checkpoint, array_read, cursor, refuse_lost_waiting, restoring
-from dew.training.rollout import Rollout, _reported, _rollout_metrics
+from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal
@@ -225,9 +225,12 @@ def _refuse_two_remats[L, E](objective: Objective[L, E], fit: FitPolicy) -> None
 def _custom_step_refusal(step, record: bool, inspection, rollout: Rollout | None,
                          sampled: SampledPasses | None) -> None:
     """Refuse what a custom step cannot serve (records of its Steps, an inspection of its update), and a
-    rollout beside per-microbatch pass counts, sampling at the cap what each trains at its own (row 8272)."""
-    if rollout is not None and sampled is not None:
-        raise ValueError("a rollout samples one policy a step, not sampled_passes' count a microbatch")
+    rollout beside per-microbatch pass counts that draws no batch at the run's count (`PassDrawing`), sampling
+    at the cap what each trains at its own (row 8272)."""
+    if rollout is not None and sampled is not None and not isinstance(rollout, PassDrawing):
+        raise ValueError("a rollout samples one policy a step, not sampled_passes' count a microbatch: one "
+                         "that draws each batch at the run's count (PassDrawing, the RL scheduler) trains "
+                         "at it")
     if step is not None and (record or inspection is not None):
         raise ValueError("a custom step builds its own Steps, which TrainerAdvanced(record=True) cannot "
                          "reach, and commits no update an inspection reads: build Step(record=True), report "
@@ -1373,6 +1376,8 @@ class Trainer(Generic[Loss, Effects]):
         interval, position, (state, shardings, complete) = self._started_fit(plan, run, scope, initial)
         if complete:
             return state
+        # A rollout drawing its batches at the run's sampled pass count reads the run's draw (`PassDrawing`).
+        passes_drawn(self.rollout, self.phase_passes.draw(self.key))
         # The update's work beyond the model's, of an optimizer the objective steps its params with whole: one
         # that phases it apart (`Objective.optimizer`, a consistency distillation's two networks) states none.
         if self._config is not None and type(self.objective).optimizer is Objective.optimizer:

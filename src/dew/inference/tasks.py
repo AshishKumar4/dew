@@ -1937,7 +1937,9 @@ class TextGeneration(_NativeTextTask):
     @traced_in_its_form
     def __call__(self, request: Request, max_new_tokens: int | None = None, *,
                  key: int | jax.Array, n: int | None = None,
-                 sampling: Sampling | None = None, images: Media | None = None) -> Generation:
+                 sampling: Sampling | None = None, images: Media | None = None,
+                 loop_passes: int | None = None) -> Generation:
+        """`request`'s generation, at a looped model's `loop_passes` where given (`generate`'s)."""
         with region("inference.text"):
             inputs, budget, random_key = _task_inputs(self.processor, request, images=images,
                                           collective=self.mesh is not None,
@@ -1948,7 +1950,7 @@ class TextGeneration(_NativeTextTask):
             generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
                                  key=random_key, sampling=self.controls(sampling),
                                  n=self.n if n is None else n, trips=trips, prefix=self.prefix,
-                                 progress=self.progress)
+                                 progress=self.progress, loop_passes=loop_passes)
             padding = shaped.tokens.shape[1] - inputs.tokens.shape[1]
             return self._decoded(_requested(generated, budget, padding))
 

@@ -1677,8 +1677,10 @@ class Server:
         *,
         key: int | jax.Array,
         first: int = 0,
+        loop_passes: int | None = None,
     ) -> list[Generation]:
-        """Submit a batch, run it through, and return its generations in order.
+        """Submit a batch, run it through, and return its generations in order, each row at a looped
+        model's `loop_passes` where given (`submit`'s).
 
         Row `i` draws with the request key folded by `first + i`, as the same
         batch through `TextGeneration` would where it is a pool's rows from
@@ -1692,7 +1694,7 @@ class Server:
         base = _seed(key, self.prng)
         inputs = prepared_inputs(self.processor, prompts, images=None)
         tickets = [self._enqueued(inputs.take_rows(jnp.arange(index, index + 1)), max_new_tokens, base,
-                                  first + index)
+                                  first + index, passes=loop_passes)
                    for index in range(inputs.tokens.shape[0])]
         self.run()
         return [ticket.result() for ticket in tickets]

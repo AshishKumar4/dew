@@ -16,10 +16,11 @@ import functools
 import inspect
 import itertools
 import math
-from collections.abc import Collection, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
+import jax
 import numpy as np
 from flax import linen as nn
 
@@ -117,6 +118,16 @@ class PhasePasses[L, E]:
     """The law a run draws its pass count from per microbatch, in place of a count a phase (`SampledPasses`):
     its step one program a count from 1 to its cap, its cap the count the objective holds, whatever phase
     its data reads (`count`), with no later phase's step of its own (`counts` none)."""
+
+    def draw(self, key: jax.Array) -> Callable[[int], int] | None:
+        """The run's sampled pass count at a global position under the run's `key` (`SampledPasses.count`),
+        the one draw its drawing step reads at each microbatch's position
+        (`dew.training.compiler.DrawingStep`) and a rollout at each of its batches'
+        (`dew.training.rollout.PassDrawing`); None where the run draws none."""
+        if self.sampled is None:
+            return None
+        return functools.partial(self.sampled.count, tuple(int(word) for word in
+                                                           np.asarray(jax.random.key_data(key)).ravel()))
     trained: frozenset[int] = frozenset()
     """The phases the fit's state was trained in, by index, where the run fixes their counts: as its fit
     starts (`began`), none for a fresh state, those the checkpoint it resumes recorded (`resumed`), every one
@@ -408,7 +419,8 @@ mode over the count, whose integrand is analytic there."""
 
 @dataclass(frozen=True)
 class SampledPasses:
-    """A looped model's pass count drawn afresh for each microbatch a run steps (`count`), from a named law
+    """A looped model's pass count drawn afresh for each microbatch a run steps (`count`), or for each batch a
+    rollout draws, which every microbatch of it trains at (`dew.training.rollout.PassDrawing`), from a law
     bounded to `cap` (row 7660): `law` 'lognormal-poisson', the count `1 + N`, `N ~ Poisson(Λ)`,
     `log Λ ~ Normal(log(mean - 1) - dispersion² / 2, dispersion²)`, so `mean` is the count's mean before its
     bound, conditioned on 1 to `cap`, as recurrent-depth training draws it (Geiping et al. 2025, arXiv
@@ -416,7 +428,8 @@ class SampledPasses:
     the unbounded law's mass the cap holds. A draw is a function of the run's key and the microbatch's global
     position alone,
     its place among every microbatch the run dispatched: every process draws alike, and a resume, a replan
-    or a step of another split draws on as the run would have."""
+    or a step of another split draws on as the run would have; a rollout's batch draws at the step it
+    trains at, which a resume restores."""
 
     mean: float
     dispersion: float

@@ -70,6 +70,49 @@ def rollout_batch(seed=0):
     }
 
 
+def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_count():
+    """A GRPO run of a looped policy drawing its pass count (`TrainerAdvanced(sampled_passes=)`) through its
+    RL scheduler draws each step's batch at the run's count at that step, every row of the batch at it
+    (`LOOP_PASSES`), which its scoring and its step's microbatches read: the scheduler is handed the run's
+    draw (`PhasePasses.draw`, `RolloutScheduler.draws_passes`) before the run's first step (row 17291)."""
+    import optax
+    from model_support import TINY_DECODER
+
+    from dew.batch import LOOP_PASSES
+    from dew.data import Memory, prompts
+    from dew.data.text import tokenizer_for
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.training import Layout, Trainer
+    from dew.training.phase_passes import SampledPasses
+
+    tokenizer = str(Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "tiny-chat")
+    rows = [{"prompt": "hi", "data_source": "rule", "ground_truth": "a"}] * 8
+    model = CausalTransformer(vocab_size=tokenizer_for(tokenizer).vocab_size,
+                              **{**TINY_DECODER, "num_layers": 2}, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    objective = GRPOObjective(model, 8 + 4 - 1)
+    drawn = []
+
+    class Recorded(RolloutScheduler):
+        def __call__(self, state, batch, key, further=None, *, objective):
+            packed = super().__call__(state, batch, key, further, objective=objective)
+            drawn.append((int(state.step), np.asarray(packed[LOOP_PASSES])))
+            return packed
+
+    sampled = SampledPasses(2.0, 0.5, 3)
+    rollout = Recorded.sampled(objective, lambda text, record: float(len(text)), groups=2, max_new_tokens=4,
+                               sampling=Sampling(temperature=1.0))
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout,
+                                               sampled_passes=sampled))
+    trainer.fit(Memory(rows).filter_map(prompts.encode(tokenizer, max_prompt_len=8)).batch(8), steps=3)
+    words = tuple(int(word) for word in np.asarray(jax.random.key_data(trainer.key)).ravel())
+    assert [step for step, _ in drawn] == [0, 1, 2]
+    for step, counts in drawn:
+        np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
+
+
 def test_a_prompt_dataset_trains_as_the_prompt_config_does():
     """`Trainer.fit` compiles a Dataset with the objective's own stages.
     GRPO adds none, so one rollout step over `prompts.encode` rows moves the

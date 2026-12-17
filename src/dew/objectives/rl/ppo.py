@@ -131,8 +131,8 @@ class _Policy:
         return self.task.bind(part(variables, "policy"), progress)
 
     def __call__(self, inputs: ModelInputs | Sequence[Sequence[int]], max_new_tokens: int, /,
-                 *, key: jax.Array, sampling: Sampling) -> Generation:
-        return self.task(inputs, max_new_tokens, key=key, sampling=sampling)
+                 *, key: jax.Array, sampling: Sampling, loop_passes: int | None = None) -> Generation:
+        return self.task(inputs, max_new_tokens, key=key, sampling=sampling, loop_passes=loop_passes)
 
 
 @struct.dataclass
