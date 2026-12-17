@@ -134,8 +134,8 @@ def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: 
                       side_axes=axes)
     if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2 or not _keeps_tile(*found[1]):
         raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
-            "cotangent_side", "a rows' cotangent's consumers fuse in a plain call's input gradient where both "
-            "run on a template's launch, its tile kept"), iter(()))
+            "cotangent_side", "a rows' cotangent's consumers fuse in a plain call's input gradient where "
+            "both run on a template's launch, its tile kept"), iter(()))
     made = _gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes, several=len(dtypes) > 1,
                  summed_as=(summed,), **options)
     return tuple(made) if len(dtypes) > 1 else (made,)
