@@ -628,7 +628,8 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
         return getattr(aval, "size", 0) == size and aval.dtype in (jnp.int8, jnp.bool_)
 
     kernels = [str(eq.params.get("name")) for eq in equations if eq.primitive in programs.NATIVE_KERNELS]
-    copies = [eq.primitive.name for eq in equations
+    copies = [(eq.primitive.name, str(eq.invars[0].aval), str(eq.outvars[0].aval),
+               str(eq.source_info.traceback).splitlines()[-1:]) for eq in equations
               if eq.primitive.name in ("ne", "convert_element_type")
               and any(map(selection_sized, eq.invars)) and any(map(selection_sized, eq.outvars))]
     assert any(name.startswith("top_k_mask") for name in kernels), kernels
