@@ -896,12 +896,12 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # `n_warps * 8` (`MMALayouts`' accumulator tiling).
         return 6 | 8 * (4 // self.m_warps - 1)
 
-    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True, ordered: bool = False) -> None:
         del optimized  # its every store is unoptimized
         # Its accumulator's layout at one or two row warps takes no optimized register-to-shared transfer
         # (a tile on TMA rings found no layout, "Failed to infer a possible set of layouts"; written
         # unoptimized it lowers), as its own stores take it.
-        plgpu.store(smem, value.astype(smem.dtype), optimized=False)
+        plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=ordered)
 
 
     @property
@@ -1643,7 +1643,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         # A vector (a row's per-row statistics, attention's `[bq]` and `[bk]`) is stored whole from its
         # registers: reloaded from shared memory it takes no layout Mosaic GPU's inference finds (a 64-entry
         # one has no strided layout, which wants a multiple of 128), where its registers keep their own.
-        del wait
+        if isinstance(smem, tuple):
+            return self.stored_apart(parts, views, smem, wait=wait)
         for part, view in zip(parts, views, strict=True):
             if smem is None or len(smem.shape) == 1:
                 if isinstance(part, stores.StagedWriter):

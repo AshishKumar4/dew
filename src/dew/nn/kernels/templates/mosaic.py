@@ -937,8 +937,15 @@ class Transport[Allocated, Opened](abc.ABC):
         next work overlaps it, and the caller owns `smem`'s reuse: it waits (`store_wait`) before writing
         `smem` again, an earlier deferred store's or an add's (`added`) reads of it included, so stores into
         other tiles stay in flight past the call (`store_wait(stores - 1)` keeps one a tile). A call of
-        several parts still waits for each part's reads, every earlier store group with it, before writing the
-        next."""
+        several parts through one tile still waits for each part's reads, every earlier store group with it,
+        before writing the next; `smem` a tuple of distinct tiles, one a part, each part whole in its own,
+        writes them all before their copies, one store group (`stores.stored`)."""
+
+    def stored_apart(self, parts, views, tiles: tuple, *, wait: bool) -> None:
+        """`stored` of `parts` through a tile of each one's own (`tiles`), a part at a time through its own:
+        a family whose copies a store group takes writes them all first (`stores.stored`)."""
+        for part, view, tile in zip(parts, views, tiles, strict=True):
+            self.stored((part,), (view,), smem=tile, wait=wait)
 
     def store_wait(self, pending: int, *, landed: bool = False) -> None:
         """Waits until at most `pending` of this thread's deferred stores (`stored(wait=False)`) still read

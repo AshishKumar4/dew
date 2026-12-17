@@ -713,6 +713,65 @@ def test_a_stored_tile_waits_for_its_reads_alone_and_a_kept_or_reduced_one_for_i
     assert invalidates("stored") == 0 < min(invalidates("kept"), invalidates("reduced"))
 
 
+STORED_TILE = (64, 128)
+"""A tile `_stored_tiles` stores, bf16, staged at the 128-byte swizzle."""
+
+
+def _stored_tiles(parts: int, *, apart: bool, interpret=False):
+    """A launch storing `parts` bf16 tiles (`STORED_TILE`, the first all ones, the next all twos) by a
+    B200's family (`RingFamily.stored`) to the consecutive rows of its output, through one staging tile in
+    turn or, `apart`, a tile each (`stores.stored`'s tuple)."""
+    from dew.nn.kernels.templates import mosaic_sm100, swizzling
+
+    rows, columns = STORED_TILE
+    staging = plgpu.SMEM(STORED_TILE, jnp.bfloat16, transforms=swizzling.swizzle_transforms(jnp.bfloat16, 128))
+
+    def body(o_ref, *tiles):
+        values = [plgpu.layout_cast(jnp.full(STORED_TILE, part + 1.0, jnp.bfloat16), plgpu.Layout.WGMMA)
+                  for part in range(parts)]
+        views = [o_ref.at[pl.ds(part * rows, rows)] for part in range(parts)]
+        if parts:
+            mosaic_sm100.RINGS.stored(values, views, smem=tuple(tiles[:parts]) if apart else tiles[0])
+
+    out = jax.ShapeDtypeStruct((2 * rows, columns), jnp.bfloat16)
+    return plgpu.kernel(body, out_type=out, scratch_types=[staging, staging], interpret=interpret or None)()
+
+
+@COMPILES_ON_CPU
+def test_a_stores_writes_meet_no_barrier_of_their_own_and_parts_apart_share_one_fence():
+    """A tile stored through shared memory by TMA (`stores.stored`), compiled for a compile-only B200, meets
+    three warpgroup barriers (`BAR.SYNC`): its first wait's, past every earlier read of its staging tile; its
+    commit's, past its writes' proxy fences; its last wait's. Its write takes neither of the two Pallas puts
+    before and after a store (`stores.written`'s `ordered`), which met a GDN states walk's chunk 18 times a
+    chunk (row 16802). Two parts through one tile meet a commit's and a wait's more, the second part's; two
+    through a tile each (`smem` a tuple) as many as one: both written before one fence, copied as one store
+    group."""
+    from dew.nn.kernels.templates import assembled, sass
+
+    def barriers(parts: int, *, apart: bool = False) -> int:
+        executable = lowered_for(lambda: _stored_tiles(parts, apart=apart), (), "sm100").compile()
+        elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
+            executable)) if entry.kind == "mosaic_gpu")
+        listing = sass.sass_listing(elf)
+        assert listing is not None
+        return listing.count("BAR.SYNC")
+
+    none, one = barriers(0), barriers(1)
+    assert (one - none, barriers(2) - one, barriers(2, apart=True) - one) == (3, 2, 0)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("apart", [False, True], ids=["one tile", "a tile each"])
+def test_a_stores_parts_land_each_at_its_view(apart):
+    """Interpreted by Mosaic GPU's interpreter (its warpgroups, barriers and shared memory): two tiles
+    stored through one staging tile in turn or a tile each (`stores.stored`), the second's writes taking no
+    barrier of their own, land each at its rows of the output."""
+    got = np.asarray(_stored_tiles(2, apart=apart, interpret=INTERPRETED), np.float32)
+    rows = STORED_TILE[0]
+    np.testing.assert_array_equal(got[:rows], 1.0)
+    np.testing.assert_array_equal(got[rows:], 2.0)
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
     """Ask a Hopper planner for an Ampere plan and conversely. Vary residency to a boundary

@@ -780,12 +780,15 @@ class Issuer[Accumulator](abc.ABC):
         """Add a restored fp32 partial to a carried accumulator."""
         return self._updated(acc, lambda previous: previous + value, interpret)
 
-    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True, ordered: bool = False) -> None:
         """`value`, a tile in the issuer's register layout, written to the shared buffer `smem` in its dtype
         (an output's staging): by an optimized transfer where the layout takes one and `optimized`, else as
-        it lies (a scratch tile's rows, a split row's halves)."""
-        store = written if optimized else functools.partial(plgpu.store, optimized=False)
-        store(smem, value)
+        it lies (a scratch tile's rows, a split row's halves); `ordered`, taking no store barrier of its own,
+        its caller's ordering every other access of `smem` around it (`stores.written`)."""
+        if optimized:
+            written(smem, value, ordered=ordered)
+        else:
+            plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=ordered)
 
     def chunk_columns(self, columns: int) -> int:
         """The columns of a tile's accumulator a consumer holds in registers at once (`chunks`): all of them,

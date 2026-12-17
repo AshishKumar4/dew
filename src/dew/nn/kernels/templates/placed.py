@@ -460,6 +460,8 @@ class Tcgen05Placed(Tcgen05Rings):
         # family's.
         if not any(isinstance(part, walks.Kept) for part in parts):
             return super().stored(parts, views, smem=smem, wait=wait)
+        if isinstance(smem, tuple):
+            return self.stored_apart(parts, views, smem, wait=wait)
         dtype, stage = smem.dtype, smem.shape[1]
         tile = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
         for index, (kept, view) in enumerate(zip(parts, views, strict=True)):
