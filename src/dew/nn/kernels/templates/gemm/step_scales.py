@@ -75,7 +75,7 @@ def loads_of(tiles: Tiles, family: mosaic.Family, steps: int, target) -> ScaleLo
     consumer's rows' and its tile's columns' fp32 scales a window. Every window in one load where a window's
     products take no longer than its own scales' copy, none of a load's latency covered by more of them.
     Its windows past one a load taken where the shared memory its launch's ring leaves at its depth holds
-    them (`within`, `allocations.gmm_allocations`)."""
+    them (`within`, `grouped_quantized.MosaicStepScaledGmm._scale_loads`)."""
     fixed, per_byte = target.copy_latency or (0.0, 0.0)
     issued = fixed + (target.barrier_seconds or 0.0)
     window = step_seconds(tiles, target, (1, 1), issued=jnp.float8_e4m3fn) or 0.0
@@ -87,9 +87,9 @@ def loads_of(tiles: Tiles, family: mosaic.Family, steps: int, target) -> ScaleLo
 def within(loads: ScaleLoads, spare: int, tiles: Tiles, columns: int) -> ScaleLoads:
     """`loads` at the most windows a load, no more than its own, whose buffers (`window_buffers`: each
     consumer's slots of its windows' rows' and `columns`' fp32 scales) take at most `spare` bytes past those
-    of one window a load: the shared memory a launch's ring leaves at its depth
-    (`allocations.gmm_allocations`), so no plan of more windows takes a stage of it; one window a load where
-    none past it fits."""
+    of one window a load: the shared memory a launch's ring leaves at its depth beside its every allocation
+    (`grouped_quantized.MosaicStepScaledGmm._scale_loads`), so no plan of more windows takes a stage of it;
+    one window a load where none past it fits."""
     def taken(windows: int) -> int:
         held = dataclasses.replace(loads, windows=windows)
         return held.slots * windows * tiles.warpgroups * 4 * (tiles.share + columns)

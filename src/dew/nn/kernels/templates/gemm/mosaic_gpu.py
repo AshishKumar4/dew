@@ -159,8 +159,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         scales: jax.Array | None = None, step_scales: tuple | None = None, mx_scales: tuple | None = None,
         gather: jax.Array | Gather | None = None, scatter: jax.Array | None = None, packed_rows: bool = False,
         registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
-        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = ()
-        ) -> jax.Array | tuple[jax.Array, ...]:
+        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = (),
+        scale_loads: "scales_of.ScaleLoads | None" = None) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` times its matrix of `rhs`, `[groups, depth, width]` or with
     `transpose_rhs` `[groups, width, depth]`: `[rows, width]` in `out_dtype`, unrouted tail rows zeroed. With
     `dense`, one matrix multiplies every row without a grouped schedule. With `paired`, a second matrix of
@@ -202,7 +202,9 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     matrix)` products summed with `lhs @ rhs` over their depths end to end, in order (`Chained`: a
     multi-matrix input gradient, row 8282; its overflowing tiles again, `guarded_walk`). An exactly summed
     fp32 product multiplies its operands' bf16 parts, its rows' formed in registers a step (`_formed_matrix`,
-    row 16795). `ranges`: `lhs`'s column ranges, each read where it lies (`ranged_refused`)."""
+    row 16795). `ranges`: `lhs`'s column ranges, each read where it lies (`ranged_refused`). `scale_loads`, a
+    step-scaled launch's plan of its epilogue's scale loads where it scales each window
+    (`step_scales.windowed`; its planner's, `grouped_quantized.MosaicStepScaledGmm._scale_loads`)."""
     rhs, formed = _formed_matrix(lhs, rhs, tiles, exact_sums, (transpose_lhs, transpose_rhs), (
         prologue, paired, joined, scales, step_scales, mx_scales, packed_format, packed_rows or None,
         beside or None, chained or None))
@@ -262,6 +264,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         step_scales=step_scales, scale_per=per, mx_scales=mx_scales, gather=gather, scatter=scatter,
         gather_slots=gather_slots, stored=None if scatter is None else rows, packed_rows=packed_rows,
         registers=registers, shared=shared, beside=side_by_side, beside_matrices=beside, chained=linked,
+        scale_loads=scale_loads,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows,
         formed=formed, ranges=ranges, packed_format=packed_format, forms=forms, aligned=aligned)
     outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail), settled=bodies.is_settled(rhs),
@@ -519,7 +522,7 @@ class _SideAwaits:
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
                       'dense', 'tail', 'exact_sums', 'transpose_lhs', 'scale_per', 'stored', 'packed_rows',
                       'registers', 'shared', 'beside', 'chained', 'flagged', 'packed_format', 'forms',
-                      'rows', 'settled', 'ranges', 'gather_slots', 'aligned'))
+                      'rows', 'settled', 'ranges', 'gather_slots', 'aligned', 'scale_loads'))
 def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs: bool, dtypes: tuple,
                   multiprocessors: int, interpret, hooks: tuple, sides: tuple, dense: bool = False,
                   transpose_lhs: bool = False, paired: jax.Array | None = None, formed: tuple | None = None,
@@ -530,7 +533,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   shared: int | None = None, beside: "Beside | None" = None, beside_matrices: tuple = (),
                   when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
                   settled: bool = False, packed_format: str | None = None, forms: tuple = (),
-                  rows: int | None = None, aligned: bool = False) -> tuple:
+                  rows: int | None = None, aligned: bool = False,
+                  scale_loads: "scales_of.ScaleLoads | None" = None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
     one MMA a step, its prologue rewriting its share of the rows' slot, its epilogue its share of each side
@@ -555,7 +559,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         transpose_rhs=transpose_rhs, packed_rows=packed_rows, transpose_lhs=transpose_lhs, ranges=ranges,
         interpret=bool(interpret), joined=joined, packed_format=packed_format, bounded=bounded, formed=formed,
         stores=(m, block_m * pair, dense or aligned, scatter is not None), read=reading.columns,
-        forms=forms, plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)))
+        forms=forms, plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)),
+        scale_loads=scale_loads)
     walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if dense else g)
     tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter, formed), when, into, flagged)
     def body(*gmems):
@@ -1225,7 +1230,8 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
                    interpret: bool = False, packed_rows: bool = False, joined=None,
                    packed_format: str | None = None, forms: tuple = (), bounded: "Chained | None" = None,
                    stores: tuple, plain: bool = False, read: int | None = None, formed: tuple | None = None,
-                   ranges: int = 1) -> tuple[Allocations, tuple[dict, tuple, int]]:
+                   ranges: int = 1, scale_loads: "scales_of.ScaleLoads | None" = None
+                   ) -> tuple[Allocations, tuple[dict, tuple, int]]:
     """Dew: `gmm_allocations` for `_gmm_mainloop`'s call: its `operands` (rows, matrix, paired matrix, packed
     scales, step and block scales, gather table), its hooks' axes and side operands' dtypes, and its outputs'
     `dtypes`; with `packed_rows`, the packed matrix its rows; with `joined` rows, their stream; a `bounded`
@@ -1236,7 +1242,7 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
     they lie, no hook or form; a split's runs too, each run's tile its parts' flags together. `read`, its
     epilogue's read-out chunk (`hooks.read_out`), its side tiles staged at it where loaded as it finishes.
     `formed`, an fp32 product's matrix's parts past `rhs` (`formed_count`), each its stream; `ranges`, its
-    rows' column ranges (gathered as its rows are, `allocations.gathered_streams`)."""
+    rows' column ranges (gathered as its rows are, `allocations.gathered_streams`); `scale_loads`, `gmm`'s."""
     rows, row_tile, dense, scattered = stores
     lhs, rhs, paired, scales, step_scales, mx_scales, gather = operands
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
@@ -1253,7 +1259,7 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
                            epilogue_axes=epilogue_axes,
                            epilogue_dtypes=tuple(side.dtype for side in epilogue_operands), dtypes=dtypes,
                            paired=paired is not None, transpose_lhs=transpose_lhs, packed=scales is not None,
-                           scale_steps=None if step_scales is None else step_scales[0].shape[0],
+                           step_scaled=step_scales is not None, scale_loads=scale_loads,
                            block_scaled=mx_scales is not None,
                            interpret=interpret, gathered=gather is not None, packed_rows=packed_rows,
                            joined=joined is not None, packed_format=packed_format, forms=forms,

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 import jax
 import jax.numpy as jnp
 
-from . import generation
+from . import generation, targets
 from .formats import Bf16Window, TernaryWeights
 from .grouped_launch import INTERPRETED
 from .grouped_mosaic import MosaicGmm, _beside, _stored_dtypes
@@ -294,10 +294,36 @@ class MosaicStepScaledGmm(_ScaledGmm):
         within = SCALE_DEPTH % config.block_n == 0
         return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
 
-    def _scale_steps(self, ba) -> int:
-        # A row of its scales each 128-deep step (`step_scales.takes`), its binding's depth's steps: a launch
-        # binds its scales apart from its call (`_ScaledGmm._fwd`'s formats).
-        return -(-ba.arguments['tokens'].shape[1] // SCALE_DEPTH)
+    def _scale_loads(self, ba, config: tiling.Tiles, family: mosaic.Family):
+        """Its epilogue's scale loads where it scales each window (`step_scales.windowed`): the latency's plan
+        over its steps (`step_scales.loads_of`, a row of scales each 128-deep step of its binding's depth: a
+        launch binds its scales apart from its call, `_ScaledGmm._fwd`'s formats), its windows past one a load
+        held where the program's block leaves room beside every allocation its planner counts at one a load
+        (`step_scales.within`, `_scope`: its ring at `config`'s depth, its epilogue's scratch), none taking a
+        stage of the ring; the one plan its allocations and its emission read (`_stated`)."""
+        from .templates import resources
+        from .templates.gemm import pricing, step_scales
+
+        if not step_scales.windowed(family):
+            return None
+        target = generation.gpu_target()
+        planned = step_scales.loads_of(config, family, -(-ba.arguments['tokens'].shape[1] // SCALE_DEPTH),
+                                       target)
+        if planned.windows == 1:
+            return planned
+        one = dataclasses.replace(planned, windows=1)
+        scope = self._scope(ba, config, family, self._steps(ba, config, family, tailed=False), target,
+                            allocated=lambda ba, tile, family: self._allocated(ba, tile, family, one))
+        spare = (resources.program_shared(targets.shared_budget(target), config.programs)
+                 - resources.shared_bytes(family, scope(config.stages)))
+        return step_scales.within(planned, spare, config, pricing.tile_columns(config, family))
+
+    def _stated(self, ba, config: tiling.Tiles, target) -> dict:
+        # Its scale loads planned once, as its allocations planned them (`_scale_loads`).
+        ran, tile = self._ran(ba, config, target)
+        with generation.as_target(target):
+            loads = self._scale_loads(ran, tile, self.launch_family(ran, tile, target))
+        return {**super()._stated(ba, config, target), 'scale_loads': loads}
 
     def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
         # An epilogue that scales its windows walks each tile's steps from its first: no tail parts them.
