@@ -1627,7 +1627,7 @@ def _spanned_step(rung=None, *, reads: bool = True, dtype: str = "float32", shap
     tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
     def loss(params):
-        return jnp.sum(model.apply({**tree, "params": params}, ids, train=True).astype(jnp.float32))
+        return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
     return tree["params"], loss
 
 
@@ -1730,26 +1730,23 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     from dew.nn.programs import equations
 
     listed = REMAT_POLICIES["minimal"]
+    local = dataclasses.replace(listed, spanned_local=True)
 
     def products(rung) -> int:
         params, loss = _spanned_step(rung, reads=reads, remat=True)
         program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
         return sum(eqn.primitive is jax.lax.dot_general_p for eqn in equations(program))
 
-    alone, local, none = (products(listed), products(dataclasses.replace(listed, spanned_local=True)),
-                          products(None))
-    assert local == none < alone, (alone, local, none)
+    assert products(local) == products(None) < products(listed)
 
     def temporaries(rung) -> int:
-        # The temporaries of a bf16 step over a longer batch, compiled for a GPU.
         params, loss = _spanned_step(rung, reads=reads, dtype="bfloat16", shape=(4, 128), remat=True)
         with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
             return jax.jit(jax.grad(loss)).lower(params).compile().memory_analysis().temp_size_in_bytes
 
-    # The forward keeps its layers' checkpoint under a local list as under the list alone, only the reverse's
-    # recomputation outside it, so it holds no more (row 17115's review: the span's one program, staged
-    # outside it for the reverse, ran the forward outside it too, its step's temporaries the more).
-    assert temporaries(dataclasses.replace(listed, spanned_local=True)) <= temporaries(listed)
+    # A bf16 step's forward, compiled for a GPU, keeps its layers' checkpoint under the local list, so it
+    # holds no more (row 17115's review: the replay's program, staged outside it, ran the forward outside it).
+    assert temporaries(local) <= temporaries(listed)
 
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
