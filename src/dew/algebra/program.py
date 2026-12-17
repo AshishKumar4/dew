@@ -153,15 +153,63 @@ def rewritten_program(closed: jcore.Jaxpr, *,
     and its regions written as Dew's kernels where the switch is on (`passes`, `rewrite`'s walks,
     `kernels`): `closed` itself where no rule changes it, so the trace jit made lowers as it is, never
     staged again (a Dory-4B training step's replay of its unchanged program, 1.8 seconds of its
-    compile). The pass's whole seconds are recorded (`_passed`)."""
+    compile). The pass's whole seconds are recorded (`_passed`). Every jitted body it calls alike is one
+    object (`_interned`)."""
     if not ALGEBRA.value.on:
         return closed
     # Lowered as rewritten: no transformation differentiates past it (`fusion.LOWERED_AS_REWRITTEN`).
     token = fusion.LOWERED_AS_REWRITTEN.set(True)
     try:
-        return _passed(closed, setting.accurate(), saturation, kernels=True)
+        made = _passed(closed, setting.accurate(), saturation, kernels=True)
+        return made if made is closed else _interned(made)
     finally:
         fusion.LOWERED_AS_REWRITTEN.reset(token)
+
+
+def _interned(closed: jcore.Jaxpr) -> jcore.Jaxpr:
+    """`closed` (a compile point's rewritten program) with each jitted body its calls hold, at any depth, one
+    object per body alike and of one provenance (`terms.body_key`, its constants by value, and
+    `terms.provenance_key`, each equation's source information: a call's own scope kept, row 13020): JAX
+    lowers a body once an object, and a rewrite held across traces (`_closed`'s, a twin's) holds the bodies
+    of the trace it was made in beside this trace's own, which lowered twice made its text another than a
+    fresh rewrite's (a later phase's step compiled ahead, then not taken by the run that prepared it beside
+    its first step). Keyed only where two objects share a call's name and counts, which bodies alike do; each
+    body rebuilt only where one within it changed, so a body two calls share stays one."""
+    interned: dict[tuple, list[jcore.Jaxpr]] = {}
+    done: dict[int, jcore.Jaxpr] = {}
+    held: list[jcore.Jaxpr] = []  # Each walked body alive while its identity keys `done`.
+
+    def one(body: jcore.Jaxpr, name: str) -> jcore.Jaxpr:
+        # Bodies alike share a name and as many operands, results and equations: keyed only among those.
+        alike = interned.setdefault((name, len(body.invars), len(body.outvars), len(body.eqns)), [])
+        if not any(each is body for each in alike) and alike and (key := terms.body_key(body)) is not None:
+            held_as = (key, terms.provenance_key(body))
+            found = next((each for each in alike
+                          if (terms.body_key(each), terms.provenance_key(each)) == held_as), None)
+            if found is not None:
+                return found
+        alike.append(body)
+        return body
+
+    def walked(value: jcore.Jaxpr, name: str | None = None) -> jcore.Jaxpr:
+        # `value` with each body within it walked, itself a jit's (`name`) interned; itself where none
+        # changed.
+        if (made := done.get(id(value))) is None:
+            equations = [equation if (params := walked_params(equation)) is None
+                         else equation.replace(params=params) for equation in value.eqns]
+            same = all(new is old for new, old in zip(equations, value.eqns, strict=True))
+            made = value if same else value.replace(eqns=equations)
+            made = done[id(value)] = made if name is None else one(made, name)
+            held.append(value)
+        return made
+
+    def walked_params(equation: jcore.JaxprEqn) -> dict | None:
+        # Its parameters with each body walked, a jit's interned by its name; None where none changed.
+        name = equation.params.get("name") if equation.primitive is jcore.primitives.jit_p else None
+        params = with_bodies(equation.params, lambda body: walked(body, name))
+        return params if any(params[key] is not value for key, value in equation.params.items()) else None
+
+    return walked(closed)
 
 
 class _Kernels(NamedTuple):

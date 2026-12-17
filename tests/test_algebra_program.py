@@ -642,6 +642,40 @@ def test_like_bodies_key_alike_across_traces(body):
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
+def test_a_rewritten_programs_alike_jitted_bodies_are_one_object_however_many_traces_made_them():
+    """A compile point's rewritten program (`program.rewritten_program`) holding two jitted bodies alike
+    (one name, one structure, `terms.body_key`) and of one provenance (`terms.provenance_key`) traced apart
+    holds one object for both, which JAX lowers once: a rewrite held across traces holds the bodies of the
+    trace it was made in beside a later trace's own, and lowered twice they made a later phase's step
+    compiled ahead another program than the run that prepared it beside its first step took. A body alike
+    but of another provenance (written elsewhere: its own source information, row 13020), or alike but for a
+    literal's value, stays its own."""
+    x, y, a = rows(7316, (8, 64), (8, 64), (8, 64))
+
+    def doubled(scale):
+        return jax.jit(lambda value: value * scale)
+
+    elsewhere = jax.jit(lambda value: value * 2.0)
+
+    def step(x, y, a):
+        # Each `doubled` a lambda of its own, traced apart from one place: two objects of one structure and
+        # provenance; a third written elsewhere, a fourth of another literal.
+        alike = [doubled(2.0)(value).sum() for value in (x, y)]
+        return two_sums(x, y, a) + alike[0] + alike[1] + elsewhere(x).sum() + doubled(3.0)(x).sum()
+
+    def calls(closed):
+        return [equation.params["jaxpr"] for equation in closed.jaxpr.eqns
+                if equation.primitive is jcore.primitives.jit_p and equation.params["name"] == "<lambda>"]
+
+    closed = jax.make_jaxpr(step)(x, y, a)
+    assert len({id(body) for body in calls(closed)}) == 4
+    made = program.rewritten_program(closed)
+    assert made is not closed
+    held = calls(made)
+    assert len(held) == 4 and held[0] is held[1], held
+    assert len({id(body) for body in held}) == 3, held
+
+
 def _scoped(scope: str):
     """Two exact counts summed (`two_sums`, which the rules rewrite) in a jitted body named alike at every
     scope, within a name scope of its own inside it and `scope` around its call."""
