@@ -594,12 +594,15 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
     assert float(dy_np[2]) == 0.5
 
 
-def test_fused_and_carry_forced_milp_accepts_unpriced_zero_stage_chain():
-    """`Fused` and `Carry` forced MILP (`exact=True, exact_step_budget=0`) ignore unpriced
-    `stages=0` chains and return the exact same optimal price with or without them."""
+def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
+    """`Fused` and `Carry` forced MILP (`exact=True, exact_step_budget=0`) ignore unpriced chains
+    outside Walk's monotone domain (a negative exposed latency) and return the exact same optimal
+    price with or without them; a chain of no stages is no chain."""
     header = _rime.algebra_term_header(["identities"])
     target = setting.target("sm90")
-    zero_stage_chain = _rime.Chain(exposed=1.0, stages=0, copies=0.0, copy_bytes=0.0)
+    with pytest.raises(ValueError):
+        _rime.Chain(exposed=1.0, stages=0)
+    non_monotone_chain = _rime.Chain(exposed=-1.0)
     leaves_clean = {
         0: {
             "shape": [64],
@@ -616,12 +619,12 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_zero_stage_chain():
         0: {
             "shape": [64],
             "dtype": "float32",
-            "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0, chains=(zero_stage_chain,)),
+            "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0, chains=(non_monotone_chain,)),
         },
         1: {
             "shape": [64],
             "dtype": "float32",
-            "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0, chains=(zero_stage_chain,)),
+            "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0, chains=(non_monotone_chain,)),
         },
     }
     program_src = (

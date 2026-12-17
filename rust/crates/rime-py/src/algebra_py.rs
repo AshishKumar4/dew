@@ -1216,7 +1216,7 @@ fn algebra_product_work(
         asks_default,
         arith,
         dot_tpu_preset,
-        &handle.spec,
+        handle.priced.spec(),
     )
     .map_err(val_err)?;
     Ok(PyWork { inner })
@@ -1236,7 +1236,7 @@ fn build_price_spec(
 ) -> PyResult<RegionPriceSpec> {
     let handle = extract_target(target)?;
     Ok(RegionPriceSpec {
-        target: handle.spec.clone(),
+        target: handle.priced.clone(),
         schedule: parse_schedule(schedule)?,
         stable,
         forbid_derivation_markers,
@@ -1906,7 +1906,7 @@ fn algebra_derive_scan_chunk<'py>(
         apart,
         across,
         readout_stride,
-        target: handle.spec.clone(),
+        target: handle.priced.clone(),
         schedule: parse_schedule(schedule)?,
         precision_names,
         asks_default,

@@ -13,11 +13,14 @@ use rime_facts::op_work::{
     DotArithmeticSpec, FormsTable, OpWorkRequest, dtype_itemsize, operation_work_rules,
     product_mode_rules,
 };
+use rime_facts::FactsError;
 use rime_facts::work::{
-    Chain, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained, grouped_for_flags,
-    multiplied, parallel_chains, path, rates, spanned, step_latency, units_seconds_scalars,
+    Chain, PricedTarget, Rate, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add,
+    chained, grouped_for_flags, multiplied, parallel_chains, path, spanned, step_latency,
+    units_seconds_scalars,
 };
 
+use crate::engine::AlgebraError;
 use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost, UNCHOSEN};
 use crate::rules::{CONTRACTED_MUL, bound_as};
 
@@ -61,7 +64,8 @@ pub struct ExactWorkSum {
 }
 
 impl ExactWorkSum {
-    pub fn add(&mut self, w: &Work, extra: f64) {
+    /// Adds `w` and `extra`: `UnrepresentableChains` where the chains together are no list.
+    pub fn add(&mut self, w: &Work, extra: f64) -> Result<(), FactsError> {
         self.flops.add(w.flops);
         self.operations.add(w.operations);
         self.exponentials.add(w.exponentials);
@@ -95,9 +99,10 @@ impl ExactWorkSum {
         self.bulk_reductions.add(w.bulk_reductions);
         self.control.add(w.control);
         if !w.chains.is_empty() {
-            self.chains = parallel_chains(&self.chains, &w.chains);
+            self.chains = parallel_chains(&self.chains, &w.chains)?;
         }
         self.extra.add(extra);
+        Ok(())
     }
 
     pub fn finish(self) -> (Work, f64) {
@@ -308,13 +313,12 @@ impl ExactWorkAcc {
     }
 }
 
-/// Checks whether one latency `Chain` lies in the monotone domain (`stages >= 1` and all scalar
-/// counters finite non-negative) where `B.outlasts(A) => waited(B) >= waited(A)` for all finite
+/// Checks whether one latency `Chain` lies in the monotone domain (all scalar counters finite
+/// non-negative; its stages are at least one by type) where `B.outlasts(A) => waited(B) >= waited(A)` for all finite
 /// non-negative target latencies, so `chained(parallel_chains(S)) == max_{c in S} waited(c)`.
 pub fn chain_is_monotone_and_certifiable(c: &Chain) -> bool {
     let nonneg_finite = |v: f64| v.is_finite() && v >= 0.0;
-    c.stages >= 1
-        && nonneg_finite(c.span)
+    nonneg_finite(c.span)
         && nonneg_finite(c.products)
         && nonneg_finite(c.columns)
         && nonneg_finite(c.mma_products)
@@ -402,35 +406,6 @@ pub fn scalar_work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
         && nonneg_finite(w.control)
 }
 
-fn rates_are_positive_non_nan(at: &Rates) -> bool {
-    let ok = |opt: Option<f64>| match opt {
-        None => true,
-        Some(v) => !v.is_nan() && v > 0.0,
-    };
-    ok(at.tensor)
-        && ok(at.tf32)
-        && ok(at.eight)
-        && ok(at.nvfp4)
-        && ok(at.nvfp4_k96)
-        && ok(at.cuda)
-        && ok(at.special)
-        && ok(at.shared)
-        && ok(at.kept)
-        && ok(at.integer)
-        && ok(at.multiply_adds)
-        && ok(at.device)
-        && ok(at.l2)
-        && ok(at.reductions)
-        && !at.partial_reductions.is_nan()
-        && at.partial_reductions > 0.0
-        && !at.whole_reductions.is_nan()
-        && at.whole_reductions > 0.0
-        && ok(at.pair_reductions)
-        && ok(at.bulk_reductions)
-        && ok(at.issue)
-        && ok(at.fused)
-}
-
 /// Precomputed hardware schedule parameters shared across zero-allocation B&B candidate evaluations.
 #[derive(Debug, Clone, Copy)]
 struct PreparedSchedule {
@@ -440,17 +415,18 @@ struct PreparedSchedule {
     step_lat: Option<f64>,
     is_tpu: bool,
     l2_shares_reductions: bool,
-    rates_monotone: bool,
+    /// Whether the fixed and step seconds are finite and non-negative (every rate is positive).
+    seconds_monotone: bool,
 }
 
 impl PreparedSchedule {
-    fn new(target: &TargetSpec, schedule: PriceSchedule) -> Self {
+    fn new(target: &PricedTarget, schedule: PriceSchedule) -> Self {
         let device = schedule != PriceSchedule::Walk;
-        let at = rates(target, device);
-        let fixed_seconds = target.fixed_seconds().unwrap_or(0.0);
-        let step_lat = step_latency(target, device);
-        let rates_monotone = rates_are_positive_non_nan(&at)
-            && fixed_seconds.is_finite()
+        let at = *target.rates(device);
+        let facts = target.spec();
+        let fixed_seconds = facts.fixed_seconds().unwrap_or(0.0);
+        let step_lat = step_latency(facts, device);
+        let seconds_monotone = fixed_seconds.is_finite()
             && fixed_seconds >= 0.0
             && step_lat.is_none_or(|lat| lat.is_finite() && lat >= 0.0);
         Self {
@@ -458,9 +434,9 @@ impl PreparedSchedule {
             at,
             fixed_seconds,
             step_lat,
-            is_tpu: target.is_tpu(),
-            l2_shares_reductions: target.architecture().rates.l2_shares_reductions,
-            rates_monotone,
+            is_tpu: facts.is_tpu(),
+            l2_shares_reductions: facts.architecture().rates.l2_shares_reductions,
+            seconds_monotone,
         }
     }
 
@@ -516,7 +492,7 @@ fn assess_schedule_certifiability<'a>(
     mut out_chain_secs: Option<&mut Vec<f64>>,
 ) -> ScheduleCertifiability {
     let is_walk = prepared.schedule == PriceSchedule::Walk;
-    let mut scalars_ok = prepared.rates_monotone;
+    let mut scalars_ok = prepared.seconds_monotone;
     let mut chains_fast_monotone = !is_walk || latencies_are_finite_nonneg(target);
     for (w, extra) in works {
         if !scalar_work_is_monotone_and_certifiable(w, extra) {
@@ -549,12 +525,38 @@ fn assess_schedule_certifiability<'a>(
 /// - `Fused` and `Carry` never price `Work.chains`, so only scalar eligibility and target rates apply.
 /// - `Walk` additionally requires finite non-negative target chain latencies and monotone chains.
 pub fn schedule_certifiability<'a>(
-    target: &TargetSpec,
+    target: &PricedTarget,
     schedule: PriceSchedule,
     works: impl IntoIterator<Item = (&'a Work, f64)>,
 ) -> ScheduleCertifiability {
     let prepared = PreparedSchedule::new(target, schedule);
-    assess_schedule_certifiability(target, &prepared, works, None)
+    assess_schedule_certifiability(target.spec(), &prepared, works, None)
+}
+
+/// The first error a solve's pricing callbacks met. A callback that cannot return one records it
+/// here and prices its candidate unpayable; the solve's caller returns it once the solve ends.
+#[derive(Default)]
+pub struct PricingFailure(std::cell::Cell<Option<FactsError>>);
+
+impl PricingFailure {
+    /// Records `e`, unless an earlier failure is recorded.
+    pub fn record(&self, e: FactsError) {
+        let first = self.0.take().unwrap_or(e);
+        self.0.set(Some(first));
+    }
+
+    /// `cost`, or an unpayable one where pricing failed (the failure recorded).
+    pub fn cost(&self, cost: Result<MultiLevelCost, FactsError>) -> MultiLevelCost {
+        cost.unwrap_or_else(|e| {
+            self.record(e);
+            MultiLevelCost::unpayable()
+        })
+    }
+
+    /// The failure recorded so far, if any (taken).
+    pub fn checked(&self) -> Result<(), FactsError> {
+        self.0.take().map_or(Ok(()), Err)
+    }
 }
 
 /// Zero-allocation production B&B objective evaluator for `Region` e-graphs (`Fused`, `Walk`,
@@ -571,21 +573,24 @@ pub struct RegionRawWorkEvaluator<'a> {
     can_prune: bool,
     main_acc: ExactWorkAcc,
     seq_acc: ExactWorkAcc,
+    failed: PricingFailure,
 }
 
 impl<'a> RegionRawWorkEvaluator<'a> {
+    /// The evaluator of `node_works` under `spec`. A candidate whose chains merge into no list
+    /// prices at +∞, its failure kept for `failure`.
     pub fn new(spec: &RegionPriceSpec, node_works: &'a [(Work, bool, f64)]) -> Self {
         let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
         let is_walk = spec.schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
         let cert = assess_schedule_certifiability(
-            &spec.target,
+            spec.target.spec(),
             &prepared,
             node_works.iter().map(|(w, _, ex)| (w, *ex)),
             is_walk.then_some(&mut node_chain_secs),
         );
         let non_monotone_target = if is_walk && !cert.chains_fast_monotone {
-            Some(spec.target.clone())
+            Some(spec.target.spec().clone())
         } else {
             None
         };
@@ -609,7 +614,13 @@ impl<'a> RegionRawWorkEvaluator<'a> {
             } else {
                 ExactWorkAcc::default()
             },
+            failed: PricingFailure::default(),
         }
+    }
+
+    /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
+    pub fn failure(&self) -> Result<(), FactsError> {
+        self.failed.checked()
     }
 
     pub const fn can_prune(&self) -> bool {
@@ -661,14 +672,27 @@ impl<'a> RegionRawWorkEvaluator<'a> {
                     self.sorted_nodes_scratch.sort_unstable();
                     self.sorted_nodes_scratch.dedup();
                     self.chains_scratch.clear();
+                    let mut merged = Ok(());
                     for &nid in &self.sorted_nodes_scratch {
                         if let Some((done, _, _)) = self.node_works.get(nid)
                             && !done.chains.is_empty()
                         {
-                            self.chains_scratch = parallel_chains(&self.chains_scratch, &done.chains);
+                            match parallel_chains(&self.chains_scratch, &done.chains) {
+                                Ok(chains) => self.chains_scratch = chains,
+                                Err(e) => {
+                                    merged = Err(e);
+                                    break;
+                                }
+                            }
                         }
                     }
-                    eval_canonical_chains_secs(target, &mut self.chains_scratch)
+                    match merged {
+                        Ok(()) => eval_canonical_chains_secs(target, &mut self.chains_scratch),
+                        Err(e) => {
+                            self.failed.record(e);
+                            f64::INFINITY
+                        }
+                    }
                 } else {
                     fast_chain_secs
                 };
@@ -722,9 +746,12 @@ pub struct ChunkCriticalPathEvaluator<'a> {
     dfs_cls: Vec<usize>,
     dfs_child_idx: Vec<usize>,
     dfs_max_child: Vec<f64>,
+    failed: PricingFailure,
 }
 
 impl<'a> ChunkCriticalPathEvaluator<'a> {
+    /// The evaluator of `node_works` under `spec`. A candidate whose chains merge into no list
+    /// prices at +∞, its failure kept for `failure`.
     pub fn new(
         graph: &'a ExtractGraph,
         spec: &ChunkPriceSpec,
@@ -735,13 +762,13 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         let is_walk = eff_schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
         let cert = assess_schedule_certifiability(
-            &spec.target,
+            spec.target.spec(),
             &prepared,
             node_works.iter().map(|(w, ex)| (w, *ex)),
             is_walk.then_some(&mut node_chain_secs),
         );
         let non_monotone_target = if is_walk && !cert.chains_fast_monotone {
-            Some(spec.target.clone())
+            Some(spec.target.spec().clone())
         } else {
             None
         };
@@ -768,11 +795,17 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             dfs_cls: vec![0usize; n_cls],
             dfs_child_idx: vec![0usize; n_cls],
             dfs_max_child: vec![0.0f64; n_cls],
+            failed: PricingFailure::default(),
         }
     }
 
     pub const fn can_prune(&self) -> bool {
         self.can_prune
+    }
+
+    /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
+    pub fn failure(&self) -> Result<(), FactsError> {
+        self.failed.checked()
     }
 
     /// Computes exact partial longest-chain `span(root_cls)` over `chosen_by_cls` (with unchosen
@@ -880,14 +913,27 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             self.sorted_nodes_scratch.sort_unstable();
             self.sorted_nodes_scratch.dedup();
             self.chains_scratch.clear();
+            let mut merged = Ok(());
             for &nid in &self.sorted_nodes_scratch {
                 if let Some((done, _)) = self.node_works.get(nid)
                     && !done.chains.is_empty()
                 {
-                    self.chains_scratch = parallel_chains(&self.chains_scratch, &done.chains);
+                    match parallel_chains(&self.chains_scratch, &done.chains) {
+                        Ok(chains) => self.chains_scratch = chains,
+                        Err(e) => {
+                            merged = Err(e);
+                            break;
+                        }
+                    }
                 }
             }
-            eval_canonical_chains_secs(target, &mut self.chains_scratch)
+            match merged {
+                Ok(()) => eval_canonical_chains_secs(target, &mut self.chains_scratch),
+                Err(e) => {
+                    self.failed.record(e);
+                    f64::INFINITY
+                }
+            }
         } else {
             fast_chain_secs
         };
@@ -973,13 +1019,13 @@ pub fn lower_bound_margin_down(v: f64) -> f64 {
 /// directly from raw `Work` counters so MILP objective `L_lo(y) <= E_canon(y) / unit` holds for
 /// EVERY feasible DAG `y` (eliminating `1/10 + 2/10 != 3/10` per-node upward rounding drift).
 fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
-    let sum_scaled = |items: &[(f64, Option<f64>)]| -> f64 {
+    let sum_scaled = |items: &[(f64, Option<Rate>)]| -> f64 {
         let mut acc = ExactSum::new();
-        for &(amount, per_second) in items {
-            if let Some(ps) = per_second
+        for &(amount, rate) in items {
+            if let Some(ps) = rate
                 && amount > 0.0
             {
-                acc.add(lower_div_real(amount, ps, unit));
+                acc.add(lower_div_real(amount, ps.get(), unit));
             }
         }
         let s = acc.finish();
@@ -1029,7 +1075,7 @@ fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds 
 /// because Chunk MILP models longest dependency-chain `span(root)` via explicit linear `t_c` vars.
 #[allow(clippy::too_many_arguments)]
 pub fn raw_work_milp_level(
-    target: &TargetSpec,
+    target: &PricedTarget,
     schedule: PriceSchedule,
     done: &Work,
     reads_state: bool,
@@ -1068,13 +1114,13 @@ pub fn raw_work_milp_level(
     };
     let fused_level = |w: &Work, ex: f64, sub_lvl: usize| -> (Vec<f64>, f64, f64) {
         if sub_lvl == 0 {
-            let at = rates(target, true);
+            let at = *target.rates(true);
             let on_units = unit_seconds_scaled_lower(w, &at, eff_unit);
             let mut sum = ExactSum::new();
             for v in on_units.as_array() {
                 sum.add(v);
             }
-            let fixed = target.fixed_seconds().unwrap_or(0.0);
+            let fixed = target.spec().fixed_seconds().unwrap_or(0.0);
             if w.kernels > 0.0 && fixed > 0.0 {
                 let k_secs_lo = (w.kernels * fixed).next_down().max(0.0);
                 sum.add(lower_div_real(k_secs_lo, 1.0, eff_unit));
@@ -1088,7 +1134,7 @@ pub fn raw_work_milp_level(
                 }
             };
             let pk = if include_span {
-                let sp = spanned(w, step_latency(target, true)).0;
+                let sp = spanned(w, step_latency(target.spec(), true)).0;
                 if sp > 0.0 {
                     lower_bound_margin_down(lower_div_real(sp, 1.0, eff_unit))
                 } else {
@@ -1105,11 +1151,11 @@ pub fn raw_work_milp_level(
     match schedule {
         PriceSchedule::Fused => fused_level(done, extra, depth),
         PriceSchedule::Walk => {
-            let at = rates(target, false);
+            let at = *target.rates(false);
             let on_units = unit_seconds_scaled_lower(done, &at, eff_unit);
             if depth == 0 {
-                let grouped_arr = if !target.is_tpu() {
-                    if target.architecture().rates.l2_shares_reductions {
+                let grouped_arr = if !target.spec().is_tpu() {
+                    if target.spec().architecture().rates.l2_shares_reductions {
                         let mut arr = on_units.as_array();
                         arr[4] = lower_sum(&[on_units.device, on_units.reductions]);
                         for (idx, v) in arr.iter_mut().enumerate() {
@@ -1137,9 +1183,9 @@ pub fn raw_work_milp_level(
                     arr
                 };
                 let raw_pk = if include_span {
-                    path(done, target)
+                    path(done, target.spec())
                 } else {
-                    chained(done, target)
+                    chained(done, target.spec())
                 };
                 let pk = if raw_pk > 0.0 {
                     lower_bound_margin_down(lower_div_real(raw_pk, 1.0, eff_unit))
@@ -1231,7 +1277,7 @@ pub fn product_work(
     let flops =
         2.0 * (rows as f64) * (depth as f64) * (columns as f64) * (count as f64) * (passes as f64);
     let mul_work = multiplied(field, flops).map_err(|err| err.to_string())?;
-    Ok(held.add_parallel(&mul_work))
+    held.add_parallel(&mul_work).map_err(|err| err.to_string())
 }
 
 /// Schedule family used to turn `Work` into `MultiLevelCost`.
@@ -1308,7 +1354,7 @@ pub struct ParamPriceInfo {
 /// Region-scoped pricing inputs passed once from the caller (zero per-node FFI callbacks).
 #[derive(Debug, Clone)]
 pub struct RegionPriceSpec {
-    pub target: TargetSpec,
+    pub target: PricedTarget,
     pub schedule: PriceSchedule,
     pub stable: bool,
     /// When true (`derive._priced`), unreduced derivation markers (`TermStepped`, `TermMerged`,
@@ -1423,7 +1469,7 @@ impl RegionPriceSpec {
         &self,
         node_works: &[(Work, bool, f64)],
         chosen_nodes: &[usize],
-    ) -> MultiLevelCost {
+    ) -> Result<MultiLevelCost, FactsError> {
         let carry_mode = self.schedule == PriceSchedule::Carry;
         let already_canonical = chosen_nodes.windows(2).all(|w| w[0] < w[1]);
         let mut owned_sorted: Vec<usize> = Vec::new();
@@ -1444,15 +1490,15 @@ impl RegionPriceSpec {
                     if w.span < 1.0 {
                         w.span = 1.0;
                     }
-                    seq_acc.add(&w, *extra);
+                    seq_acc.add(&w, *extra)?;
                 } else {
-                    main_acc.add(done, *extra);
+                    main_acc.add(done, *extra)?;
                 }
             }
         }
         let (main_work, main_extra) = main_acc.finish();
         let (seq_work, seq_extra) = seq_acc.finish();
-        self.summed_work_to_cost(&main_work, &seq_work, main_extra, seq_extra)
+        Ok(self.summed_work_to_cost(&main_work, &seq_work, main_extra, seq_extra))
     }
 }
 
@@ -1915,7 +1961,7 @@ fn price_elementwise(
         dot_precision_names: &[],
         dot_asks_default: true,
     };
-    operation_work_rules(&req, &spec.target).unwrap_or_default()
+    operation_work_rules(&req, spec.target.spec()).unwrap_or_default()
 }
 
 /// XLA `CublasPadForGemms` copy overhead (`dew.algebra.cost._cublas`) for non-multiple matrix
@@ -2016,7 +2062,7 @@ pub fn node_work_and_extra(
     node: &egraph_serialize::Node,
     spec: &RegionPriceSpec,
     tables: &EGraphFactTables,
-) -> (Work, f64) {
+) -> Result<(Work, f64), FactsError> {
     let ch_class = |idx: usize| -> Option<&str> {
         node.children
             .get(idx)
@@ -2046,19 +2092,19 @@ pub fn node_work_and_extra(
             .map(String::as_str)
     };
 
-    match node.op.as_str() {
+    Ok(match node.op.as_str() {
         "TermLeaf" => {
             let Some(leaf_idx) = ch_int(0) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let Some(info) = spec.leaves.get(&leaf_idx) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let itemsize = match info.itemsize_override {
                 Some(b) => f64::from(b),
                 None => match dtype_itemsize(&info.dtype) {
                     Some(b) => f64::from(b),
-                    None => return (Work::default(), f64::INFINITY),
+                    None => return Ok((Work::default(), f64::INFINITY)),
                 },
             };
             let stored = num_elements(&info.shape) * itemsize;
@@ -2068,22 +2114,22 @@ pub fn node_work_and_extra(
                 ..Work::default()
             };
             if let Some(out_w) = &info.outside_work {
-                work = work.add_parallel(out_w);
+                work = work.add_parallel(out_w)?;
             }
             (work, 0.0)
         }
         "TermReduce" => {
             let Some(op_cls) = ch_class(0) else {
-                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
             };
             let Some(operand_shape) = tables.shapes.get(op_cls) else {
-                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
             };
             let Some(p_idx) = ch_int(3).and_then(|v| usize::try_from(v).ok()) else {
-                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
             };
             let Some(p_info) = spec.params.get(p_idx) else {
-                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+                return Ok((Work { kernels: 1.0, ..Work::default() }, 0.0));
             };
             let unreduced: Vec<usize> = operand_shape
                 .iter()
@@ -2113,24 +2159,24 @@ pub fn node_work_and_extra(
                 dot_precision_names: &[],
                 dot_asks_default: true,
             };
-            let mut work = operation_work_rules(&req, &spec.target).unwrap_or_default();
+            let mut work = operation_work_rules(&req, spec.target.spec()).unwrap_or_default();
             work.kernels += 1.0;
             work.kept_bytes += kept_bytes(out_elems[0], LANE_BYTES);
             (work, 0.0)
         }
         "TermDot" => {
             let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(1)) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let (Some(left), Some(right)) = (tables.shapes.get(l_cls), tables.shapes.get(r_cls))
             else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let Some(p_idx) = ch_int(2).and_then(|v| usize::try_from(v).ok()) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let Some(prod) = spec.params.get(p_idx).and_then(|p| p.product.as_ref()) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let mut out_shape = Vec::new();
             for &ax in &prod.lhs_batch {
@@ -2158,7 +2204,7 @@ pub fn node_work_and_extra(
                 dtype_itemsize(&prod.rhs_dtype),
                 dtype_itemsize(&prod.made_dtype),
             ) else {
-                return (Work::default(), f64::INFINITY);
+                return Ok((Work::default(), f64::INFINITY));
             };
             let lhs_item = f64::from(lhs_u32);
             let rhs_item = f64::from(rhs_u32);
@@ -2186,9 +2232,9 @@ pub fn node_work_and_extra(
                 dot_precision_names: &prec_refs,
                 dot_asks_default: prod.asks_default,
             };
-            let mut work = operation_work_rules(&req, &spec.target).unwrap_or_default();
-            let pad_w = cublas_padding_work(left, right, prod, &spec.target);
-            work = work.add_parallel(&pad_w);
+            let mut work = operation_work_rules(&req, spec.target.spec()).unwrap_or_default();
+            let pad_w = cublas_padding_work(left, right, prod, spec.target.spec());
+            work = work.add_parallel(&pad_w)?;
             work.shared_bytes += read_bytes;
             work.kernels += 1.0;
             work.kept_bytes += kept_bytes(out_elems_val, made_item);
@@ -2203,11 +2249,11 @@ pub fn node_work_and_extra(
             };
             if op_name == RESCALE_OP {
                 let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
-                    return (Work::default(), extra);
+                    return Ok((Work::default(), extra));
                 };
                 let (Some(ls), Some(rs)) = (tables.shapes.get(l_cls), tables.shapes.get(r_cls))
                 else {
-                    return (Work::default(), extra);
+                    return Ok((Work::default(), extra));
                 };
                 let work = broadcast_shapes(&[ls.as_slice(), rs.as_slice()])
                     .map(|sh| Work {
@@ -2215,13 +2261,13 @@ pub fn node_work_and_extra(
                         ..Work::default()
                     })
                     .unwrap_or_default();
-                return (work, extra);
+                return Ok((work, extra));
             }
             if op_name == CONTRACTED_MUL {
-                return (Work::default(), extra);
+                return Ok((Work::default(), extra));
             }
             let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
-                return (Work::default(), extra);
+                return Ok((Work::default(), extra));
             };
             let param_idx = ch_int(3);
             let p_info = param_idx
@@ -2234,7 +2280,7 @@ pub fn node_work_and_extra(
         }
         "TermCompare" => {
             let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let op_name = ch_str(1).unwrap_or("eq");
             let param_idx = ch_int(3);
@@ -2254,7 +2300,7 @@ pub fn node_work_and_extra(
                 0.0
             };
             let Some(x_cls) = ch_class(0) else {
-                return (Work::default(), extra);
+                return Ok((Work::default(), extra));
             };
             let param_idx = ch_int(2);
             let p_info = param_idx
@@ -2266,7 +2312,7 @@ pub fn node_work_and_extra(
         }
         "TermConvert" => {
             let Some(x_cls) = ch_class(0) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let param_idx = ch_int(1);
             let p_info = param_idx
@@ -2280,7 +2326,7 @@ pub fn node_work_and_extra(
         }
         "TermSelect" => {
             let (Some(c0), Some(c1), Some(c2)) = (ch_class(0), ch_class(1), ch_class(2)) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let work =
                 price_elementwise(spec, "select_n", None, &[c0, c1, c2], None, false, tables);
@@ -2288,7 +2334,7 @@ pub fn node_work_and_extra(
         }
         "TermClamp" => {
             let (Some(c0), Some(c1), Some(c2)) = (ch_class(0), ch_class(1), ch_class(2)) else {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             };
             let work = price_elementwise(spec, "clamp", None, &[c0, c1, c2], None, false, tables);
             (work, 0.0)
@@ -2302,7 +2348,7 @@ pub fn node_work_and_extra(
             (Work::default(), extra)
         }
         _ => (Work::default(), 0.0),
-    }
+    })
 }
 
 /// Shared single-source-of-truth builder converting an in-memory `egraph_serialize::EGraph` into
@@ -2474,13 +2520,20 @@ pub fn build_priced_extract_graph_with_works(
 > {
     spec.validate_dtypes()?;
     let mut node_works = Vec::new();
+    let mut failed = None;
     let (graph, root_class, class_map) = build_extract_graph_with_map(
         ser_eg,
         tables,
         spec.num_levels(),
         root_name,
         |node, _arity| {
-            let (done, extra) = node_work_and_extra(node, spec, tables);
+            let (done, extra) = match node_work_and_extra(node, spec, tables) {
+                Ok(priced) => priced,
+                Err(err) => {
+                    failed.get_or_insert(err);
+                    return MultiLevelCost::unpayable();
+                }
+            };
             let reads_state = spec.schedule == PriceSchedule::Carry
                 && node.children.iter().any(|ch_nid| {
                     tables
@@ -2493,6 +2546,7 @@ pub fn build_priced_extract_graph_with_works(
             cost
         },
     )?;
+    failed.map_or(Ok(()), |err| Err(err.to_string()))?;
     Ok((graph, root_class, class_map, node_works))
 }
 
@@ -2507,7 +2561,7 @@ pub fn sum_chosen_work(
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
     carry_mode: bool,
-) -> (Work, Work, f64, f64) {
+) -> Result<(Work, Work, f64, f64), FactsError> {
     let mut visited = vec![false; graph.num_classes];
     let mut stack = vec![root_class];
     let mut reached_nodes = Vec::new();
@@ -2537,15 +2591,15 @@ pub fn sum_chosen_work(
                 if w.span < 1.0 {
                     w.span = 1.0;
                 }
-                seq_acc.add(&w, *extra);
+                seq_acc.add(&w, *extra)?;
             } else {
-                main_acc.add(done, *extra);
+                main_acc.add(done, *extra)?;
             }
         }
     }
     let (main_work, main_extra) = main_acc.finish();
     let (seq_work, seq_extra) = seq_acc.finish();
-    (main_work, seq_work, main_extra, seq_extra)
+    Ok((main_work, seq_work, main_extra, seq_extra))
 }
 
 /// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
@@ -2811,7 +2865,7 @@ pub struct ChunkPriceSpec {
     pub apart: usize,
     pub across: bool,
     pub readout_stride: usize,
-    pub target: TargetSpec,
+    pub target: PricedTarget,
     pub schedule: PriceSchedule,
     pub precision_names: Vec<String>,
     pub asks_default: bool,
@@ -2838,7 +2892,13 @@ impl ChunkPriceSpec {
         }
     }
 
-    fn chunk_product(&self, rows: usize, depth: usize, cols: usize, count: usize) -> Work {
+    fn chunk_product(
+        &self,
+        rows: usize,
+        depth: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<Work, AlgebraError> {
         let prec_refs: Vec<&str> = self.precision_names.iter().map(String::as_str).collect();
         product_work(
             rows,
@@ -2850,9 +2910,9 @@ impl ChunkPriceSpec {
             self.asks_default,
             self.dot_arith,
             self.dot_tpu_preset.as_deref(),
-            &self.target,
+            self.target.spec(),
         )
-        .unwrap_or_default()
+        .map_err(AlgebraError::Product)
     }
     /// Single canonical dependency-aware Chunk DAG pricer shared across greedy selection, exact
     /// B&B, MILP verification, and reported `critical_work`: sums non-span `Work` + `extra` via
@@ -2865,11 +2925,11 @@ impl ChunkPriceSpec {
         node_works: &[(Work, f64)],
         chosen_by_class: &BTreeMap<usize, usize>,
         root_class: usize,
-    ) -> (Work, MultiLevelCost) {
+    ) -> Result<(Work, MultiLevelCost), FactsError> {
         let (total_work, total_extra) =
-            accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class);
+            accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class)?;
         let cost = self.work_to_cost(&total_work, total_extra);
-        (total_work, cost)
+        Ok((total_work, cost))
     }
 }
 
@@ -2878,7 +2938,7 @@ pub fn chunk_node_work_and_extra(
     node: &egraph_serialize::Node,
     spec: &ChunkPriceSpec,
     tables: &EGraphFactTables,
-) -> (Work, f64) {
+) -> Result<(Work, f64), AlgebraError> {
     let ch_shape = |idx: usize| -> (usize, usize) {
         let Some(nid) = node.children.get(idx) else {
             return (0, 0);
@@ -2916,11 +2976,11 @@ pub fn chunk_node_work_and_extra(
     let d = spec.decay_keys as f64;
     let r = (spec.tokens / spec.readout_stride.max(1)) as f64;
 
-    match node.op.as_str() {
+    Ok(match node.op.as_str() {
         "ChunkSolve" => (Work::default(), f64::INFINITY),
         "ChunkSubstituted" => {
             if ch_stateful(1) {
-                return (Work::default(), f64::INFINITY);
+                return Ok((Work::default(), f64::INFINITY));
             }
             let (_, cols) = ch_shape(1);
             let cols_f = cols as f64;
@@ -2972,7 +3032,7 @@ pub fn chunk_node_work_and_extra(
             let width = if node.op == "ChunkDecay" { d } else { v };
             let part = ch_str(0).unwrap_or("");
             if part.ends_with("_readout") {
-                return (Work::default(), 0.0);
+                return Ok((Work::default(), 0.0));
             }
             let factors = match part {
                 "entering" | "to_last" | "entering_before" => c * width,
@@ -3004,12 +3064,12 @@ pub fn chunk_node_work_and_extra(
             let (rows, _) = ch_shape(0);
             let (cols, _) = ch_shape(1);
             if spec.decay_keys == 1 {
-                let prod = spec.chunk_product(rows, spec.keys, cols, 1);
+                let prod = spec.chunk_product(rows, spec.keys, cols, 1)?;
                 let extra_ops = Work {
                     operations: 2.0 * (rows as f64) * (cols as f64),
                     ..Work::default()
                 };
-                (prod.add_parallel(&extra_ops), 0.0)
+                (prod.add_parallel(&extra_ops)?, 0.0)
             } else {
                 (
                     Work {
@@ -3023,9 +3083,9 @@ pub fn chunk_node_work_and_extra(
             }
         }
         "ChunkSpread" => {
-            let reads = spec.chunk_product(spec.tokens, spec.values, spec.tokens, 1);
+            let reads = spec.chunk_product(spec.tokens, spec.values, spec.tokens, 1)?;
             let rest = if spec.decay_keys == 1 {
-                spec.chunk_product(spec.tokens, spec.tokens, spec.keys, 1)
+                spec.chunk_product(spec.tokens, spec.tokens, spec.keys, 1)?
             } else {
                 Work {
                     operations: 3.0 * c * c * k,
@@ -3034,9 +3094,9 @@ pub fn chunk_node_work_and_extra(
                     ..Work::default()
                 }
             };
-            (reads.add_parallel(&rest), 0.0)
+            (reads.add_parallel(&rest)?, 0.0)
         }
-        "ChunkApplied" => (spec.chunk_product(spec.tokens, spec.values, spec.keys, 1), 0.0),
+        "ChunkApplied" => (spec.chunk_product(spec.tokens, spec.values, spec.keys, 1)?, 0.0),
         "ChunkWeighed" => (
             Work {
                 operations: 3.0 * c * c * v,
@@ -3055,25 +3115,25 @@ pub fn chunk_node_work_and_extra(
         ),
         "ChunkDoubled" => {
             let levels = ((spec.tokens.max(2) as f64).log2().ceil() as usize).max(1);
-            let prod = spec.chunk_product(spec.tokens, spec.tokens, spec.tokens, 2 * levels);
+            let prod = spec.chunk_product(spec.tokens, spec.tokens, spec.tokens, 2 * levels)?;
             let extra_ops = Work {
                 operations: (levels as f64) * c * c,
                 ..Work::default()
             };
-            (prod.add_parallel(&extra_ops), 0.0)
+            (prod.add_parallel(&extra_ops)?, 0.0)
         }
         "ChunkMatmul" => {
             let (l_rows, l_cols) = ch_shape(0);
             let (_, r_cols) = ch_shape(1);
-            (spec.chunk_product(l_rows, l_cols, r_cols, 1), 0.0)
+            (spec.chunk_product(l_rows, l_cols, r_cols, 1)?, 0.0)
         }
         "ChunkWritten" => {
-            let prod = spec.chunk_product(spec.keys, spec.tokens, spec.values, 1);
+            let prod = spec.chunk_product(spec.keys, spec.tokens, spec.values, 1)?;
             let extra_ops = Work {
                 operations: c * k,
                 ..Work::default()
             };
-            (prod.add_parallel(&extra_ops), 0.0)
+            (prod.add_parallel(&extra_ops)?, 0.0)
         }
         "ChunkRows" | "ChunkTimes" | "ChunkPlus" | "ChunkMinus" => {
             let (rows, cols) = ch_shape(0);
@@ -3086,7 +3146,7 @@ pub fn chunk_node_work_and_extra(
             )
         }
         _ => (Work::default(), 0.0),
-    }
+    })
 }
 
 /// Builds a priced `ExtractGraph` for a `Chunk` e-graph AND returns per-node `(Work, extra)` so
@@ -3100,12 +3160,21 @@ pub fn build_priced_chunk_graph(
     root_name: Option<&str>,
 ) -> Result<(ExtractGraph, Option<usize>, Vec<(Work, f64)>), String> {
     let mut node_works: Vec<(Work, f64)> = Vec::new();
+    let mut failed = None;
     let (graph, root_class, _map) =
         build_extract_graph_with_map(ser_eg, tables, 2, root_name, |node, _arity| {
-            let (done, extra) = chunk_node_work_and_extra(node, spec, tables);
-            node_works.push((done.clone(), extra));
-            spec.work_to_cost(&done, extra)
+            match chunk_node_work_and_extra(node, spec, tables) {
+                Ok((done, extra)) => {
+                    node_works.push((done.clone(), extra));
+                    spec.work_to_cost(&done, extra)
+                }
+                Err(err) => {
+                    failed.get_or_insert(err);
+                    MultiLevelCost::unpayable()
+                }
+            }
         })?;
+    failed.map_or(Ok(()), |err| Err(err.to_string()))?;
     Ok((graph, root_class, node_works))
 }
 
@@ -3114,7 +3183,7 @@ fn accumulate_chunk_dag_work(
     node_works: &[(Work, f64)],
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
-) -> (Work, f64) {
+) -> Result<(Work, f64), FactsError> {
     let mut visited: BTreeMap<usize, f64> = BTreeMap::new();
     let mut reached_nodes = Vec::new();
     let mut stack: Vec<(usize, bool)> = vec![(root_class, false)];
@@ -3156,12 +3225,12 @@ fn accumulate_chunk_dag_work(
         let (own, extra) = &node_works[nid];
         let mut own_no_span = own.clone();
         own_no_span.span = 0.0;
-        acc.add(&own_no_span, *extra);
+        acc.add(&own_no_span, *extra)?;
     }
 
     let (mut total, total_extra) = acc.finish();
     total.span = visited.get(&root_class).copied().unwrap_or(0.0);
-    (total, total_extra)
+    Ok((total, total_extra))
 }
 
 /// Computes exact deduplicated work + critical-path `span` summed along longest chains
@@ -3171,8 +3240,8 @@ pub fn chunk_critical_path_work(
     node_works: &[(Work, f64)],
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
-) -> Work {
-    accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class).0
+) -> Result<Work, FactsError> {
+    Ok(accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class)?.0)
 }
 
 #[cfg(test)]
@@ -3182,9 +3251,34 @@ mod tests {
     use crate::extract::{ExactExtraction, extract_exact_dag};
     use rime_facts::catalog::target_by_sku;
 
+    /// A chunk product a TPU precision prices fails on an unknown precision (it priced zero work).
+    #[test]
+    fn chunk_product_fails_on_an_unknown_tpu_precision() {
+        let v5e = rime_facts::catalog::target_by_generation("v5e").unwrap();
+        let mut cspec = ChunkPriceSpec {
+            tokens: 8,
+            keys: 8,
+            values: 8,
+            decay_keys: 1,
+            apart: 1,
+            across: false,
+            readout_stride: 1,
+            target: PricedTarget::new(v5e).unwrap(),
+            schedule: PriceSchedule::Fused,
+            precision_names: vec!["HIGHEST".into()],
+            asks_default: false,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let priced = cspec.chunk_product(8, 8, 8, 1).unwrap();
+        assert!(priced.flops > 0.0);
+        cspec.precision_names = vec!["HIGHER_STILL".into()];
+        assert!(matches!(cspec.chunk_product(8, 8, 8, 1), Err(AlgebraError::Product(_))));
+    }
+
     #[test]
     fn prices_distributivity_on_real_h100_target_and_picks_factored_form() {
-        let h100 = target_by_sku("h100", "sm_90a").expect("H100 SXM present");
+        let h100 = PricedTarget::new(target_by_sku("h100", "sm_90a").expect("H100 SXM present")).unwrap();
 
         let mut leaves = BTreeMap::new();
         for idx in 0..3 {
@@ -3295,7 +3389,7 @@ mod tests {
 
     #[test]
     fn zero_alloc_region_and_chunk_evaluators_match_canonical_pricers_bit_for_bit() {
-        let h100 = target_by_sku("h100", "sm_90a").expect("H100 SXM present");
+        let h100 = PricedTarget::new(target_by_sku("h100", "sm_90a").expect("H100 SXM present")).unwrap();
         let w0 = Work {
             operations: 1_000_000.0,
             exponentials: 12_345.0,
@@ -3335,7 +3429,7 @@ mod tests {
             let mut out = vec![0.0; spec.num_levels()];
             for subset in [&[0usize][..], &[1usize][..], &[0, 1][..], &[1, 0][..]] {
                 eval.eval_into(subset, &mut out);
-                let ref_cost = spec.sum_nodes_to_cost(&region_works, subset);
+                let ref_cost = spec.sum_nodes_to_cost(&region_works, subset).unwrap();
                 for (i, lvl) in ref_cost.levels.iter().enumerate() {
                     assert_eq!(
                         out[i].to_bits(),
@@ -3390,7 +3484,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(0, n_plain);
         map.insert(1, n_sub);
-        let (work, cost) = cspec.price_dag_work_and_cost(&g, &cworks, &map, 0);
+        let (work, cost) = cspec.price_dag_work_and_cost(&g, &cworks, &map, 0).unwrap();
         assert_eq!(work.span, 256.0);
         assert_eq!(full_vals[0].to_bits(), cost.levels[0].valued().to_bits());
         assert_eq!(full_vals[1].to_bits(), cost.levels[1].valued().to_bits());
@@ -3398,7 +3492,7 @@ mod tests {
 
     #[test]
     fn milp_lower_bound_coefficients_never_exceed_canonical_raw_work_cost() {
-        let h100 = target_by_sku("h100", "sm_90a").expect("H100 SXM present");
+        let h100 = PricedTarget::new(target_by_sku("h100", "sm_90a").expect("H100 SXM present")).unwrap();
         // Verify sound lower-bound property `L_lo(y) <= E_canon(y) / unit` including `1/10 + 2/10`
         // rounding cases across all three schedules.
         let wa = Work {
@@ -3433,7 +3527,7 @@ mod tests {
                 allowed_state_sides: None,
                 rescaled_ops: Vec::new(),
             };
-            let canon = spec.sum_nodes_to_cost(&works, &[0, 1]);
+            let canon = spec.sum_nodes_to_cost(&works, &[0, 1]).unwrap();
             for depth in 0..spec.num_levels() {
                 let canon_v = canon.levels[depth].valued();
                 let unit = if canon_v > 0.0 { canon_v } else { 1.0 };
