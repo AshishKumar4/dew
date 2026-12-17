@@ -47,6 +47,26 @@ def test_a_journaled_cohort_asked_at_another_count_of_its_policys_passes_is_refu
     assert collect(collector, state) == episodes
 
 
+def test_a_journal_an_earlier_dew_wrote_recovers_its_cohort_as_collected(tmp_path):
+    """A journal a Dew wrote before a cohort's count of a looped policy's passes named it (its one cohort of
+    four turns, `fixtures/episode_journal`), collected at every pass: the same cohort asked again recovers
+    under the signature it recorded, a default cohort's controls stating no count, and reads back as a
+    collection of it afresh draws it (row 17568: a signature naming the unset count refused every journal
+    written before it)."""
+    import shutil
+    import sqlite3
+    from pathlib import Path
+
+    journal = tmp_path / "journal"
+    shutil.copytree(Path(__file__).with_name("fixtures") / "episode_journal", journal)
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(journal)))
+    state = trainer.initial_state()
+    recovered = collect(collector, state)
+    assert recovered == collect(build(environment())[1], state)
+    with sqlite3.connect(journal / "rank-0.sqlite") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM cohorts").fetchone() == (1,)
+
+
 class _Drawn:
     """A policy's draws as the protocol before a looped model's counts stated them (`EpisodeInference`, no
     `loop_passes`), each call the bound policy's own."""
