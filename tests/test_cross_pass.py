@@ -818,8 +818,9 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
                                     key=jax.random.key(0), sampling=greedy).tokens)
         for placed in ({}, {"mesh": mesh, "layout": layout}):
             task = TextGeneration.from_run(directory, ema=False, **placed)
-            np.testing.assert_array_equal(np.asarray(task(prompt, 4, key=0, sampling=greedy).tokens), drawn,
-                                          err_msg=str(placed))
+            # The request's own row, the task's bucket padding past it.
+            served = np.asarray(task(prompt, 4, key=0, sampling=greedy).tokens)[:prompt.shape[0]]
+            np.testing.assert_array_equal(served, drawn, err_msg=str(placed))
 
 
 @pytest.mark.parametrize("knots", [2, 3, 5, 8, 9])
