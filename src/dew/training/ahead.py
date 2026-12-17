@@ -135,7 +135,7 @@ AT_RUN = ("this step was compiled ahead into a file for %s GPUs without them, le
           "handed it compiles its step on its GPUs as a run without a file does")
 """What a step file leaving a choice to run time (`AheadOfTime.at_run`) is said as, where a run takes it."""
 
-@functools.cache
+
 @contextlib.contextmanager
 def stand_in_gpus(devices: Sequence, memory: int, share: float = DEW_SHARE) -> Iterator[tuple]:
     """`devices`, a host's own CPU devices (`jax.devices("cpu")`), each stated to hold a GPU's `memory`, its

@@ -485,6 +485,7 @@ device_description_str: "{target.device_kind}"
 """
 
 
+@functools.cache
 def compile_only_tpus(topology: str) -> tuple:
     """The devices of the TPU `topology` ('v5e:4x4', as `jax.experimental.topologies` names one,
     `tpu_topology` one fitting a placement), none attached: libtpu compiles a program over them on any host
