@@ -985,20 +985,19 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     known = decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
-    # A shared cache is a cached call's: an uncached call's passes keep none.
-    if (decode and not known) or loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a loop runs a count of passes given per call uncached, or cached as a count it "
-                         "knows as it traces (a speculative draft's), over one block: not a traced count in "
-                         "decode, under an exit threshold or several blocks")
+    if loop.exit_threshold is not None or loop.blocks is not None:
+        raise ValueError("a count of passes given per call runs that many of one block's passes: not under "
+                         "an exit threshold, which chooses each token's, or over several blocks")
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
-    if known:  # Its first passes run as every pass does (`_Passes.fixed`), no scan of them all.
+    if known:  # Its first passes run as every pass does (`_Passes.fixed`), no switch of them.
         return
     if captures_any_method(model):
-        raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
-                         "method's non-array return: capture the modules' calls (capture_intermediates=True)")
-    if _coda_reads_block(model):
+        raise ValueError("a count of passes given per call switches each pass on it, which returns no "
+                         "method's non-array: capture the modules' calls (capture_intermediates=True)")
+    # A cached call carries the publications of the last pass the count reaches (`_Passes.counted_passes`).
+    if not decode and _coda_reads_block(model):
         raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
                          "publication of its last pass for the layers after the block, which read one")
 
@@ -1901,7 +1900,8 @@ class _Passes:
     def fixed(self, x, bank, count: int | None = None):
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
         when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
-        speculative draft's) runs the first passes alone, every other pass's cache as it stands."""
+        speculative draft's) runs the first passes alone, every other pass's cache as it stands; a traced one
+        each pass it may reach under a switch on it (`counted_passes`)."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
@@ -1912,6 +1912,8 @@ class _Passes:
                 raise ValueError("a cached call keeps each row's exiting pass's cache by switches, which "
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
+        if count is not None and not isinstance(count, int):
+            return self.counted_passes(x, bank, count)
         loop, last_apart = self.loop, self.last_apart
         total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
@@ -1936,6 +1938,23 @@ class _Passes:
             last = total - 1
             x, bank = self.unrolled(x, bank, last, self.own_view(last),
                                     exit_stop=cut is not None and last <= cut, enter_stop=last == cut)
+        return x, bank
+
+    def counted_passes(self, x, bank, passes):
+        """Every later pass a cached call's traced count (`run_loop`'s `passes`) may reach, each traced alone
+        over its own collections and run where its step is below the count, skipped past it (`sown_switch`):
+        the state, bank and publications of the last pass the count reaches, every entry of a pass it skips
+        as it stands (a shared cache's the last run pass's writes); one program for every count."""
+        def skip(module, carry):
+            return carry
+        carry = (x, bank, self.left)
+        for step in range(1, self.loop.steps):
+            def run(module, carry, step=step):
+                (x, bank), _, left = self.stepped(module, carry[:2], step=step, view=self.own_view(step),
+                                                  exits=False)
+                return x, bank, left
+            carry = sown_switch(counted_branch(step, passes, None), (skip, run), self.model, carry)
+        x, bank, self.left = carry
         return x, bank
 
     def form(self, steps: range) -> Literal["unrolled", "once", "scanned"]:

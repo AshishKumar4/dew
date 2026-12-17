@@ -160,7 +160,8 @@ class DecodeOps:
     `shallow(state, token, active, passes)` is `advance` through a looped model's first `passes` passes
     of its loop, then the layers after it, and its logits `[rows, V]`: a speculative draft of the loop's
     own (`Speculative.draft_passes`), which reads and writes the caches of those passes and the layers
-    outside the loop alone; None where the model loops none of its layers.
+    outside the loop alone; None where the model loops none of its layers. `loop_passes` is the count of
+    a looped model's passes every other call runs (`generate`'s), None every pass.
     """
 
     advance: Advance
@@ -177,6 +178,7 @@ class DecodeOps:
     regrouped: Regrouped | None = None
     commit: Commit | None = None
     shallow: Shallow | None = None
+    loop_passes: jax.Array | None = None
 
 
 def regrouped_advance(ops: DecodeOps, state: DecoderState, rows: jax.Array, token: jax.Array,

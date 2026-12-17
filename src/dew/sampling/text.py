@@ -471,6 +471,7 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
         capture_intermediates=False,
         **inputs.kwargs(),
         **progressed(model, progress),
+        **counted(ops.loop_passes),
         **adapter_field(adapters),
     )
     states, logits = answer if exposed or selective else (None, answer)
@@ -574,6 +575,12 @@ def prediction_depths(model: nn.Module) -> int:
     return model.num_nextn_predict_layers if isinstance(model, Predicting) else 0
 
 
+def counted(loop_passes: int | jax.Array | None) -> dict[str, int | jax.Array]:
+    """The keyword a call of a looped model takes for a count of its passes (`loop_passes`), none for every
+    pass."""
+    return {} if loop_passes is None else {"loop_passes": loop_passes}
+
+
 def drafting_depths(model: nn.Module, strategy: Strategy | None) -> int | None:
     """The prediction depths a decode under `strategy` keeps state for (`decode_ops`' `depths`): the
     model's where it drafts with them or its block drafter (a speculation, a tree's), none where it draws
@@ -639,8 +646,9 @@ def _step_layout(state: DecoderState, width: int,
 
 
 def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | None,
-               progress: Progress = END) -> DecodeOps:
-    """The model operations a strategy may run, bound to these weights.
+               progress: Progress = END, loop_passes: jax.Array | None = None) -> DecodeOps:
+    """The model operations a strategy may run, bound to these weights, each call of a looped model running
+    `loop_passes` of its passes where given (a traced count, one program for every count), every pass else.
 
     `depths` is the prediction depths a drafting strategy runs, beside the
     model's block drafter where it has one; None, for a strategy that does
@@ -677,7 +685,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
             ) -> tuple[DecoderState, jax.Array, jax.Array | None]:
         width = tokens.shape[1]
         layout = _step_layout(state, width, tree)
-        counted = {} if passes is None else {"loop_passes": passes}  # `DecodeOps.shallow`'s first passes
+        # `DecodeOps.shallow`'s first passes, else the decode's own count.
+        count = counted(loop_passes if passes is None else passes)
 
         def append(valid):
             # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).
@@ -686,7 +695,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
                     {**params, "cache": state.cache}, jnp.where(valid, tokens, pad_id), decode=True,
                     coordinates=layout(valid), mutable=["cache", *recorded, *([STAGED] if staging else [])],
                     rngs=None, method="states_and_logits" if exposed else None, capture_intermediates=False,
-                    **at, **counted, **adapter_field(state.adapters))
+                    **at, **count, **adapter_field(state.adapters))
 
         history, lengths, drafts, rebuilt = state.tokens, state.lengths, state.drafts, None
         if original is not None and history is not None and lengths is not None:
@@ -748,7 +757,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
     ops = functools.partial(DecodeOps, advance, reindex, run, crosses=crossed, capacity=capacity,
-                            regrouped=regrouped, commit=_commit,
+                            regrouped=regrouped, commit=_commit, loop_passes=loop_passes,
                             shallow=None if loop is None else functools.partial(_shallow, run, loop.steps))
     if blocks is not None:
         made = ops(record=blocks[0], draft=blocks[1])
@@ -924,10 +933,12 @@ def _block_drafting(model: nn.Module, params: Variables):
 def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax.Array,
               trips: int, budget: jax.Array, pad_id: int, n: int,
               transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-              strategy: Strategy, progress: Progress = END) -> Generation:
+              strategy: Strategy, progress: Progress = END, loop_passes: jax.Array | None = None
+              ) -> Generation:
     """One fixed compiled loop of `trips` draws; finished rows do not mutate
     their cache state. `budget` is the tokens the request may draw, at most
-    `trips`, which the steps read (`StepState.budget`).
+    `trips`, which the steps read (`StepState.budget`); a looped model runs `loop_passes` of its passes
+    in every call where given.
 
     The continuations share one prefill. Parameters remain unmapped, and the
     strategy owns whatever loop the request asked for. Results leave in prompt
@@ -939,7 +950,7 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
         empty = jnp.zeros((batch * n, 0), jnp.float32)
         return Generation(prompt, jnp.zeros(batch * n, jnp.int32),
                           jnp.zeros(batch * n, bool), empty, empty)
-    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress)
+    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress, loop_passes)
     state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress)
     start = StepState(
         tokens=jnp.concatenate([inputs.tokens, jnp.zeros((batch, trips), jnp.int32)], axis=1),
@@ -1107,7 +1118,7 @@ def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tok
 def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax.Array,
              budget: jax.Array, trips: int, pad_id: int, n: int,
              transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-             strategy: Strategy, progress: Progress,
+             strategy: Strategy, progress: Progress, loop_passes: jax.Array | None,
              packing: tuple[ProjectionGroup, ...] = ()) -> tuple[checkify.Error, Generation]:
     """`_generate` with its device checks discharged into a returned error.
 
@@ -1120,14 +1131,14 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
     # dew.inference imports this module, so its packing is imported here.
     from dew.nn.projections import packed_in_call
 
-    def run(params, inputs, keys, budget, transforms, stopping, strategy, progress):
+    def run(params, inputs, keys, budget, transforms, stopping, strategy, progress, loop_passes):
         # The groups a borrowed tree holds unpacked pack here, once a call (`packed_in_call`), in the form
         # `pending` compared them in: a store stacked over a pipeline's stages cut onto its layers first.
         return _generate(model, packed_in_call(model, params, packing), inputs, keys, trips, budget, pad_id,
-                         n, transforms, stopping, strategy, progress)
+                         n, transforms, stopping, strategy, progress, loop_passes)
 
     return checkify.checkify(run, errors=checkify.user_checks)(
-        params, inputs, keys, budget, transforms, stopping, strategy, progress)
+        params, inputs, keys, budget, transforms, stopping, strategy, progress, loop_passes)
 
 
 _DEFAULT_SAMPLING = Sampling()
@@ -1137,7 +1148,8 @@ def generate(model: nn.Module, params: Variables,
              inputs: ModelInputs | ArrayLike | Sequence[Sequence[int]], max_new_tokens: int,
              *, key: int | jax.Array,
              sampling: Sampling = _DEFAULT_SAMPLING, n: int = 1, trips: int | None = None,
-             prefix: int | Literal["prompt"] | None = None, progress: Progress = END) -> Generation:
+             prefix: int | Literal["prompt"] | None = None, progress: Progress = END,
+             loop_passes: int | jax.Array | None = None) -> Generation:
     """Generate continuations from model inputs, or from token ids for a text-only prompt.
 
     ``params`` is the full variables dict, ``{'params': ...}``.
@@ -1188,6 +1200,11 @@ def generate(model: nn.Module, params: Variables,
     input of the compiled loop like the weights, so a run's collection draws
     from its policy at the updates it committed; ``END``, a finished run's.
 
+    ``loop_passes`` is the count of a looped model's passes its prefill and
+    every step run (a run's sampled count, a server's depth), an input of the
+    compiled loop like the progress, so every count shares one program; a
+    pass past it leaves its cache as it stands. None runs every pass.
+
     ``prefix`` serves a prefix run (``LMObjective``'s): each prompt that
     carries no blocks of its own reads its first ``prefix`` real tokens, or
     with ``"prompt"`` all of them, as one block (``served_blocks``). They are
@@ -1219,15 +1236,17 @@ def generate(model: nn.Module, params: Variables,
     from dew.nn.projections import pending
 
     compiled = program(_checked, static_argnames=("model", "trips", "pad_id", "n", "packing"),
-                       in_shardings=(None, plan.sharding, plan.sharding, None, None, None, None, None),
+                       in_shardings=(None, plan.sharding, plan.sharding, None, None, None, None, None, None),
                        out_shardings=(None, plan.sharding))
     # A tree a loader owns arrives packed; one borrowed from a live objective packs in the call. The rows
     # are placed before the program runs on their mesh (`RowPlan.running`).
     storage, packing = decoding_storage(model, params), pending(model, params)
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
+        # A count of a looped model's passes a traced scalar, one program for every count.
+        passes = None if loop_passes is None else jnp.asarray(loop_passes, jnp.int32)
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
-                                   progress, packing)
+                                   progress, passes, packing)
     # The error's flags are the one read a request waits on.
     jax.device_get(failure).throw()
     return replace(output, rows=plan.rows * n)
