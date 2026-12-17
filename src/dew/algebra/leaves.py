@@ -9,6 +9,7 @@ into chunks, one program a chunk, the map its transform over each leaf's tiles
 from __future__ import annotations
 
 import collections
+import itertools
 import math
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import NamedTuple
@@ -27,6 +28,18 @@ from dew.nn.programs import entrywise, shape_of
 LEAF_MAPS_LEAST = 2
 """The fewest maps alike one launch takes over their leaves (`leaf_maps`): each map XLA's own launch, two
 the fewest a launch over them all spares one."""
+
+LAUNCH_PARAMETER_BYTES = 32764
+"""The bytes of parameters one CUDA kernel takes (CUDA 12.1 on, every GPU Dew targets; past them ptxas
+refuses it, 'uses too much parameter space'). A launch over leaves (`rows.leaves`) takes each leaf's arrays
+and outputs as a pointer each, so a step's update of thousands of leaves (a 40-layer MoE's under expert and
+data parallelism) runs as as many launches as its pointers need (`_launches`)."""
+
+POINTER_BYTES = 8
+"""The bytes of a pointer among a kernel's parameters."""
+
+TRITON_POINTERS = 2
+"""The pointers Triton passes every kernel beside its operands (its global and profile scratch)."""
 
 
 class _LeafMap(NamedTuple):
@@ -293,8 +306,25 @@ def leaf_maps(index: Index, claimed: set[int]) -> list[Written]:
         if not _held_alike(index, maps, at, aliases):
             continue
         if (placements := _placements(index, maps)) is not None:
-            written.append(_leaves_written(index, maps, tuple(own), at, aliases, placements))
+            written += [_leaves_written(index, maps[each], tuple(own), at, aliases, placements[each])
+                        for each in _launches(maps, len(own))]
     return written
+
+
+def _launches(maps: Sequence[_LeafMap], own: int) -> list[slice]:
+    """`maps` as the fewest launches of near-equal leaves whose parameters `LAUNCH_PARAMETER_BYTES` holds: a
+    launch's pointers its table of starts, its leaves' `own` scalars' words (one array, where any), each
+    scalar every leaf reads alike (`call_scalars`), Triton's own (`TRITON_POINTERS`), then each leaf's arrays
+    and outputs."""
+    template = maps[0]
+    fixed = 1 + (own > 0) + len(template.scalars) - own + TRITON_POINTERS
+    leaf = len(template.arrays) + len(template.outputs)
+    most = max(1, (LAUNCH_PARAMETER_BYTES // POINTER_BYTES - fixed) // leaf)
+    # The fewest launches, the leaves spread over them as evenly as they go (the first `more` one more).
+    launches = -(-len(maps) // most)
+    size, more = divmod(len(maps), launches)
+    starts = itertools.accumulate((size + (launch < more) for launch in range(launches)), initial=0)
+    return [slice(start, stop) for start, stop in itertools.pairwise(starts)]
 
 
 def _aliases(index: Index, maps: Sequence[_LeafMap], at: int) -> tuple[tuple[int, int], ...]:
