@@ -1615,19 +1615,19 @@ def _span_scan(eqn, *, reverse: bool) -> bool:
     return len(shapes) >= 2 and shapes[1] == (2, *shapes[0])
 
 
-def _spanned_step(rung=None, *, reads: bool = True, **loop):
+def _spanned_step(rung=None, *, reads: bool = True, dtype: str = "float32", shape=(2, 8), **loop):
     """A decoder whose six attention layers loop three passes, each later pass reading its residuals three
     layers at a time (a span of two sub-blocks, `spanned.spanned_run`), or reading none (a plain loop) where
-    not `reads`, its blocks under `rung` and the loop as `loop` says; its parameters' shapes and a training
-    step's loss of them."""
+    not `reads`, its blocks under `rung` and the loop as `loop` says, computing in `dtype`; its parameters'
+    shapes and a training step's loss of them over ids of `shape`."""
     rule = ResidualReads(3, TimeReads(3)) if reads else None
-    model = tiny(num_layers=6, dtype="float32", remat=rung,
+    model = tiny(num_layers=6, dtype=dtype, remat=rung,
                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, **loop))
-    ids = jnp.zeros((2, 8), jnp.int32)
+    ids = jnp.zeros(shape, jnp.int32)
     tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
     def loss(params):
-        return jnp.sum(model.apply({**tree, "params": params}, ids, train=True))
+        return jnp.sum(model.apply({**tree, "params": params}, ids, train=True).astype(jnp.float32))
     return tree["params"], loss
 
 
@@ -1723,7 +1723,10 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     checkpoint recomputes each layer again inside the reverse. A first pass's run and a plain loop's were
     their layers' scan, which the pass's checkpoint replayed whole and whose reverse recomputed each layer
     under the list once more."""
+    from jax.sharding import Mesh
+
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.programs import equations
 
     listed = REMAT_POLICIES["minimal"]
@@ -1737,17 +1740,16 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
                           products(None))
     assert local == none < alone, (alone, local, none)
 
-    def checkpoints(rung) -> int:
-        # The checkpoints a training forward's program holds: the passes' and, inside each span's sub-block
-        # program, its layers' under their rung.
-        params, loss = _spanned_step(rung, reads=reads, remat=True)
-        program = jax.make_jaxpr(loss)(params).jaxpr
-        return sum(eqn.primitive.name == "checkpoint" for eqn in equations(program))
+    def temporaries(rung) -> int:
+        # The temporaries of a bf16 step over a longer batch, compiled for a GPU.
+        params, loss = _spanned_step(rung, reads=reads, dtype="bfloat16", shape=(4, 128), remat=True)
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
+            return jax.jit(jax.grad(loss)).lower(params).compile().memory_analysis().temp_size_in_bytes
 
-    # The forward keeps its layers' checkpoint under a local list as under the list alone; only the reverse's
-    # recomputation steps outside it (row 17115's review: the span's one program, staged outside it for the
-    # reverse, ran the forward outside it too).
-    assert checkpoints(dataclasses.replace(listed, spanned_local=True)) == checkpoints(listed)
+    # The forward keeps its layers' checkpoint under a local list as under the list alone, only the reverse's
+    # recomputation outside it, so it holds no more (row 17115's review: the span's one program, staged
+    # outside it for the reverse, ran the forward outside it too, its step's temporaries the more).
+    assert temporaries(dataclasses.replace(listed, spanned_local=True)) <= temporaries(listed)
 
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
