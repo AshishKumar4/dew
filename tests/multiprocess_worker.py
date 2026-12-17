@@ -695,6 +695,46 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
                 np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
 
 
+def mode_legacy_clocks(args) -> dict:
+    """A pool's local step an earlier Dew wrote, its message clock's tables a row a knot of eighteen, some no
+    count of passes reaches (`test_cross_pass._every_knot`), each split over the pool along its rows as that
+    Dew's layout placed them, restored onto the run's own template: whether every process reads back its
+    shards of the run's own state."""
+    from test_cross_pass import CLOCKED, _every_knot, decoder
+
+    from dew.nn.pass_rules import TimeReads
+    from dew.objectives.lm import LMObjective
+
+    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(18))
+    trainer = Trainer(LMObjective(decoder("attention", steps=9, messages=spec), seq_len=12), optax.sgd(0.1),
+                      key=jax.random.key(0), mesh=MeshSpec(fsdp=args.fsdp_size),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+                      checkpoints=Checkpoints(str(checkpoint_dir(args.run_dir, args.name)),
+                                              local_directory=args.local_dir, local_every=1))
+    state, _, _ = trainer.place()
+    earlier = jax.jit(functools.partial(_every_knot, held=spec.clock_rows, knots=18, renamed=True))(state)
+
+    def split(leaf):
+        if leaf.shape[:1] != (18,):
+            return leaf
+        rows = jax.sharding.NamedSharding(leaf.sharding.mesh, jax.sharding.PartitionSpec("fsdp"),
+                                          memory_kind=leaf.sharding.memory_kind)
+        return jax.jit(lambda each: each, out_shardings=rows)(leaf)
+
+    with trainer.checkpoints as checkpoints:
+        checkpoints.save_local(1, jax.tree.map(split, earlier), None)
+        restored, _ = checkpoints.restore(jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state), 1)
+
+    def own(tree) -> list[np.ndarray]:
+        return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]
+
+    fields = ("variables", "opt_state", "ema")
+    written, read = (own([getattr(tree, field) for field in fields]) for tree in (state, restored))
+    return {"as_written": len(written) == len(read) and all(
+        np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
+
+
 def mode_pool_refusals(args) -> dict:
     """Report inconsistent data shards on every process before training starts."""
     from affine_run import FEATURES, Regression
@@ -2287,6 +2327,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "evaluation_clocks": mode_evaluation_clocks,
          "profile_failures": mode_profile_failures, "pool_refusals": mode_pool_refusals,
          "local_made": mode_local_made, "local_made_lost": functools.partial(mode_local_made, lost=True),
+         "legacy_clocks": mode_legacy_clocks,
          "fp8_sites": mode_fp8_sites}
 
 

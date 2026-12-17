@@ -2186,7 +2186,9 @@ class Checkpoints:
             # average's planes as the weights they differ from: rows 17119, 17181, 17315), handed back.
             state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
             legacy = migration(state_tree, _logical_averages(metadata, deltas))
-            state_tree = asked_fields(state_tree, legacy)
+            # A pool's local step read where it was written, which its placement check holds it to.
+            state_tree = asked_fields(state_tree, legacy,
+                                      metadata if from_local and jax.process_count() > 1 else None)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})

@@ -662,13 +662,14 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
 
 
-def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool):
+def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool, core: bool = False):
     """`node` (a train state, a mapping, an optimizer's tuple) with its message clock's tables as an earlier
     Dew held them, a row a knot of `knots`: each table stacked over the rows `held` (a merge's clock, a core
     read's biases) a row a knot, a knot no count reaches zero; each core read's query at its knot's row, and
     a memory's tables, which their knots name, each beside a table of every knot none reaches (its first
     knot's plus seven, a mixer's its last's); and where not `renamed`, the memory's tables under the names a
-    Dew gave them before row 17119 (`beta_bias_<knot>`, `mix_bias_<knot>_<lane>`)."""
+    Dew gave them before row 17119 (`beta_bias_<knot>`, `mix_bias_<knot>_<lane>`). A core read's (`core`)
+    biases are its table whatever else a tree holds of it (an average of them alone)."""
     import re
 
     from dew.state import TrainState
@@ -689,11 +690,11 @@ def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool):
         for key, value in node.items():
             found = rowed.fullmatch(str(key))
             if found is None:
-                if key == "clock" or (key == "bias" and tabled):
+                if key == "clock" or (key == "bias" and (tabled or core)):
                     widened = jnp.zeros((knots, *value.shape[1:]), value.dtype)
                     out[key] = widened.at[np.asarray(held)].set(value)
                 else:
-                    out[key] = _every_knot(value, held, knots, renamed=renamed)
+                    out[key] = _every_knot(value, held, knots, renamed=renamed, core=key == "loop_core_read")
                 continue
             name, row, lane = found.groups()
             knot = int(row) if by_knot and name != "query" else held[int(row)]
@@ -746,7 +747,8 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
 
 
 @pytest.mark.mesh(devices=3)
-def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path):
+@pytest.mark.parametrize("tracked", ["every leaf", "the core read's biases"])
+def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path, tracked):
     """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
     before row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>`
     of every knot, its merges' clocks and core read's queries and biases a row a knot, the average's as byte
@@ -755,18 +757,25 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     (`SavedRun`) reads its model's variables, live and averaged, on the host and placed over three devices
     by a layout that splits a table of nine rows and none of five, directly and through its placement of a
     host copy, each as its model holds it, so the decoder it rebuilds applies to them (rows 17181, 17320:
-    the five rows a table keeps were placed as its nine were)."""
+    the five rows a table keeps were placed as its nine were); an average of the core read's biases alone,
+    none of its queries, takes the rows its weights keep (row 17320's review: its rows were derived on the
+    average's own leaves, which count none)."""
     import optax
 
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
     from dew.inference.tasks import SavedRun
+    from dew.objectives.base import EMASpec
     from dew.objectives.lm import LMObjective
     from dew.training import Layout, MeshSpec, Trainer
 
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(9))
     model = decoder("attention", steps=9, messages=spec)
+    objective = LMObjective(model, seq_len=12, ema_decay=0.5)
+    if tracked != "every leaf":
+        objective.ema = EMASpec(optax.constant_schedule(0.5),
+                                select=lambda path: path[-2:] == ("loop_core_read", "bias"))
     rows = [{"text": (np.arange(13, dtype=np.int32) + index) % VOCAB} for index in range(16)]
     data = compile(Memory(rows).repeat().batch(8), read="memory",
                    loading=Loading(workers=0, threads=1, read_buffer=1))
@@ -777,7 +786,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
             return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=False), *args, **kwargs)
 
     directory = str(tmp_path / "run")
-    state = Trainer(LMObjective(model, seq_len=12, ema_decay=0.5), optax.sgd(0.1), key=0,
+    state = Trainer(objective, optax.sgd(0.1), key=0,
                     checkpoints=Earlier(directory, keep=1),
                     mesh=MeshSpec(fsdp=1).build(jax.devices()[:1])).fit(data, steps=1, checkpoint_every=1,
                                                                        log_every=100)

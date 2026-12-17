@@ -28,6 +28,7 @@ from typing import (
     ClassVar,
     Concatenate,
     Literal,
+    NamedTuple,
     Protocol,
     Self,
     TypedDict,
@@ -370,6 +371,15 @@ def declared_objective(record: Mapping[str, object]) -> type[Objective]:
     return objectives[named(record['objective'], 'objective')]
 
 
+class _Legacy(NamedTuple):
+    """How a step holds a model's leaves an earlier Dew wrote otherwise (`SavedRun._legacy`)."""
+
+    migration: Migration
+    compacted: Mapping[tuple[str, ...], tuple[KeyPath, jax.ShapeDtypeStruct]]
+    """Each leaf the step holds more rows of, by the model's path: its path in the step and the model's
+    shape of it."""
+
+
 @dataclass(frozen=True)
 class _StepPath:
     """A leaf's path in a step's tree, carried as a leaf through the projections a read of it makes
@@ -550,7 +560,7 @@ class SavedRun:
 
         with Checkpoints(self.directory) as checkpoints:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
-            placed = self._placed_rows(checkpoints, resolved)
+            placed = self._placed_rows(checkpoints, resolved.mesh, resolved.layout)
         # Each leaf at the path the model holds it by, as `variables` hands it (`_as_built`), one whose rows a
         # migration takes where the layout places the model's count of them.
         return resolved.projected(lambda tree: self._as_built(self.objective.model_tree(tree), placed))
@@ -566,6 +576,7 @@ class SavedRun:
         the record names unread (`UNREAD`) are neither placed nor read. The other arguments are
         `Checkpoints.variables`'."""
         from dew.checkpoints import Checkpoints
+        from dew.distributed.placement import MeshSpec as DefaultMesh, device_mesh
 
         objective = self.objective
         with Checkpoints(self.directory) as checkpoints:
@@ -574,36 +585,29 @@ class SavedRun:
                 param_dtype=param_dtype, parameter_roots=parameter_roots, unread=self.unread, on_host=on_host)
             # Read in the step's geometry, each leaf whose rows a migration takes then placed where the layout
             # places the model's count of them (`_placed_rows`).
-            placed = (None if on_host or not self._migration.rows else self._placed_rows(
-                checkpoints, checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)))
+            placed = None if on_host else self._placed_rows(
+                checkpoints, device_mesh(DefaultMesh() if mesh is None else mesh), layout)
         return self._as_built(objective.model_tree(variables), placed)
 
-    def _placed_rows(self, checkpoints: Checkpoints, resolved: HostPlacement) -> Variables | None:
+    def _placed_rows(self, checkpoints: Checkpoints, mesh: Mesh | None, layout: Layout | None
+                     ) -> Variables | None:
         """Where each leaf the step holds more rows of than the model (`_migration`) lands once its rows are
-        taken: derived by `resolved`'s layout on the rows the model holds, at the leaf's own path in the step
+        taken: derived by `layout` over `mesh` on the model's shape of it, at the leaf's own path in the step
         under the axes the step's modules boxed, apart from where the step's count of them was placed (row
-        17320); None where the step holds none such, or `resolved` resolves over the tree it is handed."""
+        17320), each read off the step with the migration (`_legacy`); None where the step holds none such or
+        the read places nothing (no mesh)."""
         from flax.traverse_util import unflatten_dict
 
-        from dew.checkpoints._packed import _names
-        from dew.distributed.placement import Layout
+        from dew.distributed.placement import Layout as DefaultLayout
         from dew.nn import sharding
 
-        rows, mesh = self._migration.rows, resolved.mesh
-        if not rows or mesh is None or resolved.shardings is None:
+        compacted = self._legacy.compacted
+        if not compacted or mesh is None:
             return None
-        layout = Layout() if resolved.layout is None else resolved.layout
-        stored = checkpoints.stored(self.step)["variables"]
-        # Each model leaf beside its path in the step, both as the model holds them.
-        shapes = jax.tree_util.tree_flatten_with_path(self._as_built(self.objective.model_tree(stored)))[0]
-        where = jax.tree.leaves(self._as_built(self.objective.model_tree(
-            jax.tree_util.tree_map_with_path(lambda path, _: _StepPath(path), stored))))
-        placed = {}
+        chosen = DefaultLayout() if layout is None else layout
         with sharding.boxed(checkpoints.boxed_axes(self.step)):
-            for (path, shape), at in zip(shapes, where, strict=True):
-                if (names := _names(path)) in rows:
-                    placed[names] = NamedSharding(mesh, layout.leaf_spec(mesh, at.path, shape))
-        return unflatten_dict(placed)
+            return unflatten_dict({names: NamedSharding(mesh, chosen.leaf_spec(mesh, at, shape))
+                                   for names, (at, shape) in compacted.items()})
 
     def _as_built(self, tree: Variables, placed: Variables | None = None) -> Variables:
         """`tree`, the model's part of the step as the step holds it (its variables, their shapes or their
@@ -615,21 +619,38 @@ class SavedRun:
 
         return migrated(tree, self._migration, placed)
 
-    @functools.cached_property
+    @property
     def _migration(self) -> Migration:
         """How the step holds the leaves of the model its record names that an earlier Dew wrote otherwise
-        (`checkpoints._legacy.migration`), read off the step's metadata once, the model drawn as shapes
+        (`checkpoints._legacy.migration`, `_legacy`)."""
+        return self._legacy.migration
+
+    @functools.cached_property
+    def _legacy(self) -> _Legacy:
+        """How the step holds the model's leaves an earlier Dew wrote otherwise
+        (`checkpoints._legacy.migration`) and, for each leaf it holds more rows of, its path in the step and
+        the model's shape of it: read off the step's metadata once, the model drawn as shapes
         (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
         from dew.checkpoints import Checkpoints
-        from dew.checkpoints._legacy import Migration, holds_legacy, migration
+        from dew.checkpoints._legacy import Migration, holds_legacy, migrated, migration
+        from dew.checkpoints._packed import _names
         from dew.interop.drawn import initialized
 
         with Checkpoints(self.directory) as checkpoints:
-            held = self.objective.model_tree(checkpoints.stored(self.step)["variables"])
+            stored = checkpoints.stored(self.step)["variables"]
+        held = self.objective.model_tree(stored)
         if not holds_legacy(held):
-            return Migration({}, {}, {})
+            return _Legacy(Migration({}, {}, {}), {})
         model = saved_model(self.record, None).build()
-        return migration(jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0)), held)
+        shapes = jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0))
+        found = migration(shapes, held)
+        # Each model leaf's path in the step, carried through the model's projection of it and the migration.
+        where = migrated(self.objective.model_tree(
+            jax.tree_util.tree_map_with_path(lambda path, _: _StepPath(path), stored)), found)
+        at = {_names(path): step.path for path, step in jax.tree_util.tree_flatten_with_path(where)[0]}
+        return _Legacy(found, {names: (at[names], leaf) for path, leaf
+                               in jax.tree_util.tree_flatten_with_path(shapes)[0]
+                               if (names := _names(path)) in found.rows})
 
     @property
     def unread(self) -> tuple[tuple[str, ...], ...]:

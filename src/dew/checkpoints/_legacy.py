@@ -37,10 +37,17 @@ class Migration(NamedTuple):
     rows, a knot no count reaches), which a read of the step's every leaf leaves out."""
 
 
+WEIGHTS: Path = ("variables", "params")
+"""Where a restore's template holds the run's parameters, whose modules every mirror of them follows
+(`_mirrored`)."""
+
+
 def migration(template, stored) -> Migration:
     """How the step holding `stored` (Orbax's metadata of it, or a tree as it reads) holds `template`'s leaves
     (a read's tree): each module's tables an earlier Dew named otherwise (`pass_rules.legacy_tables`), else
-    its clock's tables of a row a knot (`cross_pass.legacy_clock_rows`)."""
+    its clock's tables of a row a knot (`cross_pass.legacy_clock_rows`), derived on the parameters' module a
+    tree mirrors (`_mirrored`) and taken for the leaves the mirror holds: a module's queries count its rows,
+    which an average of some of its leaves alone, or an optimizer's moments of them, need not hold."""
     from dew.nn.cross_pass import legacy_clock_rows
     from dew.nn.pass_rules import legacy_tables
 
@@ -50,13 +57,21 @@ def migration(template, stored) -> Migration:
             held[tuple(map(str, names[:-1]))][str(names[-1])] = tuple(getattr(leaf, "shape", ()))
         return held
 
-    held = leaves(stored)
+    held, own = leaves(stored), leaves(template)
+    sources = _mirrored(own)
     renames, rows, dropped = {}, {}, {}
-    for path, names in leaves(template).items():
+    for path, names in own.items():
         written = held.get(path, {})
         # A memory's tables an earlier Dew named otherwise, and its clock's of a knot no count reaches: one
         # step may hold both (a message loop's memory before row 17119 of every knot of its clock).
-        clocked, kept, unread = legacy_clock_rows(names, written)
+        source = sources.get(path, path)
+        clocked, kept, unread = legacy_clock_rows(own[source], held.get(source, {}))
+        if source != path:
+            # The parameters' rows, renames and leaves left out, of the leaves this mirror holds alike.
+            clocked = {name: held_as for name, held_as in clocked.items() if name in names}
+            kept = {name: taken for name, taken in kept.items() if names.get(name, ())[:1] == (len(taken),)
+                    and written.get(name, ())[:1] == held[source].get(name, ())[:1]}
+            unread = frozenset(name for name in unread if name in written)
         renamed = {**legacy_tables(names, written), **clocked}
         if renamed:
             renames[path] = renamed
@@ -69,19 +84,61 @@ def migration(template, stored) -> Migration:
     return Migration(renames, rows, dropped)
 
 
-def asked(tree, held: Migration):
+def _mirrored(own: Mapping[Path, object]) -> dict[Path, Path]:
+    """Each module path of a restore's template (`own`, by path) beside the parameters' module it mirrors:
+    the one under the run's weights (`WEIGHTS`) whose path below them ends its own (an optimizer's moments',
+    an average's), the longest where several do; none in a template holding no weights (a stored
+    collection's)."""
+    weights: dict[str, list[Path]] = collections.defaultdict(list)
+    for path in own:
+        if path[:len(WEIGHTS)] == WEIGHTS and len(path) > len(WEIGHTS):
+            weights[path[-1]].append(path)
+    sources = {}
+    for path in own:
+        ending = [each for each in weights.get(path[-1] if path else "", ())
+                  if len(each) - len(WEIGHTS) <= len(path)
+                  and path[len(path) - len(each) + len(WEIGHTS):] == each[len(WEIGHTS):]]
+        if ending:
+            sources[path] = max(ending, key=len)
+    return sources
+
+
+def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
     """`tree` (a read's template) as the step holds it (`migration`): each leaf stacked over more rows there
-    asked in the step's shape, placed as the template places it but whole along its rows (`row_free`),
-    which a template's placement of fewer rows need not divide, and each mapping keyed by the step's
-    names."""
+    asked in the step's shape, placed as the template places it over the axes `recorded` (Orbax's metadata
+    of a local step's leaves, by path: the placement its read is held to, `_check_placement`) states the
+    step's leaf was written over, else whole along its rows (`row_free`), which a template's placement of
+    fewer rows need not divide; and each mapping keyed by the step's names."""
     def widened(path, leaf):
-        found = held.rows.get(_names(path))
+        names = _names(path)
+        found = held.rows.get(names)
         if found is None:
             return leaf
-        return jax.ShapeDtypeStruct((found[1], *leaf.shape[1:]), leaf.dtype,
-                                    sharding=row_free(getattr(leaf, "sharding", None)))
+        *parent, name = names
+        written = (*parent, held.renames.get(tuple(parent), {}).get(name, name))
+        placed = getattr(leaf, "sharding", None)
+        return jax.ShapeDtypeStruct((found[1], *leaf.shape[1:]), leaf.dtype, sharding=_written_placement(
+            placed, None if recorded is None else recorded.get(written), leaf.ndim))
 
     return _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
+
+
+def _written_placement(placement, written, rank: int):
+    """`placement` (a template's leaf's) over the axes a step records it wrote its leaf over (`written`,
+    Orbax's metadata of it, an average's byte planes' leading axis left out), else whole along its rows
+    (`row_free`)."""
+    sharding = getattr(written, "sharding", None)
+    if not (isinstance(placement, jax.sharding.NamedSharding)
+            and isinstance(sharding, ocp.metadata.NamedShardingMetadata)):
+        return row_free(placement)
+    spec = tuple(sharding.to_jax_sharding().spec)[len(written.shape) - rank:]
+    named = {axis for entry in spec if entry is not None for axis in (entry if isinstance(entry, tuple)
+                                                                      else (entry,))}
+    if not named <= set(placement.mesh.axis_names):
+        # Written over another mesh, which the step's placement check refuses, naming it.
+        return row_free(placement)
+    return jax.sharding.NamedSharding(placement.mesh, jax.sharding.PartitionSpec(*spec),
+                                      memory_kind=placement.memory_kind)
 
 
 def migrated(tree, held: Migration, placed=None):
@@ -123,9 +180,17 @@ def row_free(placement):
                                       memory_kind=placement.memory_kind)
 
 
-def asked_fields(fields: dict, held: Migration) -> dict:
-    """`fields` (a restore's tree, by state field) as the step holds each (`asked`)."""
-    return {name: asked(tree, _below(held, name)) for name, tree in fields.items()}
+def asked_fields(fields: dict, held: Migration, recorded=None) -> dict:
+    """`fields` (a restore's tree, by state field) as the step holds each (`asked`), each leaf a local step
+    holds more rows of where it records writing it (`recorded`: Orbax's metadata of the step's fields)."""
+    written = None if recorded is None else {tuple(map(str, names)): leaf
+                                             for names, leaf in ocp.tree.to_flat_dict(recorded).items()}
+
+    def below(name):
+        return None if written is None else {path[1:]: leaf for path, leaf in written.items()
+                                             if path[0] == name}
+
+    return {name: asked(tree, _below(held, name), below(name)) for name, tree in fields.items()}
 
 
 def migrated_fields(fields: dict, held: Migration, placed: dict | None = None) -> dict:
