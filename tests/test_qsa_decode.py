@@ -15,8 +15,8 @@ from model_support import allocated_cache, attending, initialized
 from serving_support import Served, assert_served_as_exact
 from test_causal_transformer import decoded_against_full, tiny as decoder
 
-from dew.batch import Forks, coordinates
 from dew.inference import TextGeneration
+from dew.layout import Forks, coordinates
 from dew.nn import programs
 from dew.nn.qsa import QSA, QSAIndexer, cached_windows, call_starts, decode_slots, qsa_selection
 from dew.registry import mixers
@@ -170,16 +170,17 @@ SCANS = {"cumsum", "cummax", "cummin", "cumprod", "cumlogsumexp", "sort", "top_k
 reductions."""
 
 
-def _tripled(next_fun, args, kwargs, context):
-    """An interceptor (`nn.intercept_methods`) tripling what the indexer's key norm returns."""
+def _negated(next_fun, args, kwargs, context):
+    """An interceptor (`nn.intercept_methods`) negating what the indexer's key norm returns, which reranks
+    the windows (a scale would rank them alike)."""
     out = next_fun(*args, **kwargs)
-    return out * 3 if context.module.name == "k_layernorm" and context.method_name == "__call__" else out
+    return -out if context.module.name == "k_layernorm" and context.method_name == "__call__" else out
 
 
 @pytest.mark.parametrize("caller", ["observed", "intercepted"])
 def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_cache_as_a_plain_step(caller):
     """A QSA decoder's cached steps whose caller captures its indexer's norm (`capture_intermediates`) or
-    replaces what it returns (`nn.intercept_methods`, tripled): an observed step normalizes the cache's
+    replaces what it returns (`nn.intercept_methods`, negated): an observed step normalizes the cache's
     windows once, their means as the cache keeps them (`[2, 16, 16]`), and no window its key closes
     (`[2, 1, 16]`); a replaced one ranks them by the replaced norm alone. Either way the cache keeps the
     windows' means, which no norm reads, so a step after them, no longer observed or replaced, computes what
@@ -195,7 +196,7 @@ def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_ca
         for begin, end in ((0, 9), (9, 10), (10, 11), (11, 12)):
             observed = watched and begin > 0 and caller == "observed"
             replaced = watched and begin > 0 and caller == "intercepted"
-            with nn.intercept_methods(_tripled) if replaced else contextlib.nullcontext():
+            with nn.intercept_methods(_negated) if replaced else contextlib.nullcontext():
                 out, held = model.apply({**params, "cache": cache}, tokens[:, begin:end], decode=True,
                                         mutable=["cache", "intermediates"] if observed else ["cache"],
                                         capture_intermediates=observed and (
@@ -242,8 +243,8 @@ def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close()
     def run(observed: bool):
         cache = allocated_cache(model, params, 1)
         _, held = model.apply({**params, "cache": cache}, tokens[:, :2], decode=True, mutable=["cache"])
-        _, held = model.apply({**params, "cache": held["cache"]}, tokens[:, 2:7], decode=True, coordinates=laid,
-                              mutable=["cache", "intermediates"] if observed else ["cache"],
+        _, held = model.apply({**params, "cache": held["cache"]}, tokens[:, 2:7], decode=True,
+                              coordinates=laid, mutable=["cache", "intermediates"] if observed else ["cache"],
                               capture_intermediates=observed and (
                                   lambda module, _: module.name == "k_layernorm"))
         step, _ = model.apply({**params, "cache": held["cache"]}, tokens[:, 7:8], decode=True,

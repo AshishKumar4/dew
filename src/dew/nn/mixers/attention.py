@@ -100,15 +100,7 @@ from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
-from dew.nn.qsa import (
-    QSA,
-    QSAIndexer,
-    cached_windows,
-    call_starts,
-    decode_slots,
-    qsa_bits,
-    qsa_selection,
-)
+from dew.nn.qsa import QSA, QSAIndexer, cached_windows, call_starts, decode_slots, qsa_bits, qsa_selection
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
 from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
