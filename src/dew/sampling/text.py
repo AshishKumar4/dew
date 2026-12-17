@@ -1115,11 +1115,14 @@ def _counted_check(model: nn.Module, checked: tuple, inputs: ModelInputs, loop_p
     return prepared, (*controls, loop_passes is not None), (components, counts)
 
 
-def _given_passes(model: nn.Module, loop_passes, prompts: int) -> np.ndarray:
+def _given_passes(model: nn.Module, loop_passes, prompts: int) -> np.ndarray | None:
     """`generate`'s `loop_passes` as each of `prompts`' count of `model`'s loop's passes: one for every prompt
     or one each, whole numbers from one to the loop's passes; else refused, as for a model that loops none of
     its layers (row 17291's review: a count of none ran the first pass, one past the loop's ran its passes,
-    and a fraction was cut to a whole one)."""
+    and a fraction was cut to a whole one). Of a loop no count given per call runs (`looping.count_refusal`),
+    a fewer count is refused here, where every process of a pool refuses together, and its every pass is
+    none: the loop's own program, as every process runs it (row 17291's review: its every pass was refused
+    as a count)."""
     loop = model.loop if isinstance(model, Looped) else None
     if loop is None:
         raise ValueError(f"loop_passes={loop_passes!r} runs no count of passes: the model loops none of its "
@@ -1131,7 +1134,16 @@ def _given_passes(model: nn.Module, loop_passes, prompts: int) -> np.ndarray:
     if not np.issubdtype(given.dtype, np.integer) or not np.all((given >= 1) & (given <= loop.steps)):
         raise ValueError(f"loop_passes gives whole counts from 1 to the loop's {loop.steps} passes, got "
                          f"{loop_passes!r}")
-    return np.broadcast_to(given.astype(np.int32), (prompts,))
+    from dew.nn.backbones.looping import count_refusal
+
+    counts = np.broadcast_to(given.astype(np.int32), (prompts,))
+    refusal = count_refusal(loop)
+    if refusal is None:
+        return counts
+    if np.any(counts < loop.steps):
+        raise ValueError(f"loop_passes={loop_passes!r} runs fewer of the loop's {loop.steps} passes than it "
+                         f"has: {refusal}")
+    return None
 
 
 def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tokens: int, trips: int,

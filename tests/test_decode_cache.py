@@ -268,9 +268,10 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
     loop's whole counts from one to its passes (none, one past them, a fraction, a JAX float, a prompt's own
     among them) is refused as it is asked, and a server's request so; a server's request for every pass runs
     the loop as one that asks none does, over one cache its passes share in a pool of pages too, whose
-    fewer passes are refused at the request (row 17291's review: a count of none ran the first pass, one past
-    the loop's ran every pass, a fraction was cut to a whole one, and a request for every pass over a paged
-    shared cache was refused)."""
+    fewer passes are refused at the request; an Euler loop's every pass, which no count given per call runs,
+    generates as none asked, its fewer refused (row 17291's review: a count of none ran the first pass, one
+    past the loop's ran every pass, a fraction was cut to a whole one, and a request for every pass over a
+    paged shared cache, or of an Euler loop, was refused)."""
     from dew.inference import TextGeneration
     from dew.inference.serving import PagedKV, Server
     from dew.sampling import Sampling, generate
@@ -297,6 +298,17 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
         if shared:
             with pytest.raises(ValueError):
                 server.submit(np.asarray(prompts[0]), 4, key=0, loop_passes=2)
+    # An Euler loop, which no count given per call runs: every pass asked is the loop's own, fewer refused.
+    damped = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                               loop=Loop(3, layers=(0, 2), step_norm=False, euler=True))
+    params = jax.jit(damped.init)(jax.random.key(0), prompts)
+    drawn = [np.asarray(generate(damped, params, prompts, 3, key=jax.random.key(0), sampling=greedy,
+                                 loop_passes=asked).tokens) for asked in (None, 3, [3, 3])]
+    for tokens in drawn[1:]:
+        np.testing.assert_array_equal(tokens, drawn[0])
+    for asked in (2, [3, 1]):
+        with pytest.raises(ValueError):
+            generate(damped, params, prompts, 3, key=jax.random.key(0), sampling=greedy, loop_passes=asked)
 
 
 @pytest.mark.parametrize("cache", ["dense", "paged"])
