@@ -1524,6 +1524,10 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     rows = 64
     role_rows = 64
     accumulator_rows = 64
+    # One product a tile, at most tcgen05's widest one CTA issues (`PRODUCT_COLUMNS`): Mosaic lowers none
+    # wider but 512 (a B200's 64 x 384 tile did not lower), whose tile read out whole into its warpgroup's
+    # registers (`read`) is 256 fp32 registers a thread, past 255.
+    widest_product = PRODUCT_COLUMNS
     turns: int = 1
     # Each half-lane accumulator's own tensor-memory address and its read's phase, as one CTA's 64-row
     # chunks hold theirs (`Tcgen05ChunksIssuer.product_control`): a B200's 64-token MoE gate and up at
