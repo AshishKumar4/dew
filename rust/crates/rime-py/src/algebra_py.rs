@@ -2489,7 +2489,6 @@ mod win_store_io {
 
     const FILE_ADD_FILE: u32 = 0x0000_0002;
     const FILE_TRAVERSE: u32 = 0x0000_0020;
-    const FILE_DELETE_CHILD: u32 = 0x0000_0040;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const DELETE: u32 = 0x0001_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -2626,7 +2625,7 @@ mod win_store_io {
         for_write: bool,
     ) -> Result<std::fs::File, StoreError> {
         let access = if for_write {
-            FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_DELETE_CHILD
+            FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_FILE
         } else {
             FILE_TRAVERSE | FILE_READ_ATTRIBUTES
         };
