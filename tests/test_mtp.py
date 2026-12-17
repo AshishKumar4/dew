@@ -67,3 +67,45 @@ def test_the_term_is_off_by_default():
     assert all(not jnp.any(leaf) for leaf in jax.tree.leaves(grads["params"]["mtp_0"]))
 
 
+def test_a_gated_depth_recorded_before_its_own_norm_reads_back_as_its_trunk_normed_it():
+    """A decoder record an earlier Dew wrote of a prediction depth over a gated head's streams
+    (`HyperConnections.head`, Qwen4-Exp's) under a trunk of no final norm, stating no `mtp_final_norm`, given
+    or defaulted: read back as a resume and a served run read it (`tasks.earlier_model`), its depth holds no
+    final norm, as it was built, so a resume stating the depth's norm off changes nothing of its model
+    (`config._model_changes`) and the model's tree is the one its checkpoint holds; a record stating the
+    depth's norm keeps it, and a decoder of plain depths reads as its default normed them (row 17555: such a
+    run resumed changed and served asking a norm its depth never held)."""
+    import functools
+    import json
+
+    from dew.config import _model_changes
+    from dew.inference.tasks import earlier_model
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.registry import ModelConfig, from_record, to_record
+
+    gated = HyperConnections(hc_mult=2, hc_lowrank=8, head="gated")
+
+    def recorded(**fields):
+        model = functools.partial(CausalTransformer, vocab_size=VOCAB, **TINY_DECODER, final_norm=False,
+                                  num_nextn_predict_layers=1, **fields)
+        return json.loads(json.dumps(to_record(ModelConfig(model), ModelConfig)))
+
+    def earlier(record):
+        # The record as a Dew before the depth's own norm wrote it: none, given or defaulted.
+        return {**record, **{part: {name: value for name, value in record[part].items()
+                                    if name != "mtp_final_norm"} for part in ("fields", "defaults")}}
+
+    def read(record):
+        return from_record(ModelConfig, earlier_model({"model": record})["model"])
+
+    now = recorded(hyper_connections=gated, mtp_hyper_connections=gated, mtp_final_norm=False)
+    saved = read(earlier(now))
+    assert saved.build().mtp_final_norm is False
+    assert _model_changes(saved, to_record(saved, ModelConfig), now) == []
+    tokens = jnp.zeros((1, SEQ), jnp.int32)
+    trees = [jax.tree.structure(jax.eval_shape(model.build().init, jax.random.key(0), tokens))
+             for model in (saved, from_record(ModelConfig, now))]
+    assert trees[0] == trees[1]
+    stated = recorded(hyper_connections=gated, mtp_hyper_connections=gated, mtp_final_norm=True)
+    assert read(stated).build().mtp_final_norm is True
+    assert read(earlier(recorded())).build().mtp_final_norm is True

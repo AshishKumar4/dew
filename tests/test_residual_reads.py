@@ -33,6 +33,7 @@ from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.cross_pass import CrossPass
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
+    CrossPassMemory,
     MemoryBank,
     PassReads,
     ResidualReads,
@@ -659,6 +660,137 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
     written = memory.apply(variables, lanes, lanes[0], weights, method=CrossPassMemory.update)
     np.testing.assert_array_equal(written, lanes)
+
+
+TIMED_WALKS = {"two passes": (2, None), "four passes": (4, None), "eight passes": (8, None),
+               "eight passes cut at four": (8, 4)}
+"""Exp walks of residual reads by time (`Loop.sampler`), each its passes and its truncated backpropagation's
+passes (`Loop.backprop_steps`)."""
+
+
+@pytest.mark.parametrize("timing", ["reader", "writer"])
+@pytest.mark.parametrize("walked", list(TIMED_WALKS))
+def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
+    """A loop memory's lanes (`ResidualReads.memory_timing`) as an exp walk of reads by time leaves them after
+    each evaluation (its sown estimates) are the memory's own recursion over its update (`CrossPassMemory`),
+    its tables and reads drawn away from their starts: under the reader's timing, from zero lanes, each
+    evaluation's moved toward the total the evaluation before wrote at its own row before it reads them;
+    under the writer's, from the first pass's total, each evaluation's moved toward its own total at its own
+    row once written, as a memory trained before the reader's timing moved them (row 17554: such a memory
+    read the reader's lanes, half its own at two passes). A one-lane memory at its drawn rate of a half,
+    each total 2: the writer's reads 2 at every pass, the reader's 1 at two passes and 1.984375 at eight."""
+    steps, cut = TIMED_WALKS[walked]
+    reads = ResidualReads(1, TimeReads(3), memory_lanes=2, memory_timing=timing)
+    loop = Loop(steps, step_norm=False, sampler="exp", backprop_steps=cut, rule=reads)
+    looped = decoder(loop)
+    tokens = ids()
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
+    _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
+    first, estimates = (state[REFINEMENT][name][0] for name in ("first", "estimates"))
+    memory = CrossPassMemory(reads.read_at.rows, reads.memory_rows, reads.memory_lanes, looped.emb_features,
+                             looped.norm_eps, mixed=reads.memory_mixed)
+
+    def moved(lanes, total, tau, tables=variables["params"]["loop_memory"], memory=memory):
+        weights = reads.memory_weights(reads.row_weights(tau=jnp.float32(tau)))
+        return memory.apply({"params": tables}, lanes, total, weights, method=CrossPassMemory.update)
+
+    written, dtype = timing == "writer", first.lanes.dtype
+
+    def walk(pending, totals, taus, *, count: int, moved=moved):
+        # The lanes the first pass leaves and those each evaluation after it leaves, from its `pending`
+        # total, by the timing's recursion.
+        lanes = jnp.broadcast_to(pending.astype(dtype) if written else jnp.zeros(pending.shape, dtype),
+                                 (count, *pending.shape[1:]))
+        left, pending = [lanes], pending[0]
+        for total, tau in zip(totals, taus, strict=True):
+            lanes = moved(lanes, total if written else pending, tau)
+            left.append(lanes)
+            pending = total
+        return jnp.stack(left)
+
+    taus = [row.tau for row in evaluation_plan(loop.sampler, loop.steps, loop.horizon)]
+    totals = [estimates.pending[index][0] for index in range(len(taus))]
+    lanes = walk(first.pending, totals, taus, count=reads.memory_lanes)
+    np.testing.assert_array_equal(np.asarray(first.lanes), np.asarray(lanes[0]))
+    np.testing.assert_array_equal(np.asarray(estimates.lanes), np.asarray(lanes[1:]))
+    # One lane at its drawn rate, a half, its totals each 2.
+    single = CrossPassMemory(1, 1, 1, 4)
+    tables = single.init(jax.random.key(0), jnp.zeros((1, 4)), jnp.ones((1,)), method=CrossPassMemory.read)
+
+    def halved(lanes, total, tau, tables=tables):
+        return single.apply(tables, lanes, total, jnp.ones((1,)), method=CrossPassMemory.update)
+
+    two = jnp.full((1, 4), 2.0)
+    for passes, read in ((2, 1.0), (8, 1.984375)):
+        lanes = walk(two, [two[0]] * (passes - 1), [0.0] * (passes - 1), count=1, moved=halved)
+        np.testing.assert_array_equal(np.asarray(lanes[-1]), np.full((1, 4), 2.0 if written else read))
+
+
+@pytest.mark.parametrize("timing", ["reader", "writer"])
+@pytest.mark.parametrize("steps", [2, 4, 8])
+def test_a_memorys_update_tables_train_at_the_rows_its_timing_reads(steps, timing):
+    """A loop memory of reads by pass, every pass's row its own (`PassReads`), its tables and reads drawn
+    away from their starts: under the reader's timing every table it holds takes a gradient (row 17116);
+    under the writer's (`ResidualReads.memory_timing`), the last later pass's update moves lanes no pass
+    reads, so its row's rate and mixing tables take none, nor, at two passes, the queries of an update no
+    pass reads, and every other table one (row 17554: the tables a writer's checkpoint trained)."""
+    reads = ResidualReads(1, PassReads(steps), memory_lanes=2, memory_timing=timing)
+    looped = decoder(Loop(steps, step_norm=False, rule=reads))
+    tokens = ids()
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
+
+    def loss(params):
+        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
+
+    grads = jax.grad(loss)(variables["params"])["loop_memory"]
+    still = {name for name, leaf in grads.items() if not np.any(np.asarray(leaf))}
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in grads.values())
+    last = steps - 2
+    unread = ({f"update_rate_{last}", *(f"update_mix_{last}_{lane}" for lane in range(2))}
+              if timing == "writer" else set())
+    if timing == "writer" and steps == 2:
+        unread |= {name for name in grads if name.startswith(("q_beta_", "q_mix_"))}
+    assert still == unread, (still, unread)
+
+
+def test_a_memorys_timing_is_recorded_and_stated_where_a_saved_rule_states_none():
+    """A residual read's memory timing (`ResidualReads.memory_timing`) refused where it moves no lanes, or
+    names no timing; recorded beside its rule and read back. A saved record's rules of memory lanes stating
+    no timing, by their class record or their fields alone at any depth, are found
+    (`tasks.record_needs_memory_timing`) and stated (`tasks.with_record_memory_timing`), a rule stating its
+    own, one of no lanes and a messaged loop's `CrossPass` left as they are (row 17554: a writer's
+    checkpoint's record states none, which reads as the reader's)."""
+    from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+    for refused in ({"memory_timing": "writer"}, {"memory_lanes": 2, "memory_timing": "later"}):
+        with pytest.raises(ValueError):
+            ResidualReads(1, PassReads(3), **refused)
+    loop = Loop(3, step_norm=False,
+                rule=ResidualReads(1, PassReads(3), memory_lanes=2, memory_timing="writer"))
+    record = to_record(loop, Loop)
+    assert from_record(Loop, record) == loop
+
+    def untimed(loop):
+        held = to_record(loop, Loop)
+        rule = held["rule"]["fields"]
+        return {**held, "rule": {**held["rule"], "fields": {key: value for key, value in rule.items()
+                                                            if key != "memory_timing"}}}
+
+    saved = untimed(loop)
+    assert from_record(Loop, saved).rule.memory_timing == "reader"
+    bare = saved["rule"]["fields"]
+    nested = {"model": {"fields": {"loop": saved, "rules": [bare]}}}
+    assert record_needs_memory_timing(nested)
+    stated = with_record_memory_timing(nested, "writer")
+    assert not record_needs_memory_timing(stated)
+    assert from_record(Loop, stated["model"]["fields"]["loop"]) == loop
+    assert stated["model"]["fields"]["rules"][0] == {**bare, "memory_timing": "writer"}
+    kept = [to_record(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)), Loop),
+            untimed(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3)))),
+            to_record(Loop(3, step_norm=False, messages=CrossPass(block_size=1, memory_lanes=2)), Loop)]
+    for held in kept:
+        assert not record_needs_memory_timing(held)
+        assert with_record_memory_timing(held, "writer") == held
 
 
 WALK_SEEDS = 8
