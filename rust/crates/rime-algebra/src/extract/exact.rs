@@ -449,7 +449,6 @@ impl FlatGraphCosts {
     fn price_vals_into(
         &self,
         chosen_nodes: &[usize],
-        max_nodes: usize,
         scratch: &mut FlatPriceScratch,
         out_vals: &mut [f64],
     ) {
@@ -471,7 +470,7 @@ impl FlatGraphCosts {
             }
         }
         let mut ci = 0usize;
-        while ci < max_nodes && ci < chosen_nodes.len() {
+        while ci < chosen_nodes.len() {
             let nid = chosen_nodes[ci];
             let s_base = nid * self.total_summed;
             let mut si = 0usize;
@@ -1110,7 +1109,6 @@ pub fn extract_exact_dag(
     for (i, slot) in seed_vals.iter_mut().enumerate() {
         *slot = greedy.total_cost.levels.get(i).map_or(0.0, Level::valued);
     }
-    let max_nodes = graph.num_classes;
     let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
         graph,
         flat.can_prune,
@@ -1119,7 +1117,7 @@ pub fn extract_exact_dag(
         seed_choices,
         seed_vals,
         |a, b| flat.cmp_nodes(a, b),
-        |_chosen, nodes, len, out| flat.price_vals_into(&nodes[..len], max_nodes, &mut scratch, out),
+        |_chosen, nodes, len, out| flat.price_vals_into(&nodes[..len], &mut scratch, out),
     ) else {
         let milp = build_milp_base(graph, root);
         return Some(ExactExtraction::NeedsExternalMilp {
@@ -1268,7 +1266,7 @@ mod tests {
         let mut vals = [0.0f64; 2];
         for subset in [&[n0][..], &[n0, n1][..], &[n0, n1, n2][..], &[n2, n0, n1][..]] {
             let expected = g.price_chosen(subset);
-            flat.price_vals_into(subset, g.nodes.len(), &mut scratch, &mut vals);
+            flat.price_vals_into(subset, &mut scratch, &mut vals);
             assert_eq!(vals[0], expected.levels[0].valued());
             assert_eq!(vals[1], expected.levels[1].valued());
         }
@@ -1299,7 +1297,7 @@ mod tests {
                 for b in 0..6usize {
                     for c in 0..6usize {
                         let seq = [a, b, c, (a + b + c) % 6];
-                        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+                        flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
                         let mut ref0 = 0.0f64;
                         let mut ref1 = 0.0f64;
                         for &nid in &seq[..k] {
@@ -1337,7 +1335,7 @@ mod tests {
                 let expected = 1.0 + ulps as f64 * eps52;
                 for seq in perms {
                     let mut out = [0.0f64; 1];
-                    flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
+                    flat.price_vals_into(&seq, &mut scratch, &mut out);
                     assert_eq!(out[0].to_bits(), expected.to_bits(), "a={a} b={b} seq={seq:?}");
                 }
             }
@@ -1538,7 +1536,7 @@ mod kani_proofs {
         kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
         let seq = [n0, n1, n2, n3];
         let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+        flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
 
         let acc = &scratch.summed_acc[0];
         assert!(acc.kani_recorded(0) == k as u64);
