@@ -1002,6 +1002,24 @@ class RolloutScheduler:
             for group in entry.groups:
                 group.live.clear()
 
+    def _counted(self, entries: Sequence[_Entry], step: int) -> None:
+        """`entries`, the stream's next batches in order from the one training at `step`, each at the run's
+        count of a looped model's passes at the step it trains at (`draws_passes`), where the run draws one
+        (row 17616: a batch opened ahead as a further draw moved it drew at every pass)."""
+        if self._draw is not None:
+            for offset, entry in enumerate(entries):
+                self._drawn_at(entry, self._draw(step + offset))
+
+    def _drawn_at(self, entry: _Entry, passes: int | None) -> None:
+        """`entry` drawn at `passes` (`_Entry.passes`): one an earlier call opened at another count (a batch
+        opened ahead of a step a further draw has since moved) has its groups cancelled, drawn again at
+        this count where it is opened."""
+        if entry.passes == passes:
+            return
+        self.acquisition.cancel([sample for group in entry.groups for sample in group.live])
+        entry.groups.clear()
+        entry.passes = passes
+
     def _admitted_groups(self, home: _Entry, tally: _Tally, drawn: int) -> list[_Group]:
         """The call's admitted groups, its first `_target` complete ones, none for a batch of no real row
         (a pool's share whose stream ran out); refused where none completed."""
@@ -1054,11 +1072,8 @@ class RolloutScheduler:
                             objective)
         self.acquisition.begin(snapshot, partition)
         entries = _within(mesh, "rollout preparation", lambda: self.acquisition.entries(batch, self.tasks_of))
-        if self._draw is not None:
-            # The call's batch and each opened ahead of it (`Asynchronous.entries`) at the step it trains at.
-            for offset, entry in enumerate(entries):
-                if entry.passes is None:
-                    entry.passes = self._draw(snapshot.step + offset)
+        # The call's batch and each opened ahead of it (`Asynchronous.entries`) at the step it trains at.
+        self._counted(entries, snapshot.step)
         acquiring = self.acquisition.acquires(partition)
         rollouts, latencies, groups, tally, waited, drawn = self._admitted(
             mesh, entries, snapshot, partition, acquiring, further)
@@ -1124,11 +1139,10 @@ class RolloutScheduler:
         def drawn_entries(batch: Batch) -> list[_Entry]:
             opened = self.acquisition.entries(batch, self.tasks_of)
             opened[0].packs = home
-            if opened[0].passes != home.passes:
-                # Its rows train at its home's count: a batch opened ahead at another is drawn again at it.
-                self.acquisition.cancel([sample for group in opened[0].groups for sample in group.live])
-                opened[0].groups.clear()
-                opened[0].passes = home.passes
+            # Its rows train at its home's count, and each batch opened ahead of it a step sooner than an
+            # earlier draw placed it, this one drawn into the call's step: each drawn so before any opens.
+            self._drawn_at(opened[0], home.passes)
+            self._counted(opened[1:], snapshot.step + 1)
             return opened
 
         opened: Sequence[_Entry] = entries
