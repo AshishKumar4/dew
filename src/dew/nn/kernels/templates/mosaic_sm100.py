@@ -770,7 +770,8 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         del pending
 
     def zeros(self, shape: tuple[int, ...]) -> jax.Array:
-        return plgpu.layout_cast(jnp.zeros(shape, jnp.float32), STORED)
+        # In its epilogue's layout (`STORED`; a 64-row tile's WGMMA one, `Tcgen05Rings64`).
+        return plgpu.layout_cast(jnp.zeros(shape, jnp.float32), self.layout)
 
     def added_into(self, acc, value, interpret: bool):
         raise NotImplementedError(f"{self._HOME}; nothing adds a register tile into one")
