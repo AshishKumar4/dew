@@ -852,7 +852,9 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
 
     opening = dataclasses.replace(step, active=asked(0))
     scores = [transform(opening, state.logits.astype(jnp.float32))]
-    candidates = [jnp.where(held, pending, select(keys[:, 0], scores[0], opening.active))]
+    # A row holding its pending token draws none at the opening: its logits are those before the token, which
+    # its history already holds (row 17289's review); it drafts on from it.
+    candidates = [jnp.where(held, pending, select(keys[:, 0], scores[0], opening.active & ~held))]
     offered = [jnp.ones(rows, bool)]
     # A pending token's history already holds it: the criteria that saw it last block see it again.
     states = [opening, opening.commit(candidates[0], active & ~held)]

@@ -260,7 +260,7 @@ def _modulo(limbs, prime):
     return remainder
 
 
-def _lookback(compressed, valid, positions, size: int, history=None, stop=None):
+def _lookback(compressed, valid, positions, size: int, history=None, stop=None, *, every: bool = False):
     """Each position's compressed id and its `size - 1` predecessors.
 
     `compressed` `[B, S]` int32 (_DEAD for a dead token), `valid` `[B, S]` the
@@ -268,7 +268,9 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None):
     `positions` `[B, S]` their sequence positions, `history` `[B, size - 1]`
     the ids before this call, nearest last, _DEAD where none, and `stop` the
     compressed id a predecessor stops the look-back at, or None. Returns
-    `([B, S, size] ids, [B, S, size] blocked, [B, size - 1] new history)`.
+    `([B, S, size] ids, [B, S, size] blocked, [B, size - 1] new history)`, or with
+    `every` the history after each token, `[S, B, size - 1]` (a staged call's,
+    `kv_cache.staged`).
     """
     batch = compressed.shape[0]
     if history is None:
@@ -285,6 +287,9 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None):
     if stop is not None:
         dead = dead | ((ids == stop) & (shifts > 0))
     blocked = jnp.cumsum(dead, axis=-1) > 0
+    if every:
+        tails = prefix_sum(valid, dtype=jnp.int32)[..., None] + jnp.arange(size - 1)
+        return ids, blocked, jnp.moveaxis(jnp.take_along_axis(packed[:, None, :], tails, axis=2), 1, 0)
     count = jnp.sum(valid, axis=1)
     tail = jnp.arange(size - 1) + count[:, None]
     history = jnp.take_along_axis(packed, tail, axis=1)
@@ -384,12 +389,9 @@ class EngramHashes(nn.Module):
             # Each token's rank in its document bounds its lookback, the packed documents' by their starts.
             real = valid if laid.segments is None else valid & (jnp.asarray(laid.segments) != 0)
             positions = real_places(valid) if laid.starts is None else document_ranks(real, laid.starts)
-        ids, blocked, history = _lookback(compressed, valid, jnp.asarray(positions), size, history, stop)
-        if held is not None and is_staged() and tokens.shape[1] > 1:
-            # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
-            places = jnp.asarray(positions)
-            history = jnp.stack([_lookback(compressed[:, :end], valid[:, :end], places[:, :end], size,
-                                           held.value, stop)[2] for end in range(1, tokens.shape[1] + 1)])
+        # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
+        ids, blocked, history = _lookback(compressed, valid, jnp.asarray(positions), size, history, stop,
+                                          every=held is not None and is_staged())
         if held is not None:
             kept(held, history, "history")
         return spec.hash_ids(ids, blocked, table[spec.pad_token_id])
@@ -566,7 +568,7 @@ class PLELayer(nn.Module):
             convolved, history = held_conv1d(normed, dilated.astype(normed.dtype), token_mask,
                                              None if held is None else held.value, segments=segments)
             if held is not None:
-                if is_staged() and normed.shape[1] > 1:
+                if is_staged():
                     # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
                     history = staged_histories(normed, span - 1, token_mask, held.value.astype(normed.dtype))
                 # The history kept in the cache's dtype, as it always was.

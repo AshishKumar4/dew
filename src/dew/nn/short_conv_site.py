@@ -98,7 +98,7 @@ class ShortConvSite(nn.Module):
                                                None if held is None else held.value)
             scale = math.sqrt(2 * self.kernel + 1)
         if held is not None:
-            if is_staged() and length > 1:
+            if is_staged():
                 # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
                 history = staged_histories(x, self.kernel - 1, tokens.valid, held.value.astype(x.dtype))
             kept(held, jnp.asarray(history, held.value.dtype), "conv_state")

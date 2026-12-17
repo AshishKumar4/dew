@@ -266,8 +266,10 @@ def staged() -> Iterator[None]:
     recurrent mixer's state, a convolution's window, a selection) after every token it feeds as well as
     after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed` keeps
     any prefix of the call: a speculative block's one verify of its candidates, which keeps those the
-    target accepts (row 17289). A cache that appends behind its cursor (`ROW_CURSORS`) is written as ever;
-    the commit sets the cursor back."""
+    target accepts (row 17289). A leaf written at its tokens' places behind the row's cursor, or keyed by
+    them, its writer declaring it so (`kept(..., positioned=True)`, a key pool's `put_variable`), and a
+    cursor (`ROW_CURSORS`), are written as ever: the commit sets the cursor back. A staged call's write of
+    any other leaf after its last token alone is refused (`kept`), so no rejected token's state is kept."""
     token = _STAGED.set(True)
     try:
         yield
@@ -287,9 +289,10 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     after every token (`steps`, its `STAGED` collection): each cursor (`ROW_CURSORS`) moved on by the kept
     tokens of those the call moved it by (a cursor the call left, a drafter's, as it was); each leaf
     `steps` holds its value after the row's last kept token, `before`'s where the row keeps none; every
-    other leaf `after`'s, a slot past the cursor read by no call (every read masks by the cursor) and written
-    again as the row refills it. A row `whole` names (`[rows]`, one whose call rebuilt its caches) keeps
-    `after`'s every leaf."""
+    other leaf `after`'s: the call wrote it at its tokens' places behind the cursor or keyed by them, or not
+    at all, as `kept` holds a staged call's writes to (a leaf it overwrites keeps a value after each token
+    in `steps`), so a slot past the cursor is read by no call and written again as the row refills it. A row
+    `whole` names (`[rows]`, one whose call rebuilt its caches) keeps `after`'s every leaf."""
     stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
 
     def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
@@ -310,12 +313,15 @@ def committed(before: Mapping[str, object], after: Mapping[str, object], steps: 
     return jax.tree_util.tree_map_with_path(keep, before, after)
 
 
-def kept(held: nn.Variable | Opening, value, name: str) -> None:
+def kept(held: nn.Variable | Opening, value, name: str, *, positioned: bool = False) -> None:
     """Write `value` to the cache variable `held`, named `name`, which holds its dtypes and shapes as its
     holder's spec states (`Opened`), a leaf or a tree of them: a value of another is refused by the
     variable's name (`written_as`). Under a staged call (`staged`) a value after each token the call feeds,
-    a leading axis of them, is kept in the `STAGED` collection and its last written to the cache. A
-    variable the call opened takes no write (`Opening`)."""
+    a leading axis of them, is kept in the `STAGED` collection and its last written to the cache; a value
+    after the call alone is refused, a rejected token's write left in it, but for a cursor (`ROW_CURSORS`)
+    and a leaf `positioned`, written at its tokens' places behind the row's cursor or keyed by them (an
+    index's keys, a compressor's pooled entries, a selection keyed by its origin), which the commit's cursor
+    sets back (`committed`). A variable the call opened takes no write (`Opening`)."""
     leaves, structure = jax.tree.flatten(held.value)
     written, written_structure = jax.tree.flatten(value)
     if written_structure != structure:
@@ -330,6 +336,11 @@ def kept(held: nn.Variable | Opening, value, name: str) -> None:
                              f"a write gave {list(new.shape)}")
     if isinstance(held, Opening):
         return
+    if is_staged() and not steps and not positioned and name not in ROW_CURSORS:
+        raise ValueError(f"a staged call (a speculative block's verify) wrote the cache leaf {name!r} after "
+                         "its last token alone, which keeps a rejected token's write: keep it after each "
+                         "token the call feeds, a leading axis of them, or write it at the tokens' places "
+                         "behind the row's cursor (positioned)")
     if steps:
         if not held.scope.is_mutable_collection(STAGED):
             raise ValueError(f"a staged call keeps {name!r} after every token in the {STAGED!r} collection, "

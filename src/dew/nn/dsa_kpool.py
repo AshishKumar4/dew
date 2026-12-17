@@ -308,7 +308,8 @@ class KPoolSparseAttention(MultiHeadLatentAttention):
         saved, origin = held[SELECTED], held[SELECTED_AT]
         active = jnp.any(row_valid, axis=1)
         if committed is not None:
-            kept(origin, jnp.where(active & (origin.value >= committed), -1, origin.value), SELECTED_AT)
+            kept(origin, jnp.where(active & (origin.value >= committed), -1, origin.value), SELECTED_AT,
+                 positioned=True)
         hit = (origin.value >= 0) & active if prediction_phase == "draft" else jnp.zeros((batch,), bool)
         width = saved.value.shape[-1]
         frozen = jnp.broadcast_to(saved.value[:, None], (batch, length, width))
@@ -320,12 +321,14 @@ class KPoolSparseAttention(MultiHeadLatentAttention):
         else:
             indices = self.indexer.select_indices(x, q_resid, index_keys, keep)
         if prediction_phase == "ordinary":
-            kept(origin, jnp.where(active, -1, origin.value), SELECTED_AT)
+            kept(origin, jnp.where(active, -1, origin.value), SELECTED_AT, positioned=True)
         else:
             last = jnp.max(jnp.where(row_valid, jnp.arange(length), 0), axis=1)
             publish = active & ~hit
-            kept(saved, jnp.where(publish[:, None], indices[jnp.arange(batch), last], saved.value), SELECTED)
-            kept(origin, jnp.where(publish, slots[jnp.arange(batch), last], origin.value), SELECTED_AT)
+            kept(saved, jnp.where(publish[:, None], indices[jnp.arange(batch), last], saved.value), SELECTED,
+                 positioned=True)
+            kept(origin, jnp.where(publish, slots[jnp.arange(batch), last], origin.value), SELECTED_AT,
+                 positioned=True)
         return indices, None
 
     @nn.nowrap

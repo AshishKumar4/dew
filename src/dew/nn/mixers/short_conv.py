@@ -133,8 +133,7 @@ class GatedShortConv(nn.Module):
         if started is not None:
             real = jnp.ones((batch, length), bool) if valid is None else jnp.asarray(valid, bool)
             # A staged call's after each token it feeds (`kv_cache.staged`), every other's after the call.
-            consumed = (jnp.moveaxis(jnp.cumsum(real, axis=1) > 0, 1, 0) if is_staged() and length > 1
-                        else real.any(axis=1))
+            consumed = jnp.moveaxis(jnp.cumsum(real, axis=1) > 0, 1, 0) if is_staged() else real.any(axis=1)
             kept(started, started.value | consumed, "conv_started")
 
         def convolved_after(x, valid, history):
@@ -148,7 +147,7 @@ class GatedShortConv(nn.Module):
         else:
             convolved, history = convolved_after(mixed, valid, None if held is None else held.value)
         if held is not None:
-            if is_staged() and length > 1 and admitted is None:
+            if is_staged() and admitted is None:
                 # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
                 history = staged_histories(mixed, self.kernel - 1, valid, held.value.astype(mixed.dtype))
             # The history kept in the cache's dtype, as it always was.

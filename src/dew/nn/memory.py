@@ -568,8 +568,8 @@ class InContextMemory(LinearProducts):
 
     def _recurrent(self, hooks: recurrence.Hooks, heads: tuple[_Head, ...], steps: _Steps,
                    log_kept: jax.Array, *, max_segments: int, held: jax.Array | None = None,
-                   kept: jax.Array | None = None,
-                   coordinates: Coordinates | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                   kept: jax.Array | None = None, coordinates: Coordinates | None = None,
+                   every: bool = False) -> tuple[jax.Array, jax.Array, jax.Array]:
         """The readouts `[B, S, H, F]` of a linear memory through the shared recurrence, its state after
         them `[B, H, F, F]` and each token's log of the share of W_0 its document keeps `[B, S, H]`: the
         recurrence's chunked op, or its decode step for a cached call of one token, continuing the state
@@ -579,7 +579,8 @@ class InContextMemory(LinearProducts):
         holds. A call over forks (`coordinates`' `Forks`) runs each document from the state its parent's
         tokens leave and its share past theirs, a root from the row's (`held` and `kept`, else zero), as
         its own row of its ancestors and itself runs (`linear.forked_scan`, `_forked_shares`); it leaves
-        the cache as it was, its state after `held`."""
+        the cache as it was, its state after `held`. With `every` (a staged call's, `kv_cache.staged`) a
+        cached call's tokens each take the decode step, the state after each a leading axis of them."""
         real = steps.real
         # A padding token neither steps nor decays the memory.
         beta = jnp.where(real[..., None], steps.theta, 0.0)
@@ -608,13 +609,19 @@ class InContextMemory(LinearProducts):
             share = _forked_shares(log_decay, real, begins, coordinates,
                                    jnp.zeros((real.shape[0], self.heads), wide) if kept is None else kept)
             return out.astype(wide) + jnp.exp(share)[..., None] * read_w0(steps.query, READ), start, share
-        if held is not None and real.shape[1] == 1:
-            # The shared decode dispatch: its step kernel where it takes the state, else the portable
-            # step in the memory's own precision.
-            out, state = linear.decode_step(
-                hooks, held, steps.query[:, 0], steps.key[:, 0], value[:, 0], log_decay[:, 0], beta[:, 0],
-                real[:, 0])
-            out = out[:, None]
+        if held is not None and (real.shape[1] == 1 or every):
+            # The shared decode dispatch a token at a time: its step kernel where it takes the state, else the
+            # portable step in the memory's own precision; a document the call starts from zero.
+            def one(state, given):
+                query, key, value, log_decay, beta, real, fresh = given
+                state = jnp.where(_lead(fresh, state), 0.0, state).astype(state.dtype)
+                out, state = linear.decode_step(hooks, state, query, key, value, log_decay, beta, real)
+                return state, (out, state)
+
+            tokens = jax.tree.map(lambda field: jnp.moveaxis(field, 1, 0), (
+                steps.query, steps.key, value, log_decay, beta, real, begins & ~continued))
+            last, (out, states) = jax.lax.scan(one, held, tokens)
+            out, state = jnp.moveaxis(out, 0, 1), states if every else last
         else:
             out, state = recurrence_chunk.chunk(hooks, recurrence_chunk.Chunk(
                 steps.query, steps.key, value, log_decay=log_decay, beta=beta, state=held,
@@ -637,24 +644,20 @@ class InContextMemory(LinearProducts):
         cache = cache_variables(self, {name: spec[name] for name in (STATE, KEPT)})
         # The cache's rows placed as the stream's, so an Explicit axis that splits them splits these alike.
         held, share_kept = (rows_like(cache[name].value, steps.real) for name in (STATE, KEPT))
-        def route(steps: _Steps, log_kept: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-            if hooks is None:
-                return self._stepped_from_recurrence(heads, steps, log_kept, held, share_kept)
-            return self._recurrent(hooks, heads, steps, log_kept, max_segments=max_segments, held=held,
-                                   kept=share_kept, coordinates=coordinates)
-
-        reads, state, share = route(steps, log_kept)
+        # A staged call (`kv_cache.staged`, row 17289) keeps the state and share after each token it feeds,
+        # from the one pass that reads them.
+        every = is_staged() and coordinates.forks is None
+        if hooks is None:
+            reads, state, share = self._stepped_from_recurrence(heads, steps, log_kept, held, share_kept,
+                                                                every=every)
+        else:
+            reads, state, share = self._recurrent(hooks, heads, steps, log_kept, max_segments=max_segments,
+                                                  held=held, kept=share_kept, coordinates=coordinates,
+                                                  every=every)
         # A call over forks leaves the cache as it was (`_recurrent`): no document's share is the row's.
-        kept_share = share_kept if coordinates.forks is not None else _at_last(share, steps.real, share_kept)
-        length = steps.real.shape[1]
-        if is_staged() and length > 1 and coordinates.forks is None:
-            # A staged call's state and share after each token it feeds, each its prefix's (`kv_cache.staged`,
-            # row 17289): a speculative block's few candidates.
-            prefixes = [route(jax.tree.map(lambda field, end=end: None if field is None else field[:, :end],
-                                           steps), log_kept[:, :end]) for end in range(1, length + 1)]
-            state = jnp.stack([after for _, after, _ in prefixes])
-            kept_share = jnp.stack([_at_last(shares, steps.real[:, :end + 1], share_kept)
-                                    for end, (_, _, shares) in enumerate(prefixes)])
+        kept_share = (share_kept if coordinates.forks is not None
+                      else _each_last(share, steps.real, share_kept) if every
+                      else _at_last(share, steps.real, share_kept))
         kept(cache[STATE], state, STATE)
         kept(cache[KEPT], kept_share, KEPT)
         return reads
@@ -709,7 +712,8 @@ class InContextMemory(LinearProducts):
         return jnp.where(steps.real[..., None, None], read, 0)
 
     def _stepped_from_recurrence(self, heads: tuple[_Head, ...], steps: _Steps, log_kept: jax.Array,
-                                 held: jax.Array, kept: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+                                 held: jax.Array, kept: jax.Array, *, every: bool = False
+                                 ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """A linear memory's cached call off the recurrence, from and to the recurrence's state `held`
         `[B, H, F, F]` and W_0's kept share `kept` `[B, H]`: the readouts `[B, S, H, F]`, the state
         after them and each token's log share `[B, S, H]`, as `_recurrent` gives them. A head's weights
@@ -719,7 +723,8 @@ class InContextMemory(LinearProducts):
         recurrence has none, its chunk's start of no account (the dot rule's gradient is the same at
         every state, and the delta rule's chunk one token). The row's document continues, a fresh row's
         weights being W_0; a later document of the call starts from W_0. The state after is the kernel
-        less the share of W_0's, and a row with no real token keeps its own."""
+        less the share of W_0's, and a row with no real token keeps its own; with `every`, the state after
+        each token, a leading axis of them (a staged call's, `kv_cache.staged`), from the one pass."""
         real = steps.real
         begins, continued = _documents(steps)
         share = (within_documents(jnp.where(real[..., None], log_kept, 0.0), begins)
@@ -727,11 +732,18 @@ class InContextMemory(LinearProducts):
         rows = tuple(_weights_from(head.initial, held[:, index], jnp.exp(kept[:, index]), real)
                      for index, head in enumerate(heads))
         reads, (_, state, _) = self._stepped(heads, steps._replace(places=steps.places + continued),
-                                             (rows, rows, jax.tree.map(jnp.zeros_like, rows)))
-        last = jnp.exp(_at_last(share, real, kept))
-        after = jnp.stack([_kernel(state[index]) - _lead(last[:, index], _kernel(head.initial)[None])
-                           * _kernel(head.initial)[None] for index, head in enumerate(heads)], axis=1)
-        return reads, jnp.where(_lead(jnp.any(real, axis=1), held), after, held), share
+                                             (rows, rows, jax.tree.map(jnp.zeros_like, rows)), every=every)
+
+        def after(state, share, seen):
+            last = jnp.exp(share)
+            moved = jnp.stack([_kernel(state[index]) - _lead(last[:, index], _kernel(head.initial)[None])
+                               * _kernel(head.initial)[None] for index, head in enumerate(heads)], axis=1)
+            return jnp.where(_lead(seen, held), moved, held)
+
+        if every:
+            seen = jnp.moveaxis(jnp.cumsum(real, axis=1) > 0, 1, 0)
+            return reads, jax.vmap(after)(state, _each_last(share, real, kept), seen), share
+        return reads, after(state, _at_last(share, real, kept), jnp.any(real, axis=1)), share
 
     # A linear residual memory on its mini-batched form.
 
@@ -1017,7 +1029,7 @@ class InContextMemory(LinearProducts):
         # The cache's rows placed as the stream's, so an Explicit axis that splits them splits these alike.
         held = tuple(jax.tree.map(lambda leaf: rows_like(leaf, steps.real), cache[name].value)
                      for name in (START, STATE, MOMENTUM))
-        reads, carry = self._stepped(heads, steps, held, every=is_staged() and steps.real.shape[1] > 1)
+        reads, carry = self._stepped(heads, steps, held, every=is_staged())
         for name, value in zip((START, STATE, MOMENTUM), carry, strict=True):
             kept(cache[name], value, name)
         return reads
@@ -1079,11 +1091,9 @@ class InContextMemory(LinearProducts):
 
         def counted() -> None:
             count = rows_like(seen.value, steps.real)
-            length = steps.real.shape[1]
             # A staged call's count after each token it feeds (`kv_cache.staged`), any other's after the call.
-            kept(seen, jnp.stack([_at_last(placed.places[:, :end] + 1, steps.real[:, :end], count)
-                                  for end in range(1, length + 1)]) if is_staged() and length > 1
-                 else _at_last(placed.places + 1, steps.real, count), COUNT)
+            last = _each_last if is_staged() else _at_last
+            kept(seen, last(placed.places + 1, steps.real, count), COUNT)
 
         return placed, counted
 
@@ -1242,6 +1252,17 @@ def _forked_shares(log_decay: jax.Array, real: jax.Array, begins: jax.Array, coo
     entering = start[:, None] + jnp.sum(totals[rows[..., None], forks.ancestors()], axis=2)
     return (within_documents(log_decay, begins)
             + jnp.take_along_axis(entering, jnp.maximum(documents - 1, 0)[..., None], axis=1))
+
+
+def _each_last(values: jax.Array, real: jax.Array, held: jax.Array) -> jax.Array:
+    """`_at_last` of each prefix of the tokens `[S, B, ...]`: `values` `[B, S, ...]` at each row's last real
+    token up to each, and `held` `[B, ...]` before its first (a staged call's, `kv_cache.staged`)."""
+    def step(last, given):
+        value, here = given
+        last = jnp.where(_lead(here, last), value, last)
+        return last, last
+
+    return jax.lax.scan(step, held, (jnp.moveaxis(values, 1, 0), jnp.moveaxis(real, 1, 0)))[1]
 
 
 def _at_last(values: jax.Array, real: jax.Array, held: jax.Array) -> jax.Array:

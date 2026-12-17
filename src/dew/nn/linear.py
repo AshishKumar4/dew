@@ -326,11 +326,16 @@ def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_
 def staged_histories(x, width: int, valid, held) -> jax.Array:
     """The history `held_conv1d` leaves after each of `x`'s `[B, S, D]` tokens from the `held`
     `[B, width, D]`, a leading axis of them `[S, B, width, D]`: a staged call's (`kv_cache.staged`), whose
-    speculative block keeps any prefix of its candidates (row 17289), a padding token leaving it as the
-    token before did."""
+    speculative block keeps any prefix of its candidates (row 17289), each read off the call's one stream
+    (`_stream`) at the `width` entries ending at its own count of real tokens, a padding token leaving it
+    as the token before did."""
     real = None if valid is None else jnp.asarray(valid, bool)
-    return jnp.stack([_stream(x[:, :end], width, None if real is None else real[:, :end], held, None,
-                              right_padded=real is None).history for end in range(1, x.shape[1] + 1)])
+    stream = _stream(x, width, real, held, None, right_padded=real is None).stream
+    counts = (jnp.broadcast_to(jnp.arange(1, x.shape[1] + 1), x.shape[:2]) if real is None
+              else prefix_sum(real, dtype=jnp.int32))
+    rows = counts[:, :, None] + jnp.arange(width)
+    windows = jnp.take_along_axis(stream[:, None], rows[..., None], axis=2)
+    return jnp.moveaxis(windows, 1, 0)
 
 
 class _Stream(NamedTuple):
@@ -511,23 +516,19 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                        held=None if held is None or conv_state is None else (conv_state.value, held.value),
                        wide=jnp.promote_types(at_least_fp32(mixed.dtype), state_dtype or mixed.dtype),
                        parts=parts, dtype=dtype, named=named, sides=sides, between=mapped)
-    entered = mixed
-
-    def staged(history, final):
-        # A staged call's history and state after each token it feeds (`kv_cache.staged`), a decode token's
-        # conv and scan at a time from the cache's, so a speculative block keeps any prefix of its candidates
-        # (row 17289); its output the call's own.
-        if not (decode and is_staged() and entered.shape[1] > 1):
-            return history, final
+    if decode and is_staged():
+        # A staged call (`kv_cache.staged`, row 17289): a decode token's conv and scan at a time from the
+        # cache's, its output and the history and state after each token from that one pass.
         assert conv_state is not None and held is not None
-        return _staged_states(entered, taps, bias, scan, mapped, coordinates.valid, sides, conv_state.value,
-                              held.value, parts=parts, dtype=dtype)
-
+        out, history, final = _staged_run(mixed, taps, bias, scan, mapped, coordinates.valid, sides,
+                                          conv_state.value, held.value, parts=parts, dtype=dtype)
+        kept(conv_state, history, 'conv_state')
+        kept(held, final, state)
+        return recurrence_output(out) if named else out
     if decode:
         assert conv_state is not None and held is not None
         if token is not None:
             out, history, final = token(mixed, conv_state.value, held.value)
-            history, final = staged(history, final)
             # The history and the state kept in the cache's dtypes, as they always were.
             kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state')
             kept(held, final.astype(held.value.dtype), state)
@@ -539,7 +540,6 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                                  right_padded=coordinates.right_padded, parts=parts, dtype=dtype)
     out, final = scan(mapped(mixed, valid), starts=coordinates.starts, valid=valid,
                       held=None if held is None else held.value, sides=sides)
-    history, final = staged(history, final)
     if conv_state is not None:
         kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state')
     if held is not None:
@@ -549,10 +549,11 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     return recurrence_output(out) if named else out
 
 
-def _staged_states(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype):
-    """The conv history and the state `held_scan` leaves after each of a staged call's tokens
-    (`kv_cache.staged`), a leading axis of the tokens before their own: each token's conv and scan as a
-    decode token's, from the cache's `history` and `state`, a padding token leaving both as they were."""
+def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype):
+    """A staged call's `held_scan` (`kv_cache.staged`): each token's conv and scan as a decode token's, from
+    the cache's `history` and `state`, in one pass over the call's few tokens: its output `[B, S, ...]`, and
+    the conv history and the state after each token, a leading axis of them in the cache's dtypes, a padding
+    token leaving both as they were."""
     def one(carry, given):
         history, state = carry
         x, real, side = given
@@ -560,17 +561,18 @@ def _staged_states(mixed, taps, bias, scan, mapped, valid, sides, history, state
         side = jax.tree.map(lambda leaf: leaf[:, None], side)
         convolved, moved = held_conv1d(x, taps, real, history.astype(x.dtype), bias=bias, parts=parts,
                                        dtype=dtype)
-        _, final = scan(mapped(convolved, real), starts=None, valid=real, held=state, sides=side)
+        out, final = scan(mapped(convolved, real), starts=None, valid=real, held=state, sides=side)
         if real is not None:
             def chosen(new, old):
                 return jnp.where(real[:, 0].reshape(-1, *(1,) * (old.ndim - 1)), new.astype(old.dtype), old)
             moved, final = chosen(moved, history), chosen(final, state)
         moved, final = moved.astype(history.dtype), final.astype(state.dtype)
-        return (moved, final), (moved, final)
+        return (moved, final), (out[:, 0], moved, final)
 
     tokens = (jnp.moveaxis(mixed, 1, 0), None if valid is None else jnp.moveaxis(valid, 1, 0),
               jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), sides))
-    return jax.lax.scan(one, (history, state), tokens)[1]
+    out, histories, finals = jax.lax.scan(one, (history, state), tokens)[1]
+    return jnp.moveaxis(out, 0, 1), histories, finals
 
 
 def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapping[str, Opened], cache, *,

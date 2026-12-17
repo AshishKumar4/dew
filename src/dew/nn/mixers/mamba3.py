@@ -550,26 +550,26 @@ class Mamba3(nn.Module):
             def recur(operands, valid, carried):
                 # A decoding row's token stepped, a sequence's tokens chunked, from `carried` where held.
                 values, dt, A, B, C, lam, theta = operands
+                if carried is not None and is_staged():
+                    # A staged call's few tokens (`kv_cache.staged`, row 17289), each a decode token's step:
+                    # its output, and the carry after each token, from that one pass.
+                    def one(carried, given):
+                        values, dt, A, B, C, lam, theta, real, begins = given
+                        out, moved = step_mamba3(values, dt, A, B, C, lam, theta, carried, valid=real,
+                                                 begins=begins)
+                        return moved, (out, moved)
+
+                    tokens = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), (*operands, valid, starts))
+                    out, after = jax.lax.scan(one, carried, tokens)[1]
+                    return jnp.moveaxis(out, 0, 1), after
                 if carried is not None and values.shape[1] == 1:
                     out, carried = step_mamba3(
                         values[:, 0], dt[:, 0], A[:, 0], B[:, 0], C[:, 0], lam[:, 0], theta[:, 0], carried,
                         valid=None if valid is None else valid[:, 0],
                         begins=None if starts is None else starts[:, 0])
                     return out[:, None], carried
-                out, after = chunk_mamba3(values, dt, A, B, C, lam, theta, carried, starts=starts,
-                                          valid=valid, chunk_size=self.chunk_size)
-                if carried is not None and is_staged():
-                    # A staged call's carry after each token it feeds, a decode token's step at a time
-                    # (`kv_cache.staged`, row 17289); its output the call's own.
-                    def one(carried, given):
-                        values, dt, A, B, C, lam, theta, real, begins = given
-                        moved = step_mamba3(values, dt, A, B, C, lam, theta, carried, valid=real,
-                                            begins=begins)[1]
-                        return moved, moved
-
-                    tokens = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), (*operands, valid, starts))
-                    after = jax.lax.scan(one, carried, tokens)[1]
-                return out, after
+                return chunk_mamba3(values, dt, A, B, C, lam, theta, carried, starts=starts, valid=valid,
+                                    chunk_size=self.chunk_size)
 
             operands = (values, dt, A, B, C, lam, theta)
             if admitted is not None and carried is not None:
