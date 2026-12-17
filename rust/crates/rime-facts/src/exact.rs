@@ -20,7 +20,7 @@ const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
 /// in IEEE arithmetic beside it (`non_finite`, `0.0` until one arrives), and once there is one it is
 /// the result: `+inf` and `-inf` make NaN, and NaN stays. The order of the summands never changes
 /// the result, and for non-negative summands a subset never sums to more. Allocation-free.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExactSum {
     limbs: [u64; SUM_LIMBS],
     non_finite: f64,

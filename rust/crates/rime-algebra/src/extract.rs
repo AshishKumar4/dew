@@ -2390,6 +2390,36 @@ mod tests {
     }
 
     #[test]
+    fn flat_graph_costs_price_vals_keeps_rounding_residuals() {
+        // `1.0 + (a + b) * 2^-53` rounded once to nearest, ties to even, in every order of the
+        // three nodes: naive left-to-right `f64` addition loses the residuals.
+        let eps53 = f64::from_bits((1023u64 - 53) << 52);
+        let eps52 = f64::from_bits((1023u64 - 52) << 52);
+        let one = |v: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
+        };
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for a in 0..=7u64 {
+            for b in 0..=7u64 {
+                let mut g = ExtractGraph::with_capacity(3, 3, 1);
+                g.add_node(0, "", vec![], one(1.0));
+                g.add_node(1, "", vec![], one(a as f64 * eps53));
+                g.add_node(2, "", vec![], one(b as f64 * eps53));
+                let flat = FlatGraphCosts::from_graph(&g);
+                let mut scratch = flat.new_scratch();
+                let s = a + b;
+                let ulps = (s >> 1) + ((s & 1) & ((s >> 1) & 1));
+                let expected = 1.0 + ulps as f64 * eps52;
+                for seq in perms {
+                    let mut out = [0.0f64; 1];
+                    flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
+                    assert_eq!(out[0].to_bits(), expected.to_bits(), "a={a} b={b} seq={seq:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unrestricted_callback_skips_partial_assignments_and_preserves_extra_levels() {
         let one = |v: f64| MultiLevelCost {
             levels: vec![Level::new(vec![v], 0.0, 0.0)],
@@ -2543,19 +2573,17 @@ mod kani_proofs {
         }
     }
 
-    /// Proves compositional pricing equivalence: on the 4-class diamond graph's `2^-45` dyadic
-    /// level-0 costs, `FlatGraphCosts::price_vals_into` (running real `ExactSum` + scratch reuse
-    /// Proves compositional pricing equivalence for the `2^-45`-scaled cost domain of the 4-class
-    /// diamond graph: `FlatGraphCosts::price_vals_into` (including dirty scratch reuse) matches an
-    /// independent exact integer-numerator mathematical oracle computed directly from the raw
-    /// symbolic inputs (NOT `flat.node_summed`) bit-for-bit across every sequence of length `1..=4`.
+    /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph's `2^-45`-scaled costs,
+    /// from dirty scratch, accumulates exactly the raw values given `ExtractGraph::add_node` for
+    /// every chosen sequence of length `1..=4`, in sequence order: its accumulator is a fresh
+    /// `ExactSum` fed those values. (`ExactSum`'s exactness, single rounding and order independence
+    /// are Lean's `exact_sum_spec` and `exact_sum_perm`.)
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(35)]
     fn kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic() {
         // Exact IEEE-754 binary64 constant 2^-45 (avoids CBMC's over-approximated `powif64` stub).
         const EPS_2M45: f64 = f64::from_bits((1023u64 - 45) << 52);
-        const SCALE: u64 = 1u64 << 45;
         const ONE_MINUS: [f64; 4] = [
             1.0,
             1.0 - EPS_2M45,
@@ -2569,56 +2597,18 @@ mod kani_proofs {
         let u2_eps: usize = kani::any();
         let sh_eps: usize = kani::any();
         kani::assume(d1_eps < 4 && u1_eps < 4 && d2_eps < 4 && u2_eps < 4 && sh_eps < 4);
-
-        let one = |l0: f64| MultiLevelCost {
-            levels: vec![Level::new(vec![l0], 0.0, 0.0)],
-        };
-        let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        g.add_node(0, "", vec![1, 2], one(0.0));
-        g.add_node(1, "", vec![], one(ONE_MINUS[d1_eps]));
-        g.add_node(1, "", vec![3], one(ONE_MINUS[u1_eps]));
-        g.add_node(2, "", vec![], one(ONE_MINUS[d2_eps]));
-        g.add_node(2, "", vec![3], one(ONE_MINUS[u2_eps]));
-        g.add_node(3, "", vec![], one(SH_VALS[sh_eps]));
-
-        let flat = FlatGraphCosts::from_graph(&g);
-        let mut scratch = flat.new_scratch();
-        // Pre-dirty `scratch` with concrete non-zero state to prove `reset` clears it.
-        scratch.summed_acc[0].add(1.5);
-
-        let k: usize = kani::any();
-        let n0: usize = kani::any();
-        let n1: usize = kani::any();
-        let n2: usize = kani::any();
-        let n3: usize = kani::any();
-        kani::assume(k >= 1 && k <= 4);
-        kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
-        let seq = [n0, n1, n2, n3];
-        let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
-
-        // Independent exact integer-numerator oracle over raw inputs (zero reliance on `flat.node_summed`).
-        let raw_nums: [u64; 6] = [
-            0,
-            SCALE - (d1_eps as u64),
-            SCALE - (u1_eps as u64),
-            SCALE - (d2_eps as u64),
-            SCALE - (u2_eps as u64),
-            sh_eps as u64,
+        let raw = [
+            0.0,
+            ONE_MINUS[d1_eps],
+            ONE_MINUS[u1_eps],
+            ONE_MINUS[d2_eps],
+            ONE_MINUS[u2_eps],
+            SH_VALS[sh_eps],
         ];
-        let mut num_sum = 0u64;
-        let mut i = 0usize;
-        while i < 4 && i < k {
-            num_sum += raw_nums[seq[i]];
-            i += 1;
-        }
-        let expected = (num_sum as f64) * EPS_2M45;
-        assert_eq!(out[0].to_bits(), expected.to_bits());
+        prove_accumulates_raw_values(raw, 1.5);
     }
 
-    /// Proves compositional pricing equivalence for the integer cost domain (`0..=15`) of the
-    /// 4-class diamond graph: `FlatGraphCosts::price_vals_into` matches an independent integer
-    /// mathematical oracle over the raw symbolic inputs (NOT `flat.node_summed`) bit-for-bit.
+    /// The same over the integer cost domain `0..=15`.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(35)]
@@ -2629,21 +2619,28 @@ mod kani_proofs {
         let u2: u8 = kani::any();
         let sh: u8 = kani::any();
         kani::assume(d1 <= 15 && u1 <= 15 && d2 <= 15 && u2 <= 15 && sh <= 15);
+        let raw = [0.0, d1 as f64, u1 as f64, d2 as f64, u2 as f64, sh as f64];
+        prove_accumulates_raw_values(raw, 3.5);
+    }
 
-        let one = |v: u8| MultiLevelCost {
-            levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
+    /// The diamond graph's `price_vals_into`, after `dirt` is added to its scratch, accumulates
+    /// `raw[seq[0..k]]` in order for every sequence `seq` of nodes and `k` in `1..=4`.
+    fn prove_accumulates_raw_values(raw: [f64; 6], dirt: f64) {
+        let one = |v: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        g.add_node(0, "", vec![1, 2], one(0));
-        g.add_node(1, "", vec![], one(d1));
-        g.add_node(1, "", vec![3], one(u1));
-        g.add_node(2, "", vec![], one(d2));
-        g.add_node(2, "", vec![3], one(u2));
-        g.add_node(3, "", vec![], one(sh));
+        g.add_node(0, "", vec![1, 2], one(raw[0]));
+        g.add_node(1, "", vec![], one(raw[1]));
+        g.add_node(1, "", vec![3], one(raw[2]));
+        g.add_node(2, "", vec![], one(raw[3]));
+        g.add_node(2, "", vec![3], one(raw[4]));
+        g.add_node(3, "", vec![], one(raw[5]));
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
-        scratch.summed_acc[0].add(3.5);
+        // Pre-dirty `scratch` with concrete non-zero state to prove `reset` clears it.
+        scratch.summed_acc[0].add(dirt);
 
         let k: usize = kani::any();
         let n0: usize = kani::any();
@@ -2656,38 +2653,37 @@ mod kani_proofs {
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
 
-        // Independent exact integer oracle over raw inputs (zero reliance on `flat.node_summed`).
-        let raw_ints: [u64; 6] = [0, d1 as u64, u1 as u64, d2 as u64, u2 as u64, sh as u64];
-        let mut int_sum = 0u64;
+        let mut fed = ExactSum::new();
         let mut i = 0usize;
-        while i < 4 && i < k {
-            int_sum += raw_ints[seq[i]];
+        while i < k {
+            fed.add(raw[seq[i]]);
             i += 1;
         }
-        assert_eq!(out[0].to_bits(), (int_sum as f64).to_bits());
+        assert!(scratch.summed_acc[0] == fed);
     }
 
-    /// Proves that `FlatGraphCosts::price_vals_into` preserves sub-ULP rounding residuals across
-    /// node-to-flat conversion and matches exact IEEE-754 RNE of `1.0 + (a + b) * 2^-53` in ALL 6
-    /// node permutations (where naive left-to-right `f64` addition loses `2^-53` residuals!).
+    /// `price_vals_into` over three single-node classes accumulates their raw values in every one
+    /// of the 6 orders, `1.0` beside two sub-ULP residuals `a * 2^-53` and `b * 2^-53` (which naive
+    /// left-to-right `f64` addition loses). The rounding is `ExactSum`'s (Lean's `exact_sum_spec`);
+    /// `flat_graph_costs_price_vals_keeps_rounding_residuals` checks the finished values.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(35)]
     fn kani_flat_graph_costs_price_vals_rounding_residual_exact() {
         const EPS_2M53: f64 = f64::from_bits((1023u64 - 53) << 52);
-        const EPS_2M52: f64 = f64::from_bits((1023u64 - 52) << 52);
         let a: u8 = kani::any();
         let b: u8 = kani::any();
         let perm_idx: usize = kani::any();
         kani::assume(a <= 7 && b <= 7 && perm_idx < 6);
+        let raw = [1.0, (a as f64) * EPS_2M53, (b as f64) * EPS_2M53];
 
         let one = |v: f64| MultiLevelCost {
             levels: vec![Level::new(vec![v], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::with_capacity(3, 3, 1);
-        g.add_node(0, "", vec![], one(1.0));
-        g.add_node(1, "", vec![], one((a as f64) * EPS_2M53));
-        g.add_node(2, "", vec![], one((b as f64) * EPS_2M53));
+        g.add_node(0, "", vec![], one(raw[0]));
+        g.add_node(1, "", vec![], one(raw[1]));
+        g.add_node(2, "", vec![], one(raw[2]));
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
@@ -2703,11 +2699,13 @@ mod kani_proofs {
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
 
-        // Exact RNE of `1.0 + s * 2^-53` (`s in 0..=14`): half-ULP ties (`s` odd) round to even ULP.
-        let s = (a as u64) + (b as u64);
-        let ulps = (s >> 1) + ((s & 1) & ((s >> 1) & 1));
-        let expected = 1.0 + (ulps as f64) * EPS_2M52;
-        assert_eq!(out[0].to_bits(), expected.to_bits());
+        let mut fed = ExactSum::new();
+        let mut i = 0usize;
+        while i < 3 {
+            fed.add(raw[seq[i]]);
+            i += 1;
+        }
+        assert!(scratch.summed_acc[0] == fed);
     }
 
     /// Proves the exact `CostVal` order-isomorphism between non-NaN non-negative normalized IEEE-754
