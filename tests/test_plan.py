@@ -1245,9 +1245,9 @@ class _TemplatedHead(LMObjective):
 
 
 @pytest.mark.parametrize(("objective", "tiled", "ahead"), [
-    (_TemplatedHead, True, False), (functools.partial(_TemplatedHead, head_tile="whole"), False, False),
-    (LMObjective, False, False), (_TemplatedHead, True, True)],
-    ids=["templated", "named whole", "untemplated", "templated ahead"])
+    (_TemplatedHead, True, None), (functools.partial(_TemplatedHead, head_tile="whole"), False, None),
+    (LMObjective, False, None), (LMObjective, True, jnp.bfloat16), (LMObjective, False, jnp.float32)],
+    ids=["templated", "named whole", "untemplated", "bf16 ahead", "fp32 ahead"])
 def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(
         objective, tiled, ahead, monkeypatch):
     """A cold fit search reads its start's loss trace, and where the head that start scores whole would
@@ -1256,8 +1256,10 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     16822), and no step it lowers scores the head whole (row 16062: it lowered the whole head's step to read
     it, then let it go); a head its run named whole stays whole, and one whose tiled gradients take no
     template (a CPU's) starts whole. A search compiled ahead for a GPU, whose forecast lowers its start first
-    (`FitSearch.prospective`), starts there alike. No loss is traced twice over one state, batch, window,
-    split and rung (`StepCompiler.loss_shaped`): the start's read is the trace its lowering reads again."""
+    (`FitSearch.prospective`), starts there alike: a bf16 model's plain head, whose tiled gradients the GPU's
+    own selector puts on the template (`linear_ce.takes_head_gradients`), at its tile, an fp32 one's whole.
+    No loss is traced twice over one state, batch, window, split and rung (`StepCompiler.loss_shaped`): the
+    start's read is the trace its lowering reads again."""
     from dew.objectives.base import head_tile_of
     from dew.objectives.lm import chunked
     from dew.training import _candidates
@@ -1280,17 +1282,17 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     monkeypatch.setattr(_candidates, "_candidate", lowering)
     monkeypatch.setattr(Trainer, "_loss_shape", tracing)
 
-    if ahead:
+    if ahead is not None:
         from token_support import token_rows
 
         from dew.nn.kernels.generation import compile_only_gpus
         from dew.training.ahead import compile_ahead
 
-        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                                  max_seq_len=SEQ)
+        model = CausalTransformer(vocab_size=128, emb_features=64, num_layers=1, num_heads=2,
+                                  mlp_features=128, max_seq_len=SEQ, dtype=ahead)
         trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                           mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
-        compile_ahead(trainer, token_rows(64, 2, SEQ + 1))
+        compile_ahead(trainer, token_rows(128, 2, SEQ + 1))
     else:
         trainer = lm(objective=objective)
         stepped(trainer, steps=1)
