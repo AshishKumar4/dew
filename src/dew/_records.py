@@ -26,7 +26,7 @@ import re
 import typing
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from numbers import Real
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -502,15 +502,24 @@ def moved_record(record: Mapping[str, object]) -> Mapping[str, object]:
             for name, value in record.items()}
 
 
-def earlier_written(value: JSON, write: Callable[[JSON], str]) -> str:
-    """`write` of `value`, a data plan's part, with each moved class its steps' identities and its orders'
-    descriptions name spelled as an earlier Dew wrote it (`earlier_described_fields`' walk): what a data
-    plan's digests hash (`dew.data.plan.fingerprint`), so a position saved before a class moved, which holds
-    its members' and its parts' digests alone, compares equal to the same plan's now. Written once where its
-    text names no moved class."""
+def earlier_written(value: JSON, write: Callable[[JSON], str],
+                    part: Literal["step", "tokenizer", "member"]) -> str:
+    """`write` of `value`, a data plan's typed part (its steps', tokenizers' or a member's record, never a
+    store's facts), with each moved class its steps' identities, its orders' descriptions and its tokenizers
+    name spelled as an earlier Dew wrote it (`earlier_described_fields`' walk): what a data plan's digests of
+    them hash (`dew.data.plan.described_fingerprint`), so a position saved before a class moved, which holds
+    its members' and its parts' digests alone, compares equal to the same plan's now. Written once where
+    its text names no moved class. `part` says which `value` is: one step's identity, one tokenizer's
+    record, or a mix member's record."""
     text = write(value)
     if _NAMES_NOW.search(text) is None:
         return text
+    if part == "tokenizer":
+        return write(_registry_spelled(value, _EARLIER_PATHS.get))
+    if part == "step":
+        held = earlier_described_fields({"steps": [value]}, spelled=_EARLIER_PATHS.get)
+        assert isinstance(held, dict) and isinstance(held["steps"], list), "a plan's steps stay a list"
+        return write(held["steps"][0])
     return write(earlier_described_fields(value, spelled=_EARLIER_PATHS.get))
 
 
@@ -582,6 +591,13 @@ def earlier_fields(value: JSON) -> JSON:
     return class_records(value, without_removed)
 
 
+OPAQUE_FACTS = frozenset({"source", "sources"})
+"""The keys of a data plan's record (`dew.data.plan.Plan.record`, a member's, `_member_manifests`) under which
+its stores' own facts stand (`Source.fingerprint`, their snapshots), which say what each store states of
+itself and which no reader of a plan's descriptions walks, whatever they hold (row 17385: a store's lineage
+holding a `steps` list was read as a plan's steps)."""
+
+
 def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None,
                              spelled: Callable[[str], str | None] | None = None) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
@@ -595,9 +611,9 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
 
     With `spelled`, each class those typed parts name spelled as it spells it (`MOVED_PATHS`' readers, row
     17341): a description's class, enum, function and bound method (`structured`), a step identity's name
-    (that of a step `value` itself is among them) and a step of no fields' configuration, and its
-    dependencies' class records (`dew.registry.to_record`'s, `_registry_spelled`); a declared identity, a
-    store's facts and every other string as written."""
+    and a step of no fields' configuration, its dependencies' class records and a plan's tokenizers'
+    (`dew.registry.to_record`'s, `_registry_spelled`); a declared identity, a store's facts
+    (`OPAQUE_FACTS`) and every other string as written."""
     removed = {path.replace(":", "."): fields for path, fields in REMOVED_FIELDS.items()}
     named = {field for fields in removed.values() for field in fields}
 
@@ -636,7 +652,9 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         if isinstance(held, list):
             return [planned(entry) for entry in held]
         if isinstance(held, Mapping):
-            return {key: ([identity(step) for step in entry]
+            return {key: (entry if key in OPAQUE_FACTS
+                          else _registry_spelled(entry, spelled) if key == "tokenizer" and spelled is not None
+                          else [identity(step) for step in entry]
                           if key in ("steps", "ran") and isinstance(entry, list)
                           else described(entry) if key == "stages" and isinstance(entry, list)
                           else planned(entry)) for key, entry in kept(held).items()}
@@ -667,9 +685,6 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             held["config"] = json.dumps(described(json.loads(config)), sort_keys=True)
         return held
 
-    # A step's identity hashed alone (`dew.data.plan._digests`, an entry of a plan's `steps`).
-    if isinstance(value, Mapping) and {"name", "config", "declared"} <= set(value):
-        return identity(value)
     return planned(value)
 
 

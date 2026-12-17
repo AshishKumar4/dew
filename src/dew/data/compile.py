@@ -174,6 +174,7 @@ from dew.data.plan import (
     Plan,
     StepIdentity,
     described,
+    described_fingerprint,
     earlier_readers,
     fingerprint,
     identified,
@@ -1139,7 +1140,7 @@ def _compiled(
         which a position saved under an earlier version is compared with (`Plan.under`)."""
         manifest = _manifest({"sources": [source.fingerprint() for source in sources]}, sources,
                              (*map(_identity, described), *map(StepIdentity.of, host)))
-        members = {key: fingerprint(value) for key, value in member_records().items()}
+        members = {key: described_fingerprint(value, "member") for key, value in member_records().items()}
         return Plan(
             "global" if global_order else "per-share",
             manifest,

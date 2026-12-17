@@ -625,3 +625,18 @@ def test_a_saved_plan_reads_moved_classes_its_steps_describe_and_leaves_its_fact
     labelled = plan_of("dew.batch.SegmentBound@1", "dew.batch.SegmentBound@1",
                        {"class": "dew.batch.Coordinates"})
     assert labelled.check(json.loads(json.dumps(labelled.record()))) == ()
+
+
+def test_a_store_whose_facts_hold_a_plans_shape_resumes_with_them_as_written():
+    """A store whose own facts (`Source.fingerprint`, its lineage) hold a list named `steps` of records
+    shaped as a plan's step identities, one naming a moved class's earlier path: a saved plan reads and
+    hashes a store's facts as written, never as a plan's steps, so the plan that wrote them resumes as it
+    is (row 17385: the facts were read as steps and the moved class's path rewritten)."""
+    lineage = {"steps": [{"name": "dew.batch.Coordinates", "config": "dew.batch.Coordinates",
+                          "declared": None, "exact": True}]}
+    manifest = Manifest({"sources": [{"store": "lineage", "lineage": lineage}]}, ())
+    plan = Plan("global", manifest, {"seed": 0}, {})
+    held = json.loads(json.dumps(plan.record()))
+    assert plan.check(held) == ()
+    assert held["manifest"]["source"]["sources"][0]["lineage"] == lineage
+

@@ -125,7 +125,7 @@ def _former_member(member: Mapping[str, object], digest: str,
         if all((name, config) == pair[:2] for (_, name, config), pair in zip(places, old, strict=True)):
             for (i, _, _), (_, _, written) in zip(places, old, strict=True):
                 steps[i]["config"] = written
-            if fingerprint({**member, "steps": steps}) == digest:
+            if described_fingerprint({**member, "steps": steps}, "member") == digest:
                 return True
     return False
 
@@ -234,8 +234,7 @@ def array_digest(dtype: np.dtype, shape: Sequence[int]) -> Digest:
 
 
 def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
-    """Hash order metadata, including an array's shape and dtype; a moved class by the path an earlier Dew
-    wrote (`dew._records.earlier_written`), so a digest a position saved before it moved is this one."""
+    """Hash order metadata, including an array's shape and dtype."""
     if isinstance(value, np.ndarray):
         digest = array_digest(value.dtype, value.shape)
         if value.dtype.hasobject:
@@ -243,7 +242,17 @@ def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
         else:
             digest.update(np.ascontiguousarray(value).tobytes())
         return digest.hexdigest()
-    return hashlib.sha256(earlier_written(json_value(value, "data plan"), _written).encode()).hexdigest()
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def described_fingerprint(value: JSON | Mapping[str, object],
+                          part: Literal["step", "tokenizer", "member"]) -> str:
+    """`fingerprint` of `value`, a plan's typed part (one step's identity, one tokenizer's record, a mix
+    member's record), each moved class it names by the path an earlier Dew wrote (`dew._records.
+    earlier_written`), so a digest a position saved before it moved is this one; a store's facts, which
+    no part of these is read as, as they are (`dew._records.OPAQUE_FACTS`)."""
+    written = earlier_written(json_value(value, "data plan"), _written, part)
+    return hashlib.sha256(written.encode()).hexdigest()
 
 
 def identified(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> bool:
@@ -890,14 +899,17 @@ class Manifest:
             json_value(self.source, "source"))
 
 
-def _digests(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> JSON:
+def _digests(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None,
+             part: Literal["step", "tokenizer"] | None = None) -> JSON:
     """`value` as digests short enough to read beside another process's: a
-    mapping's values each apart, a list's entries one by one."""
+    mapping's values each apart, a list's entries one by one; each a typed `part` of the plan's
+    (`described_fingerprint`) where one is named, a plan's steps' or tokenizers'."""
     if isinstance(value, dict):
-        return {name: _digests(entry) for name, entry in value.items()}
+        return {name: _digests(entry, part) for name, entry in value.items()}
+    digest = fingerprint if part is None else functools.partial(described_fingerprint, part=part)
     if isinstance(value, list):
-        return [fingerprint(entry)[:12] for entry in value]
-    return fingerprint(value)[:12]
+        return [digest(entry)[:12] for entry in value]
+    return digest(value)[:12]
 
 
 def saved_version(plan: Mapping[str, object] | None) -> int | None:
@@ -1293,8 +1305,9 @@ class Plan:
         topology = {name: value for name, value in self.topology.items() if name != "share"}
         recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
                                      **self._facts(topology)}
+        typed: dict[str, Literal["step", "tokenizer"]] = {"steps": "step", "tokenizer": "tokenizer"}
         return {**{name: _digests(value) for name, value in recorded.items()},
-                **{f"manifest {name}": _digests(value)
+                **{f"manifest {name}": _digests(value, typed.get(name))
                    for name, value in self.manifest.semantic().items()}}
 
     def check(
