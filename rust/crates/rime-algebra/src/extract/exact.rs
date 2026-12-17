@@ -1408,7 +1408,7 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use super::super::{FEASIBLE_SLACK, check_acyclic_dense};
+    use super::super::check_acyclic_dense;
 
     /// Proves `check_acyclic_dense` on 4-class branching/diamond graphs (outdegree up to 2):
     /// rejects every reachable cycle and accepts every valid DAG with exact reachability.

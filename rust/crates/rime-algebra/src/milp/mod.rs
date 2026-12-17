@@ -17,7 +17,7 @@ mod session;
 
 pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rime_canon::framing::to_hex;
 use thiserror::Error;
