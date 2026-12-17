@@ -221,8 +221,8 @@ def _added(terms: Sequence[Sequence[jax.Array]], powers: Powers, axis: tuple[int
 
     parts = [weighed(index, factors) for index, factors in enumerate(terms)]
     if axis is None and not pooled:
-        shape = jnp.broadcast_shapes(*(jnp.shape(factor) for factors in parts for factor in factors))
-        return summed_once([jnp.zeros(shape, dtype), *(factors[0] for factors in parts if len(factors) == 1)],
+        # Seeded at a zero the terms broadcast against.
+        return summed_once([jnp.zeros((), dtype), *(factors[0] for factors in parts if len(factors) == 1)],
                            [(factors[0], functools.reduce(jnp.multiply, factors[1:]))
                             for factors in parts if len(factors) > 1])
     total = functools.reduce(jnp.add, [functools.reduce(jnp.multiply, factors) for factors in parts])
@@ -473,13 +473,11 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     weight = row[shift]
     power = weight[2].astype(jnp.int32)
     terms, powers = [(x,), (-weight[0], output)], [None, power]
-    if not _accurate():
-        # The fast forms: the difference and its rounding (`_added`'s Dot2), no range recovered.
-        whole = _added(terms, powers, accurate=False)
-        low = _added([*terms, (-whole,)], [*powers, None], accurate=False)
+    whole = _added(terms, powers, accurate=(accurate := _accurate()))
+    low = _added([*terms, (-whole,)], [*powers, None], accurate=accurate)
+    if not accurate:
+        # The fast forms recover no range.
         return Moved(whole, low, x, jnp.zeros((), bool), jnp.ones((), bool), shift, partner, kept)
-    whole = _added(terms, powers, accurate=True)
-    low = aligned_sum([*terms, (-whole,)], powers=[*powers, None], compensated=True)
     moving = aligned_sum([(weight[0], output)], powers=[power], compensated=True)
     finite = jnp.isfinite(x) & jnp.isfinite(output)
     over = (~jnp.isfinite(whole) | ~jnp.isfinite(low) | ((whole == 0) & (x != moving))) & finite
