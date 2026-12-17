@@ -93,11 +93,9 @@ class Walk:
         self._sources: dict[str, bytes] = {}
         self._tables: dict[str, dict[str, str] | None] = {}
         self._table_is_package: dict[str, bool] = {}
-        # Each module's summary by the code its walk passes through none of (`apart`) and its name: a
-        # summary read past no excluded package's table is every scope's (`imports`).
-        self._imports: dict[tuple[tuple[str, ...], str], tuple[frozenset[str], tuple[str, ...]]] = {}
-        self._looked: dict[tuple[tuple[str, ...], str], frozenset[str]] = {}
-        self._tables_used: dict[tuple[tuple[str, ...], str], tuple[str, ...]] = {}
+        # Each module's summary (its imports, sites, lookups and tables read) by the code its walk passes
+        # through none of (`apart`) and its name: one read past no excluded package's table is every scope's.
+        self._summaries: dict[tuple[tuple[str, ...], str], SeededModule] = {}
         self._apart: tuple[str, ...] = ()
         self._table_looked: dict[str, frozenset[str]] = {}
         self._looking: list[set[str]] = []
@@ -137,7 +135,7 @@ class Walk:
         their own files, so a closure kept for later is held to those lookups alone, not to every lookup the
         process made (`dew._code`'s `_sound`)."""
         with self._walking:
-            return frozenset().union(*(self._looked[apart, module] for module in modules))
+            return frozenset().union(*(self._summaries[apart, module][2] for module in modules))
 
     def module_entry(self, module: str, apart: tuple[str, ...] = ()
                      ) -> tuple[list[str], list[str], list[str], list[str]]:
@@ -145,13 +143,8 @@ class Walk:
         modules, dynamic sites, looked-up names, and lazy packages whose tables it queried (in first-read
         order)."""
         with self._walking:
-            imported, sites = self._imports[apart, module]
-            return (
-                sorted(imported),
-                list(sites),
-                sorted(self._looked[apart, module]),
-                list(self._tables_used[apart, module]),
-            )
+            imported, sites, looked, tables_used = self._summaries[apart, module]
+            return sorted(imported), list(sites), sorted(looked), list(tables_used)
 
     @contextlib.contextmanager
     def seeding(self, seed: Callable[[str], SeededModule | None]) -> Iterator[None]:
@@ -218,20 +211,15 @@ class Walk:
         with self._walking:
             apart = self._apart
             key = (apart, module)
-            if key in self._imports:
-                return self._imports[key]
-            whole = ((), module)
-            if apart and whole in self._imports and not any(
-                    beneath(package, apart) for package in self._tables_used[whole]):
-                self._looked[key], self._tables_used[key] = self._looked[whole], self._tables_used[whole]
-                self._imports[key] = self._imports[whole]
-                return self._imports[key]
+            if (held := self._summaries.get(key)) is not None:
+                return held[:2]
+            whole = self._summaries.get(((), module))
+            if apart and whole is not None and not any(beneath(package, apart) for package in whole[3]):
+                self._summaries[key] = whole
+                return whole[:2]
             if self._seed is not None and (seeded := self._seed(module)) is not None:
-                imported, sites, looked, tables_used = seeded
-                self._looked[key] = looked
-                self._tables_used[key] = tables_used
-                self._imports[key] = imported, sites
-                return self._imports[key]
+                self._summaries[key] = seeded
+                return seeded[:2]
             self._looking.append(set())
             self._using_tables.append([])
             try:
@@ -249,10 +237,9 @@ class Walk:
             finally:
                 looked = frozenset(self._looking.pop())
                 tables_used = tuple(self._using_tables.pop())
-            self._looked[key] = looked
-            self._tables_used[key] = tables_used
-            self._imports[key] = frozenset(found.modules - {module}), tuple(sorted(found.sites))
-            return self._imports[key]
+            summary = (frozenset(found.modules - {module}), tuple(sorted(found.sites)), looked, tables_used)
+            self._summaries[key] = summary
+            return summary[:2]
 
     def closure(self, *roots: str, apart: tuple[str, ...] = ()) -> tuple[frozenset[str], tuple[str, ...]]:
         """The modules `roots` name and their code can import, and the dynamic import sites among them, the

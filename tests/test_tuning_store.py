@@ -86,7 +86,8 @@ def _choice():
 
 
 def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
-    """Each JAX version merges only its own measurements, preserving unreadable entries."""
+    """Each JAX version merges only its own measurements, preserving unreadable entries, and a writer keeps a
+    store it cannot read whole rather than replacing it."""
     picks_path = _cache.kernel_picks_path
     monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(
         tmp_path / Path(picks_path(kind)).relative_to(_cache.default_compilation_cache_dir())))
@@ -113,6 +114,14 @@ def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
     assert len(read) == 1 and kept == [foreign]
     [gap] = tuning_run.gaps("gpu")
     assert (gap.derived, gap.picked, gap.derived_ms, gap.picked_ms) == (derived, other, 2.0, 0.5)
+    # A store no checkout reads (another envelope) is read as none, and kept whole by a writer, which stores
+    # nothing in its place.
+    unreadable = json.dumps({"device_kind": "gpu", "rows": data["data"]})
+    path.write_text(unreadable)
+    assert pick_store._read(str(path)) == ({}, [])
+    with pytest.raises(pick_store.Unmerged):
+        store(times)
+    assert path.read_text() == unreadable
 
 
 def _placements(tmp_path, monkeypatch, *, host_pick=False):

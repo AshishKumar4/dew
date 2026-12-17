@@ -178,11 +178,12 @@ def _read(path: str) -> tuple[_Store, list]:
         return {}, []
 
 
-def _partitioned(path: str, held: bytes | None) -> tuple[_Store, list]:
-    """Read each launch independently. Keep a foreign entry intact for the checkout that wrote it."""
+def _partitioned(path: str, held: bytes | None, *, merging: bool = False) -> tuple[_Store, list]:
+    """Read each launch independently. Keep a foreign entry intact for the checkout that wrote it. A writer
+    merging into the store (`merging`, `_store`) reads it strictly (`_stored`)."""
     ours: _Store = {}
     foreign = []
-    for entry in _stored(path, held):
+    for entry in _stored(path, held, merging=merging):
         try:
             launch = _launch(entry)
             timings = _timings(entry.get("timings"))
@@ -192,14 +193,26 @@ def _partitioned(path: str, held: bytes | None) -> tuple[_Store, list]:
     return ours, foreign
 
 
-def _stored(path: str, held: bytes | None) -> list:
+class Unmerged(RuntimeError):
+    """A store a writer cannot read (`_store`): its bytes kept as they are, the measurements not stored."""
+
+
+def _stored(path: str, held: bytes | None, *, merging: bool = False) -> list:
     """The entries of the store at `path` holding `held` (`tuning._contents`), as JSON; none where it is
-    missing or no store."""
+    missing. Where it is no store: none to a lookup, its picks measured anew; to a writer merging into it
+    (`merging`), `Unmerged`, raised before anything is published, so no store's measurements are replaced
+    by a run's alone."""
     if held is None:
         return []
     try:
-        return list(json.loads(held)["data"])
+        data = json.loads(held)["data"]
+        if not isinstance(data, list):
+            raise TypeError(f"its data is no list: {type(data).__name__}")
+        return data
     except (ValueError, KeyError, TypeError, RecursionError) as error:
+        if merging:
+            raise Unmerged(f"the kernel picks at {path} are no store this checkout reads ({error}): they are "
+                           "kept, and this run's measurements are not stored") from error
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
         return []
 
@@ -223,7 +236,7 @@ def _store(device_kind: str, fresh: _Fresh) -> None:
     path = _cache.kernel_picks_path(device_kind)
 
     def merged(held: bytes | None) -> str:
-        stored, foreign = _partitioned(path, held)
+        stored, foreign = _partitioned(path, held, merging=True)
         entries = []
         for key, (description, timings) in fresh.items():
             # A failed rerun never erases a timing. Narrow searches keep other configs' measurements.
