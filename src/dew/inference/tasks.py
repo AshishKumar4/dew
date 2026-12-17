@@ -324,8 +324,9 @@ def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
 
 
 @functools.cache
-def cache_sized(model: nn.Module, capacity: int | None) -> nn.Module:
-    """Return `model` with a decode cache of `capacity` slots, one model per capacity.
+def cache_sized(model: nn.Module, capacity: int | None, *, merging: bool = False) -> nn.Module:
+    """Return `model` with a decode cache of `capacity` slots, one model per capacity; `merging`, a cache
+    whose rows merge into `model`'s own (`CacheCapacity.with_cache_capacity`).
 
     A `CacheCapacity` model gives the same model at another cache size, a
     wrapper sizing the decoder it holds; any other model keeps its own cache.
@@ -335,7 +336,7 @@ def cache_sized(model: nn.Module, capacity: int | None) -> nn.Module:
     """
     if capacity is None or not isinstance(model, CacheCapacity):
         return model
-    return model.with_cache_capacity(capacity)
+    return model.with_cache_capacity(capacity, merging=merging)
 
 
 def _requested(generated: Generation, budget: int, padding: int) -> Generation:
