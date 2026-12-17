@@ -273,3 +273,25 @@ def test_a_softmax_tangents_direction_is_typed_and_placed_as_its_probabilities_v
     for got, want in zip(found, whole, strict=True):
         assert placed is None or got.sharding.is_equivalent_to(placed, 2), got.sharding
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_a_softmaxs_pullback_runs_pytorchs_backward_by_default_and_its_pivot_under_the_accurate_forms():
+    """A softmax's pullback (`categorical.softmax_tangent`, every `categorical.probabilities`' reverse, a
+    router's among them) lowers under the default forms to PyTorch's softmax backward, `p (g - sum p g)`:
+    one sum over the classes and no bit of a float read as an integer; under the accurate forms to its
+    pivoted form, whose exact sums read the floats' bits (row 16500: every router's backward took the exact
+    form)."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
+    probability = jax.nn.softmax(jnp.asarray([[0.5, -1.0, 2.0, 0.0]], jnp.float32), axis=-1)
+    cotangent = jnp.asarray([[1.0, 2.0, -0.5, 3.0]], jnp.float32)
+
+    def lowered() -> str:
+        return jax.jit(categorical.softmax_tangent).lower(probability, cotangent).as_text()
+
+    plain = lowered()
+    with run_precision(Numerics(forms="accurate")):
+        accurate = lowered()
+    assert plain.count("stablehlo.reduce") == 1 and "bitcast_convert" not in plain, plain
+    assert "bitcast_convert" in accurate

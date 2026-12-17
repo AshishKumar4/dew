@@ -52,11 +52,12 @@ def log_probs(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
 
 def probabilities(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
     """The probabilities over the last axis (`jax.nn.softmax`). Their derivative is softmax's,
-    `p (dz - sum p dz)`, but at the most probable class, which takes the other classes' derivative
-    summed, negated, so a row's derivative sums to zero: softmax's own subtracts two near-equal terms
-    there once its probability nears one, keeping only their rounding (as a label's `p - 1` does,
-    arXiv:2610.31642, eq. 4), while the others' sum keeps their precision: its reverse mode's first order
-    (`softmax_tangent`), its forward mode and every higher order JAX's of the softmax."""
+    `p (dz - sum p dz)`, PyTorch's softmax backward; under the accurate forms, at the most probable class
+    the other classes' derivative summed, negated, so a row's derivative sums to zero: softmax's own
+    subtracts two near-equal terms there once its probability nears one, keeping only their rounding (as a
+    label's `p - 1` does, arXiv:2610.31642, eq. 4), while the others' sum keeps their precision: its
+    reverse mode's first order (`softmax_tangent`), its forward mode and every higher order JAX's of the
+    softmax."""
     return _probabilities(widened(logits, where))
 
 
@@ -66,23 +67,32 @@ def _softmax(logits: jax.Array) -> jax.Array:
 
 
 def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
-    """A softmax's tangent over the last axis at its `probability` along `d_logits`: `p (dz - sum p dz)`
-    taken from each entry's difference to the most probable class's (the pivot), so a constant direction,
-    whatever the probabilities' rounded sum, maps to zero exactly, and the pivot's entry the others' summed
-    and negated, so a row's derivative sums to zero (`probabilities`): the one statement of it, every softmax
-    of Dew's differentiated by it at its first order (`tangent_at_logits`). The map is `diag(p) - p p^T`,
-    symmetric, so reverse mode runs this same expression on the cotangent (`generation.linear_map`),
-    PyTorch's softmax backward, no division among it; a constant cotangent pulls back to zero as a constant
-    direction maps there (centering on `sum p dz` gave `[0, -17]`'s constant cotangent
-    near float32's end a gradient of 2^79), each entry centered on its own value at its own scale
-    (`_softmax_moved`). The direction is typed as the probabilities vary and placed, so its cotangent is
-    summed back to its own (a replicated direction beside split probabilities took a
-    split cotangent)."""
+    """A softmax's tangent over the last axis at its `probability` along `d_logits`, `p (dz - sum p dz)`
+    (`probabilities`): the one statement of it, every softmax of Dew's differentiated by it at its first
+    order (`tangent_at_logits`). The map is `diag(p) - p p^T`, symmetric, so reverse mode runs this same
+    expression on the cotangent (`generation.linear_map`): under the default forms as written, PyTorch's
+    softmax backward, a product, a sum and a difference an entry (`_softmax_direct`; row 16500: every
+    router's backward took the accurate form's exact arithmetic); under the accurate forms each entry from
+    its difference to the most probable class's (the pivot), so a constant direction, whatever the
+    probabilities' rounded sum, maps to zero exactly, and the pivot's entry the others' summed and negated,
+    so a row's derivative sums to zero; a constant cotangent pulls back to zero as a constant direction maps
+    there (centering on `sum p dz` gave `[0, -17]`'s constant cotangent near float32's end a gradient of
+    2^79), each entry centered on its own value at its own scale (`_softmax_moved`). The direction is typed
+    as the probabilities vary and placed, so its cotangent is summed back to its own (a replicated direction
+    beside split probabilities took a split cotangent)."""
     from dew.nn import sharding
-    from dew.nn.kernels.generation import linear_map
+    from dew.nn.kernels.generation import linear_map, numerics
 
     moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
-    return linear_map(_softmax_moved, _softmax_moved, probability, moving)
+    moved = _softmax_moved if numerics().forms == "accurate" else _softmax_direct
+    return linear_map(moved, moved, probability, moving)
+
+
+def _softmax_direct(probability: jax.Array, moving: jax.Array) -> jax.Array:
+    """`softmax_tangent`'s map of `moving` at `probability` under the default forms, its own transpose:
+    PyTorch's softmax backward, `p (m - sum p m)` (`_softmax_backward_data`), in the probabilities'
+    precision, at least float32 (`widened`)."""
+    return probability * (moving - jnp.sum(probability * moving, axis=-1, keepdims=True))
 
 
 def tangent_at_logits(logits: jax.Array, probability: jax.Array, d_logits: jax.Array) -> jax.Array:
