@@ -399,6 +399,13 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks():
     assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launched), launched
     assert_as_exact(jax.jit(summed), jax.jit(whole), draw, "row partials of whole-tile groups", seeds=SEEDS,
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
+    # Its capability read at the call's sizes (`gemm.epilogue_capable`'s `group_sizes`): groups starting
+    # mid-tile decline.
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.bfloat16, epilogue=Hook(ROW_SUMMED),
+                                         group_sizes=np.asarray(held, np.int32))
+                   for held in (sizes, (100, 156, 128))]
+    assert capable == [True, False], capable
 
 
 @pytest.mark.parametrize("name", ["sm90", "sm100"])
