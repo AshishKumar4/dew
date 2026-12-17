@@ -307,17 +307,15 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
 def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     """A retention of each exited row's last pass in a pool a run's bank keeps in host memory
     (`kv_cache.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
-    compile-only H100, moves a slot at a time between host and device memory: every placement of a value in
-    either memory (`annotate_device_placement`) is a slot of one layer's page, `[1, heads, 1, 1, head_dim]`,
-    or the bank the call takes and returns, none a page or a layer's pool (row 17480's review: each token
-    read its page twice and wrote it back whole)."""
-    import re
-
+    compile-only H100, moves a slot at a time between host and device memory: every value it places in either
+    memory (`device_put`) is a slot of one layer's page, `[1, heads, 1, 1, head_dim]`, none a page or a
+    layer's pool (row 17480's review: each token read its page twice and wrote it back whole)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for
 
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kv_cache import CURSOR, TABLE, CallTokens, kept_rows
+    from dew.nn.programs import equations
 
     layers, heads, pages, size, dim, rows = 2, 2, 8, 4, 16, 2
     mesh = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 1)), ("rows",))
@@ -335,9 +333,9 @@ def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
                          CallTokens((rows, 1)))["layers_0_1"]["attention"]["cached_key"]
 
     with compiling_for("sm90", mesh):
-        lowered = jax.jit(retained, out_shardings=host).trace(bank, bank, table, cursor, exited).lower()
-        lowered.compile()
-    placed = {tuple(int(each) for each in shape.split("x")[:-1]) for shape in re.findall(
-        r"custom_call @annotate_device_placement\(.*?\) -> tensor<([0-9x]+x\w+)>", lowered.as_text())}
-    assert (1, heads, 1, 1, dim) in placed, placed
-    assert placed <= {(1, heads, 1, 1, dim), bank.shape}, placed
+        traced = jax.jit(retained, out_shardings=host).trace(bank, bank, table, cursor, exited)
+        traced.lower().compile()
+    # Every value the program places in a memory of its own, at any depth of its loops.
+    placed = {tuple(var.aval.shape) for equation in equations(traced.jaxpr)
+              if equation.primitive.name == "device_put" for var in equation.outvars}
+    assert placed == {(1, heads, 1, 1, dim)}, placed
