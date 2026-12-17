@@ -4,8 +4,9 @@
 //! is computed here from earlier steps, and the seeds are what the verdict holds under.
 
 use super::kernel::{
-    BinaryPrim, CheckedDag, CheckedOp, UnaryPrim, binary_code, check_layout, compare_code,
-    names_str, reduce_code, shaped_code, spans_ok, unary_code,
+    BinaryPrim, CheckedDag, CheckedOp, DtypeKind, Language, NodeType, TermContract, UnaryPrim,
+    binary_code, check_layout, compare_code, index_of, names_str, reduce_code, shaped_code,
+    sort_dag, spans_ok, type_term_dag, unary_code,
 };
 
 /// How closely two terms agree: bit for bit (`Exact`); as exact real values, their rounding
@@ -97,7 +98,8 @@ pub enum Head {
 /// children (row numbers) are `pat_children[pat_indptr[g]..pat_indptr[g + 1]]`. Its guards are
 /// `guards[guard_rows[r]..guard_rows[r + 1]]`, guard `g`'s arguments (row numbers)
 /// `guard_args[guard_indptr[g]..guard_indptr[g + 1]]`. Fact kind `k` survives agreement up to
-/// `facts[k]` (a shape every rewrite, a value's sign only an exact one). A string atom in a
+/// `facts[k]` (a shape every rewrite, a value's sign only an exact one), and holds only of terms
+/// whose values are never zero where `nonzero[k]` (a positive radicand). A string atom in a
 /// pattern indexes the table's own strings, `str_bytes[str_indptr[s]..str_indptr[s + 1]]`, and
 /// matches a term's string of the same bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +117,7 @@ pub struct RuleTable {
     pub guard_indptr: Vec<usize>,
     pub guard_args: Vec<usize>,
     pub facts: Vec<Level>,
+    pub nonzero: Vec<bool>,
     pub str_bytes: Vec<u8>,
     pub str_indptr: Vec<usize>,
 }
@@ -155,12 +158,21 @@ pub struct Claim {
     pub extracted: usize,
 }
 
+/// How a statement's terms are typed: a `Term` arena by JAX's rules under its frozen job's contract,
+/// or a `Token`/`Affine` or `Chunk` arena by its language's sorts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sorting {
+    Term(TermContract),
+    Lang(Language),
+}
+
 /// What the caller asks a certificate to prove, over the term arena the caller anchors to its frozen
-/// job: the seeds it vouches for and, in order, the claims it expects. A certificate supplies none
-/// of it.
+/// job (typed as `sorting` says): the seeds it vouches for and, in order, the claims it expects. A
+/// certificate supplies none of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     pub terms: CheckedDag,
+    pub sorting: Sorting,
     pub seeds: Vec<Seed>,
     pub seed_indptr: Vec<usize>,
     pub seed_args: Vec<usize>,
@@ -180,7 +192,8 @@ pub struct EquationalCert {
 /// Why a certificate is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertFault {
-    /// The statement's terms or seed spans, or the certificate's step spans, are malformed.
+    /// The statement's terms, their types or seed spans, or the certificate's step spans, are
+    /// malformed.
     Layout,
     /// The rule table is malformed: a span out of shape, a pattern string it does not hold, or a
     /// row's guard or head argument outside the row's pattern nodes.
@@ -261,12 +274,15 @@ fn agreement(replay: &Replay, i: usize, s: usize) -> Result<(usize, usize, Level
 }
 
 /// Whether operator `op`'s result keeps the real value it has when operand `j` changes for one
-/// equal to it in the reals, for every dtype the kernel admits: only where `op` is known to read no
-/// more of that operand than its real value. A divisor's, `pow`'s base's, `atan2`'s and
-/// `integer_pow`'s zero sign, the side of a complex branch cut `log`, `log2`, `log1p`, `sqrt` and
-/// `rsqrt` take (−1+0i against −1−0i), and a bitcast's or a bitwise operator's bits, are read; so is
-/// anything not listed.
-fn respects_reals(op: CheckedOp, j: usize) -> bool {
+/// equal to it in the reals, given whether both operands are of a real dtype (`real`), whether the
+/// operand's value is never zero (`nonzero`) and whether `op` is an `integer_pow` whose frozen
+/// exponent is nonnegative (`whole`, a polynomial in its base): only where `op` is known to read no
+/// more of that operand than its real value. A zero's sign is read by a divisor, `integer_pow`'s
+/// base under a negative exponent, `pow`'s base and `rsqrt`, unless the operand is never zero; the
+/// side of a complex branch cut (−1+0i against −1−0i) by `log`, `log2`, `log1p`, `sqrt`, `rsqrt`
+/// and `pow`'s base, unless the operand is real; and always by `atan2`, a bitcast, a bitwise
+/// operator and anything not listed.
+fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool, whole: bool) -> bool {
     match op {
         CheckedOp::TermBinary(p) => match p {
             BinaryPrim::Add
@@ -274,30 +290,34 @@ fn respects_reals(op: CheckedOp, j: usize) -> bool {
             | BinaryPrim::Mul
             | BinaryPrim::Max
             | BinaryPrim::Min => true,
-            BinaryPrim::Div => j != 1,
+            BinaryPrim::Div => j != 1 || nonzero,
+            BinaryPrim::Pow => j == 1 || (real && nonzero),
             _ => false,
         },
-        CheckedOp::TermUnary(p) => matches!(
-            p,
+        CheckedOp::TermUnary(p) => match p {
             UnaryPrim::Sign
-                | UnaryPrim::Square
-                | UnaryPrim::ErfInv
-                | UnaryPrim::IsFinite
-                | UnaryPrim::OptimizationBarrier
-                | UnaryPrim::Neg
-                | UnaryPrim::Abs
-                | UnaryPrim::Exp
-                | UnaryPrim::Exp2
-                | UnaryPrim::Expm1
-                | UnaryPrim::Tanh
-                | UnaryPrim::Logistic
-                | UnaryPrim::Sin
-                | UnaryPrim::Cos
-                | UnaryPrim::Erf
-                | UnaryPrim::Floor
-                | UnaryPrim::Ceil
-                | UnaryPrim::Round
-        ),
+            | UnaryPrim::Square
+            | UnaryPrim::ErfInv
+            | UnaryPrim::IsFinite
+            | UnaryPrim::OptimizationBarrier
+            | UnaryPrim::Neg
+            | UnaryPrim::Abs
+            | UnaryPrim::Exp
+            | UnaryPrim::Exp2
+            | UnaryPrim::Expm1
+            | UnaryPrim::Tanh
+            | UnaryPrim::Logistic
+            | UnaryPrim::Sin
+            | UnaryPrim::Cos
+            | UnaryPrim::Erf
+            | UnaryPrim::Floor
+            | UnaryPrim::Ceil
+            | UnaryPrim::Round => true,
+            UnaryPrim::Log | UnaryPrim::Log2 | UnaryPrim::Log1p | UnaryPrim::Sqrt => real,
+            UnaryPrim::Rsqrt => real && nonzero,
+            UnaryPrim::IntegerPow => nonzero || (j == 0 && whole),
+            _ => false,
+        },
         CheckedOp::TermCompare(_)
         | CheckedOp::TermSelect
         | CheckedOp::TermClamp
@@ -309,13 +329,99 @@ fn respects_reals(op: CheckedOp, j: usize) -> bool {
     }
 }
 
-/// The level joining the agreements of steps `args` cited by step `i`, child `j` of `a` agreeing
-/// with child `j` of `b`, under operator `op`: an operand agreeing only in the reals where `op`
-/// reads more of it than its real value lifts to nothing.
-fn cong_level(
+/// Whether a checked node's type is a term of a real dtype (boolean, integer or float, not
+/// complex).
+fn real_ty(sorting: &Sorting, t: &NodeType) -> bool {
+    match (sorting, t) {
+        (Sorting::Term(c), NodeType::Term(a)) => {
+            (a.dtype as usize) < c.dtypes.len()
+                && matches!(
+                    c.dtypes[a.dtype as usize].kind,
+                    DtypeKind::Bool | DtypeKind::Int | DtypeKind::Uint | DtypeKind::Float
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Which of the statement's nodes are terms of a real dtype, from their checked types.
+fn real_nodes(sorting: &Sorting, types: &[NodeType]) -> Vec<bool> {
+    let mut real = Vec::new();
+    let mut n = 0;
+    while n < types.len() {
+        real.push(real_ty(sorting, &types[n]));
+        n += 1;
+    }
+    real
+}
+
+/// Whether a step before `i` concluded a fact, of a kind the table marks never zero, of node `n`
+/// alone.
+fn nonzero_at(table: &RuleTable, replay: &Replay, i: usize, n: usize) -> bool {
+    let mut found = false;
+    let mut s = 0;
+    while !found && s < i {
+        if let Concl::Holds(kind, start, end) = replay.concls[s] {
+            found = (kind as usize) < table.nonzero.len()
+                && table.nonzero[kind as usize]
+                && end - start == 1
+                && replay.concl_args[start] == n;
+        }
+        s += 1;
+    }
+    found
+}
+
+/// Whether node `n` is an `integer_pow` whose frozen exponent is nonnegative: a polynomial in its
+/// base.
+fn whole_pow(stmt: &Statement, n: usize) -> bool {
+    match (&stmt.sorting, stmt.terms.ops[n]) {
+        (Sorting::Term(c), CheckedOp::TermUnary(UnaryPrim::IntegerPow)) => {
+            let ch = children(&stmt.terms, n);
+            ch.len() == 2
+                && match stmt.terms.ops[ch[1]] {
+                    CheckedOp::IntLit(v) => match index_of(v, c.params.len()) {
+                        Some(k) => c.params[k].exponent >= 0,
+                        None => false,
+                    },
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Whether operand `j` of `op`, agreeing in the reals with its counterpart, lifts through `op` at
+/// step `i`: for whether both are of a real dtype (`real`) and whether `op` is a polynomial
+/// `integer_pow` (`whole`), and, only where `op` needs it, whether a step before `i` concluded node
+/// `n` never zero.
+#[allow(clippy::too_many_arguments)]
+fn lifts(
+    table: &RuleTable,
     replay: &Replay,
     i: usize,
     op: CheckedOp,
+    j: usize,
+    real: bool,
+    whole: bool,
+    n: usize,
+) -> bool {
+    respects_reals(op, j, real, false, whole)
+        || (respects_reals(op, j, real, true, whole) && nonzero_at(table, replay, i, n))
+}
+
+/// The level joining the agreements of steps `args` cited by step `i`, child `j` of `a` agreeing
+/// with child `j` of `b`, under operator `op`: an operand agreeing only in the reals where `op`
+/// reads more of it than its real value, for the operands' dtypes (`real`, per node), whether `op`
+/// is a polynomial `integer_pow` (`whole`) and the facts concluded of them, lifts to nothing.
+#[allow(clippy::too_many_arguments)]
+fn cong_level(
+    table: &RuleTable,
+    real: &[bool],
+    replay: &Replay,
+    i: usize,
+    op: CheckedOp,
+    whole: bool,
     left: &[usize],
     right: &[usize],
     args: &[usize],
@@ -328,7 +434,18 @@ fn cong_level(
             Ok((x, y, l)) => {
                 if x != left[j] || y != right[j] {
                     fault = Some(CertFault::Premise);
-                } else if matches!(l, Level::Reorders) && !respects_reals(op, j) {
+                } else if matches!(l, Level::Reorders)
+                    && !lifts(
+                        table,
+                        replay,
+                        i,
+                        op,
+                        j,
+                        real[left[j]] && real[right[j]],
+                        whole,
+                        left[j],
+                    )
+                {
                     fault = Some(CertFault::Level);
                 } else {
                     level = join(level, l);
@@ -345,9 +462,12 @@ fn cong_level(
 }
 
 /// `Cong(a, b)` at step `i`.
+#[allow(clippy::too_many_arguments)]
 fn cong(
     stmt: &Statement,
     cert: &EquationalCert,
+    table: &RuleTable,
+    real: &[bool],
     replay: &Replay,
     i: usize,
     a: usize,
@@ -366,7 +486,18 @@ fn cong(
     {
         return Err(CertFault::Cong);
     }
-    let level = cong_level(replay, i, stmt.terms.ops[a], left, right, args)?;
+    let whole = whole_pow(stmt, a);
+    let level = cong_level(
+        table,
+        real,
+        replay,
+        i,
+        stmt.terms.ops[a],
+        whole,
+        left,
+        right,
+        args,
+    )?;
     Ok(Concl::Eq(a, b, level))
 }
 
@@ -937,6 +1068,7 @@ fn step(
     stmt: &Statement,
     cert: &EquationalCert,
     table: &RuleTable,
+    real: &[bool],
     replay: &mut Replay,
     i: usize,
 ) -> Result<Concl, CertFault> {
@@ -961,7 +1093,7 @@ fn step(
                 Err(CertFault::Premise)
             }
         }
-        CertStep::Cong(a, b) => cong(stmt, cert, replay, i, a, b),
+        CertStep::Cong(a, b) => cong(stmt, cert, table, real, replay, i, a, b),
         CertStep::Rule(r, dir) => rule(stmt, cert, table, replay, i, r, dir),
         CertStep::Seed(f) => seed(stmt, replay, f),
         CertStep::FactCong(s) => fact_cong(cert, table, replay, i, s),
@@ -969,7 +1101,7 @@ fn step(
 }
 
 /// Whether every index in `xs` is below `n`.
-fn all_below(xs: &[usize], n: usize) -> bool {
+pub(crate) fn all_below(xs: &[usize], n: usize) -> bool {
     let mut k = 0;
     while k < xs.len() && xs[k] < n {
         k += 1;
@@ -1019,6 +1151,7 @@ fn table_laid(t: &RuleTable) -> bool {
         && t.heads.len() == rows
         && spans_ok(&t.head_indptr, t.head_args.len())
         && t.head_indptr.len() - 1 == rows
+        && t.nonzero.len() == t.facts.len()
         && pat_strs_named(t);
     let mut r = 0;
     while ok && r < rows {
@@ -1053,6 +1186,19 @@ pub fn check_cert(
             fault: CertFault::Layout,
         });
     }
+    let types = match &stmt.sorting {
+        Sorting::Term(c) => type_term_dag(&stmt.terms, c),
+        Sorting::Lang(l) => sort_dag(&stmt.terms, *l),
+    };
+    let real = match types {
+        Ok(t) => real_nodes(&stmt.sorting, &t),
+        Err(_) => {
+            return Err(CertRejected {
+                step: 0,
+                fault: CertFault::Layout,
+            });
+        }
+    };
     let mut replay = Replay {
         concls: Vec::new(),
         concl_args: Vec::new(),
@@ -1060,7 +1206,7 @@ pub fn check_cert(
     let mut fault = None;
     let mut i = 0;
     while fault.is_none() && i < cert.steps.len() {
-        match step(stmt, cert, table, &mut replay, i) {
+        match step(stmt, cert, table, &real, &mut replay, i) {
             Ok(c) => {
                 replay.concls.push(c);
                 i += 1;
@@ -1122,9 +1268,14 @@ fn claim_level(replay: &Replay, claim: Claim, proof: usize) -> Option<Level> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validate::kernel::{Aval, DtypeInfo, ParamContract, ParamPrim};
 
     const IS_ZERO: u16 = 0;
     const SHAPE: u16 = 1;
+    const POSITIVE: u16 = 2;
+    const F32: u32 = 0;
+    const BOOL: u32 = 1;
+    const C64: u32 = 2;
     const ADD: Pat = Pat::Op(CheckedOp::TermBinary(BinaryPrim::Add));
 
     /// Row 0: `x + z = x` over integers where `z` is zero (a fact), exact. Row 1: `a + b = b + a`, reordered.
@@ -1152,84 +1303,147 @@ mod tests {
             guards: vec![Guard::Fact(IS_ZERO)],
             guard_indptr: vec![0, 1],
             guard_args: vec![1],
-            facts: vec![Level::Exact, Level::Bounded],
+            facts: vec![Level::Exact, Level::Bounded, Level::Reorders],
+            nonzero: vec![false, false, true],
             str_bytes: vec![],
             str_indptr: vec![0],
         }
     }
 
-    /// Terms: 0 `0`, 1 `x = leaf(0)`, 2 `1`, 3 `z = literal(1)`, 4 param `0`, 5 `x + z`, 6 `z + x`,
-    /// 7 `sign(x + z)`, 8 `sign(x)`, 9 `2`, 10 `p = literal(2)`, 11 `3`, 12 `n = literal(3)`,
-    /// 13 `x / p`, 14 `x / n`, 15 `p / x`, 16 `n / x`, 17 `4`, 18 `q = literal(4)`, 19 `5`,
-    /// 20 `r = literal(5)`, 21 `q' = literal(4)`, 22 `log(q)`, 23 `log(r)`, 24 `log(q')`.
+    /// Terms, every one a scalar: 0-6 the integers `0`-`6`; 7 `x = leaf(0)`; 8 `z = literal(0)`;
+    /// 9 `x + z`; 10 `z + x`; 11 `sign(x + z)`; 12 `sign(x)`; 13 `p = literal(1)` (+0); 14
+    /// `n = literal(2)` (-0); 15 `x / p`; 16 `x / n`; 17 `p / x`; 18 `n / x`; 19 `q = literal(3)`
+    /// (complex -1+0i); 20 `r = literal(4)` (complex -1-0i); 21 `q' = literal(3)`; 22 `log(q)`; 23
+    /// `log(r)`; 24 `log(q')`; 25 `s = literal(5)` (a positive radicand); 26 `s' = literal(6)`; 27
+    /// `rsqrt(s)`; 28 `rsqrt(s')`; 29 `sqrt(s)`; 30 `sqrt(s')`; 31 the integer `7`; 32 `p ** 2`; 33
+    /// `n ** 2`; 34 `p ** -1`; 35 `n ** -1`. Parameters: 0 `add`, 1 `sign`, 2 `div`, 3 `log`, 4
+    /// `rsqrt`, 5 `sqrt`, 6 `integer_pow` `y = 2`, 7 `integer_pow` `y = -1`.
     fn terms() -> CheckedDag {
-        let ops = vec![
-            CheckedOp::IntLit(0),
-            CheckedOp::TermLeaf,
-            CheckedOp::IntLit(1),
-            CheckedOp::TermLiteral,
-            CheckedOp::IntLit(0),
-            CheckedOp::TermBinary(BinaryPrim::Add),
-            CheckedOp::TermBinary(BinaryPrim::Add),
-            CheckedOp::TermUnary(UnaryPrim::Sign),
-            CheckedOp::TermUnary(UnaryPrim::Sign),
-            CheckedOp::IntLit(2),
-            CheckedOp::TermLiteral,
-            CheckedOp::IntLit(3),
-            CheckedOp::TermLiteral,
-            CheckedOp::TermBinary(BinaryPrim::Div),
-            CheckedOp::TermBinary(BinaryPrim::Div),
-            CheckedOp::TermBinary(BinaryPrim::Div),
-            CheckedOp::TermBinary(BinaryPrim::Div),
-            CheckedOp::IntLit(4),
-            CheckedOp::TermLiteral,
-            CheckedOp::IntLit(5),
-            CheckedOp::TermLiteral,
-            CheckedOp::TermLiteral,
-            CheckedOp::TermUnary(UnaryPrim::Log),
-            CheckedOp::TermUnary(UnaryPrim::Log),
-            CheckedOp::TermUnary(UnaryPrim::Log),
+        let add = CheckedOp::TermBinary(BinaryPrim::Add);
+        let div = CheckedOp::TermBinary(BinaryPrim::Div);
+        let sign = CheckedOp::TermUnary(UnaryPrim::Sign);
+        let log = CheckedOp::TermUnary(UnaryPrim::Log);
+        let pow = CheckedOp::TermUnary(UnaryPrim::IntegerPow);
+        let nodes: [(CheckedOp, &[usize]); 36] = [
+            (CheckedOp::IntLit(0), &[]),
+            (CheckedOp::IntLit(1), &[]),
+            (CheckedOp::IntLit(2), &[]),
+            (CheckedOp::IntLit(3), &[]),
+            (CheckedOp::IntLit(4), &[]),
+            (CheckedOp::IntLit(5), &[]),
+            (CheckedOp::IntLit(6), &[]),
+            (CheckedOp::TermLeaf, &[0]),
+            (CheckedOp::TermLiteral, &[0]),
+            (add, &[7, 8, 0]),
+            (add, &[8, 7, 0]),
+            (sign, &[9, 1]),
+            (sign, &[7, 1]),
+            (CheckedOp::TermLiteral, &[1]),
+            (CheckedOp::TermLiteral, &[2]),
+            (div, &[7, 13, 2]),
+            (div, &[7, 14, 2]),
+            (div, &[13, 7, 2]),
+            (div, &[14, 7, 2]),
+            (CheckedOp::TermLiteral, &[3]),
+            (CheckedOp::TermLiteral, &[4]),
+            (CheckedOp::TermLiteral, &[3]),
+            (log, &[19, 3]),
+            (log, &[20, 3]),
+            (log, &[21, 3]),
+            (CheckedOp::TermLiteral, &[5]),
+            (CheckedOp::TermLiteral, &[6]),
+            (CheckedOp::TermUnary(UnaryPrim::Rsqrt), &[25, 4]),
+            (CheckedOp::TermUnary(UnaryPrim::Rsqrt), &[26, 4]),
+            (CheckedOp::TermUnary(UnaryPrim::Sqrt), &[25, 5]),
+            (CheckedOp::TermUnary(UnaryPrim::Sqrt), &[26, 5]),
+            (CheckedOp::IntLit(7), &[]),
+            (pow, &[13, 6]),
+            (pow, &[14, 6]),
+            (pow, &[13, 31]),
+            (pow, &[14, 31]),
         ];
-        let kids: [&[usize]; 25] = [
-            &[],
-            &[0],
-            &[],
-            &[2],
-            &[],
-            &[1, 3, 4],
-            &[3, 1, 4],
-            &[5, 4],
-            &[1, 4],
-            &[],
-            &[9],
-            &[],
-            &[11],
-            &[1, 10, 4],
-            &[1, 12, 4],
-            &[10, 1, 4],
-            &[12, 1, 4],
-            &[],
-            &[17],
-            &[],
-            &[19],
-            &[17],
-            &[18, 4],
-            &[20, 4],
-            &[21, 4],
-        ];
-        let mut child_indptr = vec![0];
-        let mut child_indices = Vec::new();
-        for k in kids {
-            child_indices.extend_from_slice(k);
-            child_indptr.push(child_indices.len());
-        }
-        CheckedDag {
-            ops,
-            child_indptr,
-            child_indices,
+        let mut dag = CheckedDag {
+            ops: Vec::new(),
+            child_indptr: vec![0],
+            child_indices: Vec::new(),
             str_bytes: vec![],
             str_indptr: vec![0],
-            root: 8,
+            root: 30,
+        };
+        for (op, kids) in nodes {
+            dag.ops.push(op);
+            dag.child_indices.extend_from_slice(kids);
+            dag.child_indptr.push(dag.child_indices.len());
+        }
+        dag
+    }
+
+    /// The frozen contract `terms()` is typed under: `x` and every literal an `f32` scalar but `q`
+    /// and `r`, `complex64` ones.
+    fn contract() -> TermContract {
+        let scalar = |dtype| Aval {
+            dims: vec![],
+            dtype,
+        };
+        let param = |prim| ParamContract {
+            prim,
+            axes: vec![],
+            dims: vec![],
+            out_dtype: None,
+            exponent: 0,
+            dot: None,
+        };
+        TermContract {
+            dtypes: vec![
+                DtypeInfo {
+                    kind: DtypeKind::Float,
+                    bits: 32,
+                    real: F32,
+                },
+                DtypeInfo {
+                    kind: DtypeKind::Bool,
+                    bits: 8,
+                    real: BOOL,
+                },
+                DtypeInfo {
+                    kind: DtypeKind::Complex,
+                    bits: 64,
+                    real: F32,
+                },
+            ],
+            bool_dtype: BOOL,
+            leaves: vec![scalar(F32)],
+            literals: vec![
+                scalar(F32),
+                scalar(F32),
+                scalar(F32),
+                scalar(C64),
+                scalar(C64),
+                scalar(F32),
+                scalar(F32),
+            ],
+            states: vec![],
+            params: vec![
+                param(ParamPrim::Binary(BinaryPrim::Add)),
+                param(ParamPrim::Unary(UnaryPrim::Sign)),
+                param(ParamPrim::Binary(BinaryPrim::Div)),
+                param(ParamPrim::Unary(UnaryPrim::Log)),
+                param(ParamPrim::Unary(UnaryPrim::Rsqrt)),
+                param(ParamPrim::Unary(UnaryPrim::Sqrt)),
+                ParamContract {
+                    exponent: 2,
+                    ..param(ParamPrim::Unary(UnaryPrim::IntegerPow))
+                },
+                ParamContract {
+                    exponent: -1,
+                    ..param(ParamPrim::Unary(UnaryPrim::IntegerPow))
+                },
+            ],
+            roots: vec![],
+            trailing_roots: true,
+            rescaled: vec![],
+            markers: false,
+            root_sides: None,
         }
     }
 
@@ -1248,10 +1462,12 @@ mod tests {
             step_indptr.push(step_args.len());
         }
         // Seeds: 0 `z` is zero, 1 `x + z` has a shape, 2 `x + z` is zero, 3 `z + x` and `x + z`
-        // equal in the reals, 4 `p` (+0) and `n` (−0) equal in the reals, 5 `q` (−1+0i) and `r`
-        // (−1−0i) equal in the reals, 6 `q` and `q'` bit for bit (the same literal).
+        // equal in the reals, 4 `p` (+0) and `n` (-0) equal in the reals, 5 `q` (-1+0i) and `r`
+        // (-1-0i) equal in the reals, 6 `q` and `q'` bit for bit (the same literal), 7 `s` and
+        // `s'` equal in the reals, 8 `s` positive.
         let statement = Statement {
             terms: terms(),
+            sorting: Sorting::Term(contract()),
             seeds: vec![
                 Seed::Fact(IS_ZERO),
                 Seed::Fact(SHAPE),
@@ -1260,9 +1476,11 @@ mod tests {
                 Seed::Union(Level::Reorders),
                 Seed::Union(Level::Reorders),
                 Seed::Union(Level::Exact),
+                Seed::Union(Level::Reorders),
+                Seed::Fact(POSITIVE),
             ],
-            seed_indptr: vec![0, 1, 2, 3, 5, 7, 9, 11],
-            seed_args: vec![3, 5, 5, 6, 5, 10, 12, 18, 20, 18, 21],
+            seed_indptr: vec![0, 1, 2, 3, 5, 7, 9, 11, 13, 14],
+            seed_args: vec![8, 9, 9, 10, 9, 13, 14, 19, 20, 19, 21, 25, 26, 25],
             claims: claims
                 .iter()
                 .map(|&(source, extracted, _)| Claim { source, extracted })
@@ -1286,9 +1504,9 @@ mod tests {
         let c = case(
             vec![
                 (CertStep::Seed(0), vec![]),
-                (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
+                (CertStep::Rule(0, Dir::Fwd), vec![7, 8, 0, 9, 0]),
             ],
-            vec![(5, 1, 1)],
+            vec![(9, 7, 1)],
         );
         assert_eq!(check(&c), Ok(vec![Level::Exact]));
     }
@@ -1300,13 +1518,13 @@ mod tests {
         let c = case(
             vec![
                 (CertStep::Seed(0), vec![]),
-                (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
-                (CertStep::Rule(1, Dir::Fwd), vec![1, 3, 4, 5, 6]),
+                (CertStep::Rule(0, Dir::Fwd), vec![7, 8, 0, 9, 0]),
+                (CertStep::Rule(1, Dir::Fwd), vec![7, 8, 0, 9, 10]),
                 (CertStep::Trans(2, 1), vec![]),
-                (CertStep::Refl(4), vec![]),
-                (CertStep::Cong(7, 8), vec![1, 4]),
+                (CertStep::Refl(1), vec![]),
+                (CertStep::Cong(11, 12), vec![1, 4]),
             ],
-            vec![(7, 8, 5), (6, 1, 3)],
+            vec![(11, 12, 5), (10, 7, 3)],
         );
         // Step 3 chains `z + x = x + z` backwards: rejected, step 2's ends do not meet step 1's.
         assert_eq!(
@@ -1319,13 +1537,13 @@ mod tests {
         let c = case(
             vec![
                 (CertStep::Seed(0), vec![]),
-                (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
-                (CertStep::Rule(1, Dir::Bwd), vec![1, 3, 4, 5, 6]),
+                (CertStep::Rule(0, Dir::Fwd), vec![7, 8, 0, 9, 0]),
+                (CertStep::Rule(1, Dir::Bwd), vec![7, 8, 0, 9, 10]),
                 (CertStep::Trans(2, 1), vec![]),
-                (CertStep::Refl(4), vec![]),
-                (CertStep::Cong(7, 8), vec![1, 4]),
+                (CertStep::Refl(1), vec![]),
+                (CertStep::Cong(11, 12), vec![1, 4]),
             ],
-            vec![(7, 8, 5), (6, 1, 3)],
+            vec![(11, 12, 5), (10, 7, 3)],
         );
         assert_eq!(check(&c), Ok(vec![Level::Exact, Level::Reorders]));
     }
@@ -1335,64 +1553,58 @@ mod tests {
         // Seed 3: `z + x` and `x + z` declared equal in the reals only.
         let c = case(
             vec![(CertStep::Seed(3), vec![]), (CertStep::Symm(0), vec![])],
-            vec![(6, 5, 0), (5, 6, 1)],
+            vec![(10, 9, 0), (9, 10, 1)],
         );
         assert_eq!(check(&c), Ok(vec![Level::Reorders, Level::Reorders]));
     }
 
     #[test]
     fn congruence_lifts_real_agreement_only_through_operands_read_for_their_value() {
-        // Seed 4: `p` (+0) and `n` (−0) agree in the reals. `x / p` and `x / n` are opposite
-        // infinities at x = 1, so a divisor agreeing only in the reals lifts to nothing.
+        let rejected = |step| {
+            Err(CertRejected {
+                step,
+                fault: CertFault::Level,
+            })
+        };
+        // `x / p` and `x / n`: +0 and -0 agree in the reals, yet the quotients are opposite
+        // infinities at x = 1. A divisor not known never zero lifts to nothing.
         let divisor = case(
             vec![
-                (CertStep::Refl(1), vec![]),
+                (CertStep::Refl(7), vec![]),
                 (CertStep::Seed(4), vec![]),
-                (CertStep::Refl(4), vec![]),
-                (CertStep::Cong(13, 14), vec![0, 1, 2]),
+                (CertStep::Refl(2), vec![]),
+                (CertStep::Cong(15, 16), vec![0, 1, 2]),
             ],
             vec![],
         );
-        assert_eq!(
-            check(&divisor),
-            Err(CertRejected {
-                step: 3,
-                fault: CertFault::Level
-            })
-        );
+        assert_eq!(check(&divisor), rejected(3));
         // `p / x` and `n / x`: the dividends agree in the reals, the divisor bit for bit.
         let dividend = case(
             vec![
                 (CertStep::Seed(4), vec![]),
-                (CertStep::Refl(1), vec![]),
-                (CertStep::Refl(4), vec![]),
-                (CertStep::Cong(15, 16), vec![0, 1, 2]),
+                (CertStep::Refl(7), vec![]),
+                (CertStep::Refl(2), vec![]),
+                (CertStep::Cong(17, 18), vec![0, 1, 2]),
             ],
-            vec![(15, 16, 3)],
+            vec![(17, 18, 3)],
         );
         assert_eq!(check(&dividend), Ok(vec![Level::Reorders]));
-        // `log(q)` and `log(r)`: the logarithm takes −1+0i and −1−0i to opposite sides of its
-        // branch cut (+πi against −πi), so an operand agreeing only in the reals lifts to nothing.
+        // `log(q)` and `log(r)`: a complex logarithm takes -1+0i and -1-0i to opposite sides of
+        // its branch cut (+πi against -πi).
         let branch = case(
             vec![
                 (CertStep::Seed(5), vec![]),
-                (CertStep::Refl(4), vec![]),
+                (CertStep::Refl(3), vec![]),
                 (CertStep::Cong(22, 23), vec![0, 1]),
             ],
             vec![],
         );
-        assert_eq!(
-            check(&branch),
-            Err(CertRejected {
-                step: 2,
-                fault: CertFault::Level
-            })
-        );
+        assert_eq!(check(&branch), rejected(2));
         // `log(q)` and `log(q')`: operands agreeing bit for bit lift.
         let same = case(
             vec![
                 (CertStep::Seed(6), vec![]),
-                (CertStep::Refl(4), vec![]),
+                (CertStep::Refl(3), vec![]),
                 (CertStep::Cong(22, 24), vec![0, 1]),
             ],
             vec![(22, 24, 2)],
@@ -1401,8 +1613,79 @@ mod tests {
     }
 
     #[test]
+    fn a_real_operand_known_never_zero_lifts_through_rsqrt() {
+        // An RMSNorm radicand `s` reordered into `s'`: real, and positive by seed 8.
+        let positive = case(
+            vec![
+                (CertStep::Seed(7), vec![]),
+                (CertStep::Seed(8), vec![]),
+                (CertStep::Refl(4), vec![]),
+                (CertStep::Cong(27, 28), vec![0, 2]),
+            ],
+            vec![(27, 28, 3)],
+        );
+        assert_eq!(check(&positive), Ok(vec![Level::Reorders]));
+        // Without the fact, -0 against +0 would reach `rsqrt` as opposite infinities.
+        let unknown = case(
+            vec![
+                (CertStep::Seed(7), vec![]),
+                (CertStep::Refl(4), vec![]),
+                (CertStep::Cong(27, 28), vec![0, 1]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            check(&unknown),
+            Err(CertRejected {
+                step: 2,
+                fault: CertFault::Level
+            })
+        );
+        // A real `sqrt` reads no sign of zero and has no branch cut: no fact needed.
+        let root = case(
+            vec![
+                (CertStep::Seed(7), vec![]),
+                (CertStep::Refl(5), vec![]),
+                (CertStep::Cong(29, 30), vec![0, 1]),
+            ],
+            vec![(29, 30, 2)],
+        );
+        assert_eq!(check(&root), Ok(vec![Level::Reorders]));
+    }
+
+    #[test]
+    fn an_integer_power_lifts_by_its_frozen_exponent() {
+        // `x ** 2` is a polynomial: +0 and -0 squared are both +0, with no fact needed.
+        let square = case(
+            vec![
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(6), vec![]),
+                (CertStep::Cong(32, 33), vec![0, 1]),
+            ],
+            vec![(32, 33, 2)],
+        );
+        assert_eq!(check(&square), Ok(vec![Level::Reorders]));
+        // `x ** -1` reads the zero's sign: +inf against -inf.
+        let reciprocal = case(
+            vec![
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(31), vec![]),
+                (CertStep::Cong(34, 35), vec![0, 1]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            check(&reciprocal),
+            Err(CertRejected {
+                step: 2,
+                fault: CertFault::Level
+            })
+        );
+    }
+
+    #[test]
     fn rejects_a_table_whose_rows_reach_outside_their_spans() {
-        let c = case(vec![(CertStep::Refl(4), vec![])], vec![]);
+        let c = case(vec![(CertStep::Refl(7), vec![])], vec![]);
         assert_eq!(check(&c), Ok(vec![]));
         let mut head_past_row = table();
         head_past_row.head_args[1] = 4;
@@ -1433,7 +1716,7 @@ mod tests {
         let bad_binding = case(
             vec![
                 (CertStep::Seed(0), vec![]),
-                (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 6, 0]),
+                (CertStep::Rule(0, Dir::Fwd), vec![7, 8, 0, 10, 0]),
             ],
             vec![],
         );
@@ -1447,7 +1730,7 @@ mod tests {
         let missing_fact = case(
             vec![
                 (CertStep::Seed(1), vec![]),
-                (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
+                (CertStep::Rule(0, Dir::Fwd), vec![7, 8, 0, 9, 0]),
             ],
             vec![],
         );
@@ -1477,9 +1760,9 @@ mod tests {
         let swapped = case(
             vec![
                 (CertStep::Seed(0), vec![]),
-                (CertStep::Rule(0, Dir::Fwd), vec![1, 3, 4, 5, 0]),
+                (CertStep::Rule(0, Dir::Fwd), vec![7, 8, 0, 9, 0]),
             ],
-            vec![(1, 5, 1)],
+            vec![(7, 9, 1)],
         );
         assert_eq!(
             check(&swapped),
@@ -1488,7 +1771,7 @@ mod tests {
                 fault: CertFault::Claim
             })
         );
-        let mut unproved = case(vec![(CertStep::Refl(4), vec![])], vec![(4, 4, 0)]);
+        let mut unproved = case(vec![(CertStep::Refl(7), vec![])], vec![(7, 7, 0)]);
         unproved.1.proofs.clear();
         assert_eq!(
             check(&unproved),
@@ -1505,7 +1788,7 @@ mod tests {
         let shape = case(
             vec![
                 (CertStep::Seed(1), vec![]),
-                (CertStep::Rule(1, Dir::Fwd), vec![1, 3, 4, 5, 6]),
+                (CertStep::Rule(1, Dir::Fwd), vec![7, 8, 0, 9, 10]),
                 (CertStep::FactCong(0), vec![1]),
             ],
             vec![],
@@ -1514,7 +1797,7 @@ mod tests {
         let zero = case(
             vec![
                 (CertStep::Seed(2), vec![]),
-                (CertStep::Rule(1, Dir::Fwd), vec![1, 3, 4, 5, 6]),
+                (CertStep::Rule(1, Dir::Fwd), vec![7, 8, 0, 9, 10]),
                 (CertStep::FactCong(0), vec![1]),
             ],
             vec![],

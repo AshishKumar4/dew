@@ -6,6 +6,7 @@
 //! and closed primitive symbol conversions; zero duplicated shape, dtype, layout, or phase-scoping
 //! logic lives here.
 
+pub mod choice;
 pub mod kernel;
 pub mod replay;
 
