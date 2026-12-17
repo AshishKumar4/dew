@@ -399,6 +399,26 @@ def test_a_run_resumes_a_checkpoint_whose_teacher_ran_its_own_passes_and_no_othe
         trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100)
 
 
+def head_product(equation) -> bool:
+    """Whether `equation` is a head's product, its states against a tile of a head's table
+    (`chunked._tile_logits`): `[tokens, features] @ [columns, features].T`, contracted on both operands' last
+    axis."""
+    shapes = [variable.aval.shape for variable in equation.invars]
+    return (equation.primitive.name == "dot_general" and [len(shape) for shape in shapes] == [2, 2]
+            and equation.params["dimension_numbers"] == (((1,), (1,)), ((), ())))
+
+
+def head_products(graph) -> int:
+    """The head products a call of `graph` runs (`head_product`), through the shared walk of its equations
+    (`reference_error.equations`), a `cond`'s branches each counted apart and the most of them taken, as one
+    of them runs."""
+    def cond(equation) -> bool:
+        return equation.primitive.name == "cond"
+
+    return sum(max(head_products(branch) for branch in equation.params["branches"]) if cond(equation)
+               else head_product(equation) for equation in equations(graph, prune=cond))
+
+
 def test_a_tiled_distillation_teaches_nothing_where_its_teacher_reads_no_finite_value():
     """A tiled distillation over a prompt every row starts with, whose slice of positions weighs nothing and
     is skipped, and a teacher that embeds one row's token as NaN, so its outputs from that token on are not
@@ -445,6 +465,18 @@ def test_a_tiled_distillation_teaches_nothing_where_its_teacher_reads_no_finite_
     assert_as_exact(dew, reference, drawn_parameters(params), "masked teacher terms and gradient",
                     seeds=DISTILLATION_SEEDS["gradient"],
                     truth_fn=as_given(lambda params: reference(params, "float64")))
+    # The student's loss (its z-loss among it), the teacher's and the KL read off one pass over the two
+    # heads, each head's product traced once (row 17327: each traced its own; row 17473: the check went with
+    # its walker), over the same prompt and teacher.
+    pooled, _ = fixture_objective(arrays, student_type=functools.partial(LMObjective, z_loss=1e-2),
+                                  feature_loss="cosine")
+    assert pooled.tile_head(TILE) is not None
+
+    def forward(params):
+        total, aux = pooled.scalar_loss(params, batch, step_at())
+        return total, aux.metrics["distill/teacher_loss"]
+
+    assert head_products(jax.make_jaxpr(forward)(params)) == 2
 
 
 def collected_dtypes(jaxpr, collective: str, size: int) -> set:
