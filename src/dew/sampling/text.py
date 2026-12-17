@@ -180,6 +180,10 @@ class Sampling:
     strategy: Strategy | None = None
     """The device loop that draws (`dew.sampling.strategies`): a search, a speculation; None draws each
     row's own tokens (`Sample`)."""
+    head: int = 0
+    """How many of the drawing distribution's likeliest tokens each drawn slot records beside the one drawn,
+    with their log-probabilities (`Generation.head_ids`, `head_log_probs`): the sampler's head score
+    centering reads (`dew.rl.surrogate.score_centering_terms`); 0 records none."""
 
     def __post_init__(self) -> None:
         # A rate is any real number, Python's or NumPy's (a config's or a sweep's), held as a float; zero
@@ -197,7 +201,7 @@ class Sampling:
         for name, rate in rates.items():
             object.__setattr__(self, name, rate)
         for name, value in (("no_repeat_ngram_size", self.no_repeat_ngram_size),
-                            ("min_new_tokens", self.min_new_tokens)):
+                            ("min_new_tokens", self.min_new_tokens), ("head", self.head)):
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
         if self.pad_token_id is not None and (type(self.pad_token_id) is not int or self.pad_token_id < 0):
@@ -346,7 +350,11 @@ class Generation(Generic[ArrayT]):
     ``raw_log_probs`` describes the unmodified model policy.
     ``boundaries``, [B, max_new_tokens, rankings, 2], is each ranking's last
     score kept and first passed over at each step of a search whose strategy
-    reports them (``Beam(boundaries=True)``), else None.
+    reports them (``Beam(boundaries=True)``), else None. ``head_ids`` and
+    ``head_log_probs``, [B, max_new_tokens, head], are the likeliest tokens of
+    the distribution that drew each action and their log-probabilities, -1 and
+    -inf past those it gives mass, where the policy asks for a head
+    (``Sampling.head``), else None.
 
     A request for ``n`` continuations per prompt gives every array
     ``[B * n, ...]`` rows: prompt zero's ``n`` continuations, then prompt
@@ -367,6 +375,8 @@ class Generation(Generic[ArrayT]):
     decoder: Callable[[ArrayLike, ArrayLike, int], tuple[str, ...]] | None = struct.field(
         pytree_node=False, default=None)
     boundaries: ArrayT | None = None
+    head_ids: ArrayT | None = None
+    head_log_probs: ArrayT | None = None
 
     @property
     def prompt_width(self) -> int:
@@ -898,10 +908,11 @@ def _block_drafting(model: nn.Module, params: Variables):
 def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax.Array,
               trips: int, budget: jax.Array, pad_id: int, n: int,
               transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-              strategy: Strategy, progress: Progress = END) -> Generation:
+              strategy: Strategy, progress: Progress = END, head: int = 0) -> Generation:
     """One fixed compiled loop of `trips` draws; finished rows do not mutate
     their cache state. `budget` is the tokens the request may draw, at most
-    `trips`, which the steps read (`StepState.budget`).
+    `trips`, which the steps read (`StepState.budget`); each drawn slot records `head` of its
+    distribution's likeliest tokens (`Sampling.head`).
 
     The continuations share one prefill. Parameters remain unmapped, and the
     strategy owns whatever loop the request asked for. Results leave in prompt
@@ -911,8 +922,9 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
     prompt = inputs.tokens if n == 1 else jnp.repeat(inputs.tokens, n, axis=0)
     if trips == 0:
         empty = jnp.zeros((batch * n, 0), jnp.float32)
+        heads = (jnp.zeros((batch * n, 0, head), jnp.int32), jnp.zeros((batch * n, 0, head), jnp.float32))
         return Generation(prompt, jnp.zeros(batch * n, jnp.int32),
-                          jnp.zeros(batch * n, bool), empty, empty)
+                          jnp.zeros(batch * n, bool), empty, empty, *((None, None) if not head else heads))
     drafting = isinstance(strategy, Speculative | strategies.TreeSpeculative)
     ops = decode_ops(model, params, pad_id, prediction_depths(model) if drafting else None, progress)
     state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress)
@@ -922,12 +934,16 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
                                jnp.zeros((batch, trips), bool)], axis=1),
         step=jnp.zeros(batch, jnp.int32), active=real, keys=keys, prompt_width=width,
         budget=jnp.full(batch, budget, jnp.int32))
-    drawn: Draws = strategy(state, start, ops, decoding.chain(transforms),
+    drawn: Draws = strategy(state, start, ops, decoding.chain(transforms, head),
                             decoding.finish(stopping), trips, n)
+    if head and drawn.head_ids is None:
+        raise ValueError(f"{type(strategy).__name__} records no head of the distributions it draws from, "
+                         f"which Sampling(head={head}) asks for")
     return Generation(
         jnp.concatenate([prompt, jnp.where(drawn.valid, drawn.tokens, pad_id)], axis=1),
         jnp.sum(drawn.valid, axis=1, dtype=jnp.int32), drawn.terminated,
-        drawn.behavior_log_probs, drawn.raw_log_probs, boundaries=drawn.boundaries)
+        drawn.behavior_log_probs, drawn.raw_log_probs, boundaries=drawn.boundaries,
+        head_ids=drawn.head_ids, head_log_probs=drawn.head_log_probs)
 
 
 def check_inputs(model: nn.Module, ids: np.ndarray, fields: dict[str, np.ndarray], max_new_tokens: int,
@@ -1075,7 +1091,8 @@ def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tok
     prepared = _validated(model, ids, fields, conditioning, trips, sampling, n)
     components = sampling.components()
     refuse_redrawn(model, components[2])
-    controls = (max_new_tokens, trips, n, sampling.pad) + ((_digest(components),) if pooled else ())
+    controls = ((max_new_tokens, trips, n, sampling.pad, sampling.head)
+                + ((_digest(components),) if pooled else ()))
     return prepared, controls, components
 
 
@@ -1083,7 +1100,7 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
              budget: jax.Array, trips: int, pad_id: int, n: int,
              transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
              strategy: Strategy, progress: Progress,
-             packing: tuple[ProjectionGroup, ...] = ()) -> tuple[checkify.Error, Generation]:
+             packing: tuple[ProjectionGroup, ...] = (), head: int = 0) -> tuple[checkify.Error, Generation]:
     """`_generate` with its device checks discharged into a returned error.
 
     An undefined draw has to reach the caller as an exception rather than a
@@ -1099,7 +1116,7 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
         # The groups a borrowed tree holds unpacked pack here, once a call (`packed_in_call`), in the form
         # `pending` compared them in: a store stacked over a pipeline's stages cut onto its layers first.
         return _generate(model, packed_in_call(model, params, packing), inputs, keys, trips, budget, pad_id,
-                         n, transforms, stopping, strategy, progress)
+                         n, transforms, stopping, strategy, progress, head)
 
     return checkify.checkify(run, errors=checkify.user_checks)(
         params, inputs, keys, budget, transforms, stopping, strategy, progress)
@@ -1193,7 +1210,7 @@ def generate(model: nn.Module, params: Variables,
         refuse_unassigned(model.kv_cache, plan.count, capacity)
     from dew.nn.projections import pending
 
-    compiled = program(_checked, static_argnames=("model", "trips", "pad_id", "n", "packing"),
+    compiled = program(_checked, static_argnames=("model", "trips", "pad_id", "n", "packing", "head"),
                        in_shardings=(None, plan.sharding, plan.sharding, None, None, None, None, None),
                        out_shardings=(None, plan.sharding))
     # A tree a loader owns arrives packed; one borrowed from a live objective packs in the call. The rows
@@ -1202,7 +1219,7 @@ def generate(model: nn.Module, params: Variables,
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
-                                   progress, packing)
+                                   progress, packing, head=sampling.head)
     # The error's flags are the one read a request waits on.
     jax.device_get(failure).throw()
     return replace(output, rows=plan.rows * n)
