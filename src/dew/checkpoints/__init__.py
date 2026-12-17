@@ -148,6 +148,12 @@ from dew.checkpoints._state_trees import (
     parameter_storage,
     stored_shapes,
 )
+from dew.checkpoints._step_files import (
+    FROZEN_STORE,
+    frozen_entries as frozen_entries,
+    step_artifact as step_artifact,
+    stored_memory_timing,
+)
 from dew.checkpoints._step_records import (
     Selected,
     counted_processes,
@@ -189,17 +195,6 @@ type StateLeaf = (jax.Array | np.ndarray | Variables | optax.OptState
 
 Resume = Literal["auto", "require", "never"]
 """Whether a run continues its directory's latest checkpoint (`Checkpoints.resumed`)."""
-
-FROZEN_STORE = "frozen"
-"""The directory beside the steps that holds every variables collection but
-`params` once, the run's and each DiLoCo group's (`_variable_trees`), under the
-digest of its content (`_digest`). A step records
-each collection's digest and holds `params` and the optimizer state itself,
-so weights no step moves (a LoRA run's frozen base, a pipeline's towers) are
-written once a run, and a collection a step does move (batch statistics) is
-written again only when it changes. A digest no kept step records is
-deleted. The step names it relative to the run directory, so a copied run
-still restores."""
 
 RUN_FILE = "run.json"
 COOLDOWN_FILE = "cooldown.json"
@@ -332,65 +327,6 @@ def _kept(step: int, metrics: Mapping[str, float], custom: Mapping, payloads: Se
     ranked_by = custom.get('primary') or next(iter(rules), None)
     return Kept(step=step, metrics=Metrics(metrics), ranked_by=ranked_by,
                 mode=rules.get(ranked_by, {}).get('mode'), kind=kind, rankings=copy.deepcopy(rules))
-
-
-def _step_custom(step_directory: str) -> Mapping[str, object] | None:
-    header = step_header(epath.Path(step_directory))
-    return None if header is None else header.custom_metadata or {}
-
-
-def step_artifact(step_directory: str) -> JSON:
-    """The inference declaration the step at `step_directory` records (`Checkpoints.artifact`,
-    `_step_custom`); None where it records none, holds no model (kept for its profiles alone) or is no
-    Orbax step."""
-    custom = _step_custom(step_directory)
-    if custom is None or not {MODEL, ONE_ITEM} & set(_held_payloads(step_directory)):
-        return None
-    return json_value(custom.get("artifact"), "artifact")
-
-
-def frozen_entries(step_directory: str) -> list[str]:
-    """The `FROZEN_STORE` entries the step at `step_directory` records (`_step_custom`) of the items it holds
-    (`_frozen_held`), relative to its run directory, which `dew.io.publish` carries beside it; none for a
-    directory that is no Orbax step."""
-    custom = _step_custom(step_directory)
-    frozen = {} if custom is None else _frozen_held(record(custom.get("frozen") or {}, "frozen"),
-                                                    _held_payloads(step_directory))
-    digests = {text(digest, "frozen digest") for names in frozen.values()
-               for digest in record(names, "frozen").values()}
-    return [f"{FROZEN_STORE}/{digest}" for digest in sorted(digests)]
-
-
-def stored_memory_timing(step_directory: str) -> str:
-    """The timing a step's looped memory ran at, as the names its tables are stored under say
-    (`dew.nn.pass_rules.ResidualReads.memory_timing`; row 17554): 'writer' where a leaf of a `loop_memory`
-    collection of the step's model trees (`model`, `default` or the step itself) or of a frozen collection it
-    records (`frozen_entries`) bears a name an earlier Dew gave a writer's tables (`legacy_named`), else
-    'reader'. Read from the trees' Orbax metadata files alone, before any process reads a device or opens
-    a checkpointer (`dew.training.prepare_process`): what a record written before the timing was recorded
-    reads its memory's timing by (`dew.inference.tasks.with_record_memory_timing`)."""
-    from dew.nn.pass_rules import legacy_named
-
-    step = epath.Path(step_directory)
-    trees = [step / name / "_METADATA" for name in ("model", "default")] + [step / "_METADATA"]
-    trees += [step.parent / entry / "_METADATA" for entry in frozen_entries(step_directory)]
-    for tree in trees:
-        if not tree.exists():
-            continue
-        held = record(json.loads(tree.read_text()), "tree metadata")
-        for leaf in record(held.get("tree_metadata", {}), "tree metadata leaves").values():
-            path = [text(record(key, "tree key").get("key"), "tree key name")
-                    for key in record(leaf, "tree leaf").get("key_metadata", [])]
-            if "loop_memory" in path[:-1] and legacy_named(path[-1]):
-                return "writer"
-    return "reader"
-
-
-def latest_step_directory(directory: str) -> str | None:
-    """The newest step directory Orbax names under `directory` (`ocp.step.standard_name_format`), read from
-    the directory alone; None where it holds none."""
-    found = sorted(ocp.step.standard_name_format().find_all(directory), key=lambda each: each.step)
-    return None if not found else str(found[-1].path)
 
 
 def _check_shared(directory: str) -> None:

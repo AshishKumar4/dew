@@ -514,7 +514,8 @@ def test_a_loop_memorys_every_table_trains(case):
 def _earlier(node):
     """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
     them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its
-    jump row beside it."""
+    jump row beside it (an optimizer group's placeholder of a table it leaves to another, `optax.MaskedNode`,
+    at both)."""
     from dew.state import TrainState
 
     if isinstance(node, Mapping):
@@ -527,7 +528,7 @@ def _earlier(node):
             kind, row, lane = found.groups()
             name = "beta_bias" if kind == "rate" else "mix_bias"
             held[f"{name}_{2 * int(row)}{lane or ''}"] = value
-            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
+            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3 if isinstance(value, jax.Array) else value
         return held
     if isinstance(node, tuple):
         children = [_earlier(child) for child in node]
@@ -591,41 +592,140 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
 
 
 @pytest.mark.parametrize("written", ["as a run writes it", "before the rename", "frozen before the rename"])
-def test_a_steps_stored_tables_say_the_timing_its_untimed_record_reads(tmp_path, written):
+def test_a_steps_stored_tables_say_the_timing_its_memory_ran_at(tmp_path, written):
     """A step's stored model trees and frozen collections say the timing its loop memory ran at, which a
     record written before that timing was recorded states none of: 'writer' where a `loop_memory` table
     bears a name an earlier Dew gave a writer's (`legacy_named`), in the step's trees or a frozen collection
-    it records (a LoRA run's base), else 'reader' (`checkpoints.stored_memory_timing`, read off the files
-    alone; `Checkpoints.memory_timing`); and a saved run's record stating none reads at it, as
-    `RunConfig.load` and a resume (`ResumeRead.record`, `RunConfig._saved_record`) read it (row 17554: such
-    a record read as a reader, and its writer's tables were read where a reader reads them)."""
+    it records (a LoRA run's base, which the store holds apart), else 'reader'
+    (`checkpoints.stored_memory_timing`, read off the files alone; `Checkpoints.memory_timing`; row 17554)."""
+    import optax
+
     from dew.batch import FROZEN
-    from dew.checkpoints import Checkpoints, latest_step_directory, stored_memory_timing
-    from dew.config import RunConfig
-    from dew.inference.tasks import record_needs_memory_timing
+    from dew.checkpoints import Checkpoints
+    from dew.state import TrainState
 
     rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
     looped = decoder(Loop(3, step_norm=False, rule=rule))
     params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
-    tree = {"params": params} if written == "as a run writes it" else (
-        _earlier({"params": params}) if written == "before the rename"
-        else {"params": {"embed": params["embed"]}, FROZEN: _earlier(params)})
-    directory = tmp_path / "run"
-    with Checkpoints(str(directory)) as checkpoints:
-        checkpoints.save(1, tree)
+    variables = ({"params": params} if written == "as a run writes it" else
+                 _earlier({"params": params}) if written == "before the rename" else
+                 {"params": {"head": jnp.zeros((2,), jnp.float32)}, FROZEN: _earlier(params)})
+    zero = jnp.zeros((), jnp.int32)
+    state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero, variables=variables,
+                       opt_state=optax.sgd(0.1).init(variables["params"]), ema=None, key=jax.random.key(0),
+                       scale=None, window_size=jnp.ones((), jnp.int32))
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, state)
         checkpoints.wait()
-        timing = checkpoints.memory_timing(1)
-    step = latest_step_directory(str(directory))
-    expected = "reader" if written == "as a run writes it" else "writer"
-    assert step is not None and timing == stored_memory_timing(step) == expected, (timing, step)
-    # A saved run's record of the rule as a record before the timing held it, read at the step's.
-    untimed = {name: value for name, value in to_record(rule, ResidualReads).items()
-               if name != "memory_timing"}
-    saved = {"rule": {"class": "dew.nn.pass_rules:ResidualReads", "fields": untimed}}
-    assert record_needs_memory_timing(saved)
-    (directory / "run.json").write_text(json.dumps(saved))
-    read = RunConfig._saved_record(str(directory), functools.partial(stored_memory_timing, step))
-    assert read is not None and read["rule"]["fields"]["memory_timing"] == expected, read
+        assert checkpoints.memory_timing(1) == ("reader" if written == "as a run writes it" else "writer")
+
+
+def _untimed(value: JSON) -> JSON:
+    """`value`, a record, stating no memory timing at any depth, as a Dew before the timing was recorded
+    wrote a run's record and its steps' declarations (row 17554)."""
+    if isinstance(value, dict):
+        return {key: _untimed(held) for key, held in value.items() if key != "memory_timing"}
+    if isinstance(value, list):
+        return [_untimed(held) for held in value]
+    return value
+
+
+def _timings(value: JSON) -> set[JSON]:
+    """The memory timings `value`, a record, states at any depth."""
+    if isinstance(value, dict):
+        own = {value["memory_timing"]} if "memory_timing" in value else set()
+        return own.union(*(_timings(held) for held in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_timings(held) for held in value))
+    return set()
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("timing", ["reader", "writer"])
+def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
+        tmp_path, monkeypatch, timing):
+    """A language model run whose loop memory ran at `timing` (`ResidualReads.memory_timing`), trained by
+    Muon and saved as a Dew before the timing was recorded saved it: its `run.json` and its step's inference
+    declaration stating none, a writer's tables under the names that Dew gave them (`_earlier`). Every reader
+    of the run reads it at the timing its step's stored tables say (`Checkpoints.memory_timing`): its record,
+    loaded by its directory or as `dew train run.json` names it (`RunConfig.load`, `run_named`); a resume,
+    whose next Muon step is bit for bit the step of the run trained on without a stop; its served model
+    (`dew.pipeline`), whose logits and gradient at the weights it serves are the run's model's, and another
+    timing's are not; and a fit over its directory in Python at the other timing, refused as another
+    computation (`Checkpoints.artifact`, the one boundary resume and serving share). Row 17554: such a run
+    read as the reader's, so a writer's resumed under another recurrence and served another model, a
+    `run.json` loaded by its file read its loop at the reader's timing while its resume read the writer's,
+    and a fit compared a declaration stating no timing and resumed under any."""
+    from test_lm_recipe import run_config, write_token_files
+
+    from dew import pipeline
+    from dew._cli.main import run_named
+    from dew.checkpoints import Checkpoints
+    from dew.config.lm import LMRunConfig
+    from dew.inference.tasks import record_needs_memory_timing
+    from dew.optim import Muon, OptimConfig
+    from dew.training import Trainer
+
+    tokens = write_token_files(tmp_path / "tokens", 1280, 256)
+    optimizer = OptimConfig(optimizer=Muon(), lr=5e-2)
+    other = "writer" if timing == "reader" else "reader"
+
+    def configured(timing: str, name: str, steps: int) -> LMRunConfig:
+        # A two-layer decoder whose loop memory runs at `timing`, trained by Muon, under `name`.
+        config = run_config(tokens, "--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens",
+                            "0", "--trainer.eval-every", "None",
+                            model='{"emb_features": 16, "num_layers": 2, "num_heads": 2}')
+        rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2, memory_timing=timing)
+        return dataclasses.replace(config, optim=optimizer,
+                                   model=config.model.with_fields(loop=Loop(3, step_norm=False, rule=rule)))
+
+    saving = Checkpoints.save
+
+    def earlier(self, step, state, *args, artifact: JSON = None, **kwargs):
+        # A step as a Dew before the timing was recorded wrote it.
+        return saving(self, step, _earlier(state) if timing == "writer" else state, *args,
+                      artifact=_untimed(artifact), **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Checkpoints, "save", earlier)
+        first = configured(timing, "earlier", 1).run()
+    directory = tmp_path / "runs" / "earlier"
+    record = directory / "run.json"
+    record.write_text(json.dumps(_untimed(json.loads(record.read_text()))))
+    assert record_needs_memory_timing(json.loads(record.read_text()))
+    with Checkpoints(str(directory)) as checkpoints:
+        assert checkpoints.memory_timing(1) == timing
+
+    # Its record, by its directory and by its file.
+    named = run_named(str(record), ())
+    assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
+
+    # Served: the run's model's logits and gradient at its weights, which the other timing does not compute.
+    built = {each: configured(each, "apart", 2).prepare() for each in ("reader", "writer")}
+    task = pipeline(str(directory), ema=False)
+    assert_leaves_equal(task.variables["params"], first.variables["params"], "served")
+    tokens_in = ids()
+
+    def computed(model):
+        def loss(params):
+            logits = model.apply({**task.variables, "params": params}, tokens_in)
+            return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
+        return jax.jit(jax.grad(loss, has_aux=True))(task.variables["params"])
+
+    served, run = computed(task.model), computed(built[timing].objective.model)
+    assert_leaves_equal(served, run, "served against the run's model")
+    assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
+
+    # A fit at the other timing over its directory trained another computation.
+    with Checkpoints(str(directory)) as checkpoints, pytest.raises(ValueError, match="memory_timing"):
+        Trainer(built[other].objective, optimizer, checkpoints=checkpoints).fit(built[other].dataset, steps=2)
+
+    # Resumed as `dew train run.json` reads it: its next Muon step the step of the run trained on unstopped.
+    resumed = dataclasses.replace(named, trainer=dataclasses.replace(named.trainer, steps=2)).run()
+    straight = configured(timing, "straight", 2).run()
+    assert int(resumed.step) == int(straight.step) == 2
+    for tree in ("variables", "opt_state"):
+        assert_leaves_equal(getattr(resumed, tree), getattr(straight, tree), tree)
 
 
 def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):

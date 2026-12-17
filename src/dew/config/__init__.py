@@ -45,7 +45,7 @@ from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
 from dew._records import JSON
-from dew.checkpoints import RUN_FILE, Checkpoints, latest_step_directory, location, stored_memory_timing
+from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
 from dew.config.trainer import (
@@ -372,22 +372,24 @@ EARLIER_MARKS = ("layout_unsettable", "additive_unsettable", "kernels_split")
 
 
 def _stepped_timing(directory: str) -> str | None:
-    """The timing the newest step beside a saved run's record in `directory` stored its memory's tables at
-    (`stored_memory_timing`), read from the files alone; None where no step lies beside it."""
-    stepped = latest_step_directory(directory)
-    return None if stepped is None else stored_memory_timing(stepped)
+    """The timing the newest committed step beside a saved run's record in `directory` stored its memory's
+    tables at (`Checkpoints.memory_timing`), read from the files alone, as `RunConfig.found` reads its
+    steps; None where no step lies beside it."""
+    checkpoints = Checkpoints(directory)
+    steps = checkpoints.committed()
+    return None if not steps else checkpoints.memory_timing(steps[-1])
 
 
-def _memory_timed(saved: dict[str, JSON], timing: Callable[[], str | None] | None) -> dict[str, JSON]:
-    """`saved`, a saved run's record, each residual read of memory lanes in it stating no timing (a record
-    written before row 17554 recorded it) stating the one `timing` reads off its checkpoint, asked only
-    where one is needed, where it gives one (`dew.inference.tasks.with_record_memory_timing`); else as it
-    is."""
+def _memory_timed(saved: JSON, timing: Callable[[], str | None] | None) -> Mapping[str, object]:
+    """`saved`, a saved run's record as its file holds it, each residual read of memory lanes in it stating
+    no timing (a record written before row 17554 recorded it) stating the one `timing` reads off its
+    checkpoint, asked only where one is needed, where it gives one
+    (`dew.inference.tasks.with_record_memory_timing`); else as it is."""
     from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
 
-    if timing is None or not record_needs_memory_timing(saved) or (read := timing()) is None:
-        return saved
-    return _records.record(with_record_memory_timing(saved, read), "saved run")
+    if timing is not None and record_needs_memory_timing(saved) and (read := timing()) is not None:
+        saved = with_record_memory_timing(saved, read)
+    return _records.record(saved, "saved run")
 
 
 def run_record(saved: Mapping[str, object]) -> Mapping[str, object]:
@@ -1032,7 +1034,7 @@ class RunConfig:
         saved = epath.Path(directory) / RUN_FILE
         if not saved.exists():
             return None
-        return run_record(_memory_timed(_records.record(json.loads(saved.read_text()), "saved run"), timing))
+        return run_record(_memory_timed(json.loads(saved.read_text()), timing))
 
     @classmethod
     def cli(cls, args: Sequence[str] | None = None, *, default: Self | None = None) -> Self:
@@ -1089,11 +1091,10 @@ class RunConfig:
         `trust` names the packages outside Dew the record may import."""
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
-        held = _records.record(json.loads((path if named_file else path / RUN_FILE).read_text()), "saved run")
         # The steps beside its record say the timing its memory ran at where it states none (row 17554): a
         # run's record in its directory, named or not; a recipe's apart from any step states its own.
-        record = _memory_timed(held, functools.partial(_stepped_timing, str(path.parent if named_file
-                                                                              else path)))
+        record = _memory_timed(json.loads((path if named_file else path / RUN_FILE).read_text()),
+                               functools.partial(_stepped_timing, str(path.parent if named_file else path)))
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(record, trust)
         return run_class._from_saved(fields)
