@@ -1174,16 +1174,17 @@ def test_a_block_diffusion_step_clipped_by_qk_clip_trains_alike_on_an_explicit_s
     from dew.optim import scale_by_qk_clip
     from dew.training import MeshSpec, Trainer
 
-    canvas, prompt, length = 4, 8, 16
+    canvas, prompt, canvases = 4, 8, 2
     rows = 2 * jax.device_count()
-    text = jnp.asarray(np.random.default_rng(17460).integers(0, 256, (rows, length + 1)), jnp.int32)
+    # A row's prompt and its canvases, as the objective reads a text field.
+    text = jnp.asarray(np.random.default_rng(17460).integers(0, 256, (rows, prompt + canvases * canvas)),
+                       jnp.int32)
     optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0))
 
     def trained(mesh: MeshSpec) -> list[np.ndarray]:
         # A clip bounds the logits of queries and keys no norm divides its scale back out of.
         text_model = CausalTransformer(vocab_size=260, emb_features=16, num_layers=1, num_heads=2,
                                        mlp_features=32, max_seq_len=32, layer_scalar="frozen", qk_norm=False)
-        canvases = (length + 1 - prompt) // canvas
         objective = BlockDiffusionObjective(DiffusionGemma(text=text_model, canvas_length=canvas),
                                             prompt_length=prompt, num_canvases=canvases, canvas_size=canvas)
         trainer = Trainer(objective, optimizer, key=jax.random.key(0), mesh=mesh)
