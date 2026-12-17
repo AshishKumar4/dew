@@ -9,8 +9,8 @@ use rime_facts::work::{Work, step_latency};
 
 use crate::engine::AlgebraError;
 use crate::extract::{
-    ExactExtraction, ExtractGraph, FEASIBLE_SLACK, MultiLevelCost, SparseMilpBase,
-    extract_exact_dag_monotone_slice, prune_and_check_acyclic,
+    ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK, MultiLevelCost,
+    SparseMilpBase, extract_exact_dag_monotone_slice, prune_and_check_acyclic,
 };
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
@@ -1456,7 +1456,7 @@ impl MilpSession {
 mod tests {
     use super::*;
     use crate::engine::Saturation;
-    use crate::extract::{Level, extract_greedy_dag, extract_greedy_dag_with};
+    use crate::extract::{extract_greedy_dag_with, extract_greedy_dag_with_choices};
     #[test]
     fn milp_session_searches_optimal_prefix_with_nogood_cut_and_enforces_contract() {
         use crate::extract::build_milp_base;

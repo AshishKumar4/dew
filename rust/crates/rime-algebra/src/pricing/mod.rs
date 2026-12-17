@@ -1390,8 +1390,8 @@ pub fn chunk_critical_path_work(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egraph::driver::{NativeOracleConfig, native_saturate_and_extract_region};
-    use crate::egraph::session::{TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed};
+    use crate::egraph::driver::{NativeOracleConfig, native_saturate_and_extract_region_full};
+    use crate::egraph::session::{TypedNodeDef, TypedRegionJob, TypedSeed};
     use crate::engine::DEFAULT_SATURATION;
     use crate::schema::{CtorId, FuncId, RelId};
     use crate::validate::CheckedOp;
@@ -1521,25 +1521,25 @@ mod tests {
             TypedNodeDef::Ctor { ctor: CtorId::TermBundle, children: vec![v_bundle] },
         ];
         let mut seeds = vec![
-            TypedSeed::SetFunc { func: FuncId::Reach, args: vec![], rhs: TypedArg::Node(i100) },
-            TypedSeed::Rel { rel: RelId::Plain, args: vec![TypedArg::Node(i0)] },
-            TypedSeed::Rel { rel: RelId::Plain, args: vec![TypedArg::Node(i1)] },
+            TypedSeed::Set { func: FuncId::Reach, args: vec![], val: i100 },
+            TypedSeed::Fact { rel: RelId::Plain, args: vec![i0] },
+            TypedSeed::Fact { rel: RelId::Plain, args: vec![i1] },
         ];
         for n in [n_a, n_x, n_y, n_ax, n_ay, n_root_expr] {
-            seeds.push(TypedSeed::SetFunc {
+            seeds.push(TypedSeed::Set {
                 func: FuncId::Shape,
-                args: vec![TypedArg::Node(n)],
-                rhs: TypedArg::Node(v_shape),
+                args: vec![n],
+                val: v_shape,
             });
-            seeds.push(TypedSeed::SetFunc {
+            seeds.push(TypedSeed::Set {
                 func: FuncId::Dtype,
-                args: vec![TypedArg::Node(n)],
-                rhs: TypedArg::Node(s_f32),
+                args: vec![n],
+                val: s_f32,
             });
-            seeds.push(TypedSeed::SetFunc {
+            seeds.push(TypedSeed::Set {
                 func: FuncId::Log2Bound,
-                args: vec![TypedArg::Node(n)],
-                rhs: TypedArg::Node(i4),
+                args: vec![n],
+                val: i4,
             });
         }
         let job = TypedRegionJob {
@@ -1549,20 +1549,21 @@ mod tests {
             equations: 3,
             depth: 2,
             admitted_rulesets: vec!["identities".into(), "linear".into()],
-            extra_rulesets: Vec::new(),
             saturation: DEFAULT_SATURATION,
         };
-        let ext = native_saturate_and_extract_region(
+        let ext = native_saturate_and_extract_region_full(
             &job,
+            &[],
             &price_spec,
-            "main",
+            Some("main"),
             false,
             false,
-            0,
-            0,
             true,
+            None,
             false,
             50_000,
+            0,
+            0,
             NativeOracleConfig::default(),
         )
         .expect("native exact extraction");
