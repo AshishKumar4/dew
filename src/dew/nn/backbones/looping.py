@@ -126,11 +126,15 @@ from .loop_stopping import (
     RowStop,
     Stopped,
     Stopping,
+    call_units,
     compactable,
     compacted,
+    device_groups,
+    document_mean,
     exit_choice,
     exit_log_distribution,
     gate_stop,
+    packed_documents,
     sown_switch,
     stopped_on,
     traced_once,
@@ -822,7 +826,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         raise ValueError("a gate on the block's output runs the coda once over its tokens' exiting states, "
                          "each exiting pass's publications its own: a coda reading the block's exits at the "
                          "coda (Loop.exit_at='coda')")
-    valid = None if (metadata := inputs.get('attention_metadata')) is None else metadata.valid
+    valid, heads, _ = call_units(inputs)
     layers, gathered = model.num_layers, _block_reader(model, decode=decode)
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
@@ -855,7 +859,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             x = model.norm(x)
     if loop.exit_gate and loop.exit_at == "block":
         # The last pass's gate reads its block output as every earlier pass's does (`gate_logit`).
-        _final_gate(model, model.exit_states(x), valid)
+        _final_gate(model, model.exit_states(x), valid, heads)
     # A collecting call runs every pass, whatever its threshold.
     threshold = None if model.is_mutable_collection(EXITS) else loop.exit_threshold
 
@@ -878,7 +882,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         x = _part(model, x, span=(end, layers), train=train, decode=decode,
                   kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
-        _final_gate(model, model.exit_states(x), valid)
+        _final_gate(model, model.exit_states(x), valid, heads)
     relay(model, taps)
     return handed_on(x) if handing and not at_block else x
 
@@ -1020,10 +1024,10 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
                          "none of (mutable=[REFINEMENT])")
 
 
-def _final_gate(model, states: jax.Array, valid: jax.Array | None) -> None:
+def _final_gate(model, states: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> None:
     """The last pass's exit-gate logit of its normed exit `states` (`gate_logit`, pooled and placed as every
     earlier pass's), sown into `exits` after theirs."""
-    logit = gate_logit(model, states, valid)
+    logit = gate_logit(model, states, valid, heads)
     if not model.is_initializing():
         model.sow(EXITS, 'logits', logit)
 
@@ -1563,17 +1567,19 @@ class _Passes:
         gated = self.exit_states and (not self.decode or (loop.shared_cache and self.gates_block))
         self.stops = not self.train and loop.steps > 1 and gated
         self.halt = gate_stop(loop) if self.stops else None
-        # Scoring stopping by row runs a pass over its rows still looping alone where its call allows
+        # Scoring that stops runs a pass over its documents still looping alone where its call allows
         # (`compactable`): a decision model's scoring opens the exit passes alone
         # (`DecisionModel.exit_logits`), sown once over every row after the passes.
-        self.compacts = self.stops and not self.decode and loop.exit_by == "row"
+        self.compacts = self.stops and not self.decode
         if loop.exit_gate and loop.exit_by == "row":
-            # A row's gate pools its tokens: whole-row scoring's (`Loop.exit_by`).
+            # A row's gate pools each of its documents' tokens: whole-document scoring's (`Loop.exit_by`).
             coordinates = (None if (metadata := self.inputs.get('attention_metadata')) is None
                            else metadata.coordinates)
-            if self.decode or (coordinates is not None and coordinates.max_segments > 1):
-                raise ValueError("a row's exit gate pools the row's tokens, which in decode are the tokens "
-                                 "so far and in a packed row its documents': exit by token there "
+            if self.decode or (coordinates is not None and coordinates.max_segments > 1
+                               and not packed_documents(coordinates)):
+                raise ValueError("a row's exit gate pools each of its documents' tokens, which in decode are "
+                                 "the tokens so far and in a row whose documents continue one another or end "
+                                 "in a tail of targets no document's alone: exit by token there "
                                  "(Loop.exit_by='token')")
         _, end = self.span
         if (self.decode and self.gates_block and model.is_mutable_collection(EXITS) and loop.steps > 1
@@ -1598,8 +1604,12 @@ class _Passes:
     @property
     def valid(self) -> jax.Array | None:
         """The call's real tokens (`AttentionMetadata.valid`), None where every token is."""
-        metadata = self.inputs.get('attention_metadata')
-        return None if metadata is None else metadata.valid
+        return call_units(self.inputs)[0]
+
+    @property
+    def heads(self) -> jax.Array | None:
+        """Each slot's document by its first slot, packed (`loop_stopping.call_units`), else None."""
+        return call_units(self.inputs)[1]
 
     def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None):
         """Pass `step`'s exit (from 0; None inside a scan, whose view its coda writes through) from its block
@@ -1629,7 +1639,7 @@ class _Passes:
 
     def sown(self, module, output, gated, leaving=None):
         """Publish the selected exit and, when requested, the detached refinement estimates."""
-        logit = (gate_logit(module, output if gated is None else gated, self.valid)
+        logit = (gate_logit(module, output if gated is None else gated, self.valid, self.heads)
                  if self.loop.exit_gate else None)
         if not module.is_initializing():
             if logit is not None:
@@ -1984,7 +1994,8 @@ class _Passes:
         assert halt is not None, "a loop stops by a stop (`stops`)"
         _, end = self.span
         real = jnp.ones(x.shape[:2], bool) if self.valid is None else self.valid.astype(bool)
-        stopping = Stopping(halt, loop.steps, real)
+        _, heads, cap = call_units(self.inputs)
+        stopping = Stopping(halt, loop.steps, real, heads=heads, cap=cap, groups=device_groups(x.shape[0]))
         # A cached call's block cache as each row's exiting pass left it, chosen as its rows exit
         # (`_kept_exits`).
         chosen = self.block_cache(model) if self.decode else None
@@ -2330,7 +2341,7 @@ class _Passes:
         (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
-            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
+            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid, self.heads))
         return x, bank
 
     def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None, ran=None):
@@ -2430,7 +2441,7 @@ def _carried(carry):
     return carry
 
 
-def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.Array, jax.Array]]:
+def _sown_exits(model, leavings, outputs, gated, ran, valid, heads) -> list[tuple[jax.Array, jax.Array]]:
     """The scanned passes' exits (`_Passes.scanned`), their states a threshold selects `leavings` (None where
     no threshold reads them), their normed outputs `outputs` (None where no head reads them) and the states
     their gate reads `gated` (None where it reads the outputs: `Loop.exit_at`), stacked on a leading pass
@@ -2442,7 +2453,7 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     rows set a pass axis before a batch split over a mesh, and its kernel's gradient, summed over every
     pass's rows at once, rounded apart from the loop of that many passes past check 1 (row 15977)."""
     read = outputs if gated is None else gated
-    logits = ([gate_logit(model, read[index], valid) for index in range(read.shape[0])]
+    logits = ([gate_logit(model, read[index], valid, heads) for index in range(read.shape[0])]
               if model.loop.exit_gate else None)
     if not model.is_initializing():
         for index in range(read.shape[0]):
@@ -2455,15 +2466,21 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     return [] if logits is None or leavings is None else list(zip(leavings, logits, strict=True))
 
 
-def gate_logit(model, output: jax.Array, valid: jax.Array | None) -> jax.Array:
+def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Array | None = None
+               ) -> jax.Array:
     """The exit gate's logit `[..., B, S, 1]` of a pass's normed exit states `output` `[..., B, S, D]`:
-    each token's (`Loop.exit_by='token'`), or one a row, the gate of the row's mean over its real tokens
-    (`valid`, every token where None) broadcast over the row (`'row'`): the hazard the exit objective
-    trains and a threshold reads, alike."""
+    each token's (`Loop.exit_by='token'`), or one a document, the gate of the document's mean over its real
+    tokens (`valid`, every token where None) broadcast over the document (`'row'`): a row's, or each of a
+    packed row's documents' by its first slot (`heads`, `loop_stopping.document_units`): the hazard the exit
+    objective trains and a threshold reads, alike."""
     if model.loop.exit_by == "token":
         return model.early_exit_gate(output)
     # Over the tokens' axis, a scan's passes stacked before it alike.
     wide = at_least_fp32(output.dtype)
+    if heads is not None:
+        real = jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool)
+        pooled = document_mean(output.astype(wide), real, heads)
+        return model.early_exit_gate(pooled.astype(output.dtype))
     # Selected, not weighed: a padding token's state is unspecified (`AttentionMetadata.valid`), a NaN among
     # them, whose product with zero is NaN.
     real = (jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool))[..., None]
