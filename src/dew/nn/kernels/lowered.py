@@ -411,8 +411,8 @@ def _model_flops(attributes) -> float | None:
 
 
 def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:
-    """A Mosaic GPU call's kernel name and the launch it carries (`kernel_names.kernel_of`): its location's name
-    stack (`_named`) ends `<kernel>/mpmd_map`; None where its location carries no name."""
+    """A Mosaic GPU call's kernel name and the launch it carries (`kernel_names.kernel_of`): its location's
+    name stack (`_named`) ends `<kernel>/mpmd_map`; None where its location carries no name."""
     named = _named(location)
     if named is None:
         return None

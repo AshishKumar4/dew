@@ -184,5 +184,6 @@ def usable_dumps[K](dumps: Mapping[K, str]) -> dict[str, K]:
     found: dict[str, list[K]] = {}
     for key, text in dumps.items():
         if (entry := PTX_ENTRY.search(text)) is not None:
-            found.setdefault(kernel_names.launch_name(*kernel_names.kernel_of(entry.group(1))), []).append(key)
+            named = kernel_names.launch_name(*kernel_names.kernel_of(entry.group(1)))
+            found.setdefault(named, []).append(key)
     return {name: keys[0] for name, keys in found.items() if len(keys) == 1}

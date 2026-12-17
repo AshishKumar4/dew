@@ -1117,7 +1117,8 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
                 program = lowered()
         finally:
             lowering_provider.set_provider(previous)
-        names = [kernel_names.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
+        names = [kernel_names.launch_name(call.name, call.launch)
+                 for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
         alone = compiled_alone(program, None, lambda call: True)
     # Certification lowers the launch in a program of its own, whose launch it names by its own placement.
