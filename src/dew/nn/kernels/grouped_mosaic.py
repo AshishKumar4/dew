@@ -1293,9 +1293,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The call as a launch at `config` runs it (`_aligned_operands`), its operands stand-ins of their
         shapes and dtypes (`tuning.shapes`; its hooks as given): what its probes read (its legality,
         registers, resources and price, `_ran`, `_derived`), which pad no operand of the step that selects
-        it, however many tiles it weighs; the launch alone pads its own operands."""
-        stood = {name: value if name in self.HOOKS else tuning.shapes(value)
-                 for name, value in ba.arguments.items()}
+        it, however many tiles it weighs; the launch alone pads its own operands. Sizes the call states (host
+        constants, `row_tiles.static`) stay as given: its tables are made of them on the host, and a tile's
+        legality reads them (`row_tiles.whole_tiles`: whole-tile groups store their outputs' forms)."""
+        from .templates.gemm import row_tiles
+
+        stood = {name: value if name in self.HOOKS or (name == 'sizes' and row_tiles.static(value))
+                 else tuning.shapes(value) for name, value in ba.arguments.items()}
         return self._aligned_operands(type(ba)(ba.op, stood), target, config=config)
 
     def _aligned_operands(self, ba, target, *, config: tiling.Tiles | None):
