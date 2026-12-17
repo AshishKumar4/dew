@@ -1575,7 +1575,7 @@ mod tests {
             .dag
             .ops
             .iter()
-            .filter(|op| matches!(op, CheckedOp::TermBinary))
+            .filter(|op| matches!(op, CheckedOp::TermBinary(_)))
             .count();
         assert_eq!(binary_count, 2);
     }

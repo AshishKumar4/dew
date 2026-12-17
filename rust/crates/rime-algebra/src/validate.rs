@@ -557,14 +557,14 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use rime_facts::catalog::{TargetSpec, target_by_name};
+    use rime_facts::catalog::target_by_sku;
     use rime_facts::op_work::FormsTable;
     use rime_facts::work::PricedTarget;
 
     use crate::pricing::{LeafPriceInfo, PriceSchedule};
 
     fn test_spec(leaves: Vec<(Vec<usize>, &str)>, params: Vec<ParamPriceInfo>) -> RegionPriceSpec {
-        let target_spec: TargetSpec = target_by_name("nvidia_b200").expect("b200");
+        let target_spec = target_by_sku("h100", "sm_90a").expect("h100");
         let mut leaf_map = BTreeMap::new();
         for (i, (shape, dt)) in leaves.into_iter().enumerate() {
             leaf_map.insert(
@@ -578,11 +578,11 @@ mod tests {
             );
         }
         RegionPriceSpec {
-            target: PricedTarget::new(&target_spec).expect("priced target"),
+            target: PricedTarget::new(target_spec).expect("priced target"),
             schedule: PriceSchedule::Fused,
             stable: false,
             forbid_derivation_markers: false,
-            forms_table: FormsTable::default(),
+            forms_table: FormsTable::None,
             leaves: leaf_map,
             params,
             literals: Some(Vec::new()),
