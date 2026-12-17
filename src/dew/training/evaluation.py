@@ -1091,7 +1091,7 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
 
 
 @contextlib.contextmanager
-def _closing(held: Callable[[], object]) -> Iterator[None]:
+def _closing[Held](held: Callable[[], Held]) -> Iterator[None]:
     """The block's validation source (`held()`, as the block leaves it) closed as the block ends, the
     block's own failure handed to its cleanup (`_close_source`), never one an enclosing handler holds."""
     failed: BaseException | None = None
