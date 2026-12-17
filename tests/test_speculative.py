@@ -572,6 +572,52 @@ def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
     np.testing.assert_array_equal(every, whole)
 
 
+@pytest.mark.parametrize(("taps", "fewest"), [((1, 6), 1), ((3, 6), 2)],
+                         ids=["the first pass's second layer", "the second pass's"])
+def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_walks(taps, fewest):
+    """A looped decoder drafting its blocks with a Markov block drafter, whose taps name its target's visits
+    in a forward's order (`MarkovBlockDraft`, two layers looped thrice: six visits), speculates at each count
+    of its passes from the fewest whose forward records every tapped visit (`drafted_passes`: the pass a
+    tapped looped layer's visit runs in, its final states at every count), a row's own count among them, as
+    it walks a token at a time at that count (`generate`'s `loop_passes`, a server's request's), at zero
+    temperature its shortened target's walk; a fewer count is refused as it is asked (row 17499: every count
+    fewer than the loop's was refused as skipping the visits the drafter reads)."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.block_draft import MarkovBlockDraft
+    from dew.sampling import Sample
+
+    draft = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=1, head_dim=16, mlp_features=32,
+                             block_size=3, taps=taps, markov_rank=4, rope_theta=10000.0, norm_eps=1e-6)
+    model = predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=Loop(3, step_norm=False),
+                      block_draft=draft)
+    assert model.drafted_passes == fewest
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+    speculating, walking = (Sampling(temperature=0, strategy=strategy)
+                            for strategy in (Speculative(block=3), Sample()))
+
+    def drawn(sampling, asked) -> np.ndarray:
+        return np.asarray(generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling,
+                                   loop_passes=asked).tokens)
+
+    for asked in (fewest, [fewest, 3]):
+        np.testing.assert_array_equal(drawn(speculating, asked), drawn(walking, asked), err_msg=str(asked))
+    if fewest > 1:
+        with pytest.raises(ValueError):
+            drawn(speculating, fewest - 1)
+    server = Server.from_task(TextGeneration(model, params, sampling=speculating), slots=2, capacity=16)
+    ticket = server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=fewest)
+    server.run()
+    served = ticket.result().host()
+    np.testing.assert_array_equal(served.tokens[0, served.prompt_width:],
+                                  drawn(walking, fewest)[0, prompts.shape[1]:])
+    if fewest > 1:
+        with pytest.raises(ValueError):
+            server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=fewest - 1)
+
+
 def looped_predictor():
     """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
     no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""

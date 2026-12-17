@@ -55,11 +55,12 @@ CARRIED = 'taps'
 """The drafter's cache leaf holding each row's mix of its last context token's taps (the Markov head's
 context, vLLM's `f_rnn`), under its holder (`Carried`)."""
 
-VISITS_SKIPPED = ("a count of passes given per call skips visits a block drafter's taps name in the loop's "
-                  "order (`CausalTransformer.visits`): record its context over every pass")
-"""Why a forward recording a Markov block drafter's context runs no count of passes given per call, its taps
-the target's visits in a forward's order (`looping._refuse_count`), and a decode drafting with one refuses
-such a request as it is asked (`dew.sampling.text.passes_refusal`)."""
+VISITS_SKIPPED = ("a count of passes given per call fewer than its block drafter's taps' last visit runs "
+                  "in (`fewest_passes`) skips a visit they name in the loop's order "
+                  "(`CausalTransformer.visits`)")
+"""Why a forward recording a Markov block drafter's context runs no fewer passes than its taps' last tapped
+visit of a looped layer runs in (`looping._refuse_count`), and a decode drafting with one refuses such a
+request as it is asked (`dew.sampling.text.passes_floor`)."""
 
 
 class Draft(NamedTuple):
@@ -118,6 +119,14 @@ class MarkovBlockDraft:
     def visits(self) -> tuple[int, ...]:
         """The tapped visits whose residual the target records; the last tap is its final states."""
         return self.taps[:-1]
+
+
+def fewest_passes(draft: MarkovBlockDraft, order: Sequence[int], repeats: Callable[[int], bool]) -> int:
+    """The fewest passes of a loop whose forward records every visit `draft`'s taps name, `order` the
+    target's visits (`CausalTransformer.visits`): a tapped visit of a layer the loop repeats (`repeats`) is
+    its run among that layer's, the pass it runs in, so one past it; a layer the loop runs once runs at every
+    count (row 17499)."""
+    return max([1, *(run + 1 for layer, run in tapped(order, draft.visits) if repeats(layer))])
 
 
 def tapped(order: Sequence[int], visits: Sequence[int]) -> tuple[tuple[int, int], ...]:

@@ -600,21 +600,25 @@ def counted(loop_passes: int | jax.Array | None) -> CountField:
     return {} if loop_passes is None else {"loop_passes": loop_passes}
 
 
-def passes_refusal(model: nn.Module, strategy: Strategy | None) -> str | None:
-    """Why a decode of looped `model` under `strategy` runs no count of its loop's passes given per call
-    fewer than its own (`generate`'s and a served request's `loop_passes`), None where it does: the loop's
-    (`looping.count_refusal`), or, where the decode drafts with a Markov block drafter, whose taps name
-    the target's visits in a forward's order (`MarkovBlockDraft`, `CausalTransformer.visits`), the forward's
-    refusal of a count beside its record (`block_draft.VISITS_SKIPPED`); a DSpark drafter's taps are layers,
-    which no count skips."""
+def passes_floor(model: nn.Module, strategy: Strategy | None) -> tuple[int, str | None]:
+    """The fewest of its loop's passes a decode of looped `model` under `strategy` runs given per call
+    (`generate`'s and a served request's `loop_passes`), and why fewer are refused, None where every count
+    from one runs: the loop's own count, where it runs no fewer (`looping.count_refusal`); where the decode
+    drafts with a block drafter recording the target's visits, the fewest passes recording every visit its
+    taps name (`BlockDrafting.drafted_passes`, `block_draft.VISITS_SKIPPED`), as the forward refuses."""
     from dew.nn.backbones.looping import count_refusal
     from dew.nn.block_draft import VISITS_SKIPPED
 
     assert isinstance(model, Looped) and model.loop is not None, "a count of passes is a looped model's"
     refusal = count_refusal(model.loop)
-    visits = (drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
-              and model.drafts_blocks and model.drafts_by_visits)
-    return VISITS_SKIPPED if refusal is None and visits else refusal
+    if refusal is not None:
+        return model.loop.steps, refusal
+    drafts = drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
+    if drafts and model.drafts_blocks:
+        fewest = model.drafted_passes
+        if fewest > 1:
+            return fewest, VISITS_SKIPPED
+    return 1, None
 
 
 def drafting_depths(model: nn.Module, strategy: Strategy | None) -> int | None:
@@ -1139,10 +1143,10 @@ def _given_passes(model: nn.Module, loop_passes, prompts: int,
     """`generate`'s `loop_passes` as each of `prompts`' count of `model`'s loop's passes: one for every prompt
     or one each, whole numbers from one to the loop's passes; else refused, as for a model that loops none of
     its layers (row 17291's review: a count of none ran the first pass, one past the loop's ran its passes,
-    and a fraction was cut to a whole one). Where a decode under `strategy` runs no fewer passes than its
-    loop's (`passes_refusal`), a fewer count is refused here, where every process of a pool refuses
-    together, and its every pass is none: the loop's own program, as every process runs it (row 17291's
-    review: its every pass was refused as a count)."""
+    and a fraction was cut to a whole one). A count fewer than a decode under `strategy` runs
+    (`passes_floor`) is refused here, where every process of a pool refuses together, and where it runs
+    none fewer than its loop's own, every pass asked is none: the loop's own program, as every process runs
+    it (row 17291's review: its every pass was refused as a count)."""
     loop = model.loop if isinstance(model, Looped) else None
     if loop is None:
         raise ValueError(f"loop_passes={loop_passes!r} runs no count of passes: the model loops none of its "
@@ -1155,13 +1159,11 @@ def _given_passes(model: nn.Module, loop_passes, prompts: int,
         raise ValueError(f"loop_passes gives whole counts from 1 to the loop's {loop.steps} passes, got "
                          f"{loop_passes!r}")
     counts = np.broadcast_to(given.astype(np.int32), (prompts,))
-    refusal = passes_refusal(model, strategy)
-    if refusal is None:
-        return counts
-    if np.any(counts < loop.steps):
-        raise ValueError(f"loop_passes={loop_passes!r} runs fewer of the loop's {loop.steps} passes than it "
-                         f"has: {refusal}")
-    return None
+    floor, refusal = passes_floor(model, strategy)
+    if np.any(counts < floor):
+        raise ValueError(f"loop_passes={loop_passes!r} runs fewer than {floor} of the loop's {loop.steps} "
+                         f"passes: {refusal}")
+    return None if floor == loop.steps else counts
 
 
 def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tokens: int, trips: int,

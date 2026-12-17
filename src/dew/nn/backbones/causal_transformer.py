@@ -51,7 +51,7 @@ from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
-from ..block_draft import BlockDrafter, MarkovBlockDraft
+from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -1338,9 +1338,13 @@ class CausalTransformer(LinearProducts):
         return self.dspark is not None or self.block_draft is not None
 
     @property
-    def drafts_by_visits(self) -> bool:
-        """Whether its block drafter reads the target's visits in order (`block_draft`; `BlockDrafting`)."""
-        return self.block_draft is not None
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its block drafter's taps name
+        (`block_draft.fewest_passes`), one where it loops none or drafts by no visits (`BlockDrafting`)."""
+        if self.block_draft is None or self.loop is None:
+            return 1
+        loop, layers = self.loop, self.num_layers
+        return fewest_passes(self.block_draft, self.visits(), lambda layer: loop.repeats(layer, layers))
 
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:

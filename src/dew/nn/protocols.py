@@ -1525,10 +1525,9 @@ class BlockDrafting(Protocol):
     def drafts_blocks(self) -> bool: ...
 
     @property
-    def drafts_by_visits(self) -> bool:
-        """Whether its drafter's taps are the target's visits in a forward's order (a Markov block drafter's,
-        `CausalTransformer.visits`), which a count of its loop's passes skips; a DSpark drafter's are its
-        layers."""
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its drafter's taps name (a Markov
+        block drafter's, `CausalTransformer.visits`), one where they name none (a DSpark drafter's layers)."""
         ...
 
 

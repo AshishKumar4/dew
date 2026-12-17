@@ -993,10 +993,11 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     known = decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
-    refusal = count_refusal(loop, known=known)
-    if refusal is not None:
+    if (refusal := count_refusal(loop, known=known)) is not None:
         raise ValueError(refusal)
-    if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
+    # A decode's traced count its request held to the drafter's fewest (`text.passes_floor`); a step's, none.
+    fewest = model.drafted_passes if model.is_mutable_collection('prediction_inputs') else 1
+    if (passes < fewest) if known else (not decode and fewest > 1):
         raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
     if known or (not loop.walk.latest and type(passes) is int):

@@ -170,7 +170,7 @@ from dew.sampling.text import (
     Sampling,
     check_inputs,
     decoded_rows,
-    passes_refusal,
+    passes_floor,
     rebuild_position,
     refuse_closed_holes,
 )
@@ -1369,7 +1369,7 @@ class Server:
         """A request's count of a looped model's passes (`submit`'s `loop_passes`), None where it runs every
         pass, the loop's own count among them, which every model and cache runs; refused for a model that
         loops none of its layers, a count outside one to the loop's, and a fewer one its decode runs none of
-        (`dew.sampling.text.passes_refusal`) or whose passes share a cache over a pool of pages, which keeps
+        (`dew.sampling.text.passes_floor`) or whose passes share a cache over a pool of pages, which keeps
         no row's last pass apart (`looping._Passes.kept_rows`)."""
         if passes is None:
             return None
@@ -1382,7 +1382,8 @@ class Server:
         if passes == loop.steps:
             return None
         paged = loop.shared_cache and isinstance(self.rows, PagedRows)
-        refusal = passes_refusal(self.model, self.rows.placement.plan) or (
+        floor, refusal = passes_floor(self.model, self.rows.placement.plan)
+        refusal = (refusal if passes < floor else None) or (
             "its passes share one cache, whose rows each keep their last pass's entries, which a pool of "
             "pages holds no row of: serve it over a dense cache" if paged else None)
         if refusal is not None:
