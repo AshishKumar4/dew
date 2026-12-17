@@ -977,13 +977,60 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     rule its numerics need as written (`Protected`), a derivative of Dew's choosing (`Surrogate`) or one
     written to restructure algebra (`Algebra`). The rule outermost, a differentiated call traces its forward
     alone, not its primal too, and each part is traced where it runs, so a value of that trace it closes over
-    is its own (`marked`). Forward mode refuses it as a bare `jax.custom_vjp` does."""
+    is its own (`marked`); the backward, which JAX traces at transposition, under the trace context the call
+    stood in (`_Saved`: a block's kernel choices, its numerics). Forward mode refuses it as a bare
+    `jax.custom_vjp` does."""
     fixed = tuple(nondiff_argnums)
     rule = contracted("test_a_declared_derivative_holds_every_order")(
         _SettledVJP(bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
-    rule.defvjp(bound_span(kind, forward, static=fixed, saving=True),
-                bound_span(kind, backward, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
+    rule.defvjp(_SavingContext(bound_span(kind, forward, static=fixed, saving=True)),
+                _InSavedContext(bound_span(kind, backward, static=range(len(fixed))), len(fixed)),
+                symbolic_zeros=symbolic_zeros)
     return rule
+
+
+@jax.tree_util.register_static
+@dataclasses.dataclass(frozen=True)
+class _Saved:
+    """The trace context a declared reverse's forward ran in (`_cache.carried`), beside its residuals a static
+    of their tree, no array: its backward, which JAX traces at transposition, outside the blocks the call
+    stood in (a module's `generation.chosen`), is traced under it (`_InSavedContext`)."""
+
+    context: _cache.Carried
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _SavingContext:
+    """`declared_derivative`'s forward: `forward`'s value and residuals, the residuals beside the trace
+    context it runs in (`_Saved`). A value of its function, as `_BoundSpan` is (JAX's caches hold it so)."""
+
+    forward: Callable
+
+    @property
+    def __wrapped__(self) -> Callable:
+        return self.forward
+
+    def __call__(self, *args, **kwargs):
+        value, residuals = self.forward(*args, **kwargs)
+        return value, (residuals, _Saved(_cache.carried()))
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _InSavedContext:
+    """`declared_derivative`'s backward over its `fixed` static arguments, its residuals and its cotangent:
+    `backward` traced under the trace context its forward ran in (`_SavingContext`)."""
+
+    backward: Callable
+    fixed: int
+
+    @property
+    def __wrapped__(self) -> Callable:
+        return self.backward
+
+    def __call__(self, *args):
+        (residuals, saved), cotangent = args[self.fixed:]
+        with saved.context():
+            return self.backward(*args[:self.fixed], residuals, cotangent)
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,

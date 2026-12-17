@@ -2,6 +2,7 @@
 contracts): every order finite wherever its float64 truth is a normal float32 and its plain float32 formula is
 finite."""
 
+import contextlib
 import dataclasses
 import functools
 import types
@@ -323,6 +324,41 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
         return set(seen)
 
     assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
+
+
+@pytest.mark.parametrize("implementation", ["xla", None])
+def test_a_reverse_traced_at_transposition_reads_the_kernel_choices_its_call_stood_in(implementation):
+    """Differentiated by `jax.grad` around the block that calls them (`generation.chosen`: a module's named
+    implementation), a declared reverse's backward (`declared_derivative`) and a linear map's pullback
+    (`generation.linear_map`), which JAX traces at transposition, outside that block, run under the block's
+    kernel choices, as their forwards do (`_cache.carried`); called outside any block, under none."""
+    from dew.nn import derivative_kinds, derivatives
+    from dew.nn.kernels import generation
+
+    seen = set()
+
+    def forward(x):
+        seen.add(("forward", generation.kernel_named("grouped_matmul")))
+        return x * x, x
+
+    def backward(x, cotangent):
+        seen.add(("backward", generation.kernel_named("grouped_matmul")))
+        return (2 * x * cotangent,)
+
+    def pullback(scale, cotangent):
+        seen.add(("pullback", generation.kernel_named("grouped_matmul")))
+        return cotangent * scale
+
+    square = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * x, forward, backward)
+
+    def loss(x):
+        with generation.chosen(grouped_matmul=implementation) if implementation else contextlib.nullcontext():
+            scaled = generation.linear_map(lambda scale, moving: moving * scale, pullback, jnp.float32(3), x)
+            return jnp.sum(square(x) + scaled)
+
+    gradient = jax.jit(jax.grad(loss))(jnp.arange(4.0, dtype=jnp.float32))
+    np.testing.assert_array_equal(gradient, 2 * np.arange(4.0, dtype=np.float32) + 3)
+    assert seen == {(where, implementation) for where in ("forward", "backward", "pullback")}, seen
 
 
 def test_a_launchs_second_order_is_as_exact_as_its_twins():

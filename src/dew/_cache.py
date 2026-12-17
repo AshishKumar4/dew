@@ -825,23 +825,34 @@ def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManage
               if isinstance(state, config.State) and name not in UNCACHED))
 
 
-def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
-    """This thread's trace-affecting states as they stand (`trace_states`), entered again by what this
-    returns in another thread: a run's numerics and kernel choices (`dew.config.RunConfig.traced`) among
-    them, so a program it traces there is the one its loop traces, under the same keys. Flax holds
-    logical axes separately from JAX's contexts, also per thread."""
-    from flax import linen as nn
+@dataclasses.dataclass(frozen=True)
+class Carried:
+    """Trace-affecting states as they stood (`trace_states`) and Flax's logical axis rules, which Flax holds
+    apart from JAX's contexts, also per thread: a value equal to another holding equal ones, entered again by
+    calling it (a context manager) in another thread or in a later trace of the same program (a derivative's
+    reverse, which JAX traces at transposition, outside the blocks its call stood in:
+    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`)."""
 
-    held, axes = trace_states(), nn.get_logical_axis_rules()
+    states: tuple
+    axes: tuple
 
     @contextlib.contextmanager
-    def entered() -> Iterator[None]:
-        with nn.logical_axis_rules(axes), contextlib.ExitStack() as stack:
-            for state, value in held:
+    def __call__(self) -> Iterator[None]:
+        from flax import linen as nn
+
+        with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
+            for state, value in self.states:
                 stack.enter_context(state(value))
             yield
 
-    return entered
+
+def carried() -> Carried:
+    """This thread's trace-affecting states as they stand (`Carried`): a run's numerics and kernel choices
+    (`dew.config.RunConfig.traced`) among them, so a program traced where it is entered again is the one
+    traced here, under the same keys."""
+    from flax import linen as nn
+
+    return Carried(trace_states(), tuple(nn.get_logical_axis_rules()))
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
