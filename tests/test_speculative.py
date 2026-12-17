@@ -335,6 +335,55 @@ def pair_law(model):
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
 
 
+def test_a_prediction_depths_final_norm_is_its_own_whatever_the_trunks():
+    """A prediction depth norms its output before the shared head as its own setting says (`mtp_final_norm`),
+    whatever the trunk's `final_norm`: a trunk with none keeps its depth's norm, and a depth stated normless
+    (Qwen4-Exp's) holds none (row 17290's review: the depth's norm followed the trunk's, a run's learned depth
+    norm dropped on its resume)."""
+    ids = jnp.zeros((1, 4), jnp.int32)
+
+    def normed(**fields) -> bool:
+        params = jax.eval_shape(predictor("attention", **fields).init, jax.random.key(0), ids)["params"]
+        return "final_norm" in params["mtp_0"]
+
+    assert normed(final_norm=False) and not normed(mtp_final_norm=False)
+
+
+def test_a_media_decoder_over_streams_drafts_from_the_streams_its_prediction_depth_reads():
+    """A media-reading decoder (`MultimodalTransformer`) whose text decoder carries Qwen4-Exp's gated residual
+    streams, its prediction depth over streams of its own (`mtp_hyper_connections`), hands the depth the
+    uncollapsed streams (`hidden_and_mtp_inputs`): its init draws the depth over them, its speculative decode
+    drafts with the depth and emits the greedy walk, and its objective trains the depth from the streams its
+    forward sows (`prediction_inputs/states`) (row 17376: the wrapper handed on the collapsed states)."""
+    from flax import linen as nn
+
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import GemmaProjector, SiglipVision
+    from dew.objectives.base import Step
+    from dew.objectives.lm import LMObjective
+
+    streams = HyperConnections(hc_mult=2, head="gated", hc_lowrank=4)
+    text = predictor("attention", hyper_connections=streams, mtp_hyper_connections=streams, pre_norms=False,
+                     final_norm=False, mtp_final_norm=False)
+    model = MultimodalTransformer(
+        text, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
+                           patch_size=4),
+        GemmaProjector(text_width=16, patches_per_side=2, tokens_per_side=1), family="gemma3",
+        image_token_id=1)
+    prompts = jnp.asarray([[2, 3, 4], [5, 6, 7]], jnp.int32)
+    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), prompts))
+    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
+                          sampling=Sampling(temperature=0, strategy=Speculative(block=3)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
+                                  greedy_walk(model, params, prompts, 6))
+    objective = LMObjective(model, prompts.shape[1] - 1, mtp_weight=0.5)
+    step = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None)
+    grads = jax.grad(lambda params: objective.scalar_loss(params, {"text": prompts}, step)[0])(params)
+    depth = grads["params"][model.wraps]["mtp_0"]
+    assert all(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(depth["hc_head"]))
+
+
 def test_a_cross_attending_decoder_drafting_with_its_depth_emits_its_greedy_walk():
     """A decoder reading a context through cross-attention and drafting with its prediction depth
     (`Speculative`) emits the walk it draws a token at a time: its staged verify writes no document counter
