@@ -203,6 +203,10 @@ class CausalTransformer(LinearProducts):
     `GatedMLP.gate_multiplier` and `down_multiplier`); None for neither. The shared and routed experts
     take none."""
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
+    resident_seq_len: int | None = dataclasses.field(default=None, metadata={"record": False})
+    """The capacity of the cache a narrower clone's cache merges into (`MixerContext.resident_seq_len`): an
+    admission's alone (`with_cache_capacity(..., merging=True)`, a server's prompt prefilled at its width
+    into its resident rows), no record's; None where the clone's cache is its own."""
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
     None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is the decode cache it
@@ -1530,9 +1534,10 @@ class CausalTransformer(LinearProducts):
                   whole_blocks: bool = False, progress: Progress | None = None):
         """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
         inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
-        if decode and coordinates is not None and coordinates.max_segments > 1:
-            # A cache keeps a packed row's real tokens alone (`real_slots`): its padding writes no key and
-            # moves no recurrent state, its documents' starts counted over its real tokens.
+        if decode and coordinates is not None and coordinates.segments is not None:
+            # A cache keeps a laid-out row's real tokens alone (`real_slots`), however many documents its
+            # bound states (a chunk of one document padded by segment 0 among them): its padding writes no
+            # key and moves no recurrent state, its documents' starts counted over its real tokens.
             laid = {COORDINATES_FIELD: coordinates}
             coordinates = with_validity(laid, real_slots(laid, tokens.shape[:2]))[COORDINATES_FIELD]
         attention_metadata = call_metadata(
@@ -1902,12 +1907,17 @@ class CausalTransformer(LinearProducts):
         return self.clone(kv_cache=layout)
 
     @nn.nowrap
-    def with_cache_capacity(self, capacity: int) -> Self:
+    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
         """`max_seq_len` is the cache size its layers read (`open_kv_cache`);
-        a learned position table it sized keeps its rows."""
+        a learned position table it sized keeps its rows. `merging`: the clone's cache merges into this
+        model's own (a server's prompt prefilled at its width into its resident rows), whose geometry its
+        capacity-dependent leaves follow (`resident_seq_len`); otherwise its cache is its own."""
+        own = self.resident_seq_len or self.max_seq_len
+        resident = own if merging and own > capacity else None
         if self.position_embedding == 'learned' and self.position_embedding_size is None:
-            return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len)
-        return self.clone(max_seq_len=capacity)
+            return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len,
+                              resident_seq_len=resident)
+        return self.clone(max_seq_len=capacity, resident_seq_len=resident)
 
     @nn.nowrap
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
