@@ -365,6 +365,51 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
+@pytest.mark.parametrize("mixer", ["a gated delta net", "Kimi delta attention", "Mamba-2"])
+def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel(mixer):
+    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
+    token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
+    operands, `decode_kernel`): lowered for an sm103, the verify makes every custom call one decode token
+    makes (row 17289's review: its tokens ran the portable recurrence, the decode token's kernel switched
+    off by the staging). Each mixer at a head's widths its kernel takes."""
+    import collections
+
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.kda import KimiDeltaAttentionMixer
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.nn.mixers.mamba2 import Mamba2Mixer
+    from dew.sampling.text import decode_ops, prefill_state
+
+    built = {"a gated delta net": lambda: GatedDeltaNetMixer(
+                 linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+                 linear_value_head_dim=128),
+             "Kimi delta attention": lambda: KimiDeltaAttentionMixer(linear_num_heads=2, linear_head_dim=128),
+             "Mamba-2": lambda: Mamba2Mixer(num_heads=4, head_dim=64, state_size=128, n_groups=1)}
+    model = decoder().clone(mixer=built[mixer](), max_seq_len=16)
+    rows, block = 4, 3
+    ids = jnp.ones((rows, 8), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
+                                                        decode_ops(model, params, 0, None))[0], params)
+
+    def decoded(params, state, token):
+        return decode_ops(model, params, 0, None).advance(state, token, jnp.ones(rows, bool)).logits
+
+    def verified(params, state, tokens):
+        return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
+                                                         rebuilds=False, staging=True)[1]
+
+    calls = []
+    with generation.assumed("sm103"):
+        for step, width in ((decoded, ()), (verified, (block,))):
+            given = jnp.zeros((rows, *width), jnp.int32)
+            lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
+            calls.append(collections.Counter(call.target for call in custom_calls(lowered)))
+    token, staged = calls
+    assert token and staged >= token, (token, staged)
+
 def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
     """Under a staged call (a speculative block's one verify, `kv_cache.staged`), a cache leaf written after
     the call's last token alone is refused, since a commit keeping fewer of its tokens would keep the
