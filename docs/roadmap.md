@@ -13,7 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17056, 17057, 17059, 17175, 17177, 17190, 17302]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16564, 16566, 17325, 17327, 17328, 17329]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16564, 16566, 17325, 17327, 17328, 17329, 17374, 17377]
 - P0 findings. [16706]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -66,8 +66,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17181, 17288, 17289]
-- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [17290]
+- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17181, 17288, 17289, 17375]
+- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [17290, 17376]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17291]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
