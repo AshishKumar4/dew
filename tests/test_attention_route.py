@@ -1122,7 +1122,9 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
     optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0)) if clipped else optax.sgd(0.1)
 
     def trained(mesh: MeshSpec) -> list[np.ndarray]:
-        trainer = Trainer(LMObjective(tiny(), 8), optimizer, key=jax.random.key(0), mesh=mesh)
+        # A clip bounds the logits of queries and keys no norm divides its scale back out of.
+        model = tiny(qk_norm=False) if clipped else tiny()
+        trainer = Trainer(LMObjective(model, 8), optimizer, key=jax.random.key(0), mesh=mesh)
         state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
                                    batch=rows), steps=1)
         return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
