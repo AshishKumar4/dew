@@ -2273,28 +2273,16 @@ class StepPhases(Forwarding):
         return self.get_state()
 
     def set_state(self, state: bytes) -> None:
-        saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
-                       "saved phases' position")
-        phase = integer(saved["phase"], "the saved phase")
-        ends = list(listed(saved["ends"], "saved phase ends", read=integer, what="a list of steps"))
         from dew.data.plan import saved_identity, saved_version
 
-        identities = [saved_identity(held) for held in strings(saved["identities"], "saved phase identities")]
-        # The phase's own reader's position, none for a phase the run had read nothing of (`get_state`).
-        own = (None if saved["position"] is None
-               else base64.b64decode(text(saved["position"], "the saved phase's position")))
+        place = _position.phased(record(record(json.loads(state), "saved phases' position").get(
+            _position.STEP_PHASES), "saved phases' position"))
+        phase, ends, steps, tokens = place.phase, list(place.ends), place.steps, list(place.tokens)
+        own = place.position
+        identities = [saved_identity(held) for held in place.identities]
         # The plan version its phase's own reader recorded, which its identities describe their steps by; this
         # Dew's where it recorded none, as no reader of an unread phase did.
         version = None if own is None else saved_version(_position.saved_plan(own))
-        steps = integer(saved["steps"], "the saved steps")
-        tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
-                             what="a list of committed tokens"))
-        if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens)
-                                and steps == ends[-1]):
-            # No reader's position stands only for a phase on the committed-token clock the run had read
-            # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
-            raise _position.MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no "
-                                              "position of its reader: it was written by dew and is damaged")
         held = self._held_ends(ends, steps, tokens)
         if (phase >= len(self._make) or ends != held[:phase]
                 or not self._read_alike(identities, phase, version)):

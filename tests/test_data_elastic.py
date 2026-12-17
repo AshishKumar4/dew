@@ -829,6 +829,29 @@ def test_a_per_share_read_refuses_a_damaged_elastic_position_and_takes_a_whole_o
     assert isinstance(refused.value, PlanChanged) == (damage == "older")
 
 
+@pytest.mark.parametrize("saved", ["ramp", "phases", "global", "whole global"])
+def test_an_elastic_read_refuses_another_reads_damaged_position_and_takes_a_whole_one_as_its_change(saved):
+    """An elastic read handed a position of another read Dew writes: a ramp's, phases' or a global order's
+    holding no record of its own, it is damage (`ValueError`), never the lowering's change (`PlanChanged`) a
+    relaxed resume starts the data again past; a global order's whole, written by its read, it is that
+    change (row 17475: a recognized key was taken for the whole position)."""
+    from dew.data.plan import PlanChanged
+
+    if saved == "whole global":
+        with contextlib.closing(compile(Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH),
+                                        loading=READ, seed=3).train(DataPartition())) as written:
+            next(written)
+            state = written.get_state()
+    else:
+        key = {"ramp": _position.RAMPED, "phases": _position.STEP_PHASES, "global": _position.ENVELOPE}[saved]
+        state = json.dumps({key: {} if saved != "ramp" else "a ramp"}).encode()
+    elastic = compile(stream(), loading=READ, seed=3)
+    with (contextlib.closing(elastic.train(DataPartition())) as read,
+          pytest.raises(PlanChanged if saved == "whole global" else ValueError) as refused):
+        read.set_state(state)
+    assert isinstance(refused.value, PlanChanged) == (saved == "whole global")
+
+
 RAMP = Ramp(start=4, increment=4, samples=16)
 """The ramp of the damaged-position witnesses' reads."""
 

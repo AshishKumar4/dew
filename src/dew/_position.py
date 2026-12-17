@@ -125,8 +125,11 @@ def decode(position: bytes) -> Global | None:
     likes, and only this envelope carries the promise that no shard is in it.
     """
     envelope = _enveloped(position, ENVELOPE)
-    if envelope is None:
-        return None
+    return None if envelope is None else _global(envelope)
+
+
+def _global(envelope: Mapping[str, object]) -> Global:
+    """The global position `envelope` holds (`ENVELOPE`'s record), damaged ones refused."""
     fields = {"records", "order", "completed"}
     if fields - set(envelope):
         raise ValueError(
@@ -276,8 +279,11 @@ def encode_ramped(place: Ramped) -> bytes:
 def ramped(position: bytes) -> Ramped | None:
     """The ramp's place `position` holds (`RAMPED`), or None for any other kind."""
     held = _enveloped(position, RAMPED)
-    if held is None:
-        return None
+    return None if held is None else _ramped(held)
+
+
+def _ramped(held: Mapping[str, object]) -> Ramped:
+    """The ramp's place `held` states (`RAMPED`'s record), its read's position whole, damaged ones refused."""
     source = json.dumps(record(held.get("source"), "ramped read's position")).encode()
     # Its read's position an elastic read's, whole (`elastic_read`): a damaged one refused here, where a
     # read of another kind would take it for another lowering's (row 17437).
@@ -292,6 +298,41 @@ STEP_PHASES = "dew_step_phases"
 """The key a read of phases each its own stream writes its position under (`dew.data.dataset.StepPhases`):
 the phase it stands in, the steps it has read, the phases it finished and how, and that phase's own
 reader's position (`position`, base64), which is what a process count reads."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Phased:
+    """A read of phases' saved place (`STEP_PHASES`, `dew.data.dataset.StepPhases`): the phase it stands in,
+    the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
+    (`identities`), its phase's own reader's position (None for a phase it has read nothing of), the steps
+    it has read and the committed tokens each finished phase ended at (`tokens`)."""
+
+    phase: int
+    ends: tuple[int, ...]
+    identities: tuple[str, ...]
+    position: bytes | None
+    steps: int
+    tokens: tuple[int, ...]
+
+
+def phased(held: Mapping[str, object]) -> Phased:
+    """The place a read of phases saved (`STEP_PHASES`'s record), read whole, a damaged one refused: the one
+    structure its own restore (`StepPhases.set_state`) and a read of another kind (`per_share_read`) read."""
+    phase = integer(held.get("phase"), "the saved phase")
+    ends = tuple(listed(held.get("ends"), "saved phase ends", read=integer, what="a list of steps"))
+    identities = tuple(listed(held.get("identities"), "saved phase identities", read=text,
+                              what="a list of plan identities"))
+    position = held.get("position")
+    own = None if position is None else base64.b64decode(text(position, "the saved phase's position"))
+    steps = integer(held.get("steps"), "the saved steps")
+    tokens = tuple(listed(held.get("tokens", []), "saved phase tokens", read=integer,
+                          what="a list of committed tokens"))
+    if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens) and steps == ends[-1]):
+        # No reader's position stands only for a phase on the committed-token clock the run had read
+        # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
+        raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
+                                "reader: it was written by dew and is damaged")
+    return Phased(phase, ends, identities, own, steps, tokens)
 
 
 def per_share(position: bytes) -> Mapping[str, object]:
@@ -320,11 +361,11 @@ def per_share_read(position: bytes) -> tuple[bool, Mapping[str, object]] | None:
         raise ValueError("the saved data position is no JSON a Dew read writes: it is damaged; resume the "
                          "run that wrote it with the dataset that wrote it") from unread
     if ENVELOPE in stored:
-        read(position)
+        _global(record(stored[ENVELOPE], "saved global data position"))
     elif RAMPED in stored:
-        ramped(position)
+        _ramped(record(stored[RAMPED], "saved ramp's position"))
     elif STEP_PHASES in stored:
-        phase_position(position)
+        phased(record(stored[STEP_PHASES], "saved phases' position"))
     else:
         held = stored.get(REPLICATED)
         return (False, stored) if held is None else (True, record(held, "saved elastic position"))
