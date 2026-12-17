@@ -190,10 +190,12 @@ def test_a_hoppers_hyper_connection_read_runs_one_launch_reading_each_stream_whe
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(grouped):
     """A product (`gemm.gemm`, an H100's launch interpreted) differentiated through its compile point
-    (`dew.jit`): its rows' cotangent's consumers (another contribution added, a row's scale, narrowed) run as
-    its input gradient's epilogue (its pullback hooked, `Realization.hooked`: `hooks.RowsCotangent`), its
-    sides read by the cotangent's dimensions they span, a tile and a value a row, and compute the step as
-    written (`jax.jit`: the input gradient stored, then its consumers), bit for bit."""
+    (`dew.jit`): its rows' cotangent's consumers (another contribution added, the sum scaled by its row's
+    scale, narrowed) run as its input gradient's epilogue (its pullback hooked, `Realization.hooked`:
+    `hooks.RowsCotangent`), its sides read by the cotangent's dimensions they span, a tile and a value a row,
+    and compute the step as written (`jax.jit`: the input gradient stored, then its consumers), bit for bit:
+    an add then a multiply, which no compiler contracts into one rounding (a multiply then an add, XLA's CPU
+    fusion contracts as written and an interpreted epilogue does not)."""
     import dew
     from dew.nn.kernels import grouped_matmul, tuning
 
@@ -210,7 +212,7 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
     def step(x, w, dy, other, scale):
         _, pull = jax.vjp(lambda x: gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True), x)
         (dx,) = pull(dy)
-        return (dx.astype(f32) + other.astype(f32) * scale[:, None]).astype(bf16)
+        return ((dx.astype(f32) + other.astype(f32)) * scale[:, None]).astype(bf16)
 
     with generation.assumed("sm90", interpreted=True):
         with tuning.seen() as launches:
