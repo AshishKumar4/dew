@@ -137,7 +137,7 @@ def _times(rows: jax.Array, columns: Callable) -> Callable:
     return lambda start, count, partial: scaled_partial(partial, rows[:, None], columns(start, count))
 
 
-def persisted(family: mosaic.Family, buffers: list, gmems: tuple | None, *, tiles: Tiles, steps: int,
+def persisted(family: mosaic.Family, buffers: list, gmems: tuple, *, tiles: Tiles, steps: int,
               per: int, interpret: bool) -> dict:
     """A windowed `gmm` launch's persist argument (`windowed`; `mosaic_sm100.Tcgen05Rings.persist`'s
     `scaled`), none where its `buffers` (`window_buffers`) are none: each tile's windows, a window a 128-deep

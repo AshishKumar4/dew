@@ -351,24 +351,25 @@ def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_w
 def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_order(generation_name):
     """Row 16429 review: three MXFP8 kernel gradients alike in shape, their two groups' sizes traced or stated
     as [384, 384] or [256, 512] (host constants, whose walks its span's candidates read,
-    `MosaicTgmm._stated_walks`), each its own derivation's key (`refusals.derivation_inputs`: a stated size
-    keyed by its values, a traced one by its shape), so each derives in either order, cold or warm, the tile
-    it derives alone, no derivation held for one another's, whichever legal tile each takes."""
+    `MosaicTgmm._stated_walks`), each its own derivations (`refusals.derivation_inputs`: a stated size keyed
+    by its values, a traced one by its shape), so each derives in either order, cold or warm, the tile it
+    derives alone, no derivation held for one another's, whichever legal tile each takes."""
     from dew.nn.kernels import grouped_quantized, verdict_store
-    from dew.nn.kernels.templates import base, refusals
+    from dew.nn.kernels.templates import base
 
     rows, depth, width = 768, 2560, 9216
     calls = (None, (384, 384), (256, 512))
-    keys = {}
+    grown = {}
 
     def config_of(held):
+        held_before = len(base._DERIVED)
         with tuning.seen() as launched:
             jax.make_jaxpr(_mx_kernel_gradient(held))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
                                                       jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
                                                       jax.ShapeDtypeStruct((2,), jnp.int32))
-        [launch] = [each for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-        keys[held] = refusals.derivation_inputs(launch.op, launch.arguments, generation.gpu_target())
-        return launch.config
+        grown[held] = grown.get(held, ()) + (len(base._DERIVED) - held_before,)
+        [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+        return config
 
     def cold():
         base._DERIVED.clear()
@@ -383,7 +384,9 @@ def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_
         for order in (calls, calls[::-1]):
             cold()
             orders[order] = {held: config_of(held) for held in order}
-    assert len(set(keys.values())) == len(calls), keys
+    # Each call, warm after the others, derives as many configs as cold: none of theirs held for it.
+    counts = {count for each in grown.values() for count in each}
+    assert len(counts) == 1 and 0 not in counts, grown
     for order, found in orders.items():
         assert [found[held] for held in calls] == alone, (order, found, alone)
 

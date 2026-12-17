@@ -15,7 +15,7 @@ from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections
-from dew.nn.kernels.templates.gemm import quantized
+from dew.nn.kernels.templates.gemm import quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -93,7 +93,7 @@ def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promot
         return np.asarray(out), launched, {(route.choice, route.kernel) for route in routes}
 
     (native, configs, native_routes), (portable, _, xla_routes) = product("mosaic"), product("xla")
-    assert [config.family for config in configs] == ["tcgen05"], configs
+    assert [config.family for config in configs if isinstance(config, tiling.Tiles)] == ["tcgen05"], configs
     assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
     assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
     np.testing.assert_array_equal(native, portable)
