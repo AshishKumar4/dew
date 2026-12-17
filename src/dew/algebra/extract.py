@@ -54,16 +54,10 @@ FEASIBLE = 1e-6
 """The relative slack a solved level's bound keeps for the next: above HiGHS's primal feasibility tolerance
 (1e-7), below any price difference a level resolves (a millionth of its unit)."""
 
-HIGHS_DEFAULTS = ("random_seed", "parallel", "threads", "time_limit", "mip_max_nodes",
-                  "mip_abs_gap", "mip_feasibility_tolerance",
-                  "primal_feasibility_tolerance", "dual_feasibility_tolerance",
-                  "simplex_iteration_limit", "ipm_iteration_limit")
-"""HiGHS's options a solve runs under that the oracle's (`Passes.oracle`) do not set."""
-
 
 def oracle() -> tuple:
     """What a verdict of the oracle is a function of beside its program and Rime's code: HiGHS's version,
-    the options the solves set (`Passes.oracle`) and HiGHS's own for the rest (`HIGHS_DEFAULTS`),
+    the options the solves set (`Passes.oracle`) and HiGHS's effective defaults for the rest,
     the slack a level keeps (`FEASIBLE`), and Rime's checker version."""
     return _oracle(ALGEBRA.value.oracle)
 
