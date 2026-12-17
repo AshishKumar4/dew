@@ -94,7 +94,8 @@ def _reverse(streams, scaled, coeff, table, *, parts: int, width: int, out, walk
     return dstreams.reshape(*lead, parts, width), dtable
 
 
-def _walked(flat, scaled, coeff, table, *, parts: int, width: int, out, interpret):
+def _walked(flat, scaled, coeff, table, *, parts: int, width: int, out, interpret
+            ) -> tuple[jax.Array, jax.Array]:
     """The reverse's column walks in turn (`_plan`), each its mixes' table rows `[parts * mixes, width]`
     part-major (a part's rows a program's share's): a cotangent pass adds its mixes' terms to the shares'
     fp32 sum before it (`chained`), the first the coefficient's term, the last rounding to `out`; a gradient
@@ -133,6 +134,7 @@ def _walked(flat, scaled, coeff, table, *, parts: int, width: int, out, interpre
             rows_of = jnp.sum(summed[0], axis=0).reshape(parts, count, width).transpose(1, 0, 2)
             gradients[walk.mixes.start] = rows_of.reshape(count, parts * width)
     dtable = jnp.concatenate([gradients[start] for start in sorted(gradients)], axis=0)
+    assert cotangent is not None  # every plan writes the cotangent (`_plan`)
     return cotangent, dtable
 
 
