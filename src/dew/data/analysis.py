@@ -662,9 +662,12 @@ def _manifest(
     """The manifest of the rows `sources` hold, named by `snapshot`, through
     `steps`. A source a memory read made
     (`materialized`) names the steps it already ran by what they compute; their modules join the environment
-    here."""
+    here, and the manifest holds which of `sources` they are, each by its place and the memory reads around
+    its store (`Manifest.made`), what a plan's reader reads its facts by."""
     ran = tuple(_identity(stage) for source in sources for stage in _written(source, ()))
-    return Manifest.of(snapshot, steps, ran=ran, fill=fill)
+    made = {place: reads for place, source in enumerate(sources)
+            if (reads := sum(1 for _ in beneath(source, ("materialized",))) - 1)}
+    return Manifest.of(snapshot, steps, ran=ran, fill=fill, made=made)
 
 
 def _cache_manifest(source: Source, prefix: Sequence[Stage], read: Read) -> Manifest:

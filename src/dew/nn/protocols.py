@@ -1527,6 +1527,13 @@ class BlockDrafting(Protocol):
     @property
     def drafts_blocks(self) -> bool: ...
 
+    @property
+    def drafts_by_visits(self) -> bool:
+        """Whether its drafter's taps are the target's visits in a forward's order (a Markov block drafter's,
+        `CausalTransformer.visits`), which a count of its loop's passes skips; a DSpark drafter's are its
+        layers."""
+        ...
+
 
 @runtime_checkable
 class Generating(Protocol):
