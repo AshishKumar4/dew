@@ -2340,6 +2340,31 @@ fn facts_is_free_primitive(prim_name: &str) -> bool {
 }
 
 #[pyfunction]
+fn facts_operation_prim_names() -> Vec<&'static str> {
+    op_work::OPERATION_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_reduction_prim_names() -> Vec<&'static str> {
+    op_work::REDUCTION_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_special_prim_names() -> Vec<&'static str> {
+    op_work::SPECIAL_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_extra_elementwise_prim_names() -> Vec<&'static str> {
+    op_work::EXTRA_ELEMENTWISE_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_form_prim_names() -> Vec<&'static str> {
+    op_work::FORM_PRIMS.to_vec()
+}
+
+#[pyfunction]
 fn facts_dtype_lossless_in(src_name: &str, dst_name: &str) -> bool {
     op_work::dtype_lossless_in(src_name, dst_name)
 }
@@ -2901,6 +2926,11 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_special_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_extra_elementwise_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_form_prim_names, m)?)?;
     m.add_function(wrap_pyfunction!(facts_dtype_lossless_in, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_nvgpu_lean_facts, m)?)?;
     m.add_function(wrap_pyfunction!(facts_followed, m)?)?;

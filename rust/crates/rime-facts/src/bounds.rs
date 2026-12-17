@@ -177,7 +177,7 @@ pub struct Stream {
 impl Stream {
     /// Earliest cycle each instruction can issue respecting predecessor edges (`NV.Bounds.Stream.depths`).
     pub fn depths(&self) -> Vec<u128> {
-        let mut d = Vec::with_capacity(self.nodes.len());
+        let mut d: Vec<u128> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let mut earliest = 0u128;
             for &(pred_idx, lat) in &node.preds {

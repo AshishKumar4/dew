@@ -401,84 +401,26 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
 
 
 def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
-    """Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
-    Verifies all 50 formerly-FREE primitive objects and a TPU core's rotation (`roll`, an XLU rearrangement as
-    a transpose is) (including `gpu.async_load_tmem_p` -> `"async_load"`)
-    and qualifies a real traced Blackwell SM100 accumulator read through `emission.emitted`."""
-    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    f32_arr = jax.ShapeDtypeStruct((128,), jnp.float32)
-    assert not hasattr(op_work, "FREE")
-    from jax._src import ad_util, core as jax_core, pjit
-    from jax._src.pallas import primitives as pallas_prims
-    from jax._src.pallas.mosaic import primitives as tpu_prims
-    from jax._src.pallas.mosaic_gpu import core as gpu_core_prims, primitives as gpu_prims
-    from jax._src.state import primitives as state_prims
+    """Primitive category tables and zero-cost classification are owned exclusively by Rust.
+    Verifies single-source category derivation, qualifies a real traced Blackwell SM100
+    accumulator read (`plgpu.async_load_tmem`), and verifies real TPU `MxuIssuer.row_shifted`
+    values and zero-cost `roll` emission under `v5e`."""
+    import numpy as np
+    from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    for free_prim in (
-        jax.lax.axis_index_p,
-        jax.lax.bitcast_convert_type_p,
-        jax.lax.broadcast_in_dim_p,
-        jax.lax.iota_p,
-        jax.lax.optimization_barrier_p,
-        jax.lax.slice_p,
-        jax.lax.squeeze_p,
-        jax.lax.reshape_p,
-        jax.lax.transpose_p,
-        jax.lax.gather_p,
-        jax.lax.dynamic_slice_p,
-        jax.lax.dynamic_update_slice_p,
-        jax.lax.concatenate_p,
-        jax.lax.pad_p,
-        jax.lax.rev_p,
-        jax.lax.split_p,
-        jax.lax.copy_p,
-        jax.lax.stack_p,
-        jax.lax.tile_p,
-        jax.lax.unstack_p,
-        ad_util.stop_gradient_p,
-        jax_core.pvary_p,
-        jax_core.reduced_vary_cast_p,
-        pjit.reshard_p,
-        pallas_prims.program_id_p,
-        pallas_prims.get_global_p,
-        tpu_prims.dma_wait_p,
-        tpu_prims.roll_p,
-        state_prims.get_p,
-        state_prims.swap_p,
-        gpu_core_prims.layout_cast_p,
-        gpu_prims.barrier_arrive_p,
-        gpu_prims.barrier_wait_p,
-        gpu_prims.commit_group_p,
-        gpu_prims.commit_smem_p,
-        gpu_prims.commit_tmem_p,
-        gpu_prims.tcgen05_commit_arrive_p,
-        gpu_prims.wgmma_wait_p,
-        gpu_prims.wgmma_accumulator_deref_p,
-        gpu_prims.wgmma_accumulator_store_p,
-        gpu_prims.wait_gmem_to_smem_p,
-        gpu_prims.wait_smem_to_gmem_p,
-        gpu_prims.wait_load_tmem_p,
-        gpu_prims.async_load_tmem_p,
-        gpu_prims.async_store_tmem_p,
-        gpu_prims.set_max_registers_p,
-        gpu_prims.griddepcontrol_launch_dependents_p,
-        gpu_prims.griddepcontrol_wait_p,
-        gpu_prims.load_p,
-        gpu_prims.store_p,
-        gpu_prims.async_prefetch_p,
-    ):
-        assert op_work.is_free_primitive(free_prim), f"Rust missing free primitive {free_prim.name!r}"
-        assert op_work.operation_work(free_prim, [f32_arr], [f32_arr], {}, h100) == facts.Work()
+    import _rime
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, emission
+
+    assert not hasattr(op_work, "FREE")
+    assert {p.name for p in op_work.OPERATIONS} == set(_rime.facts_operation_prim_names())
+    assert {p.name for p in op_work.REDUCTIONS} == set(_rime.facts_reduction_prim_names())
+    assert {p.name for p in op_work.APPROXIMATED} == set(_rime.facts_special_prim_names())
     assert not op_work.is_free_primitive(jax.lax.add_p)
     assert not op_work.is_free_primitive(jax.lax.dot_general_p)
 
     # Qualify a REAL traced Blackwell SM100 accumulator read (`plgpu.async_load_tmem`, whose
     # primitive `.name` is `"async_load"`) through `emission.emitted` so it never hits `Unpriced`.
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates import emission
-
     def _tmem_body(_in_ref, _out_ref, tmem_ref):
         val = plgpu.async_load_tmem(tmem_ref, layout=plgpu.Layout.TCGEN05)
         plgpu.wait_load_tmem()
@@ -498,11 +440,41 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
             eq for eq in programs.equations(traced_tmem.jaxpr) if eq.primitive in programs.NATIVE_KERNELS
         ]
         body = emission._body(native_eqn)
-        assert any(eq.primitive is gpu_prims.async_load_tmem_p for eq in programs.equations(body))
+        assert any(eq.primitive.name == "async_load" for eq in programs.equations(body))
         assert emission.priced(body, op_work.APPROXIMATE_FORMS)
         counted = emission.emitted(body, 1, "wg", forms=op_work.APPROXIMATE_FORMS)
         assert counted.fixed.unpriced_operations == 0.0
         assert counted.tiled.unpriced_operations == 0.0
+
+    # Exercise real TPU `MxuIssuer.row_shifted` (`pltpu.roll`) for both shifted values and zero-cost
+    # emitted pricing under `v5e`.
+    tpu_family = bundles.of("v5e", jnp.bfloat16)
+    tile = np.arange(32 * 8, dtype=np.float32).reshape(32, 8)
+    with generation.assumed("v5e"):
+        traced_shift = jax.make_jaxpr(
+            lambda x: tpu_family.row_shifted(x, 3, period=16, interpret=True)
+        )(jnp.asarray(tile))
+        roll_eqns = [eq for eq in programs.equations(traced_shift.jaxpr) if eq.primitive.name == "roll"]
+        assert roll_eqns, "expected real TPU MxuIssuer.row_shifted to emit `roll`"
+        v5e = targets.TARGETS["v5e"]
+        for eq in roll_eqns:
+            assert op_work.is_free_primitive(eq.primitive)
+            assert (
+                op_work.operation_work(
+                    eq.primitive,
+                    [v.aval for v in eq.invars],
+                    [v.aval for v in eq.outvars],
+                    eq.params,
+                    v5e,
+                )
+                == facts.Work()
+            )
+        assert emission.priced(traced_shift.jaxpr, op_work.APPROXIMATE_FORMS)
+        tpu_shifted = np.asarray(tpu_family.row_shifted(jnp.asarray(tile), 3, period=16, interpret=True))
+    rows = np.arange(32)
+    kept = (rows % 16 - 3 >= 0) & (rows % 16 - 3 < 16)
+    np.testing.assert_array_equal(tpu_shifted[kept], tile[rows[kept] - 3])
+    np.testing.assert_array_equal(tpu_shifted[~kept], 0.0)
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:

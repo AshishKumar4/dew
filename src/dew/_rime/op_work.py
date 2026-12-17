@@ -91,47 +91,27 @@ def product_mode(
     )
 
 
-OPERATIONS = frozenset({
-    lax.abs_p, lax.add_p, lax.and_p, lax.ceil_p, lax.clamp_p, lax.div_p, lax.eq_p, lax.floor_p, lax.ge_p,
-    lax.gt_p, lax.le_p, lax.lt_p, lax.max_p, lax.min_p, lax.mul_p, lax.ne_p, lax.neg_p, lax.not_p, lax.or_p,
-    lax.rem_p, lax.select_n_p, lax.shift_left_p, lax.shift_right_logical_p, lax.shift_right_arithmetic_p,
-    lax.sign_p, lax.sub_p, lax.xor_p, lax.integer_pow_p, lax.square_p, lax.round_p,
-    lax.one_minus_square_p, ad_util.add_jaxvals_p, lax.clz_p, lax.is_finite_p, lax.erf_p, lax.expm1_p,
-    lax.nextafter_p, correctly_rounded_divide_p,
-})
+_NON_LAX_PRIMITIVES = {
+    "add_any": ad_util.add_jaxvals_p,
+    "correctly_rounded_divide": correctly_rounded_divide_p,
+}
 
-REDUCTIONS = frozenset({
-    lax.reduce_max_p, lax.reduce_min_p, lax.reduce_sum_p, lax.reduce_prod_p,
-    lax.reduce_and_p, lax.reduce_or_p, lax.reduce_xor_p,
-})
 
-APPROXIMATED = frozenset({
-    lax.exp_p, lax.exp2_p, lax.log_p, lax.log2_p, lax.log1p_p, lax.tanh_p,
-    lax.logistic_p, lax.sin_p, lax.cos_p, lax.sqrt_p, lax.rsqrt_p, lax.pow_p,
-})
+def _resolve_primitive(name: str):
+    if (prim := _NON_LAX_PRIMITIVES.get(name)) is not None:
+        return prim
+    return getattr(lax, f"{name}_p")
 
+
+OPERATIONS = frozenset(_resolve_primitive(name) for name in _rime.facts_operation_prim_names())
+REDUCTIONS = frozenset(_resolve_primitive(name) for name in _rime.facts_reduction_prim_names())
+APPROXIMATED = frozenset(_resolve_primitive(name) for name in _rime.facts_special_prim_names())
 SPECIAL_FUNCTIONS = APPROXIMATED
-
-_FORM_PRIMITIVES = (
-    ("exp", lax.exp_p),
-    ("exp2", lax.exp2_p),
-    ("log", lax.log_p),
-    ("log2", lax.log2_p),
-    ("log1p", lax.log1p_p),
-    ("tanh", lax.tanh_p),
-    ("sin", lax.sin_p),
-    ("cos", lax.cos_p),
-    ("sqrt", lax.sqrt_p),
-    ("rsqrt", lax.rsqrt_p),
-    ("logistic", lax.logistic_p),
-    ("div", lax.div_p),
-    ("erf", lax.erf_p),
-    ("atan2", lax.atan2_p),
-)
+_FORM_PRIMITIVES = tuple((name, _resolve_primitive(name)) for name in _rime.facts_form_prim_names())
 
 POLYNOMIAL_FORMS: Mapping = {
     prim: work
-    for name, prim in (("erf", lax.erf_p), ("atan2", lax.atan2_p))
+    for name, prim in _FORM_PRIMITIVES
     if (work := _rime.facts_polynomial_form(name)) is not None
 }
 
@@ -171,8 +151,9 @@ CONVERSION_FORMS: Mapping = {
 KERNEL_FORMS: Mapping = {"approximate": APPROXIMATE_FORMS, "accurate": ACCURATE_FORMS}
 
 ELEMENTWISE = (
-    OPERATIONS | SPECIAL_FUNCTIONS
-    | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p, lax.erfc_p}
+    OPERATIONS
+    | SPECIAL_FUNCTIONS
+    | frozenset(_resolve_primitive(name) for name in _rime.facts_extra_elementwise_prim_names())
 )
 
 def is_free_primitive(primitive) -> bool:
