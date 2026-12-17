@@ -600,6 +600,24 @@ def counted(loop_passes: int | jax.Array | None) -> CountField:
     return {} if loop_passes is None else {"loop_passes": loop_passes}
 
 
+def passes_refusal(model: nn.Module, strategy: Strategy | None) -> str | None:
+    """Why a decode of looped `model` under `strategy` runs no count of its loop's passes given per call
+    fewer than its own (`generate`'s and a served request's `loop_passes`), None where it does: the loop's
+    (`looping.count_refusal`), or a block drafter's, whose decode records the target's every visit in the
+    loop's order (`decode_ops`' `prediction_inputs`, `CausalTransformer.visits`), which fewer passes
+    skip."""
+    from dew.nn.backbones.looping import count_refusal
+
+    assert isinstance(model, Looped) and model.loop is not None, "a count of passes is a looped model's"
+    refusal = count_refusal(model.loop)
+    records = (drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
+               and model.drafts_blocks)
+    if refusal is None and records:
+        return ("a block drafter records its target's every visit in the loop's order "
+                "(`CausalTransformer.visits`), which fewer passes skip")
+    return refusal
+
+
 def drafting_depths(model: nn.Module, strategy: Strategy | None) -> int | None:
     """The prediction depths a decode under `strategy` keeps state for (`decode_ops`' `depths`): the
     model's where it drafts with them or its block drafter (a speculation, a tree's), none where it draws
@@ -1106,23 +1124,26 @@ def _digest(components: Components) -> tuple[str, str]:
     return (_stable(components, arrays), payload.hexdigest())
 
 
-def _counted_check(model: nn.Module, checked: tuple, inputs: ModelInputs, loop_passes) -> tuple:
+def _counted_check(model: nn.Module, checked: tuple, inputs: ModelInputs, loop_passes,
+                   strategy: Strategy | None) -> tuple:
     """`_check`'s request with its count of a looped model's passes (`generate`'s `loop_passes`), each of
     this process's prompts' as `int32` beside its components (`_given_passes`), and whether it gives one
     among the controls a pool compares, so every process runs one program."""
     prepared, controls, components = checked
-    counts = None if loop_passes is None else _given_passes(model, loop_passes, inputs.tokens.shape[0])
+    counts = (None if loop_passes is None
+              else _given_passes(model, loop_passes, inputs.tokens.shape[0], strategy))
     return prepared, (*controls, loop_passes is not None), (components, counts)
 
 
-def _given_passes(model: nn.Module, loop_passes, prompts: int) -> np.ndarray | None:
+def _given_passes(model: nn.Module, loop_passes, prompts: int,
+                  strategy: Strategy | None) -> np.ndarray | None:
     """`generate`'s `loop_passes` as each of `prompts`' count of `model`'s loop's passes: one for every prompt
     or one each, whole numbers from one to the loop's passes; else refused, as for a model that loops none of
     its layers (row 17291's review: a count of none ran the first pass, one past the loop's ran its passes,
-    and a fraction was cut to a whole one). Of a loop no count given per call runs (`looping.count_refusal`),
-    a fewer count is refused here, where every process of a pool refuses together, and its every pass is
-    none: the loop's own program, as every process runs it (row 17291's review: its every pass was refused
-    as a count)."""
+    and a fraction was cut to a whole one). Where a decode under `strategy` runs no fewer passes than its
+    loop's (`passes_refusal`), a fewer count is refused here, where every process of a pool refuses
+    together, and its every pass is none: the loop's own program, as every process runs it (row 17291's
+    review: its every pass was refused as a count)."""
     loop = model.loop if isinstance(model, Looped) else None
     if loop is None:
         raise ValueError(f"loop_passes={loop_passes!r} runs no count of passes: the model loops none of its "
@@ -1134,10 +1155,8 @@ def _given_passes(model: nn.Module, loop_passes, prompts: int) -> np.ndarray | N
     if not np.issubdtype(given.dtype, np.integer) or not np.all((given >= 1) & (given <= loop.steps)):
         raise ValueError(f"loop_passes gives whole counts from 1 to the loop's {loop.steps} passes, got "
                          f"{loop_passes!r}")
-    from dew.nn.backbones.looping import count_refusal
-
     counts = np.broadcast_to(given.astype(np.int32), (prompts,))
-    refusal = count_refusal(loop)
+    refusal = passes_refusal(model, strategy)
     if refusal is None:
         return counts
     if np.any(counts < loop.steps):
@@ -1287,7 +1306,7 @@ def generate(model: nn.Module, params: Variables,
         inputs, key, mesh_of(params),
         lambda canonical, pooled: _counted_check(
             model, _check(model, params, canonical, max_new_tokens, scanned, sampling, n, prefix, pooled),
-            canonical, loop_passes),
+            canonical, loop_passes, sampling.strategy),
         phase="generation")
     plan = request.plan
     capacity = model.max_seq_len if isinstance(model, Bounded) else None

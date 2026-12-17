@@ -133,7 +133,6 @@ from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
 from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
-from dew.nn.backbones.looping import count_refusal
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import (
     CONTEXT,
@@ -171,6 +170,7 @@ from dew.sampling.text import (
     Sampling,
     check_inputs,
     decoded_rows,
+    passes_refusal,
     rebuild_position,
     refuse_closed_holes,
 )
@@ -1368,9 +1368,9 @@ class Server:
     def _own_passes(self, passes: int | None) -> int | None:
         """A request's count of a looped model's passes (`submit`'s `loop_passes`), None where it runs every
         pass, the loop's own count among them, which every model and cache runs; refused for a model that
-        loops none of its layers, a count outside one to the loop's, and a fewer a loop no count given per
-        call runs (`looping.count_refusal`) or whose passes share a cache over a pool of pages, which keeps no
-        row's last pass apart (`looping._Passes.kept_rows`)."""
+        loops none of its layers, a count outside one to the loop's, and a fewer one its decode runs none of
+        (`dew.sampling.text.passes_refusal`) or whose passes share a cache over a pool of pages, which keeps
+        no row's last pass apart (`looping._Passes.kept_rows`)."""
         if passes is None:
             return None
         loop = self.model.loop if isinstance(self.model, Looped) else None
@@ -1382,7 +1382,7 @@ class Server:
         if passes == loop.steps:
             return None
         paged = loop.shared_cache and isinstance(self.rows, PagedRows)
-        refusal = count_refusal(loop) or (
+        refusal = passes_refusal(self.model, self.rows.placement.plan) or (
             "its passes share one cache, whose rows each keep their last pass's entries, which a pool of "
             "pages holds no row of: serve it over a dense cache" if paged else None)
         if refusal is not None:

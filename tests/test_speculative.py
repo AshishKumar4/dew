@@ -543,6 +543,41 @@ def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pa
                                   greedy_walk(model, params, prompts, 6))
 
 
+def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
+    """A looped decoder drafting its blocks with a Markov block drafter (`MarkovBlockDraft`, whose speculative
+    decode records its target's every visit) asked for every pass of its loop (`generate`'s `loop_passes`,
+    a server's request's) speculates as one asked for none, and a fewer count, which would skip the visits
+    its drafter reads, is refused as it is asked (row 17291's review: every pass asked of `generate` was
+    refused as a count skipping them)."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.block_draft import MarkovBlockDraft
+
+    # Two layers looped thrice: six visits, the drafter reading the second and the final states.
+    draft = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=1, head_dim=16, mlp_features=32,
+                             block_size=3, taps=(1, 6), markov_rank=4, rope_theta=10000.0, norm_eps=1e-6)
+    model = predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=Loop(3, step_norm=False),
+                      block_draft=draft)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+    sampling = Sampling(temperature=0, strategy=Speculative(block=3))
+    drawn = [np.asarray(generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling,
+                                 loop_passes=asked).tokens) for asked in (None, 3, [3, 3])]
+    for tokens in drawn[1:]:
+        np.testing.assert_array_equal(tokens, drawn[0])
+    for asked in (2, [3, 1]):
+        with pytest.raises(ValueError):
+            generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling, loop_passes=asked)
+    server = Server.from_task(TextGeneration(model, params, sampling=sampling), slots=2, capacity=32)
+    tickets = [server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=asked) for asked in (None, 3)]
+    server.run()
+    whole, every = (ticket.result().host().tokens for ticket in tickets)
+    np.testing.assert_array_equal(every, whole)
+    with pytest.raises(ValueError):
+        server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=2)
+
+
 def looped_predictor():
     """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
     no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""
