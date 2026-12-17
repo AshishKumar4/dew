@@ -672,6 +672,19 @@ def test_a_qwen4_exp_release_of_one_layer_kind_reads_its_prediction_layer_of_the
     assert fields["kinds"][kind]["mixer"]["class"] == mixer
 
 
+def test_a_qwen4_exp_trunk_of_no_prediction_layer_saves_whatever_its_depths_norm_states(tmp_path):
+    """A Qwen4-Exp trunk of no prediction layer saves and loads back whichever value its depth's final-norm
+    field holds: on, as a trunk saved before the field existed holds it, or off, as the release states it.
+    With no depth that field computes nothing, so an export reading it back off refuses no trunk."""
+    loaded = _loaded("qwen4-exp-tiny")
+    assert loaded.model.num_nextn_predict_layers == 0
+    for normed in (True, False):
+        PretrainedDecoder.from_model(loaded.model.clone(mtp_final_norm=normed), loaded.variables).save(
+            tmp_path / str(normed))
+        back = Pretrained.load(tmp_path / str(normed), dtype="float32")
+        assert back.model == loaded.model
+
+
 @pytest.mark.parametrize(("trunk", "kind"), [(None, "full_attention"), (None, "linear_attention"),
                                              ("linear_attention", "full_attention")],
                          ids=["the release's", "a delta net depth", "a full attention depth over delta nets"])

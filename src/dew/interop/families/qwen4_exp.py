@@ -51,7 +51,7 @@ from dew.interop.families.qwen import (
 from dew.interop.layouts import ConfigLayout, ConfigPart, Nested, Route, Slot, Table, constant, one_of, unread
 from dew.interop.unread import Stored, equal
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_predictions import prediction_kind
+from dew.nn.backbones.decoder_predictions import prediction_kind, unstated_prediction_kind
 from dew.nn.engram import Engram
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers.attention import QSAAttentionMixer
@@ -175,9 +175,7 @@ def _prediction(hf_config: Mapping[str, object], used: set[str], record: Decoder
     null), a hybrid block of one layer kind (`layer_types`, `mtp_layer_type`) rotating as the trunk does
     (`rope_theta`), its streams the trunk's where it has a depth (`mtp_hyper_connections`); a field Dew
     builds none of refused."""
-    used.add('mtp')
-    own = _records.record(hf_config.get('mtp') or {}, 'mtp')
-    depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
+    own, depth = _prediction_config(hf_config, used, record)
     unknown = sorted(set(own) - _PREDICTION_FIELDS)
     if unknown:
         refuse(f'mtp.{unknown[0]}', "the prediction layer's config holds the fields of a hybrid block alone")
@@ -200,11 +198,20 @@ def _prediction(hf_config: Mapping[str, object], used: set[str], record: Decoder
             refuse(f'mtp_num_hidden_layers {depth}',
                    "the prediction layer reads the trunk's residual streams")
         record['mtp_hyper_connections'] = streams.copy()
-        # The depth's kind left unstated where it is the one a depth takes so (`prediction_kind`).
+        # The depth's kind left unstated where it is the one a depth takes so (`unstated_prediction_kind`).
         types = _records.strings(record['layer_types'], 'layer_types')
-        if record.get('mtp_layer_type') == ('full_attention' if 'full_attention' in types else types[0]):
+        if record.get('mtp_layer_type') == unstated_prediction_kind(types):
             record['mtp_layer_type'] = None
     return record
+
+
+def _prediction_config(hf_config: Mapping[str, object], used: set[str], record: DecoderFields
+                       ) -> tuple[Mapping[str, object], int]:
+    """The prediction layer's own config (`mtp`) and its count of layers (`mtp_num_hidden_layers`, as
+    `single_depth` read it), read alike for its kind (`_prediction_kind`) and its fields (`_prediction`)."""
+    used.add('mtp')
+    return (_records.record(hf_config.get('mtp') or {}, 'mtp'),
+            _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers'))
 
 
 def _prediction_kind(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
@@ -212,9 +219,7 @@ def _prediction_kind(hf_config: Mapping[str, object], used: set[str], record: De
     mixers are (`kind_mixer`), which read a kind's fields where a layer or a prediction step is of it: a
     depth of a kind no trunk layer holds has its mixer read too (`_prediction` leaves it unstated where it
     is the one a depth takes so)."""
-    used.add('mtp')
-    own = _records.record(hf_config.get('mtp') or {}, 'mtp')
-    depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
+    own, depth = _prediction_config(hf_config, used, record)
     kinds = [_KIND_SPELLINGS.get(kind, kind) for kind in
              _records.strings(own.get('layer_types', ['full_attention'] * depth), 'mtp.layer_types')]
     if len(kinds) < depth or len(set(kinds[:depth])) > 1:
