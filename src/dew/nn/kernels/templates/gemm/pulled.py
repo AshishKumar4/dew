@@ -5,6 +5,7 @@ refused: a pair's registers). Its arithmetic the fused epilogue's (`hooks.Pulled
 two forms of the pullback agree; a grouped call's unrouted rows zeros, as there."""
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -74,21 +75,24 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     spec = None if whole else _shared_spec(floating)
     grouped = group_sizes is not None
     # A grouped call's unrouted rows zeros by its row mask, a value a row (`rows.Scalars`, spread along its
-    # row by the launch).
-    active = (routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32)[:, None],) if grouped else ()
+    # row by the launch): its type alone for the route and its program (its program's output's, placed and
+    # varying as its sizes are), its value made only where the launch runs.
+    mask = functools.partial(_row_mask, rows=lhs.shape[0])
+    masks = (jax.make_jaxpr(mask)(group_sizes).out_avals[0],) if grouped else ()
     # The fused epilogue's arithmetic as one program of the whole operands, traced on their own abstract
     # values (their placements, the axes a map's body varies them over, their weak types: `forms.typed`, as
     # the algebra binds a region's inputs), so its branches read them as its caller's do; each tile its
     # restriction, on unplaced ones.
     program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
                                         emit_operand=False),
-                         tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (*floating, *active)),
-                         ((0, 1),) * len(floating) + ((0, None),) * len(active), 1,
-                         tuple(forms.typed(each, weak=True) for each in (*floating, *active)))
+                         tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (*floating, *masks)),
+                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1,
+                         tuple(forms.typed(each, weak=True) for each in (*floating, *masks)))
     case = PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
                       frozenset(jnp.dtype(each.dtype) for each in floating), program)
     if select(PULLED, case).kernel != 'pallas':
         return None
+    active = (mask(group_sizes),) if grouped else ()
 
     def launch(*operands):
         return _pulled(*operands, transform=program,
@@ -116,6 +120,11 @@ def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple,
 
     return rows.pointwise(operands, transform, name="prologue_pullback", parts=parts,
                           output_parts=output_parts, dtypes=dtypes, interpret=interpret, mosaic=False)
+
+
+def _row_mask(group_sizes, rows: int) -> jax.Array:
+    """A grouped call's row mask, a value a row: 1 where a row is routed (`routed_rows`), else 0."""
+    return routed_rows(group_sizes, rows).astype(jnp.int32)[:, None]
 
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
