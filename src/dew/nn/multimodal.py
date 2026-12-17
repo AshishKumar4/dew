@@ -474,16 +474,25 @@ class MultimodalTransformer(DecoderWrapper):
         self.language_model.init_mtp_cache(batch_size)
 
 
+    def hidden_states(self, tokens, **fields):
+        """Run the decoder over text with the media embeddings spliced in: its final states
+        (`hidden_and_mtp_inputs`'s first)."""
+        return self.hidden_and_mtp_inputs(tokens, **fields)[0]
+
     @nn.compact
-    def hidden_states(self, tokens, train: bool = False, decode: bool = False, image_indices=None,
-                      conditioning: Mapping[str, jax.Array] | None = None,
-                      image_groups=None, block_groups=None, rotary_positions=None,
-                      audio_indices=None, routed_experts=None, routed=None,
-                      coordinates: Coordinates | None = None, whole_blocks: bool = False,
-                      progress: Progress | None = None, attention_pairwise_mask=None,
-                      attention_key_positions=None, attention_key_runs=None, attention_key_valid=None,
-                      loop_passes=None, loop_piece=None, fused: Fusion | None = None):
-        """Run the decoder over text with the media embeddings spliced in.
+    def hidden_and_mtp_inputs(self, tokens, train: bool = False, decode: bool = False, image_indices=None,
+                              conditioning: Mapping[str, jax.Array] | None = None,
+                              image_groups=None, block_groups=None, rotary_positions=None,
+                              audio_indices=None, routed_experts=None, routed=None,
+                              coordinates: Coordinates | None = None, whole_blocks: bool = False,
+                              progress: Progress | None = None, attention_pairwise_mask=None,
+                              attention_key_positions=None, attention_key_runs=None, attention_key_valid=None,
+                              loop_passes=None, loop_piece=None, fused: Fusion | None = None):
+        """Run the decoder over text with the media embeddings spliced in: its final states, and the
+        prediction depths' input (the language model's `hidden_and_mtp_inputs`: its uncollapsed residual
+        streams where the depths carry streams of their own, `mtp_hyper_connections`, sown under
+        `prediction_inputs/states` where a caller opens the collection, as the language model sows them
+        when it runs alone; else the final states).
 
         `conditioning` holds the towers' payloads, and `image_indices` and
         `audio_indices` say which token positions each one replaces. A
@@ -528,7 +537,7 @@ class MultimodalTransformer(DecoderWrapper):
                 self.audio_conditioner.initialize_parameters()
         if fused is None:
             fused = self._fused(tokens, image_indices, audio_indices, media, train=train)
-        return self.language_model.hidden_states(
+        hidden, prediction = self.language_model.hidden_and_mtp_inputs(
             fused.tokens, train=train, decode=decode, input_embeddings=fused.embeddings,
             image_groups=image_groups, block_groups=block_groups, rotary_positions=rotary_positions,
             media_mask=fused.media, routed_experts=routed_experts, routed=routed, coordinates=coordinates,
@@ -536,6 +545,12 @@ class MultimodalTransformer(DecoderWrapper):
             attention_pairwise_mask=attention_pairwise_mask, attention_key_positions=attention_key_positions,
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             loop_passes=loop_passes, loop_piece=loop_piece)
+        if (self.mtp_hyper_connections is not None and not self.is_initializing()
+                and self.is_mutable_collection('prediction_inputs')):
+            # Where an objective training the depths reads them.
+            self.sow('prediction_inputs', 'states', prediction, reduce_fn=lambda _, value: value,
+                     init_fn=lambda: None)
+        return hidden, prediction
 
     def __call__(self, tokens, train: bool = False, decode: bool = False,
                  positions=None, segment_ids=None, image_indices=None,
@@ -546,16 +561,16 @@ class MultimodalTransformer(DecoderWrapper):
         # The call's token layout converted once (`token_coordinates`), read alone from here on.
         coordinates = token_coordinates(tokens.shape, coordinates, segments=segment_ids, valid=attention_mask,
                                         positions=positions)
-        hidden = self.hidden_states(tokens, train=train, decode=decode, image_indices=image_indices,
-                                    conditioning=conditioning, image_groups=image_groups,
-                                    block_groups=block_groups, rotary_positions=rotary_positions,
-                                    audio_indices=audio_indices, coordinates=coordinates, progress=progress,
-                                    loop_passes=loop_passes)
+        hidden, prediction = self.hidden_and_mtp_inputs(
+            tokens, train=train, decode=decode, image_indices=image_indices, conditioning=conditioning,
+            image_groups=image_groups, block_groups=block_groups, rotary_positions=rotary_positions,
+            audio_indices=audio_indices, coordinates=coordinates, progress=progress, loop_passes=loop_passes)
         assert isinstance(hidden, jax.Array), "a call of no loop piece hands on its final states"
         if self.is_initializing() and self.language_model.drafts_blocks:
             self.language_model.reach_drafter(tokens, hidden.dtype)
         if self.is_initializing() and self.num_nextn_predict_layers:
-            self.mtp_hidden_states(hidden, tokens, train=train, image_indices=image_indices,
+            # The depths drawn over what they read: the streams, where they carry streams of their own.
+            self.mtp_hidden_states(prediction, tokens, train=train, image_indices=image_indices,
                                    conditioning=conditioning, image_groups=image_groups,
                                    block_groups=block_groups, rotary_positions=rotary_positions,
                                    audio_indices=audio_indices, coordinates=coordinates)
@@ -613,20 +628,21 @@ class MultimodalTransformer(DecoderWrapper):
         return self.language_model.head_logits(states)
 
     def states_and_logits(self, tokens, **kwargs):
-        """Return the final hidden states and their logits from one media-aware forward pass."""
-        hidden = self.hidden_states(tokens, **kwargs)
-        return hidden, self.language_model.logits_from_hidden(hidden)
+        """Return the prediction depths' input and the logits from one media-aware forward pass
+        (`hidden_and_mtp_inputs`, `CausalTransformer.states_and_logits`)."""
+        hidden, prediction = self.hidden_and_mtp_inputs(tokens, **kwargs)
+        return prediction, self.language_model.logits_from_hidden(hidden)
 
     def states_and_logits_at(self, tokens, slots, **kwargs):
-        """Return the final hidden states, and the logits of one slot per row.
+        """Return the prediction depths' input (`states_and_logits`), and the logits of one slot per row.
 
         A prefill needs logits only at the position the first sample reads.
         Running the head over every prompt position would take most of a
         long request's transient memory, so this scores only `slots`.
         """
-        hidden = self.hidden_states(tokens, **kwargs)
+        hidden, prediction = self.hidden_and_mtp_inputs(tokens, **kwargs)
         assert isinstance(hidden, jax.Array), "a call of no loop piece hands on its final states"
-        return hidden, self.language_model.logits_from_hidden(hidden[jnp.arange(hidden.shape[0]), slots])
+        return prediction, self.language_model.logits_from_hidden(hidden[jnp.arange(hidden.shape[0]), slots])
 
     def output_table(self) -> OutputTable | None:
         """Return the decoder's head as the matrix its final states contract,
