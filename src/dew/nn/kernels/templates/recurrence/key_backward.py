@@ -446,7 +446,7 @@ def _key_values_fits(call: Call, vb: int) -> bool:
     held = _key_values_held(call, vb, walked=values < call.value_width)
     _, laid = walk_laid(call, "recurrence_key_values_back", held, _key_values_streams(call, values),
                         {"chunks": call.chunks, "heads": call.heads}, _key_values_staged(call, vb))
-    return registers_fit(call.family, laid[3])
+    return registers_fit(call.family, laid.registers)
 
 
 def _key_values_walked(call: Call, vb: int) -> int:

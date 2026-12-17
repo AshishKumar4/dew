@@ -40,7 +40,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     held_tile,
     issuing,
     laid_launch,
-    launch_claims,
     launch_fits,
     launch_kernel,
     lowered_once,
@@ -535,14 +534,12 @@ def narrowable(call: Call, vb: int, halves: bool = False) -> int | None:
 def walk_laid(call: Call, name: str, held: Held, blocks: dict, grid: dict,
               staged: tuple) -> tuple[bool, Laid]:
     """A persistent launch `name` over `grid` (its axes by name) laid as `launch_kernel` lays it
-    (`laid_launch`, its claims `launch_claims`'), so it states the registers its walk carries where it walks
-    more tiles than its programs (`mainloop._walk_laid`), and whether it fits: a multiprocessor holding a
-    program of it (its shared memory a block's) and its stated registers a consumer thread's."""
-    claimed, persisted, producer = launch_claims(call, named(name, call), tuple(grid), 1)
+    (`laid_launch`, its claims among it), so it states the registers its walk carries where it walks more
+    tiles than its programs (`mainloop._walk_laid`), and whether it fits: a multiprocessor holding a program
+    of it (its shared memory a block's) and its stated registers a consumer thread's."""
     laid = laid_launch(call, name, held, blocks, tuple(grid.values()), 1, staging=staged[0],
-                       landing=staged[1], persistent=True, persisted=persisted,
-                       producer=producer if claimed else None)
-    return laid[0] is not None and registers_fit(call.family, laid[3]), laid
+                       landing=staged[1], persistent=True, grid_names=tuple(grid))
+    return laid.plan is not None and registers_fit(call.family, laid.registers), laid
 
 
 def _local_slab(call: Call, *, gates: bool):
@@ -574,7 +571,7 @@ def _local_slab(call: Call, *, gates: bool):
         # The widest block within the cap whose laid registers fit, else the narrowest (`unit`, the last).
         vb, staging, landing, holds, laid = next(
             each for each in map(laid_at, (vb for vb in whole_blocks(span, unit) if vb <= cap or vb == unit))
-            if each[0] == unit or registers_fit(call.family, each[4][3]))
+            if each[0] == unit or registers_fit(call.family, each[4].registers))
         if span == unit or holds:
             return span, vb, blocks, staging, landing, laid
     raise ValueError('the padded value width contains no value block')
@@ -1450,7 +1447,7 @@ class QueryKeyLaunch(NamedTuple):
     def plan(self) -> resources.LaunchPlan | None:
         """Its laid launch's plan (`mainloop.laid_launch`'s first): None where none holds it, or where it
         plans itself as it lowers (`laid` None)."""
-        return None if self.laid is None else self.laid[0]
+        return None if self.laid is None else self.laid.plan
 
 
 def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
@@ -1467,10 +1464,13 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     family, splits = call.family, call.value_width // vq
     tiles, once = walked_once(call, _query_key_streams(call, vq), _query_key_shared(call))
     grid = (call.width // call.block, call.chunks, call.heads // call.group)
+    # A program walks every split (`_walks_splits`) or takes one, the value splits a grid axis.
+    axes = ("blocks", "chunks", "heads") if _walks_splits(call) or splits == 1 else ("values", "blocks",
+                                                                                     "chunks", "heads")
 
     def launch(*, holds: bool) -> QueryKeyLaunch:
         return QueryKeyLaunch(holds, {"stages": (1, min(2, _query_key_steps(call, vq))),
-                "grid": grid if _walks_splits(call) or splits == 1 else (splits, *grid),
+                "grid": grid if len(axes) == 3 else (splits, *grid), "grid_names": axes,
                 "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
                 "swizzles": _query_key_swizzles(call, vq, vb),
                 "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),
@@ -1796,11 +1796,9 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
 
     dq, dk, *rest = launch_kernel(
         program, call, rows=0, out_type=_query_key_outputs(call, vq, _query_key_summed(call, splits, holds)),
-        live=chunk_liveness(7 + (ds is not None) + len(prefix)),
-        grid_names=("blocks", "chunks", "heads") if walked > 1 or splits == 1 else ("values", "blocks",
-                                                                                     "chunks", "heads"),
-        steps=steps, model=(_query_key_model(call) * walked / splits
-                            + (2 * chunk * chunk * value_width if ds is None else 0)),
+        live=chunk_liveness(7 + (ds is not None) + len(prefix)), steps=steps,
+        model=(_query_key_model(call) * walked / splits
+               + (2 * chunk * chunk * value_width if ds is None else 0)),
         block=narrowable(call, vb, family.operands_in_registers), laid=launched.laid, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), *prefix, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
