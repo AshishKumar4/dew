@@ -102,8 +102,17 @@ def evicted_validation(args) -> dict:
         return held
 
     evaluation.fetched = unfetched
+    import jax
+
     agreed = survivals()
-    return {"step": hosted_fit(args), "survived": agreed}
+    if jax.process_index() != 1:
+        return {"step": hosted_fit(args), "survived": agreed}
+    # Rank 1's fit runs inside a handler of its caller's own failure, which its run takes for none of its own
+    # (`Trainer.fit`'s close): every rank trains and closes alike.
+    try:
+        raise LookupError("a failure this rank's caller is handling")
+    except LookupError:
+        return {"step": hosted_fit(args), "survived": agreed}
 
 
 def hosted_fit(args) -> int:
@@ -161,13 +170,18 @@ def scored_fit(args, steps: int = 3) -> int:
     return int(trainer.fit(data, steps=steps, eval_every=1, log_every=1).step)
 
 
+UNPLACED = "live weights this rank cannot put back on its devices"
+"""The failure rank 1's rollback raises (`unrestoring`), which a note on the failure a fit stops on names."""
+
+
 def stopped(fit: Callable[[], int]) -> dict:
-    """What stopped this rank's `fit`, by its type, and whether a note rides it (a cleanup's failure on top
-    of it); None where it trained to its end."""
+    """What stopped this rank's `fit`, by its type, and whether a note on it names the rollback's injected
+    failure (`UNPLACED`, a cleanup's failure on top of it); None where it trained to its end."""
     try:
         fit()
     except (Exception, KeyboardInterrupt) as stop:  # the stop itself is the report
-        return {"stopped": type(stop).__name__, "noted": bool(getattr(stop, "__notes__", ()))}
+        notes = getattr(stop, "__notes__", ())
+        return {"stopped": type(stop).__name__, "noted": any(UNPLACED in note for note in notes)}
     return {"stopped": None, "noted": False}
 
 
@@ -221,7 +235,7 @@ def unrestoring() -> None:
     def unplaced(self, state, shardings, hosted):
         if jax.process_index() == 1 and hosted and not failed:
             failed.append("restored")
-            raise RuntimeError("live weights this rank cannot put back on its devices")
+            raise RuntimeError(UNPLACED)
         return restored(self, state, shardings, hosted)
 
     evaluation.Evaluator.restored = unplaced

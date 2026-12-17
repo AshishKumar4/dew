@@ -209,6 +209,29 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
         strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
 
 
+class Halted(BaseException):
+    """A fatal stop of the run's own (as an interrupt is): no evaluation trains past it."""
+
+
+def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt():
+    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation read
+    fails recoverably and is then halted as its read closes (an interrupt at the close): the halt ends the
+    run, the read's failure noted on it, never a note on the recoverable failure the run trains past
+    (`_close_source`, row 17339)."""
+    class Halting:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("a validation batch this run cannot read")
+
+        def close(self) -> None:
+            raise Halted
+
+    with pytest.raises(Halted):
+        make_trainer().fit(dataset(val=Halting), steps=2, log_every=1, eval_every=1)
+
+
 class FailingWarm(Regression):
     """A regression whose validation programs fail to compile over shapes (a warm's), as a device refusing a
     program would, and score as any do over the live weights."""
