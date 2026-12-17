@@ -27,7 +27,7 @@ from contract_support import (
     normal_draw,
     order_set,
 )
-from generation_support import interprets
+from generation_support import assert_pulled_as_formed, interprets, pulled_across_forms
 from map_judge import marked_seeds, sharded
 from ssd_support import stepwise_scan
 
@@ -488,6 +488,18 @@ def test_the_wkv4_scan_holds_its_orders(taken, forms, request):
                           plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 
+
+
+def test_the_wkv4_scans_pullback_sums_as_its_primals_forms():
+    """RWKV4's WKV pulled back wherever a program calls its pullback: its spans' sums of `w`'s and `u`'s
+    gradients compensated where its primal ran under the run's accurate forms, in fp32 where under the fast
+    forms (`wkv4._added`), whichever forms the call stands in (`generation_support.pulled_across_forms`)."""
+    decay, bonus, key, value, numerator, beta, top = normal_draw(
+        1455, (128,), (128,), (2, 64, 128), (2, 64, 128), (2, 128), (2, 128), (2, 128))
+    state = jnp.stack([numerator, jnp.exp(beta), top], axis=1)
+    kernel, _ = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice)
+    cotangent = normal_draw(1457, (2, 67, 128))[0]
+    assert_pulled_as_formed(pulled_across_forms(kernel, (decay, bonus, 2.0 * key, value, state), cotangent))
 
 @functools.cache
 def _channel_arms(scan_fn, choice):

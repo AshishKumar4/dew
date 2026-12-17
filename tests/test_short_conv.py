@@ -186,6 +186,24 @@ def test_the_accurate_forms_sum_the_taps_gradient_compensated(accurate_forms):
                            packed=True)
 
 
+
+def test_the_conv_pullback_sums_its_taps_as_its_primals_forms():
+    """The conv pulled back wherever a program calls its pullback: its taps' and bias's gradients summed
+    compensated where its primal ran under the run's accurate forms, in fp32 where under the fast forms
+    (`conv._summed_into`), whichever forms the call stands in (`generation_support.pulled_across_forms`)."""
+    from generation_support import assert_pulled_as_formed, pulled_across_forms
+
+    parts = ((128, None),)
+    x, weights, shift, _ = operands(1, 700, parts, bias=True)
+    segments = documents(1, 700)
+
+    def pieces(x, weights, shift):
+        return kernel_conv(x, weights, True, shift, valid=None, segments=segments, parts=parts,
+                           dtype=jnp.float32)
+
+    assert_pulled_as_formed(pulled_across_forms(pieces, (x, weights, shift),
+                                                cotangents(x, parts, jnp.float32)))
+
 def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
     """The conv backward with each piece's programs walking spans of their own lengths (`conv.backward`'s
     `spanned`, each piece's a block longer than the one before; its programs a piece's after another's, its
