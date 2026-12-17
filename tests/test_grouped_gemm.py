@@ -1125,7 +1125,8 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
         with generation.routes() as within:
             jax.make_jaxpr(jax.shard_map(mapped, in_specs=(split, split), out_specs=split))(d, x)
     # A nested scope reports to its enclosing one: `routes` holds the map's route besides the others'.
-    taken, mapped_taken = ({each.kernel for each in seen if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+    pullback = generation.Choice.PROLOGUE_PULLBACK
+    taken, mapped_taken = ({each.kernel for each in seen if each.choice is pullback}
                            for seen in (routes, within))
     assert taken == mapped_taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
     assert read and all(read), read
