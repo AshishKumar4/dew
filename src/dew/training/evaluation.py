@@ -1092,36 +1092,36 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
 
 
 def _close_source(held, primary: BaseException | None) -> None:
-    """Close the validation iterator, agreeing a failure the pass itself had not.
+    """Close the validation iterator, agreeing its outcome on every rank.
 
     A cleanup failure on top of a failing pass (`primary`, the pass's own
     failure, handed over by its caller, never an exception an enclosing
     handler holds) becomes a note on that failure: the pass's own error is
-    the one worth raising, and the peers are already unwinding with it. A
-    fatal cleanup failure (an interrupt) on top of a recoverable one is the
-    one raised instead, the pass's noted on it: a recoverable failure of the
-    pass is every rank's, agreed as it was met (`_next_batch`, `agreed`), so
-    each rank's close is agreed after it (`agreed_outcome`) and a fatal one on
-    any rank ends the pass on every rank, a peer's as a `PeerFailure` naming
+    the one worth raising. A fatal cleanup failure (an interrupt) on top of a
+    recoverable one is the one raised instead, the pass's noted on it. Every
+    rank meets one agreement here, whatever it met (`agreed_outcome`, every
+    failure fatal): its word its close's failure, or its pass's own where that
+    is fatal, so a fatal failure on any rank, an interrupt of its read or of
+    its close, ends the pass on every rank, a peer's as a `PeerFailure` naming
     it, never the recoverable failure a caller goes on past (`Evaluation.run`,
-    `Evaluator.survived`; row 17357: the peers went on).
+    `Evaluator.survived`); no rank chooses by the class of what it met alone
+    whether to meet its peers (row 17357: the peers went on; its review: a rank
+    whose read was interrupted left the agreement its peers, which met the
+    interrupt as a `PeerFailure`, entered).
     """
     error = None
     try:
         closed(held)
     except BaseException as failure:
         error = failure
-    if primary is None:
-        agree_process_phase(error, phase="iterator cleanup")
-        return
-    if error is not None and (isinstance(error, Exception) or not isinstance(primary, Exception)):
-        primary.add_note(f"Validation iterator cleanup failed: {error!r}")
-        error = None
-    if not isinstance(primary, Exception):
-        return
-    if error is not None:
-        error.add_note(f"Closing the validation iterator after the pass failed: {primary!r}")
-    agreed_outcome(error, phase="iterator cleanup", survives=False)
+    fatal = primary is not None and not isinstance(primary, Exception)
+    if primary is not None and error is not None:
+        if isinstance(error, Exception) or fatal:
+            primary.add_note(f"Validation iterator cleanup failed: {error!r}")
+            error = None
+        else:
+            error.add_note(f"Closing the validation iterator after the pass failed: {primary!r}")
+    agreed_outcome(primary if fatal else error, phase="iterator cleanup", survives=False)
 
 
 class MetricScores[Statistics, Additions](Mapping):

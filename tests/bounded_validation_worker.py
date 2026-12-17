@@ -247,6 +247,20 @@ def halted_close_run(args) -> dict:
     it closes: the close's fatal outcome is agreed after the read's, so every rank stops, rank 1 on its
     interrupt and its peer on the failure it names at the close (`_close_source`, row 17357: the peer stopped
     on the recoverable read's failure alone)."""
+    return halted_scoring(args, RuntimeError("a validation batch this rank cannot read"), KeyboardInterrupt())
+
+
+def interrupted_read_run(args) -> dict:
+    """What stopped this rank's direct scoring, rank 1's validation read interrupted, which its peer meets as
+    a `PeerFailure` at the read's agreement: every rank meets the close's agreement after it, rank 1 saying
+    its interrupt, so its peer stops on the failure it names there (`_close_source`, row 17357: rank 1 left
+    the agreement its peer entered)."""
+    return halted_scoring(args, KeyboardInterrupt(), None)
+
+
+def halted_scoring(args, read: BaseException, close: BaseException | None) -> dict:
+    """What stopped this rank's direct scoring (`Evaluation.run`) of a validation read that raises `read` on
+    rank 1 alone, its close there `close` (None: as it closes)."""
     import jax
 
     from dew.data.dataset import Loading
@@ -263,12 +277,12 @@ def halted_close_run(args) -> dict:
 
         def __next__(self):
             if rank == 1:
-                raise RuntimeError("a validation batch this rank cannot read")
+                raise read
             return next(self.held)
 
         def close(self) -> None:
-            if rank == 1:
-                raise KeyboardInterrupt
+            if rank == 1 and close is not None:
+                raise close
             self.held.close()
 
     trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
@@ -284,7 +298,8 @@ def halted_close_run(args) -> dict:
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
          "evicted_validation": evicted_validation, "interrupted_validation": interrupted_validation,
          "interrupted_early_validation": interrupted_early_validation,
-         "unrestored_validation": unrestored_validation, "halted_close_run": halted_close_run}
+         "unrestored_validation": unrestored_validation, "halted_close_run": halted_close_run,
+         "interrupted_read_run": interrupted_read_run}
 
 
 def main(argv=None) -> None:
