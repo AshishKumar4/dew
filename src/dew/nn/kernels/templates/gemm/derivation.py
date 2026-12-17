@@ -203,7 +203,8 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                 return None
             prices = [price_of(shaped(layout, block_m, block_n, step))
                       for layout in layouts for step in steps]
-            return None if None in prices else min(prices)
+            priced = [each for each in prices if each is not None]
+            return min(priced) if len(priced) == len(prices) else None
 
         held_tile = functools.partial(_held_tile, role=role, row=row, fits=fits, bound=bound,
                                       placed=placed.setdefault((facts, layouts, consumers, programs, sharing),
