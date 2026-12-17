@@ -752,8 +752,9 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction",
                           microbatches(microbatch)) as iterator:
         # Read whole before any program's agreement, each batch under the pool's (row 17463's review: a
-        # rank whose read ended or failed met its close's agreement where a peer met a batch's).
-        prepare(list(_agreed_prefix(iterator, mesh, objective.inputs, WARM_BATCHES)))
+        # rank whose read ended or failed met its close's agreement where a peer met a batch's), its
+        # signatures alone: no value of it read (`inputs` None), which admission and live scoring check.
+        prepare(list(_agreed_prefix(iterator, mesh, None, WARM_BATCHES)))
 
 
 @contextlib.contextmanager
@@ -925,7 +926,8 @@ def _agreed_prefix(iterator: Iterator[Batch], mesh: Mesh, inputs: InputSpec | No
                    ) -> Iterator[Batch]:
     """Up to `count` batches of a validation read's `iterator`, placed abstract (`placed_abstract`), each read
     and covered under the pool's agreements as live scoring reads them (`_next_batch`, `_covered`), ending on
-    every rank where every rank's read has: an admission's, a warm's compiled ahead."""
+    every rank where every rank's read has: an admission's, its values bounded by `inputs`, and a warm's
+    compiled ahead, which reads no value (`inputs` None)."""
     last = None
     for index in range(count):
         held, available = _next_batch(iterator, index)
