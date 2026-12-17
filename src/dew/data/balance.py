@@ -81,6 +81,50 @@ def row_work(row: Batch, field: str) -> int:
     return int(lengths @ lengths)
 
 
+def dealt_legacy(batch: int, shares: int, balance: WorkBalance) -> None:
+    """Refuse a step's `batch` rows over `shares` shares a balance dealing among `balance.split` microbatches
+    (`WorkBalance.split`) deals no whole stratum to: each share's rows a whole count of its microbatches."""
+    if balance.split is not None and batch % (shares * balance.split):
+        raise ValueError(f"a balance deals a step's {batch} rows over {shares} share(s) among "
+                         f"{balance.split} microbatches a share evenly; give a batch whose shares split so")
+
+
+def dealing(balance: WorkBalance, batch: int, ramp: tuple[Stage, ...] = ()) -> Dealing:
+    """Where `balance`'s windows of `batch` rows a step fall (`Dealing`): where a ramp's steps place them, or,
+    a balance dealing among microbatches (`WorkBalance.split`), over the read's whole batch whatever a ramp
+    steps, as it dealt them before it dealt by row shard."""
+    return Dealing(balance.steps, batch, () if balance.split is not None else ramp)
+
+
+def _microbatch_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, split: int, *,
+                      shares: int) -> list[int]:
+    """`balanced_order` of a balance dealing among `split` microbatches (`WorkBalance.split`), as it dealt
+    before it dealt by row shard: each step's `batch` rows (over `shares` shares, each taking every
+    `shares`-th) dealt among its microbatches, a stratum of like work a microbatch, alike on every share."""
+    micro = batch // split
+    steps = len(works) // batch
+    whole = steps * batch
+    ranked = sorted(range(whole), key=lambda place: (works[place], place))
+    strata = [ranked[at:at + micro] for at in range(0, whole, micro)]
+    draws = np.random.default_rng([balance.seed & 0xFFFFFFFF, window])
+    order = []
+    for step in map(int, draws.permutation(steps)):
+        # A step's microbatch m takes the m-th split of strata at the step's place, odd ones counted from the
+        # far end, so a step pairs light strata with heavy ones and every step's work is alike.
+        taken = [strata[part * steps + (step if part % 2 == 0 else steps - 1 - step)]
+                 for part in range(split)]
+        taken = [taken[slot] for slot in map(int, draws.permutation(split))]
+        # The step's rows by place: a share's row r is microbatch r % split's; across shares, the global row
+        # g is share g % shares's row g // shares.
+        dealt = [0] * batch
+        for part, stratum in enumerate(taken):
+            for rank, place in enumerate(stratum):
+                local, share = divmod(rank, shares)
+                dealt[(local * split + part) * shares + share] = place
+        order.extend(dealt)
+    return order + list(range(whole, len(works)))
+
+
 def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *, shares: int = 1,
                    shards: int = 1) -> list[int]:
     """The places of a window's rows (each of `works`) in the order they are given: each step's `batch`
@@ -89,7 +133,10 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
     window's steps take one row of each `balance.steps` of like rank, so every step's work is alike and
     each step holds one set of rows at any count of shares or shards; the window's `window`th draw (by
     `balance.seed`) orders its steps and deals each stratum's rows among the shards. Its rows past its last
-    whole step keep their order."""
+    whole step keep their order. A balance dealing among microbatches deals as it did then
+    (`_microbatch_order`)."""
+    if balance.split is not None:
+        return _microbatch_order(works, batch, balance, window, balance.split, shares=shares)
     steps = len(works) // batch
     whole, spread = steps * batch, shares * shards
     ranked = sorted(range(whole), key=lambda place: (works[place], place))
@@ -332,7 +379,9 @@ def dealt_after(pipeline: Pipeline, *, ramped: bool) -> tuple[tuple[int, ...], t
     from dew.data.lowering import _MOVES
 
     after = pipeline.after_batch
-    moving = tuple(at for at in after if ramped and pipeline.fixed_batch.balance is not None
+    balance = pipeline.fixed_batch.balance
+    # A balance dealing among microbatches deals the read's own batches, as it did before ramps dealt it.
+    moving = tuple(at for at in after if ramped and balance is not None and balance.split is None
                    and isinstance(pipeline.stages[at], _MOVES))
     return moving, tuple(at for at in after if at not in moving)
 
@@ -540,15 +589,19 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     assert balance is not None, "a balanced read's batch states its balance"
     batch, field = partition.rows(batching.size), work_field(balance, pipeline)
     shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
+    if balance.split is not None:
+        # Dealt among a share's microbatches, as before row shards were.
+        dealt_legacy(batch, shares, balance)
+        shards = 1
     # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`), in the order its
     # batches are delivered (`delivered`); no ramp reads a share's own stream.
-    dealing = Dealing(balance.steps, batch, () if over is None else over.ramp)
+    dealt = dealing(balance, batch, () if over is None else over.ramp)
     if over is not None and over.ramp and delivers(pipeline):
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
-        return WorkBalanced(rows, balance, dealing, field, shares=shares, shards=shards)
+        return WorkBalanced(rows, balance, dealt, field, shares=shares, shards=shards)
     units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
-    return Completed(WorkBalanced(units, balance, dealing, field, shares=shares, shards=shards))
+    return Completed(WorkBalanced(units, balance, dealt, field, shares=shares, shards=shards))
 
 
 def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
@@ -562,14 +615,15 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     assert balance is not None, "a balanced order's batch states its balance"
     field = work_field(balance, pipeline)
     # Each window where the steps a ramp takes of the order place it (`DataPartition.ramp`).
-    dealing = Dealing(balance.steps, stage.size, partition.ramp)
+    dealt = dealing(balance, stage.size, partition.ramp)
+    dealt_legacy(stage.size, partition.count, balance)
+    shards = 1 if balance.split is not None else partition.row_multiple
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
-        return WorkBalancedRows(given, rows, balance, dealing, field, shares=partition.count,
-                                shards=partition.row_multiple)
+        return WorkBalancedRows(given, rows, balance, dealt, field, shares=partition.count, shards=shards)
 
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
         return order(rows)
     return released_in_place(rows, order, build.holding(pipeline, pipeline.batch_at, hold, apart=True),
-                             blocks=dealing.block)
+                             blocks=dealt.block)

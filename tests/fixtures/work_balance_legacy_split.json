@@ -1,0 +1,423 @@
+{
+ "orders": [
+  {
+   "shares": 1,
+   "window": 0,
+   "order": [
+    4,
+    16,
+    17,
+    5,
+    6,
+    18,
+    19,
+    7,
+    8,
+    12,
+    21,
+    1,
+    10,
+    14,
+    23,
+    3,
+    20,
+    0,
+    9,
+    13,
+    22,
+    2,
+    11,
+    15,
+    24,
+    25
+   ]
+  },
+  {
+   "shares": 1,
+   "window": 1,
+   "order": [
+    0,
+    20,
+    13,
+    9,
+    2,
+    22,
+    15,
+    11,
+    8,
+    12,
+    21,
+    1,
+    10,
+    14,
+    23,
+    3,
+    16,
+    4,
+    5,
+    17,
+    18,
+    6,
+    7,
+    19,
+    24,
+    25
+   ]
+  },
+  {
+   "shares": 2,
+   "window": 0,
+   "order": [
+    4,
+    17,
+    16,
+    5,
+    6,
+    19,
+    18,
+    7,
+    8,
+    21,
+    12,
+    1,
+    10,
+    23,
+    14,
+    3,
+    20,
+    9,
+    0,
+    13,
+    22,
+    11,
+    2,
+    15,
+    24,
+    25
+   ]
+  },
+  {
+   "shares": 2,
+   "window": 1,
+   "order": [
+    0,
+    13,
+    20,
+    9,
+    2,
+    15,
+    22,
+    11,
+    8,
+    21,
+    12,
+    1,
+    10,
+    23,
+    14,
+    3,
+    16,
+    5,
+    4,
+    17,
+    18,
+    7,
+    6,
+    19,
+    24,
+    25
+   ]
+  }
+ ],
+ "batches": {
+  "memory": [
+   [
+    3,
+    2,
+    11,
+    10
+   ],
+   [
+    0,
+    6,
+    8,
+    7
+   ],
+   [
+    1,
+    4,
+    9,
+    5
+   ],
+   [
+    13,
+    12,
+    21,
+    20
+   ],
+   [
+    15,
+    16,
+    23,
+    17
+   ],
+   [
+    14,
+    18,
+    22,
+    19
+   ],
+   [
+    26,
+    27,
+    34,
+    35
+   ],
+   [
+    28,
+    25,
+    29,
+    33
+   ],
+   [
+    30,
+    24,
+    31,
+    32
+   ]
+  ],
+  "streamed": [
+   [
+    3,
+    2,
+    11,
+    10
+   ],
+   [
+    0,
+    6,
+    8,
+    7
+   ],
+   [
+    1,
+    4,
+    9,
+    5
+   ],
+   [
+    13,
+    12,
+    21,
+    20
+   ],
+   [
+    15,
+    16,
+    23,
+    17
+   ],
+   [
+    14,
+    18,
+    22,
+    19
+   ],
+   [
+    26,
+    27,
+    34,
+    35
+   ],
+   [
+    28,
+    25,
+    29,
+    33
+   ],
+   [
+    30,
+    24,
+    31,
+    32
+   ]
+  ]
+ },
+ "positions": {
+  "memory": {
+   "dew_global_position": {
+    "records": 16,
+    "order": "{\"read\": \"memory\", \"seed\": 0, \"source\": \"memory:771d50f6b41d5ac3874213665d5cf967f3f81e19661c9386e5f7d439d4541dda\", \"stages\": [{\"balance\": {\"class\": \"dew.data.pipeline.WorkBalance\", \"field\": null, \"seed\": 0, \"split\": 2, \"steps\": 3}, \"batch_fn\": null, \"class\": \"dew.data.pipeline.BatchStage\", \"drop_remainder\": true, \"size\": 4}]}",
+    "completed": [],
+    "plan": {
+     "rules": {
+      "identity": "structured"
+     },
+     "version": 19,
+     "lowering": "global",
+     "manifest": {
+      "source": {
+       "sources": [
+        {
+         "store": "memory",
+         "identity": null,
+         "rows": 40,
+         "shard_rows": 1024,
+         "sha256": "771d50f6b41d5ac3874213665d5cf967f3f81e19661c9386e5f7d439d4541dda"
+        }
+       ]
+      },
+      "tokenizer": {},
+      "fill": {},
+      "codec": 1,
+      "schema": 1,
+      "steps": [
+       {
+        "name": "dew.data.pipeline.BatchStage",
+        "config": "{\"balance\": {\"class\": \"dew.data.pipeline.WorkBalance\", \"field\": null, \"seed\": 0, \"split\": 2, \"steps\": 3}, \"batch_fn\": null, \"class\": \"dew.data.pipeline.BatchStage\", \"drop_remainder\": true, \"size\": 4}",
+        "exact": true,
+        "declared": null,
+        "dependencies": {}
+       }
+      ]
+     },
+     "code": [
+      []
+     ],
+     "reached": [
+      []
+     ],
+     "order": {
+      "read": "memory",
+      "seed": 0,
+      "source": "memory:771d50f6b41d5ac3874213665d5cf967f3f81e19661c9386e5f7d439d4541dda",
+      "stages": [
+       0
+      ]
+     },
+     "derived": {
+      "0/fanouts": "3cb4cc329da9beb2d15cf1684f82da3564741dc3a91828e5d46fa0579e44a989",
+      "0/accepted_ids": "b30585f050e86b1470e0ee2d177e01d952e5029008764bba745904b441f6471e",
+      "0/index": "44987adb517d569d6ecb29340844bcf10eb18563cc529f876cb2934573c5dee1"
+     },
+     "topology": {},
+     "rejections": "drop",
+     "cache": [],
+     "volatile": false,
+     "members": {},
+     "exact": true
+    },
+    "tokens": [],
+    "origin": 0,
+    "stages": "every phase"
+   }
+  },
+  "streamed": {
+   "dew_data_plan": {
+    "rules": {
+     "identity": "structured",
+     "grain": "0.2.18"
+    },
+    "version": 19,
+    "lowering": "per-share",
+    "manifest": {
+     "source": {
+      "sources": [
+       {
+        "store": "memory",
+        "identity": null,
+        "rows": 40,
+        "shard_rows": 1024,
+        "sha256": "771d50f6b41d5ac3874213665d5cf967f3f81e19661c9386e5f7d439d4541dda"
+       }
+      ]
+     },
+     "tokenizer": {},
+     "fill": {},
+     "codec": 1,
+     "schema": 1,
+     "steps": [
+      {
+       "name": "dew.data.pipeline.BatchStage",
+       "config": "{\"balance\": {\"class\": \"dew.data.pipeline.WorkBalance\", \"field\": null, \"seed\": 0, \"split\": 2, \"steps\": 3}, \"batch_fn\": null, \"class\": \"dew.data.pipeline.BatchStage\", \"drop_remainder\": true, \"size\": 4}",
+       "exact": true,
+       "declared": null,
+       "dependencies": {}
+      }
+     ]
+    },
+    "code": [
+     []
+    ],
+    "reached": [
+     []
+    ],
+    "order": {
+     "read": "streamed",
+     "seed": 0,
+     "source": "memory:771d50f6b41d5ac3874213665d5cf967f3f81e19661c9386e5f7d439d4541dda",
+     "stages": [
+      0
+     ]
+    },
+    "derived": {
+     "0/shards": "32e6cd2c65e61e5d"
+    },
+    "topology": {
+     "shares": 1,
+     "share": 0,
+     "workers": 0,
+     "row_multiple": 1,
+     "cycle_lengths": []
+    },
+    "rejections": "drop",
+    "cache": [],
+    "volatile": false,
+    "members": {},
+    "exact": true
+   },
+   "counters": 3,
+   "iterator": {
+    "parent": {
+     "parent_window_start_state": {
+      "place": 0,
+      "rows": {
+       "parent": {
+        "next_index": 12
+       },
+       "yielded": true
+      }
+     },
+     "window_index": 1,
+     "pos_in_window": 4
+    },
+    "dew.corpus_counts": {
+     "corpus": "memory:771d50f6b41d5ac3874213665d5cf967f3f81e19661c9386e5f7d439d4541dda",
+     "label": "memory",
+     "counts": {
+      "attempted": 16,
+      "accepted": 16,
+      "truncated": 0,
+      "delivered_rows": 16,
+      "chunks": 0,
+      "chunk_records": 0,
+      "rejected": {},
+      "cut_examples": {},
+      "cut_rows": {},
+      "cut_removed": {},
+      "left_out": {},
+      "rejected_cut": {},
+      "left_out_cut": {},
+      "declined": {},
+      "tokens": 0
+     },
+     "consecutive": 0,
+     "warned": false,
+     "consumed": 0,
+     "rejections": 0,
+     "members": {}
+    }
+   }
+  }
+ }
+}

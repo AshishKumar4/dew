@@ -383,6 +383,47 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
     assert "rules.balance" in refused.value.differs, refused.value.differs
 
 
+LEGACY_SPLIT = json.loads((Path(__file__).parent / "fixtures" / "work_balance_legacy_split.json").read_text())
+"""What a balance dealing a step's rows among 2 microbatches (`WorkBalance(split=2, steps=3)`) gave at the
+Dew before it dealt by row shard (6758815556's parent): its orders of 26 rows' works `7i mod 13` in steps of
+8 (seed 5) at each count of shares and window, the first 9 batches of 4 of `rows(40)` each read gave, and the
+position each read saved after its 4th."""
+
+
+def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before_row_shards():
+    """A balance stating the microbatches it dealt a step's rows among (`WorkBalance.split`), as a run saved
+    before balances dealt by row shard states it, orders each window, at any count of shares, and reads its
+    batches as that Dew did, and a position that Dew saved inside a window resumes into the rows it would
+    have read (row 17560: such a run's position was refused, its balance's field unknown, and its order
+    dealt by row shard). Read over 2 shares, its position binds them (`derived.balance_shares`): resumed over
+    1 it is refused, as its rows would be others."""
+    from dew.data.balance import balanced_order
+    from dew.data.plan import PlanChanged
+
+    works = [(index * 7) % 13 for index in range(26)]
+    balance = WorkBalance(split=2, steps=3, seed=5)
+    for held in LEGACY_SPLIT["orders"]:
+        order = balanced_order(works, 8, balance, held["window"], shares=held["shares"])
+        assert order == held["order"], held
+    split = Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3))
+    for read in ("memory", "streamed"):
+        given, data = LEGACY_SPLIT["batches"][read], compile(split, read=read, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)] == given
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(json.dumps(LEGACY_SPLIT["positions"][read]).encode())
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 5)] == (
+                given[4:]), read
+    shared = compile(Memory(rows(40)).batch(8, balance=WorkBalance(split=2, steps=3)), read="memory",
+                     loading=READ)
+    with contextlib.closing(shared.train(DataPartition(0, 2))) as saving:
+        assert len(list(itertools.islice(saving, 2))) == 2
+        state = saving.get_state()
+    with contextlib.closing(shared.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
+        resumed.set_state(state)
+    assert "derived.balance_shares" in refused.value.differs, refused.value.differs
+
+
 def ramped_read(lengths, elastic: bool):
     """A balanced read of `rows` of `lengths` batched 8 a step, by index or elastic, ramped from 4 records a
     step (`Ramp`: two steps of 4, then 8): its training read's opener."""

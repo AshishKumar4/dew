@@ -1209,7 +1209,9 @@ class _Build:
                      and (stage.numbered or _consumes(chain) or (chain is pipeline and self.stamped))
                      for chain in chains(pipeline) for stage in _written(chain.source, chain.stages))
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
+        # A balance dealing among microbatches (`WorkBalance.split`) deals as a plan naming no dealing did.
         balanced = self.training and any(isinstance(stage, BatchStage) and stage.balance is not None
+                                         and stage.balance.split is None
                                          for chain in chains(pipeline) for stage in chain.stages)
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
