@@ -20,6 +20,7 @@ each and their gradients summed over the shards."""
 
 import dataclasses
 import functools
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import jax
@@ -74,9 +75,9 @@ class _Operands(NamedTuple):
 
 def mixed_sources(values, at, queries, *, kind: str, starts=None, bias=None, known=None, valid=None,
                   norm_eps: float, scaled: bool, normalize_values: bool = False, stream: bool = False,
-                  axes=None, interpret=None):
-    """A read's mixture of its sources (`KINDS`), float32 `[..., D]`, and where `stream`, beside it the stream
-    `Σ_s ω_s v_s` its starts weigh (the adapters' input), from the same pass.
+                  axes=None, interpret=None) -> tuple[jax.Array, ...]:
+    """A read's mixture of its sources (`KINDS`), float32 `[..., D]`, a tuple of it and, where `stream`,
+    beside it the stream `Σ_s ω_s v_s` its starts weigh (the adapters' input), from the same pass.
 
     `values`: a tuple of `n` sources `[..., D]`, or one `[..., n, D]` holding them stacked. `at`: the read's
     row weights, `[r]` (every row's) or `[..., r]` over the sources' leading axes (a unit axis where a weight
@@ -106,8 +107,7 @@ def mixed_sources(values, at, queries, *, kind: str, starts=None, bias=None, kno
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled,
                              normalize_values=normalize_values, stream=stream, interpret=interpret,
                              walked=walked)
-    out = _per_shard(read, operands, axes, 1 + stream) if walked else read(*operands)
-    return out if stream else out[0]
+    return _per_shard(read, operands, axes, 1 + stream) if walked else read(*operands)
 
 
 def _per_shard(read, operands, axes, outputs: int) -> tuple:
@@ -288,9 +288,9 @@ def _beta(read: _Read, weights_row, bias_tiles, s: int) -> jax.Array:
 def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tables: tuple, count: int,
           terms, name: str) -> jax.Array:
     """Each row's sums `[R, count]` over its sources (`rows.column_walk`'s, summed along its column tiles):
-    `terms(values, rest, held, weights_row, query, tables)`'s summands of a row's tiles: its sources'
-    `values`, each of `rest` (`[R, D]` operands)'s tile, each of `held` (`[R, k]` values a row)'s values;
-    its launch `mixed_<kind>_<name>`."""
+    `terms(values, rest, held, weights_row, query, tables)`'s summands of a row's tiles, made one at a time
+    as the walk sums each (an iterator): its sources' `values`, each of `rest` (`[R, D]` operands)'s tile,
+    each of `held` (`[R, k]` values a row)'s values; its launch `mixed_<kind>_<name>`."""
     parts = (read.n,) if read.stacked else (1,) * read.n
 
     def body(parts_read, scalars, table_tiles):
@@ -310,8 +310,9 @@ def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tabl
     return jnp.sum(sums, axis=1)
 
 
-def _squares_and_dots(values, query) -> list:
-    return [v * v for v in values] + [v * query for v in values]
+def _squares_and_dots(values, query) -> Iterator[jax.Array]:
+    yield from (v * v for v in values)
+    yield from (v * query for v in values)
 
 
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
@@ -414,12 +415,12 @@ def _reverse(read: _Read, operands, cotangents) -> tuple:
     anchored = read.kind == "anchored"
 
     def terms(values, rest, held, weights_row, query, tables):
-        found = _squares_and_dots(values, query) + [v * rest[0] for v in values]
+        yield from _squares_and_dots(values, query)
+        yield from (v * rest[0] for v in values)
         if anchored:
-            found += [_beta(read, weights_row, tables[0], s) * v * rest[0] for s, v in enumerate(values)]
+            yield from (_beta(read, weights_row, tables[0], s) * v * rest[0] for s, v in enumerate(values))
         if stream_bar is not None:
-            found += [v * rest[1] for v in values]
-        return found
+            yield from (v * rest[1] for v in values)
 
     count = n * (3 + anchored + (stream_bar is not None))
     sums = _sums(read, sources, rests, (), weights, queries, (bias,) if anchored else (), count, terms,
@@ -472,13 +473,11 @@ def _rectified_sums(read: _Read, sources, scores, inverse, bias, mixed_bar, weig
 
     def terms(values, rest, held_rows, weights_row, query, tables):
         (row,) = held_rows
-        found, extra = [], []
         for s, v in enumerate(values):
-            pre = row[s] + tables[0][s]
             u = v * row[n + s] if read.normalize_values else v
-            found.append(jnp.where(pre > 0, u * rest[0], 0.0))
-            extra.append(jnp.maximum(pre, 0.0) * v * rest[0])
-        return found + (extra if read.normalize_values else [])
+            yield jnp.where(row[s] + tables[0][s] > 0, u * rest[0], 0.0)
+        if read.normalize_values:
+            yield from (jnp.maximum(row[s] + tables[0][s], 0.0) * v * rest[0] for s, v in enumerate(values))
 
     count = n * (2 if read.normalize_values else 1)
     return _sums(read, sources, (mixed_bar,), held, weights, queries, (bias,), count, terms, "reverse_masks")
@@ -520,14 +519,16 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
                 term = term + omega[s] * stream_bar
             bars.append(term + dot_s * query + rooted_s * v)
             query_bar = query_bar + dot_s * v
-        contributions = [tuple(weights_row[i] * query_bar for i in range(read.r))]
-        if anchored:
-            contributions.append(tuple(weights_row[i] * bias_contributions[s]
-                                       for i in range(read.r) for s in range(n)))
-        elif rectified:
-            contributions.append(tuple(bias_contributions))
+        def contributions():
+            # Each made as the walk adds it to its accumulator: none held beside the others.
+            yield from (weights_row[i] * query_bar for i in range(read.r))
+            if anchored:
+                yield from (weights_row[i] * bias_contributions[s] for i in range(read.r) for s in range(n))
+            elif rectified:
+                yield from bias_contributions
+
         outs = (tuple(bars),) if read.stacked else tuple((bar,) for bar in bars)
-        return outs, (), tuple(contributions)
+        return outs, (), contributions()
 
     parts = (n,) if read.stacked else (1,) * n
     dtypes = ((n, sources[0].dtype),) if read.stacked else tuple((1, source.dtype) for source in sources)
