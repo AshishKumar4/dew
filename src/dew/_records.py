@@ -395,11 +395,20 @@ MOVED_CLASSES: Mapping[tuple[str, str], tuple[str, ...]] = {
         "DiffusionConditioner", "QwenImageConditioner", "HiddenStatesConditioner", "WanConditioner"),
     ("dew.config.trainer", "dew.interop.source_options"): (
         "SourceOptions", "SourcePlacement", "SourceBuild", "SourceOptionsKeywords"),
+    ("dew.batch", "dew.layout"): ("Coordinates", "Forks", "SegmentBound"),
 }
 """The classes an earlier Dew kept in another module, by that module and the one each is in now: the
 encoders that bind a released checkpoint, dew.interop's since row 5996, which a run's record, its steps'
 artifacts and its data plans named under dew.inputs; a run's source options, dew.interop's since row 5999,
-which a run's record named under dew.config.trainer. Carried to 1.0 with the other `earlier_*` readers."""
+which a run's record named under dew.config.trainer; a batch's token layout, dew.layout's since it left the
+batch contract, which a stored artifact (`dew.data.sources.codec`) and a data plan's step configuration
+named under dew.batch. Carried to 1.0 with the other `earlier_*` readers."""
+
+STORED_EARLIER: frozenset[tuple[str, str]] = frozenset({("dew.batch", "dew.layout")})
+"""The moves (`MOVED_CLASSES`' keys) whose classes a stored artifact still names by their earlier module
+(`dew.data.sources.codec`): a token layout's, which packed exports stored under dew.batch before it moved, so
+an artifact's content fingerprint stays the one its earlier write made. An artifact names every other moved
+class where it is now, as it has since that class moved; any earlier name reads."""
 
 MOVED_PATHS: Mapping[str, str] = {
     f"{earlier}{separator}{name}": f"{now}{separator}{name}"
