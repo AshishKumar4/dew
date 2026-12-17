@@ -34,7 +34,6 @@ from ..dropout import adapter_dropout
 from ..inputs import AttentionMetadata
 from ..kv_cache import AdmittedRows
 from ..pass_rules import (
-    bank_point,
     exit_buffers,
     exits_filled,
     gradient_taps,
@@ -100,14 +99,15 @@ def counted_passes(looped, x, bank, passes, walk=None):
                 normed = output if looped.span[1] == module.num_layers and module.normed_output else None
             point, theta = bank, None
             if walk is not None:
-                first, plan, _, reads = walk
-                point = walked_point(_walk_row(walk, step), first, *bank)
+                (first, plan, _, reads), (latest, slope) = walk, bank
+                point = walked_point(_walk_row(walk, step), first, latest, slope)
                 theta = reads.row_weights(index=step - 1, tau=plan[step - 1].tau)
             view = (looped.own_view(step) if entering is None
                     else dataclasses.replace(shared, entering=entering))
             (x, offsets), _, left = looped.stepped(module, (x, point), theta, step=step, view=view,
                                                    normed=normed, operands=given, exits=False)
-            moved = offsets if walk is None else walked_moved(_walk_row(walk, step), walk[0], *bank, offsets)
+            moved = (offsets if walk is None
+                     else walked_moved(_walk_row(walk, step), walk[0], bank[0], bank[1], offsets))
             if reached is not None:
                 (x, left), moved = (_rows_kept(reached, (x, left), (held[0], held[2])),
                                     _rows_kept(reached, moved, held[1], axis=0 if walk is None else 1))
