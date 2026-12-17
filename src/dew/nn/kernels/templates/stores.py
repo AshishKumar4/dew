@@ -424,6 +424,9 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
             continue
         staged_rows(buffer, piece, ref, row_start, first, stored, at, *ladder, write=write,
                     registers=registers)
+    if registers is not None:
+        # Every thread's copies read before any goes on (a scoped buffer's memory taken by its next owner).
+        registers.synced()
 
 
 def _whole_shares(rows: int, columns: int, extent: int, first, stored) -> None:
