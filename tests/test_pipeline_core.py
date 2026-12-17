@@ -290,10 +290,13 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
-    # A store a memory read made running that step (`dew.data.materialize._Memory.fingerprint`): Dew's facts
-    # of it name the step it ran, read as the plan's steps are (row 17385: read as a store's own).
-    made = {"materialized": {"name": "test"}, "derived": {}, "steps": [encode.semantic()]}
-    memory = Plan("global", Manifest({"sources": [made]}, ()), {"seed": 0}, {})
+    # A read into memory through a step depending on the encoder: the facts Dew writes of the store its
+    # memory read made name the step it ran, read as the plan's steps are (row 17385: read as a store's own).
+    from conditioned_step import Conditioned
+
+    rows = Pipeline(Memory([{"id": index} for index in range(4)], identity="ids"))
+    memory = compile(rows.map(Conditioned()).batch(2), read="memory").plan
+    assert memory is not None
     held = json.loads(json.dumps(memory.record()))
     (ran,) = held["manifest"]["source"]["sources"][0]["steps"]
     encoder = ran["dependencies"]["encoder"]
@@ -638,13 +641,16 @@ def test_a_saved_plan_reads_moved_classes_its_steps_describe_and_leaves_its_fact
 
 def test_a_store_whose_facts_hold_a_plans_shape_resumes_with_them_as_written():
     """A store whose own facts (`Source.fingerprint`, its lineage) hold a list named `steps` of records
-    shaped as a plan's step identities, one naming a moved class's earlier path: a saved plan reads and
-    hashes a store's facts as written, never as a plan's steps, so the plan that wrote them resumes as it
-    is (row 17385: the facts were read as steps and the moved class's path rewritten)."""
+    shaped as a plan's step identities, one naming a moved class's earlier path, and one whose facts are
+    keyed as a memory read's are: a saved plan reads and hashes a store's facts as written, never as a
+    plan's steps, where no memory read of this process made the store, so the plan that wrote them resumes
+    as it is (row 17385: the facts were read as steps and the moved class's path rewritten)."""
     lineage = {"steps": [{"name": "dew.batch.Coordinates", "config": "dew.batch.Coordinates",
                           "declared": None, "exact": True}]}
-    manifest = Manifest({"sources": [{"store": "lineage", "lineage": lineage}]}, ())
-    plan = Plan("global", manifest, {"seed": 0}, {})
-    held = json.loads(json.dumps(plan.record()))
-    assert plan.check(held) == ()
+    # Its own facts as a memory read's are keyed, a store it read, the facts it derived and its steps.
+    made = {"materialized": {"store": "upstream"}, "derived": {}, **lineage}
+    for facts in ({"store": "lineage", "lineage": lineage}, made):
+        plan = Plan("global", Manifest({"sources": [facts]}, ()), {"seed": 0}, {})
+        held = json.loads(json.dumps(plan.record()))
+        assert plan.check(held) == ()
 

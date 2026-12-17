@@ -13,6 +13,7 @@ import json
 import logging
 import platform
 import re
+import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
@@ -140,17 +141,18 @@ def _dtype_class(named: str) -> dict[str, JSON] | None:
     return None
 
 
-def _earlier_fields(value: JSON) -> JSON:
-    return earlier_described_fields(value, scalar_class=("jax.numpy.", _dtype_class), spelled=MOVED_PATHS.get)
+def _earlier_fields(value: JSON, made: Mapping[int, int] = types.MappingProxyType({})) -> JSON:
+    return earlier_described_fields(value, scalar_class=("jax.numpy.", _dtype_class), spelled=MOVED_PATHS.get,
+                                    made=made)
 
 
-def _read_saved(saved: Mapping[str, object],
-                earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
+def _read_saved(saved: Mapping[str, object], earlier: Sequence[Callable[[JSON], JSON]] = (),
+                made: Mapping[int, int] = types.MappingProxyType({})) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
     (`MOVED_PATHS`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
-    read = record(_earlier_fields(json_value(saved, "saved data plan")), "saved data plan")
+    read = record(_earlier_fields(json_value(saved, "saved data plan"), made), "saved data plan")
     for reader in earlier:
         read = record(reader(json_value(read, "saved data plan")), "saved data plan")
     return read
@@ -824,6 +826,12 @@ class Manifest:
     schema: int = 1
     environment: Environment = dataclasses.field(default_factory=Environment)
     """The code and machine it was made under, which its record holds field by field beside its own."""
+    made: Mapping[int, int] = dataclasses.field(default_factory=dict)
+    """The stores of `source` Dew's memory reads made (`dew.data.sources.base.materialized`), by their place
+    among its stores' facts, each the memory reads around the store's own facts: what this process's sources
+    are, which no record holds, so a plan's reader reads those stores' facts as Dew wrote them, the steps
+    they ran a plan's (`dew._records.earlier_described_fields`' `made`), and every other store's as
+    written whatever keys it holds (row 17385)."""
 
     @property
     def clean(self) -> bool:
@@ -838,6 +846,7 @@ class Manifest:
         *,
         ran: Sequence[StepIdentity] = (),
         fill: Mapping[str, object] | None = None,
+        made: Mapping[int, int] | None = None,
     ) -> Manifest:
         """The manifest of `source` through `steps`, under this process's code and machine
         (`running_environment`)."""
@@ -852,6 +861,7 @@ class Manifest:
                 if step.dependencies
             },
             environment=Environment.now(),
+            made={} if made is None else made,
         )
 
     def record(self) -> dict[str, JSON]:
@@ -862,7 +872,8 @@ class Manifest:
 
     def _fields(self) -> dict[str, JSON]:
         return {field.name: json_value(getattr(self, field.name), field.name)
-                for field in dataclasses.fields(self) if field.name not in ("steps", "ran", "environment")}
+                for field in dataclasses.fields(self)
+                if field.name not in ("steps", "ran", "environment", "made")}
 
     def semantic(self) -> dict[str, JSON]:
         return {**self._fields(), "steps": [step.semantic() for step in self.steps]}
@@ -1301,7 +1312,7 @@ class Plan:
                                      **self._facts(topology)}
         # Each manifest part read under its key as an earlier Dew spelled its moved classes, then digested.
         return {**{name: _digests(value) for name, value in recorded.items()},
-                **{f"manifest {name}": _digests(earlier_spelled(value, name))
+                **{f"manifest {name}": _digests(earlier_spelled(value, name, self.manifest.made))
                    for name, value in self.manifest.semantic().items()}}
 
     def check(
@@ -1338,7 +1349,8 @@ class Plan:
             if not isinstance(other, PlanOrderChanged) and any(
                     name in ("manifest.steps", "cache", "members") or name.startswith("members.")
                     for name in other.differs):
-                detail = _changed_config(_read_saved(saved, self.earlier), self.manifest.steps)
+                detail = _changed_config(_read_saved(saved, self.earlier, self.manifest.made),
+                                         self.manifest.steps)
                 if detail:
                     differs = (rules.differs if rules else ()) + other.differs
                     reason = f"{rules}; {other}" if rules else str(other)
@@ -1354,7 +1366,7 @@ class Plan:
         """`check` of all but the version and the rules, the changed environment and members returned; the
         saved plan's classes by the paths they have now (`MOVED_PATHS`, row 5996)."""
         raw_saved = saved
-        saved = _read_saved(saved, self.earlier)
+        saved = _read_saved(saved, self.earlier, self.manifest.made)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":
             raise PlanChanged(
                 ("exact",),
