@@ -538,9 +538,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     rows (`gmm`). At `tiles.cluster` 2 a pair of multiprocessors runs two row tiles of one group, loading its
     matrix block once (`Family.streams`' multicast); products spanning the pair take its blocks
     (`_gmm_views`). A `paired` matrix streams beside the first into a second accumulator, times the same rows
-    (or `joined` rows); `formed` bf16 parts into the first (`formed_count`). A balanced `tail` (a dense
-    product's) shares the steps of the tiles past the whole waves over the programs, the last to arrive at a
-    tile adding the partials and storing it (`tail.Tail`, `mosaic.Family.fixed_up`); `chained`, a replay's."""
+    (or `joined` rows); `formed` bf16 parts into the first (`formed_count`). A balanced `tail` shares the last
+    wave's steps, the last program at a tile adding the partials (`tail.Tail`); `chained`, a replay's."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -605,7 +604,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 finished = functools.partial(
                     _gmm_finished, accs, wg=wg, store=store, family=family, part=part,
                     share_row=tiles.share_row(wg), m=m, g=g, dense=dense, row_tile=block_m * pair,
-                    whole=allocations.whole or any(form is not None and form.transposed for form in forms),
+                    whole=allocations.whole or (dense and any(form is not None and form.transposed
+                                                              for form in forms)),
                     reading=reading, epilogue=epilogue, flags=(flags_gmem, pair, tiles.sharing, tiles.splits),
                     sides=sides, awaited=awaits.awaited(active),
                     partials=None if tail is None else (workspace, ready, pairs), parts=allocations.parts)
