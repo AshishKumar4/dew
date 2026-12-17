@@ -371,7 +371,8 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel(mixer)
     token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
     operands, `decode_kernel`): lowered for an sm103, the verify makes every custom call one decode token
     makes, each of its shapes (row 17289's review: its tokens ran the portable recurrence or the stepped rule
-    alone, the decode token's fused kernel switched off by the staging). Each mixer at a head's widths its kernel takes."""
+    alone, the decode token's fused kernel switched off by the staging). Each mixer at a head's widths its
+    kernel takes."""
     import collections
 
     from dew.nn.inputs import ModelInputs
