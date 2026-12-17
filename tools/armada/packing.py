@@ -82,19 +82,20 @@ def packed(weights: dict[str, float], count: int) -> list[tuple[float, list[str]
 
 
 PLACED = ("src/", "tests/", "tools/", "examples/", "recipes/", "docs/", "tutorials/", "site/", ".github/",
-          "kernels/", "stubs/", "licenses/", "images/", ".thresh/")
+          "kernels/", "stubs/", "licenses/", "images/", ".thresh/", "rust/")
 """Where a changed file is placed by the records (executed.py): a Python file a test ran, a page, a notebook
 or a workflow it read (followed.py's `HIDDEN_INPUTS`), a fixture its openers read. A native kernel package's
 sources (kernels/), which the environment installs as a built wheel, never as these files, a type stub, a
 license, an image and thresh's annotations are placed alike: each is the input of the files whose runs read
-it, of none where none does. A change elsewhere is placed by none, and runs the whole suite (`policy`): a
-workflow change reran every file while no record placed it (5 of 10 trains ran
-with the cache off, 0.75% of rows reused), and a change to a kernel package's wrapper ran train 537's whole
-suite on both Pythons."""
+it, of none where none does. rust/ is placed by its extension (digests.py's `NATIVE_BUILD`): what it is built
+from keys the rows whose runs read it (`native_build`), and no other. A change elsewhere is placed by none,
+and runs the whole suite (`policy`): a workflow change reran every file while no record placed it (5 of 10
+trains ran with the cache off, 0.75% of rows reused), a change to a kernel package's wrapper ran a train's
+whole suite on both Pythons, and a Rust head ran every train holding one cold."""
 
 
 PLACED_FILES = ("README.md", "CONTRIBUTING.md", "AGENTS.md", "LICENSE", "CHANGELOG.md", "MANIFEST.in",
-                ".gitattributes", "constraints.txt")
+                ".gitattributes", "constraints.txt", "rust-toolchain.toml")
 """The checkout's own files at its root that tests read as a page is read, and the changelog, which no test
 reads (test_changelog_merge writes its own) and most heads add an entry to: placed by none, it turned the
 cache off for every train holding such a head, which then ran its whole suite on every round (train 149: 30
