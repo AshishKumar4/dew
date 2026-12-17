@@ -5,6 +5,7 @@ machinery (`mainloop`: its call, its walk, its streams and its launch)."""
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -356,23 +357,8 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                     else functools.partial(_prefetched, walk_call, prefix_refs,
                                            None if delta or plain else beta_ref, h))
 
-        def stored(lands, column, n, quiet, state, corrected=None):
-            # The memory chunk `n` enters (`state`), stored as the call's memories lie (a limbed call's
-            # second limb a head's rows on), every slice at once; with the values it corrects where its
-            # program stores them (a split key head's first key block alone does, the others its memory
-            # alone), one store group a step (`step_stored`), its parts formed where it stores them.
-            def group(values=None):
-                def run():
-                    entering = memory_parts(call, h_ref, state, memory(n, 0), column, bv, lands)
-                    also = () if values is None else (held.staged(
-                        corrected_ref, values, n * chunk, chunk, h * value_width + column, bv, lands,
-                        "corrected"),)
-                    step_stored(family, entering, *also)
-                return run
-
-            stored_unless(call, quiet, only=True if corrected is None else key_start == 0)(group(corrected))
-            if corrected is not None and key_width != width:
-                stored_unless(call, quiet, only=key_start != 0)(group())
+        stored = functools.partial(_states_stored, call, (h_ref, corrected_ref), memory, bv,
+                                   (h * value_width, key_start, key_width))
 
         def step(role, sequence):
             (staged, scratch), lands = roled(role)
@@ -443,6 +429,31 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     assert held == call.given, "the values as given are held so (`Call.gated_keys`, `walked_keys`' plain)"
     h, final = launched
     return h, u, final, stored
+
+
+def _states_stored(call: Call, refs: tuple, memory: Callable, bv: int, at: tuple, lands: dict, column, n,
+                   quiet: Callable, state, corrected=None) -> None:
+    """A `_states` step's stores (`step_stored`): the memory chunk `n` enters (`state`, its key slices),
+    stored as the call's memories lie at `memory(n, 0)` of `refs`' first (a limbed call's second limb a head's
+    rows on), every slice at once; with the values it corrects (`corrected`) at `refs`' second where its
+    program stores them, `at`'s head's columns past the value block's `column`: a split key head's first key
+    block alone does, the others the memory alone (`at`'s key start and width), one store group a step each,
+    its parts formed where it stores them."""
+    h_ref, corrected_ref = refs
+    values_column, key_start, key_width = at
+
+    def group(values=None):
+        def run():
+            entering = memory_parts(call, h_ref, state, memory(n, 0), column, bv, lands)
+            also = () if values is None else (call.held.staged(
+                corrected_ref, values, n * call.chunk, call.chunk, values_column + column, bv, lands,
+                "corrected"),)
+            step_stored(call.family, entering, *also)
+        return run
+
+    stored_unless(call, quiet, only=True if corrected is None else key_start == 0)(group(corrected))
+    if corrected is not None and key_width != call.width:
+        stored_unless(call, quiet, only=key_start != 0)(group())
 
 
 def _state_streams(call, streams, k, w, u, head, key_start, walked, key_width, walked_width, keys, keyed,

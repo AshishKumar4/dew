@@ -1009,7 +1009,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     after the rest (`table_returned`'s first; its stored slots' sums no caller reads). On the bundle its
     tiles take for it (`mainloop.issuing`)."""
     call = issuing(call, _reverse)
-    chunk, width, value_width, family = call.chunk, call.width, call.value_width, call.family
+    width, value_width, family = call.width, call.value_width, call.family
     grads = _value_grads(call)
     # A key block a program where the states walk takes one (`states.walked_keys`), as fla's chunk_bwd_dh.
     _, key_width, walk_call = walked_keys(call, tiles, table)
@@ -1062,19 +1062,14 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
             n = chunks - 1 - f
             load_scale = turn_load_scale(
                 family, table_refs[0] if table is not None and table.turning is not None else None, n)
-            unquiet = functools.partial(stored_unless, call, lambda: sequence.quiet_at(n, back=True))
-            leaving = grad
 
-            def stepped(*also):
-                # The memory's gradient leaving the chunk, stored as the memories lie, every slice at once,
-                # with `also`'s parts: one store group a step (`step_stored`), its parts formed where it
-                # stores them.
-                unquiet()(lambda: step_stored(
-                    family, memory_parts(call, dh_ref, leaving, memory(n, 0), column, bv, lands),
-                    *(part() for part in also)))
+            def quiet():
+                return sequence.quiet_at(n, back=True)
 
+            emit = _reverse_stored(call, grads, (dh_ref, dv_ref), memory, bv,
+                                   (column, h * value_width + column), n, lands, quiet, grad)
             if entered_ref is not None:
-                @unquiet()
+                @stored_unless(call, quiet)
                 def _():
                     for i, part in enumerate(grad):
                         entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
@@ -1083,18 +1078,8 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                             decay_ref[0].at[column // bv, pl.ds(memory(n, i), call.block)],
                             decayed_mem if load_scale is None else decayed_mem * load_scale)
 
-            def stored(b, dv):
-                # The corrected values' gradient, as it is formed, stored with the memory's: one store group a
-                # step, the chunk one block of it (`Call.walks_values`: the delta rule's or a key dimension's
-                # decay, whose pairs no call walks apart, `paired`).
-                del b
-                stepped(lambda: grads.staged(dv_ref, dv, n * chunk, chunk, h * value_width + column, bv,
-                                             lands, "corrected"))
-
-            if not call.walks_values:
-                stepped()
             grad = _reverse_carried(walk_call, slots, grad, columns, issue, prefix_refs, h, n, scale=scale,
-                                    emit=stored if call.walks_values else None)
+                                    emit=emit)
             return grad, accumulators
 
         sequence_walk(walk_call, final, "final", (walked_streams, views), step, walks, bv,
@@ -1113,6 +1098,35 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                                  walk_call=walk_call)(*operands)
     # A forked call's stored slots' gathered gradients the walk alone reads.
     return launched[:-1] if returns == 2 else launched
+
+
+def _reverse_stored(call: Call, grads: Operand, refs: tuple, memory: Callable, bv: int, columns: tuple, n,
+                    lands: dict, quiet: Callable, leaving: list) -> Callable | None:
+    """A `_reverse` step's stores (`step_stored`): the gradient of the memory leaving chunk `n` (`leaving`,
+    its key slices), stored as the memories lie at `memory(n, 0)` of `refs`' first, every slice at once; with
+    the corrected values' gradient where the walk forms it (`Call.walks_values`: the delta rule's or a key
+    dimension's decay, its chunk one block, as no call walks their pairs apart, `paired`), at `refs`' second,
+    as it is formed: one store group a step, its parts formed where it stores them, at the value block's
+    `columns` of the memories and of the values. Returns the walk's `emit` of the values' gradient where it
+    forms one; where it forms none the memory's is stored at once."""
+    dh_ref, dv_ref = refs
+    column, values_column = columns
+
+    def stepped(*also):
+        stored_unless(call, quiet)(lambda: step_stored(
+            call.family, memory_parts(call, dh_ref, leaving, memory(n, 0), column, bv, lands),
+            *(part() for part in also)))
+
+    if not call.walks_values:
+        stepped()
+        return None
+
+    def emit(b, dv):
+        del b
+        stepped(lambda: grads.staged(dv_ref, dv, n * call.chunk, call.chunk, values_column, bv, lands,
+                                     "corrected"))
+
+    return emit
 
 
 def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issue, prefix: tuple, h, n, *,
