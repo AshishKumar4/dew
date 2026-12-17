@@ -35,12 +35,12 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     f32,
     final_memory_landing,
     finished_form,
-    fitting_block,
     fp32_operand,
     head_names,
     held_tile,
     issuing,
     laid_launch,
+    launch_claims,
     launch_fits,
     launch_kernel,
     lowered_once,
@@ -48,6 +48,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     named,
     prefix_reader,
     product_fragments,
+    registers_fit,
     role_tiles,
     sequence_live,
     sequence_walk,
@@ -523,8 +524,32 @@ def _local_values(call: Call, *, gates: bool) -> Operand:
     return finished_form(call, once=True) if gates or call.unit_write else _value_grads(call)
 
 
+def narrowable(call: Call, vb: int, halves: bool = False) -> int | None:
+    """Value block `vb` as a launch states it to the narrowing rung (`template.Mosaic._narrowed`, which caps
+    it at half, `Call.keys`): where a narrower one is left, halves of it where its fit takes them (`halves`),
+    else whole value tiles narrower than it; None at the value tile, whose cap the fit would walk past at the
+    tile, stating it again, its ladder (`Mosaic._ladder`) stepping to the same tiles without end."""
+    return vb if halves or vb > call.value_block else None
+
+
+def walk_laid(call: Call, name: str, held: Held, blocks: dict, grid: dict,
+              staged: tuple) -> tuple[bool, Laid]:
+    """A persistent launch `name` over `grid` (its axes by name) laid as `launch_kernel` lays it
+    (`laid_launch`, its claims `launch_claims`'), so it states the registers its walk carries where it walks
+    more tiles than its programs (`mainloop._walk_laid`), and whether it fits: a multiprocessor holding a
+    program of it (its shared memory a block's) and its stated registers a consumer thread's."""
+    claimed, persisted, producer = launch_claims(call, named(name, call), tuple(grid), 1)
+    laid = laid_launch(call, name, held, blocks, tuple(grid.values()), 1, staging=staged[0],
+                       landing=staged[1], persistent=True, persisted=persisted,
+                       producer=producer if claimed else None)
+    return laid[0] is not None and registers_fit(call.family, laid[3]), laid
+
+
 def _local_slab(call: Call, *, gates: bool):
-    """The widest value slab whose streamed operands, score staging and landing fit the CTA."""
+    """`(slab, block, streams, staging, landing, laid)`: the widest value slab whose launch fits the CTA as
+    `launch_kernel` lays it (`walk_laid`) at the widest value block within it, at most the block a compile's
+    spill narrowed it to (`Call.keys`, `template.Mosaic._narrowed`), whose registers fit; the narrowest
+    slab's narrowest block where none does, which the launch then refuses."""
     whole = not call.walks_values
     base = stream_blocks(queries=((call.chunk, call.width), call.given),
                          keys=((call.chunk, call.width), call.given))
@@ -532,15 +557,26 @@ def _local_slab(call: Call, *, gates: bool):
              | vector_blocks(call, *head_names(call, column=True), rows=call.chunk))
     held = functools.partial(_local_back_held, call)
     staged = functools.partial(_local_back_staged, call, gates=gates)
-    unit = call.value_block
+    unit, name = call.value_block, "recurrence_local_back"
+    cap = call.keys.of(named(name, call)) or call.value_width
     for span in whole_blocks(call.value_width, unit):
         blocks = base | stream_blocks(out=((call.chunk, span), call.given),
                                       **({'leaving': ((call.width, span), call.entered)} if whole else {}),
                                       **({'values': ((call.chunk, span), call.given)} if gates else {}))
-        vb = fitting_block(call, held, staged, span, unit)
-        staging, landing = staged(vb)
-        if span == unit or launch_fits(call, held(vb), (staging, landing), blocks):
-            return span, vb, blocks, staging, landing
+        # Its persistent walk's grid: chunks and heads, and the value slabs where a slab is narrower.
+        grid = {'chunks': call.chunks, 'heads': call.heads,
+                **({'values': call.value_width // span} if span < call.value_width else {})}
+
+        def laid_at(vb, blocks=blocks, grid=grid):
+            staging, landing = staged(vb)
+            return vb, staging, landing, *walk_laid(call, name, held(vb), blocks, grid, (staging, landing))
+
+        # The widest block within the cap whose laid registers fit, else the narrowest (`unit`, the last).
+        vb, staging, landing, holds, laid = next(
+            each for each in map(laid_at, (vb for vb in whole_blocks(span, unit) if vb <= cap or vb == unit))
+            if each[0] == unit or registers_fit(call.family, each[4][3]))
+        if span == unit or holds:
+            return span, vb, blocks, staging, landing, laid
     raise ValueError('the padded value width contains no value block')
 
 
@@ -602,7 +638,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
     given, grads = call.given, _local_values(call, gates=gates)
     # A value row a block at a time, from the whole width down to whole value tiles (`Call.value_block`).
-    slab, vb, tiles, staged, lands = _local_slab(call, gates=gates)
+    slab, vb, tiles, staged, lands, laid = _local_slab(call, gates=gates)
 
     def program(at, q_ref, k_ref, do_ref, *refs, streams, staging, landing):
         limbs = call.prefix_limbs
@@ -699,7 +735,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
                              grid_names=tuple(grid), blocks=tiles, stages=1,
                              live=chunk_liveness(3 + 2 * len(prefix)),
                              steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
-                             landing=lands, persistent=True)(*inputs)
+                             landing=lands, persistent=True, laid=laid, block=narrowable(call, vb))(*inputs)
     return launched if whole else launched[0]
 
 

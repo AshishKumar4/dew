@@ -1476,6 +1476,16 @@ def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, s
     return found, programs, planning, registers, allocations, scope, staged, landed, after_walks
 
 
+def launch_claims(call: Call, name: str, grid_names: tuple, consumers: int) -> tuple:
+    """`(claimed, persisted, producer)`: the axes of a persistent launch's `grid_names` it claims tiles
+    along (`Call.claimed`), their scratch and its producer's registers, a claimer's CLAIMING_REGISTERS up."""
+    claimed, producer = call.claimed(grid_names) if grid_names else (), call.producers.of(name)
+    if not claimed:
+        return (), (), producer
+    persisted = call.family.persist_scratch(consumers, claimed=claimed)[0]
+    return claimed, persisted, max(producer or 0, CLAIMING_REGISTERS)
+
+
 def laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid) -> Laid:
     """The launch `name` (`recurrence...`, as `named` names it for `call`) laid and planned as `launch_kernel`
     lays it from the same description (`_laid_launch`'s tuple, its plan first: its ring depth and the programs
@@ -1539,14 +1549,9 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     arguments), which it launches as laid."""
     family = call.family
     name = named(name or f"recurrence{program.__qualname__.split('.')[0]}", call)
-    producer = call.producers.of(name)
     assert not after_walks or (consumers == 1 and not persistent), "a walk of one role reads past its walk"
     # Laid once: where the caller planned it to choose it (`laid_launch`, at these arguments), as it did.
-    claimed = call.claimed(grid_names) if persistent else ()
-    persisted = family.persist_scratch(consumers, claimed=claimed)[0] if claimed else ()
-    if claimed:
-        # Its producer claims the tiles beside its loads (`persistent.CLAIMING_REGISTERS`), planned so.
-        producer = max(producer or 0, CLAIMING_REGISTERS)
+    claimed, persisted, producer = launch_claims(call, name, grid_names if persistent else (), consumers)
     laid = laid or _laid_launch(call, name, held, blocks, grid, stages, staging=staging, landing=landing,
                                 once=once, consumers=consumers, swizzles=swizzles, reduces=reduces,
                                 after=after, issues=issues, together=together, sums=sums, reducing=reducing,
