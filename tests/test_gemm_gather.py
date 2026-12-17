@@ -616,33 +616,36 @@ def _moe_decode(tokens: int) -> tuple:
 def test_a_moe_decodes_gate_up_and_down_read_their_groups_live_rows(name, tokens):
     """Rows 17329 and 17495: a 256-expert top-8 MoE decode step of 32 or 64 tokens (`_moe_decode`: one or two
     rows an expert) on an H100, a B200 and a B300: its gathered gate and up and its scattered down projection
-    each take a tile whose kernel (`mosaic_gpu._gmm_scheduled`) loads a group's live rows alone, at the least
-    of its rungs holding them (`rings.Live`, `rings.live_rungs`: whole 8-row tiles doubling to the block's),
-    a copy a rung of its rows' stream, where the same tile over 8192 tokens' groups, whose rows fill their
-    tiles (past `groups * block_m`: `mosaic_gpu.reads_live_rows`), issues one, and every tile read its rows,
-    mostly other experts', over each column tile; each compiles within the part's resources as its model
-    plans it."""
+    each take a tile whose kernel (`mosaic_gpu._gmm_scheduled`) loads a group's live rows alone
+    (`_kernel_loads`): a plain stream's at the least of its rungs holding them (`rings.Live`,
+    `rings.live_rungs`: whole 8-row tiles doubling to the block's), a copy a rung, and a gathered stream's
+    gather bounded by their count (`rings.Rows.live`, `gathered.Gathers`' `bounded`: its count an operand),
+    where the same tile over 8192 tokens' groups, whose rows fill their tiles (past `groups * block_m`:
+    `mosaic_gpu.reads_live_rows`), loads each tile whole, as every tile read its rows, mostly other
+    experts', over each column tile; each compiles within the part's resources as its model plans it."""
     from test_kernel_configs import _compile_tiles
 
     for (fn, shapes), (filled, filled_shapes) in zip(_moe_decode(tokens), _moe_decode(8192), strict=True):
         with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"):
             with tuning.seen() as launches:
-                decode = _kernel_copies(jax.make_jaxpr(fn)(*shapes).jaxpr)
+                decode = _kernel_loads(jax.make_jaxpr(fn)(*shapes).jaxpr)
             [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
             tile = launch.config
             with tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-                whole = _kernel_copies(jax.make_jaxpr(filled)(*filled_shapes).jaxpr)
+                whole = _kernel_loads(jax.make_jaxpr(filled)(*filled_shapes).jaxpr)
         assert isinstance(tile, tiling.Tiles) and decode > whole, (fn.__name__, tile, decode, whole)
         _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} of {tokens} tokens", tile)])
 
 
-def _kernel_copies(jaxpr) -> int:
-    """The copies into shared memory (`copy_gmem_to_smem`) `jaxpr`'s programs issue, at any depth: a
-    kernel's, a branch's, a loop's."""
+def _kernel_loads(jaxpr) -> int:
+    """The copies into shared memory (`copy_gmem_to_smem`) `jaxpr`'s programs issue and the operands their
+    inline Mosaic GPU loads take (`inline_mgpu`: a gather's, a bounded one's count of rows among them), at
+    any depth: a kernel's, a branch's, a loop's."""
     from jax.extend import core as jcore
 
-    return (sum(eqn.primitive.name == "copy_gmem_to_smem" for eqn in jaxpr.eqns)
-            + sum(map(_kernel_copies, jcore.subjaxprs(jaxpr))))
+    return (sum((eqn.primitive.name == "copy_gmem_to_smem")
+                + (len(eqn.invars) if eqn.primitive.name == "inline_mgpu" else 0) for eqn in jaxpr.eqns)
+            + sum(map(_kernel_loads, jcore.subjaxprs(jaxpr))))
 
 
 @COMPILES_ON_CPU
