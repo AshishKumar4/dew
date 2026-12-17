@@ -868,7 +868,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         groups = whole_programs(target, size, width, period, min(groups, most) if reverse else most,
                                 mosaic=mosaic) or groups
     count = groups * period
-    trips = pl.cdiv(size, count * height)
+    # A warpgroup's programs each walk their residue's rows in turn, the first ones a row more where they
+    # take them unevenly (`_Reduction.uneven`): one wave whatever the rows' count.
+    trips = pl.cdiv(size // period, groups) if direct else pl.cdiv(size, count * height)
+    uneven = direct and (size // period) % groups != 0
     m, joined = outputs.axis(x, 0), outputs.axis(x, 1)
     n = joined.sized(width)
     # A parted output a row's parts side by side, as a stream side lies, else sized so from a row's columns.
@@ -880,7 +883,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
                 *(outputs.output(jnp.float32, m) for _ in range(along)), side)
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
                        staged=len(rowed) if scratch else 0, scratched=len(scratch), paired=paired,
-                       spread=spread, along=along, parts=parts, formed=formed)
+                       spread=spread, along=along, parts=parts, formed=formed, uneven=uneven)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
@@ -957,6 +960,9 @@ class _Reduction:
     along: int = 0
     parts: int = 1
     formed: tuple[Callable, int] | None = None
+    uneven: bool = False
+    """Whether a warpgroup's programs walk their residue's rows unevenly: its last trip a row of the first
+    ones alone, the others' writing nothing and adding nothing to their partials (`run`)."""
 
     def span(self, start) -> _Span:
         """The tile of a row's columns from `start` (`_Span`)."""
@@ -1072,6 +1078,19 @@ class _Reduction:
 
         def step(i, accumulated):
             first = (i * self.groups + group) * self.height * self.period + residue
+            # On an uneven walk's last trip, a program past its residue's rows reads its first row again and
+            # writes and adds nothing of it, under a predicate the whole program shares.
+            walks = first < self.size if self.uneven else None
+            if walks is not None:
+                first = jnp.where(walks, first, residue)
+            weighed = 1.0 if walks is None else jnp.where(walks, 1.0, 0.0)
+
+            def written(write: Callable[[], None]) -> None:
+                if walks is None:
+                    write()
+                else:
+                    pl.when(walks)(write)
+
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
                                      held_from=held_from, weights=weights)
@@ -1088,20 +1107,23 @@ class _Reduction:
                 _, carry, start, at, mask = single if single is not None else tile(c)
                 values, other, *mapped = self.finish(carry, total)
                 sums = tuple(s + self.summed(each, mask) for s, each in zip(sums, *mapped, strict=True))
-                for out, value in zip(destinations, values, strict=True):
-                    # A parted output's tile a part, each at its part's own columns.
-                    for part, each in (enumerate(value) if isinstance(value, tuple) else ((0, value),)):
-                        if out is None:
-                            continue
-                        shift = part * self.width
-                        columns = (pl.ds(start + shift, self.columns) if self.direct
-                                   else (start + shift + jnp.arange(self.columns))[None, :])
-                        place = (at[0], columns) if part else at
-                        if self.direct:
-                            gpu.store(out.at[place], each.astype(out.dtype), optimized=False)
-                        else:
-                            triton.store(out.at[place], each.astype(out.dtype), mask=mask)
-                if saved is None:
+
+                def outputs() -> None:
+                    for out, value in zip(destinations, values, strict=True):
+                        # A parted output's tile a part, each at its part's own columns.
+                        for part, each in (enumerate(value) if isinstance(value, tuple) else ((0, value),)):
+                            if out is None:
+                                continue
+                            shift = part * self.width
+                            columns = (pl.ds(start + shift, self.columns) if self.direct
+                                       else (start + shift + jnp.arange(self.columns))[None, :])
+                            place = (at[0], columns) if part else at
+                            if self.direct:
+                                gpu.store(out.at[place], each.astype(out.dtype), optimized=False)
+                            else:
+                                triton.store(out.at[place], each.astype(out.dtype), mask=mask)
+                    if saved is not None:
+                        return
                     if self.direct and self.paired:
                         # A pair's two CTAs hold the row's statistic alike: its leader writes it.
                         @pl.when(rank == 0)
@@ -1111,22 +1133,28 @@ class _Reduction:
                         extra[row] = other[0]
                     else:
                         triton.store(extra.at[row], other, mask=row < self.size)
-                elif partial:
+
+                written(outputs)
+                if saved is not None and partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
-                        return held + (contribution[0] if self.direct else contribution), sums
+                        return held + (contribution[0] * weighed if self.direct else contribution), sums
                     span = self.span(start)
-                    update = contribution[0] if self.direct else contribution.sum(axis=0)
+                    update = contribution[0] * weighed if self.direct else contribution.sum(axis=0)
                     span.store(extra, index, span.load(extra, index) + update)
                 return held, sums
 
             started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in alongs))
             held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
-            for out, value in zip(alongs, sums, strict=True):
-                if self.direct:
-                    out[row] = value[0]
-                else:
-                    triton.store(out.at[row], value, mask=row < self.size)
+
+            def along() -> None:
+                for out, value in zip(alongs, sums, strict=True):
+                    if self.direct:
+                        out[row] = value[0]
+                    else:
+                        triton.store(out.at[row], value, mask=row < self.size)
+
+            written(along)
             return held
 
         if partial and steps > 1:
@@ -1139,32 +1167,9 @@ class _Reduction:
             # every trip, rather than a rank-two value that needs a layout change.
             initial = (gpu.layout_cast(jnp.zeros(self.columns, jnp.float32), scan.blocked(self.columns))
                        if self.direct else jnp.zeros((self.height, self.columns), jnp.float32))
-        if not self.direct:
-            values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
-            if initial is not None:
-                self.span(0).store(extra, index, values.sum(axis=0))
-            return
-
-        def written(values) -> None:
-            if initial is not None:
-                self.span(0).store(extra, index, values)
-
-        # Every program its residue's rows' whole trips, then the first `rest` of them a row more, under a
-        # predicate the whole program shares.
-        whole, rest = divmod(self.size // self.period, self.groups)
-        values = step(0, initial) if whole == 1 else lax.fori_loop(0, whole, step, initial)
-        if not rest:
-            written(values)
-            return
-
-        @pl.when(group < rest)
-        def last_row():
-            written(step(whole, values))
-
+        values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
         if initial is not None:
-            @pl.when(group >= rest)
-            def no_last_row():
-                written(values)
+            self.span(0).store(extra, index, values if self.direct else values.sum(axis=0))
 
 
 @dataclasses.dataclass(frozen=True)
