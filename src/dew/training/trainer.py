@@ -2016,28 +2016,35 @@ class Trainer(Generic[Loss, Effects]):
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
         if not ending and (evaluation_due or scored):
             run.wait_for_evaluation(interval)
-            # An evaluation whose programs no warm or earlier evaluation compiled at this rung compiles them
-            # on the live path, beside the step's buffers and the communicators' outside XLA's pool, where no
-            # warm beside training could (`_warmed`; row 17535: an 8 x B300 run's first one ran out of memory
-            # with no checkpoint behind it): the step saved whole first, where no durable save holds it.
-            rung = self._compiler.current()
-            live = run.compiled_at != rung and interval.resumable != current
-            if (saving or live) and checkpoints is not None:
+            ranked = plan.saved_suites(paused=paused) if scored else ()
+            names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
+            # An evaluation of suites whose programs no warm or earlier evaluation compiled at this rung
+            # compiles them on the live path, beside the step's buffers and the communicators' outside XLA's
+            # pool, where no warm beside training could (`_warmed`; row 17535: an 8 x B300 run's first one ran
+            # out of memory with no checkpoint behind it): the step saved whole and landed first.
+            rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
+            live = checkpoints is not None and not run.compiled_for(rung, suites)
+            if checkpoints is not None and (saving or live):
                 # Its save landed before the evaluation scoring it, which then loses no training if it fails.
                 self._saves(plan, run, interval, state, position, {}, evaluation_due=False,
                             full=paused or live)
                 checkpoints.wait()
-            read_taken(self, run)
-            with run.outside_window(), run.held(), region("evaluate"):
-                ranked = plan.saved_suites(paused=paused) if scored else ()
-                names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
-                scored, state = self._evaluator().midway(
-                    run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
-                    examples=self._consumed(interval))
-                if scored and names is None:
-                    # Every suite's programs compiled at this rung, which later evaluations read again.
-                    run.compiled_at = rung
-                evaluation_due = scored and evaluation_due
+            if live and (interval.resumable != current or checkpoints.lost(current)):
+                # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
+                # waits for one, the run training on unscored here.
+                _log.warning("step %d's evaluation would compile on the live path with no checkpoint of "
+                             "the step landed; it is not run, the next evaluation trying again", current)
+                evaluation_due = scored = False
+            if evaluation_due or scored:
+                read_taken(self, run)
+                with run.outside_window(), run.held(), region("evaluate"):
+                    scored, state = self._evaluator().midway(
+                        run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
+                        examples=self._consumed(interval))
+                    if scored:
+                        # Its suites' programs compiled at this rung, which later evaluations read again.
+                        run.compiling(rung, suites)
+                    evaluation_due = scored and evaluation_due
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the

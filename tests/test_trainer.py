@@ -117,17 +117,35 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     assert any(name.startswith("val/") for name in names), sorted(names)
 
 
-@pytest.mark.parametrize("tuned", [True, False], ids=["tuned", "warmed"])
-def test_a_run_whose_validation_compiles_on_the_live_path_saves_its_step_first(tmp_path, tuned):
-    """A run whose validation programs no warm compiled beside training (its kernels tuned) saves its step
-    whole and durably before its first evaluation compiles them on the live path, though no checkpoint is due
-    there: a failing compile then loses no training (row 17535: an 8 x B300 run's first evaluation ran out
-    of memory with only its unsaved steps behind it). A run its warm compiled them for saves at its cadence
+@pytest.mark.parametrize(("tuned", "skipped"), [(True, False), (True, True), (False, False)],
+                         ids=["tuned", "tuned skipped", "warmed"])
+def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, skipped,
+                                                                               monkeypatch):
+    """A run whose validation programs no warm compiled beside training (its kernels tuned) lands a whole
+    save of its step before its first evaluation compiles them on the live path, though no checkpoint is due
+    there, and none before a later evaluation of the suites it compiled at that rung: a failing compile then
+    loses no training (row 17535: an 8 x B300 run's first evaluation ran out of memory with only its unsaved
+    steps behind it). Where that save was skipped (for room, `Checkpoints.written`), the evaluation is not
+    run, and the next one lands its own first. A run its warm compiled them for saves at its cadence
     alone."""
+    from dew.training.evaluation import Evaluator
+
     trainer = make_trainer(tmp_path, advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
-    trainer.fit(dataset(val=val_batches(3)), steps=4, eval_every=3, checkpoint_every=4)
-    saved = sorted(int(step) for step in trainer.checkpoints._open().all_steps())
-    assert saved == ([3, 4] if tuned else [4]), saved
+    landed: dict[int, list[int]] = {}
+    midway, written = Evaluator.midway, Checkpoints.written
+
+    def evaluating(self, run, *arguments, **options):
+        landed[run.current] = sorted(int(step) for step in trainer.checkpoints._open().all_steps())
+        return midway(self, run, *arguments, **options)
+
+    def writing(self, step, write, **options):
+        return False if skipped and step == 2 else written(self, step, write, **options)
+
+    monkeypatch.setattr(Evaluator, "midway", evaluating)
+    monkeypatch.setattr(Checkpoints, "written", writing)
+    trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
+    expected = {4: [4]} if skipped else {2: [2], 4: [2]} if tuned else {2: [], 4: []}
+    assert landed == expected, landed
 
 
 class RowMeanRegression(Regression):
