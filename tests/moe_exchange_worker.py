@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from jax.experimental import multihost_utils
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew._accuracy import distance
@@ -73,6 +74,11 @@ def main() -> None:
                 rows = route_rows(model, parameters_, x_, ids_)
             partials = partials_rounded_bound(rows, np.asarray(weights_), np.asarray(ids_), 2,
                                               jnp.finfo(dtype).eps / 2)
+            # How far the experts' gradients move by the output's cotangent, the cosine of an output its
+            # rounded partials moved: the fp32 layer's pullback of the two outputs' cosines' difference.
+            with jax.default_device(jax.local_devices()[0]):
+                moved = moved_gradients(wide, parameters_, x_, weights_, ids_, out_,
+                                        np.asarray(multihost_utils.process_allgather(out, tiled=True)))
         for at, (ours, theirs) in enumerate(compared):
             whole = np.asarray(theirs).astype(np.float64)
             allowed = 3e-5 + 3e-5 * np.abs(whole)
@@ -82,8 +88,10 @@ def main() -> None:
                 # An expert's gradient, its matrix read in the rows' dtype, rounded to it where each read
                 # forms it: the exchange reads it once a round, the one-process dispatch once
                 # (`moe._exchange_shard`).
-                # Its RMS distance from the step in fp32 within check 1's factor of the dispatch's.
-                maxima += held_within(ours, whole, FACTOR, np.asarray(truths[at - 2]).astype(np.float64))
+                # Its RMS distance from the step in fp32 within check 1's factor of the dispatch's, beside
+                # what its output's cotangent moved it by (`moved_gradients`).
+                maxima += held_within(ours, whole, FACTOR, np.asarray(truths[at - 2]).astype(np.float64),
+                                      beside=jax.tree.leaves(moved)[at - 2])
                 continue
             if at == len(compared) - 2 and jnp.finfo(dtype).bits < 32:
                 # The routes' weights' gradient, each a route's row against its token's cotangent: the
@@ -108,11 +116,14 @@ def main() -> None:
     jax.distributed.shutdown()
 
 
-def held_within(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None) -> list[float]:
+def held_within(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None,
+                beside=None) -> list[float]:
     """Each local shard of `ours` within `allowed` of the whole reference, entry by entry; given `truth`,
     its RMS distance from the truth within `allowed` times the reference's (check 1 of one draw,
-    `dew._accuracy.distance`); each shard's largest error as its share of what it allows, the share an
-    exchange worker reports (`moe_support.assert_exchange_across_processes`, at most 1)."""
+    `dew._accuracy.distance`), and, given `beside`, how far a moved input of it moves it, twice its RMS (the
+    truth at the moved input as far from the truth, and slack for the rounding of each); each shard's
+    largest error as its share of what it allows, the share an exchange worker reports
+    (`moe_support.assert_exchange_across_processes`, at most 1)."""
     shares = []
     for shard in ours.addressable_shards:
         mine, theirs = np.asarray(shard.data).astype(np.float64), whole[shard.index]
@@ -120,6 +131,8 @@ def held_within(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray |
             error, bound = np.abs(mine - theirs), np.broadcast_to(allowed, whole.shape)[shard.index]
         else:
             error, bound = distance(mine, truth[shard.index]), allowed * distance(theirs, truth[shard.index])
+            if beside is not None:
+                bound = bound + 2 * distance(np.asarray(beside, np.float64)[shard.index], 0.0)
         assert np.all(error <= bound), (error, bound)
         shares.append(float(np.max(error / np.maximum(bound, np.finfo(np.float64).tiny), initial=0)))
     return shares
@@ -136,6 +149,15 @@ def route_cotangents(model, parameters, x, weights, ids, out) -> np.ndarray:
             return model.apply(parameters, rows, weights[:, k:k + 1], ids[:, k:k + 1])
         routes.append(np.asarray(jax.vjp(routed, x)[1](cotangent)[0], np.float64))
     return np.stack(routes)
+
+
+def moved_gradients(wide, parameters, x, weights, ids, out, ours: np.ndarray):
+    """How far the experts' gradients move where the output's cotangent, its cosine, is taken at the
+    exchange's output `ours` rather than the one-process dispatch's `out`: the fp32 layer's (`wide`) pullback
+    of the two cosines' difference to its parameters, each leaf as the parameters' are."""
+    _, pullback = jax.vjp(lambda p: wide.apply(p, x.astype(jnp.float32), weights, ids), parameters)
+    shift = (np.cos(np.asarray(ours, np.float64)) - np.cos(np.asarray(out, np.float64))).astype(np.float32)
+    return jax.tree.map(np.asarray, pullback(jnp.asarray(shift))[0])
 
 
 def route_rows(model, parameters, x, ids) -> np.ndarray:
