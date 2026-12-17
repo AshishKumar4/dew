@@ -155,7 +155,11 @@ class ResumeRead:
     def record(self) -> Mapping[str, object] | None:
         from dew.config import RunConfig
 
-        return None if self.selected.step is None else RunConfig._saved_record(self.checkpoints.directory)
+        step = self.selected.step
+        if step is None:
+            return None
+        return RunConfig._saved_record(self.checkpoints.directory,
+                                       functools.partial(self.checkpoints.memory_timing, step))
 
 
 _READING = untraced(contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None))

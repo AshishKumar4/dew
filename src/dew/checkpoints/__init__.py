@@ -361,6 +361,38 @@ def frozen_entries(step_directory: str) -> list[str]:
     return [f"{FROZEN_STORE}/{digest}" for digest in sorted(digests)]
 
 
+def stored_memory_timing(step_directory: str) -> str:
+    """The timing a step's looped memory ran at, as the names its tables are stored under say
+    (`dew.nn.pass_rules.ResidualReads.memory_timing`; row 17554): 'writer' where a leaf of a `loop_memory`
+    collection of the step's model trees (`model`, `default` or the step itself) or of a frozen collection it
+    records (`frozen_entries`) bears a name an earlier Dew gave a writer's tables (`legacy_named`), else
+    'reader'. Read from the trees' Orbax metadata files alone, before any process reads a device or opens
+    a checkpointer (`dew.training.prepare_process`): what a record written before the timing was recorded
+    reads its memory's timing by (`dew.inference.tasks.with_record_memory_timing`)."""
+    from dew.nn.pass_rules import legacy_named
+
+    step = epath.Path(step_directory)
+    trees = [step / name / "_METADATA" for name in ("model", "default")] + [step / "_METADATA"]
+    trees += [step.parent / entry / "_METADATA" for entry in frozen_entries(step_directory)]
+    for tree in trees:
+        if not tree.exists():
+            continue
+        held = record(json.loads(tree.read_text()), "tree metadata")
+        for leaf in record(held.get("tree_metadata", {}), "tree metadata leaves").values():
+            path = [text(record(key, "tree key").get("key"), "tree key name")
+                    for key in record(leaf, "tree leaf").get("key_metadata", [])]
+            if "loop_memory" in path[:-1] and legacy_named(path[-1]):
+                return "writer"
+    return "reader"
+
+
+def latest_step_directory(directory: str) -> str | None:
+    """The newest step directory Orbax names under `directory` (`ocp.step.standard_name_format`), read from
+    the directory alone; None where it holds none."""
+    found = sorted(ocp.step.standard_name_format().find_all(directory), key=lambda each: each.step)
+    return None if not found else str(found[-1].path)
+
+
 def _check_shared(directory: str) -> None:
     """Refuse a directory the processes of a pool do not all see.
 
@@ -1111,6 +1143,19 @@ class Checkpoints:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         write_atomically(path, json.dumps(dict(pending), sort_keys=True))
+
+    def memory_timing(self, step: int) -> str:
+        """The timing step `step`'s looped memory ran at (`stored_memory_timing`), read off its persistent
+        directory, or off the local replica a process holding it read where a process lost its own
+        (`_from_holder`)."""
+        local = step == self._local_latest()
+        recovery = self._recovering(step) if local else None
+
+        def read() -> str:
+            root = self.local_path if local else self.directory
+            return stored_memory_timing(str(epath.Path(root) / str(step)))
+
+        return read() if recovery is None else self._from_holder(recovery.holders, read)
 
     def artifact(self, step: int | str | None = None) -> JSON:
         """Return the selected step's inference declaration, from its custom metadata alone (`_custom`), as

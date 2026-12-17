@@ -856,7 +856,13 @@ def saved_artifact(checkpoints: Checkpoints, step: int, trust: Sequence[str] = (
 
     record = checkpoints.artifact(step)
     import_trusted(scanned_artifact(record), trust)
-    return None if record is None else earlier_shapes(named_fields(record, 'checkpoint artifact'))
+    if record is None:
+        return None
+    # A declaration written before its memory's timing was recorded, read at the one its step's tables were
+    # stored under (row 17554), as a resume reads its run's record (`RunConfig._saved_record`).
+    timed = (with_record_memory_timing(record, checkpoints.memory_timing(step))
+             if record_needs_memory_timing(record) else record)
+    return earlier_shapes(named_fields(timed, 'checkpoint artifact'))
 
 
 def declared_tokenizer(artifact: JSON,

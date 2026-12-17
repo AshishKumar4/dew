@@ -2,6 +2,7 @@
 
 import dataclasses
 import functools
+import json
 import math
 import re
 import zlib
@@ -587,6 +588,43 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
                                  jax.tree.leaves(trees(restored)), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
+
+
+@pytest.mark.parametrize("written", ["as a run writes it", "before the rename", "frozen before the rename"])
+def test_a_steps_stored_tables_say_the_timing_its_untimed_record_reads(tmp_path, written):
+    """A step's stored model trees and frozen collections say the timing its loop memory ran at, which a
+    record written before that timing was recorded states none of: 'writer' where a `loop_memory` table
+    bears a name an earlier Dew gave a writer's (`legacy_named`), in the step's trees or a frozen collection
+    it records (a LoRA run's base), else 'reader' (`checkpoints.stored_memory_timing`, read off the files
+    alone; `Checkpoints.memory_timing`); and a saved run's record stating none reads at it, as `RunConfig.load`
+    and a resume (`ResumeRead.record`, `RunConfig._saved_record`) read it (row 17554: such a record read as a
+    reader, and its writer's tables were read where a reader reads them)."""
+    from dew.batch import FROZEN
+    from dew.checkpoints import Checkpoints, latest_step_directory, stored_memory_timing
+    from dew.config import RunConfig
+    from dew.inference.tasks import record_needs_memory_timing
+
+    rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
+    looped = decoder(Loop(3, step_norm=False, rule=rule))
+    params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
+    tree = {"params": params} if written == "as a run writes it" else (
+        _earlier({"params": params}) if written == "before the rename"
+        else {"params": {"embed": params["embed"]}, FROZEN: _earlier(params)})
+    directory = tmp_path / "run"
+    with Checkpoints(str(directory)) as checkpoints:
+        checkpoints.save(1, tree)
+        checkpoints.wait()
+        timing = checkpoints.memory_timing(1)
+    step = latest_step_directory(str(directory))
+    expected = "reader" if written == "as a run writes it" else "writer"
+    assert step is not None and timing == stored_memory_timing(step) == expected, (timing, step)
+    # A saved run's record of the rule as a record before the timing held it, read at the step's.
+    untimed = {name: value for name, value in to_record(rule, ResidualReads).items() if name != "memory_timing"}
+    saved = {"rule": {"class": "dew.nn.pass_rules:ResidualReads", "fields": untimed}}
+    assert record_needs_memory_timing(saved)
+    (directory / "run.json").write_text(json.dumps(saved))
+    read = RunConfig._saved_record(str(directory), functools.partial(stored_memory_timing, step))
+    assert read is not None and read["rule"]["fields"]["memory_timing"] == expected, read
 
 
 def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):

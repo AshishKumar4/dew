@@ -45,7 +45,7 @@ from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
 from dew._records import JSON
-from dew.checkpoints import RUN_FILE, Checkpoints, location
+from dew.checkpoints import RUN_FILE, Checkpoints, latest_step_directory, location, stored_memory_timing
 from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
 from dew.config.trainer import (
@@ -369,6 +369,17 @@ def _chain_label(chain: Dataset | None) -> str:
 
 EARLIER_MARKS = ("layout_unsettable", "additive_unsettable", "kernels_split")
 """The marks a Dew before 1.0 wrote beside a run's class record, which a record it saved still holds."""
+
+
+def _memory_timed(saved: dict[str, JSON], timing: Callable[[], str] | None) -> dict[str, JSON]:
+    """`saved`, a saved run's record, each residual read of memory lanes in it stating no timing (a record
+    written before row 17554 recorded it) stating the one `timing` reads off its checkpoint, where it gives
+    one (`dew.inference.tasks.with_record_memory_timing`); else as it is."""
+    from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+    if timing is None or not record_needs_memory_timing(saved):
+        return saved
+    return _records.record(with_record_memory_timing(saved, timing()), "saved run")
 
 
 def run_record(saved: Mapping[str, object]) -> Mapping[str, object]:
@@ -1005,11 +1016,15 @@ class RunConfig:
         return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
-    def _saved_record(directory: str) -> Mapping[str, object] | None:
-        """The record of the saved run in its checkpoints' `directory` (`run_record`); None where none was
-        saved."""
+    def _saved_record(directory: str, timing: Callable[[], str] | None = None) -> Mapping[str, object] | None:
+        """The record of the saved run in its checkpoints' `directory` (`run_record`), its memory's residual
+        reads stating no timing, as a record written before the timing was recorded holds them, read at the
+        one `timing` gives (its step's stored tables, `Checkpoints.memory_timing`; row 17554); None where none
+        was saved."""
         saved = epath.Path(directory) / RUN_FILE
-        return run_record(json.loads(saved.read_text())) if saved.exists() else None
+        if not saved.exists():
+            return None
+        return run_record(_memory_timed(_records.record(json.loads(saved.read_text()), "saved run"), timing))
 
     @classmethod
     def cli(cls, args: Sequence[str] | None = None, *, default: Self | None = None) -> Self:
@@ -1066,7 +1081,11 @@ class RunConfig:
         `trust` names the packages outside Dew the record may import."""
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
-        record = json.loads((path if named_file else path / RUN_FILE).read_text())
+        # A directory's steps say the timing its memory ran at where its record states none (row 17554).
+        stepped = None if named_file else latest_step_directory(str(directory))
+        held = _records.record(json.loads((path if named_file else path / RUN_FILE).read_text()), "saved run")
+        record = _memory_timed(held, None if stepped is None else functools.partial(stored_memory_timing,
+                                                                                    stepped))
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(record, trust)
         return run_class._from_saved(fields)
