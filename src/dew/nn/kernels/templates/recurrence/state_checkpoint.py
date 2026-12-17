@@ -47,4 +47,5 @@ def memory_stored(call: Call, ref, state, row, column, bv: int, lands: dict, pen
             for i, sliced in enumerate(pieces):
                 family.stage_output(sliced[p], smem.at[pl.ds(i * block, block)], ordered=True)
 
-        family.stored([StagedWriter(write, ordered=True)], [view], smem=lands[name], wait=False, pending=pending)
+        family.stored([StagedWriter(write, ordered=True)], [view], smem=lands[name], wait=False,
+                      pending=pending)
