@@ -459,8 +459,13 @@ def test_a_tiled_distillation_teaches_nothing_where_its_teacher_reads_no_finite_
     # its walker), over the same prompt and teacher.
     pooled, _ = fixture_objective(arrays, student_type=functools.partial(LMObjective, z_loss=1e-2),
                                   feature_loss="cosine")
-    forward = jax.make_jaxpr(lambda params: pooled.scalar_loss(params, batch, step_at())[0])(params)
-    assert sum(head_product(equation) for equation in equations(forward)) == 2
+    assert pooled.tile_head(TILE) is not None
+
+    def forward(params):
+        total, aux = pooled.scalar_loss(params, batch, step_at())
+        return total, aux.metrics["distill/teacher_loss"]
+
+    assert sum(head_product(equation) for equation in equations(jax.make_jaxpr(forward)(params))) == 2
 
 
 def collected_dtypes(jaxpr, collective: str, size: int) -> set:
