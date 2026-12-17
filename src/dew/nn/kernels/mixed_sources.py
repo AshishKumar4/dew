@@ -22,8 +22,8 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax import custom_derivatives
 
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import rows
 
@@ -108,7 +108,7 @@ def mixed_sources(values, at, queries, *, kind: str, starts=None, bias=None, kno
                          None if known is None else _wide(known),
                          None if valid is None else _wide(jnp.asarray(valid)))
     walked = interpret is not None or generation.backend() == "gpu"
-    out = _walked(read, *operands) if walked else _reference(read, *operands)
+    out = _bound(read)(*operands) if walked else _reference(read, *operands)
     shaped = tuple(each.reshape(*lead, width) for each in out)
     return shaped if stream else shaped[0]
 
@@ -246,7 +246,7 @@ def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tabl
         query = _query(weights_row, table_tiles[0])
         return (), terms(values, rest_tiles, scalars[1:], weights_row, query, table_tiles[1:]), ()
 
-    walk = rows.Walk(rowed=(*parts, *(1 for _ in rest)), scalars=(read.r, *(h.shape[1] for h in held)),
+    walk = rows.ColumnWalk(rowed=(*parts, *(1 for _ in rest)), scalars=(read.r, *(h.shape[1] for h in held)),
                      tables=(read.r, *(t.shape[0] for t in tables)), outputs=(), sums=count, accumulated=())
     _, sums, _ = rows.column_walk((*sources, *rest), (weights, *held), (queries, *tables), body, walk,
                                   width=read.width, name=f"mixed_{read.kind}_sums", interpret=read.interpret)
@@ -294,39 +294,61 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
 
     parts = (read.n,) if read.stacked else (1,) * read.n
     outputs = ((1, jnp.float32),) * (2 if read.stream else 1)
-    walk = rows.Walk(rowed=parts, scalars=(read.r, row.shape[1], *(() if starts is None else (read.n,))),
+    walk = rows.ColumnWalk(rowed=parts, scalars=(read.r, row.shape[1], *(() if starts is None else (read.n,))),
                      tables=tuple(t.shape[0] for t in tables), outputs=outputs, sums=0, accumulated=())
     mixed, _, _ = rows.column_walk(sources, held, tables, body, walk, width=read.width,
                                    name=f"mixed_{read.kind}", interpret=read.interpret)
     return mixed
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
-def _walked(read: _Read, sources, weights, queries, starts, bias, known, valid):
-    return _walked_forward(read, sources, weights, queries, starts, bias, known, valid)
+def _bound(read: _Read):
+    """The read on a GPU: its column walks (`_walked_forward`) bound to its meaning (`_reference`, XLA's
+    arithmetic of it), so its first-order reverse is the walks' (`_reverse`) and every order past it, and any
+    cotangent of its row weights or valid sources (which its walks form none of), the meaning's."""
+    meaning = functools.partial(_reference, read)
+
+    def value(*operands):
+        return _walked_forward(read, *operands)
+
+    def forward(*operands):
+        return _walked_forward(read, *operands), operands
+
+    def pulled(saved, operands, cotangent, live):
+        del operands
+        leaves = jax.tree.leaves(saved)
+        held = _leaf_places(saved)
+        if any(index in live for index in (*held[1], *held[6])):
+            _, pull = jax.vjp(meaning, *saved)
+            found = jax.tree.leaves(pull(cotangent))
+        else:
+            found = jax.tree.leaves(_reverse(read, saved, cotangent))
+        assert len(found) == len(leaves)  # a cotangent a leaf, in the operands' order
+        return tuple(found[index] for index in live)
+
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
+                Realization(value, launch=True, forward=forward, pulled=pulled))
 
 
-def _walked_fwd(read: _Read, *primals):
-    """The forward, its row weights' and valid sources' tangents refused (its reverse forms none, where a
-    hard zero would break a bound read's meaning); its residuals its operands, the reverse summing again."""
-    _, weights, *_, valid = primals
-    for name, primal in (("row weights", weights), ("valid sources", valid)):
-        if primal is not None and primal.perturbed:
-            raise ValueError(f"a mixed read's {name} take no tangent: its reverse forms none "
-                             f"({read.kind}, {read.n} sources)")
-    given = jax.tree.map(lambda primal: primal.value, primals,
-                         is_leaf=lambda leaf: isinstance(leaf, custom_derivatives.CustomVJPPrimal))
-    return _walked_forward(read, *given), given
+def _leaf_places(operands) -> list[tuple[int, ...]]:
+    """Each operand's places among the operands' leaves (none for an absent one)."""
+    places, at = [], 0
+    for operand in operands:
+        count = len(jax.tree.leaves(operand))
+        places.append(tuple(range(at, at + count)))
+        at += count
+    return places
 
 
 def _zeroed(cotangent, shape) -> jax.Array:
-    if isinstance(cotangent, custom_derivatives.SymbolicZero):
+    if cotangent is None:
         return jnp.zeros(shape, jnp.float32)
-    return cotangent.astype(jnp.float32)
+    return jnp.asarray(cotangent, jnp.float32)
 
 
-def _walked_bwd(read: _Read, residuals, cotangents):
-    sources, weights, queries, starts, bias, known, valid = residuals
+def _reverse(read: _Read, operands, cotangents) -> tuple:
+    """Each operand's cotangent (none for an absent one, zeros for the row weights and valid sources' leaves
+    no caller reaches: `_bound` takes the meaning's where it does), from the mixed (and stream) cotangents."""
+    sources, weights, queries, starts, bias, known, valid = operands
     n, shape = read.n, (sources[0].shape[0], read.width)
     mixed_bar = _zeroed(cotangents[0], shape)
     stream_bar = _zeroed(cotangents[1], shape) if read.stream else None
@@ -378,7 +400,8 @@ def _walked_bwd(read: _Read, residuals, cotangents):
     starts_bar = None if omega_bar is None else jnp.sum(omega_bar, axis=0).reshape(1, n)
     source_bars, queries_bar, bias_bar = _reverse_walk(read, sources, weights, queries, starts, bias, rests,
                                                        coefficient, dot_bar, rooted)
-    return source_bars, None, queries_bar, starts_bar, bias_bar, known_bar, None
+    return (source_bars, jnp.zeros_like(weights), queries_bar, starts_bar, bias_bar, known_bar,
+            None if valid is None else jnp.zeros_like(valid))
 
 
 def _rectified_sums(read: _Read, sources, scores, inverse, bias, mixed_bar, weights, queries) -> jax.Array:
@@ -450,7 +473,7 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
     parts = (n,) if read.stacked else (1,) * n
     dtypes = ((n, sources[0].dtype),) if read.stacked else tuple((1, source.dtype) for source in sources)
     accumulated = (read.r, *((read.r * n,) if anchored else (n,) if rectified else ()))
-    walk = rows.Walk(rowed=(*parts, *(1 for _ in rests)),
+    walk = rows.ColumnWalk(rowed=(*parts, *(1 for _ in rests)),
                      scalars=(read.r, row.shape[1], *(() if starts is None else (n,))),
                      tables=tuple(t.shape[0] for t in tables), outputs=dtypes, sums=0,
                      accumulated=accumulated)
@@ -462,4 +485,3 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
     return source_bars, queries_bar, bias_bar
 
 
-_walked.defvjp(_walked_fwd, _walked_bwd, symbolic_zeros=True)

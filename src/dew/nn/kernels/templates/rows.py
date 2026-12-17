@@ -1146,7 +1146,7 @@ class _Reduction:
 
 
 @dataclasses.dataclass(frozen=True)
-class Walk:
+class ColumnWalk:
     """What a column walk's body reads and gives (`column_walk`): its `rowed` operands' parts, a row's tiles
     each (`[R, parts * width]`, its parts side by side); its `scalars`' values, a row's own (`[R_a, k]`,
     each of its rows serving `R // R_a` rows in turn); its `tables`' rows, each a column tile the program
@@ -1238,7 +1238,7 @@ class _Columns:
             triton.store(ref.at[program, t, self.cols], value, mask=self.cols < self.width)
 
 
-def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, walk: Walk, *, width: int,
+def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, walk: ColumnWalk, *, width: int,
                 name: str, interpret, mosaic: bool = True):
     """A row pass whose programs each own one column tile of a row's `width` and walk their share of the
     rows (every `G`-th row from their own), so a table's column tile (a row of `tables`) is read once a
@@ -1326,11 +1326,11 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     operands = (*rowed, *scalars, *tables)
     grid = (programs, tiles)
     if direct:
-        results = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
-                             vectors=walk.live, interpret=interpret)
+        launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
+                              vectors=walk.live, interpret=interpret)
     else:
-        results = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
-                          interpret=interpret)
+        launched = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
+                           interpret=interpret)
     made = len(walk.outputs)
-    return (tuple(results[:made]), results[made] if walk.sums else None,
-            tuple(results[made + bool(walk.sums):]))
+    return (tuple(launched[:made]), launched[made] if walk.sums else None,
+            tuple(launched[made + bool(walk.sums):]))

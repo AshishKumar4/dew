@@ -9,8 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
-from jax.experimental import enable_x64
 from kernel_compile import lowered_for
+from reference_error import assert_rows_near
 
 from dew.nn.kernels import generation, mixed_sources
 from dew.nn.kernels.lowered import kernel_calls
@@ -53,14 +53,41 @@ def _read(kind, sources, at, operands, *, stream: bool, normalize: bool, interpr
     return read
 
 
-def _pulled(kind, sources, at, operands, *, stream, normalize, interpret):
-    """The read's outputs and every differentiable operand's cotangent at fixed output cotangents."""
-    read = _read(kind, sources, at, operands, stream=stream, normalize=normalize, interpret=interpret)
+def _pulled(kind, sources, at, operands, *, stream, normalize, interpret, weighed: bool = False):
+    """The read's outputs and every differentiable operand's cotangent at fixed output cotangents (its row
+    weights' too where `weighed`)."""
+    def read(at, *args):
+        return _read(kind, args[0], at, operands, stream=stream, normalize=normalize,
+                     interpret=interpret)(*args)
+
     args = (sources, operands["queries"], operands.get("starts"), operands.get("bias"), operands["known"])
-    out, pullback = jax.vjp(read, *args)
+    if weighed:
+        out, pullback = jax.vjp(read, at, *args)
+    else:
+        out, pullback = jax.vjp(lambda *args: read(at, *args), *args)
     rng = np.random.default_rng(7)
-    bars = tuple(jnp.asarray(rng.normal(size=o.shape), o.dtype) for o in out)
+    bars = tuple(jnp.asarray(rng.normal(size=np.shape(o)), jnp.result_type(o)) for o in out)
     return out, pullback(bars)
+
+
+def _held_to_truth(kind, *, stream=False, normalize=False, valid=False, stacked=False, weighed=False):
+    """The read interpreted on Mosaic GPU's warpgroups, its outputs and cotangents held to its float64
+    truth (XLA's arithmetic on float64 operands) within a float32 sum's rounding, a row at a time."""
+    sources, at, operands = _operands(kind, stacked=stacked, valid=valid)
+    settings = {"stream": stream, "normalize": normalize, "weighed": weighed}
+    with generation.assumed("sm90", interpreted=True):
+        got = _pulled(kind, jax.tree.map(jnp.asarray, sources), jnp.asarray(at),
+                      jax.tree.map(lambda x: None if x is None else jnp.asarray(x), operands),
+                      interpret=True, **settings)
+    with jax.enable_x64(new_val=True):
+        wide = functools.partial(np.asarray, dtype=np.float64)
+        truth = _pulled(kind, jax.tree.map(wide, sources), wide(at),
+                        jax.tree.map(lambda x: None if x is None else wide(x), operands), interpret=None,
+                        **settings)
+    for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
+        g, t = np.asarray(g, np.float64), np.asarray(t)
+        rows_of = (lambda x: x.reshape(-1, x.shape[-1])) if t.ndim > 1 else (lambda x: x.reshape(-1, 1))
+        assert_rows_near(rows_of(g), rows_of(t), kind, scaled=2e-5)
 
 
 @pytest.mark.parametrize(("kind", "stream", "normalize", "valid", "stacked"), [
@@ -73,30 +100,14 @@ def test_a_mixed_reads_forward_and_reverse_hold_to_its_float64_truth(kind, strea
     on Mosaic GPU's warpgroups: its mixture (and the stream its starts weigh), each source's cotangent and the
     queries', starts', bias's and identity table's within a float32 sum's rounding of the read's float64
     truth (XLA's arithmetic on float64 operands)."""
-    sources, at, operands = _operands(kind, stacked=stacked, valid=valid)
-    with generation.assumed("sm90", interpreted=True):
-        got = _pulled(kind, jax.tree.map(jnp.asarray, sources), jnp.asarray(at),
-                      jax.tree.map(lambda x: None if x is None else jnp.asarray(x), operands),
-                      stream=stream, normalize=normalize, interpret=True)
-    with enable_x64():
-        wide = functools.partial(np.asarray, dtype=np.float64)
-        truth = _pulled(kind, jax.tree.map(wide, sources), wide(at),
-                        jax.tree.map(lambda x: None if x is None else wide(x), operands),
-                        stream=stream, normalize=normalize, interpret=None)
-    for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
-        t = np.asarray(t)
-        scale = max(1.0, float(np.max(np.abs(t))))
-        np.testing.assert_allclose(np.asarray(g, np.float64), t, rtol=0, atol=2e-5 * scale)
+    _held_to_truth(kind, stream=stream, normalize=normalize, valid=valid, stacked=stacked)
 
 
-def test_a_mixed_reads_row_weights_take_no_tangent():
-    """A read's row weights' tangent is refused where its reverse forms none, not dropped as a zero."""
-    sources, at, operands = _operands("anchored")
-    with generation.assumed("sm90", interpreted=True), pytest.raises(ValueError, match="row weights"):
-        jax.jvp(lambda weights: mixed_sources.mixed_sources(
-            tuple(map(jnp.asarray, sources)), weights, kind="anchored", norm_eps=1e-6, scaled=True,
-            interpret=True, **jax.tree.map(lambda x: None if x is None else jnp.asarray(x), operands)),
-            (jnp.asarray(at),), (jnp.ones_like(at),))
+def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_meaning():
+    """A read differentiated in its row weights (which its walks form no cotangent of) takes every
+    cotangent from its meaning's reverse, the row weights' among them, within a float32 sum's rounding of
+    the read's float64 truth: bound to it, not refused, nor zero."""
+    _held_to_truth("anchored", stream=True, weighed=True)
 
 
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
