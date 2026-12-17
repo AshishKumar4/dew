@@ -1379,12 +1379,11 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one
     deep, its landing). Natively as interpreted: ptxas's fold of the weights' gradient's sign flip into a
     zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
-    blocks = _query_key_blocks(call)
     splits = query_key_splits(call)
     if not splits:
         # Where none fits, the launch plans itself as it lowers.
-        return call.value_block, blocks[0], query_key_launch(call, call.value_block, blocks[0])._replace(
-            laid=None)
+        vb = _query_key_blocks(call, call.value_block)[0]
+        return call.value_block, vb, query_key_launch(call, call.value_block, vb)._replace(laid=None)
     # A family of resident warps (mma.sync, no producer) takes the widest split that fits, its warps hiding
     # latency whatever the split (ranked, a Nemotron-H SSD's derived chunk moved on an A100); another ranks.
     candidates = [max(splits)] if call.family.warpgroups(1) == 1 else list(splits)
@@ -1399,8 +1398,8 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
 def query_key_splits(call: Call) -> dict[int, int]:
     """`_query_key_chosen`'s candidates: each value split of whole value tiles whose streams fit, with the
     widest value block that holds them (`_query_key_blocks`, `_query_key_fits`)."""
-    blocks = _query_key_blocks(call)
-    fitting = {vq: next((vb for vb in blocks if _query_key_fits(call, vq, vb, holds=False)), None)
+    fitting = {vq: next((vb for vb in _query_key_blocks(call, vq)
+                         if _query_key_fits(call, vq, vb, holds=False)), None)
                for vq in whole_blocks(call.value_width, call.value_block)}
     return {vq: vb for vq, vb in fitting.items() if vb is not None}
 
@@ -1490,15 +1489,16 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     return held if found is not None and found.programs >= (without.programs if without else 0) else unheld
 
 
-def _query_key_blocks(call: Call) -> list[int]:
-    """The value blocks `_query_key`'s products may step over, widest first: the value tile
-    (`Call.value_block`), then where products read registers each half of it down to the narrowest columns
-    a family stages (`value_unit`), their operands' fragments and the memories' parts' a block's (a limbed
-    call's two, `Call.limbed`), which a 64-wide value tile holds past 255 registers on a consumer
-    Blackwell where a 32-wide block's fit. Products reading shared memory hold no fragments a block narrows.
-    Capped by `Call.keys` where a compile spilled at wider blocks
-    (`template.Mosaic._narrowed`)."""
-    blocks = [call.value_block]
+def _query_key_blocks(call: Call, vq: int) -> list[int]:
+    """The value blocks `_query_key`'s products may step over at value split `vq`, widest first: where they
+    read shared memory, each whole number of value tiles (`Call.value_block`) dividing the split, a product as
+    wide as its registers hold (a Nemotron-H 4B SSD's 80-wide heads at its states' 16-wide tile issued 16-wide
+    warpgroup products, 0.96 of its training step's 2.08 ms on an H100); where they read registers, the
+    value tile, then each half of it down to the narrowest columns a family stages (`value_unit`), their
+    operands' fragments and the memories' parts' a block's (a limbed call's two, `Call.limbed`), which a
+    64-wide value tile holds past 255 registers on a consumer Blackwell where a 32-wide block's fit. Capped
+    by `Call.keys` where a compile spilled at wider blocks (`template.Mosaic._narrowed`)."""
+    blocks = [call.value_block] if call.family.operands_in_registers else whole_blocks(vq, call.value_block)
     while call.family.operands_in_registers and blocks[-1] // 2 >= value_unit(call.family):
         blocks.append(blocks[-1] // 2)
     cap = call.keys.of("recurrence_query_key")
@@ -1801,7 +1801,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                                                                                      "chunks", "heads"),
         steps=steps, model=(_query_key_model(call) * walked / splits
                             + (2 * chunk * chunk * value_width if ds is None else 0)),
-        block=vb if family.operands_in_registers else None, laid=launched.laid, **launched.arguments)(
+        block=narrowable(call, vb, family.operands_in_registers), laid=launched.laid, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), *prefix, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
     weights, decayed = rest[:call.delta], rest[call.delta:]
