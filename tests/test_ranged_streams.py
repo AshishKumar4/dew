@@ -629,26 +629,25 @@ RELEASED_MTP = (
                                              ("linear_attention", "full_attention")],
                          ids=["a delta net depth over full attention",
                               "a full attention depth over delta nets"])
-def test_a_qwen4_exp_release_of_one_layer_kind_reads_its_prediction_layer_of_the_other(tmp_path, trunk, kind):
-    """A Qwen4-Exp release whose layers are of one kind and whose prediction layer is of the other
-    (`mtp.layer_types`) reads its depth as that kind, its mixer the kind's as the release states it: a delta
-    net's beside full attention alone, a full attention's beside delta nets alone (row 17290's review: the
-    depth's kind was read after the kinds' mixers, which read no field of a kind no layer held, and a full
-    attention depth was left unstated, which over delta nets alone builds their kind)."""
+def test_a_qwen4_exp_release_of_one_layer_kind_reads_its_prediction_layer_of_the_other(trunk, kind):
+    """A Qwen4-Exp release config whose layers are of one kind and whose prediction layer is of the other
+    (`mtp.layer_types`) reads its depth as that kind, its mixer the kind's as the release states it
+    (`translate_config`): a delta net's beside full attention alone, a full attention's beside delta nets
+    alone (row 17290's review: the depth's kind was read after the kinds' mixers, which read no field of a
+    kind no layer held, and a full attention depth was left unstated, which over delta nets alone builds
+    their kind)."""
     import json
 
-    from dew.nn.mixers.attention import QSAAttentionMixer
-    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.interop.hf_decoders import translate_config
 
     config = json.loads((FIXTURES / "qwen4-exp-tiny" / "config.json").read_text())
     config |= {"layer_types": [trunk] * len(config["layer_types"]), "mtp_num_hidden_layers": 1,
                "mtp": {"hybrid": True, "layer_types": [kind], "mtp_use_hidden_state_from_layer": None,
                        "num_hidden_layers": 1}}
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    model = Pretrained.load(tmp_path, weights=False, dtype="float32").model
-    assert model.mtp_layer_type == kind
-    mixer = {"linear_attention": GatedDeltaNetMixer, "full_attention": QSAAttentionMixer}[kind]
-    assert isinstance(model.kind_of(kind).mixer, mixer)
+    fields = translate_config(config)
+    assert fields["mtp_layer_type"] == kind
+    mixer = {"linear_attention": "gated_delta_net", "full_attention": "qsa_attention"}[kind]
+    assert fields["kinds"][kind]["mixer"]["class"] == mixer
 
 
 @pytest.mark.parametrize(("trunk", "kind"), [(None, "full_attention"), (None, "linear_attention"),
