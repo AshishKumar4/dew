@@ -29,7 +29,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import tokamax
 
 from dew import _cache
 from dew._rime.op_work import eight

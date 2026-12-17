@@ -41,7 +41,7 @@ import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -84,10 +84,6 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.sharding import computed_from
-
-if TYPE_CHECKING:
-    import tokamax
-
 
 FUSION_ROW = 'ledger 1295'
 """The fusion analysis's limits."""
