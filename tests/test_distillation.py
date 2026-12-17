@@ -488,17 +488,22 @@ def collected_dtypes(jaxpr, collective: str, size: int) -> set:
     return {aval.dtype for aval in held if aval.ndim == 2 and aval.size == size}
 
 
-def mesh_distillation(tied: bool):
-    """A bf16 distillation over fp32 parameters, its student's head tiled (tied to its embeddings where
-    `tied`), and a batch of four rows: what the mesh witnesses below score."""
+def tiled_distillation(tied: bool, dtype=jnp.bfloat16) -> DistillationObjective:
+    """A distillation whose models compute in `dtype`, its student's head tiled (tied to its embeddings
+    where `tied`): what the mesh witnesses below score, and in float64 their truth."""
     def model(width):
         return CausalTransformer(vocab_size=64, emb_features=width, num_layers=2, num_heads=2,
-                                 mlp_features=2 * width, max_seq_len=16, tie_embeddings=tied,
-                                 dtype=jnp.bfloat16)
+                                 mlp_features=2 * width, max_seq_len=16, tie_embeddings=tied, dtype=dtype)
 
     objective = DistillationObjective(LMObjective(model(32), 8, ema_decay=None),
                                       LMObjective(model(48), 8, ema_decay=None))
     assert objective.tile_head((4, 64)) is not None
+    return objective
+
+
+def mesh_distillation(tied: bool):
+    """A bf16 tiled distillation (`tiled_distillation`) over fp32 parameters and a batch of four rows."""
+    objective = tiled_distillation(tied)
     params = nn.unbox(objective.init(jax.random.key(0)))
     tokens = jax.random.randint(jax.random.key(1), (4, 9), 1, 64, jnp.int32)
     return objective, params, {TEXT_KEY: tokens}
@@ -537,25 +542,28 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
     own, split over two devices: at the default precision, a bf16 product's own, its head gathers the
     table's shards as its products read them, in bf16, and its gradient's transpose of that gather sums the
     ranks' cotangents at the fp32 parameter's width, none rounded to bf16 before they meet; at the highest,
-    whose product reads fp32, it gathers fp32 (row 17397: the
-    distillation gathered the fp32 parameter whole; its review: the narrow read gathered, each rank's
-    cotangent rounded first; row 17558: an untied fp32 table read no narrow copy, and gathered fp32). The
-    narrow gather moves the bits the product reads (`narrowly`), so it computes what the wide one did."""
+    whose product reads fp32, it gathers fp32. The narrow gather moves the bits the product reads
+    (`narrowly`), so its gradient is the unsplit step's either way, on par from float64 (check 1,
+    `layouts_agree`) (row 17397: the distillation gathered the fp32 parameter whole; its review: the narrow
+    read gathered, each rank's cotangent rounded first; row 17558: an untied fp32 table read no narrow copy,
+    and gathered fp32)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from placement_parity import layouts_agree, x64
 
     objective, params, batch = mesh_distillation(tied=tied)
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
 
-    def placed(leaf):
-        spec = [None] * leaf.ndim
-        if 64 in leaf.shape:
-            spec[leaf.shape.index(64)] = "fsdp"
-        return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
+    def placed(params, batch):
+        def leaf_placed(leaf):
+            spec = [None] * leaf.ndim
+            if 64 in leaf.shape:
+                spec[leaf.shape.index(64)] = "fsdp"
+            return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
+        return jax.tree.map(leaf_placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp")))
 
     gradient = functools.partial(student_gradient, objective)
     with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
-        arguments = jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp")))
-        traced = jax.make_jaxpr(gradient)(*arguments)
+        traced = jax.make_jaxpr(gradient)(*placed(params, batch))
     # The student's 64 x 32 table, half of it on each device, and the frozen teacher's 64 x 48, gathered as
     # its own product reads it too and taking no gradient.
     gathered, scattered = (collected_dtypes(traced.jaxpr, name, 64 * 32 // 2)
@@ -565,6 +573,25 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
     assert scattered == {jnp.dtype(jnp.float32)}, scattered
     teacher = collected_dtypes(traced.jaxpr, "all_gather", 64 * 48 // 2)
     assert teacher == {narrow}, teacher
+
+    # The split step against the unsplit one, the truth the unsplit step of the models computing in float64.
+    @functools.cache
+    def stepping(wide: bool):
+        return jax.jit(functools.partial(student_gradient, tiled_distillation(tied, jnp.float64) if wide
+                                         else objective))
+
+    def run(split: bool, params, batch):
+        step = stepping(wide=x64())
+        with jax.default_matmul_precision(precision):
+            if not split:
+                return step(params, batch)
+            with jax.set_mesh(mesh):
+                return step(*placed(params, batch))
+
+    drawn = drawn_parameters(params)
+    layouts_agree(run, lambda seed: (*drawn(seed), batch),
+                  f"a tiled distillation's gradient split over two devices, {'tied' if tied else 'untied'}, "
+                  f"{precision} precision", True, False)
 
 
 def test_a_distillation_over_held_trees_draws_both_models_axes():
