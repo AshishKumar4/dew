@@ -15,7 +15,7 @@ from process_support import fresh
 from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import formats, fused_gemm, gemm, generation
+from dew.nn.kernels import formats, fused_gemm, gemm, gemm_route, generation
 from dew.nn.kernels.templates.gemm import Gather
 from dew.nn.numerics import ACCURATE
 
@@ -114,16 +114,16 @@ def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
 
 @COMPILES_ON_CPU
 def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
-    """`fused_gemm.launch_seconds` and `gemm.side_by_side` ask of a dense product's launch by its operands'
-    and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU (an
-    AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
+    """`fused_gemm.launch_seconds` and `gemm_route.side_by_side` ask of a dense product's launch by its
+    operands' and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU
+    (an AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
     compile-only client cannot make."""
     bf16 = jnp.dtype(jnp.bfloat16)
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
     with generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0]):
         seconds = fused_gemm.launch_seconds(4096, 1024, 2048, bf16, None, paired=False, epilogue=None,
                                             out_dtypes=(bf16,), target=generation.gpu_target())
-        gemm.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
+        gemm_route.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
     assert seconds is not None and seconds > 0, seconds
 
 

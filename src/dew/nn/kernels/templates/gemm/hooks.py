@@ -409,6 +409,40 @@ class PulledPrologue:
         return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
 
 
+@dataclasses.dataclass(frozen=True)
+class RowsCotangent:
+    """A pullback's hook on its rows' cotangent as its input gradient's epilogue (`gemm`'s
+    `Realization.hooked`, the algebra pass's fill of the cotangent's consumers): `fn(dx, *sides)` given the
+    accumulator rounded to `dtype` (the cotangent the pullback stores without it), each side's tile laid by
+    the cotangent's dimensions it spans (`pulled_sides`), its results stored in their own dtypes."""
+
+    fn: Callable
+    dtype: str
+
+    def __call__(self, acc, *sides):
+        made = self.fn(acc.astype(self.dtype), *sides)
+        return made if isinstance(made, tuple) else (made,)
+
+
+PULLED_SIDE_AXES = {(0, 1): ("rows", "columns"), (0,): ("rows",), (1,): ("columns",)}
+"""A rows' cotangent's side's epilogue axes by the cotangent's dimensions it spans (`[rows, depth]`'s):
+a tile, a value a row, a value a column."""
+
+
+def pulled_sides(sides: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] | None:
+    """`sides` (`Side(array, dims)`, `dims` the dimensions of a rows' cotangent of `shape` it spans) as an
+    input gradient's epilogue reads them: their arrays and epilogue axes (`PULLED_SIDE_AXES`); None where one
+    spans no such dimensions or lies on none of them."""
+    arrays, axes = [], []
+    for side in sides:
+        dims = tuple(side.axes)
+        if dims not in PULLED_SIDE_AXES or tuple(side.value.shape) != tuple(shape[dim] for dim in dims):
+            return None
+        arrays.append(side.value)
+        axes.append(PULLED_SIDE_AXES[dims])
+    return tuple(arrays), tuple(axes)
+
+
 def column_local(hook) -> bool:
     """Whether `hook` is declared column-local (`ColumnLocal`) as a launch holds it: through the form every
     launch takes it in (`tuning.Prepared`'s source; the algebra's rewrite computes its function) and its side

@@ -12,6 +12,7 @@ from typing import Literal
 
 import jax
 import jax.numpy as jnp
+from flax.typing import PrecisionLike
 
 from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
@@ -56,7 +57,7 @@ def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool
 
 DENSE_SIZES = jax.ShapeDtypeStruct((1,), jnp.int32)
 """A dense call's one group's size as a route's question binds it (`_launch_route`, `_keeps_launch`,
-`gemm.side_by_side`, `fused_gemm.launch_seconds`): abstract, as its operands are, no array made (a
+`side_by_side`, `fused_gemm.launch_seconds`): abstract, as its operands are, no array made (a
 compile-only GPU's client makes none: a composed step's fit search priced a dense launch)."""
 
 
@@ -312,3 +313,35 @@ def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
         return selection.selected(grouped_matmul.GROUPED, case).name not in ('xla', grouped_matmul.APART.name)
     except selection.KernelRefused:
         return False
+
+
+def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
+                 whole: bool) -> generation.Route | None:
+    """The forward's route where a launch takes `rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s
+    `beside`, each `[depth, width]`, one output each in `out_dtype`) as `gemm` binds them, else None: their
+    forward, or their input gradient whole (`_one_launch`, of cotangents in `out_dtype`), Mosaic GPU's launch
+    read unreported: the forward and the input gradient independent choices, but a forward that would not run
+    (a pin's refusal of it) none, a named kernel's refusal raised (`selection.KernelRefused`, as `gemm` would
+    raise it). The route, decided unreported (`selection.decided`), is the one the call runs and reports where
+    its caller hands it on (`gemm`'s `selected`), the call selected once. The
+    operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
+    automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
+    choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
+    sizes = DENSE_SIZES
+    grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
+    dtypes = (jnp.dtype(out_dtype),) * len(matrices)
+    call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
+                               transpose_rhs=False, interpret=False, precision=precision, dense=True,
+                               paired=None, first=None, gather=None, scatter=None, summed_as=(),
+                               beside=grouped[1:])
+    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    forward = selection.decided(grouped_matmul.GROUPED, case)
+    if forward.kernel == grouped_matmul.MosaicGmm.name:
+        # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
+        # input gradient alone was asked).
+        return None if _pin_refuses(call) else forward
+    reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype), matrix)
+               for matrix in grouped]
+    options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
+               'first': None, 'gather': None}
+    return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward

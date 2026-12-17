@@ -185,3 +185,57 @@ def test_a_hoppers_hyper_connection_read_runs_one_launch_reading_each_stream_whe
     with generation.assumed("sm90"):
         lowered = lowered_for(product, shapes, "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
+def test_a_products_hooked_pullback_forms_its_rows_cotangents_consumers_in_its_input_gradient(monkeypatch,
+                                                                                             grouped):
+    """A product's bound launch states its pullback hooked (`Realization.hooked`), as the algebra pass calls
+    it where its rows' cotangent's consumers are entrywise (another contribution added, a row scaled): their
+    outputs formed as its input gradient's epilogue (`hooks.RowsCotangent`, an sm90 launch interpreted), its
+    sides laid by the cotangent's dimensions they span (a tile, a value a row), the cotangent it hands them
+    its own rounded to the rows' dtype, the product's within its fp32 sums' reassociation, the pullback's
+    other results bitwise its own; a side spanning no dimensions of the cotangent in order refused
+    (`KernelRefused`), the consumers left to run as written."""
+    from dew.nn.kernels import selection
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    keys = jax.random.split(jax.random.key(16062), 5)
+    rows, depth, width = 256, 128, 192
+    x, other = (jax.random.normal(key, (rows, depth), bf16) for key in keys[:2])
+    shape = (2, depth, width) if grouped else (depth, width)
+    w = (jax.random.normal(keys[2], shape) / depth ** 0.5).astype(bf16)
+    dy = jax.random.normal(keys[3], (rows, width), bf16)
+    scale = jax.random.normal(keys[4], (rows,), f32)
+    sizes = np.array([128, 128], np.int32) if grouped else None
+    bound, calls = gemm.bind, []
+
+    def binding(statement, realization):
+        made = bound(statement, realization)
+
+        def call(*operands):
+            calls.append((realization, operands))
+            return made(*operands)
+        return call
+
+    monkeypatch.setattr(gemm, "bind", binding)
+    with generation.assumed("sm90"):
+        gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True)
+        ((realization, operands),) = calls
+        _, saved = realization.forward(*operands)
+        pulled = realization.pulled(saved, operands, dy, (0, 1))
+
+        def consumers(dx, other, scale):
+            return ((dx.astype(f32) + other.astype(f32) * scale[:, None]).astype(bf16),)
+
+        (fused,), rest = realization.hooked(saved, operands, dy, (0, 1), stored_as=("bfloat16",),
+                                            hook=Hook(consumers, (Side(other, (0, 1)), Side(scale, (0,)))))
+        with pytest.raises(selection.KernelRefused):
+            realization.hooked(saved, operands, dy, (0, 1), stored_as=("bfloat16",),
+                               hook=Hook(consumers, (Side(other.T, (1, 0)), Side(scale, (0,)))))
+    (want,) = consumers(pulled[0], other, scale)
+    # One bf16 ulp of the consumers' sum where the input gradient's fp32 sums reassociate.
+    assert np.all(np.abs(np.asarray(fused, np.float64) - np.asarray(want, np.float64))
+                  <= np.abs(np.asarray(want, np.float64)) * 2.0 ** -7 + 2.0 ** -20), np.asarray(fused - want)
+    for got, own in zip(rest, pulled[1:], strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
