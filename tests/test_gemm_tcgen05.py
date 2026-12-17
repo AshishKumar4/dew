@@ -343,14 +343,16 @@ def test_an_mxfp8_kernel_gradient_of_stated_groups_spans_their_whole_steps(gener
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_order(generation_name):
     """Row 16429 review: three MXFP8 kernel gradients alike in shape, their two groups' sizes traced or stated
-    as [256, 256] or [128, 384] (host constants, whose walks its span reads, `MosaicTgmm._stated_walks`):
-    each derives in either order the tile it derives alone (`report._identity`: a stated size keyed by its
-    values, a traced one by its shape), no derivation held for one another's."""
+    as [384, 384] or [256, 512] (host constants, whose walks its span's candidates read,
+    `MosaicTgmm._stated_walks`: walks of 3 and 3 steps span at most 2, of 2 and 4 up to 4), the stated two
+    deriving different tiles alone: each derives in either order the tile it derives alone
+    (`report._identity`: a stated size keyed by its values, a traced one by its shape), no derivation held
+    for one another's."""
     from dew.nn.kernels import formats, grouped_quantized, verdict_store
     from dew.nn.kernels.templates import base
 
-    rows, depth, width = 512, 2560, 9216
-    calls = (None, (256, 256), (128, 384))
+    rows, depth, width = 768, 2560, 9216
+    calls = (None, (384, 384), (256, 512))
 
     def config_of(held):
         def gradient(x, dy, sizes):
@@ -379,7 +381,7 @@ def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_
         for order in (calls, calls[::-1]):
             cold()
             orders[order] = {held: config_of(held) for held in order}
-    assert alone[1].scale_span == 2 and alone[0] != alone[1], alone
+    assert alone[1] != alone[2], alone
     for order, found in orders.items():
         assert [found[held] for held in calls] == alone, (order, found, alone)
 
