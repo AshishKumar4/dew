@@ -715,8 +715,8 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
             return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
         return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
 
-    run = computed(built[timing].objective.model)
-    assert_leaves_equal(computed(saved_model(saved.record, None).build()), run, "saved against the run's model")
+    run, rebuilt = computed(built[timing].objective.model), computed(saved_model(saved.record, None).build())
+    assert_leaves_equal(rebuilt, run, "saved against the run's model")
     assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
 
     # The trainer the run builds, fit in Python over a copy of it: refused at the other timing, which trained
