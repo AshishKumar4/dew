@@ -1511,7 +1511,6 @@ def _spanned(family: Tcgen05Rings, spans: mosaic.ScaleSpans) -> Tcgen05Rings:
     return dataclasses.replace(family, scale_spans=spans)
 
 
-@dataclasses.dataclass(frozen=True)
 def halves_swizzle(dtype, columns: int) -> int:
     """The swizzle, in bytes, a 64-row tcgen05 product's right operand of `columns` columns of `dtype` is
     staged at (`Issuer.right_swizzle`): its N columns split between two lane groups, each reading whole
@@ -1524,6 +1523,7 @@ def halves_swizzle(dtype, columns: int) -> int:
                  if half % swizzling.swizzle_columns(dtype, swizzle) == 0), swizzling.NARROWEST_SWIZZLE_BYTES)
 
 
+@dataclasses.dataclass(frozen=True)
 class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     """tcgen05's bundle at 64 rows a CTA (one CTA's M=64 product): the 128-row bundle's rings, persist,
     schedule and stores, its accumulators in half-lane tensor memory (`Accumulators.half_lane`: each its own
