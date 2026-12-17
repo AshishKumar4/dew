@@ -26,10 +26,11 @@ from test_attention_mosaic import (
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
-    assembled, kernel_names,
+    assembled,
     attention as template,
     attention_mosaic,
     corrections,
+    kernel_names,
     placed,
     refusals,
 )
