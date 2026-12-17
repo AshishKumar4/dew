@@ -505,7 +505,7 @@ fn ints_of(dag: &CheckedDag, m: usize) -> Option<Vec<i64>> {
 
 /// Whether `out` is `v` without its element at `i` (which indexes `v`).
 fn removed(v: &[i64], i: i64, out: &[i64]) -> bool {
-    if i < 0 || i as u64 >= v.len() as u64 || out.len() + 1 != v.len() {
+    if i < 0 || i as u64 >= v.len() as u64 || out.len() != v.len() - 1 {
         return false;
     }
     let at = i as usize;
@@ -731,7 +731,7 @@ fn rule(
     let args = step_args(cert, i);
     let base = table.pat_rows[r];
     let np = table.pat_rows[r + 1] - base;
-    if args.len() != np + premise_count(table, r) {
+    if args.len() < np || args.len() - np != premise_count(table, r) {
         return Err(CertFault::Binding);
     }
     let bound = &args[0..np];
@@ -902,10 +902,10 @@ fn step(
 /// its extracted term.
 pub fn check_cert(cert: &EquationalCert, table: &RuleTable) -> Result<Vec<Level>, CertRejected> {
     let laid_out = check_layout(&cert.terms).is_ok()
-        && cert.step_indptr.len() == cert.steps.len() + 1
         && spans_ok(&cert.step_indptr, cert.step_args.len())
-        && cert.seed_indptr.len() == cert.seeds.len() + 1
-        && spans_ok(&cert.seed_indptr, cert.seed_args.len());
+        && cert.step_indptr.len() - 1 == cert.steps.len()
+        && spans_ok(&cert.seed_indptr, cert.seed_args.len())
+        && cert.seed_indptr.len() - 1 == cert.seeds.len();
     if !laid_out {
         return Err(CertRejected {
             step: 0,

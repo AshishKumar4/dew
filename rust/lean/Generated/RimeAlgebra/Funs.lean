@@ -10103,9 +10103,9 @@ def validate.replay.removed
     then ok false
     else
       let i4 := Slice.len out
-      let i5 ← i4 + 1#usize
-      let i6 := Slice.len v
-      if i5 != i6
+      let i5 := Slice.len v
+      let i6 ← i5 - 1#usize
+      if i4 != i6
       then ok false
       else
         let «at» ← lift (IScalar.hcast .Usize i)
@@ -10687,91 +10687,96 @@ def validate.replay.rule
         table.pat_rows i2
     let np ← i3 - base
     let i4 := Slice.len args
-    let i5 ← validate.replay.premise_count table r
-    let i6 ← np + i5
-    if i4 != i6
+    if i4 < np
     then ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
     else
-      let bound ←
-        core.slice.index.Slice.index
-          (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize) args
-          { start := 0#usize, «end» := np }
-      let b ← validate.replay.binds cert.terms table base bound
-      if b
+      let i5 := Slice.len args
+      let i6 ← i5 - np
+      let i7 ← validate.replay.premise_count table r
+      if i6 != i7
       then
-        let i7 := Slice.len args
-        let s ←
+        ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
+      else
+        let bound ←
           core.slice.index.Slice.index
             (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize) args
-            { start := np, «end» := i7 }
-        let r1 ←
-          validate.replay.guards_level cert.terms table replay i r bound s
-        let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          let i8 ←
-            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-              Std.Usize) table.head_indptr r
-          let i9 ←
-            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-              Std.Usize) table.head_indptr i2
-          let heads ←
-            alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
-              Std.Usize) table.head_args { start := i8, «end» := i9 }
-          let h ←
-            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-              validate.replay.Head) table.heads r
-          match h with
-          | validate.replay.Head.Union =>
-            let i10 := Slice.len heads
-            if i10 != 2#usize
-            then
-              ok (core.result.Result.Err validate.replay.CertFault.Binding,
-                replay)
-            else
-              let i11 ← Slice.index_usize heads 0#usize
-              let lhs ← Slice.index_usize bound i11
-              let i12 ← Slice.index_usize heads 1#usize
-              let rhs ← Slice.index_usize bound i12
-              let l ←
-                alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-                  validate.replay.Level) table.levels r
-              let level ← validate.replay.join l val
-              match dir with
-              | validate.replay.Dir.Fwd =>
-                ok (core.result.Result.Ok (validate.replay.Concl.Eq lhs rhs
-                  level), replay)
-              | validate.replay.Dir.Bwd =>
-                ok (core.result.Result.Ok (validate.replay.Concl.Eq rhs lhs
-                  level), replay)
-          | validate.replay.Head.Fact kind =>
-            let b1 ← validate.replay.backward dir
-            if b1
-            then
-              ok (core.result.Result.Err validate.replay.CertFault.Binding,
-                replay)
-            else
-              let b2 ← validate.replay.survives table kind val
-              if b2
+            { start := 0#usize, «end» := np }
+        let b ← validate.replay.binds cert.terms table base bound
+        if b
+        then
+          let i8 := Slice.len args
+          let s ←
+            core.slice.index.Slice.index
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize) args
+              { start := np, «end» := i8 }
+          let r1 ←
+            validate.replay.guards_level cert.terms table replay i r bound s
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let i9 ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                Std.Usize) table.head_indptr r
+            let i10 ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                Std.Usize) table.head_indptr i2
+            let heads ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+                Std.Usize) table.head_args { start := i9, «end» := i10 }
+            let h ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                validate.replay.Head) table.heads r
+            match h with
+            | validate.replay.Head.Union =>
+              let i11 := Slice.len heads
+              if i11 != 2#usize
               then
-                let start := alloc.vec.Vec.len replay.concl_args
-                let v ←
-                  validate.replay.rule_loop replay.concl_args bound heads
-                    0#usize
-                let i10 := alloc.vec.Vec.len v
-                ok (core.result.Result.Ok (validate.replay.Concl.Holds kind
-                  start i10), { replay with concl_args := v })
-              else
-                ok (core.result.Result.Err validate.replay.CertFault.Level,
+                ok (core.result.Result.Err validate.replay.CertFault.Binding,
                   replay)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              validate.replay.Concl (core.convert.FromSame
-              validate.replay.CertFault) residual
-          ok (r2, replay)
-      else
-        ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
+              else
+                let i12 ← Slice.index_usize heads 0#usize
+                let lhs ← Slice.index_usize bound i12
+                let i13 ← Slice.index_usize heads 1#usize
+                let rhs ← Slice.index_usize bound i13
+                let l ←
+                  alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                    validate.replay.Level) table.levels r
+                let level ← validate.replay.join l val
+                match dir with
+                | validate.replay.Dir.Fwd =>
+                  ok (core.result.Result.Ok (validate.replay.Concl.Eq lhs rhs
+                    level), replay)
+                | validate.replay.Dir.Bwd =>
+                  ok (core.result.Result.Ok (validate.replay.Concl.Eq rhs lhs
+                    level), replay)
+            | validate.replay.Head.Fact kind =>
+              let b1 ← validate.replay.backward dir
+              if b1
+              then
+                ok (core.result.Result.Err validate.replay.CertFault.Binding,
+                  replay)
+              else
+                let b2 ← validate.replay.survives table kind val
+                if b2
+                then
+                  let start := alloc.vec.Vec.len replay.concl_args
+                  let v ←
+                    validate.replay.rule_loop replay.concl_args bound heads
+                      0#usize
+                  let i11 := alloc.vec.Vec.len v
+                  ok (core.result.Result.Ok (validate.replay.Concl.Holds kind
+                    start i11), { replay with concl_args := v })
+                else
+                  ok (core.result.Result.Err validate.replay.CertFault.Level,
+                    replay)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.replay.Concl (core.convert.FromSame
+                validate.replay.CertFault) residual
+            ok (r2, replay)
+        else
+          ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
 
 /-- [rime_algebra::validate::replay::seed]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/replay.rs', lines 790:4-792:5 -/
@@ -11204,24 +11209,25 @@ def validate.replay.check_cert
     if b
     then
       do
-      let i := alloc.vec.Vec.len cert.step_indptr
-      let i1 := alloc.vec.Vec.len cert.steps
-      let i2 ← i1 + 1#usize
-      if i = i2
+      let s := alloc.vec.Vec.deref cert.step_indptr
+      let i := alloc.vec.Vec.len cert.step_args
+      let b1 ← validate.kernel.spans_ok s i
+      if b1
       then
-        let s := alloc.vec.Vec.deref cert.step_indptr
-        let i3 := alloc.vec.Vec.len cert.step_args
-        let b1 ← validate.kernel.spans_ok s i3
-        if b1
+        let i1 := alloc.vec.Vec.len cert.step_indptr
+        let i2 ← i1 - 1#usize
+        let i3 := alloc.vec.Vec.len cert.steps
+        if i2 = i3
         then
-          let i4 := alloc.vec.Vec.len cert.seed_indptr
-          let i5 := alloc.vec.Vec.len cert.seeds
-          let i6 ← i5 + 1#usize
-          if i4 = i6
+          let s1 := alloc.vec.Vec.deref cert.seed_indptr
+          let i4 := alloc.vec.Vec.len cert.seed_args
+          let b2 ← validate.kernel.spans_ok s1 i4
+          if b2
           then
-            let s1 := alloc.vec.Vec.deref cert.seed_indptr
-            let i7 := alloc.vec.Vec.len cert.seed_args
-            validate.kernel.spans_ok s1 i7
+            let i5 := alloc.vec.Vec.len cert.seed_indptr
+            let i6 ← i5 - 1#usize
+            let i7 := alloc.vec.Vec.len cert.seeds
+            ok (i6 = i7)
           else ok false
         else ok false
       else ok false
