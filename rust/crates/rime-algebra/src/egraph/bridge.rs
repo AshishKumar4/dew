@@ -1130,7 +1130,7 @@ mod tests {
                 corrects: false,
                 scalar: true,
                 values_read: true,
-                apart: 1,
+                apart: 0,
                 across: false,
                 before: false,
                 erased: false,
@@ -1142,7 +1142,7 @@ mod tests {
             ChunkSpec {
                 corrects: true,
                 scalar: true,
-                values_read: true,
+                values_read: false,
                 apart: 2,
                 across: true,
                 before: true,
@@ -1341,7 +1341,7 @@ mod tests {
             (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4)
             (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4)
             (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4)
-            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_identities 1) (run rs_linear 1) (saturate rs_facts))))
+            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_identities) (run rs_linear) (saturate rs_facts))))
             (check (= root (TermBinary a "mul" (TermBinary b "add" c 1) 0)))
         "#;
         let run_egglog = || {
@@ -1774,7 +1774,7 @@ mod tests {
             (let root (TermUnary (TermBinary x "sub" (TermBinary m "add" (TermUnary t "log" 0) 1) 2) "exp" 3))
             (let red (TermReduce root "sum" (vec-of 1) 4))
             (let lp (TermUnary (TermBinary one "add" red 1) "log" 0))
-            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_stable 1) (saturate rs_facts) (run rs_reuse 1) (saturate rs_facts))))
+            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_stable) (saturate rs_facts) (run rs_reuse) (saturate rs_facts))))
             (check (= root (TermBinary (TermUnary (TermBinary x "sub" m 2) "exp" 3) "div" t 5)))
             (check (= lp (TermUnary red "log1p" 6)))
         "#;
@@ -1902,7 +1902,7 @@ mod tests {
             (free z) (free a) (free b)
             (let t (TokenPlus (TokenTimes (TokenScalar (TokenExp z)) (TokenState)) (TokenTimes (TokenColumn a) (TokenRow b))))
             (let f (form_of t))
-            (run-schedule (repeat 4 (run rs_token_affine 1)))
+            (run-schedule (repeat 4 (run rs_token_affine)))
             (check (= f (AffineDecayed 0 0 z a b)))
         "#;
         let run_egglog = || {
