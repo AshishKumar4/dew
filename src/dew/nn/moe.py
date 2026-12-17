@@ -2084,9 +2084,12 @@ def _exchange_combined[Parameters](
     """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`), inside its shard_map:
     each token's row sent once to each shard holding any of its experts, not once a slot, in one
     `ragged_all_to_all`; each shard projects every slot it holds from those rows where they landed, sums a
-    token's slots there by their weights (`combined.weighted`, in at least fp32, rounded once), and sends one
-    row back for each token it took; the token sums its shards' rows after its `initial` term
-    (`_combined_routes`, rounded once). A token's row and its slots' sums cross the wire once a shard, its
+    token's slots there by their weights (`combined.weighted`, in at least fp32) and sends that partial sum
+    back rounded to the output dtype, one row for each token it took, as DeepEP's combine sends its partials
+    (a 16-bit run's 16-bit, an fp32 run's fp32: one rounding of each partial more than a dispatch summing
+    every slot wide, as each slot's row is rounded on the wire); the token sums its shards' rows wide after
+    its `initial` term (`_combined_routes`, rounded once). A token's row and its slots' sums cross the wire
+    once a shard, its
     routes' share of the bytes the shards it reaches over its top-k (about two thirds at a top-8 over 8
     shards). The slots themselves move as their landed rows' places and their weights alone, round by round
     as `_exchange_shard` moves its rows (`_landed`, `exchange_share`); a token reaches a shard at most once,

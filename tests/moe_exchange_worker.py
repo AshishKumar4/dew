@@ -64,9 +64,20 @@ def main() -> None:
         compared = list(zip(jax.tree.leaves((value, out, d_parameters, d_weights, d_x)),
                             jax.tree.leaves((value_, out_, d_parameters_, d_weights_, d_x_)), strict=True))
         truths = jax.tree.leaves(truth)
+        narrow = jnp.finfo(dtype).bits < 32
+        if narrow:
+            # Each token's output apart from the one-process dispatch's by its shards' partial sums
+            # rounded on the wire (`partials_rounded_bound`), and the loss, the sum of their sines, by at
+            # most the sum of those (each sine's slope within one).
+            with jax.default_device(jax.local_devices()[0]):
+                rows = route_rows(model, parameters_, x_, ids_)
+            partials = partials_rounded_bound(rows, np.asarray(weights_), np.asarray(ids_), 2,
+                                              jnp.finfo(dtype).eps / 2)
         for at, (ours, theirs) in enumerate(compared):
             whole = np.asarray(theirs).astype(np.float64)
             allowed = 3e-5 + 3e-5 * np.abs(whole)
+            if at < 2 and narrow:
+                allowed = allowed + (np.sum(partials) if at == 0 else partials)
             if 2 <= at < 2 + len(truths) and jnp.finfo(dtype).bits < 32:
                 # An expert's gradient, its matrix read in the rows' dtype, rounded to it where each read
                 # forms it: the exchange reads it once a round, the one-process dispatch once
@@ -163,6 +174,23 @@ def weighed_rounded_bound(wide, parameters, x, weights, ids, out, unit: float) -
         weighed = np.abs(np.asarray(weights[:, k], np.float64))[:, None] * cotangent
         bound += np.einsum("toti,to->ti", jacobian, weighed)
     return 2 * unit * bound
+
+
+def partials_rounded_bound(rows: np.ndarray, weights: np.ndarray, ids: np.ndarray, per_shard: int,
+                           unit: float) -> np.ndarray:
+    """How far the combined exchange's output may lie from the one-process dispatch's, entry by entry
+    (`[tokens, width]`): the exchange sums each token's slots on each shard holding any of them, wide, and
+    rounds that partial sum to the rows' dtype as it crosses back (`unit`, its unit roundoff, of the
+    partial's magnitude; `moe._exchange_combined`), then sums a token's partials wide and rounds once, where
+    the one-process dispatch sums its slots wide and rounds once, so the two are apart by at most `unit` of
+    each partial's magnitude and `unit` of the sum's for each side's one rounding of it. `rows`
+    (`[top_k, tokens, width]`), each route's row at weight one (`route_rows`), weighed by its `weights`
+    (`[tokens, top_k]`) and summed by the shard its expert of `ids` lies on, `per_shard` experts a shard."""
+    weighed = rows * np.asarray(weights, np.float64).T[..., None]
+    shard = np.asarray(ids).T // per_shard
+    partials = np.stack([np.sum(np.where((shard == held)[..., None], weighed, 0.0), axis=0)
+                         for held in np.unique(shard)])
+    return unit * (np.sum(np.abs(partials), axis=0) + 2 * np.abs(np.sum(partials, axis=0)))
 
 
 def routes_rounded_bound(routes: np.ndarray, unit: float) -> np.ndarray:
