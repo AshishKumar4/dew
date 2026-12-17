@@ -296,8 +296,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         sizes, stand_ins = ba.arguments['sizes'], tuning.stand_ins(ba)
         if not isinstance(sizes, jax.ShapeDtypeStruct):
             return arrays, fill
+        # A table an array of row indices: traced (a stand-in) or the call's own.
         tables = [leaf for name in ('gather', 'scatter') for leaf in jax.tree.leaves(ba.arguments.get(name))
-                  if getattr(leaf, "ndim", None) == 1 and jnp.issubdtype(leaf.dtype, jnp.integer)]
+                  if isinstance(leaf, (jax.ShapeDtypeStruct, jax.Array, np.ndarray)) and leaf.ndim == 1
+                  and jnp.issubdtype(leaf.dtype, jnp.integer)]
         rows = (tables[0] if tables else ba.arguments['tokens']).shape[0]
         at = next(index for index, leaf in enumerate(stand_ins) if leaf is sizes)
         arrays[at] = _sizes(sizes.shape[0], seed, rows)
