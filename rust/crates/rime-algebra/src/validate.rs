@@ -20,6 +20,8 @@
 //! `while` loops, and zero floating-point arithmetic as the reference semantics for Lean 4
 //! verification.
 
+pub mod kernel;
+
 use thiserror::Error;
 
 use crate::extract::ExtractedTermArena;

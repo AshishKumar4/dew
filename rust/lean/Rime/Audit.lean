@@ -3,6 +3,8 @@ import Rime.Facts.Wave
 import Rime.Facts.Target
 import Rime.Facts.Pricing
 import Rime.Facts.Agree
+import Rime.Facts.Exact
+import Rime.Algebra.Phase
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -18,7 +20,8 @@ the external models it trusts: the handwritten definitions (`Generated/<Crate>/F
 build fails where a guarantee's theorem is missing, states nothing of its function, or rests on an
 axiom other than Lean's own three; where an extracted crate declares an axiom (a body Aeneas could not
 translate, or an external function assumed rather than defined); and where the external models a
-function reaches through the extraction are not exactly the ones its guarantee trusts. Aeneas's own
+guarantee's programs reach through the extraction (its function's, and those of every program its
+theorem's statement runs beside it) are not exactly the ones it trusts. Aeneas's own
 library (`Aeneas.Std`) and the float model (`Rime.Float.Model`) are the translation's shared base,
 trusted by every guarantee alike. A guarantee's `domain` says in words where its theorem holds; the
 theorem's statement is what is checked.
@@ -54,11 +57,14 @@ structure Guarantee where
   proof : Name
   /-- Where it holds, in words (the theorem states it). -/
   domain : String
-  /-- The external models the function reaches. -/
+  /-- The other extracted functions the theorem's statement runs beside the entry, where it states
+  a program of several (summing with `ExactSum`: `new`, then `add` folded, then the entry). -/
+  runs : List Name := []
+  /-- The external models its functions reach. -/
   trusts : List Name := []
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
-def extracted : List Name := [`RimeFacts, `RimeCanon, `Rime.Models.Std]
+def extracted : List Name := [`RimeFacts, `RimeCanon, `RimeAlgebra, `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
@@ -198,7 +204,8 @@ def guarantees : List Guarantee := [
   { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_spec
     domain := "every byte slice" },
   { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_hex_digits
-    domain := "every 32-byte digest: its hex decodes to it" },
+    domain := "every 32-byte digest: its hex decodes to it"
+    runs := [`rime_canon.framing.hex_digits] },
   { entry := `rime_facts.work.spread, proof := `Rime.Facts.spread_spec
     domain := "every programs: i64 and over: NonZeroU64"
     trusts := readsNonZeroU64 },
@@ -223,11 +230,77 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.catalog.RegisterRaises.below, proof := `Rime.Facts.setmaxnreg_below_spec
     domain := "SETMAXNREG and every registers: i64" },
   { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.from_u16_as_u16
-    domain := "every TargetSm" },
+    domain := "every TargetSm"
+    runs := [`rime_facts.TargetSm.as_u16] },
   { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.as_u16_from_u16
-    domain := "every code: u16" },
+    domain := "every code: u16"
+    runs := [`rime_facts.TargetSm.as_u16] },
   { entry := `rime_facts.TargetSm.elf_sm_number, proof := `Rime.Facts.elf_sm_number_spec
-    domain := "every TargetSm" },
+    domain := "every TargetSm"
+    runs := [`rime_facts.TargetSm.compute_capability] },
+  -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
+  { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
+    domain := "the empty sum: limbs holding 0, the non-finite sum +0" },
+  { entry := `rime_facts.exact.ExactSum.reset, proof := `Rime.Facts.exact_reset_spec
+    domain := "every sum: back to the empty one" },
+  { entry := `rime_facts.exact.ExactSum.add, proof := `Rime.Facts.exact_add_spec
+    domain := "every sum and x: f64: a finite x's exact count of 2^-1074 added to the limbs modulo \
+      2^2176; any other x added in IEEE arithmetic to the non-finite sum"
+    trusts := [`core.f64.F64.to_bits] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_finish_spec
+    domain := "every sum: the limbs' two's-complement count of 2^-1074 rounded once to nearest, \
+      ties to even (overflowing to an infinity), an exact zero to +0; the non-finite sum where it \
+      is not finite" },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_spec
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 summands added in order from new(): the nearest f64, ties to \
+      even, to their exact sum, +0 for an exact zero; the IEEE sum of the summands that are not \
+      finite where there are any"
+    trusts := [`core.f64.F64.to_bits] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_perm
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 summands from new(): any permutation of them finishes the same"
+    trusts := [`core.f64.F64.to_bits] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_le
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 finite non-negative summands from new(): a sub-multiset of them, \
+      in any order, finishes no larger"
+    trusts := [`core.f64.F64.to_bits] },
+  -- The solver boundary's shape rules (`rime-algebra`): JAX's own, `none` exactly where JAX raises.
+  { entry := `rime_algebra.validate.kernel.broadcast2, proof := `Rime.Algebra.broadcast2_spec
+    domain := "every two shapes: broadcasting_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.select_shape, proof := `Rime.Algebra.select_shape_spec
+    domain := "every predicate and two case shapes: _select_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.clamp_shape, proof := `Rime.Algebra.clamp_shape_spec
+    domain := "every bound and operand shapes: _clamp_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.reduce_shape, proof := `Rime.Algebra.reduce_shape_spec
+    domain := "every shape and axes: _reduce_op_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.transpose_shape,
+    proof := `Rime.Algebra.transpose_shape_spec
+    domain := "every shape and permutation: _transpose_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.squeeze_shape, proof := `Rime.Algebra.squeeze_shape_spec
+    domain := "every shape and axes: _compute_squeeze_shape" },
+  { entry := `rime_algebra.validate.kernel.broadcast_in_dim_shape,
+    proof := `Rime.Algebra.broadcast_in_dim_shape_spec
+    domain := "every operand and target shapes and axes: _broadcast_in_dim_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.reshape_shape, proof := `Rime.Algebra.reshape_shape_spec
+    domain := "every two shapes of fewer than 2^128 elements and permutation: reshape's rule; \
+      none where either shape has more" },
+  { entry := `rime_algebra.validate.kernel.dot_shape, proof := `Rime.Algebra.dot_shape_spec
+    domain := "every two operands whose ranks fit in a usize together and dimension numbers: \
+      _dot_general_shape_computation with its rule's checks" },
+  -- The solver boundary's checker: a DAG is accepted exactly where JAX types it.
+  { entry := `rime_algebra.validate.kernel.check_layout, proof := `Rime.Algebra.check_layout_spec
+    domain := "every DAG: accepted exactly when its spans are well formed, its root is a node and \
+      every child precedes its node" },
+  { entry := `rime_algebra.validate.kernel.type_term_dag,
+    proof := `Rime.Algebra.type_term_dag_spec
+    domain := "every DAG and frozen contract: every node's type, accepted exactly when the DAG is \
+      laid out, JAX's rules type every node, its root has the frozen roots' values and each root \
+      reads only the sides of state its phase does" },
+  { entry := `rime_algebra.validate.kernel.sort_dag, proof := `Rime.Algebra.sort_dag_spec
+    domain := "every DAG and language: every node's sort, accepted exactly when the DAG is laid \
+      out, every node fits its language's signatures and its root has the language's sort" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"
@@ -527,6 +600,38 @@ def named (ci : ConstantInfo) : Array Name :=
     | _ => #[]
   ci.type.getUsedConstants ++ inner
 
+/-- Whether `n` is a program the extraction made: a definition in an extracted module, not an
+external model, whose value is a computation (`Result`). -/
+def isProgram (env : Environment) (n : Name) : Bool :=
+  match extractedModule? env n, env.find? n with
+  | some mod, some (.defnInfo v) =>
+    !externalModels.contains mod && v.type.getForallBody.isAppOf ``Aeneas.Std.Result
+  | _, _ => false
+
+/-- Whether `n` is the proof library's own: declared in a `Rime` module the extraction did not
+make. -/
+def inLibrary (env : Environment) (n : Name) : Bool := Id.run do
+  let some idx := env.getModuleIdxFor? n | return false
+  let some mod := env.header.moduleNames[idx.toNat]? | return false
+  return (`Rime).isPrefixOf mod && !extracted.any (·.isPrefixOf mod)
+
+/-- The programs a theorem's statement runs: the extracted programs it names, and those the proof
+library's definitions it names call (a fold of `add`), the library followed, the programs not. -/
+def statedPrograms (env : Environment) (stmt : Expr) : NameSet := Id.run do
+  let mut seen : NameSet := {}
+  let mut found : NameSet := {}
+  let mut todo := stmt.getUsedConstants
+  while h : 0 < todo.size do
+    let n := todo[todo.size - 1]
+    todo := todo.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    if isProgram env n then
+      found := found.insert n
+    else if inLibrary env n then
+      if let some ci := env.find? n then todo := todo ++ named ci
+  return found
+
 /-- The external models `entry` reaches, following the extraction's own declarations only, and
 whether any declaration it reaches divides by IEEE division itself rather than through the
 interpretation (`Division.quot`). -/
@@ -579,11 +684,29 @@ run_cmd do
     for a in ← collectAxioms g.proof do
       unless leanAxioms.contains a do
         failures := failures.push m!"{g.entry}: {g.proof} rests on the axiom {a}"
-    let (reached, divides) := reached env g.entry
-    let unlisted := reached.toList.filter (!g.trusts.contains ·)
-    let unreached := g.trusts.filter (!reached.contains ·)
+    -- The programs the statement runs are exactly the entry and its declared others; the models
+    -- and any direct IEEE division are those of all of them.
+    let roots := g.entry :: g.runs
+    let stated := statedPrograms env thm.type
+    for n in stated do
+      unless roots.contains n do
+        failures := failures.push m!"{g.entry}: {g.proof} runs {n}, which its guarantee does not \
+          declare among its programs {roots}"
+    for n in g.runs do
+      unless stated.contains n do
+        failures := failures.push m!"{g.entry}: its guarantee declares {n}, which {g.proof} does \
+          not run"
+    let mut models : NameSet := {}
+    let mut divides := false
+    for n in roots do
+      let (m, d) := reached env n
+      for x in m do
+        models := models.insert x
+      divides := divides || d
+    let unlisted := models.toList.filter (!g.trusts.contains ·)
+    let unreached := g.trusts.filter (!models.contains ·)
     unless unlisted.isEmpty && unreached.isEmpty do
-      failures := failures.push m!"{g.entry}: reaches the external models {reached.toList}, but its \
+      failures := failures.push m!"{g.entry}: reaches the external models {models.toList}, but its \
         guarantee trusts {g.trusts} (unlisted {unlisted}, unreached {unreached})"
     if divides then
       failures := failures.push m!"{g.entry}: reaches IEEE division other than through `Division`"

@@ -39,7 +39,8 @@ from dew.nn.kernels.templates import (
     attention_route,
     bundles,
     compiling,
-    report,
+    kernel_names,
+    refusals,
     sass,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -421,7 +422,7 @@ def _decode_rows() -> list[Row]:
             assert ks and all(k["kind"] == "triton" and not k["unread"] for k in ks), ks
             assert {"attention_forward", "attention_forward_scaled"} <= {k["kernel"] for k in ks}
             if run["build"] not in cuda_builds():
-                assert {assembled.launch_name(k["kernel"], k["launch"]) for k in ks} <= set(
+                assert {kernel_names.launch_name(k["kernel"], k["launch"]) for k in ks} <= set(
                     run["unqualified"])
 
     def _fp32_fn(sp, ops):
@@ -488,7 +489,7 @@ def _wide_rows() -> list[Row]:
             def evidence(traced):
                 return [tuple(tuple(v.aval.shape) for v in eq.invars if isinstance(v.aval, ShapedArray))
                         for eq in programs.equations(traced.jaxpr.jaxpr)
-                        if eq.primitive is mpmd.mpmd_map_p and assembled.kernel_of(
+                        if eq.primitive is mpmd.mpmd_map_p and kernel_names.kernel_of(
                             eq.params["meshes"][0].kernel_name)[0] == "attention_forward"]
 
             def judge(record: dict):
@@ -1087,7 +1088,7 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
     step = _training_attention(spans)
 
     def listings(config=None) -> list[str]:
-        with generation.assumed("sm90"), report.refusals(), tuning.pinned(
+        with generation.assumed("sm90"), refusals.scope(), tuning.pinned(
                 {attention_mosaic.MosaicBackward: config} if config is not None else {}):
             compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
         entries = [(binary.kernel.split("__")[0], elf)
@@ -1132,7 +1133,7 @@ def test_a_fused_keys_first_backward_sums_each_key_heads_group_in_its_walk(targe
     query, key = _sd(2, 8192, 32, 128), _sd(2, 8192, 8, 128)
     spans = template.spans(8192, 8192, 2, causal=True)
     step = _training_attention(spans)
-    with generation.assumed(target), report.refusals():
+    with generation.assumed(target), refusals.scope():
         # The fused keys-first walk its derivation offers, whichever it prices first.
         op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape), accurate=False)
         keys_first = next(config for config in op._offered(ba, generation.gpu_target())
@@ -1176,7 +1177,7 @@ def _accurate_backward_compiled(target: str, width: int) -> tuple[attention_mosa
     spans = template.spans(queries, queries, 1, causal=True)
     q, k = _sd(1, queries, 4, width), _sd(1, queries, 2, width)
     shapes = _abstract_residuals(q.shape)
-    with generation.assumed(target), report.refusals():
+    with generation.assumed(target), refusals.scope():
         op, ba = _bound_backward(q, k, spans, shapes, accurate=True)
         config = op.derived(ba, generation.gpu_target())
     assert config is not None

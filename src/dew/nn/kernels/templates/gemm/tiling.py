@@ -10,7 +10,7 @@ import jax
 from jax import numpy as jnp
 
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import base, resources, stores
+from dew.nn.kernels.templates import base, refusals, resources, stores
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import mosaic
@@ -55,7 +55,9 @@ class Tiles:
     (`mosaic_gpu.launched`); and the accumulator turns its launch holds where fewer than its family's
     (`turns`, `mosaic.Family.turned`: tcgen05's one, a tile's epilogue reading the turn the next tile's
     products then wait for, where tensor memory holds the tile's columns at one turn alone, as CUTLASS's
-    block-scaled 256-wide tiles take one accumulator stage; None, its family's)."""
+    block-scaled 256-wide tiles take one accumulator stage; None, its family's); and the steps a block-scaled
+    product's scale ring holds a slot of (`scale_span`, `mosaic.Family.spanned`: its rows' and matrix's scale
+    tiles of that many steps loaded by one copy each, row 16429; one, a step's)."""
     block_m: int
     block_n: int
     block_k: int
@@ -72,6 +74,7 @@ class Tiles:
     producers: resources.Producers = dataclasses.field(default_factory=resources.Producers)
     staging: tuple[int, int] | None = None
     turns: int | None = None
+    scale_span: int = 1
 
     @property
     def sharing(self) -> int:
@@ -103,6 +106,8 @@ class Tiles:
         if self.turns is not None and (self.turns >= family.turns or family.turned(self.turns) is None):
             raise ValueError(f"{self}: fewer accumulator turns than its bundle's, at a count it takes "
                              "(`mosaic.Family.turned`)")
+        if family.spanned(self.scale_span, (self.block_m, self.block_n)) is None:
+            raise ValueError(f"{self}: a scale span its bundle takes (`mosaic.Family.spanned`)")
         wide = family.widest_product is not None and self.block_n > family.widest_product
         if self.warpgroups > 1 and (self.share % family.role_rows or wide):
             # Each consumer's share of the rows is whole roles, and its columns at most one product's
@@ -217,17 +222,17 @@ class TilesTemplate(base.Template[Tiles]):
 
     def _plain_family(self, ba, config: Tiles, target, blocks) -> "mosaic.Family | None":
         """The family a one-pass tile of a plain GEMM-family launch (`MosaicSyrk`, `MosaicLinearCE`) runs on,
-        where it admits `config`: not refused on `target` (`report.refused`), its named bundle among the
+        where it admits `config`: not refused on `target` (`refusals.refused`), its named bundle among the
         target's for the operand dtype, within its family's cluster and pair rule (`mosaic_gpu.pair_takes`),
         unsplit, no ping-pong, swap or claim (its launch a fixed wave of programs, `Tiles.claimed`), a pair's
         product never interpreted, and its stream blocks (`blocks(family)`) granular
         (`pricing.granular_tile`); None elsewhere."""
-        from dew.nn.kernels.templates import bundles, report
+        from dew.nn.kernels.templates import bundles
 
         from . import mosaic_gpu, pricing
 
         dtype = self._operand_dtype(ba)
-        if report.refused(self, ba, config, target):
+        if refusals.refused(self, ba, config, target):
             return None
         groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
         named = next((each for group in groups for each in group if each.name == config.family), None)
