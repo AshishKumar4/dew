@@ -666,9 +666,11 @@ def test_an_updates_leaves_past_one_launchs_parameters_run_as_the_fewest_launche
     """An update over more leaves than one launch's parameters hold (`leaves.LAUNCH_PARAMETER_BYTES`, CUDA's
     kernel parameter space, which ptxas enforces: a step's update of a 40-layer MoE's leaves under expert and
     data parallelism) runs on H100s as the fewest launches of as many leaves each whose pointers it holds,
-    no map left to XLA, and holds check 1 against the update as written."""
+    no map left to XLA, and computes the update as written (`jax.jit`), bit for bit: its arithmetic each
+    leaf's own, interpreted as XLA runs it (check 1 of a launch's arithmetic is its one-launch witness's,
+    `test_an_updates_maps_alike_over_its_leaves_run_as_one_launch`; eight draws of a thousand leaves through
+    the interpreter outrun a task's half hour)."""
     from contract_support import normal_drawn
-    from reference_error import assert_as_exact
 
     from dew.nn.programs import NATIVE_KERNELS, entrywise, equations
 
@@ -678,8 +680,8 @@ def test_an_updates_leaves_past_one_launchs_parameters_run_as_the_fewest_launche
     sizes = ((), *[(16,)] * 3 * (bound // 5 + 10))
     with generation.assumed("sm90"):
         rewritten = algebra.rewritten(momentum_updates, kernels=True)
-        assert_as_exact(jax.jit(rewritten), jax.jit(momentum_updates), normal_drawn(16803, *sizes),
-                        "an update past one launch's parameters under the pass", seeds=8)
+        drawn = normal_drawn(16803, *sizes)(0)
+        assert_equal(jax.jit(rewritten)(*drawn), jax.jit(momentum_updates)(*drawn))
         program = jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
     assert not [each for each in program.jaxpr.eqns if entrywise(each.primitive)]
     # Each launch's pointers its arrays and outputs and Triton's two: two launches, a leaf apart at most.
