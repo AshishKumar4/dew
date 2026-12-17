@@ -4,6 +4,7 @@
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -177,7 +178,8 @@ def stored_through(epilogue, sums: jax.Array, dtype, epilogue_sides: tuple = (()
     (`epilogue_sides`) across the whole gradient (`sides.gradient_whole`), in `dtype` (`gemm.gemm_t`'s)."""
     if epilogue is None:
         return sums.astype(dtype)
-    return epilogue(sums, *sides.gradient_whole(*epilogue_sides, sums.shape)).astype(dtype)
+    arrays, axes_of = epilogue_sides
+    return epilogue(sums, *sides.gradient_whole(arrays, axes_of, sums.shape)).astype(dtype)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -186,9 +188,9 @@ class Transposed:
     prologue and its sides' axes, its epilogue and its sides' axes, the dtype its products take (`compute`),
     whether it is `dense` (one group of every row), its products' `precision` and its output's dtype."""
 
-    prologue: object
+    prologue: Callable | None
     prologue_axes: tuple
-    epilogue: object
+    epilogue: Callable | None
     epilogue_axes: tuple
     compute: jnp.dtype
     dense: bool

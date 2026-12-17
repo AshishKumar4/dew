@@ -36,7 +36,6 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from dew.nn.kernels import generation, grouped_launch, tuning
 from dew.nn.kernels.templates import axes, mosaic, outputs, rings, tail as tail_of
 from dew.nn.kernels.templates.gemm import row_tiles, rows_padded, sides_padded, step_scales as scales_of
-from dew.nn.kernels.templates.gemm.sides import gradient_whole
 from dew.nn.kernels.templates.gemm.allocations import (
     TAIL,
     gathered_rings,
@@ -85,6 +84,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
 )
 from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
+from dew.nn.kernels.templates.gemm.sides import gradient_whole
 from dew.nn.kernels.templates.gemm.tiling import TGMM, Tiles
 from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS, block_scale_views
 from dew.nn.kernels.templates.product import SCALE_DEPTH
@@ -293,7 +293,7 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     which the exact-sum contract (`templates.product.promoted`) allows, where the tensor cores' truncating
     adds are what it rules out."""
     g, m, n = shape
-    epilogue, epilogue_operands, epilogue_axes = epilogue
+    finish, epilogue_operands, epilogue_axes = epilogue
     sliced = row_tiles.sliced(group_sizes, tiles.block_k, tiles.splits, origin)
     # A side operand by group follows its group into each of its runs: its value repeated a run each, in
     # the runs' group-major order, so a run's group reads its own group's (`axes.at_group`, modulo the
@@ -315,7 +315,7 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     summed = partials.reshape(g, tiles.splits, m, n).sum(axis=1)
     # The epilogue on its groups' rows one tile of the output's columns, as a launch's tiles run it, its
     # side operands laid across the whole gradient.
-    stored = summed if epilogue is None else epilogue(summed.reshape(g * m, n), *(
+    stored = summed if finish is None else finish(summed.reshape(g * m, n), *(
         side.reshape(g * m, n) for side in gradient_whole(epilogue_operands, epilogue_axes, (g, m, n)))
     ).reshape(g, m, n)
     return stored.astype(out_dtype)
@@ -624,7 +624,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     balanced tail's after its partials are added (`epilogue`, its function and its side operands' axes),
     beside its side tiles (`sides`: their refs, staging and barriers, `_side_tiles`; of a tile one program
     stores whole, none beside), an empty group's too."""
-    epilogue, side_axes = epilogue
+    finish, side_axes = epilogue
     gmems, smems, barriers = sides
     sides = tuple(zip(gmems, side_axes, smems, barriers, strict=True))
     g_i, depth, columns, _, _, gathered, program, _ = tile
@@ -635,21 +635,21 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     place = _tgmm_place(m, depth.start + tiles.share_row(wg), columns.start, tiles)
     if beside is not None:
         beside.placed(lambda out, at: _stored_chunks(
-            family, summed, lambda value, there: store(0, value, out.at[g_i], there), at, epilogue),
+            family, summed, lambda value, there: store(0, value, out.at[g_i], there), at, finish),
             place, columns.start // beside.block_n, o_gmems)
         return
     (o_gmem,) = o_gmems
     out_gmem = o_gmem.at[g_i]
     if isinstance(summed, tuple):
         _stored_parts(family, summed, lambda value, at, **within: store(0, value, out_gmem, at, **within),
-                      place, epilogue)
+                      place, finish)
         return
     if partials is None:
         share_row = depth.start + tiles.share_row(wg)
         sides_at = None if not sides else _side_tiles(family, sides, wg, g_i, {
             'rows': pl.ds(share_row, tiles.share),
             'columns': pl.ds(columns.start, tile_columns(tiles, family))}, tiles.share)
-        _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place, epilogue,
+        _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place, finish,
                        sides_at)
         return
     (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
@@ -657,7 +657,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     # The merged tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time).
     def stored(value) -> None:
-        _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place, epilogue)
+        _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place, finish)
 
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     stored, firsts=firsts, slot=slot, exchange=store.partials)
