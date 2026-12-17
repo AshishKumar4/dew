@@ -394,9 +394,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
         laid = pulled_sides(hook.sides, tokens.shape)
         if laid is None or hook.fn is None or operand or len(matrices) > 1 or d_products[0] is None or any(
                 part is not None for part in (prologue, gather, scatter, applied)):
-            raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
-                "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
-                "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
+            raise _unhooked("its sides spanning the cotangent's rows or columns")
         dims = tuple(tuple(side.axes) for side in hook.sides)
         consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name, dims, len(stored_as) > 1), *laid,
                      tuple(map(jnp.dtype, stored_as)))
@@ -2061,8 +2059,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396). With `consumers` (`(epilogue, sides, axes, dtypes)`, a plain call's:
     `_pulled`'s hook), their results in `dtypes` are returned first: the product's epilogue's, `lhs`'s
-    cotangent never stored, where its launch keeps the plain product's (`gemm_route.consumed`), else theirs of
-    the plain product as written."""
+    cotangent never stored, where its launch keeps the plain product's (`gemm_route.consumed`); else refused
+    (`KernelRefused`), the program kept as written: its pullback as it runs unhooked (a product XLA runs, or
+    one over a mesh its realization runs a device's rows of), its consumers after."""
     from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch, consumed
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2077,8 +2076,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
-    if consumers is not None and (made := consumed(consumers, *reached[0], group_sizes, stored, operand_dtype,
-                                                   options)) is not None:
+    if consumers is not None:
+        made = consumed(consumers, *reached[0], group_sizes, stored, operand_dtype, options)
+        if made is None:
+            raise _unhooked("on a template's launch its plain product's runs on, its tile kept")
         return made, (), None
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
@@ -2121,7 +2122,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                                       for a in prologue_arrays), None
     if prologue is None:
         d_lhs = d_operand.astype(rounded if wide_rows else lhs.dtype)
-        return d_lhs if consumers is None else _written(consumers, d_lhs), (), None
+        return d_lhs, (), None
     # A gathered call's rows taken wide (exactly) into the prologue, run at its own dtype as the forward ran
     # it: each route's cotangent the prologue's VJP gives, widened, not rounded to the rows' dtype. A narrow
     # prologue's VJP takes its operand's cotangent in its own dtype first (reverse mode's: a value's
@@ -2133,10 +2134,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     return d_lhs.astype(wide if wide_rows else lhs.dtype), sides, None
 
 
-def _written(consumers: tuple, d_lhs) -> tuple:
-    """A rows' cotangent's consumers (`_input_cotangents`') of its stored cotangent, as written."""
-    hook, sides, _, dtypes = consumers
-    return tuple(out.astype(dt) for out, dt in zip(as_tuple(hook(d_lhs, *sides)), dtypes, strict=True))
+def _unhooked(where: str) -> selection.KernelRefused:
+    """A rows' cotangent's consumers refused but `where` they fuse (`_pulled`'s hook): the program as written."""
+    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+        "cotangent_side", f"a rows' cotangent's consumers fuse in a plain call's input gradient, {where}"), iter(()))
 
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:

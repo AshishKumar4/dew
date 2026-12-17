@@ -196,8 +196,8 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
     `hooks.RowsCotangent`), its sides read by the cotangent's dimensions they span, a tile and a value a row,
     and compute the step as written (`jax.jit`: the input gradient stored, then its consumers), bit for bit:
     an add then a multiply, which no compiler contracts into one rounding (a multiply then an add, XLA's CPU
-    fusion contracts as written and an interpreted epilogue does not). A product XLA runs takes no hook: its
-    input gradient and its consumers run as written (`gemm_route.consumed`)."""
+    fusion contracts as written and an interpreted epilogue does not). A product XLA runs takes no hook
+    (`gemm_route.consumed`): its hook refused, the program kept as written."""
     import dew
     from dew.nn.kernels import grouped_matmul, tuning
 
