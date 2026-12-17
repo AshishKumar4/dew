@@ -164,6 +164,26 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     assert not scans, scans
 
 
+def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():
+    """A QSA decoder's cached prefill of 12 tokens over 96 slots, windows of two: its window writes gather the
+    raw keys of the six windows it closes, 12 rows a row (`closed_windows_compact`), where they gathered a
+    window for every key it writes (24)."""
+    capacity, length = 96, 12
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    ids = jnp.zeros((2, length), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+
+    def prefill(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    traced = jax.make_jaxpr(prefill)(params, cache, ids)
+    raw = (2, capacity, QSA_FIELDS["indexer_head_dim"])
+    pooled = [eq.outvars[0].aval.shape[1] for eq in programs.equations(traced.jaxpr)
+              if eq.primitive.name == "gather" and tuple(eq.invars[0].aval.shape) == raw]
+    assert pooled and max(pooled) == length, pooled
+
+
 SCANS = {"cumsum", "cummax", "cummin", "cumprod", "cumlogsumexp", "sort", "top_k", "argmax", "argmin",
          "reduce_max", "reduce_min", "reduce_sum", "reduce_or", "reduce_and"}
 """The passes a selection over a cache's capacity ran beside its products: running scans, sorts, top-k and
