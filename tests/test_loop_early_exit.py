@@ -187,9 +187,9 @@ def test_an_exit_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
     (`Loop.shared_cache`), its loop over Qwen 3.5's last two layers (a gated delta net, then full attention),
     its weights drawn off their initialization so its rows exit at other passes, generating over a pool of
     pages (`KVCache(page_size=...)`) draws the tokens it draws over a dense cache: each row's exiting pass's
-    keys and values kept at its tokens' slots, through the pages its table names (`kv_retention.kept_rows`), its
-    recurrent state by its row (row 17480: a pool of pages kept no row's own, and the exit was refused over
-    one; its review: a loop over the linear layers alone kept no pool)."""
+    keys and values kept at its tokens' slots, through the pages its table names (`kv_retention.kept_rows`),
+    its recurrent state by its row (row 17480: a pool of pages kept no row's own, and the exit was refused
+    over one; its review: a loop over the linear layers alone kept no pool)."""
     from test_confidence_exit import _perturbed
 
     from dew.nn.kernels import generation
@@ -214,8 +214,8 @@ def test_a_cached_token_exiting_early_keeps_its_exiting_passs_keys_at_its_slot_i
     one cache (`Loop.shared_cache`) over a gated delta net and full attention, exits at its gate's threshold:
     with the threshold between two rows' first-pass gates, one row exits at the first pass and the other runs
     on (`EXIT_PASSES`' chosen), whose later passes write every row's slot; the early row's keys at its token's
-    slot are its first pass's, as a decode of one pass from the same cache writes them (`kv_retention.kept_rows`,
-    row 17480's review: a witness whose rows exited alike read no retention)."""
+    slot are its first pass's, as a decode of one pass from the same cache writes them
+    (`kv_retention.kept_rows`, row 17480's review: a witness whose rows exited alike read no retention)."""
     from test_confidence_exit import _perturbed
 
     from dew.nn.kv_cache import TABLE, KVCache
