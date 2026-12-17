@@ -47,7 +47,7 @@ SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa
          "served qsa, paged, its prefixes shared and spilled": 16,
          "served qsa, paged in threes, its prefixes shared and spilled": 16,
          "served qsa, prompts within its budget": 16,
-         "served qsa, paged, a prefix shared off its second row": 16}
+         "served qsa, paged, its prefix spilled to the host and read back": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -228,7 +228,7 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
                                    "served qsa, paged, its prefixes shared and spilled",
                                    "served qsa, paged in threes, its prefixes shared and spilled",
                                    "served qsa, prompts within its budget",
-                                   "served qsa, paged, a prefix shared off its second row"])
+                                   "served qsa, paged, its prefix spilled to the host and read back"])
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
     """A server of four rows over a QSA decoder, its prompts admitted in the step its rows decode in (a mixed
     step: its decoding rows each reading the keys it keeps, its prompts' queries their selections as bits),
@@ -236,8 +236,8 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
     cache dense or a pool of pages of 4 its rows share; or two rows whose pool of pages of 4, or of 3 that
     windows of two span, shares full pages of their prompts' (`prefix_cache`) and spills pages to a host
     tier, a repeated prompt's indexer keys, places, starts and windows read off the pages it shares as its
-    keys are (`POOLED`), each window in the page its last key closes it in, whichever row first held the
-    prefix (a second row's, two prompts served together and a third repeating the second's after them);
+    keys are (`POOLED`), each window in the page its last key closes it in, its pages spilled to the host
+    by two other rows filling the pool and read back into pages of their own (`Transfers`, `pages_read`);
     or prompts within a budget of 16
     keys, prefilled over a cache at their own width whose queries see all its windows, which carries the
     windows they close into the resident cache of 64 slots their rows draw past the budget in (`_indexed`):
@@ -251,11 +251,14 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
         assert_served_as_exact(task, (Served(12), Served(9)), label, serving={"slots": 4, "capacity": 64},
                                seeds=(SEEDS[label],) * 2, budget=12)
         return
-    if "second row" in label:
+    if "spilled" in label:
+        # Two rows' 16 pages the whole pool: the first prompt's shared pages leave for the host while two
+        # prompts of other first tokens decode, and its repeat reads them back.
         serving = {"slots": 2, "capacity": 32,
-                   "cache": PagedKV(page_size=4, pages=20, prefix_cache=True, host_pages=8)}
-        assert_served_as_exact(task, (Served(9), Served(12), Served(12)), label, serving=serving,
-                               rounds=(2, 1), seeds=(SEEDS[label],) * 2, budget=8)
+                   "cache": PagedKV(page_size=4, pages=16, prefix_cache=True, host_pages=8)}
+        requests = (Served(12), Served(10, flipped=(0,)), Served(11, flipped=(0,)), Served(12))
+        assert_served_as_exact(task, requests, label, serving=serving, rounds=(1, 2, 1),
+                               seeds=(SEEDS[label],) * 2, budget=8)
         return
     if "prefixes" in label:
         # A repeat shares its prompt's full pages before its last token's: eight tokens of pages of 4, nine
@@ -314,17 +317,13 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     assert not owned, owned
 
 
-def test_a_qsa_cached_call_past_its_rows_slots_scores_its_caches_windows_and_keeps_its_named_attention():
+def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keeps():
     """A QSA decoder's cached call of 24 queries over 96 slots (48 windows), its kept keys (24 queries of
     five) past a row's slots: its selections packed as bits over the row's keys (`_bits_kept`: `piece_bits`),
-    the cache's windows scored as it keeps them, normalized and turned for the twelve its call closes alone
-    (where it pooled, normalized and turned the cache's 48 again from its raw keys); and its cached call of
-    four, each a decode row over its kept keys (`_gathered`), under `generation.chosen(attention=
-    "reference")`, runs the reference its caller names, forced (where its compact call took the decode
-    selector's pick)."""
+    the cache's windows scored as it keeps them, normed and turned for the twelve its call closes alone, so
+    no root or rotary angle is taken over the cache's slots or windows (where it pooled the cache's raw keys
+    into a block for each of its 96 slots, normed and turned each)."""
     from jax._src.interpreters import partial_eval
-
-    from dew.nn.kernels import generation
 
     capacity, windows = 96, 96 // QSA_FIELDS["indexer_compress_ratio"]
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
@@ -339,14 +338,9 @@ def test_a_qsa_cached_call_past_its_rows_slots_scores_its_caches_windows_and_kee
     live, _ = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True, instantiate=True)
     rebuilt = [(eq.primitive.name, tuple(var.aval.shape)) for eq in programs.equations(live)
                for var in eq.invars if isinstance(var.aval, ShapedArray)
-               and eq.primitive.name in ("rsqrt", "cos", "sin") and windows in var.aval.shape]
+               and eq.primitive.name in ("rsqrt", "cos", "sin")
+               and {capacity, windows} & set(var.aval.shape)]
     assert not rebuilt, rebuilt
-    with generation.chosen(attention="reference"), generation.routes() as taken:
-        jax.make_jaxpr(call)(params, cache, ids[:, :4])
-    attending_routes = [route for route in taken
-                        if route.choice in (generation.Choice.ATTENTION, generation.Choice.DECODE)]
-    assert attending_routes, taken
-    assert all(route.forced == "reference" for route in attending_routes), attending_routes
 
 
 def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():

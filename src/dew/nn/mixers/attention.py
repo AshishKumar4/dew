@@ -885,8 +885,7 @@ class CausalSelfAttention(nn.Module):
         `serving_kernel._placed`, with the windows it closed); none for a layer of no QSA."""
         if self.qsa is None:
             return ()
-        capacity, ratio = self.ctx.max_seq_len, self.qsa.indexer_compress_ratio
-        width = self.qsa.indexer_head_dim
+        ratio, width = self.qsa.indexer_compress_ratio, self.qsa.indexer_head_dim
         axes = ((3,) if self.mrope_section is not None else
                 (len(self.rotary_axes),) if self.rotary_axes is not None else ())
         dtype = compute_dtype(self, self.ctx.dtype)
@@ -1463,6 +1462,7 @@ class CausalSelfAttention(nn.Module):
                              "a partial_rotary_factor within it or a wider indexer_head_dim builds")
         all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
         traced = self._norm_traced
+        starts = None
         if store is None:
             turn = self._window_turn(lambda first: jnp.take_along_axis(
                 key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1), reach)
@@ -1478,7 +1478,7 @@ class CausalSelfAttention(nn.Module):
             return masking
 
         query = rotate(query, cos, sin)
-        if store is not None:
+        if store is not None and starts is not None:
             if gathers and self._gathers_each(masking, S):
                 return self._gathered(masking, query, store, starts, append,
                                       self._windows_read(store, turn, traced))
@@ -1657,10 +1657,8 @@ class CausalSelfAttention(nn.Module):
             keys, values = (x.reshape(B * S, *x.shape[2:]) for x in (key, value))
             # A query's own sinks (`projected_sinks`, `[B, S, heads]`) its row's; a head's every row's.
             sunk = sinks if sinks is None or sinks.ndim < 3 else apart(sinks)
-            # The call's named implementation kept (`generation.chosen(attention=...)`), its route refusing
-            # a name that reads no compact lengths as any call's does.
             attention = self._decode_attention(apart(query), keys, values, reads.reshape(-1), None, sunk,
-                                               gate=apart(gate), implementation=implementation)
+                                               gate=apart(gate))
             return attention.reshape(B, S, *attention.shape[2:])
         B, S = query.shape[:2]
         blocks, images = groups.block_groups, groups.image_groups
@@ -1914,12 +1912,10 @@ class CausalSelfAttention(nn.Module):
                 "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
                 "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
 
-    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None,
-                          implementation: AttentionImpl = "auto"):
+    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None):
         """One query per row over compact cache slots `[0..reads)` from optional `starts`, gated by `gate`
-        (`_gated_hook`) where given, on `implementation` where the call names one."""
+        (`_gated_hook`) where given."""
         attention = scaled_dot_product_attention(query, key, value, route=route,
-                                                 implementation=implementation,
                                                  output_hook=self._gated_hook(gate),
                                                  **self._decode_call(reads, starts, sinks))
         return checkpoint_name(attention, Residual.CONTEXT)
