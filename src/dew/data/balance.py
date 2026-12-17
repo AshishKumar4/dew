@@ -27,7 +27,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import integer
+from dew._records import JSON, integer
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -103,7 +103,7 @@ def shares_held(position: bytes, count: int) -> bytes:
     return _position.encode(dataclasses.replace(place, plan=held))
 
 
-def _splits(order: object) -> bool:
+def _splits(order: JSON) -> bool:
     """Whether a saved order's description (`dew.data.plan.Plan.order`) balances its batch among
     microbatches (`WorkBalance.split`)."""
     match order:
