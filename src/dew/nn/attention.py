@@ -50,7 +50,6 @@ from .attention_masks import (
     KeyBits,
     combined_attention_mask,
     key_spans,
-    keys_whole_beside,
     repeat_kv_heads,
     visibility_mask,
     visible_rows,
@@ -1193,7 +1192,6 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
             key_value_seq_lengths=key_value_seq_lengths,
             dropout_rate=rate, dropout_seed=words, visibility=visibility), output_hook)
     else:
-        key, value = keys_whole_beside(query, key, value)
         out = kernel(query, key, value, causal=causal, sliding_window=sliding_window,
                      mask=mask, bias=bias, sinks=sinks, segment_ids=segment_ids,
                      key_value_seq_lengths=key_value_seq_lengths,

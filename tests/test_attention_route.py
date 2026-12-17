@@ -1104,10 +1104,10 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
     """A causal decoder's first training step (`Trainer.fit`) on two devices under a mesh whose every axis is
     Explicit (`MeshSpec(explicit=MESH_AXES)`), its rows on the data axis or its tokens split over a sequence
     axis of two, under SGD or SGD clipped by QK-Clip (`scale_by_qk_clip`, which asks the step for its
-    attention logits' maxima, `max_attention_logits`): its attention and its maxima's probe each read every
-    query's keys whole along the sequence (`keys_whole_beside`), so the step trains the variables the same
-    devices' mesh of Auto axes trains, bit for bit, where a product of queries and keys each typed on the
-    sequence axis placed its scores there twice and the step refused to trace."""
+    attention logits' maxima, `max_attention_logits`): its maxima's probe reads every query's keys whole along
+    the sequence, so the step trains the variables the same devices' mesh of Auto axes trains, bit for bit,
+    where the probe's product of queries and keys each typed on the sequence axis placed its scores there
+    twice and the step refused to trace."""
     import optax
     from test_causal_transformer import VOCAB, tiny
 

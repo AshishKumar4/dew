@@ -299,14 +299,13 @@ def with_key_starts(mask: jax.Array | None, starts: jax.Array | None, key_length
                            key_value_seq_starts=starts)
 
 
-def keys_whole_beside(query: jax.Array, *keys: jax.Array) -> tuple[jax.Array, ...]:
-    """Each of `keys` (a call's keys and values, `[..., length, heads, width]`) with no Explicit mesh axis
-    splitting its sequence that splits `query`'s, as their types place them: every query reads every key,
-    and a product of operands split over one axis on both its free dims would place its scores on that axis
-    twice, which no sharding holds. The one seam every product of a call's queries and whole keys reads
-    through (`dew.nn.attention.scaled_dot_product_attention` where no sequence exchange splits the call,
-    `max_attention_logits`' QK-Clip probe); each as it lies where the queries' sequence is split over no
-    Explicit axis."""
+def _keys_whole_beside(query: jax.Array, *keys: jax.Array) -> tuple[jax.Array, ...]:
+    """Each of `keys` (`[..., length, heads, width]`) with no Explicit mesh axis splitting its sequence that
+    splits `query`'s, as their types place them: every query reads every key, and a product of operands split
+    over one axis on both its free dims would place its scores on that axis twice, which no sharding holds
+    (`max_attention_logits`' product of a call's queries and whole keys, where the attention itself exchanges
+    its sequence's shards, `sequence_parallel_attention`); each as it lies where the queries' sequence is
+    split over no Explicit axis."""
     def spec_of(x: jax.Array) -> tuple:
         spec = tuple(jax.typeof(x).sharding.spec)
         return spec + (None,) * (x.ndim - len(spec))
@@ -342,7 +341,7 @@ def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = Fal
     it already.
     """
     heads = query.shape[-2]
-    (key,) = keys_whole_beside(query, key)
+    (key,) = _keys_whole_beside(query, key)
     key = repeat_kv_heads(key, heads)
     scale = 1.0 / math.sqrt(query.shape[-1])
     wide = at_least_fp32(jnp.result_type(query.dtype, key.dtype))
