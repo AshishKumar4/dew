@@ -481,15 +481,24 @@ def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.A
     return sums[..., rows, heads, :] / jnp.maximum(counts[rows, heads], 1)[..., None]
 
 
-def device_groups(batch: int) -> int:
-    """The groups of a call's `batch` rows a compacted pass repacks apart (`compacted`): each one device's
-    rows, the devices the mesh in context splits them over (`dew.mesh.row_axes`), so no document moves
-    between devices; one where it splits none."""
+def group_axes(batch: int) -> tuple[str, ...]:
+    """The mesh axes in context that split a call's `batch` rows into the groups a compacted pass repacks
+    apart (`dew.mesh.row_axes`), each group one device's rows; none where it splits none, splits them
+    unevenly, or holds one of them manual already (its rows a device's own)."""
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
-        return 1
-    groups = math.prod(mesh.shape[axis] for axis in row_axes(batch, mesh=mesh))
-    return groups if batch % groups == 0 else 1
+        return ()
+    axes = row_axes(batch, mesh=mesh)
+    if any(axis in mesh.manual_axes for axis in axes) or batch % math.prod(mesh.shape[a] for a in axes):
+        return ()
+    return axes
+
+
+def device_groups(batch: int) -> int:
+    """The groups of a call's `batch` rows a compacted pass repacks apart (`compacted`): each one device's
+    rows (`group_axes`), so no document moves between devices; one where none splits them."""
+    axes = group_axes(batch)
+    return math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in axes) if axes else 1
 
 
 class Repack(NamedTuple):
@@ -619,8 +628,15 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int,
         missed = jnp.any(looping & (placed < 0))
         return source, placed, jnp.where(missed, rows, jnp.sum(row_end > 0))
 
-    source, placed, used = jax.vmap(group)(looping.reshape(groups, rows, length),
-                                           heads.reshape(groups, rows, length), real)
+    # Each group placed on its own devices (`group_axes`): a loop over its documents of its own count, no
+    # device waiting on another's.
+    placing = jax.vmap(group)
+    if groups > 1 and (axes := group_axes(batch)):
+        spec = jax.sharding.PartitionSpec(axes)
+        placing = jax.shard_map(placing, in_specs=(spec,) * 3, out_specs=(spec,) * 3, axis_names=set(axes),
+                                check_vma=False)
+    source, placed, used = placing(looping.reshape(groups, rows, length), heads.reshape(groups, rows, length),
+                                   real)
     plan = Repack(source, placed, jnp.max(used), heads, cap)
     capacities = plan.capacities
     fitted = jnp.sum(jnp.asarray(capacities) < plan.runs(trimmed))

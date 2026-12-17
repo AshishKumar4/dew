@@ -153,6 +153,34 @@ def test_a_compacted_rows_layout_bounds_the_runs_its_documents_lay_out(padded):
     assert int(flash.runs(None)) <= FLASH_PACKED_SEGMENTS == flash.capacities[int(flash.fitted)]
 
 
+def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_alone():
+    """A compacted pass's plan (`loop_stopping.repacked`) of 32 packed rows split over two H100s' data axis
+    (sm90, compile-only), each device's rows a group (`device_groups`): compiled, its placement loop over a
+    group's documents holds no collective, each device placing its own documents (`group_axes`), its one
+    collective the rows and runs every group's plan holds at most (row 17536's review: a loop over every
+    group's documents at once agreed on its condition across the devices at each document placed)."""
+    import re
+
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.backbones.loop_stopping import device_groups, repacked, run_heads
+
+    rows, length = 32, 136
+
+    def plan(looping, segments):
+        made = repacked(looping, run_heads(segments), 2, device_groups(rows))
+        return made.used, made.fitted, made.source
+
+    arguments = (jax.ShapeDtypeStruct((rows, length), bool), jax.ShapeDtypeStruct((rows, length), jnp.int32))
+    expected = Expected((("data", 2),), (PartitionSpec("data"),) * 2, frozenset())
+    text = lowered_for(plan, arguments, "sm90", expected).compile().as_text()
+    collective = re.compile(r" (?:all-reduce|all-gather|all-to-all|collective-permute|reduce-scatter)"
+                            r"(?:-start)?\(")
+    gathered = [line for line in text.splitlines() if collective.search(line)]
+    assert gathered and not [line for line in gathered if "while" in line], gathered
+
+
 def test_a_decision_windows_padding_neither_stops_nor_keeps_a_pass_running():
     """A decision window's packed rows (`DecisionInputs.coordinates`: its padding its documents' 0, no tokens
     marked valid): the real tokens a stop pools and waits for (`loop_stopping.call_units`) are its documents'
