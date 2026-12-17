@@ -560,9 +560,6 @@ fn audit_report_to_py<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("rulesets_audited", report.rulesets_audited)?;
-    out.set_item("total_rules", report.total_rules)?;
-    out.set_item("total_fact_only_rules", report.total_fact_only_rules)?;
-    out.set_item("total_union_actions", report.total_union_actions)?;
     let obs = PyList::empty(py);
     for ob in report.obligations {
         let d = PyDict::new(py);

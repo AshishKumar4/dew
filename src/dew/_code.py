@@ -438,13 +438,21 @@ def _listed() -> list[str]:
     """Each Python file of Dew's packages, by its path under `SOURCE`, a module's whose name is no identifier
     among them, but the release's version (`VERSION_FILE`) and a file a link places outside `SOURCE`: a
     listing of the whole tree, which `whole_digest` alone reads (a directory listed is a read of it)."""
-    root = SOURCE.resolve()
+    root = os.path.realpath(SOURCE)
     files = []
     for package in PACKAGES:
-        for path in sorted((SOURCE / package).rglob("*.py")):
-            relative = path.relative_to(SOURCE)
-            if relative != Path("dew", VERSION_FILE) and path.resolve().is_relative_to(root):
-                files.append(relative.as_posix())
+        found = []
+        # A linked directory is not entered, as a recursive glob enters none, and only a linked file can
+        # lead outside `SOURCE`: resolving every path stat'ed each of its parts, seconds on a shared mount.
+        for directory, _, names in os.walk(SOURCE / package):
+            for name in names:
+                path = os.path.join(directory, name)
+                relative = Path(path).relative_to(SOURCE).as_posix()
+                if (name.endswith(".py") and relative != _VERSION_RELATIVE
+                        and not (os.path.islink(path)
+                                 and not os.path.realpath(path).startswith(root + os.sep))):
+                    found.append(relative)
+        files.extend(sorted(found, key=lambda each: each.split("/")))
     return files
 
 
@@ -529,63 +537,68 @@ def _kept_closure(roots: tuple[str, ...], apart: tuple[str, ...] = ()
     module's and each lookup the walk made), so trees whose closures differ (two commits run side by side)
     keep theirs apart and trees whose closures agree share one; none is removed there (a node may be reading
     it: the shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start
-    reads its roots' records the most recently published first (their modification time, which publication
-    sets and nothing changes after), the first its tree holds (`_sound`) serving it, walking nothing. Where
-    none holds (an edited module or another root in the same cache directory), unchanged modules in the
-    closure are lazily reused from the most recent kept record's per-module `entries` (`_seed_from`) and only
-    edited or unseen modules are parsed. Where nothing is kept (a bucket's cache, a read-only home:
-    `dew._cache.keep`), the walk's closure serves the process."""
+    reads its roots' most recently published record alone (its modification time, which publication sets and
+    nothing changes after), serving it where its tree holds it (`_sound`), walking nothing. Where it does not
+    (an edited module, another commit's record published since), unchanged modules in the closure are lazily
+    reused from its per-module `entries` (`_seed_from`), or the largest record's whole where the roots have
+    none, and only edited or unseen modules are parsed: reading every record of a directory many commits
+    share until one held decoded thousands at each cold start. A closure walked apart from code (`closure`'s
+    `apart`) is named apart (`~`, and by its exclusions), its entries seeding walks of its scope alone. Where
+    nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the walk's closure serves the
+    process."""
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots, apart=apart)
     shared = bool(_environment.read("DEW_CODE_DIR"))
     prefix = f"{sys.version_info[0]}.{sys.version_info[1]}-{_policy()[:16]}"
-    # A closure walked apart from code is named by it too (each record states it), one walked whole as before.
+    # A closure walked apart from code is named apart and by its exclusions (each record states them), so no
+    # walk of the whole package takes one as its seed (`_seed_record`); one walked whole as before.
     identity = json.dumps([roots, apart] if apart else roots)
-    named = f"{prefix}-{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
-    candidates = _kept(directory, named) if shared else [directory / named]
+    named = f"{prefix}{'~' if apart else '-'}{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
+    newest = _newest(directory, named) if shared else directory / named
+    found = None if newest is None else read_kept(newest)
     seed: dict[str, JSON] | None = None
-    for kept in candidates:
-        found = read_kept(kept)
-        if isinstance(found, dict):
-            if _sound(found, roots, apart):
-                held, at = found["modules"], found["sites"]
-                assert isinstance(held, list) and isinstance(at, list)
-                return frozenset(map(str, held)), tuple(map(str, at))
-            if seed is None and isinstance(found.get("entries"), dict):
-                seed = found
+    if isinstance(found, dict):
+        if _sound(found, roots, apart):
+            held, at = found["modules"], found["sites"]
+            assert isinstance(held, list) and isinstance(at, list)
+            return frozenset(map(str, held)), tuple(map(str, at))
+        if isinstance(found.get("entries"), dict):
+            seed = found
     if seed is None:
-        seed = _seed_record(directory, prefix, set(candidates))
+        seed = _seed_record(directory, prefix, newest)
     if seed is not None:
-        with _WALK.seeding(_seed_from(seed)):
+        with _WALK.seeding(_seed_from(seed, apart)):
             modules, sites = closure(*roots, apart=apart)
     else:
         modules, sites = closure(*roots, apart=apart)
     sorted_modules = sorted(modules)
-    entries: dict[str, JSON] = {module: [[*part] for part in _WALK.module_entry(module)]
+    entries: dict[str, JSON] = {module: [[*part] for part in _WALK.module_entry(module, apart)]
                                 for module in sorted_modules}
     record: dict[str, JSON] = {"roots": [*roots], **({"apart": [*apart]} if apart else {}),
                                "policy": _policy(),
                                "modules": [*sorted_modules], "sites": [*sites],
                                "digests": {module: _contents(module) for module in sorted_modules},
                                "looked": {name: _TREE.get(name)
-                                          for name in sorted(_WALK.footprint(sorted_modules))},
+                                          for name in sorted(_WALK.footprint(sorted_modules, apart))},
                                "entries": entries}
     own = hashlib.sha256(json.dumps([record["digests"], record["looked"]], sort_keys=True).encode())
-    keep(directory / (f"{named}-{own.hexdigest()[:16]}" if shared else named), record,
-         f"the closure of {', '.join(roots)}", once=shared)
+    kept = directory / (f"{named}-{own.hexdigest()[:16]}" if shared else named)
+    # One another process published already is this record (its name its contents'): none written again.
+    if not (shared and kept.exists()):
+        keep(kept, record, f"the closure of {', '.join(roots)}", once=shared)
     with _making:
         cached = _cross_seeds.get((directory, prefix))
         cached_entries = None if cached is None else cached.get("entries")
-        if not isinstance(cached_entries, dict) or len(entries) >= len(cached_entries):
+        if not apart and (not isinstance(cached_entries, dict) or len(entries) >= len(cached_entries)):
             _cross_seeds[(directory, prefix)] = record
     return modules, sites
 
 
-def _kept(directory: Path, named: str) -> list[Path]:
-    """The records of the roots `named` kept in `directory`, the most recently published first."""
+def _newest(directory: Path, named: str) -> Path | None:
+    """The record of the roots `named` kept in `directory` most recently published, None where none is."""
     if not directory.is_dir():
-        return []
+        return None
 
     def recency(path: Path) -> float:
         try:
@@ -593,12 +606,13 @@ def _kept(directory: Path, named: str) -> list[Path]:
         except OSError:
             return -1.0
 
-    return sorted(directory.glob(f"{named}-*"), key=recency, reverse=True)
+    return max(directory.glob(f"{named}-*"), key=recency, default=None)
 
 
-def _seed_record(directory: Path, prefix: str, tried: set[Path]) -> dict[str, JSON] | None:
-    """The largest kept record in `directory` sharing `prefix` (same Python minor and `_policy`), selected
-    once per `(directory, prefix)` in this process so multiple new roots do not rescan the directory."""
+def _seed_record(directory: Path, prefix: str, tried: Path | None) -> dict[str, JSON] | None:
+    """The largest kept record of a closure walked whole in `directory` sharing `prefix` (same Python minor
+    and `_policy`) but `tried`, selected once per `(directory, prefix)` in this process so multiple new roots
+    do not rescan the directory."""
     cache_key = (directory, prefix)
     with _making:
         if cache_key in _cross_seeds:
@@ -608,7 +622,7 @@ def _seed_record(directory: Path, prefix: str, tried: set[Path]) -> dict[str, JS
     best_path: Path | None = None
     best_key = (-1, -1.0)
     for path in directory.glob(f"{prefix}-*"):
-        if path in tried:
+        if path == tried:
             continue
         try:
             stat = path.stat()
@@ -625,15 +639,19 @@ def _seed_record(directory: Path, prefix: str, tried: set[Path]) -> dict[str, JS
     return selected
 
 
-def _seed_from(record: dict[str, JSON]) -> Callable[[str], SeededModule | None]:
-    """A lazy per-module validator over `record`'s `entries`: called only for modules the active closure
-    reaches, verifying `module`'s path, contents, looked-up names, and queried lazy-package tables (in
-    first-read order, so no file is opened that a fresh walk of `module` would not open)."""
+def _seed_from(record: dict[str, JSON], apart: tuple[str, ...] = ()) -> Callable[[str], SeededModule | None]:
+    """A lazy per-module validator over `record`'s `entries` for a walk apart from the code `apart` names:
+    called only for modules the active closure reaches, verifying `module`'s path, contents, looked-up names,
+    and queried lazy-package tables (in first-read order, so no file is opened that a fresh walk of `module`
+    would not open). A record walked apart from other code seeds none; one walked whole, no module that read
+    an excluded package's table (`Walk.imports`)."""
     digests = record.get("digests")
     looked_map = record.get("looked")
     entries = record.get("entries")
+    recorded = record.get("apart", [])
     if (record.get("policy") != _policy() or not isinstance(digests, dict)
-            or not isinstance(looked_map, dict) or not isinstance(entries, dict)):
+            or not isinstance(looked_map, dict) or not isinstance(entries, dict)
+            or recorded not in ([], [*apart])):
         return lambda module: None
     tree = _TREE
 
@@ -651,6 +669,8 @@ def _seed_from(record: dict[str, JSON]) -> Callable[[str], SeededModule | None]:
                 return None
             parts.append(strings)
         imported, sites, looked_names, tables_used = parts
+        if not recorded and any(beneath(package, apart) for package in tables_used):
+            return None
         if module not in looked_map or tree.get(module) is None or tree.get(module) != looked_map[module]:
             return None
         if _contents(module) != expected:

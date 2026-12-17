@@ -4,9 +4,8 @@ lacks it."""
 
 import base64
 import hashlib
-import importlib.metadata
-import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -303,20 +302,49 @@ def test_a_carried_cudnn_written_over_in_place_is_hashed_again_and_refused(tmp_p
     given_its_own(tmp_path, *loaded(tmp_path, lambda site: None)[:2], 13)
 
 
-def test_a_launch_over_an_unchanged_cudnn_reads_none_of_its_libraries(tmp_path, monkeypatch):
+def test_a_launch_over_an_unchanged_cudnn_reads_none_of_its_libraries(tmp_path):
     """The install a launch found whole is held by its stamp after (row 17167: every launch hashed each
-    library of an unchanged install): the next launch over the same files reads none of them."""
-    spec = importlib.util.spec_from_file_location(
-        "nvgpu_lean_cudnn", Path(__file__).parents[1] / "tools/nvgpu_lean_cudnn.py")
-    cudnn = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cudnn)
+    library of an unchanged install): the next launch over the same files opens none of them, as the
+    interpreter's own audit of every file it opens says; one written over in place, its size and modification
+    time kept, is read again and no longer held."""
     site = tmp_path / "site"
     installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
-    dist, = importlib.metadata.distributions(path=[str(site)])
-    read, hashed = [], cudnn.sha256
-    monkeypatch.setenv("NVGPU_LEAN_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(cudnn, "sha256", lambda path: read.append(path.name) or hashed(path))
-    lib = site / "nvidia/cudnn/lib"
-    assert cudnn.owns(dist, lib) and sorted(read) == sorted(Path(file).name for file in (LIB, ENGINES))
-    read.clear()
-    assert cudnn.owns(dist, lib) and read == []
+    # Each launch's check in a process of its own, auditing the files it opens in the libraries' directory.
+    probe = (
+        "import importlib.metadata, importlib.util, json, os, sys\n"
+        "from pathlib import Path\n"
+        "tool, site, launches = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "spec = importlib.util.spec_from_file_location('nvgpu_lean_cudnn', tool)\n"
+        "cudnn = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(cudnn)\n"
+        "lib = Path(site) / 'nvidia/cudnn/lib'\n"
+        "dist, = importlib.metadata.distributions(path=[site])\n"
+        "opened = []\n"
+        "def audited(event, args):\n"
+        "    path = args[0] if event == 'open' else None\n"
+        "    if isinstance(path, (str, os.PathLike)) and Path(path).parent == lib:\n"
+        "        opened.append(Path(path).name)\n"
+        "sys.addaudithook(audited)\n"
+        "said = []\n"
+        "for _ in range(launches):\n"
+        "    opened.clear()\n"
+        "    said.append([cudnn.owns(dist, lib), sorted(opened)])\n"
+        "print(json.dumps(said))\n")
+
+    def launched(times: int) -> list:
+        ran = subprocess.run(
+            [sys.executable, "-c", probe, str(Path(__file__).parents[1] / "tools/nvgpu_lean_cudnn.py"),
+             str(site), str(times)], env={**os.environ, "NVGPU_LEAN_CACHE": str(tmp_path / "cache")},
+            capture_output=True, text=True, timeout=120)
+        assert ran.returncode == 0, ran.stderr
+        return json.loads(ran.stdout)
+
+    names = sorted(Path(file).name for file in (LIB, ENGINES))
+    assert launched(2) == [[True, names], [True, []]]
+    engines = site / ENGINES
+    before = engines.stat()
+    with engines.open("r+b") as file:
+        file.write(b"nvidia-cudnn-cu12\n")
+    os.utime(engines, ns=(before.st_atime_ns, before.st_mtime_ns))
+    [(held, read)] = launched(1)
+    assert not held and read

@@ -57,3 +57,66 @@ def test_a_step_compiled_ahead_over_a_resume_opens_its_shares_stream_once(tmp_pa
 
 
 
+
+
+def test_a_ramped_run_resumed_under_a_ramp_no_step_of_which_ends_at_its_position_restarts_or_is_refused(
+        tmp_path):
+    """A run of batches of 32 whose ramp starts at 8 records a step, checkpointed at its first step's 8
+    records, resumed under a ramp from 16, no step of which ends there: a relaxed resume starts its data
+    again and trains on to its steps, an exact one refuses the position as another plan's (`PlanChanged`, row
+    17437: the ramp's refusal was no plan's, which ended the relaxed resume too)."""
+    import pytest
+
+    from dew.data.compile import compile
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+
+    def fit(ramp: Ramp, steps: int, data_resume: str):
+        loader = ramped(compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32),
+                                resume=data_resume), ramp)
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
+                          advanced=TrainerAdvanced(data_resume=data_resume))
+        return trainer.fit(loader, steps=steps, log_every=1, checkpoint_every=1)
+
+    fit(Ramp(start=8, increment=24, samples=8), 1, "relaxed")
+    other = Ramp(start=16, increment=16, samples=32)
+    with pytest.raises(PlanChanged):
+        fit(other, 3, "exact")
+    assert int(fit(other, 3, "relaxed").step) == 3
+
+
+def every(row) -> bool:
+    """Every row kept: a filter, which reads an elastic read's order per share."""
+    return True
+
+
+def test_a_ramped_run_over_an_elastic_read_resumed_over_a_global_order_restarts_or_is_refused(tmp_path):
+    """A run whose ramp reads an elastic read (`Pipeline.elastic`), checkpointed at its first step, resumed
+    with the same ramp over the corpus's global order: its position is another lowering's, which a relaxed
+    resume starts the data again past, training on to its steps, and an exact one refuses (`PlanChanged`,
+    row 17437: the global ramp read the elastic one's position as a global count and refused it plainly)."""
+    import pytest
+
+    from dew.data.compile import compile
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+    ramp = Ramp(start=8, increment=24, samples=8)
+
+    def fit(chain, steps: int, data_resume: str):
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
+                          advanced=TrainerAdvanced(data_resume=data_resume))
+        return trainer.fit(ramped(compile(chain, resume=data_resume), ramp), steps=steps, log_every=1,
+                           checkpoint_every=1)
+
+    elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
+    fit(elastic, 1, "relaxed")
+    globally = Pipeline(Memory({"x": x})).repeat().batch(32)
+    with pytest.raises(PlanChanged):
+        fit(globally, 3, "exact")
+    assert int(fit(globally, 3, "relaxed").step) == 3
