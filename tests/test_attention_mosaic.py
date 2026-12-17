@@ -30,11 +30,12 @@ from test_attention_triton import (
 from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
-    assembled, kernel_names,
+    assembled,
     attention as template,
     attention_mosaic,
     attention_mosaic_program,
     attention_route,
+    kernel_names,
     mosaic_sm90,
     refusals,
 )

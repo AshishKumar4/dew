@@ -32,13 +32,14 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
-    assembled, kernel_names,
+    assembled,
     attention as template,
     attention_mosaic,
     attention_mosaic_program,
     attention_route,
     bundles,
     compiling,
+    kernel_names,
     refusals,
     sass,
 )
