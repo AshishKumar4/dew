@@ -612,9 +612,9 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
                     return projections.dot_general(jax.lax.dot_general)(rows, matrix, flat)
 
             traced = jax.make_jaxpr(decoded)(decode, matrix).jaxpr
-            firsts = [eq.params["in_specs"][0] for eq in program_equations(traced)
-                      if eq.primitive.name == "shard_map"]
-            assert [spec_axes(spec) for spec in firsts if spec_axes(spec)] == [{"fsdp"}], firsts
+            specs = [spec for eq in program_equations(traced) if eq.primitive.name == "shard_map"
+                     for spec in eq.params["in_specs"]]
+            assert [spec_axes(spec) for spec in specs if spec_axes(spec)] == [{"fsdp"}], specs
     each = [[np.asarray(leaf) for leaf in leaves] for leaves in alone]
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in each]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in each]))
