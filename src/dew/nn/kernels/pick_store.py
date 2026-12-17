@@ -205,10 +205,10 @@ def _stored(path: str, held: bytes | None, *, merging: bool = False) -> list:
     if held is None:
         return []
     try:
-        data = json.loads(held)["data"]
-        if not isinstance(data, list):
-            raise TypeError(f"its data is no list: {type(data).__name__}")
-        return data
+        entries = json.loads(held)["data"]
+        if not isinstance(entries, list):
+            raise TypeError(f"its entries are no list: {type(entries).__name__}")
+        return entries
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         if merging:
             raise Unmerged(f"the kernel picks at {path} are no store this checkout reads ({error}): they are "
