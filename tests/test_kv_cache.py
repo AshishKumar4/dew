@@ -310,6 +310,7 @@ def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     compile-only H100, moves a slot at a time between host and device memory: every value it places in either
     memory (`device_put`) is a slot of one layer's page, `[1, heads, 1, 1, head_dim]`, none a page or a
     layer's pool (row 17480's review: each token read its page twice and wrote it back whole)."""
+    from jax.core import ShapedArray
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for
 
@@ -337,5 +338,6 @@ def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
         traced.lower().compile()
     # Every value the program places in a memory of its own, at any depth of its loops.
     placed = {tuple(var.aval.shape) for equation in equations(traced.jaxpr)
-              if equation.primitive.name == "device_put" for var in equation.outvars}
+              if equation.primitive.name == "device_put" for var in equation.outvars
+              if isinstance(var.aval, ShapedArray)}
     assert placed == {(1, heads, 1, 1, dim)}, placed
