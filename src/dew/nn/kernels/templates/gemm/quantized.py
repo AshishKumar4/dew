@@ -10,7 +10,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import jax
@@ -78,30 +78,34 @@ def _block_max(acc: jax.Array, block: int) -> jax.Array:
     if _EPILOGUE_LAYOUT.get() is None and columns % block == 0:
         return jnp.repeat(largest_magnitude(acc.reshape(rows, columns // block, block), -1), block, axis=1)
     words = magnitude_words(acc)
-    block_id = _block_ids(acc.shape, block)
     peaks = jnp.zeros_like(words)
     for group, peak in enumerate(_blocks_reduced(words, block, words.dtype.type(0))):
-        peaks = jnp.where(block_id == group, jax.lax.broadcast_in_dim(peak, acc.shape, (0,)), peaks)
+        peaks = jnp.where(_in_block(acc.shape, group, block), jax.lax.broadcast_in_dim(peak, acc.shape, (0,)),
+                          peaks)
     return jax.lax.bitcast_convert_type(peaks, acc.dtype)
 
 
-def _block_ids(shape: tuple[int, ...], block: int) -> jax.Array:
-    """Each column's `block`-column group (`block` a power of two) of a tile of `shape`: its column's iota
-    shifted, as a warpgroup's accumulator layouts lower it."""
-    return jax.lax.broadcasted_iota(jnp.int32, shape, 1) >> jnp.int32(block.bit_length() - 1)
+def _in_block(shape: tuple[int, ...], group: int, block: int) -> jax.Array:
+    """Whether each column of a tile of `shape` is in its `group`th `block`-column group: its column's iota
+    within the group's `[start, stop)`, constants of the trace, any block (an indexer's three heads' sums
+    as an NVFP4 block's sixteen), as a warpgroup's accumulator layouts lower it."""
+    column = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+    return (column >= group * block) & (column < (group + 1) * block)
 
 
-def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.max) -> list[jax.Array]:
+def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.max) -> Iterator[jax.Array]:
     """Each `block`-column group's row reduction (`reduce`: maxima, or sums with a `fill` of zero) of `values`
-    (`[rows, columns]`): one row reduction a group, its columns selected by their group (`_block_ids`), the
-    others `fill`, the form Mosaic GPU lowers in a warpgroup's accumulator layouts (tcgen05's and WGMMA's),
-    where a reshape to the blocks and its transpose has no lowering (row 12721); one group's, its row
-    reduction alone."""
+    (`[rows, columns]`), in turn: one row reduction a group, its columns selected by their range
+    (`_in_block`), the others `fill`, the form Mosaic GPU lowers in a warpgroup's accumulator layouts
+    (tcgen05's and WGMMA's), where a reshape to the blocks and its transpose has no lowering (row 12721);
+    one group's, its row reduction alone. Yielded a group at a time, so a writer stores each as it comes and
+    holds one group's reduction, not every group's (`reduced`, `summed_blocks`)."""
     groups = values.shape[1] // block
     if groups == 1:
-        return [reduce(values, axis=1)]
-    block_id = _block_ids(values.shape, block)
-    return [reduce(jnp.where(block_id == group, values, fill), axis=1) for group in range(groups)]
+        yield reduce(values, axis=1)
+        return
+    for group in range(groups):
+        yield reduce(jnp.where(_in_block(values.shape, group, block), values, fill), axis=1)
 
 
 def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
@@ -499,7 +503,7 @@ def reduced(buffer, piece: jax.Array) -> None:
     tcgen05's 64 columns holds four NVFP4 blocks (row 12721), a Hopper one a block."""
     blocks = buffer.shape[0]
     maxima = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(-jnp.inf))
-    for block, peak in enumerate(maxima):
+    for block, peak in enumerate(maxima):  # each block's row stored as its maximum comes
         buffer[block, :] = peak.astype(buffer.dtype)
 
 
@@ -509,7 +513,7 @@ def summed_blocks(buffer, piece: jax.Array) -> None:
     block, a buffer row a block (`_blocks_reduced`'s row reductions, as `reduced` writes its maxima)."""
     blocks = buffer.shape[0]
     sums = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(0), jnp.sum)
-    for block, total in enumerate(sums):
+    for block, total in enumerate(sums):  # each block's row stored as its sum comes
         buffer[block, :] = total.astype(buffer.dtype)
 
 
@@ -548,7 +552,7 @@ def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
             return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, narrowed=True)
         write = paired if form.packed else summed_blocks if form.summed else reduced
         return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, write=write,
-                             transposed=form.transposed)
+                             transposed=form.transposed, reduces=not form.packed)
 
     return tuple(output(dtype, form) for dtype, form in zip(dtypes, _formed(forms), strict=True))
 
@@ -614,12 +618,8 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None
     share's from its first, `stores._aligned_ladder`): a dense call's, or a grouped one's whose groups are
     whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), not one whose
     tile's share starts mid-tile; a narrowed output (`Form.narrowed`) where the tile's family stores one
-    (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor. A reduced or
-    summed output's blocks are whole accumulator fragments (`issuer.ACCUMULATOR_COLUMNS`), each block's
-    reduction its fragments' own: a B200's indexer scores of three heads, three-column sums, spilled on
-    mma.sync at every tile its certification stepped through (216, 248 and 80 bytes) until none held, where
-    64-column sums and 16-column block scales compile within their registers."""
-    from dew.nn.kernels.templates import bundles, issuer
+    (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
+    from dew.nn.kernels.templates import bundles
 
     narrowed = [form for form in _formed(out_forms) if form is not None and form.narrowed]
     if narrowed:
@@ -637,11 +637,6 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None
                     "of a narrowed output")
         if config.staging is not None and any(config.staging[0] % form.divisor for form in narrowed):
             return f"a chunk of {config.staging[0]} columns holds no whole column groups of a narrowed output"
-    reduced = [form.divisor for form in _formed(out_forms)
-               if form is not None and not (form.packed or form.narrowed)]
-    if any(divisor % issuer.ACCUMULATOR_COLUMNS for divisor in reduced):
-        return (f"a reduced or summed output's blocks of {reduced} columns are whole "
-                f"{issuer.ACCUMULATOR_COLUMNS}-column accumulator fragments")
     unit = _chunk_unit(out_forms)
     if unit is None:
         return None
