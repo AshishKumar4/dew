@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, VALID_ROWS, Batch
+from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, TOKENS, TRAINING_FLOPS, VALID_ROWS, Batch
 from dew.data.dataset import rows_of, take_batch
 from dew.nn.sharding import explicit_placement
 from dew.objectives.base import Objective
@@ -25,8 +25,6 @@ from dew.state import TokenCount
 if TYPE_CHECKING:
     from dew.data.pipeline import DeviceStep
 
-TRAINING_FLOPS = "__dew_training_flops"
-TOKENS = "__dew_real_tokens"
 
 
 def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Batch, *, count_model: bool,
