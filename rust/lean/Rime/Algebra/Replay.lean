@@ -1535,4 +1535,235 @@ theorem guard_level_spec {t : RuleTable} (cert : EquationalCert) (M : Model cert
       exact hb hbt
     · rw [if_neg' hbt]; simp
 
+
+/-- The table's guards are well laid out: each row's guards a span of `guards`, each guard's
+arguments a span of `guard_args`. -/
+def GuardsLaid (t : RuleTable) : Prop :=
+  t.guard_rows.length = t.levels.length + 1 ∧ SpansOk (vdims t.guard_rows) t.guards.length ∧
+    t.guard_indptr.length = t.guards.length + 1 ∧
+    SpansOk (vdims t.guard_indptr) t.guard_args.length
+
+/-- How many of the `n` guards from `g0` cite a premise. -/
+def citesUpTo (t : RuleTable) (g0 : ℕ) : ℕ → ℕ
+  | 0 => 0
+  | n + 1 => citesUpTo t g0 n + if citesG t.guards.val[g0 + n]! then 1 else 0
+
+theorem citesUpTo_mono (t : RuleTable) (g0 : ℕ) {m n : ℕ} (h : m ≤ n) :
+    citesUpTo t g0 m ≤ citesUpTo t g0 n := by
+  induction n with
+  | zero => simp_all
+  | succ n ih =>
+    rcases Nat.lt_or_eq_of_le h with h | h
+    · have := ih (by omega); simp only [citesUpTo]; split <;> omega
+    · rw [h]
+
+/-- `premise_count(t, r)`: how many of row `r`'s guards cite a premise. -/
+theorem premise_count_spec (t : RuleTable) (hg : GuardsLaid t) (r : Std.Usize)
+    (hr : r.val < t.levels.length) :
+    premise_count t r ⦃ c => c.val = citesUpTo t (vdims t.guard_rows)[r.val]!
+      ((vdims t.guard_rows)[r.val + 1]! - (vdims t.guard_rows)[r.val]!) ⦄ := by
+  obtain ⟨hgl, hgsp, -, -⟩ := hg
+  unfold premise_count premise_count_loop
+  have hipl : t.guard_rows.length = t.guard_rows.val.length := rfl
+  have hipv : (vdims t.guard_rows).length = t.guard_rows.length := by simp [vdims]
+  have hget : ∀ k, k < t.guard_rows.length →
+      (t.guard_rows.val[k]!).val = (vdims t.guard_rows)[k]! := by
+    intro k hk
+    rw [getElem!_pos t.guard_rows.val k hk, getElem!_pos (vdims t.guard_rows) k (by omega)]
+    simp [vdims]
+  have h01 : (vdims t.guard_rows)[r.val]! ≤ (vdims t.guard_rows)[r.val + 1]! :=
+    spans_mono hgsp _ (by omega)
+  have h1le : (vdims t.guard_rows)[r.val + 1]! ≤ t.guards.length := spans_le_last hgsp _ (by omega)
+  have hcap : t.guards.val.length ≤ Usize.max := t.guards.property
+  have hgl' : t.guards.length = t.guards.val.length := rfl
+  step with alloc.vec.Vec.index_usize_spec as ⟨g0, hg0⟩
+  have hg0v : g0.val = (vdims t.guard_rows)[r.val]! := by
+    rw [← hget r.val (by omega), getElem!_pos t.guard_rows.val r.val (by omega), hg0]
+  rw [← hg0v]
+  apply loop.spec_decr_nat
+    (fun (st : Std.Usize × Std.Usize) => t.guards.length - st.2.val)
+    (fun st => g0.val ≤ st.2.val ∧ st.2.val ≤ (vdims t.guard_rows)[r.val + 1]! ∧
+      st.1.val = citesUpTo t g0.val (st.2.val - g0.val))
+  · rintro ⟨count, g⟩ ⟨hgg, hg1, hc⟩
+    dsimp only at hgg hg1 hc ⊢
+    unfold premise_count_loop.body
+    step with Usize.add_spec as ⟨r1, hr1⟩
+    step with alloc.vec.Vec.index_usize_spec as ⟨e, he⟩
+    have hev : e.val = (vdims t.guard_rows)[r.val + 1]! := by
+      rw [← hr1, ← hget r1.val (by omega), getElem!_pos t.guard_rows.val r1.val (by omega), he]
+    by_cases hlt : g.val < e.val
+    · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hlt)]
+      step with alloc.vec.Vec.index_usize_spec as ⟨gd, hgd⟩
+      rw [cites_eq]
+      simp only [bind_ok]
+      have hcount : (if citesG gd then count.val + 1 else count.val) ≤ Usize.max := by
+        have : count.val ≤ g.val - g0.val := by
+          rw [hc]
+          exact le_trans (citesUpTo_mono t g0.val (le_refl _)) (by
+            clear hc; induction (g.val - g0.val) with
+            | zero => simp [citesUpTo]
+            | succ n ih => simp only [citesUpTo]; split <;> omega)
+        split <;> omega
+      split
+      · rename_i hcg
+        step with Usize.add_spec as ⟨c1, hc1⟩
+        step with Usize.add_spec as ⟨g2, hg2⟩
+        refine ⟨by omega, by omega, ?_, by omega⟩
+        rw [hc1, hg2, show g.val + 1 - g0.val = (g.val - g0.val) + 1 by omega, citesUpTo,
+          show g0.val + (g.val - g0.val) = g.val by omega,
+          getElem!_pos t.guards.val g.val (by omega), ← hgd, if_pos' hcg, hc]
+      · rename_i hcg
+        simp only [bind_ok]
+        step with Usize.add_spec as ⟨g2, hg2⟩
+        refine ⟨by omega, by omega, ?_, by omega⟩
+        rw [hg2, show g.val + 1 - g0.val = (g.val - g0.val) + 1 by omega, citesUpTo,
+          show g0.val + (g.val - g0.val) = g.val by omega,
+          getElem!_pos t.guards.val g.val (by omega), ← hgd, if_neg' hcg, Nat.add_zero, hc]
+    · rw [if_neg' (fun e' => hlt ((UScalar.lt_equiv _ _).mp e'))]
+      simp only [WP.spec_ok]
+      rw [hc, show g.val = (vdims t.guard_rows)[r.val + 1]! by omega]
+  · exact ⟨le_refl _, by show g0.val ≤ _; omega, by simp [citesUpTo]⟩
+
+
+/-- `guards_level`'s loop: unless it failed, the guards of row `r` before `g` hold at the level
+so far, `next` counting the premises they cited. -/
+def GuardsUpTo {cert : EquationalCert} {t : RuleTable} (M : Model cert t) (g0 g1 : ℕ)
+    (bound : Slice Std.Usize) :
+    Level × Option CertFault × Std.Usize × Std.Usize → Prop
+  | (level, fault, next, g) => fault = none → g0 ≤ g.val ∧ g.val ≤ g1 ∧
+    next.val = citesUpTo t g0 (g.val - g0) ∧ ∀ g', g0 ≤ g' → g' < g.val →
+      GuardWant M level t.guards.val[g']!
+        ((spanOf t.guard_indptr t.guard_args.val g').map (fun a => (bound.val[a.val]!).val))
+
+/-- `guards_level(r, bound, premises)` at step `i`: where it gives a level, each of row `r`'s
+guards holds of the nodes `bound` binds its arguments to, at that level. -/
+theorem guards_level_spec {t : RuleTable} (cert : EquationalCert) (M : Model cert t)
+    (rp : Replay) (i r : Std.Usize) (bound premises : Slice Std.Usize)
+    (hlen : rp.concls.length = i.val) (hv : Valid M rp) (hgl : GuardsLaid t)
+    (hr : r.val < t.levels.length)
+    (hargs : ∀ g, (vdims t.guard_rows)[r.val]! ≤ g → g < (vdims t.guard_rows)[r.val + 1]! →
+      ∀ a ∈ spanOf t.guard_indptr t.guard_args.val g, a.val < bound.length)
+    (hprem : premises.length = citesUpTo t (vdims t.guard_rows)[r.val]!
+      ((vdims t.guard_rows)[r.val + 1]! - (vdims t.guard_rows)[r.val]!))
+    (hprim : ∀ p (want : Slice Std.Usize), prim_holds cert.terms p want ⦃ b => b = true →
+      PrimHolds cert p (want.val.map (·.val)) ⦄) :
+    guards_level cert.terms t rp i r bound premises ⦃ res => ∀ l, res = .Ok l →
+      ∀ g, (vdims t.guard_rows)[r.val]! ≤ g → g < (vdims t.guard_rows)[r.val + 1]! →
+        GuardWant M l t.guards.val[g]!
+          ((spanOf t.guard_indptr t.guard_args.val g).map (fun a => (bound.val[a.val]!).val))
+      ⦄ := by
+  obtain ⟨hgrl, hgsp, hgil, hgisp⟩ := hgl
+  unfold guards_level guards_level_loop
+  have hipl : t.guard_rows.length = t.guard_rows.val.length := rfl
+  have hipv : (vdims t.guard_rows).length = t.guard_rows.length := by simp [vdims]
+  have hget : ∀ k, k < t.guard_rows.length →
+      (t.guard_rows.val[k]!).val = (vdims t.guard_rows)[k]! := by
+    intro k hk
+    rw [getElem!_pos t.guard_rows.val k hk, getElem!_pos (vdims t.guard_rows) k (by omega)]
+    simp [vdims]
+  have h01 : (vdims t.guard_rows)[r.val]! ≤ (vdims t.guard_rows)[r.val + 1]! :=
+    spans_mono hgsp _ (by omega)
+  have h1le : (vdims t.guard_rows)[r.val + 1]! ≤ t.guards.length :=
+    spans_le_last hgsp _ (by omega)
+  have hgl' : t.guards.length = t.guards.val.length := rfl
+  have hcap : t.guards.val.length ≤ Usize.max := t.guards.property
+  have hpl : premises.length = premises.val.length := rfl
+  have hpcap : premises.val.length ≤ Usize.max := premises.property
+  step with alloc.vec.Vec.index_usize_spec as ⟨g0, hg0⟩
+  have hg0v : g0.val = (vdims t.guard_rows)[r.val]! := by
+    rw [← hget r.val (by omega), getElem!_pos t.guard_rows.val r.val (by omega), hg0]
+  rw [← hg0v] at hargs hprem ⊢
+  apply WP.spec_bind (Pₘ := fun (lf : Level × Option CertFault) => lf.2 = none →
+    ∀ g, g0.val ≤ g → g < (vdims t.guard_rows)[r.val + 1]! →
+      GuardWant M lf.1 t.guards.val[g]!
+        ((spanOf t.guard_indptr t.guard_args.val g).map (fun a => (bound.val[a.val]!).val)))
+  · apply loop.spec_decr_nat
+      (fun (st : Level × Option CertFault × Std.Usize × Std.Usize) =>
+        (if st.2.1.isNone then 1 else 0) + (t.guards.length - st.2.2.2.val))
+      (GuardsUpTo M g0.val (vdims t.guard_rows)[r.val + 1]! bound)
+    · rintro ⟨level, fault, next, g⟩ hinv
+      unfold guards_level_loop.body
+      cases fault with
+      | some f =>
+        simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true,
+          ↓reduceIte, WP.spec_ok]
+        intro h
+        cases h
+      | none =>
+        obtain ⟨hgg, hg1, hnext, hall⟩ := hinv rfl
+        simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
+        step with Usize.add_spec as ⟨r1, hr1⟩
+        step with alloc.vec.Vec.index_usize_spec as ⟨e, he⟩
+        have hev : e.val = (vdims t.guard_rows)[r.val + 1]! := by
+          rw [← hr1, ← hget r1.val (by omega), getElem!_pos t.guard_rows.val r1.val (by omega),
+            he]
+        by_cases hlt : g.val < e.val
+        swap
+        · rw [if_neg' (fun h => hlt ((UScalar.lt_equiv _ _).mp h))]
+          simp only [WP.spec_ok]
+          intro _ g' h0 h1
+          exact hall g' h0 (by omega)
+        rw [if_pos' ((UScalar.lt_equiv _ _).mpr hlt)]
+        step with guard_nodes_spec t g bound (by omega) hgisp (hargs g.val hgg (by omega)) as
+          ⟨want, hwant⟩
+        step with alloc.vec.Vec.index_usize_spec as ⟨gd, hgd⟩
+        have hgd' : t.guards.val[g.val]! = gd := by
+          rw [getElem!_pos t.guards.val g.val (by omega), hgd]
+        have hcites : citesG gd = true → next.val < premises.length := by
+          intro hc
+          rw [hnext, hprem]
+          have h1 : citesUpTo t g0.val (g.val - g0.val) <
+              citesUpTo t g0.val (g.val - g0.val + 1) := by
+            simp only [citesUpTo, show g0.val + (g.val - g0.val) = g.val by omega, hgd', hc]
+            simp
+          exact lt_of_lt_of_le h1 (citesUpTo_mono t g0.val (by omega))
+        step with guard_level_spec cert M rp i hlen hv gd (alloc.vec.Vec.deref want) premises next
+          hcites (fun p => hprim p _) as ⟨got, hgot⟩
+        rcases got with l | f
+        · have hl := hgot l rfl
+          simp only [join_eq, cites_eq, bind_ok]
+          split
+          · rename_i hc
+            have hn1 : next.val + 1 ≤ Usize.max := by have := hcites hc; omega
+            step with Usize.add_spec as ⟨n1, hn1'⟩
+            step with Usize.add_spec as ⟨g2, hg2⟩
+            refine ⟨fun _ => ⟨by omega, by omega, ?_, fun g' h0 h1 => ?_⟩, by drop_tac⟩
+            · rw [hn1', hg2, show g.val + 1 - g0.val = (g.val - g0.val) + 1 by omega, citesUpTo,
+                show g0.val + (g.val - g0.val) = g.val by omega, hgd', if_pos' hc, hnext]
+            · by_cases hgg' : g' = g.val
+              · rw [hgg', hgd']
+                apply guardWant_mono M (rankL_join_right level l)
+                simpa [alloc.vec.Vec.deref, hwant, List.map_map, Function.comp_def] using hl
+              · exact guardWant_mono M (rankL_join_left level l) _ _ (hall g' h0 (by omega))
+          · rename_i hc
+            simp only [bind_ok]
+            step with Usize.add_spec as ⟨g2, hg2⟩
+            refine ⟨fun _ => ⟨by omega, by omega, ?_, fun g' h0 h1 => ?_⟩, by drop_tac⟩
+            · rw [hg2, show g.val + 1 - g0.val = (g.val - g0.val) + 1 by omega, citesUpTo,
+                show g0.val + (g.val - g0.val) = g.val by omega, hgd', if_neg' hc, Nat.add_zero,
+                hnext]
+            · by_cases hgg' : g' = g.val
+              · rw [hgg', hgd']
+                apply guardWant_mono M (rankL_join_right level l)
+                simpa [alloc.vec.Vec.deref, hwant, List.map_map, Function.comp_def] using hl
+              · exact guardWant_mono M (rankL_join_left level l) _ _ (hall g' h0 (by omega))
+        · simp only [WP.spec_ok]
+          exact ⟨(fun h => by cases h), by drop_tac⟩
+    · exact fun _ => ⟨le_refl _, by rw [hg0v]; exact h01, by simp [citesUpTo],
+        fun g' h0 h1 => absurd h1 (by omega)⟩
+  · rintro ⟨level, fault⟩ h
+    show (match fault with
+      | none => ok (core.result.Result.Ok level)
+      | some f => ok (core.result.Result.Err f)) ⦃ _ ⦄
+    cases fault with
+    | none =>
+      simp only [WP.spec_ok]
+      intro l hl
+      cases hl
+      exact h rfl
+    | some f =>
+      simp only [WP.spec_ok]
+      intro l hl
+      cases hl
+
 end Rime.Algebra
