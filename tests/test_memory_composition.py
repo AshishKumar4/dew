@@ -5,6 +5,8 @@ FP8 base, Qwix's quantized training and serving; its decode cache across the rou
 choose; its rows split over a mesh's data axis; and a memory held under a field named `network`."""
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -165,6 +167,28 @@ def test_a_looped_memory_decoders_training_step_draws_its_networks_dropout_in_ev
     for one, two in zip(first, again, strict=True):
         np.testing.assert_array_equal(one, two)
     assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
+
+
+def test_a_looped_memory_decoders_decode_draws_its_parameters_and_its_networks_dropout():
+    """A decoder looping its memory layers drawn for a decode (`init(..., decode=True)`) draws every pass's
+    parameters, and its decode, its memories' networks drawing their dropout (Flax's `Dropout`), runs every
+    pass with the call's streams: its logits the same at one key and other at another (row 17288's review:
+    a decode's later passes ran as calls of one program, which carries no stream, so a parameter a later
+    pass draws first found none to draw from, and the networks' dropout none either)."""
+    memory = InContextMemory(network=_DroppedMemory(), heads=2, head_features=8, chunk=4, normalize=True,
+                             learning_rate=Gate(scale=STEP))
+    model, variables, ids = _looped(memory)
+    drawn = nn.unbox(jax.jit(functools.partial(model.init, decode=True))(jax.random.key(0), ids))
+    assert jax.tree.structure(drawn["params"]) == jax.tree.structure(variables["params"])
+
+    @jax.jit
+    def logits(key):
+        return model.apply({**variables, "cache": drawn["cache"]}, ids, decode=True, mutable=["cache"],
+                           rngs={"dropout": key})[0]
+
+    first, again, other = (np.asarray(logits(jax.random.key(seed))) for seed in (1, 1, 2))
+    np.testing.assert_array_equal(first, again)
+    assert not np.array_equal(first, other)
 
 
 def test_a_looped_memory_decoders_cut_count_drawing_its_networks_dropout_draws_as_the_uncut_loop():
