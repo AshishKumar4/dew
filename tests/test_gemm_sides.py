@@ -190,7 +190,7 @@ def test_a_hoppers_hyper_connection_read_runs_one_launch_reading_each_stream_whe
 @pytest.mark.parametrize(("grouped", "kernel", "devices", "dtype"), [
     (False, "mosaic", 1, jnp.bfloat16), (True, "mosaic", 1, jnp.bfloat16), (False, "xla", 1, jnp.bfloat16),
     (False, "mosaic", 1, jnp.float32),
-    pytest.param(False, "mosaic", 2, jnp.bfloat16, marks=pytest.mark.mesh(devices=2))],
+    pytest.param(False, None, 2, jnp.bfloat16, marks=pytest.mark.mesh(devices=2))],
     ids=["dense", "grouped", "xla", "fp32 at the highest precision",
          "dense, its rows split over two devices"])
 def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(grouped, kernel, devices,
@@ -204,11 +204,12 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
     fusion contracts as written and an interpreted epilogue does not). A product XLA runs takes no hook
     (`gemm_route.consumed`): its hook refused, the program kept as written; so does an fp32 product at the
     highest precision, which `_gemm` multiplies as its operands' bf16 parts. Its rows split over two devices
-    (Auto, no axes stated), each device's launch takes its own rows' consumers, its sides split as its
-    rows."""
+    (Auto, no axes stated, the kernel the selector's), each device's launch takes its own rows' consumers,
+    its sides split as its rows: bitwise the step as written on one device."""
+    import contextlib
+
     import dew
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm.hooks import RowsCotangent
 
     bf16, f32 = dtype, jnp.float32
     precision = jax.lax.Precision.HIGHEST if dtype == f32 else None
@@ -229,15 +230,16 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
 
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]), ("data",),
                              axis_types=(jax.sharding.AxisType.Auto,))
-    with (jax.set_mesh(mesh), generation.assumed("sm90", interpreted=True),
-          generation.chosen(grouped_matmul=kernel)):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
-        operands = tuple(jax.device_put(each, split) if each.shape[0] == rows else each for each in operands)
-        with tuning.seen() as launches:
-            hooked = dew.jit(step)(*operands)
+    named = contextlib.nullcontext() if kernel is None else generation.chosen(grouped_matmul=kernel)
+    with generation.assumed("sm90", interpreted=True), named:
         written = jax.jit(step)(*operands)
+        with jax.set_mesh(mesh), tuning.seen() as launches:
+            split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+            hooked = dew.jit(step)(*(jax.device_put(each, split) if each.shape[0] == rows else each
+                                     for each in operands))
+    # The hooked launches: those reading the consumers' two sides (the other contribution, the row scale).
     epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
-                 if isinstance(each.op, grouped_matmul.MosaicGmm) and isinstance(
-                     getattr(each.arguments.arguments["hooks"].epilogue, "source", None), RowsCotangent)}
-    assert epilogues == ({rows // devices} if kernel == "mosaic" and dtype != f32 else set()), launches
+                 if isinstance(each.op, grouped_matmul.MosaicGmm)
+                 and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
+    assert epilogues == ({rows // devices} if kernel != "xla" and dtype != f32 else set()), launches
     np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
