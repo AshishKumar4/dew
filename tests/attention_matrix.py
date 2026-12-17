@@ -15,7 +15,13 @@ from reference_error import assert_as_exact
 from test_attention_mosaic import FED, WGMMA, _residuals
 
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_route, report
+from dew.nn.kernels.templates import (
+    attention as template,
+    attention_mosaic,
+    attention_route,
+    refusals,
+    report,
+)
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 MAINLOOP = "attention_mainloop"
@@ -116,7 +122,7 @@ def _two_launch_pin(op, ba, target, width: str, *, certified: bool = False):
 
 def _routed(call: tuple[tuple[str, str], ...], certified: bool, need_two: bool):
     case = dict(call)
-    certifying = (report.certifying(generation.compile_only_gpus(case["generation"])[0]) if certified
+    certifying = (refusals.certifying(generation.compile_only_gpus(case["generation"])[0]) if certified
                   else contextlib.nullcontext())
     with generation.assumed(case["generation"]), certifying:
         op, ba, target = _backward_op(case)

@@ -652,10 +652,14 @@ def test_form(form):
 """A test whose parameters are generated, one marked from the module's CHECK1_SHARDS literal."""
 
 
-def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci, tmp_path):
+def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci, tmp_path, monkeypatch,
+                                                                           capsys):
     """A generated parameter marked from the file's `CHECK1_SHARDS` literal is a site of its own, its counts
     and line the literal's; an id the plan cannot name, counts but seeds and per_task, or a mark whose counts
-    are not drawn from the literal (a test left unrun) refuses the file."""
+    are not drawn from the literal (a test left unrun) refuses the file, as the commit's own source
+    (`session.Unplannable`): a plan exits PLAN_REFUSED with the refusal's text, which a train grades as the
+    commit's red rather than its machine's (2026-12-16: a mark the planner could not read held three trains
+    as infra)."""
     written(tmp_path, {"test_site.py": GENERATED})
     assert ci.sites("tests/test_site.py") == {
         "test_form[heavy-one]": ci.costs.Mark(units=staged_units(128), per_task=16, line=2, timed=128,
@@ -665,16 +669,33 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
     for entry in ('"test_form[heavy one]": {"seeds": 128, "per_task": 16}',
                   '"test_form[heavy-one]": {"seeds": 128, "per_task": 16, "units": 4}',
                   '"test_form[heavy-one]": {"seeds": 0, "per_task": 16}',
-                  '**{"test_form[heavy-one]": {"seeds": 128, "per_task": 16}}'):
+                  '**{"test_form[heavy-one]": {"seeds": 128, "per_task": 16}}',
+                  '5: {"seeds": 128, "per_task": 16}', '[1]: {"seeds": 128, "per_task": 16}'):
         written(tmp_path, {"test_site.py": GENERATED.replace(
             '"test_form[heavy-one]": {"seeds": 128, "per_task": 16}', entry)})
-        with pytest.raises(SystemExit):
+        with pytest.raises(ci.session.Unplannable):
             ci.plan(30.0, {})
     written(tmp_path, {"test_site.py": "import pytest\nCHECK1_SHARDS = {}\n\n\n"
                                        "@pytest.mark.check1_shards(**{'seeds': 128, 'per_task': 16})\n"
                                        "def test_unplanned():\n    assert False\n"})
-    with pytest.raises(SystemExit):
+    with pytest.raises(ci.session.Unplannable):
         ci.plan(30.0, {})
+    # A mark whose own map tasks pass what one judges' job takes (`costs.MAX_INPUTS`) is refused alike.
+    written(tmp_path, {"test_site.py": GENERATED})
+    over = ci.costs.MAX_INPUTS + 1
+    written(tmp_path, {"test_over.py": "import pytest\n\n\n"
+                                       f"@pytest.mark.shards(units={over}, per_task=1)\n"
+                                       "def test_over():\n    pass\n"})
+    with pytest.raises(ci.session.Unplannable):
+        ci.plan(30.0, {})
+    (tmp_path / "tests/test_over.py").unlink()
+    written(tmp_path, {"test_site.py": "import pytest\nCHECK1_SHARDS = {}\n\n\n"
+                                       "@pytest.mark.check1_shards(**{'seeds': 128, 'per_task': 16})\n"
+                                       "def test_unplanned():\n    assert False\n"})
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["ci.py", "plan", "--target=30", f"--timings={tmp_path / 'none.json'}"])
+    assert ci.main() == ci.PLAN_REFUSED
+    assert not capsys.readouterr().out
 
 
 def test_a_map_task_draws_into_the_artifacts_armada_names_it_and_exits_1_where_its_draws_fail(

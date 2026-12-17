@@ -3,7 +3,7 @@
 A `PreferencePair` step reads records of `chosen` and `rejected` token ids, lists or one-dimensional
 arrays, with `chosen_mask` and `rejected_mask` marking the completion tokens, and lays each pair out as
 one document: with `share`, the prompt both halves begin with (their longest common prefix before either's
-completion) once, then each half's rest continuing it (`dew.batch.Forks`), each token at its own half's
+completion) once, then each half's rest continuing it (`dew.layout.Forks`), each token at its own half's
 place; without, the two halves whole. `preferences` (`dew.data.presets`) packs the documents first-fit
 into windows of two halves' tokens, several pairs a window (`PreferenceWindows`), and the DPO objective
 reduces each pair's halves apart. A mask must run as long as its ids; anything else fails naming the row.
@@ -50,7 +50,7 @@ POSITIONS_KEY = "pair_positions"
 """Batch key holding each token's place in its own half `[B, W]`."""
 
 DOCUMENTS_KEY = "fork_documents"
-"""Batch key holding each token's document in its window `[B, W]` (`dew.batch.Forks`), from 1, 0 on
+"""Batch key holding each token's document in its window `[B, W]` (`dew.layout.Forks`), from 1, 0 on
 padding."""
 
 PARENTS_KEY = "fork_parents"
@@ -64,7 +64,7 @@ and that document's parent there, its completion marks, its half and its place i
 
 
 def window_shape(seq_len: int, *, pairs: int = 1, segments: int | None = None) -> tuple[int, int]:
-    """A window's inputs and its finals, the tail of its halves' final ids (`dew.batch.Coordinates.finals`),
+    """A window's inputs and its finals, the tail of its halves' final ids (`dew.layout.Coordinates.finals`),
     for `pairs` pairs a window whose halves take at most `seq_len` ids: room for the pairs' ids, less the
     two finals the fewest pairs hold (one pair's two halves of `seq_len - 1` inputs each, a pair a window),
     and two finals a pair; with `segments=1` (a model that reads one document a row), one half's row, its
@@ -189,7 +189,7 @@ class PreferencePair(grain.MapTransform):
 class PreferenceWindows(grain.MapTransform):
     """A window of packed pair documents (`PreferencePair`, packed along `TOKEN_FIELDS` into `inputs + 2`
     slots, `pack_of`) as DPO reads it (`window`): each half's final id moved to a tail of `finals`
-    (`dew.batch.Coordinates.finals`), the rest the inputs in their order, its pairs numbered, its documents
+    (`dew.layout.Coordinates.finals`), the rest the inputs in their order, its pairs numbered, its documents
     and, where its pairs share their prompts (`share`), the documents they continue, at most `documents` a
     window."""
 

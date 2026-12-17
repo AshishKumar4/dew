@@ -58,7 +58,7 @@ copy instead (`SegmentLayout.shared_state`: as many as a row holds where None, a
 question at 1): what each question's own row writes before its question, the state there, once, and each
 question's own part after it (`dew.decision.shared_state`).
 
-- **Reading.** The row's forks (`dew.batch.Forks`, `Encoded.forked`): the shared part is a document, and
+- **Reading.** The row's forks (`dew.layout.Forks`, `Encoded.forked`): the shared part is a document, and
   each question's own part a document continuing it. Attention reads the shared part whole and the
   question's own part causally, and a recurrent layer starts each question from the state the shared part
   leaves, its conv after the shared part's last tokens (the backbone's forks, below the decision layer).

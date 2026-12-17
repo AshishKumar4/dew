@@ -13,13 +13,8 @@ from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike
 
 from dew._model_types import wrapper
-from dew.batch import (
-    POSITIONS_FIELD,
-    Coordinates,
-    coordinates as build_coordinates,
-    prefix_sum,
-    token_coordinates,
-)
+from dew.batch import POSITIONS_FIELD
+from dew.layout import Coordinates, coordinates as build_coordinates, prefix_sum, token_coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.flops import MissingFlopsCount, counted_flops, parameter_flops
 from dew.nn.inputs import CrossContext, next_position

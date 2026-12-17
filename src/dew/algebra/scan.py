@@ -876,7 +876,7 @@ def _looped_split(form: linear_scan.Form, held: tuple, values_read: bool, base2:
     carry and its emitted outputs each run the chunk function (`_chunk`, the loop a scan of one token's step)
     from the state entering the chunk. Its chunk function unrolled was a chain of every token's step, which
     the split's e-graph saturated and extracted whole: a 256-token chunk's 6,917 equations, 20 minutes, and
-    egglog's extraction past Python's stack (row 7201)."""
+    recursive extraction past the stack limit (row 7201)."""
     return _direct_split(lambda prepared, h: _chunk(form, held, values_read, base2, h, *prepared))
 
 

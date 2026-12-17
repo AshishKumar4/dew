@@ -17,6 +17,7 @@ from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import decode_attention, decode_launch, tuning
 from dew.nn.kernels.generation import chosen
+from dew.nn.kernels.templates import refusals
 
 pytestmark = pytest.mark.kernel
 
@@ -329,11 +330,10 @@ _PAGED_COMPILED = {
 
 
 def test_a_paged_decode_launch_refused_at_its_split_keeps_it():
-    """A paged decode launch whose split a compile refused (`report.refuse_launch`: a kernel of it spilling)
+    """A paged decode launch whose split a compile refused (`refusals.refuse_launch`: a kernel of it spilling)
     offers that split again, kept (`tuning.Relieved.keeps`): a split sets the grid alone, so no other relieves
     the kernel, and no program is relowered to launch the refused one again (row 16594's sibling)."""
     from dew.nn.kernels import generation, tuning
-    from dew.nn.kernels.templates import report
 
     pages = jax.ShapeDtypeStruct((8, 67, 16, 64), jnp.bfloat16)
     operands = (jax.ShapeDtypeStruct((8, 16, 64), jnp.bfloat16), pages, pages,
@@ -341,9 +341,9 @@ def test_a_paged_decode_launch_refused_at_its_split_keeps_it():
     with generation.assumed("sm90"), tuning.seen() as found:
         jax.make_jaxpr(decode_attention.attend_paged)(*operands)
     (ba,), op = [observed.keyed for observed in found], decode_launch.PAGED_DECODE
-    with generation.assumed("sm90"), report.refusals():
+    with generation.assumed("sm90"), refusals.scope():
         config = op.remaining(ba)
-        report.refuse_launch(op, ba, config, {"paged_decode_attention"})
+        refusals.refuse_launch(op, ba, config, {"paged_decode_attention"})
         assert op.remaining(ba) == config and op.keeps(ba, config), config
 
 

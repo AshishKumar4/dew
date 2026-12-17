@@ -29,7 +29,8 @@ import jax
 import jax.numpy as jnp
 
 from dew._records import ADDED
-from dew.batch import LOOP_PASSES, Coordinates, Variables
+from dew.batch import LOOP_PASSES, Variables
+from dew.layout import Coordinates
 from dew.nn.backbones.looping import refined_point, residual_reads, slot_values
 from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point, later_times
 from dew.nn.precision import at_least_fp32

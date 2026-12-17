@@ -69,7 +69,7 @@ from model_support import decode_through
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 from test_linear_attention import decode_operands, fused_case, fused_inputs
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation

@@ -35,16 +35,8 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import (
-    COORDINATES_FIELD,
-    Coordinates,
-    Variables,
-    merge,
-    prefix_sum,
-    real_slots,
-    token_coordinates,
-    with_validity,
-)
+from dew.batch import COORDINATES_FIELD, Variables, merge
+from dew.layout import Coordinates, prefix_sum, real_slots, token_coordinates, with_validity
 from dew.nn.continuum import (
     HeadTerms,
     Levels,
@@ -1462,10 +1454,10 @@ class CausalTransformer(LinearProducts):
         - `admitted` makes a cached call a serving step's mixed call
           (`dew.nn.inputs.Admitted`).
         - `coordinates` are the tokens' documents, validity and positions as
-          the batch's builder made them (`dew.batch.coordinates`, with the
+          the batch's builder made them (`dew.layout.coordinates`, with the
           packer's `max_segments`, and `right_padded` where each row holds its
           real tokens first); None for one document a row, every token real.
-          Their `forks` make documents that continue another (`dew.batch.Forks`):
+          Their `forks` make documents that continue another (`dew.layout.Forks`):
           each reads its ancestors as its own beginning, attention their keys and a
           recurrent layer the state they leave, a shared prefix computed once. A
           cached call over forks (a speculative tree's verify) follows the row's

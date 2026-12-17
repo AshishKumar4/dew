@@ -34,7 +34,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax import lax
 
 from dew.algebra import scan
-from dew.batch import document_firsts, real_bounds
+from dew.layout import document_firsts, real_bounds
 from dew.mesh import LayoutRefused
 from dew.nn.activations import logistic, silu
 from dew.nn.blocks import normal_kernel
@@ -43,7 +43,7 @@ from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels.recurrence import Hooks, skip_added
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import forked_scan, held_call, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step
@@ -234,7 +234,7 @@ def entered_mamba3(x, dt, A, B, C, lam, theta, carried: Carried, forked, starts,
     """`chunk_mamba3` over a forked call (`dew.nn.linear.forked_scan`), in one pass whatever its depth:
     `carried`'s leaves `[B, 1, ...]` the row's start (a cache's carry, or zero), `forked` the call's
     `(loads, stores, held)` (`recurrence_chunk.Chunk.loads`), each of `starts`' documents (the row's first
-    slot beginning one, `dew.batch.document_firsts`) continuing table slot `loads[d]` (one, the start; past
+    slot beginning one, `dew.layout.document_firsts`) continuing table slot `loads[d]` (one, the start; past
     one, the final carry of the earlier document that stored it; zero, none) and storing its own in
     `stores[d]`. Each document's angles run on from its source's (a scan over the row's documents, a carry
     of angles each), its first real token writes its source's last token again at its `(1 - lambda) dt` (the
@@ -397,7 +397,7 @@ class Mamba3(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`), each from the carry its parent leaves (`entered_mamba3`, `forked_scan`); no mask or
+    (`dew.layout.Forks`), each from the carry its parent leaves (`entered_mamba3`, `forked_scan`); no mask or
     bias, which a recurrence reading every earlier token of its document has no way to narrow."""
 
     emb_features: int
@@ -550,6 +550,18 @@ class Mamba3(nn.Module):
             def recur(operands, valid, carried):
                 # A decoding row's token stepped, a sequence's tokens chunked, from `carried` where held.
                 values, dt, A, B, C, lam, theta = operands
+                if carried is not None and is_staged():
+                    # A staged call's few tokens (`kv_cache.staged`, row 17289), each a decode token's step:
+                    # its output, and the carry after each token, from that one pass.
+                    def one(carried, given):
+                        values, dt, A, B, C, lam, theta, real, begins = given
+                        out, moved = step_mamba3(values, dt, A, B, C, lam, theta, carried, valid=real,
+                                                 begins=begins)
+                        return moved, (out, moved)
+
+                    tokens = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), (*operands, valid, starts))
+                    out, after = jax.lax.scan(one, carried, tokens)[1]
+                    return jnp.moveaxis(out, 0, 1), after
                 if carried is not None and values.shape[1] == 1:
                     out, carried = step_mamba3(
                         values[:, 0], dt[:, 0], A[:, 0], B[:, 0], C[:, 0], lam[:, 0], theta[:, 0], carried,

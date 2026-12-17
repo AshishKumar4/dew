@@ -4,7 +4,7 @@ A scoring or training call often holds rows that begin alike: a request's questi
 prompt's labels or completions, a preference pair's two halves, a group's sampled chains. Laid out each
 whole, every row computes the prefix again. `ForkedRows.pack` groups the rows by their longest common
 prefix, lays each group's prefix once as a document and each row's rest as a document continuing it
-(`dew.batch.Forks`), and packs the groups first-fit into windows. A model reads the windows as it reads
+(`dew.layout.Forks`), and packs the groups first-fit into windows. A model reads the windows as it reads
 any packed rows; each row's tokens map back to their slots (`ForkedRows.gathered`), so whatever reads a
 row's outputs reads them in the row's own layout, and a gradient taken through that map sums each shared
 token's cotangent over the rows that hold it, as the rows laid out whole would.
@@ -24,8 +24,9 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 
-from dew.batch import BLOCKS_FIELD, Coordinates, Forks, coordinates
+from dew.batch import BLOCKS_FIELD
 from dew.data.tokens import common_prefix
+from dew.layout import Coordinates, Forks, coordinates
 
 
 @struct.dataclass
@@ -72,7 +73,7 @@ class ForkedRows:
         """A next-token loss's `values` over the windows `[P, W - 1, ...]` (the token at `t + 1`'s at `t`, as
         `TokenScorer.token_scores` gives them over rows whose coordinates carry forks) read for each row,
         `[N, L - 1, ...]`, its token at `t + 1`'s at `t`: each token's value scored from its predecessor
-        (`dew.batch.Forks.predecessors`), zero past a row's end."""
+        (`dew.layout.Forks.predecessors`), zero past a row's end."""
         widened = jnp.pad(values, ((0, 0), (1, 0), *((0, 0),) * (values.ndim - 2)))
         return self.gathered(widened)[:, 1:]
 
@@ -142,7 +143,7 @@ class ForkedRows:
 
 def window_forks(segments: np.ndarray, local: np.ndarray, parent: np.ndarray,
                  documents: int) -> tuple[np.ndarray, np.ndarray]:
-    """A packed window's documents `[W]` and the document each continues `[documents]` (`dew.batch.Forks`),
+    """A packed window's documents `[W]` and the document each continues `[documents]` (`dew.layout.Forks`),
     from each token's row in the window (`segments`, from 1, 0 for padding), its document in its row
     (`local`, from 1) and that document's parent in its row (`parent`, by its local number, 0 for none):
     the window's documents numbered from 1 in the order they stand, each continuing its row's parent's.
