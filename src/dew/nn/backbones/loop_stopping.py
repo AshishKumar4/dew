@@ -397,7 +397,7 @@ def _bucket(sizes: Sequence[int], looping: jax.Array) -> jax.Array:
     return jnp.sum(jnp.asarray(sizes) >= looping) - 1
 
 
-def packed_documents(coordinates: Coordinates | None) -> bool:
+def packs_documents(coordinates: Coordinates | None) -> bool:
     """Whether a call packs documents into its rows, each a stop's unit (`document_units`): several a row
     (`Coordinates.segments`, `max_segments`), each a contiguous run of its row's slots, none continuing
     another (`forks`) and no tail of targets past them (`finals`)."""
@@ -407,9 +407,9 @@ def packed_documents(coordinates: Coordinates | None) -> bool:
 
 def document_units(coordinates: Coordinates | None) -> tuple[jax.Array | None, int]:
     """The units a stop pools its tokens and compacts its passes by (`Stopping.heads`, `cap`): where the call
-    packs documents into its rows (`packed_documents`), each slot's document's first slot `[B, S]`
+    packs documents into its rows (`packs_documents`), each slot's document's first slot `[B, S]`
     (`run_heads`) and the documents a row holds at most; else None and one, each row its one unit."""
-    if not packed_documents(coordinates):
+    if not packs_documents(coordinates):
         return None, 1
     assert coordinates is not None and coordinates.segments is not None
     return run_heads(coordinates.segments), coordinates.max_segments
@@ -675,7 +675,7 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, gat
     document = jnp.where(held, gathered(owner) * length + gathered(plan.heads), -1)
     begins = jnp.concatenate([jnp.ones_like(held[:, :1]), document[:, 1:] != document[:, :-1]], axis=1)
     valid = (None if coordinates.valid is None
-             else jnp.where(held, gathered(jnp.asarray(coordinates.valid, bool)), True))
+             else gathered(jnp.asarray(coordinates.valid, bool)) | ~held)
     positions = coordinates.positions
     if positions is not None and jnp.ndim(positions) > 1:
         positions = jnp.where(held, gathered(positions), 0)

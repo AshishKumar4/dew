@@ -134,7 +134,7 @@ from .loop_stopping import (
     exit_choice,
     exit_log_distribution,
     gate_stop,
-    packed_documents,
+    packs_documents,
     sown_switch,
     stopped_on,
     traced_once,
@@ -1520,7 +1520,7 @@ class _Passes:
     first_exit: tuple | None = None
     """What the first pass's exit run after the passes reads (`_first_exit`): its state, and the publications
     it left where the coda reads the block's (`_coda_reads_block`), else None."""
-    units: tuple | None = None
+    units: tuple = ()
     """The call's real tokens, documents and their most a row (`loop_stopping.call_units`), derived once."""
     exits_apart: bool = dataclasses.field(init=False)
     """Whether the first pass's exit runs after the passes (`first_exit_apart`, a call keeping no cache)."""
@@ -1552,7 +1552,7 @@ class _Passes:
     `compacted`)."""
 
     def __post_init__(self):
-        self.units = call_units(self.inputs) if self.units is None else self.units
+        self.units = self.units or call_units(self.inputs)
         model, loop = self.model, self.loop
         self.span = loop.span(model.num_layers) if self.repeated is None else self.repeated
         self.shared = SharedPassView(self.span) if loop.shared_cache else None
@@ -1579,7 +1579,7 @@ class _Passes:
             coordinates = (None if (metadata := self.inputs.get('attention_metadata')) is None
                            else metadata.coordinates)
             if self.decode or (coordinates is not None and coordinates.max_segments > 1
-                               and not packed_documents(coordinates)):
+                               and not packs_documents(coordinates)):
                 raise ValueError("a row's exit gate pools each of its documents' tokens, which in decode are "
                                  "the tokens so far and in a row whose documents continue one another or end "
                                  "in a tail of targets no document's alone: exit by token there "
