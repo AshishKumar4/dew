@@ -1951,22 +1951,27 @@ def _exchange_shard[Parameters](
         return _exchanged(computed.astype(output_dtype), returned, landed.received, landed.sent,
                           updates=updates), observed
 
+    returned, observed = _rounds(exchanged, rounds, share, most)
+    # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
+    return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
+
+
+def _rounds(exchanged: Callable, rounds: jax.Array, share: int, most: int) -> Projected:
+    """An exchange's rounds (`_exchange_shard`, `_exchange_combined`): `exchanged(start, held)` from each
+    round's start, a round `share` rows a pair of devices, the first's `held` None and each later one's the
+    rounds' before it, as many as the most rows a pair holds (`most`: a device's every slot to one shard, or
+    what a capacity lets it keep) may take, each past the first taken where the routing needs it (`rounds`,
+    every device's alike, from the gathered table); a round's largest magnitudes kept beside the earlier
+    rounds'."""
     def round_of(index, held):
-        # Every device takes the same rounds, from the gathered table; a round's largest magnitudes kept
-        # beside the earlier rounds'.
         def taken(held):
-            returned, observed = exchanged(index * share, held[0])
-            return returned, _largest(held[1], observed)
+            moved, observed = exchanged(index * share, held[0])
+            return moved, _largest(held[1], observed)
 
         return jax.lax.cond(index < rounds, taken, lambda held: held, held)
 
-    returned, observed = exchanged(0, None)
-    # The most rounds any routing takes, a device's every slot sent to one shard; a capacity's bound past
-    # the balanced share alone takes further ones.
-    if most > share:
-        returned, observed = jax.lax.fori_loop(1, -(-most // share), round_of, (returned, observed))
-    # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
-    return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
+    first = exchanged(0, None)
+    return first if most <= share else jax.lax.fori_loop(1, -(-most // share), round_of, first)
 
 
 def _exchange_combined[Parameters](
@@ -2050,16 +2055,7 @@ def _exchange_combined[Parameters](
                         summed).astype(output_dtype)
         return sums, observed
 
-    def round_of(index, held_round):
-        def taken(held_round):
-            summed, observed = exchanged(index * share, held_round[0])
-            return summed, _largest(held_round[1], observed)
-
-        return jax.lax.cond(index < rounds, taken, lambda held_round: held_round, held_round)
-
-    summed, observed = exchanged(0, None)
-    if most > share:
-        summed, observed = jax.lax.fori_loop(1, -(-most // share), round_of, (summed, observed))
+    summed, observed = _rounds(exchanged, rounds, share, most)
     # Each token's rows back where they were sent from, then its shards' sums after its initial term.
     returned = _exchanged(summed, jnp.zeros((count * shards, summed.shape[-1]), summed.dtype), received, sent,
                           updates=exchange_updates(count, shards))
