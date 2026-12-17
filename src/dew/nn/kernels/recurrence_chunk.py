@@ -78,7 +78,7 @@ from .ssd import (
     ssd_kernel_runs,
     unrated_tpu_scan,
 )
-from .templates import base, report as launch_report, scan as block_scan
+from .templates import base, refusals, scan as block_scan
 
 
 def held_chunk(chunk_size: int, key_width: int) -> int:
@@ -1628,13 +1628,13 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     operands = jax.tree.unflatten(structure, varied_alike(leaves))
 
     def training(*operands, **held):
-        # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
+        # Selected and certified as reverse mode runs it, its forward and pullback (`refusals.pulled`),
         # which only a gradient calls, so a trace no gradient reaches (a prefill, a generation) certifies no
         # training launch; selected outside it, eligibility would certify the forward alone and a training
         # step could raise inside its trace. The call's numbers and named kernel are its own (`kernel_of`'s,
         # read at the call): a remat's pullback runs here under its caller's precision and choices. A kernel
         # the call names that refuses it refuses here, where a gradient is traced, not in a forward alone.
-        with launch_report.pulled():
+        with refusals.pulled():
             return run(kernel_of('training', **held), *operands, **held)
 
     primal = functools.partial(run, forward)
@@ -1896,7 +1896,10 @@ def _template_launch(query, key, value, g, beta, state, starts, firsts, skip, fo
                      gate=None, weight=None, **options) -> tuple:
     """The template's launch on each shard: `(operands, specs, out_specs, bound)`, its operands in order with
     their placements (`_shard_specs`), its outputs', and `bound(*local)` the op's arguments and keywords
-    from each shard's operands (`template_rule`'s launch and `template_bind`'s alike)."""
+    from each shard's operands (`template_rule`'s launch and `template_bind`'s alike), the run's scope read as
+    they bind (`recomputed_memory`, `descending_sums`), not as a pullback traces."""
+    from .templates.recurrence.mainloop_backward import descending_sums
+
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], g.ndim)
     P = jax.sharding.PartitionSpec
     walked = ()
@@ -1920,7 +1923,7 @@ def _template_launch(query, key, value, g, beta, state, starts, firsts, skip, fo
         sides = {} if gate is None else {"gate": gate, "weight": weight}
         return (query, key, value, g, beta, state, starts), dict(
             firsts=firsts, skip=skip, forked=None if forked is None else forked.carrying(*given),
-            recomputed=recomputed_memory(), reads=reads, **sides, **options)
+            recomputed=recomputed_memory(), descending=descending_sums(), reads=reads, **sides, **options)
 
     return operands, specs, (four, P(four[0], four[2], None, None)), bound
 

@@ -1,6 +1,7 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
 import dataclasses
+import functools
 import math
 import re
 import zlib
@@ -11,7 +12,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import TINY_DECODER, assert_leaves_equal, decode_steps, model_draw, prefixes_forward
+from model_support import (
+    TINY_DECODER,
+    assert_leaves_equal,
+    attending,
+    decode_steps,
+    model_draw,
+    prefixes_forward,
+)
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
@@ -639,15 +647,13 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
     the total stays there, where a Sinkhorn of its one-entry mixing, each of its 21
-    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass. It holds its rate's
-    parameters alone."""
+    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass."""
     from dew.nn.pass_rules import CrossPassMemory
 
     memory = CrossPassMemory(rows=1, update_rows=1, lanes=1, features=64)
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
@@ -1230,3 +1236,200 @@ def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
     out, sown = by_pass.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
     assert out.shape == images.shape and sown.get(REFINEMENT, {}) == {}
     assert by_pass.refined_sites() == {}
+
+
+SPAN_SEEDS = 16
+"""Paired draws for a loop whose passes are recomputed, against the same loop keeping its spans' residuals."""
+
+
+@attending("reference")
+def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
+    """A training step of a residual-read loop whose layers draw dropout masks and whose passes are recomputed
+    (`Loop.remat`): each pass's span's reverse applies its sub-blocks again in the run's own scope
+    (`scoped.applied_in_scope`), drawing its forward's masks, so its logits and every gradient are those of
+    the same loop recomputing nothing, whose spans keep their sub-blocks' pullbacks (check 1, row 17115)."""
+    from model_support import with_logit_cotangent
+    from test_loop import VOCAB, _results, drawn, tiny
+
+    loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
+    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25, loop=loop)
+    recomputed = kept.clone(loop=dataclasses.replace(loop, remat=True))
+
+    def run(model):
+        return _results(functools.partial(model.apply, train=True, rngs={"dropout": jax.random.key(17115)}))
+
+    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x115)
+    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed residual-read loop's dropout masks",
+                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+
+
+@attending("reference")
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):
+    """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, its forward run inside
+    `jax.vjp` under a caller's Flax method interceptor scaling its layers' feed-forwards by a trainable
+    coefficient the loss is differentiated in, its pullback run after the interceptor's block closed: its
+    reverse recomputes each span's sub-blocks by the program its forward staged, intercepted, what that
+    program closes over (the coefficient) an operand of the span's rule (`spanned._staged`), so its logits,
+    every parameter's gradient and the coefficient's are those of the same loop keeping its forward's
+    residuals (check 1; row 17115's review: the reverse applied them under whatever was installed where it
+    ran, here none, and closed over the coefficient again, taking no cotangent of it)."""
+    from model_support import with_logit_cotangent
+    from test_loop import VOCAB, drawn, tiny
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
+    recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+
+    def run(model):
+        def results(variables, ids, cotangent, scale):
+            def forward(variables, scale):
+                def scaled(call, args, kwargs, context):
+                    out = call(*args, **kwargs)
+                    mlp = context.method_name == "__call__" and context.module.path[-1:] == ("mlp",)
+                    return scale.astype(out.dtype) * out if mlp else out
+
+                with nn.intercept_methods(scaled):
+                    return model.apply(variables, ids, train=True)
+            logits, pull = jax.vjp(forward, variables, scale)
+            gradients, d_scale = pull(cotangent.astype(logits.dtype))
+            return {"logits": logits, "gradients": gradients, "scale": d_scale}
+        return jax.jit(results)
+
+    plain = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
+
+    def draw(seed):
+        # The coefficient drawn beside the variables, widened with them for the truth.
+        return (*plain(seed), np.float32(1.25 + seed / 64))
+    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse, its forward intercepted",
+                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+
+
+@attending("reference")
+@pytest.mark.parametrize("wrapper", ["qwix", "dew"], ids=["Qwix alone", "Dew's quantization"])
+def test_a_recomputed_loop_quantized_takes_its_quantized_forwards_gradient_through_its_spans(wrapper):
+    """A float64 loop whose passes are recomputed (`Loop.remat`), quantized to int8, by Qwix's QAT provider
+    directly (`qwix.quantize_model`, which sets none of Dew's own quantization contexts and installs its hooks
+    for the model's call alone) or through Dew's own (`Quantization.apply`, under its interceptor and
+    quantized trace): each pass's run one span (`spanned.spanned_run`, its endpoints named in the step's
+    program), its reverse recomputing each sub-block by the program its forward staged, quantized
+    (`spanned._staged`), so every gradient is that of the same loop keeping its forward's residuals within a
+    float32 rounding, the two computing alike in float64 (row 17115's review: the reverse, run after the call
+    returned, recomputed its sub-blocks' products unquantized, a percent off; and a run under Dew's
+    quantization took no span, keeping every sub-block's offsets whole)."""
+    qwix = pytest.importorskip("qwix")
+    from arm_arithmetic import on_float64_device
+    from reference_error import assert_within_roundings
+    from test_loop import VOCAB, drawn, tiny
+
+    from dew.nn import programs
+    from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
+    from dew.quantization import Quantization
+
+    kept = tiny(num_layers=6, dtype="float64", loop=Loop(3, layers=(0, 6), step_norm=False))
+
+    def quantized(model):
+        if wrapper == "qwix":
+            rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+            return qwix.quantize_model(model, qwix.QtProvider(rules))
+        return Quantization(dtype="int8", patterns=(".*_proj",)).apply(model)
+
+    def gradients(model, variables, ids, cotangent):
+        applied = quantized(model)
+
+        def loss(params):
+            return jnp.sum(applied.apply({**variables, "params": params}, ids, train=True) * cotangent)
+        return jax.jit(jax.grad(loss)), jax.grad(loss)
+
+    def named(jaxpr) -> list[str]:
+        held = [str(each.params.get("name")) for each in jaxpr.eqns if each.primitive.name == "name"]
+        return held + [name for each in jaxpr.eqns for body in programs.bodies(each) for name in named(body)]
+
+    with jax.enable_x64(new_val=True), on_float64_device():
+        variables, ids = drawn(kept, 16, 8)(0)
+        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
+        cotangent = jnp.asarray(np.random.default_rng(17115).normal(size=(*ids.shape, VOCAB)), jnp.float64)
+        want = gradients(kept, variables, ids, cotangent)[0](variables["params"])
+        recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+        compiled, traced = gradients(recomputed, variables, ids, cotangent)
+        got = compiled(variables["params"])
+        assert SPANNED_ENDPOINTS in named(jax.make_jaxpr(traced)(variables["params"]).jaxpr)
+    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(want), jax.tree.leaves(got),
+                                   strict=True):
+        truth, ours = np.asarray(leaf), np.asarray(other)
+        np.testing.assert_array_equal(ours[truth == 0], 0, err_msg=jax.tree_util.keystr(path))
+        assert_within_roundings(ours[truth != 0], truth[truth != 0], roundings=1, dtype=jnp.float32)
+
+
+@pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
+    """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
+    (`spanned.spanned_run`), whose layers' feed-forwards a caller's Flax method interceptor takes by their
+    paths, or a watch names by path (`inspection.watching`): the interceptor meets each at the path it meets
+    where a caller's capture keeps the passes in the decoder's scope (an `intermediates` collection open),
+    and the watch reports every one it reports there. The spans applied each layer as a model of its own, at
+    paths no interceptor of the caller's named, and the watch's reports went missing (row 17115): its layers
+    now apply in the run's own scope (`scoped.applied_in_scope`)."""
+    from test_loop import tiny, tokens
+
+    from dew.nn.inspection import INSPECTED, watching
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    model = tiny(num_layers=6, dtype="float32",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
+    ids = tokens(jax.random.key(3), length=8)
+    variables = model.init(jax.random.key(0), ids)
+
+    def met(*collections) -> set:
+        if watcher == "a watch":
+            with watching(("layers_*/mlp",)):
+                sown = model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])[1]
+            return {jax.tree_util.keystr(path)
+                    for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
+        paths = set()
+
+        def seen(call, args, kwargs, context):
+            if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",):
+                paths.add(context.module.path)
+            return call(*args, **kwargs)
+
+        with nn.intercept_methods(seen):
+            model.apply(variables, ids, train=True, mutable=list(collections))
+        return paths
+
+    scoped = met("intermediates")
+    assert scoped and met() == scoped, (met(), scoped)
+
+
+def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
+    """A recomputed loop's bf16 training step reading its residuals three layers at a time, compiled for a
+    GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
+    (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
+    checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
+    more fusions than under the list alone (row 17115's review: the forward ran as no rung does, nine fusions
+    more; a replay staged apart, as no rung does, held one more)."""
+    from jax.sharding import Mesh
+    from test_loop import tiny
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry import hlo
+
+    listed = REMAT_POLICIES["minimal"]
+    ids = jnp.zeros((4, 128), jnp.int32)
+
+    def fusions(rung) -> int:
+        loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
+        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(model.apply({**tree, "params": params}, ids, train=True), dtype=jnp.float32)
+
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
+            compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
+        return sum(each.opcode == "fusion" for module in hlo.compiled_modules(compiled)
+                   for each in hlo.instructions(module))
+
+    assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)

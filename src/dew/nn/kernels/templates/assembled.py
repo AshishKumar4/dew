@@ -1,12 +1,11 @@
 """What a compiled program's kernels assembled to, read from the executable's thunks: each Mosaic GPU
 and Pallas-Triton kernel's binary (`binaries`), its registers, stack frame, spills, shared memory and
 ptxas's notes (`Binary`), and the thunks and custom kernels a run launches. A kernel's name carries the
-launch that traced it (`LAUNCH_SUFFIX`, `report.named`), so a binary names its launch and config.
+launch that traced it (`LAUNCH_SUFFIX`, `launch_names.named`), so a binary names its launch and config.
 Certification and the compile gate read them (`report.certified`, tests/kernel_compile.py)."""
 
 import dataclasses
 import math
-import re
 import struct
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
@@ -17,9 +16,7 @@ from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 from jax.extend import mosaic_gpu as mosaic_gpu_records
 
-if TYPE_CHECKING:
-    from dew.nn.kernels.templates.report import Launch
-
+from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, MOSAIC_TARGET, kernel_of, launch_name
 from dew.nn.kernels.templates.sass import (
     moves_of,
     reconfigured,
@@ -30,35 +27,9 @@ from dew.nn.kernels.templates.sass import (
     uses_tmem,
 )
 
-LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
-"""The suffix a kernel's name carries within the launch that traced it (`named`): the digest of its identity
-there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
-KERNEL_FUNCTION = re.compile(r"(?P<kernel>.*)_mosaic_gpu_kernel")
-"""A Mosaic GPU kernel's function in its binary: its kernel's name, the host function's `_mosaic_gpu`
-(jax/experimental/mosaic/gpu/core.py) and GPU outlining's `_kernel`."""
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.refusals import Launch
 
-
-def kernel_of(name: str) -> tuple[str, str | None, str | None]:
-    """`(kernel, identity, index)` of a kernel's `name` as it traced (`named`), its function in its binary
-    or its PTX entry (`KERNEL_FUNCTION`) or its call's location: its name less its suffix, the suffix's
-    digest (`LAUNCH_SUFFIX`), and any XLA uniquification index (`__<digits>`), None where absent."""
-    function = KERNEL_FUNCTION.fullmatch(name)
-    kernel = function.group("kernel") if function else name
-    if not (launch := LAUNCH_SUFFIX.search(kernel)):
-        return kernel, None, None
-    return kernel[:launch.start()], launch.group(1), launch.group(2)
-
-
-def launch_name(kernel: str, launch: str | None, index: str | None = None) -> str:
-    """`kernel`'s name carrying the digest `launch` (`LAUNCH_SUFFIX`) and optional XLA uniquification
-    `index`, as is where None, `kernel_of`'s inverse: the lossless key a kernel's evidence goes by beside its
-    launch (row 12014: written in report.py, read here)."""
-    named = kernel if launch is None else f"{kernel}__l{launch}"
-    return named if index is None else f"{named}__{index}"
-
-
-MOSAIC_TARGET = b"mosaic_gpu_v2"
-"""The custom call target of a Mosaic GPU kernel, which its thunk names (`_mosaic_entries`)."""
 MOSAIC_BINARY = 8
 """The direct gpu_binary field of jaxlib/mosaic/gpu/mosaic_gpu.proto's MosaicGpuKernelProto."""
 SERIALIZED = frozenset({*(f"C751{digit}" for digit in range(6)), "C7519", "C7520"})
@@ -153,7 +124,7 @@ class Binary:
     modelled: int | None = None
     """Registers a consumer thread holds per the model of the launch that traced it
     (`report.RegisterModel.registers`), read at certification so a refusal read back from a stored verdict
-    states it as the certification's own (`report.Miss.modelled`); None where the launch stated none or no
+    states it as the certification's own (`refusals.Miss.modelled`); None where the launch stated none or no
     certification read it."""
 
     spills = property(lambda self: spilled_bytes(self.frame, self.spilled))
@@ -182,7 +153,7 @@ class Binary:
 
     def with_model(self, traced: "Callable[[str], Launch | None]") -> "Binary":
         """This binary with the registers its launch's model stated for its kernel (`modelled`), where
-        `traced` (`report.traced`) knows the launch, else as its record kept them: certification keeps them
+        `traced` (`refusals.traced`) knows the launch, else as its record kept them: certification keeps them
         in the verdict it stores, so a refusal read from a warm store states what a cold one's does."""
         stated = None if (owner := self.launched) is None else traced(owner)
         model = None if stated is None else stated.kernels.get(self.kernel)

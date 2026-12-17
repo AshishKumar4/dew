@@ -125,6 +125,15 @@ class RampedStream(Forwarding, Cursored):
             held.setdefault(records, Stage(self._stages[self._ramp.holding(records)].batch, records))
         return tuple(held[records] for records in sorted(held))
 
+    def order_end(self) -> int | None:
+        """The run's count where the order its read stands in ends: its records past the run's record
+        its source was opened at (`_origin`, a restart's, which reopens it at its start), as the phases' last
+        phase ends past the shift its own reopening opened it at (`PhasedStream.order_end`); None where it
+        runs on."""
+        if self._phases is not None:
+            return self._phases.order_end()
+        return None if self._order_records is None else self._origin + self._order_records
+
     def _stage(self, records: int | None = None) -> Stage:
         """The stage `records` (the records read so far) leave the run in."""
         return self._stages[self._ramp.holding(self._records if records is None else records)]
@@ -132,8 +141,7 @@ class RampedStream(Forwarding, Cursored):
     def __next__(self) -> Batch:
         stage = self._stage()
         rows = self._partition.rows(stage.batch)
-        end = self._order_records if self._phases is None else self._phases.order_end()
-        left = None if end is None else end - self._records
+        left = None if (end := self.order_end()) is None else end - self._records
         if left is not None and (left <= 0 or (left < stage.batch and self._tail == "dropped")):
             raise StopIteration
         while self._held is None or rows_of(self._held) < rows:

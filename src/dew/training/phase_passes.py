@@ -17,7 +17,7 @@ import inspect
 import itertools
 import math
 from collections.abc import Collection, Hashable, Iterator, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import numpy as np
@@ -73,31 +73,28 @@ def phase_of(batch: Batch) -> int:
 
 
 def _counting[L, E](objective: Objective[L, E]) -> list[nn.Module]:
-    """`objective`'s program modules the run's count of passes runs (`Objective.counted_programs`): those
-    its counts are admitted against, copied at and priced by."""
-    return [entry.module for entry, counted in zip(objective.program_key(), objective.counted_programs(),
-                                                   strict=True) if counted]
+    """`objective`'s program modules the run's count of passes runs (`ProgramModule.counted`): those its
+    counts are admitted against, copied at and priced by."""
+    return [entry.module for entry in objective.program_key() if entry.counted]
 
 
 def _horizons[L, E](objective: Objective[L, E]) -> tuple[int | None, ...]:
     """The final passes each of `objective`'s modules (`program_key`) trains through
     (`Loop.backprop_steps`), None for one that loops through every pass, loops not at all or runs its own
-    passes (`Objective.counted_programs`)."""
-    return tuple(entry.module.loop.backprop_steps if counted and _looped(entry.module) else None
-                 for entry, counted in zip(objective.program_key(), objective.counted_programs(),
-                                           strict=True))
+    passes (`ProgramModule.counted`)."""
+    return tuple(entry.module.loop.backprop_steps if entry.counted and _looped(entry.module) else None
+                 for entry in objective.program_key())
 
 
 def _counted[L, E](objective: Objective[L, E], passes: int,
                    horizons: Sequence[int | None]) -> list[nn.Module]:
     """`objective`'s modules (`program_key`) with each looped one the run's count runs
-    (`Objective.counted_programs`) run `passes` times, each training through its run's configured final
+    (`ProgramModule.counted`) run `passes` times, each training through its run's configured final
     passes (`horizons`, `_horizons` of the run's own objective) or all of them where `passes` is fewer: a
     module a rung restored at another count keeps the run's horizon, not the one that count clamped it to;
     every other module as it is."""
-    return [_passed(entry.module, passes, horizon) if counted else entry.module
-            for entry, counted, horizon in zip(objective.program_key(), objective.counted_programs(),
-                                               horizons, strict=True)]
+    return [_passed(entry.module, passes, horizon) if entry.counted else entry.module
+            for entry, horizon in zip(objective.program_key(), horizons, strict=True)]
 
 
 def _passed(module: nn.Module, passes: int, trained: int | None) -> nn.Module:
@@ -257,14 +254,21 @@ class PhasePasses[L, E]:
         its fit's `trained`), each other up to the last of them null: a resume may append phases or change
         those its run has not trained, as its data's position allows; a
         checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
-        which a resume compares apart (`numerics_differs`)."""
-        return {**objective.training_record(), **self.passes_record(trained=trained)}
+        which a resume compares apart (`numerics_differs`). Where the run counts passes, the looped modules
+        that run their own whatever its count (`ProgramModule.counted`, a frozen teacher's) by their places
+        among `objective`'s (`own_passes`): a checkpoint written before row 17327 holds none, and its run
+        ran them at its count, which a resume refuses as another computation (row 17351)."""
+        own: list[JSON] = [place for place, entry in enumerate(objective.program_key())
+                           if not entry.counted and _looped(entry.module)]
+        counting = self.sampled is not None or bool(self.counts)
+        return {**objective.training_record(), **self.passes_record(trained=trained),
+                **({"own_passes": own} if own and counting else {})}
 
     def passes_record(self, *, trained: Collection[int] | None = None) -> dict[str, JSON]:
         """The passes part of its `training_record`, the law a count is drawn by and each phase's count,
         which a run states as it is built, before its start is laid out (a configured run's admission,
         `dew.training.startup.passes_differ`)."""
-        sampled = {} if self.sampled is None else {"sampled_passes": asdict(self.sampled)}
+        sampled = {} if self.sampled is None else {"sampled_passes": self.sampled.record()}
         counts: list[JSON] = (list(self.counts) if trained is None else
                               [count if index in trained else None
                                for index, count in enumerate(self.counts[:max(trained, default=-1) + 1])])
@@ -426,27 +430,71 @@ class SampledPasses:
     the unbounded law's mass the cap holds. A draw is a function of the run's key and the microbatch's global
     position alone,
     its place among every microbatch the run dispatched: every process draws alike, and a resume, a replan
-    or a step of another split draws on as the run would have."""
+    or a step of another split draws on as the run would have. `law` 'discrete' draws each of `choices`
+    (counts 1 to `cap`) with chance its `weight` over their sum (row 17375: `{1, 2, 4}` at weights of one's
+    choosing). Each law takes its own parameters alone: a log-normal Poisson count its `mean` and
+    `dispersion`, in their places as written before the discrete law (`SampledPasses(4.0, 0.5, 8)`), a
+    discrete one its `choices` and `weights`, by name. Its `cap` is stated (0, none, is refused)."""
 
-    mean: float
-    dispersion: float
-    cap: int
+    mean: float | None = None
+    dispersion: float | None = None
+    cap: int = 0
     law: str = "lognormal-poisson"
+    _: KW_ONLY
+    choices: tuple[int, ...] = ()
+    weights: tuple[float, ...] = ()
 
-    LAWS: ClassVar[tuple[str, ...]] = ("lognormal-poisson",)
+    LAWS: ClassVar[tuple[str, ...]] = ("lognormal-poisson", "discrete")
 
     def __post_init__(self) -> None:
         if self.law not in self.LAWS:
             raise ValueError(f"a sampled pass count follows one of the laws {list(self.LAWS)}, "
                              f"not {self.law!r}")
+        if self.cap < 1:
+            raise ValueError(f"a sampled pass count's cap is at least one pass, not {self.cap}")
+        if self.law == "discrete":
+            self._discrete()
+            return
+        if self.choices or self.weights:
+            raise ValueError("a log-normal Poisson pass count draws from its mean and dispersion, and takes "
+                             f"no choices or weights, not {self.choices} and {self.weights}")
+        if self.mean is None or self.dispersion is None:
+            raise ValueError("a log-normal Poisson pass count draws from its mean and its dispersion, "
+                             f"not {self.mean} and {self.dispersion}")
         if not (math.isfinite(self.mean) and self.mean > 1):
             raise ValueError("a log-normal Poisson pass count's mean is above 1, its least count, "
                              f"not {self.mean}")
         if not (math.isfinite(self.dispersion) and self.dispersion >= 0):
             raise ValueError("a log-normal Poisson pass count's dispersion is at least 0, "
                              f"not {self.dispersion}")
-        if self.cap < 1:
-            raise ValueError(f"a sampled pass count's cap is at least one pass, not {self.cap}")
+
+    def _discrete(self) -> None:
+        """Refuse a discrete law whose choices or weights draw no count: each choice a count of 1 to `cap`,
+        once, each weight finite and not negative, one a choice, their sum above 0; and one given a mean or
+        a dispersion, which it draws by neither."""
+        if self.mean is not None or self.dispersion is not None:
+            raise ValueError("a discrete pass count draws from its choices and weights, and takes no mean or "
+                             f"dispersion, not {self.mean} and {self.dispersion}")
+        if not self.choices or len(self.choices) != len(self.weights):
+            raise ValueError(f"a discrete pass count draws its choices {self.choices} each at a weight of "
+                             f"its own, not {self.weights}")
+        if len(set(self.choices)) != len(self.choices) or not all(
+                isinstance(choice, int) and 1 <= choice <= self.cap for choice in self.choices):
+            raise ValueError(f"a discrete pass count's choices are counts of 1 to its cap {self.cap}, each "
+                             f"once, not {self.choices}")
+        finite = all(math.isfinite(weight) and weight >= 0 for weight in self.weights)
+        if not finite or sum(self.weights) <= 0:
+            raise ValueError(f"a discrete pass count's weights are finite and not negative, their sum above "
+                             f"0, not {self.weights}")
+
+    def record(self) -> dict[str, JSON]:
+        """The law as a checkpoint's training record holds it (`PhasePasses.passes_record`): its cap and law
+        and the parameters it draws by alone, a log-normal Poisson count's mean and dispersion, as its runs
+        recorded them before the discrete law, a discrete one's choices and weights."""
+        if self.law == "discrete":
+            return {"cap": self.cap, "law": self.law, "choices": list(self.choices),
+                    "weights": list(self.weights)}
+        return {"mean": self.mean, "dispersion": self.dispersion, "cap": self.cap, "law": self.law}
 
     def count(self, key: Sequence[int], position: int) -> int:
         """The pass count of the run's microbatch at global `position` under the run's `key` (its words,
@@ -465,23 +513,33 @@ class SampledPasses:
         the peak's derivative in `n` is the mode less `digamma(n + 1)`), so no count's peak is the difference
         of the exponential's large values; and its integral about its own mode scaled by the peak
         (`_about_mode`), never about `location`, from which a cap low beside the mean moves each count's mass
-        far. Then conditioned on the cap."""
+        far. Then conditioned on the cap. A discrete law's, each choice's weight over their sum."""
+        if self.law == "discrete":
+            chances = np.zeros(self.cap)
+            chances[np.asarray(self.choices) - 1] = self.weights
+            cumulative = np.cumsum(chances / chances.sum())
+            # From the last count drawn on, 1 but for the sum's rounding, which no uniform draw may pass to a
+            # count of no weight.
+            cumulative[int(np.flatnonzero(chances)[-1]):] = 1.0
+            return cumulative
+        assert self.mean is not None and self.dispersion is not None, "a log-normal Poisson law holds both"
+        mean, dispersion = self.mean, self.dispersion
         below = np.arange(self.cap)
         factorials = np.array([math.lgamma(n + 1) for n in below])
-        location = math.log(self.mean - 1) - self.dispersion * self.dispersion / 2
+        location = math.log(mean - 1) - dispersion * dispersion / 2
         if location == -math.inf:
             # A dispersion whose square float64 cannot hold: a count past one is drawn with chance
             # exp(-dispersion² / 8) or less (its rate past its least value), 0 in float64.
             return np.ones(self.cap)
-        if self.dispersion == 0:
+        if dispersion == 0:
             logs = below * location - factorials
         else:
             nodes, weights = np.polynomial.legendre.leggauss(MODE_NODES)
             counts = below[1:, None] + (nodes[None, :] - 1) / 2
-            units = _mode(counts, location, self.dispersion) @ (weights / 2)
-            modes = _mode(below.astype(float), location, self.dispersion)
+            units = _mode(counts, location, dispersion) @ (weights / 2)
+            modes = _mode(below.astype(float), location, dispersion)
             logs = (np.concatenate([[0.0], np.cumsum(units)]) - factorials
-                    + np.array([_about_mode(float(mode), self.dispersion) for mode in modes]))
+                    + np.array([_about_mode(float(mode), dispersion) for mode in modes]))
         probabilities = np.exp(logs - logs.max())
         cumulative = np.cumsum(probabilities / probabilities.sum())
         # The sum's last partial is 1 but for its rounding, which a uniform draw past it must not reach.

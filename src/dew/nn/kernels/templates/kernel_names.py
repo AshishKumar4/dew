@@ -1,12 +1,13 @@
-"""The identity each kernel's name states in this process (`report.named`): what the body a launch traced
-under that name is traced from, which keys the lowerings and counts a run keeps of it
-(`report.kernel_identity`, `report.named_here`), and the pricing traces whose names yield to a run's
-(`pricing`)."""
+"""The identity each kernel's name states in this process (`launch_names.named`): what the body a launch
+traced under that name is traced from, which keys the lowerings and counts a run keeps of it
+(`launch_names.kernel_identity`, `launch_names.named_here`), and the pricing traces whose names yield to a
+run's (`pricing`)."""
 
 import contextlib
 import contextvars
 import dataclasses
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from dew import _cache, _records
@@ -16,14 +17,45 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger("dew.kernels")
 
+LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
+"""The suffix a kernel's name carries within the launch that traced it (`named`): the digest of its identity
+there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
+KERNEL_FUNCTION = re.compile(r"(?P<kernel>.*)_mosaic_gpu_kernel")
+"""A Mosaic GPU kernel's function in its binary: its kernel's name, the host function's `_mosaic_gpu`
+(jax/experimental/mosaic/gpu/core.py) and GPU outlining's `_kernel`."""
+
+
+def kernel_of(name: str) -> tuple[str, str | None, str | None]:
+    """`(kernel, identity, index)` of a kernel's `name` as it traced (`named`), its function in its binary
+    or its PTX entry (`KERNEL_FUNCTION`) or its call's location: its name less its suffix, the suffix's
+    digest (`LAUNCH_SUFFIX`), and any XLA uniquification index (`__<digits>`), None where absent."""
+    function = KERNEL_FUNCTION.fullmatch(name)
+    kernel = function.group("kernel") if function else name
+    if not (launch := LAUNCH_SUFFIX.search(kernel)):
+        return kernel, None, None
+    return kernel[:launch.start()], launch.group(1), launch.group(2)
+
+
+def launch_name(kernel: str, launch: str | None, index: str | None = None) -> str:
+    """`kernel`'s name carrying the digest `launch` (`LAUNCH_SUFFIX`) and optional XLA uniquification
+    `index`, as is where None, `kernel_of`'s inverse: the lossless key a kernel's evidence goes by beside its
+    launch (row 12014: written in report.py, read here)."""
+    named = kernel if launch is None else f"{kernel}__l{launch}"
+    return named if index is None else f"{named}__{index}"
+
+
+
+MOSAIC_TARGET = b"mosaic_gpu_v2"
+"""The custom call target of a Mosaic GPU kernel, which a lowered module and its thunk name (`assembled`)."""
+
 _STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
-"""Each kernel name `report.named` gave in this process, by that name: the full digest of all its body is
-traced from (its launch's identity, the part of its config its emission reads, its form, its own name and the
-portable state its launch was entered in, `report._Pending.context`) and the modules of Dew's whose code it
-runs (`report.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of
-`report._digest` a name holds being shared), or one traced in a state no process can state: no lowering or
-count of a kernel of that name is served or kept (`report.kernel_identity`). Read and written under
-`report._GUARD`."""
+"""Each kernel name `launch_names.named` gave in this process, by that name: the full digest of all its body
+is traced from (its launch's identity, the part of its config its emission reads, its form, its own name and
+the portable state its launch was entered in, `launch_names._Pending.context`) and the modules of Dew's whose
+code it runs (`refusals.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40
+bits of `refusals._digest` a name holds being shared), or one traced in a state no process can state: no
+lowering or count of a kernel of that name is served or kept (`launch_names.kernel_identity`). Read and
+written under `refusals._GUARD`."""
 
 _PRICED: set[str] = set()
 """The names of `_STATED` whose identity a pricing trace stated (`pricing`), which a run's naming replaces."""
@@ -46,7 +78,7 @@ def pricing() -> contextlib.AbstractContextManager[None]:
 
 
 def stated(name: str) -> tuple[str, frozenset[str] | None] | None:
-    """The identity `name` states (`_STATED`), None where none does. Read under `report._GUARD`."""
+    """The identity `name` states (`_STATED`), None where none does. Read under `refusals._GUARD`."""
     return _STATED.get(name)
 
 
@@ -54,7 +86,7 @@ def state(took: str, identity: tuple[str, frozenset[str] | None] | None,
           context: "PriceContext | None") -> None:
     """`took`'s `identity` (`_STATED`; None where no process can state it), named in `context`: a pricing
     trace's where no run's is (`pricing`), a run's replacing a pricing trace's; given from two contexts of
-    runs, or of pricing traces, kept by none (`_said_twice`). Written under `report._GUARD`."""
+    runs, or of pricing traces, kept by none (`_said_twice`). Written under `refusals._GUARD`."""
     priced = _PRICING.get()
     if took in _STATED and priced != (took in _PRICED):
         if priced:

@@ -1815,15 +1815,14 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     from dew.nn.programs import equations
 
     listed = REMAT_POLICIES[rung]
+    local = dataclasses.replace(listed, spanned_local=True)
 
     def products(rung) -> int:
         params, loss = _spanned_step(rung, reads=reads, remat=True)
         program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
         return sum(eqn.primitive is jax.lax.dot_general_p for eqn in equations(program))
 
-    alone, local, none = (products(listed), products(dataclasses.replace(listed, spanned_local=True)),
-                          products(None))
-    assert local == none < alone, (alone, local, none)
+    assert products(local) == products(None) < products(listed)
 
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])

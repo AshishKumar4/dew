@@ -581,6 +581,9 @@ class Call:
     rounded: bool = False
     """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay's prefix
     then one fp32 sum, a head's plain, a key dimension's its compensated sum rounded (`prefix_limbs`)."""
+    descending: bool = False
+    """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
+    (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)

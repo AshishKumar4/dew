@@ -1754,9 +1754,8 @@ kernel launch's trace reads (`options.launch_context` leaves it out)."""
 @contextlib.contextmanager
 def stored_at(*names: str) -> Iterator[None]:
     """Within the block, a module applied apart from the tree it is stored in (a decision model's backbone
-    over its `backbone` subtree, a run's layer applied alone over its row) is stored at `names` under its
-    collections, past where an enclosing block's is: where a parameter it reads by its own scope's path is
-    stored (`stored_path`)."""
+    over its `backbone` subtree) is stored at `names` under its collections, past where an enclosing
+    block's is: where a parameter it reads by its own scope's path is stored (`stored_path`)."""
     token = _STORED_AT.set((*_STORED_AT.get(), *names))
     try:
         yield
