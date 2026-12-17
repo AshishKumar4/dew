@@ -397,15 +397,16 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
     token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
     operands, `decode_kernel`): lowered for an sm103, the decode token's fused kernel, the Mosaic launch
-    that reads the layer's state, is in the verify, the same kernel (its name and its module) over the same
-    typed operands and results, as is every other Mosaic launch the token makes (row 17289's review: its
-    tokens ran the portable recurrence or the stepped rule alone, the decode token's fused kernel switched
-    off by the staging; row 17420: a launch's target and shapes alone matched another kernel's of them)."""
+    that reads the layer's state, is one the verify reaches, the same kernel (its name and its module) over
+    the same typed operands and results, as is every other Mosaic launch the token reaches (row 17289's
+    review: its tokens ran the portable recurrence or the stepped rule alone, the decode token's fused kernel
+    switched off by the staging; row 17420: a launch's target and shapes alone matched another kernel's of
+    them, and a launch no run reaches counted)."""
     import collections
 
     from dew.nn.inputs import ModelInputs
     from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import reached_calls
     from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
     from dew.sampling.text import decode_ops, prefill_state
 
@@ -431,10 +432,10 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
         for step, width in ((decoded, ()), (verified, (block,))):
             given = jnp.zeros((rows, *width), jnp.int32)
             lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
-            # Each Mosaic launch by its kernel's name and module and the typed arrays it reads and returns.
+            # Each Mosaic launch some run reaches (every arm of a conditional, none behind a loop of no
+            # trips) by its kernel's name and module and the typed arrays it reads and returns.
             calls.append(collections.Counter((call.name, call.ir, call.signature)
-                                             for call in kernel_calls(lowered, unrun=True)
-                                             if call.kind == "mosaic_gpu"))
+                                             for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
     token, staged = calls
     # The layer's state `[B, Hv, Dk, Dv]`, which the fused step reads.
     states = {leaf.shape for leaf in jax.tree.leaves(state.cache) if leaf.ndim == 4}
