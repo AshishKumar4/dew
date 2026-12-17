@@ -1423,8 +1423,10 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
             return jnp.pad(values, ((0, 0), (0, chunks * per - positions), *((0, 0),) * (values.ndim - 2)),
                            constant_values=value)
 
-        # Each side's operands cast once, not per slice, as `_forward` casts its table.
-        sides = ((padded(hidden), table.astype(_operand_dtype(products[0], work)), cap, columns, products[0]),
+        # Each side's operands cast once, not per slice, as `_forward` casts its table; the student's table at
+        # its work width, at least fp32, which a bf16 product rounds as it multiplies (`_tile_logits`), so its
+        # cotangent sums over the slices at that width, never rounded to bf16 slice by slice.
+        sides = ((padded(hidden), table.astype(work), cap, columns, products[0]),
                  (padded(reference),
                   reference_table[0].astype(_operand_dtype(products[1], at_least_fp32(reference.dtype))),
                   reference_head.softcap, reference_table[1], products[1]))
