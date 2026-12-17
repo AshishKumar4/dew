@@ -341,6 +341,37 @@ def test_an_mxfp8_kernel_gradient_of_stated_groups_spans_their_whole_steps(gener
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+@pytest.mark.parametrize(("rows", "held", "spans"), [(768, (384, 384), (3,)),
+                                                    (12288, None, tuple(range(2, 129)))],
+                         ids=["stated 3 and 3 steps", "48 groups' 96 steps as they run"])
+def test_an_mx_kernel_gradients_span_is_one_its_walks_boxes_take_fewest(generation_name, rows, held, spans):
+    """Rows 17456 and 17457: an MXFP8 kernel gradient whose walks' slots are each their own
+    (`mosaic.ScaleSpans.ragged`) takes a span among those its walks' boxes take (`SpanWalks.spans`, each the
+    least span copying so many boxes, any length a tensor map's box holds): two stated groups' walks of 3
+    steps span 3, two boxes, where the powers of two took 2, four boxes of eight steps; 48 groups' 96 steps
+    whose rows set their walks as they run span more than one, its copies at most `(96 + 48) // 2` two-step
+    boxes (`SpanWalks.boxes`), where a copy more a walk priced 96 copies at a span of two, as many as a step
+    a box, and ruled spans out."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    depth, width = 2560, 9216
+
+    def gradient(x, dy, sizes):
+        lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
+        return grouped_quantized.MosaicMxTgmm()(
+            lhs.codes.T, rhs.codes.T, sizes if held is None else np.asarray(held, np.int32),
+            out_dtype="float32", interpret=False, dense=False, mx_scales=(lhs.scales, rhs.scales))
+
+    groups = 2 if held is not None else 48
+    with generation.assumed(generation_name), tuning.seen() as launched:
+        jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+                                 jax.ShapeDtypeStruct((groups,), jnp.int32))
+    [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+    assert isinstance(config, tiling.Tiles) and config.scale_span in spans, config
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_order(generation_name):
     """Row 16429 review: three MXFP8 kernel gradients alike in shape, their two groups' sizes traced or stated
     as [384, 384] or [256, 512] (host constants, whose walks its span's candidates read,
