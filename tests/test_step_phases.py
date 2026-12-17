@@ -1740,3 +1740,28 @@ def test_a_run_ending_before_a_phase_that_waits_reads_none_of_it_and_returns(fed
     assert not read, "the run ran a reader of the phase it never entered"
     assert steps == [2]
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]
+
+
+def test_a_checkpoints_phases_position_of_a_damaged_reader_position_is_refused_on_another_share_count():
+    """A phases' position whose reader's position is no base64 (characters a lenient decode drops), in a
+    checkpoint's position table read on another process count (`read_position`): refused as damage
+    (`ValueError`), as the phases' own restore refuses it, never taken for one share's own offset, the
+    topology's change (`PlanChanged`) a relaxed resume starts the data again past (row 17501's review: the
+    table decoded it leniently)."""
+    from saved_positions_support import SAVED
+
+    from dew.checkpoints._step_records import read_position
+    from dew.data.plan import PlanChanged
+
+    loader, steps = SAVED["step_phases"]
+    with contextlib.closing(loader().train(DataPartition())) as written:
+        for _ in range(steps):
+            next(written)
+        held = json.loads(written.get_state())
+    held[_position.STEP_PHASES]["position"] = "AAAA!AAAA"
+    saved = json.dumps(held).encode()
+    table = {"rows": np.frombuffer(saved, np.uint8)[None], "lengths": np.asarray([len(saved)]),
+             "shares": np.asarray([[0, 1]])}
+    with pytest.raises(ValueError) as refused:
+        read_position(table, "a checkpoint", DataPartition(0, 2))
+    assert not isinstance(refused.value, PlanChanged)

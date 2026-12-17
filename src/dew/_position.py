@@ -408,11 +408,11 @@ def saved_plan(position: bytes) -> Mapping[str, object] | None:
 def phase_position(position: bytes) -> bytes | None:
     """The position of the phase's own reader inside a read of phases' `position` (`STEP_PHASES`), or None
     for any other kind, and for one standing in a phase it has read nothing of, whose reader it holds none
-    of (`dew.data.dataset.StepPhases.get_state`)."""
+    of (`dew.data.dataset.StepPhases.get_state`): read whole as its own restore reads it (`phased`), so a
+    checkpoint's position table on another process count (`translates`, `place`) refuses a damaged one as
+    the read would (row 17501's review: decoded leniently there, it was taken for a share's own)."""
     held = _enveloped(position, STEP_PHASES)
-    if held is None or held.get("position") is None:
-        return None
-    return base64.b64decode(text(held["position"], "the saved phase's position"))
+    return None if held is None else phased(held).position
 
 
 def phase_of(place: bytes | Cursor) -> int:
