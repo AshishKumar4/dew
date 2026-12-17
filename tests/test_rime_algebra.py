@@ -22,7 +22,7 @@ from reference_error import assert_as_exact
 
 import _rime
 from dew import algebra
-from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
+from dew._rime.algebra import FactCall, ProgramBuilder, Term, eq, rewrite, var
 from dew.algebra import (
     carry,
     cost,
@@ -239,108 +239,54 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     assert isinstance(carry.CARRIED.ruleset, str)
 
 
-def test_algebra_smt_audit_and_mandatory_z3_proofs():
-    """All compiler and runtime rule actions are accounted for and proven unsat by Z3."""
-    audit = _rime.algebra_smt_audit()
-    obligations = audit["obligations"]
-    classified = audit["classified_non_smt"]
-    audited_sets = set(audit["rulesets_audited"])
-    assert {
-        "facts",
-        "identities",
-        "contracted",
-        "stable",
-        "linear",
-        "reuse",
-        "joined",
-        "summed",
-        "undifferentiated extrema",
-        "carrying",
-        "carried",
-        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
-        "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
-        "a scan's chunk [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-        "chunk shapes [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
-    } <= audited_sets
-    # 24 fixed compiler rulesets + all 104 legal structural ChunkSpec flag combinations × 2 = 232.
-    assert len(audit["rulesets_audited"]) == 232
-    assert len(obligations) + len(classified) == int(audit["total_union_actions"])
-    # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
-    assert len(obligations) == 16
-
-    # Also audit a runtime-declared ruleset through the exact same Rust SMT-LIB2 pipeline.
-    x_var, p_var = var("x", Term), var("p", int)
-    rt_rule = rewrite(x_var.unary("neg", p_var).unary("neg", p_var)).to(x_var)
-    rt_audit = _rime.algebra_smt_audit_runtime(
-        "runtime_double_neg", [{"name": "double neg", "rules": [rt_rule.to_ast_dict()]}]
-    )
-    assert len(rt_audit["obligations"]) == 1
-    assert len(rt_audit["classified_non_smt"]) == 0
-    assert int(rt_audit["total_union_actions"]) == 1
-    all_obligations = [*obligations, *rt_audit["obligations"]]
-
-    # Contracted FMA marker-only rules (`x*y+z`, `x*y-z`) are explicitly classified as marker erasure,
-    # never vacuous `(assert (not (= E E)))` obligations, and match actual lowering semantics.
-    marker_entries = [
-        entry
-        for entry in classified
-        if entry["ruleset"] == "contracted" and entry["reason"] == "marker_erasure_identity"
-    ]
-    assert len(marker_entries) == 2
-    assert {ob["ruleset"] for ob in obligations} == {"identities", "contracted", "stable", "linear", "reuse"}
-
-    # Stable unguarded division rules MUST NOT receive invented nonzero guards.
-    unproven_divs = [
-        entry
-        for entry in classified
-        if entry["ruleset"] == "stable" and entry["reason"] == "unproven_divisor_domain"
-    ]
-    assert len(unproven_divs) == 2
-
-    # Reuse rules discharge `(not (= y 0.0))` strictly from `log2_floor(y)` with distinct guard sets.
-    reuse_obs = [ob for ob in obligations if ob["ruleset"] == "reuse"]
-    assert len(reuse_obs) == 2
-    assert all("(not (= y 0.0))" in ob["discharged_facts"] for ob in reuse_obs)
-    assert reuse_obs[0]["discharged_facts"] != reuse_obs[1]["discharged_facts"]
-
-    # Mandatory real Z3 execution (fail loudly if no Z3 solver is installed).
+def _z3_answer(script: str) -> str:
+    """Z3's answer to an SMT-LIB2 script: `sat`, `unsat` or `unknown`."""
     z3_bin = shutil.which("z3")
-    z3_mod = None
-    if z3_bin is None:
-        try:
-            import z3 as z3_pkg
+    if z3_bin is not None:
+        proc = subprocess.run(
+            [z3_bin, "-smt2", "-in"], input=script, capture_output=True, text=True, timeout=30, check=True
+        )
+        return proc.stdout.split()[-1]
+    try:
+        import z3
+    except ImportError:
+        pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
+    solver = z3.Solver()
+    solver.from_string(script)
+    return str(solver.check())
 
-            z3_mod = z3_pkg
-        except ImportError:
-            pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
 
-    for ob in all_obligations:
+def test_z3_proves_every_audited_rewrite_and_refutes_a_wrong_one():
+    """Z3 proves every real-arithmetic obligation the audit draws from the compiler's rulesets and
+    from runtime rules, and finds a model for a wrong rewrite through the same pipeline; a rule's
+    own preconditions, and only they, decide whether its division becomes an obligation."""
+    compiler = _rime.algebra_smt_audit()["obligations"]
+    assert compiler
+    x, y, z, p, floor = var("x"), var("y"), var("z"), var("p", int), var("floor", int)
+    quotient = x.binary("mul", y, p).binary("div", z, p)
+    regrouped = x.binary("mul", y.binary("div", z, p), p)
+    divisor = eq(floor).to(FactCall("log2_floor", (z,)))
+    rules = [
+        rewrite(x.unary("neg", p).unary("neg", p)).to(x),
+        rewrite(x.unary("neg", p)).to(x),
+        rewrite(x.binary("fmul", y, p).binary("fadd", z, p)).to(x.binary("mul", y, p).binary("add", z, p)),
+        rewrite(quotient).to(regrouped),
+        rewrite(quotient).to(regrouped, divisor),
+        rewrite(quotient).to(regrouped, divisor, FactCall("<=", (0, floor))),
+    ]
+    audit = _rime.algebra_smt_audit_runtime(
+        "runtime", [{"name": "witnesses", "rules": [rule.to_ast_dict() for rule in rules]}]
+    )
+    held = {ob["rule_index"]: ob for ob in audit["obligations"]}
+    classified = {entry["rule_index"]: entry["reason"] for entry in audit["classified_non_smt"]}
+    assert set(held) == {0, 1, 4, 5}
+    assert classified == {2: "marker_erasure_identity", 3: "unproven_divisor_domain"}
+    assert set(held[4]["discharged_facts"]) < set(held[5]["discharged_facts"])
+
+    for ob in [*compiler, held[0], held[4], held[5]]:
         assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
-        script = str(ob["smtlib2"])
-        assert "(set-logic QF_NRA)" in script and "(check-sat)" in script
-        if z3_bin is not None:
-            proc = subprocess.run(
-                [z3_bin, "-smt2", "-in"],
-                input=script,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            assert proc.returncode == 0, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stderr}"
-            assert proc.stdout.strip().splitlines()[-1] == "unsat", (
-                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stdout}\n{script}"
-            )
-        else:
-            assert z3_mod is not None
-            solver = z3_mod.Solver()
-            solver.from_string(script)
-            assert solver.check() == z3_mod.unsat, (
-                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {solver.check()}\n{script}"
-            )
+        assert _z3_answer(ob["smtlib2"]) == "unsat", f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]"
+    assert _z3_answer(held[1]["smtlib2"]) == "sat"
 
 
 def test_proofs_nan_guard_norm_track_and_primitive_identity():

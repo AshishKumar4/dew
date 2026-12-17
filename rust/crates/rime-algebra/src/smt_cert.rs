@@ -75,16 +75,52 @@ pub struct NonSmtAuditEntry {
     pub detail: String,
 }
 
-/// Complete audit accounting for 100% of every rule and `Action::Union` in a set of rulesets.
-/// Invariant: `obligations.len() + classified_non_smt.len() == total_union_actions`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Audit of a set of rulesets: one disposition, an obligation or a classification, per
+/// `Action::Union`, each naming its ruleset, family, rule and action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmtAuditReport {
     pub rulesets_audited: Vec<String>,
-    pub total_rules: usize,
-    pub total_fact_only_rules: usize,
-    pub total_union_actions: usize,
     pub obligations: Vec<SmtObligation>,
     pub classified_non_smt: Vec<NonSmtAuditEntry>,
+}
+
+impl SmtAuditReport {
+    /// Disposes of every `Action::Union` of `rules`, family `family` of ruleset `ruleset`.
+    fn audit_family(&mut self, ruleset: &str, family: &str, rules: &[RuleSpec]) {
+        for (rule_index, rule) in rules.iter().enumerate() {
+            for (action_index, lhs, rhs, facts) in extract_equivalences(rule) {
+                match lower_equivalence_to_smt(
+                    ruleset,
+                    family,
+                    rule_index,
+                    action_index,
+                    &lhs,
+                    &rhs,
+                    facts,
+                ) {
+                    SmtLowering::Obligation(ob) => self.obligations.push(ob),
+                    SmtLowering::NonSmt(reason, detail) => {
+                        self.classified_non_smt.push(NonSmtAuditEntry {
+                            ruleset: ruleset.to_string(),
+                            family: family.to_string(),
+                            rule_index,
+                            action_index,
+                            reason,
+                            detail: detail.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Disposes of every `Action::Union` of `rs`, audited under `label`.
+    fn audit_ruleset(&mut self, label: &str, rs: &RulesetSpec) {
+        self.rulesets_audited.push(label.to_string());
+        for fam in &rs.families {
+            self.audit_family(label, fam.name, &fam.rules);
+        }
+    }
 }
 
 /// Exhaustively enumerates all 104 legal structural flag combinations of `ChunkSpec` passing
@@ -641,76 +677,14 @@ fn lower_equivalence_to_smt(
     })
 }
 
-fn audit_family_rules(
-    rs_name: &str,
-    fam_name: &str,
-    rules: &[RuleSpec],
-    total_rules: &mut usize,
-    total_fact_only_rules: &mut usize,
-    total_union_actions: &mut usize,
-    obligations: &mut Vec<SmtObligation>,
-    classified_non_smt: &mut Vec<NonSmtAuditEntry>,
-) {
-    for (idx, rule) in rules.iter().enumerate() {
-        *total_rules += 1;
-        let eqs = extract_equivalences(rule);
-        if eqs.is_empty() {
-            *total_fact_only_rules += 1;
-            continue;
-        }
-        for (act_idx, lhs, rhs, facts) in eqs {
-            *total_union_actions += 1;
-            match lower_equivalence_to_smt(rs_name, fam_name, idx, act_idx, &lhs, &rhs, facts) {
-                SmtLowering::Obligation(ob) => obligations.push(ob),
-                SmtLowering::NonSmt(reason, detail) => {
-                    classified_non_smt.push(NonSmtAuditEntry {
-                        ruleset: rs_name.to_string(),
-                        family: fam_name.to_string(),
-                        rule_index: idx,
-                        action_index: act_idx,
-                        reason,
-                        detail: detail.to_string(),
-                    });
-                }
-            }
-        }
-    }
-}
-
-/// Audits 100% of every rule and `Action::Union` across labeled `(label, RulesetSpec)` entries
-/// with zero silently dropped actions, zero reflexivity tautologies, and zero unbacked divisor guards.
+/// Audits every `Action::Union` across labeled `(label, RulesetSpec)` entries with zero
+/// reflexivity tautologies and zero unbacked divisor guards.
 pub fn audit_rulesets_labeled(rulesets: &[(String, RulesetSpec)]) -> SmtAuditReport {
-    let mut rulesets_audited = Vec::with_capacity(rulesets.len());
-    let mut total_rules = 0usize;
-    let mut total_fact_only_rules = 0usize;
-    let mut total_union_actions = 0usize;
-    let mut obligations = Vec::new();
-    let mut classified_non_smt = Vec::new();
-
+    let mut report = SmtAuditReport::default();
     for (label, rs) in rulesets {
-        rulesets_audited.push(label.clone());
-        for fam in &rs.families {
-            audit_family_rules(
-                label.as_str(),
-                fam.name,
-                &fam.rules,
-                &mut total_rules,
-                &mut total_fact_only_rules,
-                &mut total_union_actions,
-                &mut obligations,
-                &mut classified_non_smt,
-            );
-        }
+        report.audit_ruleset(label, rs);
     }
-
-    SmtAuditReport {
-        rulesets_audited,
-        total_rules,
-        total_fact_only_rules,
-        total_union_actions,
-        obligations,
-        classified_non_smt,
-    }
+    report
 }
 
 /// Audits all built-in compiler rulesets (24 fixed compiler rulesets + all 104 legal structural
@@ -720,40 +694,13 @@ pub fn audit_all_compiler_rulesets() -> Result<SmtAuditReport, &'static str> {
     Ok(audit_rulesets_labeled(&sets))
 }
 
-/// Audits 100% of every rule and `Action::Union` across `rulesets` with zero silently dropped
-/// actions, zero reflexivity tautologies, and zero unbacked divisor guards.
+/// Audits every `Action::Union` across `rulesets`, each under its own name.
 pub fn audit_rulesets(rulesets: &[RulesetSpec]) -> SmtAuditReport {
-    let mut rulesets_audited = Vec::with_capacity(rulesets.len());
-    let mut total_rules = 0usize;
-    let mut total_fact_only_rules = 0usize;
-    let mut total_union_actions = 0usize;
-    let mut obligations = Vec::new();
-    let mut classified_non_smt = Vec::new();
-
+    let mut report = SmtAuditReport::default();
     for rs in rulesets {
-        rulesets_audited.push(rs.name.to_string());
-        for fam in &rs.families {
-            audit_family_rules(
-                rs.name,
-                fam.name,
-                &fam.rules,
-                &mut total_rules,
-                &mut total_fact_only_rules,
-                &mut total_union_actions,
-                &mut obligations,
-                &mut classified_non_smt,
-            );
-        }
+        report.audit_ruleset(rs.name, rs);
     }
-
-    SmtAuditReport {
-        rulesets_audited,
-        total_rules,
-        total_fact_only_rules,
-        total_union_actions,
-        obligations,
-        classified_non_smt,
-    }
+    report
 }
 
 /// Checks one runtime-declared ruleset `(ruleset_name, [(family_name, rules)])` through the
@@ -762,49 +709,27 @@ pub fn check_runtime_ruleset(
     ruleset_name: &str,
     families: &[(String, Vec<RuleSpec>)],
 ) -> SmtAuditReport {
-    let mut total_rules = 0usize;
-    let mut total_fact_only_rules = 0usize;
-    let mut total_union_actions = 0usize;
-    let mut obligations = Vec::new();
-    let mut classified_non_smt = Vec::new();
-    for (fam_name, rules) in families {
-        audit_family_rules(
-            ruleset_name,
-            fam_name,
-            rules,
-            &mut total_rules,
-            &mut total_fact_only_rules,
-            &mut total_union_actions,
-            &mut obligations,
-            &mut classified_non_smt,
-        );
-    }
-    SmtAuditReport {
+    let mut report = SmtAuditReport {
         rulesets_audited: vec![ruleset_name.to_string()],
-        total_rules,
-        total_fact_only_rules,
-        total_union_actions,
-        obligations,
-        classified_non_smt,
+        ..SmtAuditReport::default()
+    };
+    for (family, rules) in families {
+        report.audit_family(ruleset_name, family, rules);
     }
+    report
 }
 
 /// Lowers every `Action::Union` equivalence in `rule` independently into SMT-LIB2 `QF_NRA`
-/// refutation obligations or explicit non-SMT classifications (never dropping secondary actions).
+/// refutation obligations or explicit non-SMT classifications, one per union action (none for a
+/// fact-only rule).
 pub fn lower_rule_actions_to_smt(
     ruleset: &str,
     family: &str,
     rule_index: usize,
     rule: &RuleSpec,
 ) -> Vec<SmtLowering> {
-    let eqs = extract_equivalences(rule);
-    if eqs.is_empty() {
-        return vec![SmtLowering::NonSmt(
-            NonSmtReason::StructuralOrTensorTerm,
-            "fact-only rule with no union action",
-        )];
-    }
-    eqs.iter()
+    extract_equivalences(rule)
+        .iter()
         .map(|(act_idx, lhs, rhs, facts)| {
             lower_equivalence_to_smt(ruleset, family, rule_index, *act_idx, lhs, rhs, facts)
         })
@@ -829,25 +754,49 @@ pub fn all_algebraic_obligations(rulesets: &[RulesetSpec]) -> Vec<SmtObligation>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{RoundingClass, RuleFamilySpec};
+    use crate::ast::RuleFamilySpec;
+
+    /// A chunk spec's structural flags, the identity of one legal combination.
+    fn flags(spec: &ChunkSpec) -> (bool, bool, bool, i64, bool, bool, bool, i64) {
+        (
+            spec.corrects,
+            spec.scalar,
+            spec.values_read,
+            spec.apart,
+            spec.across,
+            spec.before,
+            spec.erased,
+            spec.readout_stride,
+        )
+    }
+
+    fn chunk_spec(apart: i64) -> ChunkSpec {
+        ChunkSpec {
+            corrects: false,
+            scalar: false,
+            values_read: false,
+            apart,
+            across: false,
+            before: false,
+            erased: false,
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            readout_stride: 1,
+        }
+    }
 
     #[test]
-    fn audit_accounts_for_every_union_across_all_compiler_and_runtime_rulesets() {
-        // Exhaustively verify that `legal_chunk_audit_specs` partitions the entire 384-state
-        // structural `ChunkSpec` flag space (`apart ∈ {0, 1, 2}`) into exactly 104 legal (`Ok`)
-        // and 280 illegal (`Err`), including the grouped-apart `apart = 2` third `ChunkGram` rule.
-        let legal_specs = legal_chunk_audit_specs();
-        assert_eq!(legal_specs.len(), 104);
-        let mut ok_count = 0usize;
-        let mut err_count = 0usize;
+    fn audited_chunk_specs_are_exactly_the_ones_chunk_rulesets_accepts() {
+        let mut accepted = BTreeSet::new();
         for corrects in [false, true] {
             for scalar in [false, true] {
                 for values_read in [false, true] {
-                    for apart in [0i64, 1i64, 2i64] {
+                    for apart in [0i64, 1, 2] {
                         for across in [false, true] {
                             for before in [false, true] {
                                 for erased in [false, true] {
-                                    for readout_stride in [1i64, 4i64] {
+                                    for readout_stride in [1i64, 4] {
                                         let spec = ChunkSpec {
                                             corrects,
                                             scalar,
@@ -856,15 +805,11 @@ mod tests {
                                             across,
                                             before,
                                             erased,
-                                            tokens: 64,
-                                            keys: 64,
-                                            values: 64,
                                             readout_stride,
+                                            ..chunk_spec(0)
                                         };
                                         if scan_rules::chunk_rulesets(spec).is_ok() {
-                                            ok_count += 1;
-                                        } else {
-                                            err_count += 1;
+                                            accepted.insert(flags(&spec));
                                         }
                                     }
                                 }
@@ -874,47 +819,93 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ok_count, 104);
-        assert_eq!(err_count, 280);
+        let audited: BTreeSet<_> = legal_chunk_audit_specs()
+            .iter()
+            .map(|(_, _, spec)| flags(spec))
+            .collect();
+        assert_eq!(audited, accepted);
 
-        // Verify grouped-apart (`apart = 2`) emits the extra `ChunkGram(..., 2, ...)` shape rule.
-        let (_, shapes_ap1) = scan_rules::chunk_rulesets(ChunkSpec {
-            corrects: false,
-            scalar: false,
-            values_read: false,
-            apart: 1,
-            across: false,
-            before: false,
-            erased: false,
-            tokens: 64,
-            keys: 64,
-            values: 64,
-            readout_stride: 1,
-        })
-        .unwrap();
-        let (_, shapes_ap2) = scan_rules::chunk_rulesets(ChunkSpec {
-            corrects: false,
-            scalar: false,
-            values_read: false,
-            apart: 2,
-            across: false,
-            before: false,
-            erased: false,
-            tokens: 64,
-            keys: 64,
-            values: 64,
-            readout_stride: 1,
-        })
-        .unwrap();
-        let count_rules = |rs: &RulesetSpec| -> usize {
-            rs.families.iter().map(|f| f.rules.len()).sum()
+        // Grouped apart (`apart = 2`) emits the extra `ChunkGram(..., 2, ...)` shape rule.
+        let rules = |apart| -> usize {
+            let (_, shapes) = scan_rules::chunk_rulesets(chunk_spec(apart)).unwrap();
+            shapes.families.iter().map(|f| f.rules.len()).sum()
         };
-        assert_eq!(count_rules(&shapes_ap2), count_rules(&shapes_ap1) + 1);
+        assert_eq!(rules(2), rules(1) + 1);
+    }
 
+    /// Every `Action::Union` of `sets` as (ruleset, family, rule, action), read off the rules
+    /// themselves: a rewrite is its rule's one action.
+    fn union_actions(sets: &[(String, RulesetSpec)]) -> Vec<(String, String, usize, usize)> {
+        let mut out = Vec::new();
+        for (label, rs) in sets {
+            for fam in &rs.families {
+                for (rule_index, rule) in fam.rules.iter().enumerate() {
+                    let at = |action_index| {
+                        (label.clone(), fam.name.to_string(), rule_index, action_index)
+                    };
+                    match rule {
+                        RuleSpec::Rewrite { .. } | RuleSpec::BiRewrite { .. } => out.push(at(0)),
+                        RuleSpec::Rule { actions, .. } => {
+                            for (action_index, action) in actions.iter().enumerate() {
+                                if matches!(action, Action::Union(..)) {
+                                    out.push(at(action_index));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn audit_disposes_of_every_union_action_of_every_compiler_ruleset_once() {
+        let x = Expr::var("x");
+        let p = Expr::var("p");
         let mut sets =
             all_compiler_rulesets_labeled().expect("all compiler audit rulesets must be legal");
-        assert_eq!(sets.len(), 232);
-        // Verify multi-action rules lower every `Action::Union` independently.
+        sets.push((
+            "runtime_double_neg".to_string(),
+            RulesetSpec {
+                name: "runtime_double_neg",
+                egglog_id: "rs_runtime_double_neg",
+                rounding: RoundingClass::Exact,
+                dev: false,
+                aid: false,
+                families: vec![RuleFamilySpec {
+                    name: "double negation",
+                    rules: vec![RuleSpec::rewrite(
+                        x.clone()
+                            .term_unary(Expr::str_lit("neg"), p.clone())
+                            .term_unary(Expr::str_lit("neg"), p),
+                        x,
+                        vec![],
+                    )],
+                }],
+            },
+        ));
+        let report = audit_rulesets_labeled(&sets);
+        let mut disposed: Vec<_> = report
+            .obligations
+            .iter()
+            .map(|ob| (ob.ruleset.clone(), ob.family.clone(), ob.rule_index, ob.action_index))
+            .chain(
+                report
+                    .classified_non_smt
+                    .iter()
+                    .map(|e| (e.ruleset.clone(), e.family.clone(), e.rule_index, e.action_index)),
+            )
+            .collect();
+        disposed.sort();
+        assert_eq!(disposed, union_actions(&sets));
+        let labels: Vec<_> = sets.iter().map(|(label, _)| label.clone()).collect();
+        assert_eq!(report.rulesets_audited, labels);
+    }
+
+    #[test]
+    fn a_multi_action_rule_disposes_of_each_union_on_its_own() {
         let x = Expr::var("x");
         let p = Expr::var("p");
         let multi_action_rule = RuleSpec::Rule {
@@ -941,114 +932,5 @@ mod tests {
             lowered_multi[1],
             SmtLowering::NonSmt(NonSmtReason::MarkerErasureIdentity, _)
         ));
-
-        // Also verify runtime-declared rulesets flow through the exact same SMT audit!
-        let p = Expr::var("p");
-        let runtime_rs = RulesetSpec {
-            name: "runtime_double_neg",
-            egglog_id: "rs_runtime_double_neg",
-            rounding: RoundingClass::Exact,
-            dev: false,
-            aid: false,
-            families: vec![RuleFamilySpec {
-                name: "double negation",
-                rules: vec![RuleSpec::rewrite(
-                    x.clone()
-                        .term_unary(Expr::str_lit("neg"), p.clone())
-                        .term_unary(Expr::str_lit("neg"), p),
-                    x,
-                    vec![],
-                )],
-            }],
-        };
-        sets.push(("runtime_double_neg".to_string(), runtime_rs));
-        let report = audit_rulesets_labeled(&sets);
-
-        // Every compiler subsystem (sourced + carry + derive + moments + ALL 104 legal structural
-        // `ChunkSpec` flag combinations including `scalar=true, across=true, apart=2` + runtime) is audited.
-        for expected_rs in [
-            "identities",
-            "contracted",
-            "stable",
-            "linear",
-            "reuse",
-            "joined",
-            "summed",
-            "undifferentiated extrema",
-            "carrying",
-            "carried",
-            "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
-            "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
-            "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
-            "a scan's chunk [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-            "chunk shapes [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-            "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
-            "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
-            "runtime_double_neg",
-        ] {
-            assert!(
-                report.rulesets_audited.iter().any(|r| r == expected_rs),
-                "missing audited ruleset {expected_rs:?} in {:?}",
-                report.rulesets_audited
-            );
-        }
-
-        // 100% accounting invariant: zero silently dropped actions!
-        assert_eq!(
-            report.obligations.len() + report.classified_non_smt.len(),
-            report.total_union_actions
-        );
-        assert!(report.total_union_actions > 0);
-        assert!(report.obligations.iter().any(|ob| ob.ruleset == "runtime_double_neg"));
-
-        // ZERO reflexivity tautologies (`lhs_smt == rhs_smt`).
-        for ob in &report.obligations {
-            assert_ne!(ob.lhs_smt, ob.rhs_smt, "vacuous reflexivity in {ob:?}");
-            assert!(ob.smtlib2.contains("(set-logic QF_NRA)"));
-            assert!(ob.smtlib2.contains("(check-sat)"));
-            assert!(ob.smtlib2.contains("(assert (not (= "));
-        }
-
-        // Contracted FMA marker-only rules (`x*y+z` and `x*y-z`) MUST be classified as
-        // `MarkerErasureIdentity` rather than vacuous SMT obligations!
-        let marker_erased: Vec<_> = report
-            .classified_non_smt
-            .iter()
-            .filter(|e| e.ruleset == "contracted" && e.reason == NonSmtReason::MarkerErasureIdentity)
-            .collect();
-        assert_eq!(marker_erased.len(), 2);
-
-        // `z + x*y -> x*c y +c z` is genuine commutativity (`lhs_smt != rhs_smt`), NOT reflexive.
-        let contracted_obs: Vec<_> = report
-            .obligations
-            .iter()
-            .filter(|ob| ob.ruleset == "contracted")
-            .collect();
-        assert_eq!(contracted_obs.len(), 1);
-
-        // `stable`'s unguarded division rules (`a*b/c` and `a/(b*c)`) MUST be classified as
-        // `UnprovenDivisorDomain` instead of getting invented `(not (= c 0.0))` guards!
-        let unproven_div: Vec<_> = report
-            .classified_non_smt
-            .iter()
-            .filter(|e| e.ruleset == "stable" && e.reason == NonSmtReason::UnprovenDivisorDomain)
-            .collect();
-        assert_eq!(unproven_div.len(), 2);
-
-        // `reuse`'s two `a/y -> a*(1/y)` rules MUST discharge `(not (= y 0.0))` strictly from
-        // `log2_floor(y)`, and the second guard must additionally carry `(or (>= y 1.0) (<= y (- 1.0)))`.
-        let reuse_obs: Vec<_> = report
-            .obligations
-            .iter()
-            .filter(|ob| ob.ruleset == "reuse")
-            .collect();
-        assert_eq!(reuse_obs.len(), 2);
-        assert!(reuse_obs
-            .iter()
-            .all(|ob| ob.discharged_facts.iter().any(|g| g == "(not (= y 0.0))")));
-        assert_ne!(
-            reuse_obs[0].discharged_facts, reuse_obs[1].discharged_facts,
-            "the two reuse source guards must preserve distinct discharged preconditions"
-        );
     }
 }
