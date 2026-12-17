@@ -18,7 +18,7 @@ from google.protobuf.unknown_fields import UnknownFieldSet
 from jax.extend import mosaic_gpu as mosaic_gpu_records
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates.report import Launch
+    from dew.nn.kernels.templates.refusals import Launch
 
 from dew.nn.kernels.templates.sass import (
     moves_of,

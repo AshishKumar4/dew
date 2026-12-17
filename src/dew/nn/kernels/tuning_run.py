@@ -28,7 +28,7 @@ from dew import _cache, _coordination, _records
 from dew._files import is_uri, write_atomically
 from dew._records import JSON
 from dew.nn import programs
-from dew.nn.kernels import generation, targets, tuning_evidence
+from dew.nn.kernels import generation, targets, tuning, tuning_evidence
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.kernels.templates.axes import whole
@@ -40,7 +40,6 @@ from dew.nn.kernels.tuning import (
     Seen,
     Timings,
     Unreadable,
-    _contents,
     _field,
     _identity,
     _key,
@@ -50,8 +49,6 @@ from dew.nn.kernels.tuning import (
     _pairs,
     _pick,
     _Picks,
-    _published,
-    _versioned,
     decoded,
     encoded,
     reading,
@@ -460,7 +457,7 @@ def _stored_key(ba: tokamax.BoundArguments) -> _LaunchKey:
 def _read(path: str) -> tuple[_Store, list]:
     """A failed lookup measures anew. A writer must read its predecessor or fail."""
     try:
-        return _partitioned(path, _contents(path))
+        return _partitioned(path, tuning._contents(path))
     except OSError as unread:
         _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
         return {}, []
@@ -481,7 +478,7 @@ def _partitioned(path: str, held: bytes | None) -> tuple[_Store, list]:
 
 
 def _stored(path: str, held: bytes | None) -> list:
-    """The entries of the store at `path` holding `held` (`_contents`), as JSON; none where it is missing or
+    """The entries of the store at `path` holding `held` (`tuning._contents`), as JSON; none where it is missing or
     no store."""
     if held is None:
         return []
@@ -524,13 +521,13 @@ def _store(device_kind: str, fresh: _Fresh) -> None:
 
     if is_uri(path):
         while True:
-            held = _versioned(path)
+            held = tuning._versioned(path)
             contents, version = (None, None) if held is None else held
-            if _published(path, merged(contents).encode(), version):
+            if tuning._published(path, merged(contents).encode(), version):
                 return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
-        write_atomically(path, merged(_contents(path)))
+        write_atomically(path, merged(tuning._contents(path)))
 
 
 def _on_its_tpu() -> bool:

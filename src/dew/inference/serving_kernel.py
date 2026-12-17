@@ -40,7 +40,6 @@ from dew.nn.kernels.options import (
     program as outer_program,
 )
 from dew.nn.kernels.templates.recurrence.step import donated_state
-from dew.nn.kernels.tuning import tune
 from dew.nn.kv_cache import (
     PER_TOKEN_HEAD,
     POOLED,
@@ -753,6 +752,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     `state` is abstract: choosing the layout allocates nothing. `shardings`
     places each leaf (`state_shardings`).
     """
+    from dew.nn.kernels.tuning_run import tune
+
     resident, carried = split_donated(state)
 
     def automatic(half: Slots) -> Formats:
