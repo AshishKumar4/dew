@@ -1816,7 +1816,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
     and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import parts_route, product_parts
+    from dew.nn.kernels.gemm_route import in_bf16, parts_route, product_parts
 
     held = _held(group_sizes)
 
@@ -1838,12 +1838,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # computes it (`grouped_matmul._output_launch`): the parts launch as the product's own.
         parts = None if (prologue is not None or paired is not None or scatter is not None or several
                          or chained) else functools.partial(
-            _gemm_call, lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
+            in_bf16, lhs, rhs, group_sizes, None, (), (),
             *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)), dtypes,
             several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
             paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as)
         formed, apart = parts_route(own, counts, whole, parts)
-        if apart:
+        if apart is not None:
             def part(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes):
                 visible = visible_epilogue and epilogue is not None and epilogue is not _added
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
@@ -1851,7 +1851,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
                              gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
             rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
-            return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes,
+            return _in_parts(part, lhs, rhs, apart, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                              depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
         call, product = own(formed=formed)
         # A call no launch takes (a TPU's widths its blocks do not divide) runs XLA's program; a paired one,

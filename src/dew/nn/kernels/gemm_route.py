@@ -201,10 +201,9 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
             own = functools.partial(_gemm_call, lhs, rhs, group_sizes, None, (), (), *hooks,
                                     several=len(dtypes) > 1, **called)
             parts = None if len(dtypes) > 1 else functools.partial(
-                _gemm_call, lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
-                *hooks, several=False, **called)
+                in_bf16, lhs, rhs, group_sizes, None, (), (), *hooks, several=False, **called)
             formed, apart = parts_route(own, counts, whole, parts)
-            call, product = parts() if apart else own(formed=formed)
+            call, product = own(formed=formed) if apart is None or parts is None else parts()
             case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
             try:
                 kernels.append(selection.selected(grouped_matmul.GROUPED, case).name)
@@ -344,16 +343,25 @@ def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
 
 
 def parts_route(own: Callable, counts: tuple[int, int] | None, whole: bool,
-                parts: Callable | None) -> tuple[bool, bool]:
+                parts: Callable | None) -> tuple[bool, tuple[int, int] | None]:
     """How `_gemm` runs a product its operands' bf16 part counts `counts` state (`product_parts`; None, one
     product): `(formed, apart)`, whether one launch forms its fp32 product's parts (`own(formed=True)`'s call,
-    `mosaic_gpu.formed_count`, row 16795), and else whether the launches taking its parts run them (`parts()`,
-    the bf16 parts' call, its hooks on the last, `gemm._in_parts`; None where a call takes no parts' launches:
-    a prologue, pair, scatter, chained products or several outputs). The one route its emission
-    (`gemm._gemm`) and its previews (`_launched`) read."""
+    `mosaic_gpu.formed_count`, row 16795), and else the counts its parts' launches run it at (`parts()`, the
+    bf16 parts' call, its hooks on the last, `gemm._in_parts`; None where they run it not, or a call takes no
+    parts' launches: a prologue, pair, scatter, chained products or several outputs). The one route its
+    emission (`gemm._gemm`) and its previews (`_launched`) read."""
     formed = counts is not None and _parts_launched(*own(formed=True), whole=whole)
-    apart = counts is not None and not formed and parts is not None and _parts_launched(*parts(), whole=whole)
-    return formed, apart
+    apart = (counts is not None and not formed and parts is not None
+             and _parts_launched(*parts(), whole=whole))
+    return formed, counts if apart else None
+
+
+def in_bf16(lhs, rhs, *args, **kwargs) -> tuple:
+    """`_gemm_call` of `lhs @ rhs`'s bf16 parts' launch (`parts_route`'s `parts`): each operand bf16, as
+    `gemm._in_parts` splits it, an abstract one's type alone."""
+    parts = (jax.ShapeDtypeStruct(each.shape, jnp.bfloat16) if isinstance(each, jax.ShapeDtypeStruct)
+             else each.astype(jnp.bfloat16) for each in (lhs, rhs))
+    return _gemm_call(*parts, *args, **kwargs)
 
 
 def product_parts(lhs, rhs, precision, arrived=None) -> tuple[int, int] | None:
