@@ -280,8 +280,9 @@ def test_a_request_of_no_tokens_under_a_head_settles_its_empty_draws():
 
     model = attention_model()
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    server = Server.from_task(TextGeneration(model, variables, sampling=replace(GREEDY, head=4)), slots=2,
-                              capacity=16)
+    # No end of text: the drawn request draws both its tokens.
+    sampling = replace(GREEDY, head=4, eos_token_ids=None)
+    server = Server.from_task(TextGeneration(model, variables, sampling=sampling), slots=2, capacity=16)
     empty, drawn = server.submit([1, 2], 0, key=0), server.submit([1, 2], 2, key=0)
     server.run()
     held = [empty.result(), drawn.result()]

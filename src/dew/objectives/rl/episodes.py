@@ -33,7 +33,7 @@ from dew._coordination import (
 from dew._records import JSON, integer, integers, text
 from dew.batch import Variables, token_id
 from dew.data.dataset import DataPartition
-from dew.inference.rollouts import Draw
+from dew.inference.rollouts import Draw, counted
 from dew.layout import token_validity
 from dew.nn.inputs import ModelInputs, mesh_of, pad_token_rows
 from dew.nn.progress import Progress
@@ -674,9 +674,9 @@ class EpisodeCollector:
 
     def _turns(self, slots: list[EpisodeProgress], policy: EpisodeInference, key: jax.Array,
                run: JournalRun | None, policy_step: int, binding_id: str, sampling: Sampling,
-               passes: int | None = None) -> None:
+               counted_by: Mapping[str, int]) -> None:
         """Run the cohort turn by turn until every rank's slots are finished, each generation at a looped
-        model's `passes` where given (`Snapshot.loop_passes`).
+        model's count of passes where one is set (`counted_by`, `rollouts.counted`'s keywords).
 
         A turn packs the contexts, agrees on whether any slot is still
         running, generates for the whole cohort and steps the environments.
@@ -693,7 +693,7 @@ class EpisodeCollector:
                     break
                 generation = agreed("episode generation", lambda inputs=inputs, turn=turn: policy(
                     inputs, self.max_new_tokens,
-                    key=jax.random.fold_in(key, turn), sampling=sampling, loop_passes=passes))
+                    key=jax.random.fold_in(key, turn), sampling=sampling, **counted_by))
                 agreed("episode tool step", lambda generation=generation, turn=turn: self._advance(
                     slots, generation, policy_step, binding_id, turn, run, sampling))
             agreed("episode verification", lambda: self._verify(slots, policy_step, binding_id, run))
@@ -734,12 +734,16 @@ class EpisodeCollector:
             # one process keeps it in memory alone and a notebook's function, which has none, draws (the
             # models review).
             stated = jax.process_count() > 1 or self.journal is not None
-            # The count of a looped model's passes the cohort draws at among what names it, so a journal keeps
-            # a cohort of another count apart (`Snapshot.loop_passes`).
+            # The count of a looped model's passes the cohort draws at and the head each draw records, where
+            # either is set, among what names it, so a journal keeps a cohort of another count or head apart
+            # (`Snapshot.loop_passes`, `Sampling.head`); a cohort setting neither names itself as a Dew
+            # before them named it, so a journal one wrote recovers (row 17568).
+            controls = tuple((name, value) for name, value in (("loop_passes", snapshot.loop_passes),
+                                                               ("head", sampling.head)) if value)
             signature = (ids.size, samples, self.max_turns, self.max_prompt_tokens, self.max_new_tokens,
                          policy_identity(sampling) if stated else None, sampling.pad, sampling.stop,
                          snapshot.step, snapshot.updates, key_words, self.journal is not None,
-                         snapshot.loop_passes)
+                         *((controls,) if controls else ()))
             return ids, policy, sampling, repr(signature)
         try:
             ids, policy, sampling, described = agreed("episode preparation", prepare)
@@ -747,6 +751,11 @@ class EpisodeCollector:
                                     lambda: described)
             if self.cache is not None:
                 policy = _ServedTurns.over(policy, self, sampling, rows=ids.size * samples)
+            # A count asked of the policy that draws alone where one is set (the cohort's, agreed above),
+            # refused on every process before any environment opens where one's takes none
+            # (`rollouts.counted`, row 17569); a default cohort asks none and agrees nothing more.
+            counted_by = {} if snapshot.loop_passes is None else agreed(
+                "episode count admission", lambda: counted(policy, snapshot.loop_passes, "an episode policy"))
         except BaseException:
             # Every process meets a failed or differing preparation or server: none holds a server for a
             # later cohort, which every process then makes alike.
@@ -764,8 +773,7 @@ class EpisodeCollector:
                 if self.journal is not None:
                     run, binding_id = self._bound_journal(
                         journal_stack, snapshot, ids, signature, processes, rank, binding_id)
-                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling,
-                            snapshot.loop_passes)
+                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling, counted_by)
         except BaseException as failure:
             error = failure
         try:
