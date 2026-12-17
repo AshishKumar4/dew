@@ -6,7 +6,6 @@ Certification and the compile gate read them (`report.certified`, tests/kernel_c
 
 import dataclasses
 import math
-import re
 import struct
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
