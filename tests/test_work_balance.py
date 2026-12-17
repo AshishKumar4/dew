@@ -596,6 +596,70 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
             assert_strata(step, lambda index: lengths[index], 1)
 
 
+def seen(batch):
+    """`batch` with the field the random step after it reads (`drawn_on_seen`), made by a map written first."""
+    return {**batch, "seen": np.asarray(batch["index"])}
+
+
+def drawn_on_seen(batch, rng):
+    """`batch` with one draw of its own on every row (`draw`), sized by the field the map before it makes."""
+    return {**batch, "draw": np.full(len(batch["seen"]), int(rng.integers(1 << 30)))}
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["indexed", "elastic"])
+def test_a_balanced_reads_payloads_run_in_written_order_on_the_batches_it_deals(elastic):
+    """A read of 48 records balanced three batches of 8 at a time, with a map, a random step reading the map's
+    field and a shuffle of its batches written after its batch, by index and elastic (its filter reads it
+    per share), its payloads drawing once a batch (docs/design/data.md, a balance's payloads). Unramped,
+    every stage after the batch runs in its written order on the batches the balance deals: each draws for
+    its batch where the balance dealt it, which the shuffle then moves. Ramped from 4 records a step, the
+    shuffle moves the read's batches before the balance deals the ramp's steps out of them, and the
+    payloads run in their written order on the batches it deals, at their places in that order: each draws
+    there whatever rows the shuffle moved into it, and a resume at any step continues those draws (row
+    17317)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(3).integers(1, 9, 48)
+    if elastic:
+        records = [{"index": np.asarray(index), "length": np.asarray(length)}
+                   for index, length in enumerate(lengths)]
+        head = Pipeline(Memory(records)).repeat(1).filter(kept).map(texted)
+    else:
+        head = Pipeline(Memory(rows(48, lengths))).repeat(1)
+
+    def opened(seed: int, ramp: Ramp | None):
+        chain = (head.batch(8, balance=WorkBalance(steps=3)).map(seen).random_map(drawn_on_seen)
+                 .shuffle(seed, window=2))
+        data = (compile(chain.elastic(), loading=READ) if elastic
+                else compile(chain, read="indexed", loading=READ))
+        return (data if ramp is None else ramped(data, ramp)).train
+
+    def draws(steps) -> list[int]:
+        return [draw for step in steps for draw in np.asarray(step["draw"]).tolist()]
+
+    def read(seed: int, ramp: Ramp | None) -> list[int]:
+        with contextlib.closing(opened(seed, ramp)(DataPartition())) as stream:
+            return draws(stream)
+
+    ramp = Ramp(start=4, increment=4, samples=8)
+    dealt = [read(seed, ramp) for seed in range(4)]
+    assert len(dealt[0]) == 48 and len({*dealt[0]}) == 6, dealt[0]
+    assert all(len({*dealt[0][at:at + 8]}) == 1 for at in range(0, 48, 8)), dealt[0]
+    assert all(each == dealt[0] for each in dealt), dealt
+    moved = [read(seed, None) for seed in range(4)]
+    assert all(sorted(each) == sorted(dealt[0]) for each in moved), moved
+    assert any(each != dealt[0] for each in moved), moved
+    train = opened(0, ramp)
+    for at in (1, 3):
+        with contextlib.closing(train(DataPartition())) as saving:
+            given = draws(itertools.islice(saving, at))
+            state = saving.get_state()
+        with contextlib.closing(train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            assert given + draws(resumed) == dealt[0], at
+
+
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
 def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and
