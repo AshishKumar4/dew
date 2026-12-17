@@ -22,7 +22,7 @@ from typing import ClassVar
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, record
+from dew._records import JSON, MATERIALIZED, record
 from dew.batch import Batch
 from dew.data.analysis import _analyzed, _identity, _label, _name, written
 from dew.data.concurrent import Concurrently, Pool
@@ -86,7 +86,7 @@ class _Memory(View[Source]):
         derived order facts and the steps it ran, by what they compute. The
         manifest records those steps' modules in its environment."""
         return {
-            "materialized": self.source.fingerprint(),
+            MATERIALIZED: self.source.fingerprint(),
             "derived": self.derived,
             "steps": [_identity(stage).semantic() for stage in self.ran],
         }

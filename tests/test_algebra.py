@@ -15,7 +15,8 @@ import numpy as np
 from reference_error import assert_as_exact
 
 from dew import algebra
-from dew.nn.kernels.templates import report
+from dew.algebra import records
+from dew.nn.kernels.templates import refusals
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 
@@ -28,9 +29,9 @@ def rows(seed: int, *shapes) -> tuple[jax.Array, ...]:
 
 def traces_cheaper(traced, *operands) -> bool:
     """Whether tracing `traced` splices a form priced cheaper than as traced, read from the rewrite report."""
-    with report.refusals():
+    with refusals.scope():
         jax.make_jaxpr(traced)(*operands)
-        return any(made.spliced and made.after < made.before for made in report.rewrites())
+        return any(made.spliced and made.after < made.before for made in records.rewrites())
 
 
 def cheaper_spliced(program, *operands) -> bool:

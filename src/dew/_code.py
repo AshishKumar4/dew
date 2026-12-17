@@ -38,7 +38,7 @@ from typing import overload
 import _rime
 from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
-from dew._imports import SeededModule, Walk
+from dew._imports import SeededModule, Walk, beneath
 from dew._records import JSON
 from dew._sources import function_reads, own_source
 
@@ -140,36 +140,42 @@ class _Unreviewed(Exception):
 
 
 @functools.cache
-def _closure_digest(roots: tuple[str, ...], within: tuple[str, ...] | None = None) -> str:
+def _closure_digest(roots: tuple[str, ...], within: tuple[str, ...] | None = None,
+                    apart: tuple[str, ...] = ()) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
-    those `within` names alone where given (a package's every module beneath it), each by its path and
-    contents as this process's snapshot of the tree holds them (`_digest`); raising `_Unreviewed`,
-    `_Changed` or `_Untied` where no closure bounds it."""
-    modules, sites = _kept_closure(roots)
+    passing through none `apart` names, those `within` names alone where given (a package's every module
+    beneath it), each by its path and contents as this process's snapshot of the tree holds them
+    (`_digest`); raising `_Unreviewed`, `_Changed` or `_Untied` where no closure bounds it."""
+    modules, sites = _kept_closure(roots, apart)
     unreviewed = sorted(set(sites) - REVIEWED.keys())
     if unreviewed:
         raise _Unreviewed(", ".join(unreviewed))
     if within is not None:
-        modules = [module for module in modules
-                   if any(module == name or module.startswith(f"{name}.") for name in within)]
+        modules = [module for module in modules if beneath(module, within)]
     return _digest(modules)
 
 
 @functools.cache
-def code_digest(*roots: str, within: tuple[str, ...] | None = None) -> str:
+def code_digest(*roots: str, within: tuple[str, ...] | None = None,
+                apart: tuple[str, ...] | None = None) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
     each by its path and contents as this process's snapshot of the tree holds them (`_TREE`), the
     release's version (`dew._version`) not read: what a record of what those modules computed keys on.
     `within`, where given, keeps the closure's modules it names alone (a package's every module beneath
     it): a record whose computation runs that code alone, every other module of the closure read only as
     values the record keys apart (a derivation, `dew.algebra.stored.key`), so an edit of one moves none of
-    it. The whole package's (`whole_digest`) where the closure holds a dynamic import site not `REVIEWED`,
+    it. `apart`, where given, leaves out the modules it names and those the roots reach only through them
+    (`closure`'s walk passes through none, nor reads their files or import sites): code whose results the
+    record reads only as values its key holds (a certification's
+    verdicts, which a stored kernel decision's key holds as the configs refused, `kernel_names.record_code`).
+    The whole package's (`whole_digest`) where the closure holds a dynamic import site not `REVIEWED`,
     which is logged (its code could import any module), or where a file the walk reads is gone since the
     tree was listed (`_Changed`): keyed by the snapshot, as the process's imports are by the tree they
     read."""
     try:
-        # One call shape a closure's digest is cached by (`scoped_digest`'s, `within` left out).
-        return _closure_digest(roots) if within is None else _closure_digest(roots, within)
+        # One call shape a closure's digest is cached by (`scoped_digest`'s, `within` and `apart` left out).
+        return (_closure_digest(roots) if within is None and apart is None
+                else _closure_digest(roots, within, apart or ()))
     except _Unreviewed as unreviewed:
         _log.warning("the code of %s imports by computed names at %s, none reviewed "
                      "(dew._code.REVIEWED): its records are keyed by all of Dew's code",
@@ -368,13 +374,15 @@ def scoped_code(root: str, modules: Collection[str]) -> list[str]:
     return [scoped_digest(module) for module in (root, *sorted(modules))]
 
 
-def provenance_code(root: str, provenance: frozenset[str] | None) -> list[str]:
+def provenance_code(root: str, provenance: frozenset[str] | None, *,
+                    apart: tuple[str, ...] | None = None) -> list[str]:
     """The digests (`code_digest`) of the code a record of `root`'s, of values whose `provenance` it names,
-    keys on: `root`'s and each module's of `provenance`, or the whole package's (`whole_digest`) where it
-    is None."""
+    keys on: `root`'s and each module's of `provenance`, each but the code `apart` names (`code_digest`'s
+    `apart`), or the whole package's (`whole_digest`) where it is None."""
     if provenance is None:
         return [whole_digest()]
-    return [code_digest(module) for module in (root, *sorted(provenance))]
+    modules = (root, *sorted(provenance))
+    return [code_digest(module) if apart is None else code_digest(module, apart=apart) for module in modules]
 
 
 DATA_PACKAGES = frozenset({"builtins", "numpy", "jax", "jaxlib", "ml_dtypes"})
@@ -512,32 +520,35 @@ _cross_seeds: dict[tuple[Path, str], dict[str, JSON] | None] = {}
 _making = threading.Lock()
 
 
-def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...]]:
-    """`closure(*roots)`, kept beside the compilation cache the verdicts it keys live in (`kept_beside`),
-    one record a set of roots (the walk's policy, `_policy`, the Python that parsed it and the roots naming
-    it), or where `DEW_CODE_DIR` names (a directory many processes and machines share, as `DEW_DERIVED_DIR`
-    is the derivations'), each closure a record of its own, named by its contents too (each module's and
-    each lookup the walk made), so trees whose closures differ (two commits run side by side) keep theirs
-    apart and trees whose closures agree share one; none is removed there (a node may be reading it: the
-    shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start reads
-    its roots' records the most recently published first (their modification time, which publication sets
-    and nothing changes after), the first its tree holds (`_sound`) serving it, walking nothing. Where none
-    holds (an edited module or another root in the same cache directory), unchanged modules in the closure
-    are lazily reused from the most recent kept record's per-module `entries` (`_seed_from`) and only edited
-    or unseen modules are parsed. Where nothing is kept (a bucket's cache, a read-only home:
+def _kept_closure(roots: tuple[str, ...], apart: tuple[str, ...] = ()
+                  ) -> tuple[frozenset[str], tuple[str, ...]]:
+    """`closure(*roots, apart=apart)`, kept beside the compilation cache the verdicts it keys live in
+    (`kept_beside`), one record a set of roots (the walk's policy, `_policy`, the Python that parsed it and
+    the roots naming it), or where `DEW_CODE_DIR` names (a directory many processes and machines share, as
+    `DEW_DERIVED_DIR` is the derivations'), each closure a record of its own, named by its contents too (each
+    module's and each lookup the walk made), so trees whose closures differ (two commits run side by side)
+    keep theirs apart and trees whose closures agree share one; none is removed there (a node may be reading
+    it: the shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start
+    reads its roots' records the most recently published first (their modification time, which publication
+    sets and nothing changes after), the first its tree holds (`_sound`) serving it, walking nothing. Where
+    none holds (an edited module or another root in the same cache directory), unchanged modules in the
+    closure are lazily reused from the most recent kept record's per-module `entries` (`_seed_from`) and only
+    edited or unseen modules are parsed. Where nothing is kept (a bucket's cache, a read-only home:
     `dew._cache.keep`), the walk's closure serves the process."""
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
-        return closure(*roots)
+        return closure(*roots, apart=apart)
     shared = bool(_environment.read("DEW_CODE_DIR"))
     prefix = f"{sys.version_info[0]}.{sys.version_info[1]}-{_policy()[:16]}"
-    named = f"{prefix}-{hashlib.sha256(json.dumps(roots).encode()).hexdigest()[:16]}"
+    # A closure walked apart from code is named by it too (each record states it), one walked whole as before.
+    identity = json.dumps([roots, apart] if apart else roots)
+    named = f"{prefix}-{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
     candidates = _kept(directory, named) if shared else [directory / named]
     seed: dict[str, JSON] | None = None
     for kept in candidates:
         found = read_kept(kept)
         if isinstance(found, dict):
-            if _sound(found, roots):
+            if _sound(found, roots, apart):
                 held, at = found["modules"], found["sites"]
                 assert isinstance(held, list) and isinstance(at, list)
                 return frozenset(map(str, held)), tuple(map(str, at))
@@ -547,13 +558,14 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
         seed = _seed_record(directory, prefix, set(candidates))
     if seed is not None:
         with _WALK.seeding(_seed_from(seed)):
-            modules, sites = closure(*roots)
+            modules, sites = closure(*roots, apart=apart)
     else:
-        modules, sites = closure(*roots)
+        modules, sites = closure(*roots, apart=apart)
     sorted_modules = sorted(modules)
     entries: dict[str, JSON] = {module: [[*part] for part in _WALK.module_entry(module)]
                                 for module in sorted_modules}
-    record: dict[str, JSON] = {"roots": [*roots], "policy": _policy(),
+    record: dict[str, JSON] = {"roots": [*roots], **({"apart": [*apart]} if apart else {}),
+                               "policy": _policy(),
                                "modules": [*sorted_modules], "sites": [*sites],
                                "digests": {module: _contents(module) for module in sorted_modules},
                                "looked": {name: _TREE.get(name)
@@ -672,7 +684,7 @@ def _policy() -> str:
     return hashlib.sha256(walker + json.dumps([PACKAGES, SELECTED], sort_keys=True).encode()).hexdigest()
 
 
-def _sound(found: dict[str, JSON], roots: tuple[str, ...]) -> bool:
+def _sound(found: dict[str, JSON], roots: tuple[str, ...], apart: tuple[str, ...] = ()) -> bool:
     """Whether `found` is a closure of `roots` as `_kept_closure` keeps one, the tree as its walk found it:
     each module of it the same file, its contents the same, and each name the walk looked up (`_Tree`) found
     where it was, or still absent. A closure's own code states what it imports, by names whose lookups the
@@ -680,7 +692,8 @@ def _sound(found: dict[str, JSON], roots: tuple[str, ...]) -> bool:
     added that a guarded import would now find, a module become a package, is a lookup that differs)."""
     modules, sites = found.get("modules"), found.get("sites")
     digests, looked = found.get("digests"), found.get("looked")
-    if found.get("roots") != list(roots) or not isinstance(modules, list) or not isinstance(sites, list) \
+    if found.get("roots") != list(roots) or found.get("apart", []) != list(apart) \
+            or not isinstance(modules, list) or not isinstance(sites, list) \
             or not isinstance(digests, dict) or not isinstance(looked, dict):
         return False
     tree = _TREE
@@ -694,11 +707,11 @@ def _sound(found: dict[str, JSON], roots: tuple[str, ...]) -> bool:
         return False
 
 
-def closure(*roots: str) -> tuple[frozenset[str], tuple[str, ...]]:
+def closure(*roots: str, apart: tuple[str, ...] = ()) -> tuple[frozenset[str], tuple[str, ...]]:
     """The modules of Dew's `roots` name and their code can import, and the dynamic import sites among
-    them (`dew._imports.Walk.closure` over this process's snapshot of the tree). A root naming no module of
-    Dew's is refused."""
-    return _WALK.closure(*roots)
+    them, through none `apart` names (`dew._imports.Walk.closure` over this process's snapshot of the
+    tree). A root naming no module of Dew's is refused."""
+    return _WALK.closure(*roots, apart=apart)
 
 
 def _path(module: str) -> Path | None:

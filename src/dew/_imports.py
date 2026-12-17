@@ -237,19 +237,20 @@ class Walk:
             self._imports[module] = frozenset(found.modules - {module}), tuple(sorted(found.sites))
             return self._imports[module]
 
-    def closure(self, *roots: str) -> tuple[frozenset[str], tuple[str, ...]]:
-        """The modules `roots` name and their code can import, and the dynamic import sites among them. A
-        root the tree holds no module of is refused. Each module's syntax tree is let go as soon as its
-        imports are read (and any remaining trees on exit), keeping the imports and tables alone: holding
-        every module's tree past the walk left 1.1M AST nodes live (3.9 s GC, 18 s exit, row 8420) and
-        thrashed cyclic GC during the walk itself."""
+    def closure(self, *roots: str, apart: tuple[str, ...] = ()) -> tuple[frozenset[str], tuple[str, ...]]:
+        """The modules `roots` name and their code can import, and the dynamic import sites among them, the
+        walk passing through no module `apart` names nor one of a package it names: a module reached only
+        through one is no part of it, nor are its sites. A root the tree holds no module of is refused. Each
+        module's syntax tree is let go as soon as its imports are read (and any remaining trees on exit),
+        keeping the imports and tables alone: holding every module's tree past the walk left 1.1M AST nodes
+        live (3.9 s GC, 18 s exit, row 8420) and thrashed cyclic GC during the walk itself."""
         with self._walking:
             absent = [root for root in roots if not self.holds(root)]
             if absent:
                 raise LookupError(f"no module of the tree is named {', '.join(absent)}")
             seen: set[str] = set()
             sites: set[str] = set()
-            pending = list(roots)
+            pending = [root for root in roots if not beneath(root, apart)]
             try:
                 while pending:
                     module = pending.pop()
@@ -258,7 +259,7 @@ class Walk:
                     seen.add(module)
                     imported, found = self.imports(module)
                     sites.update(found)
-                    pending.extend(imported - seen)
+                    pending.extend(name for name in imported - seen if not beneath(name, apart))
                     self._parsed.pop(module, None)
                     self._trees.pop(module, None)
                     self._sources.pop(module, None)
@@ -268,6 +269,11 @@ class Walk:
                 self._trees.clear()
                 self._sources.clear()
             return frozenset(seen), tuple(sorted(sites))
+
+
+def beneath(module: str, names: Collection[str]) -> bool:
+    """Whether `module` is one `names` names or a module of a package it names."""
+    return any(module == name or module.startswith(f"{name}.") for name in names)
 
 
 def resolved(name: str, package: str) -> str:

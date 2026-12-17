@@ -45,7 +45,7 @@ from ..host_memory import fetched, fetched_at, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
+from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
@@ -134,11 +134,11 @@ def _layer_slice(tree, index):
         lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, 0, keepdims=False), tree)
 
 
-WRITTEN = ('cache', ROUTER_COLLECTION, QK, INDEXER_COLLECTION)
-"""The collections a decoder block writes: its decode cache, and what its
-router, its attention and its sparse indexer sow, which a looped pass keeps
-apart per pass (`PassView`), but for what they observe of the block's weights
-(`BY_CALL`)."""
+WRITTEN = ('cache', STAGED, ROUTER_COLLECTION, QK, INDEXER_COLLECTION)
+"""The collections a decoder block writes: its decode cache and a staged call's
+states beside it (`kv_cache.STAGED`), and what its router, its attention and
+its sparse indexer sow, which a looped pass keeps apart per pass (`PassView`),
+but for what they observe of the block's weights (`BY_CALL`)."""
 
 BY_CALL = (ROUTER_COLLECTION, QK)
 """What a block's routers and attention sow of its weights' use: the experts each token chose and the

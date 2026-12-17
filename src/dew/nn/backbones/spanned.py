@@ -218,11 +218,13 @@ def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, .
     17115's review). In the `forward` of a span whose reverse recomputes it, its layers run outside their
     checkpoint where their rung says so (`span_forward`), bound into the staged callable, which the reverse
     replays. The program, and the values it closes over that a derivative moves, which the span's rule takes
-    as operands, their cotangents its own."""
+    as operands, their cotangents its own. Staged from the rows' types alone (`jax.eval_shape`): an eager
+    call reads no row of its banks to stage it (row 17398)."""
     weights, others, rngs, rows, stream, initial, fixed, row_weights = operands
-    first = functools.partial(jax.tree.map, lambda leaf: leaf[0])
-    return jax.closure_convert(_in_forward(row) if forward else row, jnp.zeros((), jnp.int32), first(others),
-                               first(rngs), metadata, first(weights), first(rows), stream, initial, fixed,
+    first = jax.eval_shape(lambda *stacked: jax.tree.map(lambda leaf: leaf[0], stacked),
+                           others, rngs, weights, rows)
+    return jax.closure_convert(_in_forward(row) if forward else row, jax.ShapeDtypeStruct((), jnp.int32),
+                               first[0], first[1], metadata, first[2], first[3], stream, initial, fixed,
                                row_weights, [metadata[place] for place in moving])
 
 

@@ -1302,7 +1302,7 @@ Pallas Triton body of one name at one warp and at eight, the warps each count is
 
 def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_path):
     """An H100 attention forward's counts are kept in the tuning store by each kernel's identity
-    (`report.kernel_identity`), so a next start reads them, counting none (row 15557); a Triton launch's
+    (`launch_names.kernel_identity`), so a next start reads them, counting none (row 15557); a Triton launch's
     warps keep two counts of one name and body apart."""
     from process_support import fresh
 

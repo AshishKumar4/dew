@@ -20,6 +20,7 @@ from jax.experimental import topologies
 
 from dew._devices import pool_share
 from dew.nn.kernels.generation import assumed
+from dew.nn.kernels.templates import refusals
 from dew.training.ahead import BuildTarget, compiled_in, dumps
 
 pytestmark = pytest.mark.gpu(reason="a program compiled ahead runs on the GPU it was built for")
@@ -511,14 +512,15 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, compiling, report
+from dew.nn.kernels.templates import attention as template, attention_mosaic, compiling, refusals, report
 
 stated = []
 compile_ = jax.stages.Lowered.compile
 
 
 def recorded(lowered, compiler_options=None, *args, **kwargs):
-    # A certification's own program (`report.named`'s `certified_` name), the options JAX compiles it under.
+    # A certification's own program (`launch_names.named`'s `certified_` name), the options JAX compiles it
+    # under.
     if "certified_" in lowered._lowering.stablehlo().operation.attributes["sym_name"].value:
         stated.append(compiler_options)
     return compile_(lowered, compiler_options, *args, **kwargs)
@@ -531,7 +533,7 @@ spans = template.spans(tokens, tokens, 1, causal=True)
 placed = jax.sharding.NamedSharding(jax.sharding.Mesh([device], ("x",)), jax.sharding.PartitionSpec())
 query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16, sharding=placed)
 key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16, sharding=placed)
-with report.certifying(device):
+with refusals.certifying(device):
     jax.jit(lambda q, k, v: attention_mosaic.forward(q, k, v, spans, None)).lower(query, key, key)
 # Each distinct set of options a certification compiled under.
 print(json.dumps(sorted({json.dumps(each, sort_keys=True) for each in stated})))
@@ -580,7 +582,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
     from truths_ahead import named
 
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
     from dew.training.ahead import Executable
 
     hooks = stability.PORTABLE_SITES["scalar delta"]
@@ -601,7 +603,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
         mesh = jax.sharding.Mesh(np.asarray([gpu]), ("devices",))
         placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         with (generation.assumed(target, portable=True), jax.sharding.use_abstract_mesh(mesh.abstract_mesh),
-              report.certifying(gpu)):
+              refusals.certifying(gpu)):
             lowered = jax.jit(function, out_shardings=placed).lower(
                 *(jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=placed) for shape in shapes))
             ahead = lowered.compile(compiler_options=compiling.targeted(lowered, None))
