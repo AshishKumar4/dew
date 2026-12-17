@@ -39,8 +39,8 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post29,<0.12.3",
-    # jax 0.12.2.post29 reads a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
+    "jax>=0.12.2.post30,<0.12.3",
+    # jax 0.12.2.post30 reads a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
     # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
     # functions in a native pass, and states what ptxas makes of a Mosaic GPU kernel
     # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record),
@@ -48,7 +48,10 @@ dependencies = [
     # only where it starts aligned; its macOS and Windows builds install and compute on hosted runners (the
     # fork's check-install).
     # Its XLA says an allocation the device refused as a typed MemoryAllocationFailure payload, the device's
-    # apart from the pinned host's, where a CUDA load, graph, allocator or VMM call ran out of memory.
+    # apart from the pinned host's, where a CUDA load, graph, allocator or VMM call ran out of memory. Its
+    # shard_map gives a residual on a mesh of Auto and Explicit axes the spec the forward made it with, so XLA
+    # moves it with no collective permute between the forward and the transpose (Python alone: post30's natives
+    # are post29's).
     "jaxlib==0.12.2.post29",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
