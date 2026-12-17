@@ -2,6 +2,7 @@
 
 import collections
 import contextlib
+import dataclasses
 import functools
 import itertools
 import json
@@ -16,7 +17,7 @@ from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
 from dew.data import Loading, Memory, WorkBalance
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
-from dew.data.pipeline import Pipeline
+from dew.data.pipeline import Pipeline, Rejected
 from dew.data.sources import Files
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
@@ -682,9 +683,13 @@ def test_a_position_main_saved_of_an_elastic_ramped_read_whose_batches_move_resu
     assert restored == stopped and stopped
 
 
-def fifths_refused(row) -> bool:
-    """Every row but each fifth kept: a filter, whose refusals its corpus counts by their reason."""
-    return int(row["index"]) % 5 != 0
+@dataclasses.dataclass(frozen=True)
+class FifthsRefused:
+    """Every row but each fifth, which is refused (`Pipeline.filter_map`): its corpus counts each refusal
+    under its reason."""
+
+    def __call__(self, row):
+        return Rejected("fifth") if int(row["index"]) % 5 == 0 else row
 
 
 def test_an_elastic_ramped_read_whose_batches_move_resumes_where_its_filter_had_refused_rows():
@@ -697,7 +702,7 @@ def test_an_elastic_ramped_read_whose_batches_move_resumes_where_its_filter_had_
     from dew.data.dataset import Ramp
     from dew.data.ramp import ramped
 
-    chain = (Pipeline(Memory(rows(64))).repeat().filter(fifths_refused, identity="fifths@1")
+    chain = (Pipeline(Memory(rows(64))).repeat().filter_map(FifthsRefused())
              .batch(8, balance=WorkBalance(steps=1)).shuffle(9, window=2).elastic())
     loader = ramped(compile(chain, loading=READ), Ramp(start=4, increment=4, samples=8))
     given = resumed_pass(loader, 8, (2, 3, 5), lambda batch: np.asarray(batch["index"]).tolist())
