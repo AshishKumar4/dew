@@ -206,10 +206,11 @@ fn main() {
     let mut algebra_files: Vec<(String, PathBuf)> = Vec::new();
     push_file(&rust_root, "Cargo.toml", &mut algebra_files);
     push_file(&rust_root, "Cargo.lock", &mut algebra_files);
-    for crate_name in ["rime-algebra", "rime-facts", "rime-canon"] {
+    for crate_name in ["rime-algebra", "rime-facts", "rime-canon", "rime-highs"] {
         collect_crate(&rust_root, crate_name, &mut algebra_files);
     }
     push_file(&rust_root, "crates/rime-py/src/algebra_py.rs", &mut algebra_files);
+    push_file(&rust_root, "crates/rime-py/src/native_algebra_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/facts_py.rs", &mut algebra_files);
 
     let mut all_files = algebra_files.clone();

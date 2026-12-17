@@ -1004,7 +1004,12 @@ impl NativeSession {
             step_sets.push((name.as_str(), &term[key]));
         }
         step_sets.extend_from_slice(extra_rulesets);
-        step_sets.push(("decoupled", decoupled_rs));
+        let decoupled_label = if rescaling_decoupled {
+            "decoupled rescaled"
+        } else {
+            "decoupled"
+        };
+        step_sets.push((decoupled_label, decoupled_rs));
         if moments {
             step_sets.push(("moment decoupled", &derive["rs_moment_decoupled"]));
         }

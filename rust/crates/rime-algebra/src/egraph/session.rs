@@ -463,6 +463,35 @@ impl NativeSession {
         Ok(self.lookup_func_nodes_raw(func, node_args)?.map(|v| v as i64))
     }
 
+    pub fn lookup_str_nodes(
+        &self,
+        func: FuncId,
+        node_args: &[usize],
+    ) -> Result<Option<&str>, String> {
+        if func.sig().ret != Sort::Str {
+            return Err(format!("function {} does not return Str", func.sig().name));
+        }
+        Ok(self
+            .lookup_func_nodes_raw(func, node_args)?
+            .map(|v| self.egraph.strings[v as usize].as_str()))
+    }
+
+    pub fn lookup_i64_vec_nodes(
+        &self,
+        func: FuncId,
+        node_args: &[usize],
+    ) -> Result<Option<&[i64]>, String> {
+        if func.sig().ret != Sort::I64Vec {
+            return Err(format!(
+                "function {} does not return I64Vec",
+                func.sig().name
+            ));
+        }
+        Ok(self
+            .lookup_func_nodes_raw(func, node_args)?
+            .map(|v| self.egraph.i64_vecs[v as usize].as_slice()))
+    }
+
     /// Incrementally ingests postorder `new_nodes`, `new_seeds`, and `new_roots` into
     /// `self.node_table` and `self.egraph` without formatting or parsing s-expressions.
     pub fn ingest_delta(

@@ -434,6 +434,61 @@ impl PyRimeNativeSession {
             .map_err(val_err)
     }
 
+    fn lookup_str(&self, func_id: u8, node_args: Vec<usize>) -> PyResult<Option<String>> {
+        let func = ALL_FUNCS
+            .get(func_id as usize)
+            .copied()
+            .ok_or_else(|| val_err(format!("unknown FuncId {func_id}")))?;
+        self.inner
+            .lookup_str_nodes(func, &node_args)
+            .map(|opt| opt.map(str::to_owned))
+            .map_err(val_err)
+    }
+
+    fn lookup_i64_vec(&self, func_id: u8, node_args: Vec<usize>) -> PyResult<Option<Vec<i64>>> {
+        let func = ALL_FUNCS
+            .get(func_id as usize)
+            .copied()
+            .ok_or_else(|| val_err(format!("unknown FuncId {func_id}")))?;
+        self.inner
+            .lookup_i64_vec_nodes(func, &node_args)
+            .map(|opt| opt.map(|s| s.to_vec()))
+            .map_err(val_err)
+    }
+
+    #[pyo3(signature = (
+        admitted_rulesets=vec![],
+        equations=1,
+        depth=1,
+        growth=DEFAULT_SATURATION.growth,
+        iter_depth=DEFAULT_SATURATION.depth,
+        extra_rulesets=None,
+    ))]
+    fn saturate_term<'py>(
+        &mut self,
+        py: Python<'py>,
+        admitted_rulesets: Vec<String>,
+        equations: usize,
+        depth: usize,
+        growth: usize,
+        iter_depth: usize,
+        extra_rulesets: Option<&Bound<'_, PyList>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+        let parsed_extras = parse_extra_rulesets(extra_rulesets)?;
+        let rep = py
+            .allow_threads(|| {
+                let extra_refs: Vec<(&str, &CompiledRuleset)> = parsed_extras
+                    .iter()
+                    .map(|(n, rs)| (n.as_str(), rs.as_ref()))
+                    .collect();
+                self.inner
+                    .saturate_term_region(&admitted_rulesets, &extra_refs, equations, depth, sat)
+            })
+            .map_err(alg_err)?;
+        report_to_py(py, &rep)
+    }
+
     fn run_walking_closure(&mut self, py: Python<'_>, scaled: bool, moments: bool) -> (bool, usize) {
         py.allow_threads(|| self.inner.run_walking_closure(scaled, moments))
     }
