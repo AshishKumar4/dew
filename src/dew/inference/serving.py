@@ -808,9 +808,6 @@ class Server:
         self.decode_steps, self.steps, self.prng, self._made_under = (decode_steps, 0, rows.placement.prng,
                                                                       _cache.carried())
         self._waiting: Waiting[_Row] = Waiting("the server stopped after a device check failed")
-        self._counted: tuple[Step, Step] | None = None
-        """The steps that run each row at its own count of a looped model's passes (`_counted_programs`), made
-        at the first step a row's request gives one."""
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
         """Called after each submission: an `Engine` serving this kind wakes to it
@@ -1005,14 +1002,13 @@ class Server:
         if isinstance(rows, PagedRows) and rows.pages[0].host:
             self._host = {}
 
+    @functools.cached_property
     def _counted_programs(self) -> tuple[Step, Step]:
         """The decoding and admitting steps that run each row at its own count of a looped model's passes
         (`Dense.counted`), over the state's formats as the server's own steps: made at the first step a row's
         request gives one, and kept, one program of every count."""
-        if self._counted is None:
-            step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
-            self._counted = dispatched(step), dispatched(admitting)
-        return self._counted
+        step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
+        return dispatched(step), dispatched(admitting)
 
     def _move_programs(self, formats) -> None:
         """The programs that move row states between the cache and their store (`state_programs`) and the
@@ -1487,7 +1483,7 @@ class Server:
             placement = dataclasses.replace(self.rows.placement, counted=counted)
             if admission is not None and self.prefill_mesh is not None:
                 admission = self._prefilled_elsewhere(admission, placement)
-            step, admitting = self._counted_programs() if counted else (self._step, self._admitting)
+            step, admitting = self._counted_programs if counted else (self._step, self._admitting)
             program = step if admission is None else admitting
             error, (self._resident, self._carried, draws) = program(
                 self.model, self.variables, self.pad_id, placement, self.decode_steps,
