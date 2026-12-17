@@ -7,11 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList};
 
 use rime_algebra::ast::{
     Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec, compile_runtime_ruleset,
@@ -2297,6 +2297,84 @@ fn algebra_store_read_from_dirs<'py>(
     }
 }
 
+fn is_finite_json_number(val: &Bound<'_, PyAny>) -> bool {
+    if val.is_instance_of::<PyBool>() {
+        return false;
+    }
+    if !(val.is_instance_of::<PyInt>() || val.is_instance_of::<PyFloat>()) {
+        return false;
+    }
+    val.extract::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn validate_verdict_payload_json(py: Python<'_>, payload: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return false;
+    };
+    let Ok(json_mod) = py.import("json") else {
+        return false;
+    };
+    let Ok(parsed) = json_mod.call_method1("loads", (text,)) else {
+        return false;
+    };
+    let Ok(record) = parsed.downcast::<PyDict>() else {
+        return false;
+    };
+    let Ok(Some(format_val)) = record.get_item("format") else {
+        return false;
+    };
+    if format_val.is_instance_of::<PyBool>() || !format_val.is_instance_of::<PyInt>() {
+        return false;
+    }
+    if format_val.extract::<i64>().ok() != Some(store::VERDICT_FORMAT_VERSION) {
+        return false;
+    }
+    let Ok(Some(optimum)) = record.get_item("optimum") else {
+        return false;
+    };
+    if !is_finite_json_number(&optimum) {
+        return false;
+    }
+    let Ok(Some(chosen_obj)) = record.get_item("chosen") else {
+        return false;
+    };
+    let Ok(chosen) = chosen_obj.downcast::<PyList>() else {
+        return false;
+    };
+    for elem in chosen.iter() {
+        if !is_finite_json_number(&elem) {
+            return false;
+        }
+    }
+    if let Ok(Some(dual_bound)) = record.get_item("dual_bound")
+        && !dual_bound.is_none()
+        && !is_finite_json_number(&dual_bound)
+    {
+        return false;
+    }
+    true
+}
+
+#[pyfunction]
+fn algebra_store_verify_verdict_bytes(py: Python<'_>, name: &str, raw: &[u8]) -> bool {
+    let key = store::derive_entry_key(name);
+    let Ok(payload) = store::decode_entry(&key, raw) else {
+        return false;
+    };
+    validate_verdict_payload_json(py, payload)
+}
+
+#[pyfunction]
+fn algebra_store_verify_verdict_file(py: Python<'_>, name: &str, path: &str) -> bool {
+    let key = store::derive_entry_key(name);
+    let path_buf = PathBuf::from(path);
+    let Ok(payload) = py.allow_threads(move || store::read_regular_framed_file(&path_buf, &key))
+    else {
+        return false;
+    };
+    validate_verdict_payload_json(py, &payload)
+}
+
 // ---------------------------------------------------------------------------
 // Native proof analyzer (`proofs.rs` replacing `dew.algebra._proofs`)
 // ---------------------------------------------------------------------------
@@ -3090,6 +3168,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ALGEBRA_NOWHERE", PyApart { inner: proofs::NOWHERE })?;
     m.add("ALGEBRA_WHOLE", PyApart { inner: proofs::WHOLE })?;
     m.add("ALGEBRA_STORE_FORMAT_VERSION", store::STORE_FORMAT_VERSION)?;
+    m.add("ALGEBRA_VERDICT_FORMAT", store::VERDICT_FORMAT_VERSION)?;
 
     m.add(
         "GreedyDearerError",
@@ -3129,6 +3208,8 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_store_write_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_read_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_read_from_dirs, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_log2_ceil, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_floor_log2, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_count_log2_ceil, m)?)?;

@@ -807,3 +807,136 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
             root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
         )
         assert ok_res["status"] == "complete"
+
+
+def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
+    """`_rime` verifies `RIMEDER1` verdict bytes/files and `python -m _rime_store verify` runs
+    without importing `jax`, `numpy`, or `dew` in a fresh interpreter."""
+    import json
+    import os
+
+    # 1. Fresh interpreter importing `_rime_store` leaves `jax`, `numpy`, and `dew` unloaded.
+    check_env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import _rime_store, sys; "
+                "loaded = [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; "
+                "assert not loaded, loaded; "
+                "print('jax_free_ok')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=check_env,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == "jax_free_ok"
+
+    # 2. Real producer-written verdict passes both `_rime` bytes/file verifiers and rejects mutations.
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+    good_name = "0123456789abcdef0123456789abcdef01234567"
+    stored.keep_verdict(good_name, 1.5, np.asarray([0.0, 1.0]), dual_bound=1.25)
+    good_path = tmp_path / stored.VERDICTS / f"{good_name}.json"
+    good_raw = good_path.read_bytes()
+    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw) is True
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path)) is True
+    assert _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw) is False
+    assert _rime.algebra_store_verify_verdict_file("f" * 40, str(good_path)) is False
+
+    tampered_bytes = bytearray(good_raw)
+    tampered_bytes[-1] ^= 0x01
+    assert _rime.algebra_store_verify_verdict_bytes(good_name, bytes(tampered_bytes)) is False
+
+    bad_records = [
+        {"format": _rime.ALGEBRA_VERDICT_FORMAT + 1, "optimum": 1.0, "chosen": [1.0]},
+        {"format": True, "optimum": 1.0, "chosen": [1.0]},
+        {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": True, "chosen": [1.0]},
+        {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": float("nan"), "chosen": [1.0]},
+        {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.0, "chosen": [float("inf")]},
+        {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.0, "chosen": [False]},
+        {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.0, "chosen": "not-a-list"},
+        {
+            "format": _rime.ALGEBRA_VERDICT_FORMAT,
+            "optimum": 1.0,
+            "chosen": [1.0],
+            "dual_bound": float("inf"),
+        },
+        {
+            "format": _rime.ALGEBRA_VERDICT_FORMAT,
+            "optimum": 1.0,
+            "chosen": [1.0],
+            "dual_bound": True,
+        },
+    ]
+    for idx, rec in enumerate(bad_records):
+        bad_name = f"{idx:040x}"
+        framed = stored._framed(bad_name, rec)
+        assert _rime.algebra_store_verify_verdict_bytes(bad_name, framed) is False, rec
+
+    legacy_body = json.dumps({"format": 2, "optimum": 1.0, "chosen": [1.0]}, sort_keys=True)
+    legacy_digest = hashlib.blake2b(f"{good_name}\n{legacy_body}".encode(), digest_size=20).hexdigest()
+    assert _rime.algebra_store_verify_verdict_bytes(
+        good_name, f"{legacy_digest}\n{legacy_body}".encode()
+    ) is False
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(tmp_path / stored.VERDICTS)) is False
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(tmp_path / "missing.json")) is False
+
+    # 3. `python -m _rime_store verify -z` preserves input order, labels non-verdicts `bad`, exits 0.
+    bad_name = "a" * 40
+    bad_path = tmp_path / stored.VERDICTS / f"{bad_name}.json"
+    bad_path.write_bytes(bytes(tampered_bytes))
+    non_verdict_derived = tmp_path / f"{good_name}.json"
+    non_verdict_derived.write_bytes(good_raw)
+    non_verdict_short = tmp_path / stored.VERDICTS / "short.json"
+    non_verdict_short.write_bytes(good_raw)
+    missing_verdict = tmp_path / stored.VERDICTS / f"{'b' * 40}.json"
+
+    batch = [
+        str(good_path),
+        str(bad_path),
+        str(non_verdict_derived),
+        str(non_verdict_short),
+        str(missing_verdict),
+    ]
+    cli = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "-z"],
+        input=b"\0".join(p.encode() for p in batch) + b"\0",
+        capture_output=True,
+        check=False,
+        env=check_env,
+    )
+    assert cli.returncode == 0, cli.stderr.decode(errors="replace")
+    lines = cli.stdout.decode().splitlines()
+    assert lines == [
+        f"ok\t{good_path}",
+        f"bad\t{bad_path}\tinvalid verdict",
+        f"bad\t{non_verdict_derived}\tnot a verdict",
+        f"bad\t{non_verdict_short}\tnot a verdict",
+        f"bad\t{missing_verdict}\tinvalid verdict",
+    ]
+
+    pos_cli = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", str(good_path), str(bad_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=check_env,
+    )
+    assert pos_cli.returncode == 0, pos_cli.stderr
+    assert pos_cli.stdout.splitlines() == [
+        f"ok\t{good_path}",
+        f"bad\t{bad_path}\tinvalid verdict",
+    ]
+
+    bad_usage = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=check_env,
+    )
+    assert bad_usage.returncode != 0

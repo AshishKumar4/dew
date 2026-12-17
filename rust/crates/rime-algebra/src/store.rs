@@ -10,13 +10,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rime_canon::framing::to_hex;
+use rime_canon::framing::{DigestWriter, to_hex};
 use thiserror::Error;
 
 pub const STORE_MAGIC: &[u8; 8] = b"RIMEDER1";
 pub const STORE_FORMAT_VERSION: u32 = 1;
+pub const STORE_KEY_DOMAIN: &str = "dew.algebra.stored.v1";
+pub const VERDICT_FORMAT_VERSION: i64 = 2;
 const HEADER_BYTES: usize = 8 + 4 + 32 + 8;
 const CHECKSUM_BYTES: usize = 32;
+
+/// Derives the 32-byte domain-separated BLAKE3 key binding a `RIMEDER1` frame to `name`.
+pub fn derive_entry_key(name: &str) -> [u8; 32] {
+    let mut w = DigestWriter::new(STORE_KEY_DOMAIN.as_bytes());
+    w.write_bytes(name.as_bytes());
+    w.finalize().0
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -236,6 +245,39 @@ pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, S
     Ok(decode_entry(key_digest, &raw)?.to_vec())
 }
 
+/// Reads and BLAKE3-verifies one `RIMEDER1` frame from a regular file at `path` (rejecting
+/// directories, FIFOs, and special files before opening).
+pub fn read_regular_framed_file(
+    path: &Path,
+    key_digest: &[u8; 32],
+) -> Result<Vec<u8>, StoreError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::NotFound(path.display().to_string()));
+        }
+        Err(err) => return Err(StoreError::Io(err.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(StoreError::Torn("entry path is not a regular file".into()));
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::NotFound(path.display().to_string()));
+        }
+        Err(err) => return Err(StoreError::Io(err.to_string())),
+    };
+    let open_meta = file.metadata().map_err(|err| StoreError::Io(err.to_string()))?;
+    if !open_meta.is_file() {
+        return Err(StoreError::Torn("entry path is not a regular file".into()));
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(open_meta.len()).unwrap_or(0));
+    file.read_to_end(&mut raw)
+        .map_err(|err| StoreError::Io(err.to_string()))?;
+    Ok(decode_entry(key_digest, &raw)?.to_vec())
+}
+
 /// Searches `dirs` in priority order for `filename`, reading and BLAKE3-verifying the first found
 /// file (`Ok(None)` when absent in every directory; `Err(StoreError::Torn)` if the found entry is
 /// torn/corrupted).
@@ -300,6 +342,19 @@ mod tests {
             .expect("shipped fallback hit");
         assert_eq!(found.0, shipped_file);
         assert_eq!(found.1, payload);
+
+        let derived = derive_entry_key("0123456789abcdef0123456789abcdef01234567");
+        let reg_file = dir_a.join("derived_key.json");
+        write_framed_file(&reg_file, &derived, payload).unwrap();
+        assert_eq!(read_regular_framed_file(&reg_file, &derived).unwrap(), payload);
+        assert!(matches!(
+            read_regular_framed_file(&dir_a, &derived),
+            Err(StoreError::Torn(_))
+        ));
+        assert!(matches!(
+            read_regular_framed_file(&dir_a.join("missing.json"), &derived),
+            Err(StoreError::NotFound(_))
+        ));
 
         // Concurrent writers racing on the exact same key and path must never collide on a shared
         // temp inode or leave torn bytes / stray `.tmp` files behind.

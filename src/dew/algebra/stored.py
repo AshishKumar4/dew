@@ -410,7 +410,7 @@ VERDICTS = "verdicts"
 (`dew.algebra.extract._Program._least`), named by the program, its solver's identity and the code that
 writes and reads it (`verdict_code`)."""
 
-VERDICT_FORMAT = 2
+VERDICT_FORMAT = _rime.ALGEBRA_VERDICT_FORMAT
 """The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual
 bound."""
 
@@ -441,13 +441,24 @@ def verdict(name: str, width: int) -> Verdict:
         return Verdict(None, refused=False)
     try:
         record = _decode_payload(payload, VERDICT_FORMAT)
-        optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
+        raw_opt = record["optimum"]
+        raw_chosen = record["chosen"]
         raw_db = record.get("dual_bound")
+        bad_opt = isinstance(raw_opt, bool) or not isinstance(raw_opt, (int, float))
+        bad_chosen = not isinstance(raw_chosen, list) or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in raw_chosen
+        )
+        bad_db = raw_db is not None and (
+            isinstance(raw_db, bool) or not isinstance(raw_db, (int, float))
+        )
+        if bad_opt or bad_chosen or bad_db:
+            raise TypeError("non-numeric verdict field")
+        optimum, chosen = float(raw_opt), np.asarray(raw_chosen, float)
         dual_bound = None if raw_db is None else float(raw_db)
-    except (ValueError, TypeError, KeyError, RecursionError) as error:
+    except (ValueError, TypeError, KeyError, RecursionError, OverflowError) as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return Verdict(None, refused=True)
-    if (chosen.shape != (width,) or not math.isfinite(optimum)
+    if (chosen.shape != (width,) or not math.isfinite(optimum) or not np.isfinite(chosen).all()
             or (dual_bound is not None and not math.isfinite(dual_bound))):
         _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
         return Verdict(None, refused=True)
