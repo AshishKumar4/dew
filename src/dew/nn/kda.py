@@ -46,7 +46,7 @@ from .inputs import PLAIN_CALL, MixerCall
 from .kernels import recurrence
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
-from .kv_cache import Opened, compute_dtype
+from .kv_cache import Opened, compute_dtype, is_staged
 from .linear import (
     DepthwiseConv1d,
     RMSNormGated,
@@ -241,7 +241,9 @@ class KimiDeltaAttention(nn.Module):
         # The chunked op, where the layer has made its parameters, gates and norms its output in its epilogue
         # (`_chunk_hooks`), as the decode token does. A mixed call's rows run each recurrence as their own
         # calls do, a decoding row's a token's, and norm on the call's one row.
-        normed = (S > 1 or forked) and fusing and admitted is None
+        # A staged call (`kv_cache.staged`) runs its few tokens as decode tokens (`held_scan`), normed after.
+        staging = decode and S > 1 and is_staged()
+        normed = (S > 1 or forked) and fusing and admitted is None and not staging
         # The epilogue's gate, weight and output dtype, the sequence's either path's.
         hooks = self._chunk_hooks(projected.dtype, normed)
         weight = {'weight': self.o_norm.variables['params']['weight']} if normed else {}
@@ -270,7 +272,7 @@ class KimiDeltaAttention(nn.Module):
         # fla's layer hands them over, the wide one for the math.
         rows, keys, values = (split(part) for part in jnp.split(projected, 3, axis=-1))
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
-        ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
+        ported = S > 1 and not staging and kernel_routed(rows, keys, values, g, beta, **self.declared)
         if admitted is not None:
             # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
             ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),

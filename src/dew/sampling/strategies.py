@@ -868,13 +868,16 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         return live[-1]
 
     def drawn_at(depth: int, logits: jax.Array) -> jax.Array:
-        """Candidate `depth`, drawn from the draft's logits for it."""
+        """Candidate `depth`, drawn from the draft's logits for it; a row the chain leaves no draft token to
+        draw (a ban of every token the draft offers) offers none from here."""
         drawn = transform(states[depth], logits.astype(jnp.float32))
-        token = select(keys[:, depth], drawn, live[-1])
+        drafting = live[-1] & wellformed(drawn)
+        token = select(keys[:, depth], drawn, drafting)
         scores.append(drawn)
         candidates.append(token)
-        offered.append(sure[-1])
-        sure.append(sure[-1] & (jnp.exp(categorical.token_log_probs(drawn, token)) >= plan.confidence))
+        offered.append(sure[-1] & drafting)
+        sure.append(sure[-1] & drafting
+                    & (jnp.exp(categorical.token_log_probs(drawn, token)) >= plan.confidence))
         states.append(states[depth].commit(token, active))
         return token
 

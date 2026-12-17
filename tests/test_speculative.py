@@ -363,7 +363,7 @@ def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
     mixer's rolling state written so was committed as the call left it)."""
     from flax import linen as nn
 
-    from dew.nn.kv_cache import STAGED, Opened, cache_variables, kept, staged
+    from dew.nn.kv_cache import STAGED, Opened, cache_variables, is_staged, kept, staged
 
     class Rolling(nn.Module):
         written: str
@@ -372,8 +372,8 @@ def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
         def __call__(self, x):
             held = cache_variables(self, {"state": Opened((x.shape[0],), jnp.float32)})["state"]
             steps = held.value + jnp.cumsum(x, axis=1).T
-            kept(held, steps if self.written == "every token" else steps[-1], "state",
-                 positioned=self.written == "positioned")
+            every = self.written == "every token" and is_staged()
+            kept(held, steps if every else steps[-1], "state", positioned=self.written == "positioned")
             return x
 
     x = jnp.ones((2, 3), jnp.float32)

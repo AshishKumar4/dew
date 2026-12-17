@@ -1570,6 +1570,8 @@ class GatedDeltaNet(nn.Module):
         operand = mixed.dtype
         token, stepped = None, False
         forked = tokens.forks is not None
+        # A staged call (`kv_cache.staged`) runs its few tokens as decode tokens (`held_scan`), normed after.
+        staging = decode and S > 1 and is_staged()
         # A caller watching or capturing the norm's call (`dense.watched_or_owned`) has it run as its module:
         # no kernel takes it in an epilogue then (train 1484's K-F3).
         fusing = not self.is_initializing() and not watched_or_owned(self.norm)
@@ -1604,7 +1606,8 @@ class GatedDeltaNet(nn.Module):
         if self.householders == 1:
             rows, keys, values = (self._split_heads(part, width) for part, width in
                                   zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
-            ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
+            # A staged call's tokens each a decode token (`held_scan`), its conv rounded as theirs.
+            ported = S > 1 and not staging and kernel_routed(rows, keys, values, g, beta, **self.declared)
             if admitted is not None:
                 # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
                 ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
@@ -1616,7 +1619,7 @@ class GatedDeltaNet(nn.Module):
         # its gate, weight and output dtype, the sequence's either path's. A mixed call's rows run each
         # recurrence as their own calls do, a decoding row's a token's, and norm on the call's one row; a
         # DeltaProduct's norms after its chunked op.
-        normed = (S > 1 or forked) and fusing and admitted is None and self.householders == 1
+        normed = (S > 1 or forked) and fusing and admitted is None and self.householders == 1 and not staging
         hooks = self._chunk_hooks(operand, normed)
         weight = {'weight': self.norm.variables['params']['weight']} if normed else {}
         normed_dtype = (self.norm.dtype or operand) if normed else None
