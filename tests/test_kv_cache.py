@@ -304,6 +304,33 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
     assert_paged_decode_on_par(model, "softcapped paged decode", seeds=SOFTCAP_PAGED_SEEDS)
 
 
+def test_a_retention_restores_each_exited_rows_written_slots_where_its_table_places_them():
+    """A retention of each row's last pass over a pool of pages (`kv_cache.kept_rows`, a stopping or counted
+    loop's over a cache its passes share): the slots a call's tokens of an exited row took, after its cursor
+    as the call found it, read back from the held pool through the pages its table names, a token crossing
+    into its next page among them; every other slot, a row still running's and the pool's rest, as the
+    latest pass left it (row 17480's review: an exit's witness left the pooled retention unread)."""
+    from dew.nn.kv_cache import CURSOR, TABLE, CallTokens, kept_rows
+
+    heads, pages, size, dim = 2, 4, 4, 3
+    held_pool = jnp.arange(heads * pages * size * dim, dtype=jnp.float32).reshape(heads, pages, size, dim) + 1
+    latest_pool = -held_pool
+    table = jnp.asarray([[2, 0], [1, 3]], jnp.int32)
+    entering = jnp.asarray([3, 1], jnp.int32)
+
+    def store(pool, cursor):
+        return {"layers_0": {"attention": {"cached_key": pool, TABLE: table, CURSOR: cursor}}}
+
+    kept = kept_rows(store(held_pool, entering + 2), store(latest_pool, entering + 2),
+                     jnp.asarray([True, False]), store(held_pool, entering), CallTokens((2, 2)))
+    pool = np.asarray(kept["layers_0"]["attention"]["cached_key"])
+    expected = np.asarray(latest_pool).copy()
+    # Row 0's two tokens at slots 3 and 4: its first page's last slot and its second page's first.
+    for page, offset in ((2, 3), (0, 0)):
+        expected[:, page, offset] = np.asarray(held_pool)[:, page, offset]
+    np.testing.assert_array_equal(pool, expected)
+
+
 def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     """A retention of each exited row's last pass in a pool a run's bank keeps in host memory
     (`kv_cache.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
