@@ -225,7 +225,7 @@ structure catalog.TargetSpec where
   provenance : alloc.vec.Vec catalog.FactProvenance
 
 /-- [rime_facts::exact::ExactSum]
-    Source: 'crates/rime-facts/src/exact.rs', lines 24:0-27:1
+    Source: 'crates/rime-facts/src/exact.rs', lines 29:0-32:1
     Visibility: public -/
 structure exact.ExactSum where
   limbs : Array Std.U64 34#usize

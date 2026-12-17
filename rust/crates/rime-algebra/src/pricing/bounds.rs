@@ -19,119 +19,73 @@ use crate::extract::{ExtractGraph, MultiLevelCost, UNCHOSEN};
 /// for branch-and-bound pruning.
 #[derive(Debug, Clone, Default)]
 pub struct ExactWorkSum {
-    flops: ExactSum,
-    operations: ExactSum,
-    exponentials: ExactSum,
-    conversions: ExactSum,
-    device_bytes: ExactSum,
-    l2_bytes: ExactSum,
+    scalars: ScalarWorkSum,
     device_reads: Vec<f64>,
-    shared_bytes: ExactSum,
-    tf32_flops: ExactSum,
     span: f64,
-    fp8_flops: ExactSum,
-    nvfp4_flops: ExactSum,
-    nvfp4_k96_flops: ExactSum,
-    kernels: ExactSum,
-    kept_bytes: ExactSum,
-    integer_operations: ExactSum,
-    integer_multiply_adds: ExactSum,
     unpriced_operations: ExactSum,
-    fused_multiply_adds: ExactSum,
-    issue_excess: ExactSum,
-    shuffles: ExactSum,
-    global_reductions: ExactSum,
-    partial_reductions: ExactSum,
-    whole_reductions: ExactSum,
-    pair_reductions: ExactSum,
     quad_reductions: ExactSum,
-    bulk_reductions: ExactSum,
-    control: ExactSum,
     chains: Vec<rime_facts::work::Chain>,
-    extra: ExactSum,
 }
 
 impl ExactWorkSum {
     /// Adds `w` and `extra`: `UnrepresentableChains` where the chains together are no list.
     pub fn add(&mut self, w: &Work, extra: f64) -> Result<(), FactsError> {
-        self.flops.add(w.flops);
-        self.operations.add(w.operations);
-        self.exponentials.add(w.exponentials);
-        self.conversions.add(w.conversions);
-        self.device_bytes.add(w.device_bytes);
-        self.l2_bytes.add(w.l2_bytes);
+        self.scalars.add(w, extra);
         if !w.device_reads.is_empty() {
             self.device_reads = by_buffer_add(&self.device_reads, &w.device_reads);
         }
-        self.shared_bytes.add(w.shared_bytes);
         if w.span > self.span {
             self.span = w.span;
         }
-        self.tf32_flops.add(w.tf32_flops);
-        self.fp8_flops.add(w.fp8_flops);
-        self.nvfp4_flops.add(w.nvfp4_flops);
-        self.nvfp4_k96_flops.add(w.nvfp4_k96_flops);
-        self.kernels.add(w.kernels);
-        self.kept_bytes.add(w.kept_bytes);
-        self.integer_operations.add(w.integer_operations);
-        self.integer_multiply_adds.add(w.integer_multiply_adds);
         self.unpriced_operations.add(w.unpriced_operations);
-        self.fused_multiply_adds.add(w.fused_multiply_adds);
-        self.issue_excess.add(w.issue_excess);
-        self.shuffles.add(w.shuffles);
-        self.global_reductions.add(w.global_reductions);
-        self.partial_reductions.add(w.partial_reductions);
-        self.whole_reductions.add(w.whole_reductions);
-        self.pair_reductions.add(w.pair_reductions);
         self.quad_reductions.add(w.quad_reductions);
-        self.bulk_reductions.add(w.bulk_reductions);
-        self.control.add(w.control);
         if !w.chains.is_empty() {
             self.chains = parallel_chains(&self.chains, &w.chains)?;
         }
-        self.extra.add(extra);
         Ok(())
     }
 
     pub fn finish(self) -> (Work, f64) {
+        let (sw, extra) = self.scalars.finish();
         let work = Work {
-            flops: self.flops.finish(),
-            operations: self.operations.finish(),
-            exponentials: self.exponentials.finish(),
-            conversions: self.conversions.finish(),
-            device_bytes: self.device_bytes.finish(),
-            l2_bytes: self.l2_bytes.finish(),
+            flops: sw.flops,
+            operations: sw.operations,
+            exponentials: sw.exponentials,
+            conversions: sw.conversions,
+            device_bytes: sw.device_bytes,
+            l2_bytes: sw.l2_bytes,
             device_reads: self.device_reads,
-            shared_bytes: self.shared_bytes.finish(),
-            tf32_flops: self.tf32_flops.finish(),
+            shared_bytes: sw.shared_bytes,
+            tf32_flops: sw.tf32_flops,
             span: self.span,
-            fp8_flops: self.fp8_flops.finish(),
-            nvfp4_flops: self.nvfp4_flops.finish(),
-            nvfp4_k96_flops: self.nvfp4_k96_flops.finish(),
-            kernels: self.kernels.finish(),
-            kept_bytes: self.kept_bytes.finish(),
-            integer_operations: self.integer_operations.finish(),
-            integer_multiply_adds: self.integer_multiply_adds.finish(),
+            fp8_flops: sw.fp8_flops,
+            nvfp4_flops: sw.nvfp4_flops,
+            nvfp4_k96_flops: sw.nvfp4_k96_flops,
+            kernels: sw.kernels,
+            kept_bytes: sw.kept_bytes,
+            integer_operations: sw.integer_operations,
+            integer_multiply_adds: sw.integer_multiply_adds,
             unpriced_operations: self.unpriced_operations.finish(),
-            fused_multiply_adds: self.fused_multiply_adds.finish(),
-            issue_excess: self.issue_excess.finish(),
-            shuffles: self.shuffles.finish(),
-            global_reductions: self.global_reductions.finish(),
-            partial_reductions: self.partial_reductions.finish(),
-            whole_reductions: self.whole_reductions.finish(),
-            pair_reductions: self.pair_reductions.finish(),
+            fused_multiply_adds: sw.fused_multiply_adds,
+            issue_excess: sw.issue_excess,
+            shuffles: sw.shuffles,
+            global_reductions: sw.global_reductions,
+            partial_reductions: sw.partial_reductions,
+            whole_reductions: sw.whole_reductions,
+            pair_reductions: sw.pair_reductions,
             quad_reductions: self.quad_reductions.finish(),
-            bulk_reductions: self.bulk_reductions.finish(),
-            control: self.control.finish(),
+            bulk_reductions: sw.bulk_reductions,
+            control: sw.control,
             chains: self.chains,
         };
-        (work, self.extra.finish())
+        (work, extra)
     }
 }
 
-/// Reusable allocation-free exact scalar `Work` + `extra` accumulator backed by `ExactSum`.
+/// The scalar counters a `Work` prices, and an `extra`, each summed exactly (`ExactSum`): the one
+/// accumulator behind both the full-work sum and the allocation-free scalar sum.
 #[derive(Debug, Clone, Default)]
-struct ExactWorkAcc {
+struct ScalarWorkSum {
     flops: ExactSum,
     operations: ExactSum,
     exponentials: ExactSum,
@@ -157,12 +111,9 @@ struct ExactWorkAcc {
     bulk_reductions: ExactSum,
     control: ExactSum,
     extra: ExactSum,
-    span: f64,
-    max_chain_secs: f64,
 }
 
-impl ExactWorkAcc {
-    #[inline]
+impl ScalarWorkSum {
     fn reset(&mut self) {
         self.flops.reset();
         self.operations.reset();
@@ -189,12 +140,9 @@ impl ExactWorkAcc {
         self.bulk_reductions.reset();
         self.control.reset();
         self.extra.reset();
-        self.span = 0.0;
-        self.max_chain_secs = 0.0;
     }
 
-    #[inline]
-    fn add_work(&mut self, w: &Work, extra: f64, chain_secs: f64, min_span_one: bool, track_span: bool) {
+    fn add(&mut self, w: &Work, extra: f64) {
         self.flops.add(w.flops);
         self.operations.add(w.operations);
         self.exponentials.add(w.exponentials);
@@ -220,19 +168,9 @@ impl ExactWorkAcc {
         self.bulk_reductions.add(w.bulk_reductions);
         self.control.add(w.control);
         self.extra.add(extra);
-        if track_span {
-            let s = if min_span_one && w.span < 1.0 { 1.0 } else { w.span };
-            if s > self.span {
-                self.span = s;
-            }
-        }
-        if chain_secs.is_nan() || chain_secs > self.max_chain_secs {
-            self.max_chain_secs = chain_secs;
-        }
     }
 
-    #[inline]
-    fn finish_scalars(&mut self) -> (ScalarWork, f64, f64, f64) {
+    fn finish(&self) -> (ScalarWork, f64) {
         let sw = ScalarWork {
             flops: self.flops.finish(),
             operations: self.operations.finish(),
@@ -259,7 +197,44 @@ impl ExactWorkAcc {
             bulk_reductions: self.bulk_reductions.finish(),
             control: self.control.finish(),
         };
-        let extra = self.extra.finish();
+        (sw, self.extra.finish())
+    }
+}
+
+/// Reusable allocation-free exact scalar `Work` + `extra` accumulator, with the widest span and the
+/// slowest chain.
+#[derive(Debug, Clone, Default)]
+struct ExactWorkAcc {
+    scalars: ScalarWorkSum,
+    span: f64,
+    max_chain_secs: f64,
+}
+
+impl ExactWorkAcc {
+    #[inline]
+    fn reset(&mut self) {
+        self.scalars.reset();
+        self.span = 0.0;
+        self.max_chain_secs = 0.0;
+    }
+
+    #[inline]
+    fn add_work(&mut self, w: &Work, extra: f64, chain_secs: f64, min_span_one: bool, track_span: bool) {
+        self.scalars.add(w, extra);
+        if track_span {
+            let s = if min_span_one && w.span < 1.0 { 1.0 } else { w.span };
+            if s > self.span {
+                self.span = s;
+            }
+        }
+        if chain_secs.is_nan() || chain_secs > self.max_chain_secs {
+            self.max_chain_secs = chain_secs;
+        }
+    }
+
+    #[inline]
+    fn finish_scalars(&mut self) -> (ScalarWork, f64, f64, f64) {
+        let (sw, extra) = self.scalars.finish();
         (sw, self.span, self.max_chain_secs, extra)
     }
 }

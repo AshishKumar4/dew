@@ -907,12 +907,16 @@ the non-finite sum where it is not finite. -/
 theorem exact_finish_spec (s : exact.ExactSum) :
     s.finish ⦃ r => r = if s.non_finite.isFinite
       then IEEEFloat.round ((signedVal (limbsVal s.limbs.val) : ℚ) / 2 ^ 1074) false
-      else s.non_finite ⦄ := by
+      else if s.non_finite.isNaN then IEEEFloat.qnan else s.non_finite ⦄ := by
   unfold exact.ExactSum.finish
   simp only [lift, bind_ok, exact.SUM_LIMBS, exact.INFINITY_BITS, core.f64.is_finite]
   by_cases hfin : s.non_finite.isFinite = true
   swap
-  · simp only [hfin, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · simp only [hfin, Bool.false_eq_true, ↓reduceIte]
+    by_cases hn : s.non_finite.isNaN = true
+    · simp only [core.f64.is_nan, hn, ↓reduceIte, exact.QUIET_NAN_BITS, WP.spec_ok]
+      decide
+    · simp only [core.f64.is_nan, hn, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   simp only [hfin, ↓reduceIte]
   set S := limbsVal s.limbs.val with hS
   have hSlt : S < limbsMod := limbs_lt s.limbs
@@ -1281,33 +1285,6 @@ def exactResult (xs : List F64) : F64 :=
   then IEEEFloat.round ((xs.filter (·.isFinite)).map IEEEFloat.toRat).sum false
   else nonFinite (IEEEFloat.zero false) xs
 
-/-- Summing fewer than `2^77` summands from empty, in order, and finishing: `exactResult`. -/
-theorem exact_sum_spec (xs : List F64) (hn : xs.length < 2 ^ 77) :
-    (do
-      let s ← exact.ExactSum.new
-      let s ← addAll s xs
-      s.finish) ⦃ r => r = exactResult xs ⦄ := by
-  apply WP.spec_bind exact_new_spec
-  rintro s ⟨h0, hz⟩
-  apply WP.spec_bind (addAll_spec s xs)
-  rintro r ⟨hv, hnf⟩
-  apply WP.spec_mono (exact_finish_spec r)
-  intro y hy
-  rw [hy, hnf, hz, exactResult]
-  split_ifs
-  · congr 1
-    rw [h0, Nat.cast_zero, zero_add] at hv
-    obtain ⟨hb1, hb2⟩ := abs_le.mp (finiteCount_abs xs)
-    have hlt : (xs.length : ℤ) * countBound < halfMod := by
-      have hl : (xs.length : ℤ) < 2 ^ 77 := by exact_mod_cast hn
-      have hB : (0 : ℤ) < countBound := by
-        rw [countBound_def, Nat.cast_pow, Nat.cast_ofNat]
-        positivity
-      calc (xs.length : ℤ) * countBound < 2 ^ 77 * countBound := mul_lt_mul_of_pos_right hl hB
-        _ = halfMod := by exact_mod_cast count_room
-    rw [signed_emod (by linarith) (by linarith) _ hv, finiteCount, sum_count_div]
-  · rfl
-
 /-- An exact zero of finite summands finishes as `+0`. -/
 theorem exactResult_zero (xs : List F64) (hfin : ∀ x ∈ xs, x.isFinite = true)
     (h0 : ((xs.filter (·.isFinite)).map IEEEFloat.toRat).sum = 0) :
@@ -1393,6 +1370,73 @@ theorem foldl_nonfinite_perm {l₁ l₂ : List F64} (h : l₁.Perm l₂) :
   | trans h₁ _ ih₁ ih₂ =>
     intro hall z
     exact (ih₁ hall z).trans (ih₂ (fun y hy => hall y (h₁.symm.subset hy)) z)
+
+/-- A NaN or a datum that is no NaN, plus a summand that is not finite: again one of them. -/
+theorem add_nonfinite_qnan {a x : F64} (ha : a = IEEEFloat.qnan ∨ a.isNaN = false)
+    (hx : x.isFinite = false) :
+    IEEEFloat.add a x = IEEEFloat.qnan ∨ (IEEEFloat.add a x).isNaN = false := by
+  rcases nonfinite_cases hx with hxN | ⟨-, hxI⟩
+  · exact Or.inl (add_nan_right a x hxN)
+  rcases ha with rfl | haN
+  · exact Or.inl (add_nan_left _ x (by decide))
+  by_cases haI : a.isInf = true
+  · rw [eq_inf haI, eq_inf hxI]
+    generalize a.sign = sa
+    generalize x.sign = sx
+    cases sa <;> cases sx <;> decide
+  · right
+    rw [eq_inf hxI, add_inf_right haN (Bool.eq_false_iff.mpr haI)]
+    exact (inf_facts _).1
+
+theorem foldl_add_qnan (l : List F64) (hl : ∀ x ∈ l, x.isFinite = false) :
+    ∀ a : F64, (a = IEEEFloat.qnan ∨ a.isNaN = false) →
+      (l.foldl IEEEFloat.add a = IEEEFloat.qnan ∨ (l.foldl IEEEFloat.add a).isNaN = false) := by
+  induction l with
+  | nil => exact fun a ha => ha
+  | cons x l ih =>
+    intro a ha
+    simp only [List.foldl_cons]
+    exact ih (fun y hy => hl y (by simp [hy])) _ (add_nonfinite_qnan ha (hl x (by simp)))
+
+/-- The IEEE sum of summands that are not finite is, where it is a NaN, the quiet NaN. -/
+theorem nonFinite_nan (xs : List F64) (h : (nonFinite (IEEEFloat.zero false) xs).isNaN = true) :
+    nonFinite (IEEEFloat.zero false) xs = IEEEFloat.qnan := by
+  rcases foldl_add_qnan (xs.filter (fun x => !x.isFinite))
+      (fun x hx => by simpa using (List.mem_filter.mp hx).2) (IEEEFloat.zero false)
+      (Or.inr (by decide)) with h1 | h1
+  · exact h1
+  · unfold nonFinite at h
+    rw [h1] at h
+    cases h
+
+/-- Summing fewer than `2^77` summands from empty, in order, and finishing: `exactResult`. -/
+theorem exact_sum_spec (xs : List F64) (hn : xs.length < 2 ^ 77) :
+    (do
+      let s ← exact.ExactSum.new
+      let s ← addAll s xs
+      s.finish) ⦃ r => r = exactResult xs ⦄ := by
+  apply WP.spec_bind exact_new_spec
+  rintro s ⟨h0, hz⟩
+  apply WP.spec_bind (addAll_spec s xs)
+  rintro r ⟨hv, hnf⟩
+  apply WP.spec_mono (exact_finish_spec r)
+  intro y hy
+  rw [hy, hnf, hz, exactResult]
+  split_ifs
+  · congr 1
+    rw [h0, Nat.cast_zero, zero_add] at hv
+    obtain ⟨hb1, hb2⟩ := abs_le.mp (finiteCount_abs xs)
+    have hlt : (xs.length : ℤ) * countBound < halfMod := by
+      have hl : (xs.length : ℤ) < 2 ^ 77 := by exact_mod_cast hn
+      have hB : (0 : ℤ) < countBound := by
+        rw [countBound_def, Nat.cast_pow, Nat.cast_ofNat]
+        positivity
+      calc (xs.length : ℤ) * countBound < 2 ^ 77 * countBound := mul_lt_mul_of_pos_right hl hB
+        _ = halfMod := by exact_mod_cast count_room
+    rw [signed_emod (by linarith) (by linarith) _ hv, finiteCount, sum_count_div]
+  · rename_i hnan
+    exact (nonFinite_nan xs hnan).symm
+  · rfl
 
 /-- The order of the summands never changes the result. -/
 theorem exactResult_perm {xs ys : List F64} (h : xs.Perm ys) : exactResult xs = exactResult ys := by

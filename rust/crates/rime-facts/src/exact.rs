@@ -14,12 +14,17 @@ pub const SUM_LIMBS: usize = 34;
 /// The bits of `+inf`.
 const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
 
+/// The bits of the quiet NaN a NaN sum finishes as.
+pub const QUIET_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
 /// An order-independent exact `f64` accumulator. The finite summands' exact sum is an integer
 /// count of `2^-1074` in two's complement; [`finish`](Self::finish) rounds it once to nearest, ties
 /// to even, overflowing to an infinity, an exact zero finishing as `+0.0`. A non-finite summand adds
 /// in IEEE arithmetic beside it (`non_finite`, `0.0` until one arrives), and once there is one it is
-/// the result: `+inf` and `-inf` make NaN, and NaN stays. The order of the summands never changes
-/// the result, and for non-negative summands a subset never sums to more. Allocation-free.
+/// the result: `+inf` and `-inf` make NaN, and NaN stays, finishing as the quiet NaN
+/// [`QUIET_NAN_BITS`] whatever bits the platform's arithmetic gave it. The order of the summands
+/// never changes the result, and for non-negative summands a subset never sums to more.
+/// Allocation-free.
 #[derive(Debug, Clone)]
 pub struct ExactSum {
     limbs: [u64; SUM_LIMBS],
@@ -124,9 +129,12 @@ impl ExactSum {
 
     /// The exact sum rounded once to nearest, ties to even: `±inf` from `2^1024` on (where a tie
     /// rounds to the even infinity), an exact zero as `+0.0`; `non_finite` once a summand was not
-    /// finite.
+    /// finite, a NaN as the quiet NaN [`QUIET_NAN_BITS`].
     pub fn finish(&self) -> f64 {
         if !self.non_finite.is_finite() {
+            if self.non_finite.is_nan() {
+                return f64::from_bits(QUIET_NAN_BITS);
+            }
             return self.non_finite;
         }
         let negative = self.limbs[SUM_LIMBS - 1] >> 63;
@@ -210,8 +218,8 @@ fn any_below(limbs: &[u64; SUM_LIMBS], at: usize) -> bool {
 /// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
 /// counts the summands and `limbs[1..]` keep their bits in order, so a harness reads the summands
 /// an accumulator was fed without the model checker reasoning about the sum; and a finish that
-/// returns any nonnegative finite value, noting which accumulator it finished and the value, so a
-/// harness checks the value reaches its output.
+/// returns any value of any class, noting which accumulator it finished and the value, so a
+/// harness checks how the value reaches its output.
 #[cfg(kani)]
 impl ExactSum {
     pub fn kani_record(&mut self, x: f64) {
@@ -228,32 +236,37 @@ impl ExactSum {
     pub fn kani_finish_any(&self) -> f64 {
         use core::sync::atomic::Ordering::Relaxed;
         let v: f64 = kani::any();
-        kani::assume(v.is_finite() && v >= 0.0);
-        kani_finishes::COUNT.fetch_add(1, Relaxed);
-        kani_finishes::FROM.store(self as *const Self as usize, Relaxed);
-        kani_finishes::BITS.store(v.to_bits(), Relaxed);
+        let n = kani_finishes::COUNT.fetch_add(1, Relaxed);
+        assert!(n < kani_finishes::NOTED);
+        kani_finishes::FROM[n].store(self as *const Self as usize, Relaxed);
+        kani_finishes::BITS[n].store(v.to_bits(), Relaxed);
         v
     }
 
-    /// The finishes so far: their count, and the last one's accumulator address and value.
-    pub fn kani_finished() -> (usize, usize, f64) {
+    /// How many finishes there were.
+    pub fn kani_finishes() -> usize {
+        kani_finishes::COUNT.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Finish `n`'s accumulator address and value.
+    pub fn kani_finished(n: usize) -> (usize, f64) {
         use core::sync::atomic::Ordering::Relaxed;
         (
-            kani_finishes::COUNT.load(Relaxed),
-            kani_finishes::FROM.load(Relaxed),
-            f64::from_bits(kani_finishes::BITS.load(Relaxed)),
+            kani_finishes::FROM[n].load(Relaxed),
+            f64::from_bits(kani_finishes::BITS[n].load(Relaxed)),
         )
     }
 }
 
-/// What `kani_finish_any` noted.
+/// What `kani_finish_any` noted, of the harnesses' at most `NOTED` finishes.
 #[cfg(kani)]
 mod kani_finishes {
     use core::sync::atomic::{AtomicU64, AtomicUsize};
 
+    pub const NOTED: usize = 2;
     pub static COUNT: AtomicUsize = AtomicUsize::new(0);
-    pub static FROM: AtomicUsize = AtomicUsize::new(0);
-    pub static BITS: AtomicU64 = AtomicU64::new(0);
+    pub static FROM: [AtomicUsize; NOTED] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    pub static BITS: [AtomicU64; NOTED] = [AtomicU64::new(0), AtomicU64::new(0)];
 }
 
 #[cfg(test)]
@@ -329,8 +342,13 @@ mod tests {
     fn non_finite_summands_decide_and_zeros_finish_positive() {
         assert_eq!(sum(&[1.0, f64::INFINITY, -3.0]), f64::INFINITY);
         assert_eq!(sum(&[f64::NEG_INFINITY, f64::MAX, f64::MAX]), f64::NEG_INFINITY);
-        assert!(sum(&[f64::INFINITY, 2.0, f64::NEG_INFINITY]).is_nan());
-        assert!(sum(&[f64::NAN, f64::INFINITY]).is_nan());
+        assert_eq!(
+            sum(&[f64::INFINITY, 2.0, f64::NEG_INFINITY]).to_bits(),
+            QUIET_NAN_BITS
+        );
+        assert_eq!(sum(&[f64::NAN, f64::INFINITY]).to_bits(), QUIET_NAN_BITS);
+        let signalling = f64::from_bits(0xfff4_0000_0000_0001);
+        assert_eq!(sum(&[1.0, signalling]).to_bits(), QUIET_NAN_BITS);
         assert_eq!(sum(&[-0.0, -0.0]).to_bits(), 0.0f64.to_bits());
         assert_eq!(sum(&[]).to_bits(), 0.0f64.to_bits());
         assert_eq!(sum(&[-2.5, 2.5]).to_bits(), 0.0f64.to_bits());
