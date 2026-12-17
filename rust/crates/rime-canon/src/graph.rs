@@ -150,6 +150,8 @@ pub enum CanonError {
     UnknownNodeKind(u8),
     #[error("node {0} children were already finalized")]
     ChildrenAlreadySet(u32),
+    #[error("graph too large to canonicalize: {0}")]
+    TooLarge(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,28 +219,33 @@ impl CanonArena {
         policy_ctx: u64,
         kind: NodeKind,
         payload: &[u8],
-    ) -> (NodeId, bool) {
+    ) -> Result<(NodeId, bool), CanonError> {
         if let Some(&existing) = self.interned.get(&(obj_key, policy_ctx)) {
-            return (existing, false);
+            return Ok((existing, false));
         }
-        let id = self.alloc_node(kind, payload);
+        let id = self.alloc_node(kind, payload)?;
         self.interned.insert((obj_key, policy_ctx), id);
-        (id, true)
+        Ok((id, true))
     }
 
-    /// Allocates an uninterned node (for immutable value leaves or synthetic structural wrappers).
-    pub fn alloc_node(&mut self, kind: NodeKind, payload: &[u8]) -> NodeId {
+    /// Allocates an uninterned node (for immutable value leaves or synthetic structural wrappers):
+    /// `TooLarge` past `u32::MAX` nodes, whose ids `u32::MAX` (canonicalization's "unvisited") and
+    /// beyond cannot name.
+    pub fn alloc_node(&mut self, kind: NodeKind, payload: &[u8]) -> Result<NodeId, CanonError> {
+        let id = match u32::try_from(self.kinds.len()) {
+            Ok(id) if id < u32::MAX => NodeId(id),
+            _ => return Err(CanonError::TooLarge("more than u32::MAX nodes")),
+        };
         let payload_start = self.payloads.len();
         self.payloads.extend_from_slice(payload);
         let payload_end = self.payloads.len();
-        let id = NodeId(self.kinds.len() as u32);
         self.kinds.push(kind as u8);
         self.payload_starts.push(payload_start);
         self.payload_ends.push(payload_end);
         self.edge_starts.push(0);
         self.edge_ends.push(0);
         self.edges_set.push(false);
-        id
+        Ok(id)
     }
 
     /// Replaces the payload of a node previously created by `intern_or_alloc` (used when
@@ -332,7 +339,7 @@ mod tests {
         let mut arena = CanonArena::new();
         let mut spine = Vec::with_capacity(k + 1);
         for i in 0..=k {
-            spine.push(arena.alloc_node(NodeKind::Sequence, format!("spine:{i}").as_bytes()));
+            spine.push(arena.alloc_node(NodeKind::Sequence, format!("spine:{i}").as_bytes()).unwrap());
         }
         for i in 0..k {
             let (left_lbl, right_lbl) = if flip_arm_at == Some(i) {
@@ -340,8 +347,8 @@ mod tests {
             } else {
                 (format!("L:{i}"), format!("R:{i}"))
             };
-            let left = arena.alloc_node(NodeKind::NamedField, left_lbl.as_bytes());
-            let right = arena.alloc_node(NodeKind::NamedField, right_lbl.as_bytes());
+            let left = arena.alloc_node(NodeKind::NamedField, left_lbl.as_bytes()).unwrap();
+            let right = arena.alloc_node(NodeKind::NamedField, right_lbl.as_bytes()).unwrap();
             arena.set_children(left, &[spine[i + 1]]).unwrap();
             arena.set_children(right, &[spine[i + 1]]).unwrap();
             arena.set_children(spine[i], &[left, right]).unwrap();
@@ -386,9 +393,9 @@ mod tests {
     fn deep_chain_20k_does_not_overflow_stack() {
         let depth = 20_000usize;
         let mut arena = CanonArena::new();
-        let mut prev = arena.alloc_node(NodeKind::Int, b"0");
+        let mut prev = arena.alloc_node(NodeKind::Int, b"0").unwrap();
         for i in 1..=depth {
-            let cur = arena.alloc_node(NodeKind::Sequence, &i.to_le_bytes());
+            let cur = arena.alloc_node(NodeKind::Sequence, &i.to_le_bytes()).unwrap();
             arena.set_children(cur, &[prev]).unwrap();
             prev = cur;
         }
@@ -404,20 +411,20 @@ mod tests {
     fn acyclic_value_sharing_matches_expanded_copy() {
         // Shared diamond of depth 6 vs unshared binary tree with identical values.
         let mut shared = CanonArena::new();
-        let mut cur = shared.alloc_node(NodeKind::Str, b"leaf");
+        let mut cur = shared.alloc_node(NodeKind::Str, b"leaf").unwrap();
         for i in 0..6u32 {
-            let next = shared.alloc_node(NodeKind::Sequence, &i.to_le_bytes());
+            let next = shared.alloc_node(NodeKind::Sequence, &i.to_le_bytes()).unwrap();
             shared.set_children(next, &[cur, cur]).unwrap();
             cur = next;
         }
 
         fn build_expanded(arena: &mut CanonArena, depth: u32) -> NodeId {
             if depth == 0 {
-                return arena.alloc_node(NodeKind::Str, b"leaf");
+                return arena.alloc_node(NodeKind::Str, b"leaf").unwrap();
             }
             let l = build_expanded(arena, depth - 1);
             let r = build_expanded(arena, depth - 1);
-            let node = arena.alloc_node(NodeKind::Sequence, &(depth - 1).to_le_bytes());
+            let node = arena.alloc_node(NodeKind::Sequence, &(depth - 1).to_le_bytes()).unwrap();
             arena.set_children(node, &[l, r]).unwrap();
             node
         }
@@ -438,12 +445,12 @@ mod tests {
         let mut arena = CanonArena::new();
         let mut cycle = Vec::with_capacity(n);
         for i in 0..n {
-            cycle.push(arena.alloc_node(NodeKind::Map, &i.to_le_bytes()));
+            cycle.push(arena.alloc_node(NodeKind::Map, &i.to_le_bytes()).unwrap());
         }
         for i in 0..n {
             arena.set_children(cycle[i], &[cycle[(i + 1) % n]]).unwrap();
         }
-        let root = arena.alloc_node(NodeKind::Sequence, b"root");
+        let root = arena.alloc_node(NodeKind::Sequence, b"root").unwrap();
         arena.set_children(root, &cycle).unwrap();
 
         let res = arena.finalize(root).unwrap();
@@ -456,9 +463,9 @@ mod tests {
     #[test]
     fn policy_context_isolates_same_object_id() {
         let mut arena = CanonArena::new();
-        let (a, new_a) = arena.intern_or_alloc(0xdeadbeef, 1, NodeKind::Class, b"A");
-        let (b, new_b) = arena.intern_or_alloc(0xdeadbeef, 2, NodeKind::Class, b"B");
-        let (a2, new_a2) = arena.intern_or_alloc(0xdeadbeef, 1, NodeKind::Class, b"ignored");
+        let (a, new_a) = arena.intern_or_alloc(0xdeadbeef, 1, NodeKind::Class, b"A").unwrap();
+        let (b, new_b) = arena.intern_or_alloc(0xdeadbeef, 2, NodeKind::Class, b"B").unwrap();
+        let (a2, new_a2) = arena.intern_or_alloc(0xdeadbeef, 1, NodeKind::Class, b"ignored").unwrap();
         assert!(new_a);
         assert!(new_b);
         assert!(!new_a2);
@@ -471,16 +478,16 @@ mod tests {
         let mut arena = CanonArena::new();
         let mut roots = Vec::new();
         // 2,000 tiny distinct params sharing one common leaf plus two small cycles.
-        let shared_leaf = arena.alloc_node(NodeKind::Str, b"shared_leaf");
+        let shared_leaf = arena.alloc_node(NodeKind::Str, b"shared_leaf").unwrap();
         for i in 0..2000usize {
-            let leaf = arena.alloc_node(NodeKind::Int, &i.to_le_bytes());
-            let pair = arena.alloc_node(NodeKind::Sequence, b"pair");
+            let leaf = arena.alloc_node(NodeKind::Int, &i.to_le_bytes()).unwrap();
+            let pair = arena.alloc_node(NodeKind::Sequence, b"pair").unwrap();
             arena.set_children(pair, &[leaf, shared_leaf]).unwrap();
             roots.push(pair);
         }
         for tag in [b"cycA", b"cycB"] {
-            let u = arena.alloc_node(NodeKind::Sequence, tag);
-            let v = arena.alloc_node(NodeKind::Str, tag);
+            let u = arena.alloc_node(NodeKind::Sequence, tag).unwrap();
+            let v = arena.alloc_node(NodeKind::Str, tag).unwrap();
             arena.set_children(u, &[v]).unwrap();
             arena.set_children(v, &[u]).unwrap();
             roots.push(u);
@@ -511,7 +518,7 @@ mod tests {
         let mut ring = Vec::with_capacity(n);
         for i in 0..n {
             let lbl = if i == 0 { b"anchor".as_slice() } else { b"".as_slice() };
-            ring.push(arena.alloc_node(NodeKind::Sequence, lbl));
+            ring.push(arena.alloc_node(NodeKind::Sequence, lbl).unwrap());
         }
         for i in 0..n {
             arena.set_children(ring[i], &[ring[(i + 1) % n]]).unwrap();
@@ -532,9 +539,9 @@ mod tests {
         //     two same-tag nodes each have D ordered edges to a differently tagged hub pointing back.
         let d = 2000usize;
         let mut star = CanonArena::new();
-        let u0 = star.alloc_node(NodeKind::Sequence, b"same");
-        let u1 = star.alloc_node(NodeKind::Sequence, b"same");
-        let hub = star.alloc_node(NodeKind::Sequence, b"hub");
+        let u0 = star.alloc_node(NodeKind::Sequence, b"same").unwrap();
+        let u1 = star.alloc_node(NodeKind::Sequence, b"same").unwrap();
+        let hub = star.alloc_node(NodeKind::Sequence, b"hub").unwrap();
         let edges_d = vec![hub; d];
         star.set_children(u0, &edges_d).unwrap();
         star.set_children(u1, &edges_d).unwrap();
@@ -554,7 +561,7 @@ mod tests {
             let mut arena = CanonArena::new();
             let mut slots = [NodeId(0); 4];
             for &logical in &perm {
-                slots[logical] = arena.alloc_node(NodeKind::Sequence, b"");
+                slots[logical] = arena.alloc_node(NodeKind::Sequence, b"").unwrap();
             }
             for i in 0..4 {
                 arena
@@ -583,22 +590,22 @@ mod tests {
 
         // 1-cycle vs 2-cycle vs 3-cycle of identical nodes MUST produce 3 distinct digests.
         let mut a1 = CanonArena::new();
-        let n0 = a1.alloc_node(NodeKind::Sequence, b"");
+        let n0 = a1.alloc_node(NodeKind::Sequence, b"").unwrap();
         a1.set_children(n0, &[n0]).unwrap();
         let d1 = a1.finalize(n0).unwrap().digest;
 
         let mut a2 = CanonArena::new();
-        let x0 = a2.alloc_node(NodeKind::Sequence, b"");
-        let x1 = a2.alloc_node(NodeKind::Sequence, b"");
+        let x0 = a2.alloc_node(NodeKind::Sequence, b"").unwrap();
+        let x1 = a2.alloc_node(NodeKind::Sequence, b"").unwrap();
         a2.set_children(x0, &[x1]).unwrap();
         a2.set_children(x1, &[x0]).unwrap();
         let d2 = a2.finalize(x0).unwrap().digest;
         assert_eq!(d2, a2.finalize(x1).unwrap().digest);
 
         let mut a3 = CanonArena::new();
-        let y0 = a3.alloc_node(NodeKind::Sequence, b"");
-        let y1 = a3.alloc_node(NodeKind::Sequence, b"");
-        let y2 = a3.alloc_node(NodeKind::Sequence, b"");
+        let y0 = a3.alloc_node(NodeKind::Sequence, b"").unwrap();
+        let y1 = a3.alloc_node(NodeKind::Sequence, b"").unwrap();
+        let y2 = a3.alloc_node(NodeKind::Sequence, b"").unwrap();
         a3.set_children(y0, &[y1]).unwrap();
         a3.set_children(y1, &[y2]).unwrap();
         a3.set_children(y2, &[y0]).unwrap();
@@ -609,14 +616,14 @@ mod tests {
 
         // Self-loop vs cross-edge position ordering MUST be distinguished.
         let mut s_first = CanonArena::new();
-        let sf0 = s_first.alloc_node(NodeKind::Sequence, b"");
-        let sf1 = s_first.alloc_node(NodeKind::Sequence, b"");
+        let sf0 = s_first.alloc_node(NodeKind::Sequence, b"").unwrap();
+        let sf1 = s_first.alloc_node(NodeKind::Sequence, b"").unwrap();
         s_first.set_children(sf0, &[sf0, sf1]).unwrap();
         s_first.set_children(sf1, &[sf1, sf0]).unwrap();
 
         let mut c_first = CanonArena::new();
-        let cf0 = c_first.alloc_node(NodeKind::Sequence, b"");
-        let cf1 = c_first.alloc_node(NodeKind::Sequence, b"");
+        let cf0 = c_first.alloc_node(NodeKind::Sequence, b"").unwrap();
+        let cf1 = c_first.alloc_node(NodeKind::Sequence, b"").unwrap();
         c_first.set_children(cf0, &[cf1, cf0]).unwrap();
         c_first.set_children(cf1, &[cf0, cf1]).unwrap();
         assert_ne!(
@@ -631,16 +638,16 @@ mod tests {
         // 3 objects per level, 2^40 expanded leaves; reversing arm insertion order must match.
         fn build_set_diamond(depth: usize, reverse_order: bool) -> (CanonArena, NodeId) {
             let mut arena = CanonArena::new();
-            let k0 = arena.alloc_node(NodeKind::Int, b"0");
-            let k1 = arena.alloc_node(NodeKind::Int, b"1");
-            let mut cur = arena.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+            let k0 = arena.alloc_node(NodeKind::Int, b"0").unwrap();
+            let k1 = arena.alloc_node(NodeKind::Int, b"1").unwrap();
+            let mut cur = arena.alloc_node(NodeKind::UnorderedSet, b"frozenset").unwrap();
             arena.set_children(cur, &[]).unwrap();
             for _ in 0..depth {
-                let p0 = arena.alloc_node(NodeKind::Sequence, b"tuple");
+                let p0 = arena.alloc_node(NodeKind::Sequence, b"tuple").unwrap();
                 arena.set_children(p0, &[k0, cur]).unwrap();
-                let p1 = arena.alloc_node(NodeKind::Sequence, b"tuple");
+                let p1 = arena.alloc_node(NodeKind::Sequence, b"tuple").unwrap();
                 arena.set_children(p1, &[k1, cur]).unwrap();
-                let next = arena.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+                let next = arena.alloc_node(NodeKind::UnorderedSet, b"frozenset").unwrap();
                 if reverse_order {
                     arena.set_children(next, &[p1, p0]).unwrap();
                 } else {
@@ -664,11 +671,11 @@ mod tests {
         // digests regardless of map insertion order.
         fn build_cyclic_unordered_map(reverse_keys: bool) -> (CanonArena, NodeId) {
             let mut arena = CanonArena::new();
-            let m = arena.alloc_node(NodeKind::UnorderedMap, b"dict");
-            let ka = arena.alloc_node(NodeKind::Str, b"alpha");
-            let kb = arena.alloc_node(NodeKind::Str, b"beta");
-            let ea = arena.alloc_node(NodeKind::MapEntry, b"");
-            let eb = arena.alloc_node(NodeKind::MapEntry, b"");
+            let m = arena.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
+            let ka = arena.alloc_node(NodeKind::Str, b"alpha").unwrap();
+            let kb = arena.alloc_node(NodeKind::Str, b"beta").unwrap();
+            let ea = arena.alloc_node(NodeKind::MapEntry, b"").unwrap();
+            let eb = arena.alloc_node(NodeKind::MapEntry, b"").unwrap();
             arena.set_children(ea, &[ka, m]).unwrap();
             arena.set_children(eb, &[kb, ka]).unwrap();
             if reverse_keys {
@@ -692,13 +699,13 @@ mod tests {
         // discrimination resolves order portably with zero tie regardless of insertion order.
         fn build_dc_cyclic_key_map(reverse: bool) -> (CanonArena, NodeId) {
             let mut arena = CanonArena::new();
-            let zero = arena.alloc_node(NodeKind::Int, b"0");
+            let zero = arena.alloc_node(NodeKind::Int, b"0").unwrap();
             let mut make_key = |label: &[u8]| -> NodeId {
-                let rec = arena.alloc_node(NodeKind::Record, b"dc:Key");
-                let f_lbl = arena.alloc_node(NodeKind::NamedField, b"label");
-                let lbl = arena.alloc_node(NodeKind::Str, label);
-                let f_cyc = arena.alloc_node(NodeKind::NamedField, b"cyc");
-                let cyc = arena.alloc_node(NodeKind::Sequence, b"list");
+                let rec = arena.alloc_node(NodeKind::Record, b"dc:Key").unwrap();
+                let f_lbl = arena.alloc_node(NodeKind::NamedField, b"label").unwrap();
+                let lbl = arena.alloc_node(NodeKind::Str, label).unwrap();
+                let f_cyc = arena.alloc_node(NodeKind::NamedField, b"cyc").unwrap();
+                let cyc = arena.alloc_node(NodeKind::Sequence, b"list").unwrap();
                 arena.set_children(lbl, &[]).unwrap();
                 arena.set_children(f_lbl, &[lbl]).unwrap();
                 arena.set_children(cyc, &[cyc]).unwrap();
@@ -708,11 +715,11 @@ mod tests {
             };
             let ka = make_key(b"a");
             let kb = make_key(b"b");
-            let ea = arena.alloc_node(NodeKind::MapEntry, b"");
-            let eb = arena.alloc_node(NodeKind::MapEntry, b"");
+            let ea = arena.alloc_node(NodeKind::MapEntry, b"").unwrap();
+            let eb = arena.alloc_node(NodeKind::MapEntry, b"").unwrap();
             arena.set_children(ea, &[ka, zero]).unwrap();
             arena.set_children(eb, &[kb, zero]).unwrap();
-            let map = arena.alloc_node(NodeKind::UnorderedMap, b"dict");
+            let map = arena.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
             if reverse {
                 arena.set_children(map, &[eb, ea]).unwrap();
             } else {
@@ -731,11 +738,11 @@ mod tests {
         // Symmetric cyclic keys that tie at 1-hop MUST report `unordered_cyclic_tie = true`
         // rather than silently promoting iteration order into a portable digest.
         let mut sym = CanonArena::new();
-        let z = sym.alloc_node(NodeKind::Int, b"0");
+        let z = sym.alloc_node(NodeKind::Int, b"0").unwrap();
         let mut make_sym_key = |inner_lbl: &[u8]| -> NodeId {
-            let rec = sym.alloc_node(NodeKind::Record, b"dc:DeepKey");
-            let cyc = sym.alloc_node(NodeKind::Sequence, b"list");
-            let lbl = sym.alloc_node(NodeKind::Str, inner_lbl);
+            let rec = sym.alloc_node(NodeKind::Record, b"dc:DeepKey").unwrap();
+            let cyc = sym.alloc_node(NodeKind::Sequence, b"list").unwrap();
+            let lbl = sym.alloc_node(NodeKind::Str, inner_lbl).unwrap();
             sym.set_children(lbl, &[]).unwrap();
             sym.set_children(cyc, &[lbl, cyc]).unwrap();
             sym.set_children(rec, &[cyc]).unwrap();
@@ -743,11 +750,11 @@ mod tests {
         };
         let sk1 = make_sym_key(b"a");
         let sk2 = make_sym_key(b"b");
-        let se1 = sym.alloc_node(NodeKind::MapEntry, b"");
-        let se2 = sym.alloc_node(NodeKind::MapEntry, b"");
+        let se1 = sym.alloc_node(NodeKind::MapEntry, b"").unwrap();
+        let se2 = sym.alloc_node(NodeKind::MapEntry, b"").unwrap();
         sym.set_children(se1, &[sk1, z]).unwrap();
         sym.set_children(se2, &[sk2, z]).unwrap();
-        let smap = sym.alloc_node(NodeKind::UnorderedMap, b"dict");
+        let smap = sym.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
         sym.set_children(smap, &[se1, se2]).unwrap();
         let sres = sym.finalize(smap).unwrap();
         assert!(sres.stats.unordered_cyclic_tie);
@@ -757,11 +764,11 @@ mod tests {
         // and BOTH trigger `unordered_cyclic_tie = true` (never silently portable!).
         for flip_raw in [false, true] {
             let mut na = CanonArena::new();
-            let zero = na.alloc_node(NodeKind::Int, b"0");
+            let zero = na.alloc_node(NodeKind::Int, b"0").unwrap();
             let mut mk_deep = |lbl_b: &[u8]| -> NodeId {
-                let rec = na.alloc_node(NodeKind::Record, b"dc:DeepKey");
-                let cyc = na.alloc_node(NodeKind::Sequence, b"list");
-                let lbl = na.alloc_node(NodeKind::Str, lbl_b);
+                let rec = na.alloc_node(NodeKind::Record, b"dc:DeepKey").unwrap();
+                let cyc = na.alloc_node(NodeKind::Sequence, b"list").unwrap();
+                let lbl = na.alloc_node(NodeKind::Str, lbl_b).unwrap();
                 na.set_children(lbl, &[]).unwrap();
                 na.set_children(cyc, &[lbl, cyc]).unwrap();
                 na.set_children(rec, &[cyc]).unwrap();
@@ -769,8 +776,8 @@ mod tests {
             };
             let ka = mk_deep(b"a");
             let kb = mk_deep(b"b");
-            let fa = na.alloc_node(NodeKind::UnorderedSet, b"frozenset");
-            let fb = na.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+            let fa = na.alloc_node(NodeKind::UnorderedSet, b"frozenset").unwrap();
+            let fb = na.alloc_node(NodeKind::UnorderedSet, b"frozenset").unwrap();
             if flip_raw {
                 na.set_children(fa, &[ka, zero]).unwrap();
                 na.set_children(fb, &[zero, kb]).unwrap();
@@ -778,11 +785,11 @@ mod tests {
                 na.set_children(fa, &[zero, ka]).unwrap();
                 na.set_children(fb, &[kb, zero]).unwrap();
             }
-            let entry_a = na.alloc_node(NodeKind::MapEntry, b"");
-            let entry_b = na.alloc_node(NodeKind::MapEntry, b"");
+            let entry_a = na.alloc_node(NodeKind::MapEntry, b"").unwrap();
+            let entry_b = na.alloc_node(NodeKind::MapEntry, b"").unwrap();
             na.set_children(entry_a, &[fa, zero]).unwrap();
             na.set_children(entry_b, &[fb, zero]).unwrap();
-            let outer = na.alloc_node(NodeKind::UnorderedMap, b"dict");
+            let outer = na.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
             na.set_children(outer, &[entry_a, entry_b]).unwrap();
             let nres = na.finalize(outer).unwrap();
             assert!(nres.stats.unordered_cyclic_tie);
@@ -791,12 +798,12 @@ mod tests {
         // Equal acyclic keys (e.g. two distinct `float("nan")` dict keys) paired with cyclic
         // values whose 1-hop discriminators coincide MUST also trigger `unordered_cyclic_tie`.
         let mut nan_a = CanonArena::new();
-        let nan1 = nan_a.alloc_node(NodeKind::FloatBits, b"nan");
-        let nan2 = nan_a.alloc_node(NodeKind::FloatBits, b"nan");
+        let nan1 = nan_a.alloc_node(NodeKind::FloatBits, b"nan").unwrap();
+        let nan2 = nan_a.alloc_node(NodeKind::FloatBits, b"nan").unwrap();
         let mut mk_val = |lbl_b: &[u8]| -> NodeId {
-            let outer = nan_a.alloc_node(NodeKind::Sequence, b"list");
-            let inner = nan_a.alloc_node(NodeKind::Sequence, b"list");
-            let lbl = nan_a.alloc_node(NodeKind::Str, lbl_b);
+            let outer = nan_a.alloc_node(NodeKind::Sequence, b"list").unwrap();
+            let inner = nan_a.alloc_node(NodeKind::Sequence, b"list").unwrap();
+            let lbl = nan_a.alloc_node(NodeKind::Str, lbl_b).unwrap();
             nan_a.set_children(lbl, &[]).unwrap();
             nan_a.set_children(inner, &[lbl, outer]).unwrap();
             nan_a.set_children(outer, &[inner]).unwrap();
@@ -804,11 +811,11 @@ mod tests {
         };
         let va = mk_val(b"a");
         let vb = mk_val(b"b");
-        let ne1 = nan_a.alloc_node(NodeKind::MapEntry, b"");
-        let ne2 = nan_a.alloc_node(NodeKind::MapEntry, b"");
+        let ne1 = nan_a.alloc_node(NodeKind::MapEntry, b"").unwrap();
+        let ne2 = nan_a.alloc_node(NodeKind::MapEntry, b"").unwrap();
         nan_a.set_children(ne1, &[nan1, va]).unwrap();
         nan_a.set_children(ne2, &[nan2, vb]).unwrap();
-        let nmap = nan_a.alloc_node(NodeKind::UnorderedMap, b"dict");
+        let nmap = nan_a.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
         nan_a.set_children(nmap, &[ne1, ne2]).unwrap();
         assert!(nan_a.finalize(nmap).unwrap().stats.unordered_cyclic_tie);
 
@@ -816,8 +823,8 @@ mod tests {
         // O(V + E + N log N) via memoized per-vertex discriminators (NOT Theta(N^2)).
         let n_keys = 500usize;
         let mut lin = CanonArena::new();
-        let zero = lin.alloc_node(NodeKind::Int, b"0");
-        let shared = lin.alloc_node(NodeKind::Sequence, b"list");
+        let zero = lin.alloc_node(NodeKind::Int, b"0").unwrap();
+        let shared = lin.alloc_node(NodeKind::Sequence, b"list").unwrap();
         let mut shared_children = Vec::with_capacity(n_keys + 1);
         shared_children.push(shared);
         for _ in 0..n_keys {
@@ -826,12 +833,12 @@ mod tests {
         lin.set_children(shared, &shared_children).unwrap();
         let mut entries = Vec::with_capacity(n_keys);
         for i in 0..n_keys {
-            let k = lin.alloc_node(NodeKind::Str, format!("k{i}").as_bytes());
-            let e = lin.alloc_node(NodeKind::MapEntry, b"");
+            let k = lin.alloc_node(NodeKind::Str, format!("k{i}").as_bytes()).unwrap();
+            let e = lin.alloc_node(NodeKind::MapEntry, b"").unwrap();
             lin.set_children(e, &[k, shared]).unwrap();
             entries.push(e);
         }
-        let lmap = lin.alloc_node(NodeKind::UnorderedMap, b"dict");
+        let lmap = lin.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
         lin.set_children(lmap, &entries).unwrap();
         let lres = lin.finalize(lmap).unwrap();
         assert!(!lres.stats.unordered_cyclic_tie);

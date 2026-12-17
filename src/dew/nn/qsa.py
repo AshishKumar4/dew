@@ -40,6 +40,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.dense import Dense
 
 from .attention_masks import KeyBits
+from .derivatives import straight_through
 from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
@@ -48,7 +49,7 @@ from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
-from .sparse_selection import index_agreements, selected_bits, top_k_keys
+from .sparse_selection import index_agreements, selected_bits, summed_agreements, top_k_keys
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,10 +125,22 @@ class QSAIndexer(nn.Module):
 
 def _scores(spec, query, mean, first, turn, indexer):
     """Each query's blocks' scores `[B, S, G]`, its heads' agreements with the blocks' keys summed past their
-    relu, and those agreements `[B, S, heads, G]`."""
+    relu, summed in a launch of their own where one runs (`summed_agreements`, the agreements never in
+    memory), and those agreements `[B, S, heads, G]` where a caller opening the selections reads them
+    (`mla.sow_selection`), else None. The scores rank alike either way: an observer's are the launch's,
+    their derivative the written agreements' sum's (`derivatives.straight_through`), so observing a
+    selection changes none of it."""
+    from .mla import SELECTIONS  # mla reads the attention mixers, which read this module
+
     block_keys = turn(indexer.pooled(mean), first)
+    scale = spec.indexer_head_dim ** -0.5
+    summed = summed_agreements(query, block_keys, scale)
+    observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
+    if summed is not None and not observed:
+        return summed, None
     agreements = index_agreements(query, block_keys)
-    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5, agreements
+    written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+    return (written if summed is None else straight_through(written, summed)), agreements
 
 
 def _sown(indexer, scores, agreements, complete, budget: int) -> None:

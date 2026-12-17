@@ -66,21 +66,6 @@ if [ "$library" = - ]; then
 fi
 export LD_LIBRARY_PATH=$library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu
-# XLA's autotuner off where the program states no level of its own, its flags (a file of them read once) kept
-# as Dew's lexer reads them (src/dew/_xla_flags.py): the emulator cannot yet run what it launches. Its timer's
-# delay kernel spins on pinned host memory, and a cuBLASLt candidate (nvjet_sm103) faults in accelerated mode;
-# each failed launch fails every launch after it, a run's memory exhausted in the cascade. Until a pinned
-# bundle runs both.
-XLA_FLAGS=$(python3 -c '
-import importlib.util, os, sys
-spec = importlib.util.spec_from_file_location("xla_flags", sys.argv[1])
-flags = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(flags)
-inherited = flags.inline(os.environ.get("XLA_FLAGS", ""))
-stated = flags.flag(inherited, "xla_gpu_autotune_level") is not None
-print(inherited if stated else flags.appended(inherited, "--xla_gpu_autotune_level=0"))
-' "$tools/../src/dew/_xla_flags.py")
-export XLA_FLAGS
 # A lifted kernel that does not finish fails its launch, naming it, rather than holding the part.
 export NVGPU_LEAN_ACCEL_TIMEOUT=${NVGPU_LEAN_ACCEL_TIMEOUT:-300}
 exec "$@"

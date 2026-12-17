@@ -1,6 +1,7 @@
 //! Thin PyO3 `abi3-py312` bridge (`_rime`) exposing Rime (Dew's Rust compiler core) and its XLA
 //! FFI handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
 
+mod algebra_py;
 mod facts_py;
 
 use std::ffi::c_void;
@@ -68,14 +69,15 @@ impl CanonSession {
             .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
         let (id, is_new) = self
             .arena
-            .intern_or_alloc(obj_key, policy_ctx, node_kind, payload);
+            .intern_or_alloc(obj_key, policy_ctx, node_kind, payload)
+            .map_err(val_err)?;
         Ok((id.0, is_new))
     }
 
     fn alloc_node(&mut self, kind: u8, payload: &[u8]) -> PyResult<u32> {
         let node_kind = NodeKind::from_u8(kind)
             .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
-        Ok(self.arena.alloc_node(node_kind, payload).0)
+        Ok(self.arena.alloc_node(node_kind, payload).map_err(val_err)?.0)
     }
 
     fn set_node_meta(&mut self, node: u32, kind: u8, payload: &[u8]) -> PyResult<()> {
@@ -852,5 +854,6 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reset_ffi_probe, m)?)?;
     m.add_function(wrap_pyfunction!(ffi_probe_snapshot, m)?)?;
     facts_py::register_facts(m)?;
+    algebra_py::register_algebra(m)?;
     Ok(())
 }

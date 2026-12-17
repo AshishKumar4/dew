@@ -11,10 +11,14 @@ import operator
 import numpy as np
 import pytest
 import sympy
-from egglog import declarations as decl
 from sympy.matrices.expressions import MatrixSymbol
 
-from dew.algebra import linear_scan, scan
+import _rime
+from dew._rime.algebra import Chunk, Token
+from dew.algebra import scan
+
+_TOKEN_METHOD = {op: name for name, op in Token._CONSTRUCTOR_OPS.items()}
+_CHUNK_METHOD = {op: name for name, op in Chunk._CONSTRUCTOR_OPS.items()}
 
 KEYS, VALUES, TOKENS = 2, 3, 3
 SHAPES = ((), (KEYS,), (VALUES,), (KEYS, 1), (1, VALUES), (KEYS, VALUES))
@@ -26,13 +30,10 @@ class Inadmissible(Exception):
     """A term no value of the language is."""
 
 
-def _inner(expr):
-    return expr.expr if isinstance(expr, decl.TypedExprDecl) else expr
-
-
-def _name(call: decl.CallDecl) -> str:
-    """A constructor's name: every side of the rules calls a method or a class method of its language."""
-    return call.callable.method_name
+def _name(expr: dict) -> str:
+    """A constructor's method name from a Rust `rime-algebra` call AST node."""
+    op = expr["op"]
+    return _TOKEN_METHOD.get(op) or _CHUNK_METHOD.get(op, op)
 
 
 def _symbols(name: str, shape: tuple, **assumptions) -> np.ndarray:
@@ -63,14 +64,16 @@ MATRICES = ((), (KEYS, 1), (1, VALUES), (KEYS, VALUES))
 """The shapes a value broadcast over the state's takes."""
 
 
-def _token(expr, bound: dict):
+def _token(expr: dict, bound: dict):
     """A token term's value over SymPy (`linear_scan.value_of`'s, the state a matrix of symbols)."""
-    expr = _inner(expr)
-    if isinstance(expr, decl.UnboundVarDecl):
-        return bound[expr.name]
-    if isinstance(expr, decl.LitDecl):
-        return sympy.Rational(expr.value)
-    args = [_token(arg, bound) for arg in expr.args]
+    kind = expr["kind"]
+    if kind == "var":
+        return bound[expr["name"]]
+    if kind in ("int", "float"):
+        return sympy.Rational(expr["value"])
+    if kind == "str":
+        return expr["value"]
+    args = [_token(arg, bound) for arg in expr["args"]]
     name = _name(expr)
     if name == "state":
         return STATE
@@ -104,22 +107,24 @@ def _token(expr, bound: dict):
     raise TypeError(f"no value of {name}")
 
 
-def _variables(expr, found: set) -> set:
-    expr = _inner(expr)
-    if isinstance(expr, decl.UnboundVarDecl):
-        found.add(expr.name)
-    elif isinstance(expr, decl.CallDecl):
-        for arg in expr.args:
+def _variables(expr: dict, found: set) -> set:
+    if expr["kind"] == "var":
+        found.add(expr["name"])
+    elif expr["kind"] == "call":
+        for arg in expr["args"]:
             _variables(arg, found)
     return found
 
 
-def _declared(ruleset) -> list:
-    return list(ruleset.__egg_ruleset__.rules)
+def _declared(ruleset_ast: dict) -> list[dict]:
+    return [rule for family in ruleset_ast["families"] for rule in family["rules"]]
 
 
-IDENTITIES = [(index, rule) for index, rule in enumerate(_declared(linear_scan._token_rules()))
-              if isinstance(rule, (decl.RewriteDecl, decl.BiRewriteDecl))]
+IDENTITIES = [
+    (index, rule)
+    for index, rule in enumerate(_declared(_rime.algebra_scan_rulesets_ast()["token_affine"]))
+    if rule["kind"] in ("rewrite", "birewrite")
+]
 
 
 def _equal(left, right) -> bool:
@@ -131,12 +136,12 @@ def _equal(left, right) -> bool:
 def test_every_token_identity_holds_over_the_reals(index, rule):
     """At every instantiation of the identity's variables over the language's shapes where both its sides
     are values, they are of one shape and equal; at least one instantiation is."""
-    names = sorted(_variables(rule.lhs, set()) | _variables(rule.rhs, set()))
+    names = sorted(_variables(rule["lhs"], set()) | _variables(rule["rhs"], set()))
     proven = 0
     for shapes in itertools.product(SHAPES, repeat=len(names)):
         bound = {name: _symbols(name, shape) for name, shape in zip(names, shapes, strict=True)}
         values = []
-        for side in (rule.lhs, rule.rhs):
+        for side in (rule["lhs"], rule["rhs"]):
             try:
                 values.append(_token(side, bound))
             except Inadmissible:
@@ -219,15 +224,15 @@ def _looped(chunk: dict, values: np.ndarray, *, corrected: bool) -> tuple:
     return np.asarray(outputs, dtype=object), h
 
 
-def _chunk(expr, chunk: dict, bound: dict):
+def _chunk(expr: dict, chunk: dict, bound: dict):
     """A chunk term's value over SymPy (`scan._evaluated`'s, a solve's and its inverse's exact)."""
-    expr = _inner(expr)
-    if isinstance(expr, decl.UnboundVarDecl):
-        return bound[expr.name]
-    if isinstance(expr, decl.LitDecl):
-        return expr.value
+    kind = expr["kind"]
+    if kind == "var":
+        return bound[expr["name"]]
+    if kind in ("int", "float", "str"):
+        return expr["value"]
     name, decays = _name(expr), chunk["decays"]
-    args = [_chunk(arg, chunk, bound) for arg in expr.args]
+    args = [_chunk(arg, chunk, bound) for arg in expr["args"]]
     if name == "token":
         return chunk["tokens"][args[0]]
     if name == "entering":
@@ -301,10 +306,13 @@ FORM_IDS = [f"{'wy' if corrects else 'plain'}-{'per_key' if per_key else 'scalar
 
 
 def _form_identities(corrects: bool, per_key: bool, values_read: bool, across: bool, before: bool,
-                     erased: bool) -> list:
-    """The identities the engine saturates for a form (`linear_scan._identities`)."""
-    return _declared(linear_scan._identities(corrects, not per_key, values_read, across=across,
-                                             before=before, erased=erased))
+                     erased: bool) -> list[dict]:
+    """The identities the Rust engine saturates for a form (`rime_algebra::scan_rules::chunk_rulesets`)."""
+    ast = _rime.algebra_scan_rulesets_ast(
+        corrects=corrects, scalar=not per_key, values_read=values_read,
+        across=across, before=before, erased=erased,
+    )
+    return _declared(ast["chunk_identities"])
 
 
 @pytest.mark.parametrize(("corrects", "per_key", "values_read", "across", "before", "erased"), CHUNK_FORMS,
@@ -316,7 +324,7 @@ def test_every_chunk_identity_holds_over_the_reals(corrects, per_key, values_rea
     bound = {name: _symbols(name, shape) for name, shape in VARIABLES.items()}
     bound["lower"] = np.tril(_symbols("lower", (TOKENS, TOKENS)), -1)
     for index, rule in enumerate(_form_identities(corrects, per_key, values_read, across, before, erased)):
-        left, right = (_chunk(side, chunk, bound) for side in (rule.lhs, rule.rhs))
+        left, right = (_chunk(side, chunk, bound) for side in (rule["lhs"], rule["rhs"]))
         for mine, theirs in zip(left if isinstance(left, tuple) else (left,),
                                 right if isinstance(right, tuple) else (right,), strict=True):
             assert np.shape(mine) == np.shape(theirs)
@@ -361,18 +369,18 @@ class _Out(tuple):
     """A readout along the values blockwise: its decayed part (`_Rows`, `inner`) and its free part."""
 
 
-def _blocked(expr, chunk: dict, bound: dict):
+def _blocked(expr: dict, chunk: dict, bound: dict):
     """A chunk identity's right side over one block or two of symbolic sizes, each operand a matrix symbol of
     its block and every decay relative to its block's start (`_BLOCKWISE`); a pair across the split decayed
     through it."""
-    expr = _inner(expr)
-    if isinstance(expr, decl.UnboundVarDecl):
-        return bound[expr.name]
-    if isinstance(expr, decl.LitDecl):
-        return expr.value
-    args = [_blocked(arg, chunk, bound) for arg in expr.args]
+    kind = expr["kind"]
+    if kind == "var":
+        return bound[expr["name"]]
+    if kind in ("int", "float", "str"):
+        return expr["value"]
+    args = [_blocked(arg, chunk, bound) for arg in expr["args"]]
     if _name(expr) == "plain":
-        return _blocked(chunk["dual"].rhs, chunk, {**bound, "given": args[0]})
+        return _blocked(chunk["dual"]["rhs"], chunk, {**bound, "given": args[0]})
     return _BLOCKWISE[_name(expr)](chunk, *args)
 
 
@@ -565,7 +573,7 @@ def _whole(chunk: dict):
 def _chunked(identities, blocks: tuple[int, ...], h, values_read: bool) -> dict:
     """A chunk of `blocks` (1, 2 or both) of symbolic sizes for `_blocked`, entering the state `h`."""
     m, n, k, v = sympy.symbols("m n k v", positive=True, integer=True)
-    dual = next(rule for rule in identities if _name(_inner(rule.lhs)) == "plain")
+    dual = next(rule for rule in identities if _name(rule["lhs"]) == "plain")
     return {"blocks": blocks, "sizes": {1: m, 2: n}, "k": k, "v": v, "h": h, "values_read": values_read,
             "dual": dual}
 
@@ -597,13 +605,13 @@ def test_every_chunk_identitys_right_side_composes_over_two_blocks_of_any_sizes(
     first `m` tokens' followed by its last `n`'s: with the identity at one token, every declared identity
     holds at every chunk size (the induction of docs/design/algebra.md §6.9)."""
     identities = _form_identities(corrects, per_key, values_read, across, before, erased)
-    composed = [rule for rule in identities if _name(_inner(rule.lhs)) in ("plain", "loop")]
+    composed = [rule for rule in identities if _name(rule["lhs"]) in ("plain", "loop")]
     assert len(composed) == 1 + corrects
     for rule in composed:
         chunk = _chunked(identities, (1, 2), None, values_read)
         h0 = MatrixSymbol("h", chunk["k"], chunk["v"])
 
-        def evaluated(blocks: tuple[int, ...], h, side=rule.rhs):
+        def evaluated(blocks: tuple[int, ...], h, side=rule["rhs"]):
             held = _chunked(identities, blocks, h, values_read)
             given = _Rows([_operand("U", b, held["sizes"][b], held["v"]) for b in blocks], token="U")
             return _blocked(side, held, {"given": given})
@@ -611,5 +619,5 @@ def test_every_chunk_identitys_right_side_composes_over_two_blocks_of_any_sizes(
         whole = evaluated((1, 2), h0)
         first = evaluated((1,), h0)
         second = evaluated((2,), first[1])
-        assert _agree(whole[0], _in_turn(first[0], second[0])), f"{_name(_inner(rule.lhs))}: outputs"
-        assert _agree(whole[1], second[1]), f"{_name(_inner(rule.lhs))}: state"
+        assert _agree(whole[0], _in_turn(first[0], second[0])), f"{_name(rule['lhs'])}: outputs"
+        assert _agree(whole[1], second[1]), f"{_name(rule['lhs'])}: state"

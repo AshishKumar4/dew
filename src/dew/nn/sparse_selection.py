@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import logical_spec, mesh_axes
+from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -31,13 +31,13 @@ from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
     HEADS,
-    RESIDUAL,
     automatic_axes,
     explicit_placement,
     manual_map,
     on_shards,
     row_shards,
     rows_like,
+    rows_on_mesh,
     rows_put,
     shard_shapes,
 )
@@ -51,6 +51,29 @@ def index_agreements(query, keys, precision=None):
     wide = at_least_fp32(query.dtype)
     shared = 'bshd,btd->bsht' if keys.ndim == 3 else 'bshd,bstd->bsht'
     return float32_einsum(shared, query.astype(wide), keys.astype(wide), precision=precision)
+
+
+def summed_agreements(query, keys, scale: float) -> jax.Array | None:
+    """`sum_h relu(q_h . k) * scale` `[B, S, T]` of `query` `[B, S, H, D]` against the keys every query
+    shares, `keys` `[B, T, D]`, in a launch of its own (`indexer_scores`) where a GPU's Pallas Triton runs and
+    both are 16-bit, its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
+    automatic axes are active (`sharding.rows_on_mesh`), the keys whole on each. None elsewhere, the
+    agreements `index_agreements`' to sum. A score no derivative reads (a selection's, its mask integers):
+    its operands' tangents stop before the launch, which has no rule for them."""
+    from dew.nn.kernels.indexer_scores import indexer_scores
+
+    if not (generation.triton_runs() and all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))):
+        return None
+    operands = (jax.lax.stop_gradient(query), jax.lax.stop_gradient(keys))
+
+    def local(query, keys):
+        return indexer_scores(query, keys, scale)
+
+    if not automatic_axes():
+        return local(*operands)
+    batch, queries = rows_on_mesh(query)
+    return manual_map(local, (P(batch, queries, None, None), P(batch, None, None)), P(batch, queries, None))(
+        *operands)
 
 
 def index_scores(agreements, weights, width: int, precision=None):
@@ -188,12 +211,13 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     held = functools.partial(_top_k_held, found=found, top_k=count)
     if not automatic_axes():
         return row_shards(held, scores, keep)
-    # A mesh's automatic axes active map the search on each shard of the rows (`_rows_of`): as the order
-    # keys formed of both operands lie (scores split by row beside a `keep` split by query, or replicated
-    # beside a split one), read off their abstract type alone (`jax.eval_shape`), no keys formed; any other
-    # active axis (a tensor axis splitting heads, which the scores have summed) holding each shard's rows.
+    # A mesh's automatic axes active map the search on each shard of the rows (`sharding.rows_on_mesh`): as
+    # the order keys formed of both operands lie (scores split by row beside a `keep` split by query, or
+    # replicated beside a split one), read off their abstract type alone (`jax.eval_shape`), no keys formed;
+    # any other active axis (a tensor axis splitting heads, which the scores have summed) holding each
+    # shard's rows.
     rows: list[P] = []
-    jax.eval_shape(lambda s, k: rows.append(_rows_of(_order_keys(s, k))), scores, keep)
+    jax.eval_shape(lambda s, k: rows.append(rows_on_mesh(_order_keys(s, k))), scores, keep)
     return on_shards(held, rows[0], (scores, keep))
 
 
@@ -370,36 +394,11 @@ def _laid_keys(values, rows: int, fill: int) -> jax.Array:
     return jnp.broadcast_to(padded, (rows, padded.shape[-1]))
 
 
-def _rows_of(array) -> P:
-    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
-    selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
-    T]` row's batch): each dimension's Explicit axes its type places it on and the Auto axes the residual
-    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep and its attention reads its
-    words by), in the layout's order where the Explicit placement keeps it, else the placement's axes first.
-    An active axis neither names (a tensor axis splitting heads) holds a launch over the rows whole on each
-    of its shards, as the template takes its words (`on_attention_shards`: replicated past their batch)."""
-    lead = min(array.ndim - 1, 2)
-    auto = set(jax.sharding.get_abstract_mesh().auto_axes)
-    placed = explicit_placement(jax.typeof(array))
-    stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
-    laid = (*logical_spec(RESIDUAL[:lead], array.shape[:lead]), *(None,) * lead)[:lead]
-
-    def joined(explicit, logical):
-        explicit, logical = mesh_axes(explicit), mesh_axes(logical)
-        if [axis for axis in logical if axis in explicit] == list(explicit):
-            axes = tuple(axis for axis in logical if axis in explicit or axis in auto)
-        else:
-            axes = explicit + tuple(axis for axis in logical if axis in auto)
-        return None if not axes else axes[0] if len(axes) == 1 else axes
-
-    return P(*(joined(each, logical) for each, logical in zip(stated, laid, strict=True)))
-
-
 def _packed_on_shards(chosen, groups, own, documents):
     """`packed_bits` of a selection (`selected_bits`' operands) on each shard of its rows where a mesh's
     automatic axes are active, its batch and queries split as they lie on Explicit and Auto axes alike
-    (`_rows_of`), the one map over them, the keys' entries and ids whole on each (every query reads every
-    key's); the call's own arrays where none is."""
+    (`sharding.rows_on_mesh`), the one map over them, the keys' entries and ids whole on each (every query
+    reads every key's); the call's own arrays where none is."""
     from dew.nn.kernels.packed_bits import packed_bits
 
     rows = chosen.shape[0]
@@ -412,7 +411,7 @@ def _packed_on_shards(chosen, groups, own, documents):
 
     if not automatic_axes():
         return local(*operands)
-    batch, queries = _rows_of(chosen)
+    batch, queries = rows_on_mesh(chosen)
     by_query, by_key = P(batch, queries), P(batch, None)
     specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
              *(() if documents is None else (by_query, by_key)))

@@ -100,6 +100,13 @@ PARAM_ID = re.compile(r"[\w-]+")
 digits, `_` and `-`, so its node id, its rows' names and its tasks' split hold it whole."""
 
 
+class Unplannable(SystemExit):
+    """The planner's refusal of its commit's own source as it reads it: a mark it cannot read, a literal table
+    of sites, a shared setup read in a test. The commit's red, never its machine's: it exits as SystemExit
+    does, with its text, and a plan exits ci.py's PLAN_REFUSED with it, as no other exit of a planner does (a
+    collector killed, a read that failed)."""
+
+
 SHARED_SETUP = "shared_setup"
 """The mark of tests that share one expensive setup (pyproject.toml's markers), a module- or
 class-scoped fixture's making: `@pytest.mark.shared_setup("name")` on each test's own decorator, of a
@@ -178,14 +185,14 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
                     if isinstance(node, ast.Attribute) and node.attr in SHARDS
                     and ast.unparse(node.value).rpartition(".")[2] == "mark" and id(node) not in read)
     if unread:
-        raise SystemExit(f"{name}, line {', '.join(map(str, unread))}: check1_shards and shards mark a test "
-                         f"once, on its own decorator, as @pytest.mark.check1_shards(seeds=S, per_task=P), "
-                         f"with conditioning=C, conditioning_per_task=Q where it declares a weighed check, "
-                         f"or @pytest.mark.shards(units=N, per_task=P), of literal counts above zero, or a "
-                         f"parameter of its one literal parametrize list once, as pytest.param(..., "
-                         f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of letters, "
-                         f"digits, _ and -, which the plan reads from the source "
-                         f"(tools/armada/ci.py `sites`)")
+        raise Unplannable(f"{name}, line {', '.join(map(str, unread))}: check1_shards and shards mark a test "
+                          f"once, on its own decorator, as @pytest.mark.check1_shards(seeds=S, per_task=P), "
+                          f"with conditioning=C, conditioning_per_task=Q where it declares a weighed check, "
+                          f"or @pytest.mark.shards(units=N, per_task=P), of literal counts above zero, or a "
+                          f"parameter of its one literal parametrize list once, as pytest.param(..., "
+                          f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of letters, "
+                          f"digits, _ and -, which the plan reads from the source "
+                          f"(tools/armada/ci.py `sites`)")
     return found
 
 
@@ -205,20 +212,21 @@ def declared(tree: ast.Module, found: dict[str, tuple[str, dict[str, int], int]]
         target.id for target in node.targets if isinstance(target, ast.Name)] == [CHECK1_SHARDS]), None)
     if literal is None:
         return
+    # A literal the evaluator refuses (a call: ValueError; an unhashable key: TypeError) is the source's own.
     try:
         entries = ast.literal_eval(literal.value)
-    except ValueError:
+    except (ValueError, TypeError):
         entries = None
     if not isinstance(entries, dict):
-        raise SystemExit(f"{CHECK1_SHARDS}, line {literal.lineno}: a literal dict the plan reads from the "
-                         "source, {\"test[id]\": {\"seeds\": S, \"per_task\": P}}")
+        raise Unplannable(f"{CHECK1_SHARDS}, line {literal.lineno}: a literal dict the plan reads from the "
+                          "source, {\"test[id]\": {\"seeds\": S, \"per_task\": P}}")
     for site, counts in entries.items():
-        test, _, rest = site.partition("[")
-        if not (isinstance(counts, dict) and set(counts) == {"seeds", "per_task"} and test.startswith("test")
-                and rest.endswith("]") and PARAM_ID.fullmatch(rest[:-1]) and site not in found
-                and all(type(count) is int and count > 0 for count in counts.values())):
-            raise SystemExit(f"{CHECK1_SHARDS}, line {literal.lineno}: {site!r} is no `test[id]` of an id of "
-                             "letters, digits, _ and - with seeds and per_task alone, each above zero")
+        test, _, rest = str(site).partition("[")
+        if not (isinstance(site, str) and isinstance(counts, dict) and set(counts) == {"seeds", "per_task"}
+                and test.startswith("test") and rest.endswith("]") and PARAM_ID.fullmatch(rest[:-1])
+                and site not in found and all(type(count) is int and count > 0 for count in counts.values())):
+            raise Unplannable(f"{CHECK1_SHARDS}, line {literal.lineno}: {site!r} is no `test[id]` of an id "
+                              "of letters, digits, _ and - with seeds and per_task alone, each above zero")
         found[site] = ("check1_shards", counts, literal.lineno)
     for node in ast.walk(tree):
         if (isinstance(node, ast.Call) and ast.unparse(node.func).endswith("mark.check1_shards")
@@ -305,11 +313,11 @@ def marked_setups(name: str, text: str) -> dict[str, tuple[str, str | None]]:
             read.add(id(mark.func))
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == SHARED_SETUP and id(node) not in read:
-            raise SystemExit(f"{name}, line {node.lineno}: {SHARED_SETUP} is read on a test's own "
-                             f"decorator alone, once, as @pytest.mark.{SHARED_SETUP}(\"name\") of a literal "
-                             "name, with at most by=\"<ASCII regular expression>\", a literal spelling no "
-                             "\\N and no inline flag, which the plan reads from the source "
-                             "(tools/armada/session.py `shared_setups`)")
+            raise Unplannable(f"{name}, line {node.lineno}: {SHARED_SETUP} is read on a test's own "
+                              f"decorator alone, once, as @pytest.mark.{SHARED_SETUP}(\"name\") of a literal "
+                              "name, with at most by=\"<ASCII regular expression>\", a literal spelling no "
+                              "\\N and no inline flag, which the plan reads from the source "
+                              "(tools/armada/session.py `shared_setups`)")
     return found
 
 

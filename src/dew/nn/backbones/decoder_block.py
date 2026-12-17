@@ -574,11 +574,12 @@ class RematPolicy:
     recompute: tuple[str, ...] = ()
     spanned_local: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
     """Whether a spanned run's reverse (`spanned.spanned_run`), which recomputes each sub-block from its kept
-    endpoint and differentiates it at once, runs the sub-block's layers outside this checkpoint
-    (`local_period_remat`): its forward once there, not once and again in its pullback, every residual of
-    one sub-block's layers held while its pullback runs. A save list's, the full rung's empty one among
-    them, whose checkpoint the reverse skips alike (row 17128); `recompute` and `offload` keep by rules of
-    their own. Off the ladder (`decoder_recompute.standing`)."""
+    endpoint and differentiates it at once, runs the sub-block's layers outside this checkpoint: its forward
+    once there, not once and again in its pullback, every residual of one sub-block's layers held while its
+    pullback runs. The span's forward, which keeps its endpoints alone, runs them as this rung computes them
+    under no checkpoint either, the one program its reverse replays (`span_forward`). A save list's, the full
+    rung's empty one among them, whose checkpoint the reverse skips alike (row 17128); `recompute` and
+    `offload` keep by rules of their own. Off the ladder (`decoder_recompute.standing`)."""
 
     def __post_init__(self):
         object.__setattr__(self, 'save', tuple(self.save))
@@ -643,16 +644,20 @@ def scanned_remat() -> contextlib.AbstractContextManager[None]:
     return scoped(_SCANNED_REMAT, value=True)
 
 
-_LOCAL_PERIOD_REMAT: contextvars.ContextVar[bool] = _cache.outside_pricing(
-    contextvars.ContextVar("dew_local_period_remat", default=False))
-"""Whether a block traces in a spanned run's reverse, which recomputes its sub-block and differentiates it
-at once (`local_period_remat`)."""
+_SPAN_FORWARD: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_span_forward", default=False))
+"""Whether a block traces in the forward of a spanned sub-block whose reverse recomputes it
+(`span_forward`)."""
 
 
-def local_period_remat() -> contextlib.AbstractContextManager[None]:
-    """Trace a spanned run's reverse recomputation of a sub-block (`spanned.spanned_run`): its blocks under
-    a policy saying so (`RematPolicy.spanned_local`) run outside their checkpoint (`_LOCAL_PERIOD_REMAT`)."""
-    return scoped(_LOCAL_PERIOD_REMAT, value=True)
+def span_forward() -> contextlib.AbstractContextManager[None]:
+    """Trace the forward of a spanned sub-block (`spanned.spanned_run`) whose reverse recomputes it, its
+    blocks under a policy saying so (`RematPolicy.spanned_local`) outside their checkpoint, each computing as
+    its rung does (`_SPAN_FORWARD`): the span's rule keeps its endpoints alone, so a checkpoint around it
+    would recompute nothing the reverse reads, only have a pass's checkpoint recompute the layers twice. The
+    reverse replays the one program staged so, which differentiates it at once and recomputes the endpoints
+    the forward kept exactly."""
+    return scoped(_SPAN_FORWARD, value=True)
 
 
 _DELTA_PROJ_SAVES = (Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)
@@ -1334,9 +1339,10 @@ class DecoderBlock(nn.Module):
         AltUp's copies, mHC's streams, the depth state), or single-pass mHC's `Carried`. `prior_bank` is
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at; in a
-        # spanned run's reverse, outside its checkpoint where its policy says so (`spanned_local`).
-        policy = (None if self.remat is not None and self.remat.spanned_local and _LOCAL_PERIOD_REMAT.get()
-                  else self.remat)
+        # spanned run whose reverse recomputes it, outside its checkpoint where its policy says so
+        # (`spanned_local`), as the rung computes, in its forward and its reverse's replay of it alike.
+        policy = self.remat
+        spanned = policy is not None and policy.spanned_local and _SPAN_FORWARD.get()
         retained = () if policy is None or decode else (*policy.save, *policy.offload)
         # Ordinary training already saves the down projection's input. Its producer
         # can return that product directly instead of launching a separate activation.
@@ -1345,7 +1351,7 @@ class DecoderBlock(nn.Module):
             recipe = recipe_role()
             if recipe is None or "mlp" not in recipe[0].roles:
                 retained = (Residual.GATED_PRODUCT,)
-        remat = (None if policy is None or policy.recompute or self.is_initializing() or decode
+        remat = (None if policy is None or policy.recompute or spanned or self.is_initializing() or decode
                  else policy)
         with recomputing(recomputed_inside(policy), retained=retained), jax.named_scope(RUNG_SCOPE):
             if remat is None:
