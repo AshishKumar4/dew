@@ -1379,7 +1379,7 @@ def _widened(scale):
     return None if scale is None else scale.astype(at_least_fp32(scale.dtype))
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True)
 class _Stored:
     """A fused norm's meaning (its launch's `Statement.meaning`): `portable` given the weight, its `at`th
     operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
