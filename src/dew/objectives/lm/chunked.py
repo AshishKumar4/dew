@@ -79,6 +79,7 @@ from dew.nn.precision import (
     weighted_total,
     widened_reduction,
 )
+from dew.nn.programs import narrower
 from dew.nn.protocols import (
     HEAD_SCOPE,
     WHOLE_LOGITS,
@@ -92,7 +93,6 @@ from dew.nn.protocols import (
     head_table,
     logits_width,
 )
-from dew.nn.programs import narrower
 from dew.nn.sharding import manual_map, narrowly
 
 
@@ -1395,7 +1395,9 @@ def _read_table(head: OutputTable, states: jax.Array) -> _Table:
     review: the narrow read gathered, its ranks' cotangents rounded before they met)."""
     read, stored = head.product_matrix(states), head.scored_matrix()
     narrow = read.dtype if narrower(read.dtype, stored.dtype) else None
-    return _Table(*(held if head.vocab_major else held.T for held in (read, stored)), narrow)
+    if not head.vocab_major:
+        read, stored = read.T, stored.T
+    return _Table(read, stored, narrow)
 
 
 def head_distillation(hidden, head: OutputTable, targets, weights, reference, reference_head: OutputTable,
@@ -1552,7 +1554,7 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
     # what reaches every token shard alike, the head over the axes that do
     # not split it and the cap, over the shards; checked, the tile loops'
     # carries, which start from constants, would have to be told they vary.
-    def held(table) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    def split_by(table) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The token axes that split a table's vocabulary and its features (a spec drops its trailing
         unsplit dimensions; both of the table's count)."""
         entries = logical_spec(("vocab", "embed"), table.shape)
@@ -1578,8 +1580,8 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
                                    columns)
         return table, columns
 
-    group, widths = held(table)
-    other = None if reference is None else held(reference[0])
+    group, widths = split_by(table)
+    other = None if reference is None else split_by(reference[0])
     size = math.prod(mesh.shape[axis] for axis in group)
     # A whole row is what a reference's head reads (`head_distillation`), so its heads are never split.
     split = not sums and reference is None and bool(group) and (hidden.size // math.prod(
@@ -1617,7 +1619,7 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
 
     def placed(table, columns):
         """A table's and its per-column terms' specs: each split as it arrives over the token axes."""
-        vocabulary, features = (entry or None for entry in held(table))
+        vocabulary, features = (entry or None for entry in split_by(table))
         return P(naming(vocabulary), features), jax.tree.map(lambda terms: P(naming(vocabulary)), columns)
 
     outputs = (spec, spec if predict else None, spec, *((spec,) * 3 if reference is not None else ()))
