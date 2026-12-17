@@ -1098,28 +1098,35 @@ def a_long_sequence_is_on_par_with_the_reference_path(length, dtype):
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes():
+@pytest.mark.parametrize("axes", [{}, {"sequence": 2}])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes, clipped):
     """A causal decoder's first training step (`Trainer.fit`) on two devices under a mesh whose every axis is
-    Explicit (`MeshSpec(explicit=MESH_AXES)`: its rows typed on the data axis, its tokens on the sequence
-    axis): its attention reads each query's keys whole along the sequence, so the step trains the variables
-    the same devices' mesh of Auto axes trains, bit for bit, where its reference product of queries and keys
-    each typed on the sequence axis placed its scores there twice and the step refused to trace."""
+    Explicit (`MeshSpec(explicit=MESH_AXES)`), its rows on the data axis or its tokens split over a sequence
+    axis of two, under SGD or SGD clipped by QK-Clip (`scale_by_qk_clip`, which asks the step for its
+    attention logits' maxima, `max_attention_logits`): its attention and its maxima's probe each read every
+    query's keys whole along the sequence (`keys_whole_beside`), so the step trains the variables the same
+    devices' mesh of Auto axes trains, bit for bit, where a product of queries and keys each typed on the
+    sequence axis placed its scores there twice and the step refused to trace."""
     import optax
     from test_causal_transformer import VOCAB, tiny
 
     from dew.data.dataset import Loader
     from dew.mesh import MESH_AXES
     from dew.objectives.lm import LMObjective
+    from dew.optim import scale_by_qk_clip
     from dew.training import MeshSpec, Trainer
 
     rows = 2 * jax.device_count()
     text = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (rows, 9)), jnp.int32)
+    optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0)) if clipped else optax.sgd(0.1)
 
     def trained(mesh: MeshSpec) -> list[np.ndarray]:
-        trainer = Trainer(LMObjective(tiny(), 8), optax.sgd(0.1), key=jax.random.key(0), mesh=mesh)
+        trainer = Trainer(LMObjective(tiny(), 8), optimizer, key=jax.random.key(0), mesh=mesh)
         state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
                                    batch=rows), steps=1)
         return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
 
-    for explicit, auto in zip(trained(MeshSpec(explicit=MESH_AXES)), trained(MeshSpec()), strict=True):
-        np.testing.assert_array_equal(explicit, auto)
+    explicit, auto = trained(MeshSpec(**axes, explicit=MESH_AXES)), trained(MeshSpec(**axes))
+    for each, other in zip(explicit, auto, strict=True):
+        np.testing.assert_array_equal(each, other)

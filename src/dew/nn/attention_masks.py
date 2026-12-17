@@ -11,6 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew.mesh import mesh_axes
+
 from .documents import CrossDocuments, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
 from .visibility import same_chunk, window_sides
@@ -297,6 +299,34 @@ def with_key_starts(mask: jax.Array | None, starts: jax.Array | None, key_length
                            key_value_seq_starts=starts)
 
 
+def keys_whole_beside(query: jax.Array, *keys: jax.Array) -> tuple[jax.Array, ...]:
+    """Each of `keys` (a call's keys and values, `[..., length, heads, width]`) with no Explicit mesh axis
+    splitting its sequence that splits `query`'s, as their types place them: every query reads every key,
+    and a product of operands split over one axis on both its free dims would place its scores on that axis
+    twice, which no sharding holds. The one seam every product of a call's queries and whole keys reads
+    through (`dew.nn.attention.scaled_dot_product_attention` where no sequence exchange splits the call,
+    `max_attention_logits`' QK-Clip probe); each as it lies where the queries' sequence is split over no
+    Explicit axis."""
+    def spec_of(x: jax.Array) -> tuple:
+        spec = tuple(jax.typeof(x).sharding.spec)
+        return spec + (None,) * (x.ndim - len(spec))
+
+    sharding = jax.typeof(query).sharding
+    if sharding.mesh.empty:
+        return keys
+    splitting = set(mesh_axes(spec_of(query)[-3])) & set(sharding.mesh.explicit_axes)
+
+    def whole(x: jax.Array) -> jax.Array:
+        spec = spec_of(x)
+        held = mesh_axes(spec[-3])
+        if not splitting & set(held):
+            return x
+        kept = tuple(name for name in held if name not in splitting)
+        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*spec[:-3], kept or None, *spec[-2:]))
+
+    return tuple(map(whole, keys)) if splitting else keys
+
+
 def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = False,
                          sliding_window: int | None = None,
                          mask: jax.Array | None = None,
@@ -312,6 +342,7 @@ def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = Fal
     it already.
     """
     heads = query.shape[-2]
+    (key,) = keys_whole_beside(query, key)
     key = repeat_kv_heads(key, heads)
     scale = 1.0 / math.sqrt(query.shape[-1])
     wide = at_least_fp32(jnp.result_type(query.dtype, key.dtype))
