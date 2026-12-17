@@ -73,6 +73,7 @@ from dew.nn.kernels.templates.gemm import (
     grouped_spec,
     launched_whole,
     quantized,
+    routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
@@ -261,26 +262,26 @@ def _no_change(acc):
 
 
 def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array | jax.ShapeDtypeStruct, *,
-                     out_dtype, precision: PrecisionLike = None, epilogue: Hook | None = None) -> bool:
-    """Whether the launch `gemm(rows, matrix)` takes on the call's target accepts `epilogue` (`matrix` one
-    `[depth, width]`; by default an epilogue of Dew's own, `_no_change`): False where XLA's program runs it
-    or a kernel the call names (`generation.chosen`) refuses the product or its hooked call
-    (`selection.KernelRefused`: CUTLASS takes no epilogue; a named kernel refusing the product's types), where
-    a layer runs its product and its own epilogue apart. Read reporting nothing (`generation.routes`'
-    `alone`): the rows, the matrix and the epilogue's side values eval_shape's arguments (arrays or
-    `ShapeDtypeStruct`s, unplaced as a whole launch reads them), so the hook is called at its call's own
-    signature alone. Credited by the GROUPED_MATMUL route the call records, the one product an epilogue of no
-    GEMM of its own makes (a bias's). Decided once a key of the operands' and sides' abstract values (shape,
-    dtype, weak type, placement), the sides' axes, the output's dtype, the precision and the context a kernel
-    is chosen in, where the hook's function is a module's own, closure-free; probed afresh
-    otherwise, so no captured value or user's equality is held."""
+                     out_dtype, precision: PrecisionLike = None, epilogue: Hook | None = None,
+                     group_sizes: np.ndarray | None = None) -> bool:
+    """Whether the launch `gemm(rows, matrix, group_sizes)` takes on the call's target accepts `epilogue`
+    (`matrix` one `[depth, width]`, or `[groups, depth, width]` with `group_sizes`, host sizes known as it
+    traces, a grouped call whose groups are whole tiles storing its outputs' forms, `row_tiles.whole_tiles`;
+    by default an epilogue of Dew's own, `_no_change`): False where XLA's program runs it or a kernel the call
+    names (`generation.chosen`) refuses the product or its hooked call (`selection.KernelRefused`: CUTLASS
+    takes no epilogue), where a layer runs its product and its own epilogue apart. Read reporting nothing
+    (`generation.routes`' `alone`): the rows, the matrix and the epilogue's side values eval_shape's
+    arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL route the call
+    records. Decided once a key of the operands' and sides' abstract values, the sizes, the sides' axes, the
+    output's dtype, the precision and the context a kernel is chosen in, where the hook's function is a
+    module's own, closure-free (no captured value or user's equality held); probed afresh otherwise."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
     hook = Hook(_no_change, ()) if epilogue is None else epilogue
 
     def made() -> bool:
         def hooked(rows, matrix, hook):
-            return gemm(rows, matrix, epilogue=hook, out_dtype=out_dtype, precision=precision)
+            return gemm(rows, matrix, group_sizes, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
         with generation.routes(alone=True) as found:
             try:
@@ -291,9 +292,8 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
                    for route in found)
 
     def abstract(value):
-        if isinstance(value, jax.ShapeDtypeStruct):
-            return value.shape, value.dtype, value.weak_type, value.sharding
-        return jax.typeof(value)
+        return ((value.shape, value.dtype, value.weak_type, value.sharding)
+                if isinstance(value, jax.ShapeDtypeStruct) else jax.typeof(value))
 
     # Held by the hook's identity alone where its function closes over nothing (no captured tracer or value
     # outlives the call, no user's `__eq__` is read).
@@ -302,7 +302,8 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     # The hook's structure holds its function and its sides' axes (static), its leaves the side values.
     sides, structure = jax.tree.flatten(hook)
     key = (abstract(rows), abstract(matrix), structure, tuple(map(abstract, sides)), jnp.dtype(out_dtype),
-           str(precision), choice_context())
+           str(precision), choice_context(),
+           None if group_sizes is None else tuple(np.asarray(group_sizes).tolist()))
     return _cache.holding(_EPILOGUE_CAPABLE, key, made, DECISIONS_HELD)
 
 
@@ -315,10 +316,11 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
 
 
 def _grouped_bound(function):
-    """Preserve the named product when checkpointing stages a primal, forward, or pullback later."""
+    """Preserve the named product and prologue pullback when a primal, forward or pullback runs later."""
     from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates.gemm import pulled
 
-    return grouped_matmul.GROUPED.bound(function)
+    return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -381,24 +383,24 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     d_lhs, d_prologue, operand, d_weights = None, (), None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
+        read_options = {**options, 'gather': read}  # the input gradient's products' call options
         if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
-                                        {**options, 'gather': read}, wide_rows=True)[0]
+                                        read_options, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
                     if callable(prologue) else tokens if gather is None else tokens[rows_of])
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
-                                                      group_sizes, d_operand.astype(compute), compute))
+                                                      group_sizes, d_operand.astype(compute), compute,
+                                                      read_options))
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
         else:
-            d_lhs, d_prologue, operand = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes,
-                                                           prologue, prologue_arrays, prologue_axes, compute,
-                                                           {**options, 'gather': read},
-                                                           wide_rows=gather is not None,
-                                                           emit_operand=not call.keep_applied)
+            d_lhs, d_prologue, operand = _input_cotangents(
+                pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
+                compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied)
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
@@ -810,7 +812,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         if not dense:
             # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
             # was a select XLA kept, the rows read and written again before the product.
-            lhs = jnp.where(_routed(group_sizes, lhs.shape[0])[:, None], lhs, 0)
+            lhs = jnp.where(routed_rows(group_sizes, lhs.shape[0])[:, None], lhs, 0)
         wide = at_least_fp32(compute)  # an fp64 product's sum in fp64
         # Each group's rows contracted, XLA's ragged dot's own weight gradient (its transpose's form) on the
         # operands as they are: a pullback from a matrix made here would hand a vmapped call (a pipeline
@@ -2095,8 +2097,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     # it: each route's cotangent the prologue's VJP gives, widened, not rounded to the rows' dtype. A narrow
     # prologue's VJP takes its operand's cotangent in its own dtype first (reverse mode's: a value's
     # cotangent is its dtype), each route rounded there before the sum (row 13508, open).
-    d_lhs, d_prologue = _prologue_cotangents(prologue, lhs.astype(wide) if wide_rows else lhs,
-                                             prologue_arrays, prologue_axes, group_sizes, d_operand, compute)
+    rows = lhs.astype(wide) if wide_rows else lhs
+    d_lhs, d_prologue = _prologue_cotangents(prologue, rows, prologue_arrays, prologue_axes, group_sizes,
+                                             d_operand, compute, plain)
     sides = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
     return d_lhs.astype(wide if wide_rows else lhs.dtype), sides, None
 
@@ -2133,7 +2136,7 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
     sides = (*(() if prior is None else (prior,)), lhs, *arrays)
     axes = (('rows', 'columns'),) * len(sides)
     if grouped:
-        active = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes)).astype(jnp.int32)
+        active = routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32)
         sides, axes = (*sides, active), (*axes, ('rows',))
     outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays))
     if emit_operand:
@@ -2355,17 +2358,19 @@ def _meaning_of(prologue: Callable) -> Callable:
     return _PROLOGUE_MEANINGS.get(prologue, prologue)
 
 
-def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None):
-    """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's: through
-    the VJP of `prologue(...)` rounded to `compute`. Only product rows past the routed rows have zero
-    cotangent. A whole prologue can read *inputs* past that boundary from routed outputs. Only a
-    row-independent VJP may substitute the first active row for an unused row whose derivative is
-    undefined (for example a normalization at zero)."""
+def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None, plain=None):
+    """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's, through the VJP
+    of `prologue(...)` rounded to `compute`, an entrywise one's on its launch (`pulled.launched`, `plain` its
+    call's options). Rows past the routed rows take zero cotangent; a whole prologue may read inputs past
+    them, and only a row-independent VJP gives an unused row the first active one's (normalization at 0)."""
+    from .templates.gemm import pulled  # its launch lowered once by the tuner (`tuning.lowered_once`)
     from .templates.gemm.locality import independent_pullback
-    # A bound prologue pulled back through its meaning, whole (`_PROLOGUE_MEANINGS`).
-    prologue = _meaning_of(prologue)
+    entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
+    prologue = _meaning_of(prologue)  # a bound prologue pulled back through its meaning, whole
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
-    routed = _routed(group_sizes, lhs.shape[0])
+    if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes)):
+        return found[0], tuple(found[1:])
+    routed = routed_rows(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0
     independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
@@ -2493,8 +2498,3 @@ def _held(group_sizes) -> Callable:
 def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:
     """A `gemm` call's matrices as its launches read them (`as_groups`): its own, its pair's, those beside."""
     return as_groups(rhs), None if paired is None else as_groups(paired), tuple(map(as_groups, beside))
-
-
-def _routed(group_sizes: jax.Array, rows: int) -> jax.Array:
-    """Whether each of `rows` rows belongs to a group."""
-    return jnp.arange(rows) < jnp.sum(group_sizes)

@@ -30,8 +30,8 @@ LEAD = (2, 64)
 """A call's leading axes, its rows: a step's batch and tokens."""
 WIDTHS = {"narrow": 31, "ragged": 1000, "wide": 4096, "beyond": 16384}
 """The feature width of each value of the `width` axis: a row narrower than a warp, one no power of two
-divides (the masked columns), one whole row of a program (4096), and one past the norm's 8192-feature register
-tile, which the norm walks a step of its columns at a time (`norm_swiglu.NARROW_WIDTH`, row 820)."""
+divides (the masked columns), one whole row of a program (4096), and one wider than a program's register tile,
+which the norm walks a step of its columns at a time (row 820)."""
 FORMS = {"rms_norm": ("plain", "stream", "gated"), "swiglu": ("apart", "packed")}
 """The forms each op's entries take, by the `op` axis's value."""
 EPSILON = 1e-5

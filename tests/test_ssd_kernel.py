@@ -56,6 +56,7 @@ from ssd_support import ssd_orbit, stepwise_scan
 from dew.algebra.scan import RESET_DECAY
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.ssd import _chunk_scan, ssd_operands
+from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
 
@@ -359,9 +360,11 @@ def _entry_arm(scan):
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=2)
+@pytest.mark.usefixtures("accurate_forms")
 def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel(request):
     """The TPU kernel over a forked call whose documents' entry writes are three levels cancelling beside
-    float32's largest (`levels_documents_draw`), interpreted: its output, the row's last state and its entry
+    float32's largest (`levels_documents_draw`), interpreted under the accurate forms (its sums past fp32's
+    range theirs alone, `generation.exact_sums`): its output, the row's last state and its entry
     keys', values' and weights' gradients held by check 1 against each document scanned alone a step at a
     time in float64, rounded once (exact, so the kernel must be: a write summed in some order dropped a level
     at its tie as its negative survived, an ulp here and inf at float32's largest, row 8757; rows 8840,
@@ -404,6 +407,7 @@ def _forward() -> str:
 
 
 @on_device
+@pytest.mark.usefixtures("accurate_forms")
 def test_documents_entry_writes_of_cancelling_levels_take_the_selected_tpu_scan():
     """`test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel`'s call as a TPU runs it
     through the rated scan's selector (`documents_as_selected`): its forked documents and entry writes
@@ -444,9 +448,11 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
                           (60, -20, 100, -100, False, True), (100, 100, -100, -60, False, True)],
                          ids=["overflowing pair", "underflowing pair", "overflowing adjoint",
                               "a continuation's adjoint", "cancelling terms", "cancelling weight cotangents"])
+@pytest.mark.usefixtures("accurate_forms")
 def test_an_entry_write_at_fp32s_edge_enters_its_document_as_float64_does(key, value, weight, final,
                                                                          cancelled, paired):
-    """A forked call's entry write (`Chunk.entry_key`) and its adjoint in the TPU kernel, at powers of two (a
+    """Under the accurate forms (partial products past fp32's range theirs alone, `generation.exact_sums`),
+    a forked call's entry write (`Chunk.entry_key`) and its adjoint in the TPU kernel, at powers of two (a
     key, a value and a weight of 2^`key`, 2^`value`, 2^`weight` on one term, the final memory's cotangent
     2^`final`, the outputs' none, unless `cancelled`): every output and gradient float64's exactly wherever
     float64's is a normal float32 (each a sum of equal powers of two, no rounding; `normal_float32`), and
@@ -497,11 +503,14 @@ def test_an_entry_write_at_fp32s_edge_enters_its_document_as_float64_does(key, v
                     without=REVERSE_ONLY)
 
 
-def test_an_entry_writes_gradient_lowers_for_a_tpu():
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_an_entry_writes_gradient_lowers_for_a_tpu(forms):
     """A forked call's gradient with its documents' entry writes (`documents_on_the_kernel`), traced for an
-    assumed v5p on its mesh under both default x32 and x64 (row 8807): it lowers on any host to Mosaic
-    kernels (`ssd_forward` and `ssd_backward`, row 8741), where the entry write's aligned sums over its 16
-    keys summed each halving with an empty tail, a slice Mosaic refuses, a vector of no rows."""
+    assumed v5p on its mesh under both default x32 and x64 (row 8807) and under each of the run's `forms`
+    (the entry write one product under the fast forms, aligned sums under the accurate forms,
+    `chunked_launch.entry_write`): it lowers on any host to Mosaic kernels (`ssd_forward` and
+    `ssd_backward`, row 8741), where the entry write's aligned sums over its 16 keys summed each halving with
+    an empty tail, a slice Mosaic refuses, a vector of no rows."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
 
     from dew.nn.kernels.generation import assumed
@@ -516,7 +525,8 @@ def test_an_entry_writes_gradient_lowers_for_a_tpu():
     device = AbstractDevice(device_kind=TARGETS["v5p"].device_kind, num_cores=None, platform="tpu")
     mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
     for x64 in (False, True):
-        with jax.enable_x64(x64), assumed("v5p"), jax.sharding.use_abstract_mesh(mesh):
+        with (jax.enable_x64(x64), assumed("v5p"), jax.sharding.use_abstract_mesh(mesh),
+              generation.run_precision(Numerics(forms=forms))):
             lowered = jax.jit(gradient).trace(operands, seeded).lower(lowering_platforms=("tpu",))
         names = {call.name for call in kernel_calls(lowered)}
         assert {"ssd_forward", "ssd_backward"} <= names, (x64, names)
