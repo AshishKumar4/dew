@@ -1848,13 +1848,15 @@ class MosaicGmm(_Mosaic):
 
         dtype = self._operand_dtype(ba)
         step, (_, depth, _) = mosaic_gpu.partial_step(dtype), self._generated_extents(ba)
-        if depth is None or depth % tile.block_k == 0 or tile.block_k == step:
+
+        def runs_partial(each: tiling.Tiles) -> bool:
+            return self._partial_axes(ba, pricing.family_of(each, dtype, target), target, each)[0]
+
+        if depth is None or depth % tile.block_k == 0 or runs_partial(tile):
             return None
-        partial = self._derived(ba, target, admits=lambda each: each.block_k == step)
-        if partial is None:
-            return None
-        family = pricing.family_of(partial, dtype, target)
-        return partial if self._partial_axes(ba, family, target, partial)[0] else None
+        # Among the tiles of that step, those whose copies take the partial depth (one CTA's, rows no taller
+        # than a copy moves: an H100's derived 64-deep pair padded its operands).
+        return self._derived(ba, target, admits=lambda each: each.block_k == step and runs_partial(each))
 
     def _padded_seconds(self, ba, tile: tiling.Tiles, target) -> float:
         """The seconds the copies padding the call's operands to `tile`'s whole steps take beside its launch
