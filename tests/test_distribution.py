@@ -499,9 +499,9 @@ def test_a_batch_splits_its_tokens_only_over_a_sequence_axis_of_more_than_one_de
 
     from dew.batch import TOKENS
     from dew.distributed.batches import shard_batch
-    from dew.training.model_flops import batch_tokens
     from dew.mesh import MESH_AXES
     from dew.training import MeshSpec
+    from dew.training.model_flops import batch_tokens
 
     mesh = MeshSpec(sequence=sequence, explicit=MESH_AXES).build(jax.devices()[:4])
     # Each row's real tokens as the trainer counts them, two words a row (`dew.state.TokenCount`).
