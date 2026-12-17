@@ -543,8 +543,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
     plain = (tail, scales if scales is not None else packed_format, mx_scales, gather, chained, when)
     reads = _ahead(settled, tiles, family, interpret, dense=dense, parts=plain)
-    roles = launch_roles(tiles, family, rewritten)
-    producer, rewriting = roles.producer, roles.rewriting
+    _, rewriting, _, _, producer = launch_roles(tiles, family, rewritten)
     reading = read_out(family, part, dtypes, forms, tiles.staging, epilogue)
     allocations, (matrices, streamed, products) = _gmm_allocated(
         tiles, family, (lhs, rhs, paired, scales, step_scales, mx_scales, gather), hooks, sides, dtypes,
