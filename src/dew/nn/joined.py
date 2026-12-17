@@ -319,6 +319,35 @@ def prepared(x: jax.Array, projections: Sequence[Dense], leaves: Leaves) -> Prep
     return Prepared(inputs, kernels, biases, leaves.stored)
 
 
+def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
+                ) -> jax.Array | None:
+    """`after(projection(x), *rows)` where a launch takes each device's rows' product of `projection`
+    (`projections.mapped_shards`: a mesh's automatic axes split the rows alone): the product and `after`,
+    which reads `rows` laid as `x`'s rows are, one map over each device's rows (`on_shards`), the kernel
+    gathered whole there, so the algebra pass reads what follows the product beside it on each device
+    (`fusion._narrowed`'s epilogue); its operands cast as the projection's own call casts them (`prepared`).
+    None elsewhere (no such split, a projection with a bias, or one no join takes as its own plain product,
+    `concatenates`): the caller's own call then."""
+    if not concatenates((projection,), x) or projection.use_bias:
+        return None
+    leaves = _leaves((projection,), x.shape[-1])
+    assert leaves is not None  # a join takes held kernels alone (`concatenates`)
+    operands = prepared(x, (projection,), leaves)
+    inputs, kernel = operands.inputs[0], operands.kernels[0]
+    shards = mapped_shards(inputs, (kernel,), (kernel_path(projection),), inputs.dtype, projection.precision)
+    if shards is None:
+        return None
+    split, gathered = shards
+    dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
+
+    def taken(product):
+        def each(inputs, kernel, *rows):
+            return after(product(inputs, kernel), *rows)
+        return on_shards(each, split, (inputs, kernel, *rows), gathered=gathered)
+
+    return _biased(projection, inputs, kernel, dimensions, None, lambda bias: bias, taken=taken)
+
+
 def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,
                shards: tuple[jax.sharding.PartitionSpec, dict] | None) -> R:
     """`product(inputs, *kernels)`, or, with `shards` (a split and the kernels' placements, `mapped_shards`'

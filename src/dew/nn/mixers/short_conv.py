@@ -16,7 +16,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
-from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import DepthwiseConv1d, forked_conv, held_conv1d
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.precision import at_least_fp32, float32_dot_general
@@ -41,7 +41,7 @@ class GatedShortConv(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`): a convolution reads the K-1 tokens before each token of its document, then of its
+    (`dew.layout.Forks`): a convolution reads the K-1 tokens before each token of its document, then of its
     chain of ancestors (`dew.nn.linear.forked_conv`)."""
 
     emb_features: int
@@ -131,14 +131,17 @@ class GatedShortConv(nn.Module):
                                     bias=bias, dtype=mixed.dtype, activation=False)
             return self.out_proj(gate_out * checkpoint_name(convolved, Residual.CONV))
         if started is not None:
-            kept(started, started.value | (jnp.ones((batch,), bool) if valid is None
-                                           else jnp.asarray(valid, bool).any(axis=1)), "conv_started")
+            real = jnp.ones((batch, length), bool) if valid is None else jnp.asarray(valid, bool)
+            # A staged call's after each token it feeds (`kv_cache.staged`), every other's after the call.
+            consumed = jnp.moveaxis(jnp.cumsum(real, axis=1) > 0, 1, 0) if is_staged() else real.any(axis=1)
+            kept(started, started.value | consumed, "conv_started")
 
         def convolved_after(x, valid, history):
+            # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
             return held_conv1d(x, taps, valid, history, bias=bias,
                                segments=None if admitted else tokens.segments,
                                right_padded=False if admitted else tokens.right_padded, dtype=mixed.dtype,
-                               activation=False)
+                               activation=False, each=held is not None and admitted is None and is_staged())
 
         if admitted is not None and held is not None:
             convolved, history = admitted.held(convolved_after, mixed, valid, held.value, spec["conv_state"])

@@ -34,21 +34,20 @@ from jax._src import core as jcore
 
 from dew._distributions import counted, draw, row_draw, wellformed
 from dew._records import finite
-from dew.batch import (
-    COORDINATES_FIELD,
+from dew.batch import COORDINATES_FIELD, Variables
+from dew.diffusion.block import CanvasGeneration, refuse_ill_formed, through_eos
+from dew.diffusion.process import Conditioning
+from dew.diffusion.schedules import common
+from dew.interop.weights import decoding_storage
+from dew.layout import (
     TOKEN_LAYOUT_FIELDS,
     Coordinates,
-    Variables,
     coordinates,
     laid_coordinates,
     real_slots,
     token_layout,
     token_positions,
 )
-from dew.diffusion.block import CanvasGeneration, refuse_ill_formed, through_eos
-from dew.diffusion.process import Conditioning
-from dew.diffusion.schedules import common
-from dew.interop.weights import decoding_storage
 from dew.nn import categorical
 from dew.nn.inputs import (
     ModelInputs,

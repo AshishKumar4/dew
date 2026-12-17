@@ -13,7 +13,7 @@ from test_attention_mosaic import WGMMA, _abstract_residuals, _bound_backward, _
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_mosaic, refusals
 from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
@@ -569,7 +569,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     from fla_gdn_support import KernelCase
 
     from dew import _devices
-    from dew.nn.kernels.templates import assembled, attention_mosaic_program, emission, sass
+    from dew.nn.kernels.templates import assembled, attention_mosaic_program, emission, kernel_names, sass
 
     native = tuple(_devices.cuda_builds())
     assert native
@@ -594,7 +594,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     emitted = [emission.launched_of(eq) for eq in programs.equations(traced.jaxpr)
                if eq.primitive in programs.NATIVE_KERNELS]
     assert len(emitted) == len(kernels) == 1
-    [stated] = record["stated_models"][assembled.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
+    [stated] = record["stated_models"][kernel_names.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
     assert stated is not None and stated["emitted"] and stated["registers"] == (
         max(emitted[0].live[:stated["consumers"]], default=0) + family.scalar_registers())
 
@@ -606,7 +606,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     reports = kc._compiled_reports(record["modules"], "sm90", native[0])
     assert len(reports) == len(kernels) and not sass._LISTINGS
     for k in kernels:
-        found = reports[assembled.launch_name(k["kernel"], k["launch"])]
+        found = reports[kernel_names.launch_name(k["kernel"], k["launch"])]
         assert found["registers"] == k["registers"] and found["spilled"] == k["spilled"]
 
     with generation.assumed("sm90"):
@@ -665,10 +665,10 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
 def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole_walk():
     """A B200's gated inference of a 9B-shaped layer's packed batch (16 heads over 4 at width 256, 12288
     tokens in six documents) whose `tcgen05.rows` walk a compile refuses whole (its kernel spilling,
-    `report.refuse_launch`, as an sm100's ptxas does): its derivation weighs each family's offer by price
+    `refusals.refuse_launch`, as an sm100's ptxas does): its derivation weighs each family's offer by price
     (`MosaicForward._tiles`), so it takes another family's whole walk, one launch, over a column split of
     rows, a launch a column block, each walking every score again."""
-    from dew.nn.kernels.templates import attention_route, report
+    from dew.nn.kernels.templates import attention_route
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.mixers.attention import gated
 
@@ -692,7 +692,7 @@ def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole
         whole = op.remaining(ba)
         assert isinstance(whole, attention_mosaic.Tiles)
         assert whole.family == "tcgen05.rows" and whole.columns is None, whole
-        report.refuse_launch(op, ba, whole, {"attention_forward"})
+        refusals.refuse_launch(op, ba, whole, {"attention_forward"})
         taken = op.remaining(ba)
     assert isinstance(taken, attention_mosaic.Tiles)
     assert taken.columns is None and taken.family != "tcgen05.rows", taken
@@ -719,10 +719,9 @@ def test_a_b200_gated_d256_forward_walks_in_one_launch_its_assembler_holds():
 
 def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_offer():
     """A B200's training forward (32 heads over 8 at width 64, causal, its residuals kept for the backward)
-    whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `report.refuse_launch`, as an sm100's
+    whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `refusals.refuse_launch`, as an sm100's
     ptxas may): its derivation prices the family's next offers, each traced with the peaks launch its walk
     takes at its relaunch's tiles on another family (`peaks_tiles`), and steps down to one."""
-    from dew.nn.kernels.templates import report
 
     q, k = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
     with generation.assumed("sm100"):
@@ -733,7 +732,7 @@ def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_o
         assert isinstance(first, attention_mosaic.Tiles) and first.family == "tcgen05.rows", first
         # The derivation's offer as it launches (its mode resolved) is what a compile refuses.
         for _ in range(2):
-            report.refuse_launch(op, ba, taken, {"attention_forward"})
+            refusals.refuse_launch(op, ba, taken, {"attention_forward"})
             taken = op.remaining(ba)
     assert isinstance(taken, attention_mosaic.Tiles), taken
     assert taken.main_walk() != first.main_walk() and (
@@ -933,3 +932,32 @@ def test_a_calls_keys_bits_are_read_while_its_device_holds_them():
         runs = family.rows
         assert program.reads_bits(family, runs, words, (1 << 34) // (4 * words))
         assert not program.reads_bits(family, runs, words, memory // (4 * words) + 1)
+
+
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them(tokens):
+    """A B200's full width-128 training backward (32 query heads over 8): a dK/dV launch whose key heads'
+    CTAs fall short of its 148 multiprocessors (2048 tokens: the pair's 64 two-CTA clusters, the one-CTA
+    walk's 128 CTAs) takes its query heads apart and writes a copy of dK and dV each, which XLA sums past
+    it, so its price (`MosaicBackward.price_config`) is its launches' (`launches_priced`) and that pass's,
+    its copies read and its key heads' sums written at the device's rate; one whose CTAs fill them (4096
+    tokens: 128 pairs, 256 CTAs, and 256 one-CTA programs) walks each key head's group and sums it in its
+    walk, its price its launches' alone. A fused launch walking its queries first, which runs no dK/dV
+    launch of its own, adds none."""
+    from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
+
+    q, k = _sd(1, tokens, 32, 128), _sd(1, tokens, 8, 128)
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        op, ba = _bound_backward(q, k, template.spans(tokens, tokens, 1), _abstract_residuals(q.shape))
+        walks = {config.dkv_family: config for config in op.walked(ba, target)}
+        configs = walks["tcgen05.keys.pair"], walks["tcgen05.keys"]
+        folded = dataclasses.replace(configs[0], fused=True, dkv_family=None, dkv_consumers=None,
+                                     dkv_blocks=None)
+        assert folded.queries_first, folded
+        assert dkv_launch.summed_heads_seconds(folded, op.score_kinds, ba.arguments, target) == 0.0
+        priced = [op.price_config(ba, config, target) for config in configs]
+        launched = [op.launches_priced(ba, config, target) for config in configs]
+    moved = sum(4 * tokens * heads * 2 * 128 for heads in (32, 8))
+    passed = moved / target.memory_rate + target.fixed_seconds if tokens == 2048 else 0.0
+    assert priced == [(rank, seconds + passed) for rank, seconds in launched], (priced, launched)

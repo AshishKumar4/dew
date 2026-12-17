@@ -1099,7 +1099,7 @@ def near_duplicates_removed(records: Callable[[], Iterator[Batch]],
         MinhashDedupSignature,
     )
 
-    from dew.data.dataset import Closeable
+    from dew.data.dataset import closed
 
     def documents() -> Iterator[Document]:
         opened = records()
@@ -1109,8 +1109,7 @@ def near_duplicates_removed(records: Callable[[], Iterator[Batch]],
                 text = text.decode("utf-8") if isinstance(text, bytes) else str(text)
                 yield Document(text=text, id=str(index), metadata={"record": record})
         finally:
-            if isinstance(opened, Closeable):
-                opened.close()
+            closed(opened)
 
     config = MinhashConfig(n_grams=near.n, num_buckets=near.buckets, hashes_per_bucket=near.hashes)
     work = tempfile.TemporaryDirectory(prefix="dew-minhash-")

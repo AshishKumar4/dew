@@ -17,6 +17,7 @@ from collections.abc import Callable, Hashable, Iterator, Sequence
 import jax
 import optax
 from jax._src import config as jax_config
+from jax.tree_util import Partial
 
 from dew import _facts
 from dew._cache import holding
@@ -25,6 +26,7 @@ from dew._records import JSON
 from dew._stated import tree_shape
 from dew.algebra.program import replaying
 from dew.nn.kernels.options import OuterProgram, abstract_signature, held_context, owned_program
+from dew.nn.kernels.templates import refusals
 
 
 @contextlib.contextmanager
@@ -207,6 +209,69 @@ class Held:
         return self._hash
 
 
+class Weakly[Owner]:
+    """`function` bound to `owner`, held weakly, called as the bound method is: a function a JIT's argument
+    tree carries (an objective's draw, `Objective.initializer`'s `Partial`, static in the tree's structure),
+    which every cache keyed by that structure holds (JAX's own, process-wide; a kept start's programs,
+    `dew.training.distributed.StartBuild.programs`), so it keeps no released owner alive, nor what the owner
+    holds (an objective's programs and their executables). Equal, while its owner lives, to one of the same
+    function over the same owner, as the bound method is; one whose owner is gone equal to none."""
+
+    __slots__ = ("_function", "_identity", "_owner")
+
+    def __init__(self, owner: Owner, function: Callable):
+        self._owner, self._function, self._identity = weakref.ref(owner), function, id(owner)
+
+    @property
+    def owner(self) -> Owner | None:
+        """The object it is bound to, None once that is gone."""
+        return self._owner()
+
+    def __call__(self, *args, **kwargs):
+        return self._function(self._owner(), *args, **kwargs)
+
+    def __eq__(self, other) -> bool:
+        return (isinstance(other, Weakly) and self._function is other._function
+                and (owner := self._owner()) is not None and owner is other._owner())
+
+    def __hash__(self) -> int:
+        return hash((self._identity, self._function))
+
+
+class BoundDraw[Owner](Partial):
+    """A function bound to its owner (`Weakly`) as one value a JIT takes, a `Partial` over its keywords (its
+    children, the JIT's arguments): its structure, which every cache keyed by it holds past a fit (JAX's own;
+    a kept start's programs), holds the owner weakly; the value holds it (`owner`), as the bound method did,
+    and so does every value rebuilt from its structure and children (`jax.device_put`'s, `jax.tree.map`'s),
+    so a caller holding any one of them alone (an initializer a factory returned and placed) calls it
+    whatever else let the owner go (row 17117). A value its owner caches (in its own programs) is a cycle the
+    collector frees: no table outside them holds either."""
+
+    owner: Owner | None
+    drawn: Weakly[Owner]
+    """Its function, the weakly bound draw: its structure (`func`'s), typed."""
+
+    def __new__(cls, func: Weakly[Owner], *args, **keywords):
+        bound = super().__new__(cls, func, *args, **keywords)
+        bound.owner, bound.drawn = func.owner, func
+        return bound
+
+
+def _rebuilt[Owner](func: Weakly[Owner], children: tuple) -> BoundDraw[Owner]:
+    """A `BoundDraw` rebuilt from its structure (its weak `func`) and its children, its owner taken back."""
+    args, keywords = children
+    return BoundDraw(func, *args, **keywords)
+
+
+jax.tree_util.register_pytree_node(BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.drawn),
+                                   _rebuilt)
+
+
+def bound_draw[Owner](owner: Owner, function: Callable, **keywords) -> BoundDraw[Owner]:
+    """`function` bound to `owner` as one value a JIT takes over `keywords` (`BoundDraw`)."""
+    return BoundDraw(Weakly(owner, function), **keywords)
+
+
 def _held_in(key: Hashable | None) -> Iterator[Held]:
     """Each object `key` is kept by (`Held`), within its tuples."""
     if isinstance(key, Held):
@@ -274,14 +339,13 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
     facts its making read read again (row 16003): kept for every caller, what its trace captured would
     outlive them."""
     def made() -> TracedDraw[Tree, Built, Rest]:
-        from dew.nn.kernels.templates import report
 
         traced, through = passed_through(function, lambda built: parts.split(built)[1])
-        # The launches its trace reaches certified aside and settled as it ends (`report.certifying_aside`):
+        # The launches its trace reaches certified aside and settled as it ends (`refusals.certifying_aside`):
         # certified in turn they took a start's tracing thread before its step's lowering (row 5324); a
         # launch the settling refused leaves the start's lowering to step past it.
         # A fresh draw's (`fresh_draw`): its forward's values reach none of the variables.
-        with report.certifying_aside(), fresh_draw():
+        with refusals.certifying_aside(), fresh_draw():
             trace = owned_program(traced).trace(held, key)
         abstract = trace.out_info
         leaves = jax.tree.structure(parts.split(abstract)[1]).num_leaves

@@ -64,7 +64,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.dropout import Dropout
 from dew.nn.inspection import QK
 from dew.nn.progress import END, Progress, progressed
@@ -75,7 +75,7 @@ from .attention_masks import max_attention_logits, visibility_mask
 from .documents import CrossDocuments, holds_keys
 from .flops import counted_flops
 from .inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, CrossContext
-from .kv_cache import Opened, cache_variables, compute_dtype, kept
+from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept
 from .norms import NormSite
 from .numerics import projection_role
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, l2norm, sqrt_or_zero
@@ -689,7 +689,9 @@ def _held(module: nn.Module, x: jax.Array, context: CrossContext | None,
     what the cache keeps, its tokens' documents `queries` (one document a row where None) numbered on the
     same way and the row's last moved on with them, so a document that continues the row's last reads its
     own context alone and a new one none, then and in every later call; under a kept context that names no
-    documents every token of the row reads all of it, as it did."""
+    documents every token of the row reads all of it, as it did. A call of one document a row (`queries`
+    None) continues the row's last and writes none; one naming documents keeps the row's last after each
+    token, which a staged call (a speculative block's verify) keeps a token at a time (`kv_cache.kept`)."""
     rows = x.shape[0]
     held = cache_variables(module, documents_cache(rows, module.context_length))
     lengths, documented, last = held[CROSS_LENGTHS], held[CROSS_DOCUMENTS], held[CROSS_LAST]
@@ -708,8 +710,12 @@ def _held(module: nn.Module, x: jax.Array, context: CrossContext | None,
     own = jnp.ones(x.shape[:2], jnp.int32) if queries is None else jnp.asarray(queries, jnp.int32)
     numbered = jnp.where(own > 0, first + own - 1, 0)
     whole = last.value == 0
-    # The row's last document moves on with the call's, as the decoder's cache numbers them.
-    kept(last, jnp.where(whole, 0, jnp.maximum(jnp.max(numbered, axis=-1), last.value)), CROSS_LAST)
+    if queries is not None:
+        # The row's last document moves on with the call's, as the decoder's cache numbers them, after each
+        # token.
+        moved = jnp.maximum(jax.lax.cummax(numbered, axis=1), last.value[:, None])
+        after = jnp.where(whole[:, None], 0, moved)
+        kept(last, jnp.moveaxis(after, 1, 0) if is_staged() else after[:, -1], CROSS_LAST)
     return lengths.value, CrossDocuments(jnp.where(whole[:, None], 1, numbered), documented.value)
 
 

@@ -10,6 +10,8 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
 import contextlib
+import dataclasses
+import math
 
 import jax
 import jax.numpy as jnp
@@ -144,26 +146,31 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
 def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient():
     """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
     on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
-    (`spanned.spanned_run`), each pass recomputed in its backward (`Loop.remat`), so each span's reverse
-    recomputes its sub-blocks. Its routers' rows of change by pass (`Loop.router_deltas`) take theirs from
-    the walk's prediction alone, which that reverse, recomputing its sub-blocks outside the pass's router
-    weights, left at zero (its refinement term's query, which evaluates the block apart, trained them all the
-    same; a span keeping its sub-blocks' pullbacks from its forward differentiated them under the weights).
+    (`spanned.spanned_run`), its first pass's among them, each pass recomputed in its backward (`Loop.remat`)
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`).
+    Its routers' rows of change by
+    pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which that reverse, recomputing
+    its sub-blocks outside the pass's router weights, left at zero (its refinement term's query, which
+    evaluates the block apart, trained them all the same; a span keeping its sub-blocks' pullbacks from its
+    forward differentiated them under the weights).
     The objective is the one such a loop trains under: its prediction and its refinement term, whose query
     at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
-    them), where the walk alone reads those at its backpropagated passes' times; its memory lanes' update
-    rows train at the knots a backpropagated pass writes and a later one reads, some of each table's."""
+    them), where the walk alone reads those at its backpropagated passes' times; each row of its memory's
+    update tables, a knot's, trains where an evaluation that reads the memory applies its update there (a
+    pass, the query), none at a step's length (row 17067)."""
     from flax.traverse_util import flatten_dict
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.objectives.base import Step
     from dew.objectives.lm import LMObjective
     from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec
 
-    model = frontier(1, 1, 1, recomputed=True)
+    model = frontier(1, 1, 1, recomputed=True,
+                     remat=dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True))
     predicting, objective = LMObjective(model, SEQ), LMObjective(model, SEQ, refinement=RefinementLoss(0.5))
     batch = token_rows(VOCAB, ROWS, SEQ + 1)
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
@@ -187,21 +194,14 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     deltas = {"/".join(path): bool(np.any(leaf))
               for path, leaf in predicted.items() if path[-1] == "pass_delta"}
     assert deltas and all(deltas.values()), deltas
-    # Each leaf by its name below its layer, a memory lane's update rows by their table (`CrossPassMemory`).
-    # A QSA indexer's weights choose its keys alone, which no derivative reads, and no loss of the objective's
-    # trains them (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
-    tables = ("beta_bias", "mix_bias")
-
-    def named(path) -> str:
-        table = next((table for table in tables if path[-1].startswith(f"{table}_")), None)
-        return "/".join((*path[1:-1], table or path[-1]))
-
-    moved: dict[str, bool] = {}
-    for path, leaf in gradients.items():
-        if "indexer" not in path:
-            moved[named(path)] = moved.get(named(path), False) or bool(np.any(leaf))
-    unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
-    infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
+    # Each leaf by its whole path, each row of a memory's update tables its own (`CrossPassMemory`: a row the
+    # pass that applies its update reads, row 17067), so no leaf of one bank stands for another's of its name
+    # (row 17187: a prelude layer's moved leaf stood for a loop's or a coda's). A QSA indexer's weights choose
+    # its keys alone, which no derivative reads, and no loss of the objective's trains them
+    # (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
+    unmoved = sorted("/".join(path) for path, leaf in gradients.items()
+                     if "indexer" not in path and not np.any(leaf))
+    infinite = sorted("/".join(path) for path, leaf in gradients.items() if not np.isfinite(leaf).all())
     assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
 
 
@@ -248,19 +248,13 @@ def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_na
     assert (accumulation > 1) == bool(set(block) & set(handed)), sorted(handed)
 
 
-def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
-    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
-    `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled (`_stepping`)."""
+def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ, *,
+                 jit=jax.jit) -> jax.stages.Lowered:
+    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, traced by
+    `jit` and lowered for `devices` GPUs of `target` split as `mesh` splits them, as their programs are
+    compiled (`_stepping`)."""
     with _stepping(model, target, devices, mesh, length) as (step, operands):
-        return jax.jit(step).trace(*operands).lower()
-
-
-def traced_step(model, target: str, devices: int, mesh, length: int = SEQ, *,
-                jit=jax.jit) -> jax.stages.Traced:
-    """`model`'s training step (`_stepping`) traced by `jit` (`dew.jit`: through its compile point, the
-    algebra pass's)."""
-    with _stepping(model, target, devices, mesh, length) as (step, operands):
-        return jit(step).trace(*operands)
+        return jit(step).trace(*operands).lower()
 
 
 @contextlib.contextmanager
@@ -348,46 +342,45 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
 
 
+def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[tuple[int, float]]:
+    """Each collapsed norm reverse's call in `lowered`'s StableHLO (`rms_norm_backward`'s launch reading each
+    row's `streams` weights) the step reaches, each lowered once with the times a step runs it
+    (`lowered.kernel_launches`: a function every layer calls, once a call), as a device's typed operands
+    state it: how many arrays of its streams' layout (the rows' streams laid side by side, its cotangent's
+    own) it reads. Its streams themselves, one; the residual streams' cotangent its hook adds to its own,
+    another: one the call left to an add outside it reads none beside them."""
+    from dew.nn.kernels.lowered import kernel_launches
+
+    found = []
+    for call, times in kernel_launches(lowered):
+        operands, results = call.signature
+        laid = max((shape for shape, _ in results), key=math.prod, default=())
+        if (call.name.startswith("rms_norm_backward") and laid
+                and (laid[0], streams) in {shape for shape, _ in operands}):
+            found.append((sum(shape == laid for shape, _ in operands), times))
+    return found
+
+
 def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in_their_launch():
     """The frontier decoder in bf16, its training step through its compile point (`dew.jit`, the algebra
     pass's `hooked.written`) for four compile-only B200s under fully sharded weights: each
     hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`) reverses with the residual streams'
-    cotangent added to its own in its launch's hook, a stream's tile each, so no add of the
-    `[t, streams, width]` cotangent its reverse would store is left to read it back (sm103's largest
-    boundary row: an add and convert after each read norm's reverse); as `jax.jit` traces the step, each
-    is."""
-    from jax.extend.core import jaxprs_in_params
-
+    cotangent added to its own in its launch's hook, a stream's tile each, so in its lowered program every
+    collapsed norm reverse's call reads that cotangent beside its streams (`norm_reverses_streams_read`),
+    none leaving the `[t, streams, width]` add after it (sm103's largest boundary row: an add and convert
+    after each read norm's reverse), one norm's as another's; as `jax.jit` traces the step, each reads its
+    streams alone, the add XLA's after it. The two launch as many, site for site: a norm whose reverse the
+    pass left to XLA's operations would launch none."""
     import dew
-    from dew.nn.kernels import norm_swiglu, tuning
     from dew.training import MeshSpec
 
-    def hooking(equation) -> bool:
-        # A pullback stating its call with a hook (`KernelGlue.hooked`), at any depth of the equation.
-        return getattr(equation.params.get("kind"), "hooked", None) is not None or any(
-            hooking(inner) for body in jaxprs_in_params(equation.params)
-            for inner in getattr(body, "jaxpr", body).eqns)
-
-    def added(jaxpr) -> int:
-        # Each add of a call's result holding a hooked pullback, the result its streams' shape.
-        found, calls = 0, ("shard_map", "marked_call", "custom_jvp_call")
-        for equation in jaxpr.eqns:
-            if equation.primitive.name in calls and hooking(equation):
-                streams = {var for var in equation.outvars if len(var.aval.shape) == 4}
-                found += sum(reader.primitive.name == "add_any" and bool(streams & set(reader.invars))
-                             for reader in jaxpr.eqns)
-            found += sum(added(getattr(body, "jaxpr", body)) for body in jaxprs_in_params(equation.params))
-        return found
-
     model, mesh = frontier(1, 1, 1, dtype="bfloat16"), MeshSpec(fsdp=4)
-    with tuning.seen() as seen:
-        rewritten = traced_step(model, "sm100", 4, mesh, jit=dew.jit).jaxpr
-    hooked = [each.arguments.arguments for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)
-              and each.arguments.arguments.get("collapse") is not None
-              and each.arguments.arguments.get("cotangent") is not None]
-    assert hooked and all(arguments["stored_as"] for arguments in hooked), hooked
-    assert added(traced_step(model, "sm100", 4, mesh).jaxpr.jaxpr) > 0
-    assert added(rewritten.jaxpr) == 0
+    streams = model.hyper_connections.hc_mult
+    written = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh), streams)
+    rewritten = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh, jit=dew.jit), streams)
+    assert written and {reads for reads, _ in written} == {1}, written
+    assert rewritten and min(reads for reads, _ in rewritten) >= 2, (rewritten, written)
+    assert sum(times for _, times in rewritten) == sum(times for _, times in written), (rewritten, written)
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():

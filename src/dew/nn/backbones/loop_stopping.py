@@ -27,8 +27,9 @@ from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict
 from jax.sharding import NamedSharding
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 
+from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES
@@ -356,7 +357,7 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
 
 
 def _coordinates(node) -> bool:
-    """Whether `node` is a call's token coordinates (`dew.batch.Coordinates`), whose arrays are its rows'
+    """Whether `node` is a call's token coordinates (`dew.layout.Coordinates`), whose arrays are its rows'
     own (its tokens' fields `[B, S]`, its documents' `firsts` and forks' parents `[B, D]`, each numbered
     within its row) but for positions every row shares (`[S]`, `Coordinates.places`): `compacted` gathers
     them by row (`_coordinates_of_rows`)."""
@@ -393,8 +394,8 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
     publications), each row's scattered into `whole` (the last pass's) where given. The call's coordinates
     gather by row (`_coordinates_of_rows`). A row in the bucket beside them runs the pass too, its state no
     output reads. A call holding a row-holding array beside them runs its passes over every row
-    (`compactable`). A messaged loop's memory lanes (`MemoryBank`) gather and scatter by their rows, their
-    second axis."""
+    (`compactable`). A messaged loop's memory lanes and pending total (`MemoryBank`) gather and scatter by
+    their rows, their second axis."""
     batch = rows.shape[0]
     sizes = _buckets(batch)
     # The rows still looping first; the smallest size that holds them.
@@ -411,7 +412,7 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
             if _coordinates(leaf):
                 return _coordinates_of_rows(leaf, picked)
             if isinstance(leaf, MemoryBank):
-                return MemoryBank(row_of(leaf.point), leaf.lanes[:, picked])
+                return MemoryBank(row_of(leaf.point), leaf.lanes[:, picked], leaf.pending[:, picked])
             return jnp.asarray(leaf)[picked] if rowed(leaf) else leaf
         return jax.tree.map(row_of, tree,
                             is_leaf=lambda node: _coordinates(node) or isinstance(node, MemoryBank))
@@ -419,7 +420,8 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
     def put(full_tree, part, picked):
         def placed(full, each):
             if isinstance(full, MemoryBank):
-                return MemoryBank(placed(full.point, each.point), full.lanes.at[:, picked].set(each.lanes))
+                return MemoryBank(placed(full.point, each.point), full.lanes.at[:, picked].set(each.lanes),
+                                  full.pending.at[:, picked].set(each.pending))
             return full.at[picked].set(each) if rowed(full) else each
         return jax.tree.map(placed, full_tree, part, is_leaf=lambda node: isinstance(node, MemoryBank))
 
@@ -521,12 +523,13 @@ def _recounted(tree: dict, counts: dict):
 def _shaped_like(value, shape):
     """`value` (a branch's collections) in `shape`'s tree (the pass's, `jax.eval_shape`'s): each entry
     `value` holds at a place of `shape` kept, each it lacks zeros of its shape; each container rebuilt as
-    `shape`'s own type (a `FrozenDict`, a `dict`, a tuple of sows), so the branches' trees agree."""
+    `shape`'s own type (a `FrozenDict`, a `dict`, a tuple of sows), so the branches' trees agree. A sown
+    value that is a structure of its own (a walk's `MemoryBank`) is an entry whole."""
     rebuilt: Callable[..., object] = type(shape)
     if isinstance(shape, Mapping):
         held = value if isinstance(value, Mapping) else {}
         return rebuilt({key: _shaped_like(held.get(key), each) for key, each in shape.items()})
-    if isinstance(shape, (tuple, list)):
+    if type(shape) in (tuple, list):
         held = value if isinstance(value, (tuple, list)) else ()
         return rebuilt([_shaped_like(held[index] if index < len(held) else None, each)
                         for index, each in enumerate(shape)])
@@ -549,3 +552,42 @@ def _zero_like(shape: jax.ShapeDtypeStruct) -> jax.Array:
         # Both at once on a mesh of manual and explicit axes (a `shard_map` over one of its axes).
         return jax.lax.pcast(zero, tuple(sorted(manual.varying)), to="varying")
     return zero
+
+
+def traced_once(stepped: Callable, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
+    """A loop's later pass (`stepped`, its scan's body: `looping._Passes.stepped`) as a Flax module function
+    `(module, carry, theta, operands, step)`, each call of which runs one nested program (`dew.nn.nested`, a
+    jit within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
+    module's function: the module's collections, the carry, θ, the operands every pass reads (the block's
+    per-layer inputs, the prelude's publications, its injected input) and its step (its routers' rows,
+    `Loop.router_weights`) its arguments, so the program holds no value of the trace around it and each
+    pass's call reuses the first's trace. A pass draws no randomness here (`_Passes.fixed`: a step whose
+    block draws from any stream keeps the scan, one rounding its quantized gradients stochastically traces
+    its passes apart), so the program takes no PRNG."""
+    held: dict[str, Callable] = {}
+
+    def program(variable_groups, carry, theta, operands, step):
+        scope = held["scope"](variable_groups, ())
+        return held["pass"](scope, carry, theta, operands, step), held["repack"](scope)
+
+    # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'
+    # straight run, as XLA compiles it once a pass, where calls of one program each partitioned at their
+    # boundary compiled slower than the passes traced apart.
+    traced = nested(program, inline=True)
+
+    def one_pass(module, carry, theta, operands, step):
+        return stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
+                       operands=operands, exits=exits)[:2]
+
+    def transform(each_pass, scope, carry, theta, operands, step):
+        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
+            # The call's own scope functions, which the program reads where it is traced: the first call.
+            held.update({"scope": scope_fn, "repack": repack_fn, "pass": each_pass})
+            return traced(variable_groups, carry, theta, operands, step)
+
+        return lift.pack(inner, (True,), (True,), (False,), name='once')(scope)
+
+    def run(module, carry, theta, operands, step):
+        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands, step)
+
+    return run

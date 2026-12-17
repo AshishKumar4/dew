@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.algebra import scan
-from dew.batch import document_starts
+from dew.layout import document_starts
 from dew.nn.attention import AttentionImpl, SeparableBias, scaled_dot_product_attention
 from dew.nn.documents import within_documents
 from dew.nn.kernels import generation

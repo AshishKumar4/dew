@@ -183,8 +183,10 @@ class Warmup:
     began: float | None = None
     ended: float | None = None
 
-    def start(self, prepare: Callable[[], None], *, background: bool) -> None:
-        enter = carried() if background else contextlib.nullcontext
+    def start(self, prepare: Callable[[], None]) -> None:
+        """`prepare` beside training, on a thread of its own, which `finish` waits for, under this thread's
+        trace-affecting states (`carried`)."""
+        enter = carried()
 
         def measured() -> None:
             began = time.perf_counter()
@@ -199,17 +201,12 @@ class Warmup:
             for key, value in {**costs.totals, "algebra_seconds": sum(algebra.passes)}.items():
                 self.work[key] = self.work.get(key, 0.) + value
 
-        if background:
-            pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")
-            try:
-                self.pending = pool, pool.submit(contextvars.copy_context().run, measured)
-            finally:
-                if self.pending is None:
-                    pool.shutdown()
-        else:
-            began = time.perf_counter()
-            measured()
-            self.waiting += time.perf_counter() - began
+        pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")
+        try:
+            self.pending = pool, pool.submit(contextvars.copy_context().run, measured)
+        finally:
+            if self.pending is None:
+                pool.shutdown()
 
     def finish(self) -> None:
         pending, self.pending = self.pending, None
@@ -315,6 +312,10 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
         case dict():
             dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
                        if training.get(field) and field not in now]
+            # The modules that run their own passes whatever the run's count (a frozen teacher's), which a
+            # record before row 17327 holds none of, its run having run them at its count (row 17351).
+            if training.get("own_passes") != now.get("own_passes"):
+                dropped.append("training.own_passes")
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:
                     now = {**now, "phase_passes": trained_counts(saved_counts, counts)}

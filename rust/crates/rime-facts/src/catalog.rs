@@ -1153,7 +1153,10 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: Some((82.3e-9, 9.50e-12)),
                     store: None,
                     store_reduce: None,
-                    gather: None,
+                    // gather4 into a ring (148 CTAs, 128-byte rows, stages 2 and 4): the L2 latency the
+                    // ring's stages overlap, then issue-bound seconds a gather4 from an L2-resident
+                    // table (an HBM-resident one takes 7.21 ns).
+                    gather: Some((130e-9, 4.82e-9)),
                 },
             )]);
         }

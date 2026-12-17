@@ -36,11 +36,12 @@ from dew.nn.kernels.templates import (
     emission,
     exponentials,
     handoffs,
+    issuer,
     mosaic,
     outputs as stated_outputs,
     persistent,
     product,
-    report,
+    refusals,
     resources,
     rings,
     stores,
@@ -407,7 +408,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         del layout  # a core holds no register layout
         return _read(ref)
 
-    def columns_of(self, ref) -> jax.Array:
+    def columns_of(self, ref, layout=None) -> jax.Array:
+        del layout  # a core holds no register layout
         return _read(ref)
 
     def tile_of(self, ref, layout=None) -> jax.Array:
@@ -422,19 +424,19 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         return value
 
     def row_shifted(self, tile, shift, *, period: int, interpret: bool) -> jax.Array:
-        # No register shuffle on a core: the rows moved by a product with the shift's 0/1 matrix within each
-        # `period`-row group (a power of two), at fp32's whole precision, each row one input row exactly and
-        # zero where its source leaves its group.
-        from dew.algebra.error import mosaic_tpu_fp32_precision
-
+        # The core's own rotation of its rows (`pltpu.roll`, Mosaic's `tpu.dynamic_rotate`), exact, each row
+        # whose source leaves its `period`-row group (a power of two) zero; a 16-bit tile rotated as its fp32
+        # values. A product with the shift's 0/1 matrix at fp32's whole precision took six MXU passes a
+        # shift: Kimi delta attention's own pairs' backward, sixteen shifts a step, ran 7.6 ms of a v5e's
+        # 24.9 ms training step so.
         del interpret
         assert period & (period - 1) == 0, period
-        rows, columns = tile.shape
-        row = lax.broadcasted_iota(jnp.int32, (rows, rows), 0)
-        source = lax.broadcasted_iota(jnp.int32, (rows, rows), 1)
-        moved = ((source == row - shift) & ((source & -period) == (row & -period))).astype(jnp.float32)
-        return lax.dot(moved, tile.astype(jnp.float32),
-                       precision=mosaic_tpu_fp32_precision(rows, rows, columns)).astype(tile.dtype)
+        rows = tile.shape[0]
+        amount = shift % rows if isinstance(shift, int) else jnp.asarray(shift, jnp.int32) % rows
+        rotated = pltpu.roll(tile.astype(jnp.float32), amount, 0)
+        row = lax.broadcasted_iota(jnp.int32, tile.shape, 0)
+        kept = ((row - shift) & -period) == (row & -period)
+        return jnp.where(kept, rotated, jnp.zeros_like(rotated)).astype(tile.dtype)
 
     def scalar_of(self, ref) -> jax.Array:
         # A scalar a core's scalar unit reads: its first entry copied into SMEM.
@@ -462,6 +464,12 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def products(self, acc: jax.Array, lhs, rhs, *, accumulate: bool = True, support=None) -> jax.Array:
         mosaic.whole_products(self, support)
         return acc + _product(lhs, rhs) if accumulate else _product(lhs, rhs)
+
+    def descended(self, acc: jax.Array, lhs, rhs, *, support=None) -> jax.Array:
+        # One product over the operands' contraction tiles last first (`_product`'s `descending`): the MXU
+        # reads a product's whole depth, where a step a product would take a pass each.
+        mosaic.whole_products(self, support)
+        return acc + _product(lhs, rhs, descending=True)
 
     def settled(self, pending: int = 0) -> None:
         # Its products are synchronous: none is pending.
@@ -582,7 +590,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = (), roles: bool = False,
-               emulated: exponentials.Emulation | None = None) -> Callable:
+               emulated: exponentials.Emulation | None = None, settled: tuple[int, ...] = ()) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
@@ -590,12 +598,12 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # share with its lanes (`emulated` none).
         del reducing_warpgroups, resident, registers, producer, tmem, moves, emulated
         del reduces
-        if prefetched is not None or roles:
-            raise NotImplementedError("a TPU program has no dependent launch or role waits")
+        if prefetched is not None or roles or settled:
+            raise NotImplementedError("a TPU program has no dependent launch, role waits or early reads")
         _one(consumers, clustered=cluster > 1)
         # Its VMEM limit at the bytes its own plan states its program scopes (`shared`), else its launch's
-        # statement (`report.staged`).
-        limit = _scoped_limit(report.staged() if shared is None else shared, generation.gpu_target())
+        # statement (`refusals.staged`).
+        limit = _scoped_limit(refusals.staged() if shared is None else shared, generation.gpu_target())
 
         def named(*refs):
             # The grid's axes by name while the entry traces (`program_index`): Pallas TPU numbers them.
@@ -764,7 +772,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 # Its tile visit marked (`persistent.tile_index`), so a count takes what a tile waits once a
                 # tile, not at each of its walk's steps (row 16684).
                 index = _unravel(program + persistent.tile_index(turn) * programs, tiles)
-                active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
+                scheduled = persistent.Scheduled(*schedule(index))
+                active, steps, views, tile, once_views = (scheduled.active, scheduled.steps, scheduled.views,
+                                                          scheduled.tile, scheduled.once)
                 opened, _, _ = self.walked_once(streams, views, once, once_views)
                 coming = Ahead.read(ahead, functools.partial(
                     _following, self, streams, schedule, ahead, tiles, program + (turn + 1) * programs,
@@ -1042,7 +1052,7 @@ MXU = Mxu()
 
 def _scoped_limit(stated: int | None, target: targets.GpuTarget) -> int | None:
     """The VMEM limit a TPU kernel states (`CompilerParams.vmem_limit_bytes`) where its launch's statement
-    (`report.staged`) passes XLA's default (`GpuTarget.scoped_vmem`), as the planner may plan it to
+    (`refusals.staged`) passes XLA's default (`GpuTarget.scoped_vmem`), as the planner may plan it to
     (`targets.shared_budget`): the statement in whole MiB, within the core's VMEM, a tile its compile refuses
     there a statement short of what it holds. None where it stays within the default or no launch states
     one, so a kernel that fits it compiles as it did: a raised limit alone, the kernel otherwise the same,
@@ -1112,22 +1122,31 @@ def _operand(operand) -> tuple[jax.Array, bool]:
     transpose, which the product contracts over rather than moving."""
     if isinstance(operand, jax.Array):
         return operand, False
-    transforms = operand.transforms if isinstance(operand, state_types.TransformedRef) else ()
-    if transforms and isinstance(transforms[-1], state_types.TransposeTransform):
-        if transforms[-1].permutation != (1, 0):
-            raise NotImplementedError(f"a TPU product reads a block or its transpose, not {transforms[-1]}")
-        return state_types.TransformedRef(operand.ref, transforms[:-1])[...], True
-    return operand[...], False
+    stored, transposed = issuer.stored_view(operand)
+    return stored[...], transposed
 
 
-def _product(lhs, rhs) -> jax.Array:
+def _tiles_reversed(value: jax.Array, axis: int) -> jax.Array:
+    """`value`'s tiles along `axis` last first (a vreg's: its sublanes' rows, 32 bits each, along its rows;
+    its 128 lanes along its columns), each as it is: whole vregs renamed, no sublane or lane moved."""
+    tile = 8 * 4 // jnp.dtype(value.dtype).itemsize if axis == 0 else 128
+    return jnp.concatenate([lax.slice_in_dim(value, start, start + tile, axis=axis)
+                            for start in range(value.shape[axis] - tile, -1, -tile)], axis=axis)
+
+
+def _product(lhs, rhs, *, descending: bool = False) -> jax.Array:
     """`lhs @ rhs` in fp32 on the MXU, either operand read as the transpose of its stored block where it is
-    one (a contraction over its stored block's rows or columns, as the MXU takes it)."""
+    one (a contraction over its stored block's rows or columns, as the MXU takes it); where `descending`
+    (`product.Descending`), its contraction read from its last tiles (`_tiles_reversed`), a tile's own rows
+    in their order."""
     from dew.algebra.error import mosaic_tpu_dot_precision
 
     left, left_transposed = _operand(lhs)
     right, right_transposed = _operand(rhs)
     contracting = ((0 if left_transposed else 1,), (1 if right_transposed else 0,))
+    if descending:
+        left = _tiles_reversed(left, contracting[0][0])
+        right = _tiles_reversed(right, contracting[1][0])
     precision = mosaic_tpu_dot_precision(
         left.dtype, right.dtype,
         left.shape[1 if left_transposed else 0], left.shape[0 if left_transposed else 1],

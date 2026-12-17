@@ -1,7 +1,7 @@
 """The batch a decision model reads (`DecisionInputs`): a window's laid-out rows (`dew.decision.layout`'s
 `Encoded`) collated into the arrays its backbone, head and loss take, packed windows of whole rows or
 rows padded to the longest, with each question's place in them, its option slots compacted where a
-caller fixes their count (`compacted`), and the coordinates its tokens stand at (`dew.batch.Coordinates`).
+caller fixes their count (`compacted`), and the coordinates its tokens stand at (`dew.layout.Coordinates`).
 A layout says how a row is written; this module says what a batch of them is."""
 
 from __future__ import annotations
@@ -14,8 +14,9 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 
-from dew.batch import POSITIONS_FIELD, VALIDITY_FIELD, Coordinates, Forks, coordinates
+from dew.batch import POSITIONS_FIELD, VALIDITY_FIELD
 from dew.decision.layout import Encoded, question_fields
+from dew.layout import Coordinates, Forks, coordinates
 from dew.nn.inputs import pad_token_rows
 
 
@@ -95,7 +96,7 @@ class DecisionInputs:
     (`Encoded.forked`): each row's shared part a document and each question's own part one continuing it,
     numbered from 1 in the window's order, 0 on the padding; None for rows of one document each."""
     parents: jnp.ndarray | None = None
-    """`[B, D]` the document each of `documents`' continues, 0 for a shared part (`dew.batch.Forks`)."""
+    """`[B, D]` the document each of `documents`' continues, 0 for a shared part (`dew.layout.Forks`)."""
     reads: tuple[tuple[int, ...], ...] | None = struct.field(pytree_node=False, default=None)
     """What each stream's tokens read, as the layout lowers its `Reads` (`Reads.lowered`), where the rows
     stand in `streams`."""

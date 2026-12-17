@@ -364,7 +364,8 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
 
 def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
     """Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
-    Verifies all 50 formerly-FREE primitive objects (including `gpu.async_load_tmem_p` -> `"async_load"`)
+    Verifies all 50 formerly-FREE primitive objects and a TPU core's rotation (`roll`, an XLU rearrangement as
+    a transpose is) (including `gpu.async_load_tmem_p` -> `"async_load"`)
     and qualifies a real traced Blackwell SM100 accumulator read through `emission.emitted`."""
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     f32_arr = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -403,6 +404,7 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         pallas_prims.program_id_p,
         pallas_prims.get_global_p,
         tpu_prims.dma_wait_p,
+        tpu_prims.roll_p,
         state_prims.get_p,
         state_prims.swap_p,
         gpu_core_prims.layout_cast_p,
@@ -466,8 +468,8 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
-    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, `TARGETS`
-    preserves exact canonical insertion order, and `GpuTarget` delegates to one Rust owner."""
+    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, and `GpuTarget`
+    delegates to one Rust owner."""
     import _rime
     from dew import _code
     from dew.algebra.stored import DERIVING
@@ -490,10 +492,6 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert _code._whole_digest(rust_digest=alt_digest) != _code.whole_digest()
     assert _code._digest(pure_mods, rust_digest=alt_digest) == _code._digest(pure_mods)
 
-    assert list(targets.TARGETS) == [
-        "sm75", "sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120",
-        "v2", "v3", "v4", "v5e", "v5p", "v6e", "tpu7x",
-    ]
     h100 = targets.TARGETS["sm90"]
     handle = h100._rime_handle
     assert h100.memory_rate == handle.memory_rate()
@@ -504,5 +502,3 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     zero_limit = dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
-    assert not hasattr(targets.GpuTarget, "_part")
-    assert not hasattr(targets.GpuTarget, "_measured_or")

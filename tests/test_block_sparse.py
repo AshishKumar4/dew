@@ -10,7 +10,7 @@ from attention_oracle import qkv
 from reference_error import assert_as_exact, with_gradients
 from test_mixers import VOCAB, tiny
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn import block_sparse, sparse_selection
 from dew.nn.attention import scaled_dot_product_attention
 from dew.registry import mixers

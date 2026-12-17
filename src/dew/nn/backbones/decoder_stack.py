@@ -38,25 +38,18 @@ from dew.nn.protocols import StagedStacks, fixed_remat
 from dew.quantization import held_scales, holds_quantized
 
 from .. import in_backward
-from ..attention_residuals import (
-    PassRead,
-    PeriodReads,
-    ReadBank,
-    SpanCarry,
-    SpanReads,
-    shifted_input,
-    unshifted_output,
-)
+from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, SpanReads, bank_shifted
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..host_memory import fetched, fetched_at, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
+from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
+from ..scoped import applied_in_scope, row_streams
 from ..sharding import (
     constrained,
     microbatched,
@@ -64,7 +57,6 @@ from ..sharding import (
     pipeline_stage,
     pipeline_stages,
     scanned_run,
-    stored_at,
     tied_at_layer,
     weights_apart,
     with_stacked_axes,
@@ -83,7 +75,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec, scan_plan
-from .spanned import spanned_run
+from .spanned import in_recomputed_pass, spanned_run
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -142,11 +134,11 @@ def _layer_slice(tree, index):
         lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, 0, keepdims=False), tree)
 
 
-WRITTEN = ('cache', ROUTER_COLLECTION, QK, INDEXER_COLLECTION)
-"""The collections a decoder block writes: its decode cache, and what its
-router, its attention and its sparse indexer sow, which a looped pass keeps
-apart per pass (`PassView`), but for what they observe of the block's weights
-(`BY_CALL`)."""
+WRITTEN = ('cache', STAGED, ROUTER_COLLECTION, QK, INDEXER_COLLECTION)
+"""The collections a decoder block writes: its decode cache and a staged call's
+states beside it (`kv_cache.STAGED`), and what its router, its attention and
+its sparse indexer sow, which a looped pass keeps apart per pass (`PassView`),
+but for what they observe of the block's weights (`BY_CALL`)."""
 
 BY_CALL = (ROUTER_COLLECTION, QK)
 """What a block's routers and attention sow of its weights' use: the experts each token chose and the
@@ -894,10 +886,9 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                   remats: Sequence[RematPolicy | None],
                   prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None
                   ) -> jax.Array | SpanCarry:
-    """`run_stack` without the inference prefetch: each run of one layer
-    called as the plain loop calls it, and each longer run under flax's
-    scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
-    forward that keeps intermediates, through host-resident banks scans with
+    """`run_stack` without the inference prefetch: each run of one layer called as the plain loop calls it,
+    and each longer run under flax's scan, a periodic run's (a `PipelineStage` of its period) over its
+    repeats. Training, or a forward that keeps intermediates, through host-resident banks scans with
     the fetch mapped onto each row under remat (`run_stack`). A training step's run of one ties the input of
     the run before it to its parameters (`layer_boundary`) and reads them as tied. A residual-read pass's
     sub-blocks as one scan of their period (`SpanReads`) carry their state beside the stream, each
@@ -952,7 +943,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 bank = dataclasses.replace(bank, parameters=row, first=0)
             elif isinstance(bank, ReadBank | PeriodReads):
                 assert row is not None  # a read bank's run reads its rows (`read_rows`)
-                carry, applied = shifted_input(carry, bank.departure(carry, row.read))
+                applied = bank_shifted(bank, carry, row.read)
+                carry = applied.shifted
                 # What the layer reads of its read beside its input (`PassRead`): its feed-forward's read
                 # where its sublayers read apart, the stream before it where its mixer differences against it.
                 bank = (PassRead(applied, None if row.mid is None else bank, row.mid, bank.differential)
@@ -961,7 +953,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             out = layer(carry, train=train, decode=decode, kv_store=written,
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
             if applied is not None:
-                out = unshifted_output(out, applied)
+                out = applied.unshifted(out)
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
             return (out if span is None else span.carried(out)), changes
@@ -993,11 +985,12 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # and the call's metadata alone (`_updated_in_backward`).
             x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
                                      first=first, period=len(run.specs) if periodic else 1)
-        elif len(runs) == 1 and _spans_alone(prior_bank, run, periodic=periodic, train=train, decode=decode,
-                                             fetching=fetching, store=store, inputs=inputs):
-            # The pass's one run, each sub-block's offset held once for the reverse (`spanned.spanned_run`).
-            return spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
-                               attention_metadata=attention_metadata, first=first, period=len(run.specs),
+        elif len(runs) == 1 and _spans_alone(prior_bank, run, x, periodic=periodic, train=train,
+                                             decode=decode, fetching=fetching, store=store, inputs=inputs):
+            # The pass's one run, each sub-block's endpoint held once for the reverse (`spanned.spanned_run`).
+            return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
+                               read_rows, attention_metadata=attention_metadata, first=first,
+                               period=len(run.specs) if periodic else 1,
                                kept=_kept_without_a_rung(remat) if remat is None or remat.recompute else None)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
@@ -1107,18 +1100,23 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
 
 
-def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, *,
-                 periodic: bool, train: bool, decode: bool, fetching: bool, store,
-                 inputs) -> TypeIs[SpanReads]:
-    """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)
-    on the write-once reverse (`spanned.spanned_run`): a training forward over its period's repeats, its
-    layers' parameters stacked as its scan reads them, reading no store, per-layer input, host bank or row a
-    layer reads where it lies (`LAYER_ROWS`), under no interceptor (an adapter's, a quantizer's), in no
-    quantized trace and under no capture of its modules' outputs (an `intermediates` collection open: a
-    caller's `capture_layers`), whose scope a layer applied on its own would leave."""
-    return (isinstance(bank, SpanReads) and bank.parameters is not None and periodic and train and not decode
+def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, x,
+                 *, periodic: bool, train: bool, decode: bool, fetching: bool, store,
+                 inputs) -> TypeIs[SpanReads | None]:
+    """Whether a run takes the write-once reverse (`spanned.spanned_run`): a residual-read pass's over its
+    period's repeats (`SpanReads`: a later evaluation's reading its finished offsets, a first pass's reading
+    none), or one reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), a layer or a
+    period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
+    training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
+    layers' parameters stacked as its scan reads them (made: no initialization's),
+    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
+    no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
+    whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
+    sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
+    each stream they draw a row each (`scoped.row_streams`, row 17115's review)."""
+    return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
+            and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
-            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
             and not run.is_mutable_collection('intermediates'))
 
 
@@ -1153,7 +1151,7 @@ def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
 
 
 def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,
-                         period: int):
+                         period: int) -> jax.Array:
     """A scanned run as `dew.nn.in_backward.scanned_run` computes it: each layer the run's own module
     applied on its row of the run's weights, its dropout drawn from a key of its own split from the run's,
     under the layer's rung, or where it names none or recomputes named residuals itself every named residual
@@ -1166,34 +1164,34 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     assert current is not None
     weights = held["params"]
     count = jax.tree.leaves(weights)[0].shape[0]
-    keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
+    rngs = row_streams(run, count)
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
     # are, which the layer's call takes as the ordinary scan's does.
     updated = {"params", in_backward.MASTERS, in_backward.NORMS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
-    alone = run.clone(parent=None)
 
-    def applied(weights_i, carry, own, metadata, held):
-        key, constants_i = own
-        rngs = None if key is None else {"dropout": key}
-        # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`, the layers from `first` of its `period`), under what the model's own
-        # context held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies
-        # each layer again after that context closed.
-        with (scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path),
-              ambient_as(held)):
-            return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
-                               kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
+    def updating(apply):
+        def applied(weights_i, carry, own, metadata, held):
+            rng_i, constants_i = own
+            # Applied over its own row in the run's own scope (`scoped.applied_in_scope`), at its layers
+            # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
+            # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
+            # layer again after that context closed.
+            with scanned_remat(), scanned_run(run.path, first, period), ambient_as(held):
+                return apply({"params": weights_i, **constants_i}, rng_i, carry, train=True, decode=False,
+                             kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
 
-    layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
-        fixed_remat(applied),
-        policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)), prevent_cse=False)
+        layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
+            fixed_remat(applied),
+            policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)),
+            prevent_cse=False)
+        return in_backward.scanned_run(
+            (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
+            {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
+            (rngs, constants), (attention_metadata, ambient()))
 
-    return in_backward.scanned_run(
-        (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
-        {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-        (keys, constants), (attention_metadata, ambient()))
+    return applied_in_scope(run, updating, writes=False)
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],

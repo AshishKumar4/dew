@@ -560,3 +560,24 @@ def test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does(case):
     _steps_its_gradient(case.name, *_built(case))
 
 
+
+
+def test_a_local_save_list_restores_as_itself_and_keeps_its_field_through_a_fits_walk():
+    """A save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
+    off the ladder: its record names the field beside its lists, which a config reads back to the same
+    policy (`remat_policy`); restored onto a decoder below its list's rung, it moves the decoder nowhere,
+    where a record read as its lists alone climbed it to them (`decoder_recompute.restored`); a fit's walk
+    extends no list of it (`keeping.saved`), and names a plan extends its list by keep the field
+    (`keeping.saving`)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_policy
+    from dew.training.keeping import saved, saving
+
+    local = dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True)
+    model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
+                              num_layers=2)
+    record = model.clone(remat=local).recompute_record()
+    assert remat_policy(record) == local, record
+    assert model.restore_recompute(record).remat is None, model.restore_recompute(record).remat
+    assert saved([model.clone(remat=local)]) is None
+    (kept,) = saving([model.clone(remat=local)], ("normed",))
+    assert kept.remat == dataclasses.replace(local, save=(*local.save, "normed")), kept.remat

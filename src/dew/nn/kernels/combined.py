@@ -12,6 +12,7 @@ slot's weight (`scaled_operand`, the operand's prologue), the cotangent's rows t
 each route's weight takes its token's cotangent against its slot's row, the product's row through the
 matrix being that row (`pulled`: the input gradient's product against the operand, no saved rows)."""
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from typing import NamedTuple
@@ -23,7 +24,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew.nn.kernels.routed import gather_sum, routed_launch
 from dew.nn.kernels.templates.gemm import Gather, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import Parted
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened_reduction
 
 
 class Combined(NamedTuple):
@@ -74,24 +75,45 @@ def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | No
     starts from it), in at least fp32 (the weights' and the initial's dtype where wider), rounded once to the
     slots' dtype: an expert dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed
     back (`moe._dispatched`)."""
-    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype,
-                           *(() if initial is None else (initial.dtype,)))
+    wide = at_least_fp32(slots.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
     terms = slots.astype(wide) * weights.astype(wide)[..., None]
     if initial is not None:
         terms = jnp.concatenate([initial.astype(wide)[..., None, :], terms], axis=-2)
     return jnp.sum(terms, axis=-2).astype(slots.dtype)
 
 
-def scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
-    """Each of `rows` times its slot's weight, at least fp32 and the weights' width, rounded once to the
-    rows' dtype."""
-    wide = jnp.result_type(at_least_fp32(rows.dtype), scales.dtype)
-    return (rows.astype(wide) * scales.astype(wide)[:, None]).astype(rows.dtype)
+def scaled(rows: jax.Array, scales: jax.Array, dtype=None) -> jax.Array:
+    """Each of `rows` times its slot's weight, at least fp32 and the weights' width, rounded once to `dtype`
+    (the rows' where None)."""
+    wide = at_least_fp32(rows.dtype, scales.dtype)
+    return (rows.astype(wide) * scales.astype(wide)[:, None]).astype(rows.dtype if dtype is None else dtype)
 
 
-def _scaled_prologue(prologue, rows: jax.Array, *sides: jax.Array) -> jax.Array:
-    """`prologue(rows, *sides[:-1])`, each row then times its slot's weight (`sides[-1]`)."""
-    return scaled(prologue(rows, *sides[:-1]), sides[-1])
+@dataclasses.dataclass(frozen=True)
+class Weighed:
+    """A kernel gradient's operand rows weighed (`scaled_operand`): through `prologue` where given, rounded
+    to the rows' dtype as the forward's operand is, each row then times its slot's weight (its last side)
+    rounded once to `dtype`, the rows' where None: a launch's stage holds them so; where the kernel
+    gradient multiplies a wider cotangent, its width (`weighed_at`), so `(w * x)^T dy` rounds no `w * x`
+    the program's `x^T (w * dy)` never forms."""
+
+    prologue: Callable | None
+    dtype: jnp.dtype | None = None
+
+    def __call__(self, rows: jax.Array, *sides: jax.Array) -> jax.Array:
+        formed = rows if self.prologue is None else self.prologue(rows, *sides[:-1]).astype(rows.dtype)
+        return scaled(formed, sides[-1], self.dtype)
+
+
+def weighed_at(prologue, dtype) -> tuple:
+    """`prologue` and the dtype a kernel gradient forms its rows in (`gemm._formed_rows`): a
+    `scaled_operand`'s weighing (`Weighed`, a parted one's function too) into `dtype` where given, the one
+    decision both read; any other prologue as it is, its rows formed in their own dtype (None)."""
+    weighing = prologue.fn if isinstance(prologue, Parted) else prologue
+    if dtype is None or not isinstance(weighing, Weighed):
+        return prologue, None
+    into = dataclasses.replace(weighing, dtype=jnp.dtype(dtype))
+    return (Parted(into, prologue.parts) if isinstance(prologue, Parted) else into), jnp.dtype(dtype)
 
 
 def scaled_operand(multiplied: tuple, combined) -> tuple:
@@ -102,9 +124,8 @@ def scaled_operand(multiplied: tuple, combined) -> tuple:
     if not isinstance(combined, Combined):
         return multiplied
     rows, prologue, arrays, axes = multiplied
-    formed = (scaled if prologue is None
-              else Parted(functools.partial(_scaled_prologue, prologue.fn), prologue.parts)
-              if isinstance(prologue, Parted) else functools.partial(_scaled_prologue, prologue))
+    formed = (Weighed(None) if prologue is None else Parted(Weighed(prologue.fn), prologue.parts)
+              if isinstance(prologue, Parted) else Weighed(prologue))
     return rows, formed, (*arrays, combined.scales), (*axes, ('rows',))
 
 
@@ -112,11 +133,19 @@ def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[
     """From the input gradient's `product` (each slot's token's cotangent through the matrix, `[slots,
     depth]`) and the forward's `operand` rows: the operand's cotangent, each row times its slot's weight,
     and each route's weight's cotangent (`[tokens, top_k]`), its slot's row of `product` against the
-    operand's, summed at least fp32 and rounded once to the weights' dtype."""
-    wide = jnp.result_type(at_least_fp32(product.dtype), operand.dtype, combined.weights.dtype)
-    per_slot = jnp.sum(product.astype(wide) * operand.astype(wide), axis=-1)
+    operand's, both at the working width (at least fp32, the weights' where wider) and summed there, rounded
+    once to the weights' dtype, as Dew's products sum: a CPU's over the fp32 terms widened exactly and
+    rounded once (`precision.widened_reduction`), where its loop over the row rounded each step, a route
+    weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform."""
+    wide = at_least_fp32(product.dtype, operand.dtype, combined.weights.dtype)
+    (per_slot,) = widened_reduction(_slot_sums, product.astype(wide), operand.astype(wide))
     weights = per_slot[combined.table.ravel()].reshape(combined.table.shape).astype(combined.weights.dtype)
     return scaled(product, combined.scales), weights
+
+
+def _slot_sums(product: jax.Array, operand: jax.Array) -> tuple[jax.Array]:
+    """Each slot's row of `product` against its row of `operand`, both of one dtype (`pulled`'s)."""
+    return (jnp.sum(product * operand, axis=-1),)
 
 
 def weighed(scatter, live: set, start: int) -> bool:

@@ -24,8 +24,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import Coordinates
 from dew.data.forked_rows import ForkedRows
+from dew.layout import Coordinates
 
 
 @dataclasses.dataclass(frozen=True)

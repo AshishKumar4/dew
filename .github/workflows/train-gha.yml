@@ -135,7 +135,8 @@ jobs:
       - id: restore-rust
         if: hashFiles('rust/**') != ''
         uses: actions/cache/restore@v4
-        with:
+        # The one statement of the kept extension's path and key, which every reader and the save alias.
+        with: &rust-artifacts
           path: ~/.cache/dew/rust-artifacts
           key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
       - name: Build rust/'s extension
@@ -144,9 +145,7 @@ jobs:
         run: sh tools/build_rust.sh
       - uses: actions/cache/save@v4
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
+        with: *rust-artifacts
 
   lint-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
@@ -207,10 +206,10 @@ jobs:
                   continue
               name = grouped[gate]
               held.setdefault(name, {"name": name, "gates": [], "python": "3.14" if name == "collect-3.14" else "",
-                                     "fixtures": name.startswith("collect-")})["gates"].append(gate)
+                                     "collects": name.startswith("collect-")})["gates"].append(gate)
           shards = list(held.values())
           if fast:
-              shards.insert(0, {"name": "fast", "gates": fast, "python": "", "fixtures": False})
+              shards.insert(0, {"name": "fast", "gates": fast, "python": "", "collects": False})
 
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
               fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
@@ -270,19 +269,25 @@ jobs:
           restore-keys: |
             uv-cpu-v3-${{ runner.os }}-
       - uses: actions/cache/restore@v4
-        if: matrix.shard.fixtures
+        if: matrix.shard.collects
         with:
           path: tests/fixtures/fetched
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
+      # rust/'s extension the collected tests import, as main's warm job keeps it for every shard: the collect
+      # gates' tools/build_rust.sh copies a key restored here and builds only one missing.
+      - uses: actions/cache/restore@v4
+        if: matrix.shard.collects && hashFiles('rust/**') != ''
+        with: *rust-artifacts
       - id: pythons
         name: Choose the shard's Python
         env:
           SHARD_PYTHON: ${{ matrix.shard.python }}
         shell: bash
         run: echo "list=${SHARD_PYTHON:-$(tr -d '\n' < .python-version)}" >> "$GITHUB_OUTPUT"
-      # `collect-*` commands run `fetched_fixtures.py fetch --absent` themselves (tools/check_gates:17-18).
+      # `collect-*` gates fetch their fixtures and put rust/'s extension in place themselves
+      # (tools/lint_inputs.sh's `collected`).
       - name: Install locked CPU environment
         env:
           ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
@@ -644,9 +649,7 @@ jobs:
             fixtures-
       - uses: actions/cache/restore@v4
         if: hashFiles('rust/**') != ''
-        with:
-          path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
+        with: *rust-artifacts
       - id: pythons
         name: Choose the shard's Pythons
         env:

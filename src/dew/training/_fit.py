@@ -52,7 +52,6 @@ from dew.batch import (
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import (
     Checkpointable,
-    Closeable,
     DataPartition,
     Ends,
     Loader,
@@ -60,6 +59,7 @@ from dew.data.dataset import (
     Position,
     Stage,
     StepPhases,
+    closed,
     row_field,
     rows_of,
     stream_ends,
@@ -1264,8 +1264,7 @@ def _opened_at(loader: Loader, partition: DataPartition, position: bytes | None)
             restore_position(_positioned(stream), position)
         yield stream
     finally:
-        if isinstance(stream, Closeable):
-            stream.close()
+        closed(stream)
 
 
 def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None],
@@ -1329,9 +1328,9 @@ def restarted(stream: object, fresh: Position | None, saved: bytes | None, step:
     every boundary kept where the run's progress places it (`StepPhases.restarted`,
     `PhasedStream.restarted`, `RampedStream.restarted`). A run bounded in examples keeps its bound on its
     own count (`FitPlan.finished`). Refused where the stream keeps no position."""
-    if isinstance(stream, StepPhases | RampedStream):
+    if isinstance(stream, StepPhases):
         start = stream.restarted(step)
-    elif isinstance(stream, PhasedStream):
+    elif isinstance(stream, PhasedStream | RampedStream):
         start = stream.restarted(step, saved)
     elif fresh is not None:
         start = fresh
@@ -1480,9 +1479,9 @@ def stage_reached(plan: FitPlan, run: FitRun, *, opens: bool = True
         return plan.dataset.train(run.partition)
 
     reached = phases_ended(reopened, place, ends, run.clock.read)
-    if reached is not None and not opens and isinstance(reached[0], Closeable):
+    if reached is not None and not opens:
         # The run ends at this step: where its stages ended is its last save's, none of them read.
-        reached[0].close()
+        closed(reached[0])
     elif reached is not None:
         run.source = reached[0]
     return reached
@@ -1511,8 +1510,7 @@ def phases_ended(opened: Callable[[], Iterator[Batch]], place: bytes | _position
         while stage < len(ends) - 1 and committed >= (ends[stage] or 0):
             state, stage = source.ending(state), stage + 1
     except BaseException:
-        if isinstance(source, Closeable):
-            source.close()
+        closed(source)
         raise
     return source, state, stage
 
@@ -1528,8 +1526,8 @@ def committed_place(loader: Loader, partition: DataPartition, position: bytes, c
     if ends is None:
         return position
     reached = phases_ended(functools.partial(loader.train, partition), position, ends, committed)
-    if reached is not None and isinstance(reached[0], Closeable):
-        reached[0].close()
+    if reached is not None:
+        closed(reached[0])
     return position if reached is None else reached[1]
 
 

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 
 from ..inputs import AttentionMetadata, CrossContext, coordinates_of, numbered_blocks
 from ..progress import Progress

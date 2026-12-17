@@ -24,26 +24,20 @@ import jax.numpy as jnp
 from flax import linen as nn, struct
 
 from dew.artifacts import TokenScores
-from dew.batch import (
-    COORDINATES_FIELD,
-    FROZEN,
-    Batch,
-    Variables,
+from dew.batch import COORDINATES_FIELD, FROZEN, Batch, Variables, probed, sows_appended, thaw
+from dew.inference.tasks import BlockGeneration, BlockSettings, processor_settings
+from dew.inputs import Field, InputSpec
+from dew.layout import (
     coordinates,
     flat_field,
     laid_coordinates,
     prefix_sum,
-    probed,
     real_places,
     shifted_span,
-    sows_appended,
-    thaw,
     token_layout,
     token_positions,
     valid_order,
 )
-from dew.inference.tasks import BlockGeneration, BlockSettings, processor_settings
-from dew.inputs import Field, InputSpec
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inputs import ModelInputs
 from dew.nn.inspection import INSPECTED, QK

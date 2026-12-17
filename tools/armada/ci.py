@@ -380,10 +380,11 @@ process that runs it (`running.tested`), where a CPU task's are the session's (r
 environment moved to lanes.py, which its key did not read, and an edit to it reused a green row)."""
 
 
-EMULATOR = ("tools/nvgpu_lean.json", "tools/nvgpu_lean_run.sh")
+EMULATOR = ("tools/nvgpu_lean.json", "tools/nvgpu_lean_run.sh", "tools/nvgpu_lean_cudnn.py")
 """What a lane on emulated GPUs runs under beyond a GPU lane's own (`lane_inputs`): the nvgpu-lean bundle
-tools/nvgpu_lean.json pins and the wrapper that runs a lane in it, which names the emulated GPUs
-(NVGPU_LEAN_GPU), so a new pin runs every emulated row again."""
+tools/nvgpu_lean.json pins, the wrapper that runs a lane in it, which names the emulated GPUs
+(NVGPU_LEAN_GPU), and the cuDNN it gives the lane (tools/nvgpu_lean_cudnn.py), so a new pin or a change to
+either runs every emulated row again."""
 
 
 def lane_inputs(python: str) -> str:
@@ -481,6 +482,11 @@ verdicts = _sibling("verdicts")
     verdicts.GANG, verdicts.gangs, verdicts.pythons, verdicts.slow, verdicts.flagged)
 
 
+PLAN_REFUSED = 4
+"""A plan's exit where its commit's own source is refused (`session.Unplannable`), its text on stderr: the
+commit's red, which a caller grading the commit reads as no other exit of the planner."""
+
+
 def main() -> int:
     parser = command_line.parser(PYTHONS, session.DEADLINE)
     args = parser.parse_args()
@@ -552,8 +558,12 @@ def main() -> int:
             print(json.dumps({"include": narrowing.narrowed(given, taken)}))
             return 0
         impact: dict = {}
-        entries = plan(args.target, json.loads(args.timings.read_text()) if args.timings.is_file() else {},
-                       census=args.census, key_impact=impact)
+        timings = json.loads(args.timings.read_text()) if args.timings.is_file() else {}
+        try:
+            entries = plan(args.target, timings, census=args.census, key_impact=impact)
+        except session.Unplannable as refusal:
+            print(refusal.code, file=sys.stderr)
+            return PLAN_REFUSED
         print(json.dumps({"include": entries, "key_impact": impact, "result_pointer_outbox": 1}))
         return 0
     if args.split == COLLECT:

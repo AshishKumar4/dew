@@ -10,7 +10,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, overload, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -20,7 +20,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
-from dew._records import JSON, scoped
+from dew._records import ADDED, JSON, scoped
 from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
@@ -32,7 +32,6 @@ from ..attention_residuals import (
     closed,
     shifted_input,
     sources,
-    unshifted_output,
     zero_read_eps,
 )
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
@@ -373,7 +372,7 @@ class Mixture:
 
     def fork_refusal(self) -> str | None:
         """Why the layers this mixture builds would not compute a document over its ancestors
-        (`dew.batch.Forks`) as its own row does, or None. Two of its settings read tokens beyond the one
+        (`dew.layout.Forks`) as its own row does, or None. Two of its settings read tokens beyond the one
         routed, in the row's order: block routing chooses a block's experts from every token in it, and a
         fork puts a block's earlier tokens in the prefix and its later ones in each branch; a capacity
         bounds each expert's slots by the tokens of the row routed before (`moe.capacity_positions`), and a
@@ -568,16 +567,29 @@ class RematPolicy:
     `q_proj`... for MaxText's `query_proj`..., and
     `gate_proj`/`up_proj`/`down_proj` for `mlpwi_0`/`mlpwi_1`/`mlpwo`.
     MaxText's fused `qkv_proj`/`mlpwi` and AQT `quantization` have no
-    counterpart here. A config gives a policy name or its lists.
+    counterpart here. A config gives a policy name or its fields' record.
     """
     save: tuple[str, ...] = ()
     offload: tuple[str, ...] = ()
     recompute: tuple[str, ...] = ()
+    spanned_local: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether a spanned run's reverse (`spanned.spanned_run`), which recomputes each sub-block from its kept
+    endpoint and differentiates it at once, runs the sub-block's layers outside this checkpoint: its forward
+    once there, not once and again in its pullback, every residual of one sub-block's layers held while its
+    pullback runs. The span's forward, which keeps its endpoints alone, runs them as this rung computes them
+    under no checkpoint either, the one program its reverse replays (`span_forward`). A save list's, the full
+    rung's empty one among them, whose checkpoint the reverse skips alike (row 17128); `recompute` and
+    `offload` keep by rules of their own. Off the ladder (`decoder_recompute.standing`)."""
 
     def __post_init__(self):
         object.__setattr__(self, 'save', tuple(self.save))
         object.__setattr__(self, 'offload', tuple(self.offload))
         object.__setattr__(self, 'recompute', tuple(self.recompute))
+        if not isinstance(self.spanned_local, bool):
+            raise TypeError(f"spanned_local is a bool, got {self.spanned_local!r}")
+        if self.spanned_local and (self.recompute or self.offload):
+            raise ValueError("spanned_local takes a save list alone: a recompute or offload list keeps by "
+                             "rules of its own")
         if self.recompute and (self.save or self.offload):
             raise ValueError("a remat policy recomputes named residuals and keeps the rest, or keeps "
                              "named residuals and recomputes the rest, not both")
@@ -589,6 +601,13 @@ class RematPolicy:
         if both:
             raise ValueError(
                 f"a residual is saved on device or offloaded to the host, not both: {both}")
+
+    @property
+    def listed(self) -> bool:
+        """Whether its save and offload lists say all it keeps: no recompute list, nor a spanned run's
+        reverse keeping more (`spanned_local`). A fit's walk extends such a list (`keeping.saved`) and a
+        ladder's rung bases it (`decoder_recompute.standing`)."""
+        return not self.recompute and not self.spanned_local
 
     def checkpoint_policy(self):
         """Return the policy that `nn.remat` runs the block under, or None to recompute everything: `save`
@@ -604,6 +623,16 @@ class RematPolicy:
         return None
 
 
+@runtime_checkable
+class Rematted(Protocol):
+    """A module recomputing its backward by a remat policy (`RematPolicy`), None for none: a decoder's, read
+    by a fit's walk (`dew.training.keeping`) and by a loop recomputing its passes (`spanned.offloads`)."""
+
+    remat: RematPolicy | None
+
+    def clone(self, **updates) -> Self: ...
+
+
 _SCANNED_REMAT: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("dew_scanned_remat", default=False))
 """Whether a block traces inside a scanned run whose forward and backward are separate loops
@@ -613,6 +642,22 @@ _SCANNED_REMAT: contextvars.ContextVar[bool] = _cache.outside_pricing(
 def scanned_remat() -> contextlib.AbstractContextManager[None]:
     """Trace a scanned run's block with `prevent_cse=False` on its `nn.remat` boundary (`_SCANNED_REMAT`)."""
     return scoped(_SCANNED_REMAT, value=True)
+
+
+_SPAN_FORWARD: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_span_forward", default=False))
+"""Whether a block traces in the forward of a spanned sub-block whose reverse recomputes it
+(`span_forward`)."""
+
+
+def span_forward() -> contextlib.AbstractContextManager[None]:
+    """Trace the forward of a spanned sub-block (`spanned.spanned_run`) whose reverse recomputes it, its
+    blocks under a policy saying so (`RematPolicy.spanned_local`) outside their checkpoint, each computing as
+    its rung does (`_SPAN_FORWARD`): the span's rule keeps its endpoints alone, so a checkpoint around it
+    would recompute nothing the reverse reads, only have a pass's checkpoint recompute the layers twice. The
+    reverse replays the one program staged so, which differentiates it at once and recomputes the endpoints
+    the forward kept exactly."""
+    return scoped(_SPAN_FORWARD, value=True)
 
 
 _DELTA_PROJ_SAVES = (Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)
@@ -682,11 +727,11 @@ def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:
 
 
 def remat_policy(
-        value: RematPolicy | str | Mapping[str, Sequence[str]] | None) -> RematPolicy | None:
+        value: RematPolicy | str | Mapping[str, Sequence[str] | bool] | None) -> RematPolicy | None:
     """Return `value` as the `RematPolicy` it names, or None.
 
     `value` is a `RematPolicy`, a name in `REMAT_POLICIES`, a record of
-    `save`/`offload` names, or None for no recomputation at all. A config's
+    its fields (`remat_record`'s), or None for no recomputation at all. A config's
     record arrives here untyped, so a value of any other kind raises
     `ValueError` and is not passed on.
     """
@@ -696,16 +741,14 @@ def remat_policy(
         if value not in REMAT_POLICIES:
             raise ValueError(
                 f"remat names one of {sorted(REMAT_POLICIES)} or is a record of "
-                f"save/offload residual names, got {value!r}")
+                f"a policy's fields, got {value!r}")
         return REMAT_POLICIES[value]
     if isinstance(value, Mapping):
-        unknown = sorted(set(value) - {'save', 'offload', 'recompute'})
+        fields = [field.name for field in dataclasses.fields(RematPolicy)]
+        unknown = sorted(set(value) - set(fields))
         if unknown:
-            raise ValueError(
-                f"a remat record holds 'save', 'offload' and 'recompute' residual names, got {unknown}")
-        return RematPolicy(save=tuple(value.get('save', ())),
-                           offload=tuple(value.get('offload', ())),
-                           recompute=tuple(value.get('recompute', ())))
+            raise ValueError(f"a remat record holds a policy's fields, {fields}, got {unknown}")
+        return dataclasses.replace(RematPolicy(), **value)
     raise ValueError(
         f"remat is a RematPolicy, its name, its record, or None, not {value!r}")
 
@@ -763,14 +806,18 @@ computes what the run it continues did, and climbs on from where its successor s
 
 def remat_record(remat: RematPolicy | None) -> JSON:
     """`remat` as a record stores it: a policy's name in `REMAT_POLICIES` if
-    it has one, its two lists otherwise, and None for no remat."""
+    it has one, its lists and every field added since that it sets otherwise
+    (`remat_policy` reads either back), and None for no remat."""
     if remat is None:
         return None
     names = [name for name, policy in REMAT_POLICIES.items() if policy == remat]
     if names:
         return names[0]
-    return ({'recompute': list(remat.recompute)} if remat.recompute
-            else {'save': list(remat.save), 'offload': list(remat.offload)})
+    lists: dict[str, JSON] = ({'recompute': list(remat.recompute)} if remat.recompute
+                              else {'save': list(remat.save), 'offload': list(remat.offload)})
+    # Each field added since records were first saved (`ADDED`) where it holds other than its default.
+    return {**lists, **{field.name: getattr(remat, field.name) for field in dataclasses.fields(remat)
+                        if field.metadata.get(ADDED) and getattr(remat, field.name) != field.default}}
 
 
 class _Plain(NamedTuple):
@@ -787,14 +834,14 @@ def _shifted_by(state, passed: PassRead | None):
     without one."""
     if passed is None or passed.bank is None:
         return state, None
-    shifted, applied = shifted_input(state.x, passed.departure(state.x))
-    return state._replace(x=shifted), applied
+    applied = shifted_input(state.x, passed.departure(state.x))
+    return state._replace(x=applied.shifted), applied
 
 
 def _unshifted_by(state, applied):
     """`state` its feed-forward's read's shift `applied` (`_shifted_by`) taken back off its stream, so the
     stream keeps the feed-forward's own update; as it is where none was applied."""
-    return state if applied is None else state._replace(x=unshifted_output(state.x, applied))
+    return state if applied is None else state._replace(x=applied.unshifted(state.x))
 
 
 class _Streams(NamedTuple):
@@ -1291,18 +1338,22 @@ class DecoderBlock(nn.Module):
         """The residual the next block reads, in the form `x` came in: an array (the plain stream,
         AltUp's copies, mHC's streams, the depth state), or single-pass mHC's `Carried`. `prior_bank` is
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
-        # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at.
-        retained = () if self.remat is None or decode else (*self.remat.save, *self.remat.offload)
+        # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at; in a
+        # spanned run whose reverse recomputes it, outside its checkpoint where its policy says so
+        # (`spanned_local`), as the rung computes, in its forward and its reverse's replay of it alike.
+        policy = self.remat
+        spanned = policy is not None and policy.spanned_local and _SPAN_FORWARD.get()
+        retained = () if policy is None or decode else (*policy.save, *policy.offload)
         # Ordinary training already saves the down projection's input. Its producer
         # can return that product directly instead of launching a separate activation.
-        if self.remat is None and train and not decode and not self.is_initializing():
+        if policy is None and train and not decode and not self.is_initializing():
             # Recipe-owned MLPs quantize the down input inside their own chain.
             recipe = recipe_role()
             if recipe is None or "mlp" not in recipe[0].roles:
                 retained = (Residual.GATED_PRODUCT,)
-        remat = (None if self.remat is None or self.remat.recompute or self.is_initializing() or decode
-                 else self.remat)
-        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
+        remat = (None if policy is None or policy.recompute or spanned or self.is_initializing() or decode
+                 else policy)
+        with recomputing(recomputed_inside(policy), retained=retained), jax.named_scope(RUNG_SCOPE):
             if remat is None:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)

@@ -40,6 +40,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.dense import Dense
 
 from .attention_masks import KeyBits
+from .derivatives import straight_through
 from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
@@ -48,7 +49,7 @@ from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
-from .sparse_selection import index_agreements, selected_bits, top_k_keys
+from .sparse_selection import index_agreements, selected_bits, summed_agreements, top_k_keys
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,10 +125,22 @@ class QSAIndexer(nn.Module):
 
 def _scores(spec, query, mean, first, turn, indexer):
     """Each query's blocks' scores `[B, S, G]`, its heads' agreements with the blocks' keys summed past their
-    relu, and those agreements `[B, S, heads, G]`."""
+    relu, summed in a launch of their own where one runs (`summed_agreements`, the agreements never in
+    memory), and those agreements `[B, S, heads, G]` where a caller opening the selections reads them
+    (`mla.sow_selection`), else None. The scores rank alike either way: an observer's are the launch's,
+    their derivative the written agreements' sum's (`derivatives.straight_through`), so observing a
+    selection changes none of it."""
+    from .mla import SELECTIONS  # mla reads the attention mixers, which read this module
+
     block_keys = turn(indexer.pooled(mean), first)
+    scale = spec.indexer_head_dim ** -0.5
+    summed = summed_agreements(query, block_keys, scale)
+    observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
+    if summed is not None and not observed:
+        return summed, None
     agreements = index_agreements(query, block_keys)
-    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5, agreements
+    written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+    return (written if summed is None else straight_through(written, summed)), agreements
 
 
 def _sown(indexer, scores, agreements, complete, budget: int) -> None:
@@ -148,11 +161,13 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     validity (`KeyBits.documented`), the prefix's keys of other documents and invalid ones cleared, so the
     attention's walks read no ids beside them; and its causality, each window complete before the query and
     its prefix ending at it, so they read the words as written (`KeyBits.bounded`). Named for every rung to
-    keep (`dew.nn.residuals.SELECTION`) while they hold at most `kept` bytes (its caller's layer input, which
-    every rung saves): integers no derivative reads, so a backward replays none of the indexer; past them (a
-    long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms
-    them again."""
+    keep (`dew.nn.residuals.SELECTION`) while its keys' bits hold at most `kept` bytes (its caller's layer
+    input, which every rung saves), the one word past them `bits_words` appends riding along so its walks
+    take them with no pad copy: integers no derivative reads, so a backward replays none of the indexer; past
+    them (a long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and
+    forms them again."""
     from .block_sparse import window_runs
+    from .kernels.templates.attention import key_words
 
     batch, length = query.shape[:2]
     docs = jnp.ones((batch, length), jnp.int32) if documents is None else jnp.asarray(documents)
@@ -173,8 +188,12 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
     words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
-    return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words,
-                   documented=True, bounded=True)
+    # Its keys' bits against `kept` (`key_words`), not the word past them `bits_words` appends (no key's): a
+    # call whose layer input holds its bits to the byte (32768 tokens at width 2048 in bf16, 128 MiB each)
+    # kept none, its backward ranking again.
+    held = batch * key_words(length) * length * words.dtype.itemsize
+    return KeyBits(checkpoint_name(words, SELECTION) if held <= kept else words, documented=True,
+                   bounded=True)
 
 
 def _tail_starts(windows, ends, docs) -> jax.Array:

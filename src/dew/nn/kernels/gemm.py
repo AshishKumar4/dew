@@ -717,18 +717,17 @@ def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Ar
     return (sums if epilogue is None else epilogue(sums)).astype(dtype)
 
 
-def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes):
+def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
+                 dtype=None):
     """A product's operand formed by XLA: `lhs`'s rows at `table`'s entries (`_gathered`; None, as they are)
-    through `prologue` (None, none), its sides read at the rows (`sides.rows`), rounded to `lhs`'s dtype as
-    a launch's stage holds it. A `Parted` prologue over gathered rows (row 17035) forms so in one fusion,
-    each range read once and one range's width written, where the rows gathered whole first would write
-    every range: a launch reads rows in ranges where they lie alone (`hooks.launch_parts`). A kernel
-    gradient's rows its launch takes no prologue for are formed so (`_made_kernel_gradient`)."""
+    through `prologue` (None, none), its sides read at the rows (`sides.rows`), rounded to `dtype` (`lhs`'s
+    where None) as a launch's stage holds it; a `Parted` prologue over gathered rows (row 17035) in one
+    fusion, each range read once (`hooks.launch_parts`): a kernel gradient's rows no launch prologue takes."""
     (rows,) = _gathered((lhs,), (table,))
     if prologue is None:
         return rows
     sides = hook_sides.rows(prologue_arrays, prologue_axes, group_sizes, rows.shape[0])
-    return prologue(rows, *sides).astype(lhs.dtype)
+    return prologue(rows, *sides).astype(lhs.dtype if dtype is None else dtype)
 
 
 def _gathered(operands: tuple, tables: tuple) -> tuple:
@@ -1494,19 +1493,19 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype
 
 
 def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
-                                whole: bool, out_dtype=jnp.float32,
+                                whole: bool, out_dtype=jnp.float32, dense: bool = False,
                                 interpret_on_cpu: bool = False) -> Taken[tuple] | None:
     """`block_scaled_gradient` on operands laid as `lhs` and `rhs` (their codes and scales abstract,
-    `MxFp8.laid`), placed `whole`, stored in `out_dtype`, as `op` decides it, published nowhere: its decision
-    where it runs the template (`Taken`, the gradient's `taken`), else None, as `mxfp8_takes`."""
-    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole, out_dtype)
+    `MxFp8.laid`), placed `whole`, stored in `out_dtype`, `dense` as its, as `op` decides it, published
+    nowhere: its decision where it runs the template (`Taken`, the gradient's `taken`), else None."""
+    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole, out_dtype, dense)
     route = selection.decided(op, prepared[1])
     return Taken(prepared, route) if route.kernel == 'mosaic' else None
 
 
 def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
                           out_dtype=jnp.float32, interpret_on_cpu: bool = False,
-                          taken: Taken[tuple] | None = None) -> jax.Array:
+                          taken: Taken[tuple] | None = None, dense: bool = False) -> jax.Array:
     """Each group's rows of `lhs` and of `rhs`, both block-scaled along their rows (`MxFp8`'s or
     `NvFp4Block`'s `transpose`: codes `[depth, rows]` and `[width, rows]`, each block of rows a scale),
     contracted over the group's rows: `[groups, depth, width]`, every product exact and summed in fp32, stored
@@ -1516,12 +1515,12 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     selector `op` (`MXFP8`, `NVFP4_BLOCK_OP`) runs the template's block-scaled kernel gradient on Blackwell's
     tensor cores (`grouped_quantized.MosaicMxTgmm`) wherever it plans a tile, else the operands decoded in
     `decoded` (each value exact in bfloat16 where quantized from 16-bit values) and contracted by `gemm_t`: a
-    recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's. `taken`, its
-    decision from `block_scaled_gradient_takes`, which it runs as decided."""
+    recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's; `dense`, its one
+    group every row (a launch's stated walk, `tgmm`'s). `taken`, its `block_scaled_gradient_takes`."""
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, (group_blocks * SCALE_DEPTH).astype(jnp.int32))
     launch, case = (taken.prepared if taken is not None
                     else _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, launched_whole(*operands),
-                                        out_dtype))
+                                        out_dtype, dense))
     stored = jnp.dtype(out_dtype)
 
     def portable(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes):
@@ -1541,10 +1540,10 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     return _scaled_run(generation.published(route), case, mosaic, kept, interpret_on_cpu, *operands)
 
 
-def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bool, out_dtype) -> tuple:
-    """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes alone
-    (arrays or `Laid`'s) and its output's dtype: bound as a kernel gradient states its operands, rows first,
-    their scales in the template's tiles (`_in_tiles`)."""
+def _gradient_case(lhs, rhs, group_blocks, interpret: bool, whole: bool, out_dtype, dense: bool) -> tuple:
+    """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes (arrays
+    or `Laid`'s), its output's dtype and its `dense` (its planner's and launch's alike): bound as a kernel
+    gradient states its operands, rows first, their scales in the template's tiles (`_in_tiles`)."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxTgmm()
@@ -1554,9 +1553,9 @@ def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bo
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return _planned(launch, launch.bind(
             *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), out_dtype=jnp.dtype(out_dtype).name,
-            interpret=interpret, mx_scales=tuple(_in_tiles(*each) for each in specs)))
+            interpret=interpret, dense=dense, mx_scales=tuple(_in_tiles(*each) for each in specs)))
 
-    return launch, ScaledCase(planned, whole=whole)
+    return functools.partial(launch, dense=dense), ScaledCase(planned, whole=whole)
 
 
 def _in_tiles(scales, tiled: bool):
@@ -1939,9 +1938,10 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
 
 def _worked(d_accs: tuple, narrow: tuple, compute) -> tuple[tuple, tuple]:
     """Dew: each accumulator's cotangent (`_cotangents`' `d_accs`) as the products read it, and the dtype it
-    works in: `compute`'s where that holds it exactly (`narrow`: a cotangent no wider, passed through), at
-    least fp32 otherwise, each product rounding once (None for an output no reverse pass reaches)."""
-    works = tuple(None if d is None else compute if each else at_least_fp32(d.dtype)
+    works in: `compute`'s where that holds it exactly (`narrow`: a cotangent no wider, passed through), else
+    the floor of both (an fp64 cotangent of a complex64 product's complex128, its matrix's imaginary part
+    kept), each product rounding once (None for an output no reverse pass reaches)."""
+    works = tuple(None if d is None else compute if each else at_least_fp32(d.dtype, compute)
                   for d, each in zip(d_accs, narrow, strict=True))
     return tuple(None if d is None else d.astype(work) for d, work in zip(d_accs, works, strict=True)), works
 
@@ -2223,8 +2223,10 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         table = None if prologue is None else tables[0]
         if table is not None:
             options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
-        operand = _formed_rows(prologue, lhs.astype(compute), table, prologue_arrays, prologue_axes,
-                               group_sizes)
+        # A combined product's rows weighed at the wider cotangent's width (`combined.weighed_at`).
+        weighed, formed = combined.weighed_at(prologue, work)
+        operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
+                               group_sizes, formed)
         gradient = _gemm_t(operand, d_product, sizes, None, (), (), out_dtype=matrix.dtype, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
     if plain['first'] is None:

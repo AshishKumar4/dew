@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
-from dew.batch import COORDINATES_FIELD, Coordinates, real_slots
+from dew.batch import COORDINATES_FIELD
+from dew.layout import Coordinates, real_slots
 
 from ..block_draft import Draft, draft as markov_draft, tapped
 from ..deepseek_v4 import DeepseekV4Mixer

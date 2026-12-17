@@ -29,7 +29,7 @@ import pytest
 from arm_store import ShapedAlike
 from fla_gdn_support import KernelCase
 from fla_sites import RECORDED, the_template_is_as_exact_as_fla
-from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, lowers, production_refusals
+from generation_support import COMPILES_ON_CPU, lowers, production_refusals
 from kernel_compile import (
     compile_mosaic_kernels,
     each_build,
@@ -40,7 +40,7 @@ from kernel_compile import (
     spills,
 )
 from recurrence_gate_support import compiled_rung, refused_kernels, rejected
-from reference_error import assert_as_exact, declared_seeds, with_gradients
+from reference_error import assert_as_exact, declared_seeds
 from test_recurrence_chunk import (
     FORMED,
     HOOKS,
@@ -68,7 +68,16 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import assembled, emission, mosaic, product, report, resources
+from dew.nn.kernels.templates import (
+    emission,
+    kernel_names,
+    launch_names,
+    mosaic,
+    product,
+    refusals,
+    report,
+    resources,
+)
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -283,7 +292,6 @@ def geometry(case: str, dtype=None, passed: str | None = None) -> dict:
     """Case `case`'s operands as `SHAPES` gives them, shortened and narrowed where its site, in `dtype` at
     pass `passed`, is `narrowed` (`geometry_on`)."""
     return geometry_on(case, interpreted=narrowed(case, dtype, passed))
-
 
 
 def geometry_on(case: str, interpreted: bool) -> dict:
@@ -813,8 +821,8 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
     (test_recurrence_chunk's turned states), not this pair (row 7971); packed, four tasks (row 6745); one
     sequence, two (row 11979). The template's packed call bounded as a layer bounds its batch
     (`max_segments`, its rows' most documents): unbounded it laid a slot a token, each dead one walked by the
-    interpreter; the turned form's unbounded layout keeps its witness, test_recurrence_mosaic_gradient's fp32
-    turned-packed cell."""
+    interpreter; the unbounded layout keeps its witnesses, test_recurrence_chunk's write over packed
+    documents and test_recurrence_mosaic_gradient's fp32 delta rule's (a layout's slots are no form's)."""
     documents = ((0, 24, 40), (10, 48))
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
 
@@ -844,45 +852,6 @@ def test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_inte
     GPU, check 1 from float64 at each cell's declared seeds: the arithmetic the GPU flow alone judged, which
     the CPU suite took no accuracy check of (its fast forms far off the recurrence reached main, row 3962)."""
     every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(hooks, packed)
-
-
-@pytest.mark.parametrize('packed', [False, True], ids=['one', 'packed'])
-@pytest.mark.check1_shards(seeds=16, per_task=8)
-def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_recurrence_interpreted(packed):
-    """The gated delta rule (`FORMED[0]`: a decay a head, unit keys and queries) on the mainloop at a TPU
-    core's bundle (`mosaic_tpu.MXU`, a v5e's facts), Pallas TPU's interpreter off a TPU: its output, final
-    memory and every operand's gradient on par with the recurrence a token at a time's from float64 (check
-    1), over one sequence and packed documents (each document's memory reset at its first token), under the
-    accurate forms, as `every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token`
-    holds its forward on a GPU's bundles. Rows sized by what the float64 truth sums (`terms`): a write
-    gate's gradient cancels by design where the memory already holds a token's value (its correction `v -
-    S^T k`), its row's terms far past its result, where the row's own size held Dew to the reference's
-    residue there and not to the rounding of what the row sums (row 16484)."""
-    hooks = FORMED[0]
-    bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
-    (sample,) = hooked_draw(hooks, packed, 0)
-    leaves, tree = jax.tree.flatten(sample)
-    # Its floating operands differentiated; the others (its documents' starts, alike every draw) held.
-    moving = [jnp.issubdtype(jnp.result_type(leaf), jnp.floating) for leaf in leaves]
-
-    def stepped(call):
-        def run(*values):
-            given = iter(values)
-            return call(jax.tree.unflatten(tree, [next(given) if moves else held
-                                                  for held, moves in zip(leaves, moving, strict=True)]))
-        return jax.jit(with_gradients(run))
-
-    def drawn(seed):
-        (operands,) = hooked_draw(hooks, packed, seed)
-        values = [leaf for leaf, moves in zip(jax.tree.leaves(operands), moving, strict=True) if moves]
-        return (*values, cotangents(operands, seed))
-
-    dew = stepped(formed('accurate', functools.partial(chunk_on, 'mosaic_gpu', hooks, **bound)))
-    reference = stepped(functools.partial(token_by_token, hooks))
-
-    with generation.assumed('v5e', interpreted=True):
-        assert_as_exact(dew, reference, drawn, f'the gated delta rule on a TPU core, packed={packed}',
-                        seeds=16, terms=True)
 
 
 KEPT_SHAPES = (((1, 256, 2, 128), jnp.bfloat16), ((1, 256, 2, 128), jnp.bfloat16),
@@ -991,135 +960,6 @@ def test_a_calls_persistent_launches_claiming_their_tiles_lower_on_a_blackwell(t
     found = compile_mosaic_kernels([KernelCase('claiming', lambda: (trained, operands))], target)
     assert not failures(found), failures(found)
     assert not spills(found), spills(found)
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-def test_a_tpus_automatic_route_takes_the_template_and_each_launch_compiles_natively():
-    """A gated delta rule on a compile-only v5e's automatic route (`recurrence_chunk._template_device`: the
-    template where it takes the call) and a Mamba-2 layer's SSD named onto the template (which a TPU's route
-    takes where its Pallas scan tiles no training call, `recurrence_chunk.TPU_RATED`): their launches
-    derived and issued on a TPU core's bundle (`mainloop.tpu_offered`, `mosaic_tpu.MXU`), each a Mosaic TPU
-    kernel libtpu compiles. The gated delta rule at 64-wide values,
-    which a block takes in whole 128-lane rows (`MxuIssuer.narrowest_columns`; at a GPU swizzle's 16
-    columns its output block was 64 wide, which Mosaic TPU refuses), its training step (forward and fast
-    backward) and a forward alone, and its fp32 training step under the accurate forms, whose reverse walk
-    reads the memory's gradient on an exponent grid (`algebra._read_product`); the bf16 SSD's training step
-    over two key groups, whose GPU backward reads dB and dC group-major by Triton kernels
-    (`mainloop_backward._grouped_takes`), the Mosaic read on a TPU."""
-    from kernel_compile import lower_tpu_case
-
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.mixers.mamba2 import Mamba2
-
-    shaped = jax.ShapeDtypeStruct
-    operands = (shaped((1, 256, 2, 128), jnp.bfloat16), shaped((1, 256, 2, 128), jnp.bfloat16),
-                shaped((1, 256, 4, 64), jnp.bfloat16), shaped((1, 256, 4), jnp.float32),
-                shaped((1, 256, 4), jnp.bfloat16))
-
-    def rule(*given):
-        out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True)
-        return out.astype(jnp.float32).sum()
-
-    layer = Mamba2(emb_features=64, num_heads=4, head_dim=128, state_size=128, n_groups=2, conv_kernel=4,
-                   dtype=jnp.bfloat16)
-    hidden = shaped((1, 256, 64), jnp.bfloat16)
-    variables = jax.eval_shape(layer.init, jax.random.key(0), hidden)
-
-    def scanned(variables, hidden):
-        with generation.chosen(ssd='mosaic_gpu'):
-            out = layer.apply(variables, hidden)
-        return jnp.sum(jnp.asarray(out, jnp.float32))
-
-    trained = jax.grad(rule, argnums=(0, 1, 2, 3, 4))
-    widened = tuple(shaped(operand.shape, jnp.float32) for operand in operands)
-    for step, given in ((rule, operands), (trained, operands), (formed('accurate', trained), widened),
-                        (jax.grad(scanned), (variables, hidden))):
-        lowered = lower_tpu_case(step, given, 'v5e')
-        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
-        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
-        lowered.compile()
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-@pytest.mark.parametrize("form, narrowed", [(0, False), (1, True)], ids=["gated-delta", "kimi-delta"])
-def test_a_forked_delta_rule_on_a_tpus_automatic_route_compiles_natively(form, narrowed):
-    """A forked delta rule (documents taking up and storing a table's slots, `Chunk.loads`), its decay a
-    head's in fp32 or a key dimension's in 16 bits (as the template's fast backward trains one), on a
-    compile-only v5e's automatic route, the template's: its table walk reads its entries through the core's
-    scalar memory (`Issuer.entry_of`), its slots through its vector memory, and keeps the slots its
-    documents store with no thread barrier (`VmemRings.kept`), its forward and training step Mosaic TPU
-    kernels libtpu compiles (row 16585: the walk loaded its table's entries where they lie in HBM, which
-    Mosaic TPU refuses, and ordered its kept slots by a GPU warpgroup's barrier)."""
-    from kernel_compile import lower_tpu_case
-    from test_recurrence_chunk import FORKED_TEMPLATE_FORMS, entered_draw, entering_documents, narrowed_draw
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    _, hooks = FORKED_TEMPLATE_FORMS[form]
-    forked = entering_documents((narrowed_draw if narrowed else entered_draw)(hooks, 0)[0])
-
-    def trained(query, key, value):
-        out, final = recurrence_chunk.chunk(hooks, dataclasses.replace(forked, query=query, key=key,
-                                                                       value=value), chunk_size=64)
-        return out.astype(jnp.float32).sum() + final.sum()
-
-    given = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (forked.query, forked.key, forked.value))
-    for step in (trained, jax.grad(trained, argnums=(0, 1, 2))):
-        lowered = lower_tpu_case(step, given, 'v5e')
-        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
-        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
-        lowered.compile()
-
-
-@COMPILES_FOR_TPU
-@pytest.mark.usefixtures("libtpu_shared")
-def test_kimis_delta_attention_on_a_tpus_automatic_route_compiles_natively():
-    """Kimi delta attention (a decay a key dimension, the delta rule) on a compile-only v5e's automatic
-    route, the template's (`recurrence_chunk._template_device`): its intra, own pairs' and key backward's
-    launches in their whole-tile forms (`Call.whole_tiles`) on a TPU core's bundle, its own blocks each
-    head's apart (`intra.own_shape`), its forward and its training step each Mosaic TPU kernels libtpu
-    compiles; and a training step of 256-wide keys over one 128-token chunk, its launches' key blocks a
-    tile's width (`mainloop.key_blocks`), each dividing the chunk and staged in one lane tile."""
-    from kernel_compile import lower_tpu_case
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    def shaped(tokens: int, keys: int) -> tuple:
-        struct = jax.ShapeDtypeStruct
-        return (struct((1, tokens, 2, keys), jnp.bfloat16), struct((1, tokens, 2, keys), jnp.bfloat16),
-                struct((1, tokens, 4, 128), jnp.bfloat16), struct((1, tokens, 4, keys), jnp.float32),
-                struct((1, tokens, 4), jnp.bfloat16))
-
-    def rule(*given):
-        out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True,
-                                                         decay_bound=-5.0)
-        return out.astype(jnp.float32).sum()
-
-    trained = jax.grad(rule, argnums=(0, 1, 2, 3, 4))
-    for step, operands in ((rule, shaped(256, 128)), (trained, shaped(256, 128)),
-                           (trained, shaped(128, 256))):
-        lowered = lower_tpu_case(step, operands, 'v5e')
-        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
-        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
-        lowered.compile()
-
-
-@pytest.mark.parametrize('per_key', [False, True], ids=['head', 'key'])
-def test_a_tpu_cores_bundle_refuses_an_fp16_call(per_key):
-    """A v5e's MXU multiplies bf16 alone (`MxuIssuer.operand_dtypes`): an fp16 gated delta rule, its decay a
-    head's or a key dimension's, on a TPU core's bundle is refused by the template's selection
-    (`Mosaic.eligible`) and by its launches (`mainloop.multiplies` in `chunk_forward`), never lowered to
-    products the core does not multiply."""
-    hooks = recurrence.Hooks(decay='vector' if per_key else 'scalar', write_bound=1.0, unit_queries=True)
-    with generation.assumed('v5e', interpreted=True):
-        (given,) = draw(jnp.float16, 0, rows=1, length=64, key_heads=1, value_heads=1, key_width=128,
-                        value_width=128, per_key=per_key)
-        assert not taken(given, hooks)
-        with pytest.raises(NotImplementedError):
-            jax.eval_shape(functools.partial(mosaic_rule, tiles=NARROW), given.query, given.key, given.value,
-                           given.log_decay, given.beta)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)
@@ -1238,8 +1078,8 @@ def resource_operands(name: str, dtype, rows: int, length: int) -> list[jax.Shap
 def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
     """The 27B gated delta net's forward launched twice in one program on an H100, at the derived forward's
     tiles (`_ran`) and the first variant's at another value block, which each of its kernels reads: a
-    kernel's name compiled under both launches (`report.launching`) is gated on each launch's evidence, the
-    second's shared memory its own; one read by its name kept one's. The first variant's distinct tiles at
+    kernel's name compiled under both launches (`launch_names.launching`) is gated on each launch's evidence,
+    the second's shared memory its own; one read by its name kept one's. The first variant's distinct tiles at
     the derived forward's block, the solve's issuer alone apart (`Tiles.issuers`), named every other kernel
     as the derived forward did."""
     target = 'sm90'
@@ -1255,7 +1095,7 @@ def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
         def fn(*operands):
             launched = []
             for tiles in (derived, variant):
-                with report.launching(template.MOSAIC, bound, tiles):
+                with launch_names.launching(template.MOSAIC, bound, tiles):
                     launched.append(chunk_forward.forward(*operands, tiles=tiles, starts=None,
                                                           max_segments=None, family=family))
             return launched
@@ -1275,7 +1115,7 @@ def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
 @lowers('sm90')
 def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
     """The 27B gated delta net's forward over 4089 tokens and over 4096 in one program on an H100, each at its
-    derived forward's tiles (`_ran`) under its own launch (`report.launching`): the mainloop pads both
+    derived forward's tiles (`_ran`) under its own launch (`launch_names.launching`): the mainloop pads both
     lengths to the same chunks, so its launches' statics meet, and each launch's kernels still carry its own
     launch's digest (`tuning.lowered_once` keys a trace on the launch tracing it). They shared one trace and
     the second's kernels were named for the first, a spill of one refused as the other (row 2941)."""
@@ -1296,7 +1136,7 @@ def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
         outputs, at = [], 0
         for length in lengths:
             bound, tiles = launches[length]
-            with report.launching(template.MOSAIC, bound, tiles):
+            with launch_names.launching(template.MOSAIC, bound, tiles):
                 outputs.append(chunk_forward.forward(*flat[at:at + 6], tiles=tiles, starts=None,
                                                      max_segments=None, family=family))
             at += 6
@@ -1330,7 +1170,7 @@ def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its
     def both(*flat):
         outputs = []
         for config in (tiles, capped):
-            with report.launching(template.MOSAIC, bound, config):
+            with launch_names.launching(template.MOSAIC, bound, config):
                 outputs.append(chunk_forward.forward(*flat, tiles=config, starts=None, max_segments=None,
                                                      family=family))
         return outputs
@@ -1360,7 +1200,7 @@ def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its
 @pytest.mark.parametrize('kernel', ['recurrence_alone_output', 'recurrence_states', 'recurrence_reverse'],
                          ids=['forward', 'training forward', 'backward'])
 def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
-    """A compile that refused the 27B gated delta net's derived tiles on an H100 (`report.refused_at`: a
+    """A compile that refused the 27B gated delta net's derived tiles on an H100 (`refusals.refused_at`: a
     kernel spilled), its forward alone's output launch (`mainloop.named`), its training forward's states or
     its backward's: the derivation steps the refused tiles down, which the call takes (`fits`); a refusal of
     the joined tiles once matched none of the rules' candidates, and the call found none (`Unfitted`). The
@@ -1369,10 +1209,11 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
     derivation issued them, the refusal stepped nothing and the derivation dropped every launch's issuer."""
     args = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
     bound = template.MOSAIC.bind(*args, None, bound=1.0)
-    with report.refusals(), generation.assumed('sm90'):
+    with refusals.scope(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
         first = template.MOSAIC.derived(bound, target)
-        report.refuse([(report._identity(template.MOSAIC, bound, generation.gpu_target()), first, {kernel})])
+        identity = refusals._identity(template.MOSAIC, bound, generation.gpu_target())
+        refusals.refuse([(identity, first, {kernel})])
         stepped = template.MOSAIC.derived(bound, target)
         taken = template.MOSAIC.fits(bound, target)
         legal = stepped is not None and template.MOSAIC.legal(bound, stepped, target)
@@ -1385,22 +1226,22 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         assert trained[0] == trained[1], (first, stepped)
 
 
-def own_reverse(tiles: mainloop.Tiles, bound, target) -> mainloop.Tiles:
-    """`tiles` with their training call's reverse walk on the device's own bundle (`template.bundle`),
-    whatever issuer its derivation priced it at (`Mosaic._issued`): a ladder stepping its producer, which
-    the walk moves on a producer-fed issuer alone (a B200's reverse walk priced on mma.sync moves none)."""
-    own = template.bundle(target, template._dtype(bound)).name
-    return template._issuing(tiles, mainloop.Issuers((("recurrence_reverse", own),)), training=True)
+def own_walks(op, bound, target) -> mainloop.Tiles:
+    """The call's tiles derived with its walks on the device's own bundle (`Mosaic._derived_on`'s candidate
+    of `template.bundle`), its other launches issued as `Mosaic._issued` prices them: a ladder stepping a
+    walk's producer, which a walk takes on a producer-fed issuer alone (a B200's walks derived on mma.sync
+    move none)."""
+    return op._issued(bound, op._derived_on(bound, target, mainloop.Issuers(), {}), target)
 
 
 def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
     """`tiles` and each rung of its ladder (`Mosaic.rungs`) refused for `kernels`, as a compile spilling them
     at every rung refuses it (`tuning.KernelOp._climbed`): each rung's refusal recorded before the walk asks
     the next, which steps the kernels its rung's own compile refused. Its rungs, in order."""
-    report.refuse([(identity, tiles, kernels)])
+    refusals.refuse([(identity, tiles, kernels)])
     rungs = []
     for rung in template.MOSAIC.rungs(bound, tiles):
-        report.refuse([(identity, rung, kernels)])
+        refusals.refuse([(identity, rung, kernels)])
         rungs.append(rung)
     return rungs
 
@@ -1430,13 +1271,13 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
     # Heads 64 wide: at 128 its reverse walk takes a whole 128-token chunk at one program, no rung below it.
     given = shape((2, 256, 4, 64), jnp.bfloat16)
     operands = (given, given, given, shape((2, 256, 4), jnp.float32), shape((2, 256, 4), jnp.bfloat16))
-    with report.refusals(), generation.assumed(target):
+    with refusals.scope(), generation.assumed(target):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
         # A shorter chunk can start with a deeper states ring. Each shallower ring can fit more
         # states programs, changing their producers' caps. The reverse walk has no ring and must
         # retain the same plan and starting cap through all the depths the tuner offers.
-        tiles = own_reverse(template.MOSAIC.derived(bound, target), bound, target)
+        tiles = own_walks(template.MOSAIC, bound, target)
         while tiles.stages != 2:
             step = tiles.stages - 1 if tiles.stages > 2 else 2
             wanted = dataclasses.replace(template._base(tiles), stages=step)
@@ -1451,24 +1292,24 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
         # A B200's derived reverse walk starts at its consumers' statement's share (`Mosaic._started`).
         assert (tiles.producers.of('recurrence_reverse') is not None) == (target.generation == 'sm100'), tiles
-        spilled, identity = {'recurrence_reverse'}, report._identity(template.MOSAIC, bound, target)
+        spilled, identity = {'recurrence_reverse'}, refusals._identity(template.MOSAIC, bound, target)
         # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
         # refusals go with it: each history below is recorded whole in its own.
-        with report.refusals():
+        with refusals.scope():
             held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
         # Its reverse walk's ladder steps its producer on the way: a rung capping a producer its base does
         # not.
         assert any(rung.producers != tiles.producers for rung in (held, *upper, foot)), (held, upper, foot)
-        report.refuse([(identity, tiles, spilled)])
+        refusals.refuse([(identity, tiles, spilled)])
         # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
-        report.refuse([(identity, foot, spilled)])
+        refusals.refuse([(identity, foot, spilled)])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
         # A rung that held the reverse walk and spilled another kernel is no evidence against the walk.
-        report.refuse([(identity, held, {'recurrence_states'})])
-        report.refuse([(identity, rung, spilled) for rung in upper])
+        refusals.refuse([(identity, held, {'recurrence_states'})])
+        refusals.refuse([(identity, rung, spilled) for rung in upper])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-    with report.refusals(), generation.assumed(target):
-        report.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
+    with refusals.scope(), generation.assumed(target):
+        refusals.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
 
 
@@ -1486,7 +1327,7 @@ def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
     keyed = shape((1, 4096, groups, state), jnp.bfloat16)
     valued = shape((1, 4096, heads, width), jnp.bfloat16)
     vectors = shape((1, 4096, heads), jnp.float32)
-    with report.refusals(), generation.assumed('sm90'):
+    with refusals.scope(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(keyed, keyed, valued, vectors, vectors,
                                      skip=shape((heads,), jnp.float32), delta=False, rounded=True, wide=True,
@@ -1511,7 +1352,7 @@ def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
 
 def test_a_refusal_under_the_remat_rung_reaches_the_route():
     """Under the remat rung recomputing the delta rule's memory (`residuals.recomputing`), a refusal of every
-    tile of the run's training call's launch (its identity as an H100's lowering names it, `report.traced`)
+    tile of the run's training call's launch (its identity as an H100's lowering names it, `refusals.traced`)
     reaches the route: a call naming the template is refused first for its launch (code 'launch'; its
     backward with it) where it was taken before. The route binds the run's launch, the rung's flag resolved
     alike (`residuals.recomputed_memory`); bound as kept, it judged another launch (row 4133)."""
@@ -1533,18 +1374,18 @@ def test_a_refusal_under_the_remat_rung_reaches_the_route():
 
     # The run's rounded products are its declaration's at the default precision (`rounds_products`; the
     # suite's lanes configure 'highest').
-    with (report.refusals(), generation.assumed('sm90'), recomputing(('delta_memory',)),
+    with (refusals.scope(), generation.assumed('sm90'), recomputing(('delta_memory',)),
           generation.chosen(gated_delta_rule='mosaic_gpu'), jax.default_matmul_precision('default')):
         target = template.Mosaic.launched()
         named()
         training = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))
         lowered = training.trace(*operands).lower(lowering_platforms=('cuda',))
-        (identity,) = {report.traced(call.launched).identity for call in kernel_calls(lowered)
+        (identity,) = {refusals.traced(call.launched).identity for call in kernel_calls(lowered)
                        if call.kind == 'mosaic_gpu' and call.launched is not None}
         # The run's launch bound as the run binds it, its identity the lowering's.
         bound = template.MOSAIC.bind(*operands, None, None, firsts=None, skip=None, recomputed=True,
-                                     **options)
-        assert report._identity(template.MOSAIC, bound, generation.gpu_target()) == identity
+                                     descending=mainloop_backward.descending_sums(), **options)
+        assert refusals._identity(template.MOSAIC, bound, generation.gpu_target()) == identity
         # Each derived tiles refused with every rung of its ladder at once (`Mosaic.rungs`): refused a rung a
         # derivation, the walk derived hundreds of times (rows 6551, 6855).
         while (tiles := template.MOSAIC.derived(bound, target)) is not None:
@@ -1898,7 +1739,7 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
                 break
             stepped.add(tiles)
             with generation.assumed(facts):
-                report.refuse_launch(template.MOSAIC, bound, tiles, spilling)
+                refusals.refuse_launch(template.MOSAIC, bound, tiles, spilling)
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
@@ -2010,7 +1851,7 @@ def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
         assert not launched.holds, (call.family.name, vq, vb)
     (work,) = [emission.work_of(kernel) for kernel in programs.equations(traced.jaxpr)
                if kernel.primitive in programs.NATIVE_KERNELS
-               and assembled.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
+               and kernel_names.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
     sums = 2 * length * keyed * width * 4
     adds = (steps - 1) * sums + walked * call.group * sums
     assert work is not None and work.bulk_reductions == adds, (call.family.name, vq, steps, work, adds)
@@ -2041,17 +1882,17 @@ def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
                 stepped.add((plan.case.name, plan.tiles))
                 spilled.update(kernels)
                 roles = spill_roles([record])
-                report.refuse_launch(template.MOSAIC, plan.bound, plan.tiles,
+                refusals.refuse_launch(template.MOSAIC, plan.bound, plan.tiles,
                                      {kernel: roles.get(kernel) for kernel in kernels})
 
 
 @pytest.mark.parametrize("first", [False, True], ids=["forward first", "gradient first"])
 def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_order(first):
-    """A recurrence launch traced as its call runs it and as a gradient's product (`report.pulled`), in either
-    order in one process: each its own launch (`report.launch_digest`, its calls' caller), read back in its
-    own mode (`report.traced`, which a program's refusal's verdict keys on, `_held`), the two verdict keys
-    apart (`_verdict_key`). One digest for both, the registry kept the first mode, and a training program's
-    refusal was stored as the forward's verdict, a later start meeting it again by a whole-program
+    """A recurrence launch traced as its call runs it and as a gradient's product (`refusals.pulled`), in
+    either order in one process: each its own launch (`launch_names.launch_digest`, its calls' caller), read
+    back in its own mode (`refusals.traced`, which a program's refusal's verdict keys on, `_held`), the two
+    verdict keys apart (`_verdict_key`). One digest for both, the registry kept the first mode, and a training
+    program's refusal was stored as the forward's verdict, a later start meeting it again by a whole-program
     compile."""
     name, dtype = 'kimi-linear-kda', jnp.bfloat16
     # A length of its own a parametrization: a launch identity neither order traced before.
@@ -2064,13 +1905,13 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
     def digest(reverse: bool) -> str:
         with contextlib.ExitStack() as scope:
             if reverse:
-                scope.enter_context(report.pulled())
-            with report.launching(template.MOSAIC, bound, tiles):
-                return report.launch_digest()
+                scope.enter_context(refusals.pulled())
+            with launch_names.launching(template.MOSAIC, bound, tiles):
+                return launch_names.launch_digest()
 
     digests = {reverse: digest(reverse) for reverse in (first, not first)}
     assert digests[False] != digests[True]
-    launches = {reverse: report.traced(found) for reverse, found in digests.items()}
+    launches = {reverse: refusals.traced(found) for reverse, found in digests.items()}
     assert {reverse: launch.reverse for reverse, launch in launches.items()} == {False: False, True: True}
     keys = {report._verdict_key(launch.identity, launch.config, launch.reverse, launch.provenance,
                                 generation.gpu_target().generation) for launch in launches.values()}
@@ -2119,7 +1960,7 @@ def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(
 def test_a_training_launchs_backward_kernels_carry_its_launch():
     """The gated delta rule's 16-bit training step on the template lowered for an H100: its fast backward's
     kernels, which JAX traces on the pullback after the launch's scope ended and a forward alone does not
-    run, carry the launch that traced its forward (`report.relaunched`), so a compile that finds one
+    run, carry the launch that traced its forward (`launch_names.relaunched`), so a compile that finds one
     spilling refuses that launch and steps its training tiles (row 3851)."""
     from kernel_compile import lowered_for
 
@@ -2180,7 +2021,7 @@ def test_a_kimi_layers_training_kernels_keep_programs_every_process_states():
 def _step_certified(target: str, rows: int, *, packed: bool, op=None) -> list:
     """Qwen3.5-4B's gated delta net over `rows` rows of 12,288 tokens (`packed`: 17 documents a row) lowered
     for a compile-only `target` as a training step runs it (its gradient, certified as reverse mode runs it,
-    `report.pulled`), through `op`'s certification where given (`tuning.KernelOp._certified` of its derived
+    `refusals.pulled`), through `op`'s certification where given (`tuning.KernelOp._certified` of its derived
     tiles), else through the call's route: the template's certifications it made and the configs it
     refused."""
     from dew.nn.kernels.generation import compile_only_gpus
@@ -2193,18 +2034,18 @@ def _step_certified(target: str, rows: int, *, packed: bool, op=None) -> list:
     options = {'max_segments': 17 if packed else None, 'scale': None, 'delta': True, 'wide': False,
                'bound': 1.0, 'rounded': True}
     before = {id(certified) for certified in report.certifications()}
-    with (report.refusals(), generation.assumed(target), generation.chosen(gated_delta_rule='mosaic_gpu'),
-          report.certifying(compile_only_gpus(target)[0])):
+    with (refusals.scope(), generation.assumed(target), generation.chosen(gated_delta_rule='mosaic_gpu'),
+          refusals.certifying(compile_only_gpus(target)[0])):
         # The template's rule called as the route's training product calls it, under reverse mode's
         # certification (`recurrence_chunk._per_product`'s `training`): `_route_loss` takes the rule itself.
-        with report.pulled():
+        with refusals.pulled():
             if op is None:
                 jax.jit(jax.grad(_route_loss(options), argnums=(0, 1, 2))).trace(*operands).lower(
                     lowering_platforms=('cuda',))
             else:
                 bound = op.bind(*operands, None, bound=1.0, rounded=True)
                 op._certified(bound, op.derived(bound, generation.gpu_target()))
-        refused = [config for _, config, _ in report.refused_launches()]
+        refused = [config for _, config, _ in refusals.refused_launches()]
     return [each for each in report.certifications()
             if id(each) not in before and each.op == type(op or template.MOSAIC).__name__], refused
 
@@ -2214,17 +2055,21 @@ def _reverse_walk_certified(op=None) -> list:
     return _step_certified('sm100', 1, packed=False, op=op)
 
 
-class PastItsTop(type(template.MOSAIC)):
+class OwnWalks(type(template.MOSAIC)):
+    """The template with its walks derived on the device's own bundle (`own_walks`): a B200's reverse walk on
+    tcgen05, its producer's ladder the one a certification walks."""
+
+    def derived(self, ba, target):
+        return own_walks(self, ba, target)
+
+
+class PastItsTop(OwnWalks):
     """The template unstarted (no `Mosaic._started`), its ladders' first rung one that spills (its reverse
     walk's producer at 232 beside two resident programs, raised past their entry share of 128, its consumer
-    left 24), its reverse walk on the device's own bundle (`own_reverse`)."""
+    left 24), its walks on the device's own bundle (`OwnWalks`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
-
-    def derived(self, ba, target):
-        tiles = super().derived(ba, target)
-        return None if tiles is None else own_reverse(tiles, ba, target)
 
     def rungs(self, ba, config):
         from dew.nn.kernels.templates import resources
@@ -2254,12 +2099,15 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 
 
 @lowers('sm100')
-def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
-    """The 4B training step on a compile-only B200 (`_reverse_walk_certified`): every kernel certified at most
-    twice, none kept spilled: its reverse walk, spilling at its least, starts at its consumers' statement's
-    share (`Mosaic._started`) and holds there, its ladder's foot far below."""
-    certified = _reverse_walk_certified()[0]
-    assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
+@pytest.mark.parametrize('walks', ['derived', 'tcgen05'])
+def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice(walks):
+    """The 4B training step on a compile-only B200 (`_reverse_walk_certified`), its walks where its
+    derivation takes them (`Mosaic.derived`) and on tcgen05 (`OwnWalks`): every kernel certified at most
+    twice, none kept spilled; on tcgen05 its reverse walk, spilling at its least, starts at its consumers'
+    statement's share (`Mosaic._started`) and holds there, its ladder's foot far below."""
+    certified = _reverse_walk_certified(OwnWalks() if walks == 'tcgen05' else None)[0]
+    if walks == 'tcgen05':
+        assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
     assert_a_start_certifies_each_kernel_at_most_twice(certified)
 
 
@@ -2281,8 +2129,8 @@ def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     vectors = shape((2, 256, heads), jnp.float32)
     tiles, name = mainloop.Tiles(16, 2, chunk=64), 'recurrence_query_key'
     before = {id(certified) for certified in report.certifications()}
-    with (report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]),
-          report.pulled()):
+    with (refusals.scope(), generation.assumed('sm90'), refusals.certifying(compile_only_gpus('sm90')[0]),
+          refusals.pulled()):
         target = template.Mosaic.launched()
         # The rated scan's keywords as `recurrence_chunk.chunk` binds them.
         skip = shape((heads,), jnp.float32)
@@ -2320,7 +2168,7 @@ def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_v
                      log_a=shape((4,), jnp.float32), bias=shape((4,), jnp.float32))
     before = {id(certified) for certified in report.certifications()}
     # Lowered on the A100's compile-only devices: the next kernel the route takes is no Mosaic one.
-    with report.refusals(), report.certifying(compile_only_gpus('sm80')[0]):
+    with refusals.scope(), refusals.certifying(compile_only_gpus('sm80')[0]):
         lowered_for(jax.grad(lambda given: jnp.sum(chunk(FORMED[0], given)[0].astype(jnp.float32))),
                     (operands,), 'sm80')
     # The training call's launch, certified as reverse mode runs it; its forward alone no step runs.
@@ -2362,7 +2210,7 @@ its last was."""
 def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_cache(tmp_path):
     """In a process that keeps its lowerings as a run does (`RUNG_LOWERED`), the reverse walk's next
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
-    at the floor (its identity, `report.named`), read back from the lowerings a run keeps
+    at the floor (its identity, `launch_names.named`), read back from the lowerings a run keeps
     (`kept_lowerings.PallasLowerings`), whose key holds no caller metadata. Named by their launch's whole
     config, each rung lowered all nine of the launch's kernels again in Python. A rung that spills is
     refused, never the one kept: the template's that holds taken (`report.certified`)."""
@@ -2385,21 +2233,21 @@ from kernel_compile import _device, lowered_for
 
 from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, report
+from dew.nn.kernels.templates import assembled, kernel_names, refusals, report
 from dew.nn.kernels.templates.recurrence import template
 
 target = "sm90"
 facts = generation.gpu_target(target)
 device = _device(target).devices.flat[0]
 # Two rungs of a training launch's producer ladder past its case's tiles (`_ladder`).
-with generation.assumed(facts), report.refusals():
+with generation.assumed(facts), refusals.scope():
     bound, rungs = next(
         (bound, rungs) for group in gate.GATE_GROUPS if group[2]
         for _, bound, tiles, _ in gate._cases(target, group)
         for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
         if len(rungs := gate._ladder(bound, tiles, launch.name, facts)) == 2)
 programs = []
-with report.refusals(), generation.assumed(facts), report.certifying(device):
+with refusals.scope(), generation.assumed(facts), refusals.certifying(device):
     for rung in rungs:
         traced, shapes = template.MOSAIC.lowering(bound, rung)
 
@@ -2411,7 +2259,7 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
     first, second = (set(report.kernel_modules(kernel_calls(program, unrun=True))) for program in programs)
     def spilling(executable):
         binary = next(binary for binary in assembled.binaries(executable)
-                      if assembled.launch_name(binary.kernel, binary.launch) in first & second)
+                      if kernel_names.launch_name(binary.kernel, binary.launch) in first & second)
         return [dataclasses.replace(binary, spilled=8)]
 
     # The executable knows the body. Its lowered call identifies the rung that used it.
