@@ -4,7 +4,7 @@ import Rime.Facts.Target
 import Rime.Facts.Pricing
 import Rime.Facts.Agree
 import Rime.Facts.Exact
-import Rime.Algebra.Kernel
+import Rime.Algebra.Pass
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -289,6 +289,17 @@ def guarantees : List Guarantee := [
   { entry := `rime_algebra.validate.kernel.dot_shape, proof := `Rime.Algebra.dot_shape_spec
     domain := "every two operands whose ranks fit in a usize together and dimension numbers: \
       _dot_general_shape_computation with its rule's checks" },
+  -- The solver boundary's checker: a DAG is accepted exactly where JAX types it.
+  { entry := `rime_algebra.validate.kernel.check_layout, proof := `Rime.Algebra.check_layout_spec
+    domain := "every DAG: accepted exactly when its spans are well formed, its root is a node and \
+      every child precedes its node" },
+  { entry := `rime_algebra.validate.kernel.type_term_dag,
+    proof := `Rime.Algebra.type_term_dag_spec
+    domain := "every DAG and frozen contract: every node's type, accepted exactly when the DAG is \
+      laid out, JAX's rules type every node and its root has the frozen roots' values" },
+  { entry := `rime_algebra.validate.kernel.sort_dag, proof := `Rime.Algebra.sort_dag_spec
+    domain := "every DAG and language: every node's sort, accepted exactly when the DAG is laid \
+      out, every node fits its language's signatures and its root has the language's sort" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"

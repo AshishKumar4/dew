@@ -23,4 +23,312 @@ namespace rime_algebra
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [rime_algebra::validate::kernel::DtypeKind]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 315:0-322:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.DtypeKind where
+| Bool : validate.kernel.DtypeKind
+| Int : validate.kernel.DtypeKind
+| Uint : validate.kernel.DtypeKind
+| Float : validate.kernel.DtypeKind
+| Complex : validate.kernel.DtypeKind
+| Opaque : validate.kernel.DtypeKind
+
+/-- [rime_algebra::validate::kernel::DtypeInfo]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 327:0-331:1
+    Visibility: public -/
+structure validate.kernel.DtypeInfo where
+  kind : validate.kernel.DtypeKind
+  bits : Std.U32
+  real : Std.U32
+
+/-- [rime_algebra::validate::kernel::Aval]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 335:0-338:1
+    Visibility: public -/
+structure validate.kernel.Aval where
+  dims : alloc.vec.Vec Std.Usize
+  dtype : Std.U32
+
+/-- [rime_algebra::validate::kernel::BinaryPrim]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 343:0-361:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.BinaryPrim where
+| Add : validate.kernel.BinaryPrim
+| Sub : validate.kernel.BinaryPrim
+| Mul : validate.kernel.BinaryPrim
+| Div : validate.kernel.BinaryPrim
+| Max : validate.kernel.BinaryPrim
+| Min : validate.kernel.BinaryPrim
+| Atan2 : validate.kernel.BinaryPrim
+| Rem : validate.kernel.BinaryPrim
+| Nextafter : validate.kernel.BinaryPrim
+| Pow : validate.kernel.BinaryPrim
+| And : validate.kernel.BinaryPrim
+| Or : validate.kernel.BinaryPrim
+| Xor : validate.kernel.BinaryPrim
+| Fadd : validate.kernel.BinaryPrim
+| Fsub : validate.kernel.BinaryPrim
+| Fmul : validate.kernel.BinaryPrim
+| Rescale : validate.kernel.BinaryPrim
+
+/-- [rime_algebra::validate::kernel::ComparePrim]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 365:0-372:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.ComparePrim where
+| Lt : validate.kernel.ComparePrim
+| Le : validate.kernel.ComparePrim
+| Eq : validate.kernel.ComparePrim
+| Ne : validate.kernel.ComparePrim
+| Ge : validate.kernel.ComparePrim
+| Gt : validate.kernel.ComparePrim
+
+/-- [rime_algebra::validate::kernel::UnaryPrim]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 376:0-403:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.UnaryPrim where
+| Sign : validate.kernel.UnaryPrim
+| IntegerPow : validate.kernel.UnaryPrim
+| Square : validate.kernel.UnaryPrim
+| ErfInv : validate.kernel.UnaryPrim
+| IsFinite : validate.kernel.UnaryPrim
+| OptimizationBarrier : validate.kernel.UnaryPrim
+| BitcastConvertType : validate.kernel.UnaryPrim
+| Neg : validate.kernel.UnaryPrim
+| Abs : validate.kernel.UnaryPrim
+| Exp : validate.kernel.UnaryPrim
+| Exp2 : validate.kernel.UnaryPrim
+| Log : validate.kernel.UnaryPrim
+| Log2 : validate.kernel.UnaryPrim
+| Log1p : validate.kernel.UnaryPrim
+| Expm1 : validate.kernel.UnaryPrim
+| Sqrt : validate.kernel.UnaryPrim
+| Rsqrt : validate.kernel.UnaryPrim
+| Tanh : validate.kernel.UnaryPrim
+| Logistic : validate.kernel.UnaryPrim
+| Sin : validate.kernel.UnaryPrim
+| Cos : validate.kernel.UnaryPrim
+| Erf : validate.kernel.UnaryPrim
+| Floor : validate.kernel.UnaryPrim
+| Ceil : validate.kernel.UnaryPrim
+| Round : validate.kernel.UnaryPrim
+| Not : validate.kernel.UnaryPrim
+
+/-- [rime_algebra::validate::kernel::ShapedPrim]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 407:0-412:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.ShapedPrim where
+| BroadcastInDim : validate.kernel.ShapedPrim
+| Reshape : validate.kernel.ShapedPrim
+| Transpose : validate.kernel.ShapedPrim
+| Squeeze : validate.kernel.ShapedPrim
+
+/-- [rime_algebra::validate::kernel::ReducePrim]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 416:0-420:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.ReducePrim where
+| Sum : validate.kernel.ReducePrim
+| Max : validate.kernel.ReducePrim
+| Min : validate.kernel.ReducePrim
+
+/-- [rime_algebra::validate::kernel::ParamPrim]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 425:0-433:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.ParamPrim where
+| Binary : validate.kernel.BinaryPrim → validate.kernel.ParamPrim
+| Compare : validate.kernel.ComparePrim → validate.kernel.ParamPrim
+| Unary : validate.kernel.UnaryPrim → validate.kernel.ParamPrim
+| Shaped : validate.kernel.ShapedPrim → validate.kernel.ParamPrim
+| Reduce : validate.kernel.ReducePrim → validate.kernel.ParamPrim
+| Convert : validate.kernel.ParamPrim
+| Dot : validate.kernel.ParamPrim
+
+/-- [rime_algebra::validate::kernel::DotContract]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 437:0-445:1
+    Visibility: public -/
+structure validate.kernel.DotContract where
+  lhs_batch : alloc.vec.Vec Std.Usize
+  rhs_batch : alloc.vec.Vec Std.Usize
+  lhs_contracted : alloc.vec.Vec Std.Usize
+  rhs_contracted : alloc.vec.Vec Std.Usize
+  lhs_dtype : Std.U32
+  rhs_dtype : Std.U32
+  made_dtype : Std.U32
+
+/-- [rime_algebra::validate::kernel::ParamContract]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 449:0-462:1
+    Visibility: public -/
+structure validate.kernel.ParamContract where
+  prim : validate.kernel.ParamPrim
+  axes : alloc.vec.Vec Std.Usize
+  dims : alloc.vec.Vec Std.Usize
+  new_dtype : Option Std.U32
+  exponent : Std.I64
+  dot : Option validate.kernel.DotContract
+
+/-- [rime_algebra::validate::kernel::TermContract]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 469:0-478:1
+    Visibility: public -/
+structure validate.kernel.TermContract where
+  dtypes : alloc.vec.Vec validate.kernel.DtypeInfo
+  bool_dtype : Std.U32
+  leaves : alloc.vec.Vec validate.kernel.Aval
+  literals : alloc.vec.Vec validate.kernel.Aval
+  states : alloc.vec.Vec validate.kernel.Aval
+  params : alloc.vec.Vec validate.kernel.ParamContract
+  roots : alloc.vec.Vec validate.kernel.Aval
+  trailing_roots : Bool
+
+/-- [rime_algebra::validate::kernel::CheckedOp]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 484:0-556:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.CheckedOp where
+| IntLit : Std.I64 → validate.kernel.CheckedOp
+| FloatLit : Std.U64 → validate.kernel.CheckedOp
+| StrLit : Std.U32 → validate.kernel.CheckedOp
+| VecEmpty : validate.kernel.CheckedOp
+| VecOf : validate.kernel.CheckedOp
+| TermLeaf : validate.kernel.CheckedOp
+| TermLiteral : validate.kernel.CheckedOp
+| TermBinary : validate.kernel.BinaryPrim → validate.kernel.CheckedOp
+| TermCompare : validate.kernel.ComparePrim → validate.kernel.CheckedOp
+| TermUnary : validate.kernel.UnaryPrim → validate.kernel.CheckedOp
+| TermSelect : validate.kernel.CheckedOp
+| TermClamp : validate.kernel.CheckedOp
+| TermConvert : validate.kernel.CheckedOp
+| TermShaped : validate.kernel.ShapedPrim → validate.kernel.CheckedOp
+| TermReduce : validate.kernel.ReducePrim → validate.kernel.CheckedOp
+| TermDot : validate.kernel.CheckedOp
+| TermState : validate.kernel.CheckedOp
+| TermHeld : validate.kernel.CheckedOp
+| TermStepped : validate.kernel.CheckedOp
+| TermMerged : validate.kernel.CheckedOp
+| TermFinished : validate.kernel.CheckedOp
+| TermBundle : validate.kernel.CheckedOp
+| TokenState : validate.kernel.CheckedOp
+| TokenSecond : validate.kernel.CheckedOp
+| TokenPair : validate.kernel.CheckedOp
+| TokenValue : validate.kernel.CheckedOp
+| TokenLiteral : validate.kernel.CheckedOp
+| TokenZero : validate.kernel.CheckedOp
+| TokenScalar : validate.kernel.CheckedOp
+| TokenColumn : validate.kernel.CheckedOp
+| TokenRow : validate.kernel.CheckedOp
+| TokenTimes : validate.kernel.CheckedOp
+| TokenPlus : validate.kernel.CheckedOp
+| TokenRead : validate.kernel.CheckedOp
+| TokenApplied : validate.kernel.CheckedOp
+| TokenExp : validate.kernel.CheckedOp
+| TokenExp2 : validate.kernel.CheckedOp
+| AffineDecayed : validate.kernel.CheckedOp
+| AffineDecayedAcross : validate.kernel.CheckedOp
+| AffineCorrected : validate.kernel.CheckedOp
+| AffineErasedBefore : validate.kernel.CheckedOp
+| AffineCorrectedBefore : validate.kernel.CheckedOp
+| AffineCoupled : validate.kernel.CheckedOp
+| AffineReadout : validate.kernel.CheckedOp
+| AffineApplied : validate.kernel.CheckedOp
+| ChunkToken : validate.kernel.CheckedOp
+| ChunkEntering : validate.kernel.CheckedOp
+| ChunkPrefix : validate.kernel.CheckedOp
+| ChunkDecay : validate.kernel.CheckedOp
+| ChunkAcrossPrefix : validate.kernel.CheckedOp
+| ChunkAcross : validate.kernel.CheckedOp
+| ChunkLoop : validate.kernel.CheckedOp
+| ChunkPlain : validate.kernel.CheckedOp
+| ChunkPair : validate.kernel.CheckedOp
+| ChunkOutputs : validate.kernel.CheckedOp
+| ChunkState : validate.kernel.CheckedOp
+| ChunkGram : validate.kernel.CheckedOp
+| ChunkRows : validate.kernel.CheckedOp
+| ChunkTimes : validate.kernel.CheckedOp
+| ChunkMatmul : validate.kernel.CheckedOp
+| ChunkPlus : validate.kernel.CheckedOp
+| ChunkMinus : validate.kernel.CheckedOp
+| ChunkSpread : validate.kernel.CheckedOp
+| ChunkWeighed : validate.kernel.CheckedOp
+| ChunkColumns : validate.kernel.CheckedOp
+| ChunkApplied : validate.kernel.CheckedOp
+| ChunkDecayed : validate.kernel.CheckedOp
+| ChunkWritten : validate.kernel.CheckedOp
+| ChunkSolve : validate.kernel.CheckedOp
+| ChunkDoubled : validate.kernel.CheckedOp
+| ChunkSubstituted : validate.kernel.CheckedOp
+
+/-- [rime_algebra::validate::kernel::CheckedDag]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 561:0-568:1
+    Visibility: public -/
+structure validate.kernel.CheckedDag where
+  ops : alloc.vec.Vec validate.kernel.CheckedOp
+  child_indptr : alloc.vec.Vec Std.Usize
+  child_indices : alloc.vec.Vec Std.Usize
+  str_bytes : alloc.vec.Vec Std.U8
+  str_indptr : alloc.vec.Vec Std.Usize
+  root : Std.Usize
+
+/-- [rime_algebra::validate::kernel::NodeType]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 572:0-584:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.NodeType where
+| Int : Std.I64 → validate.kernel.NodeType
+| Float : validate.kernel.NodeType
+| Str : validate.kernel.NodeType
+| Empty : validate.kernel.NodeType
+| Ints : alloc.vec.Vec Std.I64 → validate.kernel.NodeType
+| Terms : alloc.vec.Vec validate.kernel.Aval → validate.kernel.NodeType
+| Term : validate.kernel.Aval → validate.kernel.NodeType
+| Bundle : alloc.vec.Vec validate.kernel.Aval → validate.kernel.NodeType
+| Token : validate.kernel.NodeType
+| Affine : validate.kernel.NodeType
+| Chunk : validate.kernel.NodeType
+
+/-- [rime_algebra::validate::kernel::Fault]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 588:0-608:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.Fault where
+| Layout : validate.kernel.Fault
+| Root : validate.kernel.Fault
+| Arity : validate.kernel.Fault
+| «Sort» : validate.kernel.Fault
+| Str : validate.kernel.Fault
+| Index : validate.kernel.Fault
+| Param : validate.kernel.Fault
+| Dtype : validate.kernel.Fault
+| Shape : validate.kernel.Fault
+| Roots : validate.kernel.Fault
+
+/-- [rime_algebra::validate::kernel::Rejected]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 612:0-615:1
+    Visibility: public -/
+structure validate.kernel.Rejected where
+  node : Std.Usize
+  fault : validate.kernel.Fault
+
+/-- [rime_algebra::validate::kernel::Want]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1464:0-1471:1 -/
+@[discriminant isize]
+inductive validate.kernel.Want where
+| Int : validate.kernel.Want
+| Number : validate.kernel.Want
+| Str : validate.kernel.Want
+| Token : validate.kernel.Want
+| Chunk : validate.kernel.Want
+
+/-- [rime_algebra::validate::kernel::Language]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1542:0-1547:1
+    Visibility: public -/
+@[discriminant isize]
+inductive validate.kernel.Language where
+| Token : validate.kernel.Language
+| Chunk : validate.kernel.Language
+
 end rime_algebra

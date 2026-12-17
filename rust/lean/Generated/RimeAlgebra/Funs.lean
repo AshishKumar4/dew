@@ -351,7 +351,7 @@ def validate.kernel.unmarked_dims
     0#usize
 
 /-- [rime_algebra::validate::kernel::reduce_shape]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 121:0-126:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 123:0-128:1
     Visibility: public -/
 def validate.kernel.reduce_shape
   (xs : Slice Std.Usize) (axes : Slice Std.Usize) :
@@ -369,7 +369,7 @@ def validate.kernel.reduce_shape
     ok (some v1)
 
 /-- [rime_algebra::validate::kernel::transpose_shape]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 138:12-141:13
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 140:12-143:13
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.transpose_shape_loop.body
@@ -389,7 +389,7 @@ def validate.kernel.transpose_shape_loop.body
   else ok (done out)
 
 /-- [rime_algebra::validate::kernel::transpose_shape]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 138:12-141:13
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 140:12-143:13
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.transpose_shape_loop
@@ -403,7 +403,7 @@ def validate.kernel.transpose_shape_loop
     (out, i)
 
 /-- [rime_algebra::validate::kernel::transpose_shape]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 130:0-146:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 132:0-148:1
     Visibility: public -/
 def validate.kernel.transpose_shape
   (xs : Slice Std.Usize) (perm : Slice Std.Usize) :
@@ -427,7 +427,7 @@ def validate.kernel.transpose_shape
       ok (some out)
 
 /-- [rime_algebra::validate::kernel::all_unit]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 151:4-153:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 153:4-155:5 -/
 @[rust_loop_body]
 def validate.kernel.all_unit_loop.body
   (xs : Slice Std.Usize) (dims : Slice Std.Usize) (i : Std.Usize) :
@@ -445,7 +445,7 @@ def validate.kernel.all_unit_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::all_unit]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 151:4-153:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 153:4-155:5 -/
 @[rust_loop]
 def validate.kernel.all_unit_loop
   (xs : Slice Std.Usize) (dims : Slice Std.Usize) (i : Std.Usize) :
@@ -456,7 +456,7 @@ def validate.kernel.all_unit_loop
     i
 
 /-- [rime_algebra::validate::kernel::all_unit]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 149:0-155:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 151:0-157:1 -/
 def validate.kernel.all_unit
   (xs : Slice Std.Usize) (dims : Slice Std.Usize) : Result Bool := do
   let i ← validate.kernel.all_unit_loop xs dims 0#usize
@@ -464,7 +464,7 @@ def validate.kernel.all_unit
   ok (i = i1)
 
 /-- [rime_algebra::validate::kernel::squeeze_shape]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 158:0-169:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 160:0-171:1
     Visibility: public -/
 def validate.kernel.squeeze_shape
   (xs : Slice Std.Usize) (dims : Slice Std.Usize) :
@@ -486,7 +486,7 @@ def validate.kernel.squeeze_shape
     else ok none
 
 /-- [rime_algebra::validate::kernel::fits_target]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 175:4-177:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 177:4-179:5 -/
 @[rust_loop_body]
 def validate.kernel.fits_target_loop.body
   (xs : Slice Std.Usize) (target : Slice Std.Usize) (dims : Slice Std.Usize)
@@ -510,7 +510,7 @@ def validate.kernel.fits_target_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::fits_target]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 175:4-177:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 177:4-179:5 -/
 @[rust_loop]
 def validate.kernel.fits_target_loop
   (xs : Slice Std.Usize) (target : Slice Std.Usize) (dims : Slice Std.Usize)
@@ -522,7 +522,7 @@ def validate.kernel.fits_target_loop
     i
 
 /-- [rime_algebra::validate::kernel::fits_target]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 173:0-179:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 175:0-181:1 -/
 def validate.kernel.fits_target
   (xs : Slice Std.Usize) (target : Slice Std.Usize) (dims : Slice Std.Usize) :
   Result Bool
@@ -532,7 +532,7 @@ def validate.kernel.fits_target
   ok (i = i1)
 
 /-- [rime_algebra::validate::kernel::broadcast_in_dim_shape]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 183:0-201:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 185:0-203:1
     Visibility: public -/
 def validate.kernel.broadcast_in_dim_shape
   (xs : Slice Std.Usize) (target : Slice Std.Usize) (dims : Slice Std.Usize) :
@@ -557,7 +557,7 @@ def validate.kernel.broadcast_in_dim_shape
       else ok none
 
 /-- [rime_algebra::validate::kernel::has_zero]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 206:4-208:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 208:4-210:5 -/
 @[rust_loop_body]
 def validate.kernel.has_zero_loop.body
   (xs : Slice Std.Usize) (i : Std.Usize) :
@@ -574,7 +574,7 @@ def validate.kernel.has_zero_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::has_zero]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 206:4-208:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 208:4-210:5 -/
 @[rust_loop]
 def validate.kernel.has_zero_loop
   (xs : Slice Std.Usize) (i : Std.Usize) : Result Std.Usize := do
@@ -583,14 +583,14 @@ def validate.kernel.has_zero_loop
     i
 
 /-- [rime_algebra::validate::kernel::has_zero]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 204:0-210:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 206:0-212:1 -/
 def validate.kernel.has_zero (xs : Slice Std.Usize) : Result Bool := do
   let i ← validate.kernel.has_zero_loop xs 0#usize
   let i1 := Slice.len xs
   ok (i < i1)
 
 /-- [rime_algebra::validate::kernel::element_count]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 220:4-226:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 222:4-228:5 -/
 @[rust_loop_body]
 def validate.kernel.element_count_loop.body
   (xs : Slice Std.Usize) (prod : Option Std.U128) (i : Std.Usize) :
@@ -612,7 +612,7 @@ def validate.kernel.element_count_loop.body
   else ok (done prod)
 
 /-- [rime_algebra::validate::kernel::element_count]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 220:4-226:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 222:4-228:5 -/
 @[rust_loop]
 def validate.kernel.element_count_loop
   (xs : Slice Std.Usize) (prod : Option Std.U128) (i : Std.Usize) :
@@ -623,7 +623,7 @@ def validate.kernel.element_count_loop
     (prod, i)
 
 /-- [rime_algebra::validate::kernel::element_count]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 214:0-228:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 216:0-230:1 -/
 def validate.kernel.element_count
   (xs : Slice Std.Usize) : Result (Option Std.U128) := do
   let b ← validate.kernel.has_zero xs
@@ -632,7 +632,7 @@ def validate.kernel.element_count
   else validate.kernel.element_count_loop xs (some 1#u128) 0#usize
 
 /-- [rime_algebra::validate::kernel::reshape_shape]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 232:0-244:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 234:0-246:1
     Visibility: public -/
 def validate.kernel.reshape_shape
   (xs : Slice Std.Usize) (dims : Slice Std.Usize) (perm : Slice Std.Usize) :
@@ -663,7 +663,7 @@ def validate.kernel.reshape_shape
       else ok none
 
 /-- [rime_algebra::validate::kernel::dims_at]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 250:4-253:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 252:4-255:5 -/
 @[rust_loop_body]
 def validate.kernel.dims_at_loop.body
   (dims : Slice Std.Usize) (axes : Slice Std.Usize)
@@ -682,7 +682,7 @@ def validate.kernel.dims_at_loop.body
   else ok (done out)
 
 /-- [rime_algebra::validate::kernel::dims_at]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 250:4-253:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 252:4-255:5 -/
 @[rust_loop]
 def validate.kernel.dims_at_loop
   (dims : Slice Std.Usize) (axes : Slice Std.Usize)
@@ -694,7 +694,7 @@ def validate.kernel.dims_at_loop
     (out, i)
 
 /-- [rime_algebra::validate::kernel::dims_at]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 247:0-255:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 249:0-257:1 -/
 @[reducible]
 def validate.kernel.dims_at
   (dims : Slice Std.Usize) (axes : Slice Std.Usize) :
@@ -703,7 +703,7 @@ def validate.kernel.dims_at
   validate.kernel.dims_at_loop dims axes (alloc.vec.Vec.new Std.Usize) 0#usize
 
 /-- [rime_algebra::validate::kernel::dot_shape]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 287:16-290:17
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 289:16-292:17
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.dot_shape_loop0.body
@@ -724,7 +724,7 @@ def validate.kernel.dot_shape_loop0.body
   else ok (done out)
 
 /-- [rime_algebra::validate::kernel::dot_shape]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 287:16-290:17
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 289:16-292:17
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.dot_shape_loop0
@@ -737,7 +737,7 @@ def validate.kernel.dot_shape_loop0
     (out, i)
 
 /-- [rime_algebra::validate::kernel::dot_shape]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 292:16-295:17
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 294:16-297:17
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.dot_shape_loop1.body
@@ -758,7 +758,7 @@ def validate.kernel.dot_shape_loop1.body
   else ok (done out)
 
 /-- [rime_algebra::validate::kernel::dot_shape]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 292:16-295:17
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 294:16-297:17
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.dot_shape_loop1
@@ -771,7 +771,7 @@ def validate.kernel.dot_shape_loop1
     (out, j)
 
 /-- [rime_algebra::validate::kernel::dot_shape]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 260:0-303:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 262:0-305:1
     Visibility: public -/
 def validate.kernel.dot_shape
   (l : Slice Std.Usize) (r : Slice Std.Usize) (lb : Slice Std.Usize)
@@ -835,5 +835,4195 @@ def validate.kernel.dot_shape
               ok (some out1)
             else ok none
           else ok none
+
+/-- [rime_algebra::validate::kernel::spans_ok]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 623:4-625:5 -/
+@[rust_loop_body]
+def validate.kernel.spans_ok_loop.body
+  (indptr : Slice Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len indptr
+  if k < i
+  then
+    let i1 ← k - 1#usize
+    let i2 ← Slice.index_usize indptr i1
+    let i3 ← Slice.index_usize indptr k
+    if i2 <= i3
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::kernel::spans_ok]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 623:4-625:5 -/
+@[rust_loop]
+def validate.kernel.spans_ok_loop
+  (indptr : Slice Std.Usize) (k : Std.Usize) : Result Std.Usize := do
+  loop
+    (fun k1 => validate.kernel.spans_ok_loop.body indptr k1)
+    k
+
+/-- [rime_algebra::validate::kernel::spans_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 618:0-627:1 -/
+def validate.kernel.spans_ok
+  (indptr : Slice Std.Usize) (len : Std.Usize) : Result Bool := do
+  let b ← core.slice.Slice.is_empty indptr
+  if b
+  then ok false
+  else
+    let i ← Slice.index_usize indptr 0#usize
+    if i != 0#usize
+    then ok false
+    else
+      let i1 := Slice.len indptr
+      let i2 ← i1 - 1#usize
+      let i3 ← Slice.index_usize indptr i2
+      if i3 != len
+      then ok false
+      else
+        let k ← validate.kernel.spans_ok_loop indptr 1#usize
+        let i4 := Slice.len indptr
+        ok (k = i4)
+
+/-- [rime_algebra::validate::kernel::children_before]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 632:4-634:5 -/
+@[rust_loop_body]
+def validate.kernel.children_before_loop.body
+  (indices : Slice Std.Usize) («end» : Std.Usize) (node : Std.Usize)
+  (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if k < «end»
+  then
+    let i ← Slice.index_usize indices k
+    if i < node
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::kernel::children_before]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 632:4-634:5 -/
+@[rust_loop]
+def validate.kernel.children_before_loop
+  (indices : Slice Std.Usize) («end» : Std.Usize) (node : Std.Usize)
+  (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.kernel.children_before_loop.body indices «end» node
+      k1)
+    k
+
+/-- [rime_algebra::validate::kernel::children_before]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 630:0-636:1 -/
+def validate.kernel.children_before
+  (indices : Slice Std.Usize) (start : Std.Usize) («end» : Std.Usize)
+  (node : Std.Usize) :
+  Result Bool
+  := do
+  let k ← validate.kernel.children_before_loop indices «end» node start
+  ok (k >= «end»)
+
+/-- [rime_algebra::validate::kernel::check_layout]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 661:4-670:5
+    Visibility: public -/
+@[rust_loop_body]
+def validate.kernel.check_layout_loop.body
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if i < n
+  then
+    let s := alloc.vec.Vec.deref v1
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+    let i2 ← i + 1#usize
+    let i3 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v
+        i2
+    let b ← validate.kernel.children_before s i1 i3 i
+    if b
+    then ok (cont i2)
+    else ok (done i)
+  else ok (done i)
+
+/-- [rime_algebra::validate::kernel::check_layout]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 661:4-670:5
+    Visibility: public -/
+@[rust_loop]
+def validate.kernel.check_layout_loop
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.Usize)
+  (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun i1 => validate.kernel.check_layout_loop.body v v1 n i1)
+    i
+
+/-- [rime_algebra::validate::kernel::check_layout]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 640:0-678:1
+    Visibility: public -/
+def validate.kernel.check_layout
+  (dag : validate.kernel.CheckedDag) :
+  Result (core.result.Result Unit validate.kernel.Rejected)
+  := do
+  let n := alloc.vec.Vec.len dag.ops
+  if dag.root >= n
+  then
+    ok (core.result.Result.Err
+      { node := dag.root, fault := validate.kernel.Fault.Root })
+  else
+    let s := alloc.vec.Vec.deref dag.child_indptr
+    let i := alloc.vec.Vec.len dag.child_indices
+    let b ← validate.kernel.spans_ok s i
+    if b
+    then
+      let i1 := alloc.vec.Vec.len dag.child_indptr
+      let i2 ← i1 - 1#usize
+      if i2 != n
+      then
+        ok (core.result.Result.Err
+          { node := 0#usize, fault := validate.kernel.Fault.Layout })
+      else
+        let s1 := alloc.vec.Vec.deref dag.str_indptr
+        let i3 := alloc.vec.Vec.len dag.str_bytes
+        let b1 ← validate.kernel.spans_ok s1 i3
+        if b1
+        then
+          let i4 ←
+            validate.kernel.check_layout_loop dag.child_indptr
+              dag.child_indices n 0#usize
+          if i4 < n
+          then
+            ok (core.result.Result.Err
+              { node := i4, fault := validate.kernel.Fault.Layout })
+          else ok (core.result.Result.Ok ())
+        else
+          ok (core.result.Result.Err
+            { node := 0#usize, fault := validate.kernel.Fault.Layout })
+    else
+      ok (core.result.Result.Err
+        { node := 0#usize, fault := validate.kernel.Fault.Layout })
+
+/-- [rime_algebra::validate::kernel::arity]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 680:0-686:1 -/
+def validate.kernel.arity
+  (ch : Slice Std.Usize) (count : Std.Usize) :
+  Result (core.result.Result Unit validate.kernel.Fault)
+  := do
+  let i := Slice.len ch
+  if i = count
+  then ok (core.result.Result.Ok ())
+  else ok (core.result.Result.Err validate.kernel.Fault.Arity)
+
+/-- [rime_algebra::validate::kernel::int_at]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 688:0-693:1 -/
+def validate.kernel.int_at
+  (types : Slice validate.kernel.NodeType) (c : Std.Usize) :
+  Result (core.result.Result Std.I64 validate.kernel.Fault)
+  := do
+  let nt ← Slice.index_usize types c
+  match nt with
+  | validate.kernel.NodeType.Int v => ok (core.result.Result.Ok v)
+  | validate.kernel.NodeType.Float =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Str =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Empty =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Ints _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Terms _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Term _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Bundle _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Token =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Affine =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Chunk =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+
+/-- [rime_algebra::validate::kernel::term_at]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 695:0-700:1 -/
+def validate.kernel.term_at
+  (types : Slice validate.kernel.NodeType) (c : Std.Usize) :
+  Result (core.result.Result validate.kernel.Aval validate.kernel.Fault)
+  := do
+  let nt ← Slice.index_usize types c
+  match nt with
+  | validate.kernel.NodeType.Int _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Float =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Str =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Empty =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Ints _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Terms _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Term a => ok (core.result.Result.Ok a)
+  | validate.kernel.NodeType.Bundle _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Token =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Affine =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.NodeType.Chunk =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+
+/-- [rime_algebra::validate::kernel::index_of]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 703:0-709:1 -/
+def validate.kernel.index_of
+  (v : Std.I64) (len : Std.Usize) : Result (Option Std.Usize) := do
+  if v >= 0#i64
+  then
+    let i ← lift (IScalar.hcast .U64 v)
+    let i1 ← lift (UScalar.cast .U64 len)
+    if i < i1
+    then
+      let i2 ← lift (IScalar.hcast .U64 v)
+      let i3 ← lift (UScalar.cast .Usize i2)
+      ok (some i3)
+    else ok none
+  else ok none
+
+/-- [rime_algebra::validate::kernel::side_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 712:0-718:1 -/
+def validate.kernel.side_ok
+  (side : Std.I64) :
+  Result (core.result.Result Unit validate.kernel.Fault)
+  := do
+  if side = 0#i64
+  then ok (core.result.Result.Ok ())
+  else
+    if side = 1#i64
+    then ok (core.result.Result.Ok ())
+    else ok (core.result.Result.Err validate.kernel.Fault.Index)
+
+/-- [rime_algebra::validate::kernel::info_of]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 720:0-726:1 -/
+def validate.kernel.info_of
+  (c : validate.kernel.TermContract) (dtype : Std.U32) :
+  Result (core.result.Result validate.kernel.DtypeInfo validate.kernel.Fault)
+  := do
+  let i ← lift (UScalar.cast .Usize dtype)
+  let i1 := alloc.vec.Vec.len c.dtypes
+  if i < i1
+  then
+    let i2 ← lift (UScalar.cast .Usize dtype)
+    let di ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.DtypeInfo) c.dtypes i2
+    ok (core.result.Result.Ok di)
+  else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+
+/-- [rime_algebra::validate::kernel::kind_of]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 728:0-733:1 -/
+def validate.kernel.kind_of
+  (c : validate.kernel.TermContract) (dtype : Std.U32) :
+  Result (core.result.Result validate.kernel.DtypeKind validate.kernel.Fault)
+  := do
+  let r ← validate.kernel.info_of c dtype
+  match r with
+  | core.result.Result.Ok info => ok (core.result.Result.Ok info.kind)
+  | core.result.Result.Err f => ok (core.result.Result.Err f)
+
+/-- [rime_algebra::validate::kernel::bool_dtype]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 736:0-741:1 -/
+def validate.kernel.bool_dtype
+  (c : validate.kernel.TermContract) :
+  Result (core.result.Result Std.U32 validate.kernel.Fault)
+  := do
+  let r ← validate.kernel.kind_of c c.bool_dtype
+  match r with
+  | core.result.Result.Ok dk =>
+    match dk with
+    | validate.kernel.DtypeKind.Bool => ok (core.result.Result.Ok c.bool_dtype)
+    | validate.kernel.DtypeKind.Int =>
+      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+    | validate.kernel.DtypeKind.Uint =>
+      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+    | validate.kernel.DtypeKind.Float =>
+      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+    | validate.kernel.DtypeKind.Complex =>
+      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+    | validate.kernel.DtypeKind.Opaque =>
+      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+  | core.result.Result.Err _ =>
+    ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+
+/-- [rime_algebra::validate::kernel::is_int]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 744:0-746:1 -/
+def validate.kernel.is_int (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok false
+  | validate.kernel.DtypeKind.Int => ok true
+  | validate.kernel.DtypeKind.Uint => ok true
+  | validate.kernel.DtypeKind.Float => ok false
+  | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::is_inexact]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 749:0-751:1 -/
+def validate.kernel.is_inexact
+  (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok false
+  | validate.kernel.DtypeKind.Int => ok false
+  | validate.kernel.DtypeKind.Uint => ok false
+  | validate.kernel.DtypeKind.Float => ok true
+  | validate.kernel.DtypeKind.Complex => ok true
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::is_num]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 754:0-759:1 -/
+def validate.kernel.is_num (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok false
+  | validate.kernel.DtypeKind.Int => ok true
+  | validate.kernel.DtypeKind.Uint => ok true
+  | validate.kernel.DtypeKind.Float => ok true
+  | validate.kernel.DtypeKind.Complex => ok true
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::is_any]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 762:0-764:1 -/
+def validate.kernel.is_any (k : validate.kernel.DtypeKind) : Result Bool := do
+  let b ←
+    match k with
+    | validate.kernel.DtypeKind.Bool => ok false
+    | validate.kernel.DtypeKind.Int => ok false
+    | validate.kernel.DtypeKind.Uint => ok false
+    | validate.kernel.DtypeKind.Float => ok false
+    | validate.kernel.DtypeKind.Complex => ok false
+    | validate.kernel.DtypeKind.Opaque => ok true
+  ok (¬ b)
+
+/-- [rime_algebra::validate::kernel::is_ordered]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 767:0-772:1 -/
+def validate.kernel.is_ordered
+  (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok true
+  | validate.kernel.DtypeKind.Int => ok true
+  | validate.kernel.DtypeKind.Uint => ok true
+  | validate.kernel.DtypeKind.Float => ok true
+  | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::is_bool_or_int]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 775:0-777:1 -/
+def validate.kernel.is_bool_or_int
+  (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok true
+  | validate.kernel.DtypeKind.Int => ok true
+  | validate.kernel.DtypeKind.Uint => ok true
+  | validate.kernel.DtypeKind.Float => ok false
+  | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::is_float]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 779:0-781:1 -/
+def validate.kernel.is_float
+  (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok false
+  | validate.kernel.DtypeKind.Int => ok false
+  | validate.kernel.DtypeKind.Uint => ok false
+  | validate.kernel.DtypeKind.Float => ok true
+  | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::binary_code]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 783:0-803:1 -/
+def validate.kernel.binary_code
+  (p : validate.kernel.BinaryPrim) : Result Std.U8 := do
+  match p with
+  | validate.kernel.BinaryPrim.Add => ok 0#u8
+  | validate.kernel.BinaryPrim.Sub => ok 1#u8
+  | validate.kernel.BinaryPrim.Mul => ok 2#u8
+  | validate.kernel.BinaryPrim.Div => ok 3#u8
+  | validate.kernel.BinaryPrim.Max => ok 4#u8
+  | validate.kernel.BinaryPrim.Min => ok 5#u8
+  | validate.kernel.BinaryPrim.Atan2 => ok 6#u8
+  | validate.kernel.BinaryPrim.Rem => ok 7#u8
+  | validate.kernel.BinaryPrim.Nextafter => ok 8#u8
+  | validate.kernel.BinaryPrim.Pow => ok 9#u8
+  | validate.kernel.BinaryPrim.And => ok 10#u8
+  | validate.kernel.BinaryPrim.Or => ok 11#u8
+  | validate.kernel.BinaryPrim.Xor => ok 12#u8
+  | validate.kernel.BinaryPrim.Fadd => ok 13#u8
+  | validate.kernel.BinaryPrim.Fsub => ok 14#u8
+  | validate.kernel.BinaryPrim.Fmul => ok 15#u8
+  | validate.kernel.BinaryPrim.Rescale => ok 16#u8
+
+/-- [rime_algebra::validate::kernel::compare_code]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 805:0-814:1 -/
+def validate.kernel.compare_code
+  (p : validate.kernel.ComparePrim) : Result Std.U8 := do
+  match p with
+  | validate.kernel.ComparePrim.Lt => ok 0#u8
+  | validate.kernel.ComparePrim.Le => ok 1#u8
+  | validate.kernel.ComparePrim.Eq => ok 2#u8
+  | validate.kernel.ComparePrim.Ne => ok 3#u8
+  | validate.kernel.ComparePrim.Ge => ok 4#u8
+  | validate.kernel.ComparePrim.Gt => ok 5#u8
+
+/-- [rime_algebra::validate::kernel::unary_code]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 816:0-845:1 -/
+def validate.kernel.unary_code
+  (p : validate.kernel.UnaryPrim) : Result Std.U8 := do
+  match p with
+  | validate.kernel.UnaryPrim.Sign => ok 0#u8
+  | validate.kernel.UnaryPrim.IntegerPow => ok 1#u8
+  | validate.kernel.UnaryPrim.Square => ok 2#u8
+  | validate.kernel.UnaryPrim.ErfInv => ok 3#u8
+  | validate.kernel.UnaryPrim.IsFinite => ok 4#u8
+  | validate.kernel.UnaryPrim.OptimizationBarrier => ok 5#u8
+  | validate.kernel.UnaryPrim.BitcastConvertType => ok 6#u8
+  | validate.kernel.UnaryPrim.Neg => ok 7#u8
+  | validate.kernel.UnaryPrim.Abs => ok 8#u8
+  | validate.kernel.UnaryPrim.Exp => ok 9#u8
+  | validate.kernel.UnaryPrim.Exp2 => ok 10#u8
+  | validate.kernel.UnaryPrim.Log => ok 11#u8
+  | validate.kernel.UnaryPrim.Log2 => ok 12#u8
+  | validate.kernel.UnaryPrim.Log1p => ok 13#u8
+  | validate.kernel.UnaryPrim.Expm1 => ok 14#u8
+  | validate.kernel.UnaryPrim.Sqrt => ok 15#u8
+  | validate.kernel.UnaryPrim.Rsqrt => ok 16#u8
+  | validate.kernel.UnaryPrim.Tanh => ok 17#u8
+  | validate.kernel.UnaryPrim.Logistic => ok 18#u8
+  | validate.kernel.UnaryPrim.Sin => ok 19#u8
+  | validate.kernel.UnaryPrim.Cos => ok 20#u8
+  | validate.kernel.UnaryPrim.Erf => ok 21#u8
+  | validate.kernel.UnaryPrim.Floor => ok 22#u8
+  | validate.kernel.UnaryPrim.Ceil => ok 23#u8
+  | validate.kernel.UnaryPrim.Round => ok 24#u8
+  | validate.kernel.UnaryPrim.Not => ok 25#u8
+
+/-- [rime_algebra::validate::kernel::shaped_code]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 847:0-854:1 -/
+def validate.kernel.shaped_code
+  (p : validate.kernel.ShapedPrim) : Result Std.U8 := do
+  match p with
+  | validate.kernel.ShapedPrim.BroadcastInDim => ok 0#u8
+  | validate.kernel.ShapedPrim.Reshape => ok 1#u8
+  | validate.kernel.ShapedPrim.Transpose => ok 2#u8
+  | validate.kernel.ShapedPrim.Squeeze => ok 3#u8
+
+/-- [rime_algebra::validate::kernel::reduce_code]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 856:0-862:1 -/
+def validate.kernel.reduce_code
+  (p : validate.kernel.ReducePrim) : Result Std.U8 := do
+  match p with
+  | validate.kernel.ReducePrim.Sum => ok 0#u8
+  | validate.kernel.ReducePrim.Max => ok 1#u8
+  | validate.kernel.ReducePrim.Min => ok 2#u8
+
+/-- [rime_algebra::validate::kernel::binary_binds]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 866:0-879:1 -/
+def validate.kernel.binary_binds
+  (prim : validate.kernel.BinaryPrim) (bound : validate.kernel.ParamPrim) :
+  Result Bool
+  := do
+  match prim with
+  | validate.kernel.BinaryPrim.Add =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Sub =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Mul =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Div =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Max =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Min =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Atan2 =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Rem =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Nextafter =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Pow =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.And =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Or =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Xor =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code prim
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Fadd =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code validate.kernel.BinaryPrim.Add
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Fsub =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code validate.kernel.BinaryPrim.Sub
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Fmul =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary q =>
+      let i ← validate.kernel.binary_code q
+      let i1 ← validate.kernel.binary_code validate.kernel.BinaryPrim.Mul
+      ok (i = i1)
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary _ => ok false
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.BinaryPrim.Rescale =>
+    match bound with
+    | validate.kernel.ParamPrim.Binary _ => ok false
+    | validate.kernel.ParamPrim.Compare _ => ok false
+    | validate.kernel.ParamPrim.Unary u =>
+      let i ← validate.kernel.unary_code u
+      let i1 ← validate.kernel.unary_code validate.kernel.UnaryPrim.Exp
+      if i = i1
+      then ok true
+      else
+        let i2 ← validate.kernel.unary_code validate.kernel.UnaryPrim.Exp2
+        ok (i = i2)
+    | validate.kernel.ParamPrim.Shaped _ => ok false
+    | validate.kernel.ParamPrim.Reduce _ => ok false
+    | validate.kernel.ParamPrim.Convert => ok false
+    | validate.kernel.ParamPrim.Dot => ok false
+
+/-- [rime_algebra::validate::kernel::binary_accepts]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 882:0-897:1 -/
+def validate.kernel.binary_accepts
+  (prim : validate.kernel.BinaryPrim) (k : validate.kernel.DtypeKind) :
+  Result Bool
+  := do
+  match prim with
+  | validate.kernel.BinaryPrim.Add => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Sub => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Mul => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Div => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Max => validate.kernel.is_any k
+  | validate.kernel.BinaryPrim.Min => validate.kernel.is_any k
+  | validate.kernel.BinaryPrim.Atan2 => validate.kernel.is_inexact k
+  | validate.kernel.BinaryPrim.Rem =>
+    match k with
+    | validate.kernel.DtypeKind.Bool => ok false
+    | validate.kernel.DtypeKind.Int => ok true
+    | validate.kernel.DtypeKind.Uint => ok true
+    | validate.kernel.DtypeKind.Float => ok true
+    | validate.kernel.DtypeKind.Complex => ok false
+    | validate.kernel.DtypeKind.Opaque => ok false
+  | validate.kernel.BinaryPrim.Nextafter => validate.kernel.is_float k
+  | validate.kernel.BinaryPrim.Pow => validate.kernel.is_inexact k
+  | validate.kernel.BinaryPrim.And => validate.kernel.is_bool_or_int k
+  | validate.kernel.BinaryPrim.Or => validate.kernel.is_bool_or_int k
+  | validate.kernel.BinaryPrim.Xor => validate.kernel.is_bool_or_int k
+  | validate.kernel.BinaryPrim.Fadd => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Fsub => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Fmul => validate.kernel.is_num k
+  | validate.kernel.BinaryPrim.Rescale => validate.kernel.is_inexact k
+
+/-- [rime_algebra::validate::kernel::binary_kinds_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 901:0-906:1 -/
+def validate.kernel.binary_kinds_ok
+  (prim : validate.kernel.BinaryPrim) (lk : validate.kernel.DtypeKind)
+  (rk : validate.kernel.DtypeKind) (same : Bool) :
+  Result Bool
+  := do
+  match prim with
+  | validate.kernel.BinaryPrim.Add =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Add lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Add rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Sub =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Sub lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Sub rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Mul =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Mul lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Mul rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Div =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Div lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Div rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Max =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Max lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Max rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Min =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Min lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Min rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Atan2 =>
+    let b ←
+      validate.kernel.binary_accepts validate.kernel.BinaryPrim.Atan2 lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Atan2 rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Rem =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Rem lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Rem rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Nextafter =>
+    let b ←
+      validate.kernel.binary_accepts validate.kernel.BinaryPrim.Nextafter lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Nextafter rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Pow =>
+    let b ← validate.kernel.is_inexact lk
+    if b
+    then
+      let b1 ← validate.kernel.is_num rk
+      if b1
+      then let b2 ← validate.kernel.is_int rk
+           if b2
+           then ok true
+           else ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.And =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.And lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.And rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Or =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Or lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Or rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Xor =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Xor lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Xor rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Fadd =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Fadd lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Fadd rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Fsub =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Fsub lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Fsub rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Fmul =>
+    let b ← validate.kernel.binary_accepts validate.kernel.BinaryPrim.Fmul lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Fmul rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+  | validate.kernel.BinaryPrim.Rescale =>
+    let b ←
+      validate.kernel.binary_accepts validate.kernel.BinaryPrim.Rescale lk
+    if b
+    then
+      let b1 ←
+        validate.kernel.binary_accepts validate.kernel.BinaryPrim.Rescale rk
+      if b1
+      then ok same
+      else ok false
+    else ok false
+
+/-- [rime_algebra::validate::kernel::binary_dtype]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 909:0-917:1 -/
+def validate.kernel.binary_dtype
+  (c : validate.kernel.TermContract) (prim : validate.kernel.BinaryPrim)
+  (l : Std.U32) (r : Std.U32) :
+  Result (core.result.Result Std.U32 validate.kernel.Fault)
+  := do
+  let r1 ← validate.kernel.kind_of c l
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r2 ← validate.kernel.kind_of c r
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r2
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let b ← validate.kernel.binary_kinds_ok prim val val1 (l = r)
+      if b
+      then ok (core.result.Result.Ok l)
+      else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.U32 (core.convert.FromSame validate.kernel.Fault) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Std.U32 (core.convert.FromSame validate.kernel.Fault) residual
+
+/-- [rime_algebra::validate::kernel::compare_accepts]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 920:0-925:1 -/
+def validate.kernel.compare_accepts
+  (prim : validate.kernel.ComparePrim) (k : validate.kernel.DtypeKind) :
+  Result Bool
+  := do
+  match prim with
+  | validate.kernel.ComparePrim.Lt => validate.kernel.is_ordered k
+  | validate.kernel.ComparePrim.Le => validate.kernel.is_ordered k
+  | validate.kernel.ComparePrim.Eq => ok true
+  | validate.kernel.ComparePrim.Ne => ok true
+  | validate.kernel.ComparePrim.Ge => validate.kernel.is_ordered k
+  | validate.kernel.ComparePrim.Gt => validate.kernel.is_ordered k
+
+/-- [rime_algebra::validate::kernel::compare_binds]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 928:0-933:1 -/
+def validate.kernel.compare_binds
+  (prim : validate.kernel.ComparePrim) (bound : validate.kernel.ParamPrim) :
+  Result Bool
+  := do
+  match bound with
+  | validate.kernel.ParamPrim.Binary _ => ok false
+  | validate.kernel.ParamPrim.Compare q =>
+    let i ← validate.kernel.compare_code q
+    let i1 ← validate.kernel.compare_code prim
+    ok (i = i1)
+  | validate.kernel.ParamPrim.Unary _ => ok false
+  | validate.kernel.ParamPrim.Shaped _ => ok false
+  | validate.kernel.ParamPrim.Reduce _ => ok false
+  | validate.kernel.ParamPrim.Convert => ok false
+  | validate.kernel.ParamPrim.Dot => ok false
+
+/-- [rime_algebra::validate::kernel::unary_binds]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 935:0-940:1 -/
+def validate.kernel.unary_binds
+  (prim : validate.kernel.UnaryPrim) (bound : validate.kernel.ParamPrim) :
+  Result Bool
+  := do
+  match bound with
+  | validate.kernel.ParamPrim.Binary _ => ok false
+  | validate.kernel.ParamPrim.Compare _ => ok false
+  | validate.kernel.ParamPrim.Unary q =>
+    let i ← validate.kernel.unary_code q
+    let i1 ← validate.kernel.unary_code prim
+    ok (i = i1)
+  | validate.kernel.ParamPrim.Shaped _ => ok false
+  | validate.kernel.ParamPrim.Reduce _ => ok false
+  | validate.kernel.ParamPrim.Convert => ok false
+  | validate.kernel.ParamPrim.Dot => ok false
+
+/-- [rime_algebra::validate::kernel::shaped_binds]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 942:0-947:1 -/
+def validate.kernel.shaped_binds
+  (prim : validate.kernel.ShapedPrim) (bound : validate.kernel.ParamPrim) :
+  Result Bool
+  := do
+  match bound with
+  | validate.kernel.ParamPrim.Binary _ => ok false
+  | validate.kernel.ParamPrim.Compare _ => ok false
+  | validate.kernel.ParamPrim.Unary _ => ok false
+  | validate.kernel.ParamPrim.Shaped q =>
+    let i ← validate.kernel.shaped_code q
+    let i1 ← validate.kernel.shaped_code prim
+    ok (i = i1)
+  | validate.kernel.ParamPrim.Reduce _ => ok false
+  | validate.kernel.ParamPrim.Convert => ok false
+  | validate.kernel.ParamPrim.Dot => ok false
+
+/-- [rime_algebra::validate::kernel::reduce_binds]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 949:0-954:1 -/
+def validate.kernel.reduce_binds
+  (prim : validate.kernel.ReducePrim) (bound : validate.kernel.ParamPrim) :
+  Result Bool
+  := do
+  match bound with
+  | validate.kernel.ParamPrim.Binary _ => ok false
+  | validate.kernel.ParamPrim.Compare _ => ok false
+  | validate.kernel.ParamPrim.Unary _ => ok false
+  | validate.kernel.ParamPrim.Shaped _ => ok false
+  | validate.kernel.ParamPrim.Reduce q =>
+    let i ← validate.kernel.reduce_code q
+    let i1 ← validate.kernel.reduce_code prim
+    ok (i = i1)
+  | validate.kernel.ParamPrim.Convert => ok false
+  | validate.kernel.ParamPrim.Dot => ok false
+
+/-- [rime_algebra::validate::kernel::convert_target]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 957:0-962:1 -/
+def validate.kernel.convert_target
+  (p : validate.kernel.ParamContract) : Result (Option Std.U32) := do
+  match p.prim with
+  | validate.kernel.ParamPrim.Binary _ => ok none
+  | validate.kernel.ParamPrim.Compare _ => ok none
+  | validate.kernel.ParamPrim.Unary _ => ok none
+  | validate.kernel.ParamPrim.Shaped _ => ok none
+  | validate.kernel.ParamPrim.Reduce _ => ok none
+  | validate.kernel.ParamPrim.Convert =>
+    match p.new_dtype with
+    | none => ok none
+    | some _ => ok p.new_dtype
+  | validate.kernel.ParamPrim.Dot => ok none
+
+/-- [rime_algebra::validate::kernel::dot_of]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 965:0-970:1 -/
+def validate.kernel.dot_of
+  (p : validate.kernel.ParamContract) :
+  Result (Option validate.kernel.DotContract)
+  := do
+  match p.prim with
+  | validate.kernel.ParamPrim.Binary _ => ok none
+  | validate.kernel.ParamPrim.Compare _ => ok none
+  | validate.kernel.ParamPrim.Unary _ => ok none
+  | validate.kernel.ParamPrim.Shaped _ => ok none
+  | validate.kernel.ParamPrim.Reduce _ => ok none
+  | validate.kernel.ParamPrim.Convert => ok none
+  | validate.kernel.ParamPrim.Dot =>
+    match p.dot with
+    | none => ok none
+    | some _ => ok p.dot
+
+/-- [rime_algebra::validate::kernel::reduce_accepts]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 974:0-979:1 -/
+def validate.kernel.reduce_accepts
+  (prim : validate.kernel.ReducePrim) (k : validate.kernel.DtypeKind) :
+  Result Bool
+  := do
+  match prim with
+  | validate.kernel.ReducePrim.Sum => validate.kernel.is_num k
+  | validate.kernel.ReducePrim.Max => validate.kernel.is_any k
+  | validate.kernel.ReducePrim.Min => validate.kernel.is_any k
+
+/-- [rime_algebra::validate::kernel::is_fixed]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 982:0-984:1 -/
+def validate.kernel.is_fixed
+  (k : validate.kernel.DtypeKind) : Result Bool := do
+  match k with
+  | validate.kernel.DtypeKind.Bool => ok true
+  | validate.kernel.DtypeKind.Int => ok false
+  | validate.kernel.DtypeKind.Uint => ok false
+  | validate.kernel.DtypeKind.Float => ok false
+  | validate.kernel.DtypeKind.Complex => ok true
+  | validate.kernel.DtypeKind.Opaque => ok false
+
+/-- [rime_algebra::validate::kernel::bitcast_kinds_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 988:0-990:1 -/
+def validate.kernel.bitcast_kinds_ok
+  (old : validate.kernel.DtypeKind) (new : validate.kernel.DtypeKind)
+  (same : Bool) :
+  Result Bool
+  := do
+  let b ← validate.kernel.is_any old
+  if b
+  then
+    let b1 ← validate.kernel.is_any new
+    if b1
+    then
+      if same
+      then ok true
+      else
+        let b2 ← validate.kernel.is_fixed old
+        let b3 ← if b2
+                   then ok true
+                   else validate.kernel.is_fixed new
+        ok (¬ b3)
+    else ok false
+  else ok false
+
+/-- [rime_algebra::validate::kernel::unary_accepts]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 994:0-1020:1 -/
+def validate.kernel.unary_accepts
+  (prim : validate.kernel.UnaryPrim) (k : validate.kernel.DtypeKind)
+  (exponent : Std.I64) :
+  Result Bool
+  := do
+  match prim with
+  | validate.kernel.UnaryPrim.Sign => validate.kernel.is_num k
+  | validate.kernel.UnaryPrim.IntegerPow =>
+    let b ← validate.kernel.is_num k
+    if b
+    then
+      let b1 ←
+        if exponent < 0#i64
+        then validate.kernel.is_int k
+        else ok false
+      ok (¬ b1)
+    else ok false
+  | validate.kernel.UnaryPrim.Square => validate.kernel.is_num k
+  | validate.kernel.UnaryPrim.ErfInv => validate.kernel.is_float k
+  | validate.kernel.UnaryPrim.IsFinite => validate.kernel.is_float k
+  | validate.kernel.UnaryPrim.OptimizationBarrier => ok true
+  | validate.kernel.UnaryPrim.BitcastConvertType => ok true
+  | validate.kernel.UnaryPrim.Neg => validate.kernel.is_num k
+  | validate.kernel.UnaryPrim.Abs =>
+    match k with
+    | validate.kernel.DtypeKind.Bool => ok false
+    | validate.kernel.DtypeKind.Int => ok true
+    | validate.kernel.DtypeKind.Uint => ok false
+    | validate.kernel.DtypeKind.Float => ok true
+    | validate.kernel.DtypeKind.Complex => ok true
+    | validate.kernel.DtypeKind.Opaque => ok false
+  | validate.kernel.UnaryPrim.Exp => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Exp2 => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Log => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Log2 => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Log1p => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Expm1 => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Sqrt => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Rsqrt => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Tanh => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Logistic => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Sin => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Cos => validate.kernel.is_inexact k
+  | validate.kernel.UnaryPrim.Erf => validate.kernel.is_float k
+  | validate.kernel.UnaryPrim.Floor => validate.kernel.is_float k
+  | validate.kernel.UnaryPrim.Ceil => validate.kernel.is_float k
+  | validate.kernel.UnaryPrim.Round => validate.kernel.is_float k
+  | validate.kernel.UnaryPrim.Not => validate.kernel.is_bool_or_int k
+
+/-- [rime_algebra::validate::kernel::param_at]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1022:0-1031:1 -/
+def validate.kernel.param_at
+  (c : validate.kernel.TermContract) (types : Slice validate.kernel.NodeType)
+  (ch : Std.Usize) :
+  Result (core.result.Result validate.kernel.ParamContract
+    validate.kernel.Fault)
+  := do
+  let r ← validate.kernel.int_at types ch
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let i := alloc.vec.Vec.len c.params
+    let o ← validate.kernel.index_of val i
+    match o with
+    | none => ok (core.result.Result.Err validate.kernel.Fault.Param)
+    | some k =>
+      let pc ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.ParamContract) c.params k
+      ok (core.result.Result.Ok pc)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      validate.kernel.ParamContract (core.convert.FromSame
+      validate.kernel.Fault) residual
+
+/-- [rime_algebra::validate::kernel::copy_aval]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1033:0-1038:1 -/
+def validate.kernel.copy_aval
+  (a : validate.kernel.Aval) : Result validate.kernel.Aval := do
+  let s := alloc.vec.Vec.deref a.dims
+  let v ← validate.kernel.copy_dims s
+  ok { a with dims := v }
+
+/-- [rime_algebra::validate::kernel::copy_avals]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1043:4-1046:5 -/
+@[rust_loop_body]
+def validate.kernel.copy_avals_loop.body
+  (avs : Slice validate.kernel.Aval) (out : alloc.vec.Vec validate.kernel.Aval)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec validate.kernel.Aval) × Std.Usize)
+    (alloc.vec.Vec validate.kernel.Aval))
+  := do
+  let i1 := Slice.len avs
+  if i < i1
+  then
+    let a ← Slice.index_usize avs i
+    let a1 ← validate.kernel.copy_aval a
+    let out1 ← alloc.vec.Vec.push out a1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [rime_algebra::validate::kernel::copy_avals]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1043:4-1046:5 -/
+@[rust_loop]
+def validate.kernel.copy_avals_loop
+  (avs : Slice validate.kernel.Aval) (out : alloc.vec.Vec validate.kernel.Aval)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec validate.kernel.Aval)
+  := do
+  loop
+    (fun (out1, i1) => validate.kernel.copy_avals_loop.body avs out1 i1)
+    (out, i)
+
+/-- [rime_algebra::validate::kernel::copy_avals]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1040:0-1048:1 -/
+@[reducible]
+def validate.kernel.copy_avals
+  (avs : Slice validate.kernel.Aval) :
+  Result (alloc.vec.Vec validate.kernel.Aval)
+  := do
+  validate.kernel.copy_avals_loop avs (alloc.vec.Vec.new validate.kernel.Aval)
+    0#usize
+
+/-- [rime_algebra::validate::kernel::same_aval]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1050:0-1052:1 -/
+def validate.kernel.same_aval
+  (a : validate.kernel.Aval) (b : validate.kernel.Aval) : Result Bool := do
+  if a.dtype = b.dtype
+  then
+    let s := alloc.vec.Vec.deref a.dims
+    let s1 := alloc.vec.Vec.deref b.dims
+    validate.kernel.same_dims s s1
+  else ok false
+
+/-- [rime_algebra::validate::kernel::term]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1054:0-1059:1 -/
+def validate.kernel.term
+  (dims : Option (alloc.vec.Vec Std.Usize)) (dtype : Std.U32) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  match dims with
+  | none => ok (core.result.Result.Err validate.kernel.Fault.Shape)
+  | some dims1 =>
+    ok (core.result.Result.Ok (validate.kernel.NodeType.Term
+      { dims := dims1, dtype }))
+
+/-- [rime_algebra::validate::kernel::bitcast]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1099:4-1102:5 -/
+@[rust_loop_body]
+def validate.kernel.bitcast_loop.body
+  (v : alloc.vec.Vec Std.Usize) (rank : Std.Usize)
+  (dims : alloc.vec.Vec Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i1 ← i + 1#usize
+  if i1 < rank
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+    let dims1 ← alloc.vec.Vec.push dims i2
+    ok (cont (dims1, i1))
+  else ok (done dims)
+
+/-- [rime_algebra::validate::kernel::bitcast]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1099:4-1102:5 -/
+@[rust_loop]
+def validate.kernel.bitcast_loop
+  (v : alloc.vec.Vec Std.Usize) (rank : Std.Usize)
+  (dims : alloc.vec.Vec Std.Usize) (i : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (dims1, i1) => validate.kernel.bitcast_loop.body v rank dims1 i1)
+    (dims, i)
+
+/-- [rime_algebra::validate::kernel::bitcast]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1065:0-1104:1 -/
+def validate.kernel.bitcast
+  (c : validate.kernel.TermContract) (x : validate.kernel.Aval)
+  (new_dtype : Option Std.U32) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  match new_dtype with
+  | none => ok (core.result.Result.Err validate.kernel.Fault.Param)
+  | some d =>
+    let r ← validate.kernel.info_of c x.dtype
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← validate.kernel.info_of c d
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let b ←
+          validate.kernel.bitcast_kinds_ok val.kind val1.kind (x.dtype = d)
+        if b
+        then
+          if val.bits = val1.bits
+          then
+            let s := alloc.vec.Vec.deref x.dims
+            let v ← validate.kernel.copy_dims s
+            validate.kernel.term (some v) d
+          else
+            if val.bits > val1.bits
+            then
+              let i := alloc.vec.Vec.len x.dims
+              if i = core.num.Usize.MAX
+              then ok (core.result.Result.Err validate.kernel.Fault.Shape)
+              else
+                let o ← lift (U32.checked_div val.bits val1.bits)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                | some ratio =>
+                  let s := alloc.vec.Vec.deref x.dims
+                  let dims ← validate.kernel.copy_dims s
+                  let i1 ← lift (UScalar.cast .Usize ratio)
+                  let dims1 ← alloc.vec.Vec.push dims i1
+                  validate.kernel.term (some dims1) d
+            else
+              let rank := alloc.vec.Vec.len x.dims
+              let last ←
+                if rank = 0#usize
+                then ok 1#usize
+                else
+                  do
+                  let i ← rank - 1#usize
+                  alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                    Std.Usize) x.dims i
+              let i ← lift (UScalar.cast .U128 last)
+              let i1 ← lift (UScalar.cast .U128 val.bits)
+              let i2 ← i * i1
+              let i3 ← lift (UScalar.cast .U128 val1.bits)
+              if i2 != i3
+              then ok (core.result.Result.Err validate.kernel.Fault.Shape)
+              else
+                let dims ←
+                  validate.kernel.bitcast_loop x.dims rank (alloc.vec.Vec.new
+                    Std.Usize) 0#usize
+                validate.kernel.term (some dims) d
+        else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+
+/-- [rime_algebra::validate::kernel::unary]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1108:0-1134:1 -/
+def validate.kernel.unary
+  (c : validate.kernel.TermContract) (prim : validate.kernel.UnaryPrim)
+  (x : validate.kernel.Aval) (p : validate.kernel.ParamContract) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  let r ← validate.kernel.kind_of c x.dtype
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let ok1 ← validate.kernel.unary_accepts prim val p.exponent
+    if ok1
+    then
+      match prim with
+      | validate.kernel.UnaryPrim.Sign =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.IntegerPow =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Square =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.ErfInv =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.IsFinite =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        let r1 ← validate.kernel.bool_dtype c
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          validate.kernel.term (some v) val1
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | validate.kernel.UnaryPrim.OptimizationBarrier =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.BitcastConvertType =>
+        validate.kernel.bitcast c x p.new_dtype
+      | validate.kernel.UnaryPrim.Neg =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Abs =>
+        match val with
+        | validate.kernel.DtypeKind.Bool =>
+          let s := alloc.vec.Vec.deref x.dims
+          let v ← validate.kernel.copy_dims s
+          validate.kernel.term (some v) x.dtype
+        | validate.kernel.DtypeKind.Int =>
+          let s := alloc.vec.Vec.deref x.dims
+          let v ← validate.kernel.copy_dims s
+          validate.kernel.term (some v) x.dtype
+        | validate.kernel.DtypeKind.Uint =>
+          let s := alloc.vec.Vec.deref x.dims
+          let v ← validate.kernel.copy_dims s
+          validate.kernel.term (some v) x.dtype
+        | validate.kernel.DtypeKind.Float =>
+          let s := alloc.vec.Vec.deref x.dims
+          let v ← validate.kernel.copy_dims s
+          validate.kernel.term (some v) x.dtype
+        | validate.kernel.DtypeKind.Complex =>
+          let r1 ← validate.kernel.info_of c x.dtype
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let r2 ← validate.kernel.kind_of c val1.real
+            let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | validate.kernel.DtypeKind.Bool =>
+                ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              | validate.kernel.DtypeKind.Int =>
+                ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              | validate.kernel.DtypeKind.Uint =>
+                ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              | validate.kernel.DtypeKind.Float =>
+                let s := alloc.vec.Vec.deref x.dims
+                let v ← validate.kernel.copy_dims s
+                validate.kernel.term (some v) val1.real
+              | validate.kernel.DtypeKind.Complex =>
+                ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              | validate.kernel.DtypeKind.Opaque =>
+                ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.kernel.NodeType (core.convert.FromSame
+                validate.kernel.Fault) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | validate.kernel.DtypeKind.Opaque =>
+          let s := alloc.vec.Vec.deref x.dims
+          let v ← validate.kernel.copy_dims s
+          validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Exp =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Exp2 =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Log =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Log2 =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Log1p =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Expm1 =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Sqrt =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Rsqrt =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Tanh =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Logistic =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Sin =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Cos =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Erf =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Floor =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Ceil =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Round =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+      | validate.kernel.UnaryPrim.Not =>
+        let s := alloc.vec.Vec.deref x.dims
+        let v ← validate.kernel.copy_dims s
+        validate.kernel.term (some v) x.dtype
+    else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+      residual
+
+/-- [rime_algebra::validate::kernel::shaped]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1137:0-1144:1 -/
+def validate.kernel.shaped
+  (prim : validate.kernel.ShapedPrim) (x : Slice Std.Usize)
+  (p : validate.kernel.ParamContract) :
+  Result (Option (alloc.vec.Vec Std.Usize))
+  := do
+  match prim with
+  | validate.kernel.ShapedPrim.BroadcastInDim =>
+    let s := alloc.vec.Vec.deref p.dims
+    let s1 := alloc.vec.Vec.deref p.axes
+    validate.kernel.broadcast_in_dim_shape x s s1
+  | validate.kernel.ShapedPrim.Reshape =>
+    let s := alloc.vec.Vec.deref p.dims
+    let s1 := alloc.vec.Vec.deref p.axes
+    validate.kernel.reshape_shape x s s1
+  | validate.kernel.ShapedPrim.Transpose =>
+    let s := alloc.vec.Vec.deref p.axes
+    validate.kernel.transpose_shape x s
+  | validate.kernel.ShapedPrim.Squeeze =>
+    let s := alloc.vec.Vec.deref p.axes
+    validate.kernel.squeeze_shape x s
+
+/-- [rime_algebra::validate::kernel::axes_match]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1155:12-1157:13 -/
+@[rust_loop_body]
+def validate.kernel.axes_match_loop.body
+  (vs : alloc.vec.Vec Std.I64) (expected : Slice Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i1 := alloc.vec.Vec.len vs
+  if i < i1
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.I64) vs i
+    if i2 >= 0#i64
+    then
+      let i3 ← lift (IScalar.hcast .U64 i2)
+      let i4 ← Slice.index_usize expected i
+      let i5 ← lift (UScalar.cast .U64 i4)
+      if i3 = i5
+      then let i6 ← i + 1#usize
+           ok (cont i6)
+      else ok (done i)
+    else ok (done i)
+  else ok (done i)
+
+/-- [rime_algebra::validate::kernel::axes_match]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1155:12-1157:13 -/
+@[rust_loop]
+def validate.kernel.axes_match_loop
+  (vs : alloc.vec.Vec Std.I64) (expected : Slice Std.Usize) (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun i1 => validate.kernel.axes_match_loop.body vs expected i1)
+    i
+
+/-- [rime_algebra::validate::kernel::axes_match]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1147:0-1162:1 -/
+def validate.kernel.axes_match
+  (axes : validate.kernel.NodeType) (expected : Slice Std.Usize) :
+  Result Bool
+  := do
+  match axes with
+  | validate.kernel.NodeType.Int _ => ok false
+  | validate.kernel.NodeType.Float => ok false
+  | validate.kernel.NodeType.Str => ok false
+  | validate.kernel.NodeType.Empty => core.slice.Slice.is_empty expected
+  | validate.kernel.NodeType.Ints vs =>
+    let i := alloc.vec.Vec.len vs
+    let i1 := Slice.len expected
+    if i != i1
+    then ok false
+    else
+      let i2 ← validate.kernel.axes_match_loop vs expected 0#usize
+      let i3 := alloc.vec.Vec.len vs
+      ok (i2 = i3)
+  | validate.kernel.NodeType.Terms _ => ok false
+  | validate.kernel.NodeType.Term _ => ok false
+  | validate.kernel.NodeType.Bundle _ => ok false
+  | validate.kernel.NodeType.Token => ok false
+  | validate.kernel.NodeType.Affine => ok false
+  | validate.kernel.NodeType.Chunk => ok false
+
+/-- [rime_algebra::validate::kernel::vec_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1174:12-1180:13 -/
+@[rust_loop_body]
+def validate.kernel.vec_of_loop0.body
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (vals : alloc.vec.Vec Std.I64) (ok1 : Bool) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.I64) × Bool × Std.Usize)
+    ((alloc.vec.Vec Std.I64) × Bool))
+  := do
+  if ok1
+  then
+    let i1 := Slice.len ch
+    if i < i1
+    then
+      let i2 ← Slice.index_usize ch i
+      let nt ← Slice.index_usize types i2
+      let (vals1, ok2) ←
+        match nt with
+        | validate.kernel.NodeType.Int v =>
+          do
+          let vals2 ← alloc.vec.Vec.push vals v
+          ok (vals2, ok1)
+        | validate.kernel.NodeType.Float => ok (vals, false)
+        | validate.kernel.NodeType.Str => ok (vals, false)
+        | validate.kernel.NodeType.Empty => ok (vals, false)
+        | validate.kernel.NodeType.Ints _ => ok (vals, false)
+        | validate.kernel.NodeType.Terms _ => ok (vals, false)
+        | validate.kernel.NodeType.Term _ => ok (vals, false)
+        | validate.kernel.NodeType.Bundle _ => ok (vals, false)
+        | validate.kernel.NodeType.Token => ok (vals, false)
+        | validate.kernel.NodeType.Affine => ok (vals, false)
+        | validate.kernel.NodeType.Chunk => ok (vals, false)
+      let i3 ← i + 1#usize
+      ok (cont (vals1, ok2, i3))
+    else ok (done (vals, ok1))
+  else ok (done (vals, ok1))
+
+/-- [rime_algebra::validate::kernel::vec_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1174:12-1180:13 -/
+@[rust_loop]
+def validate.kernel.vec_of_loop0
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (vals : alloc.vec.Vec Std.I64) (ok1 : Bool) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.I64) × Bool)
+  := do
+  loop
+    (fun (vals1, ok2, i1) => validate.kernel.vec_of_loop0.body types ch vals1
+      ok2 i1)
+    (vals, ok1, i)
+
+/-- [rime_algebra::validate::kernel::vec_of]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1191:12-1197:13 -/
+@[rust_loop_body]
+def validate.kernel.vec_of_loop1.body
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (avs : alloc.vec.Vec validate.kernel.Aval) (ok1 : Bool) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec validate.kernel.Aval) × Bool ×
+    Std.Usize) ((alloc.vec.Vec validate.kernel.Aval) × Bool))
+  := do
+  if ok1
+  then
+    let i1 := Slice.len ch
+    if i < i1
+    then
+      let i2 ← Slice.index_usize ch i
+      let nt ← Slice.index_usize types i2
+      let (avs1, ok2) ←
+        match nt with
+        | validate.kernel.NodeType.Int _ => ok (avs, false)
+        | validate.kernel.NodeType.Float => ok (avs, false)
+        | validate.kernel.NodeType.Str => ok (avs, false)
+        | validate.kernel.NodeType.Empty => ok (avs, false)
+        | validate.kernel.NodeType.Ints _ => ok (avs, false)
+        | validate.kernel.NodeType.Terms _ => ok (avs, false)
+        | validate.kernel.NodeType.Term a =>
+          do
+          let a1 ← validate.kernel.copy_aval a
+          let avs2 ← alloc.vec.Vec.push avs a1
+          ok (avs2, ok1)
+        | validate.kernel.NodeType.Bundle _ => ok (avs, false)
+        | validate.kernel.NodeType.Token => ok (avs, false)
+        | validate.kernel.NodeType.Affine => ok (avs, false)
+        | validate.kernel.NodeType.Chunk => ok (avs, false)
+      let i3 ← i + 1#usize
+      ok (cont (avs1, ok2, i3))
+    else ok (done (avs, ok1))
+  else ok (done (avs, ok1))
+
+/-- [rime_algebra::validate::kernel::vec_of]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1191:12-1197:13 -/
+@[rust_loop]
+def validate.kernel.vec_of_loop1
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (avs : alloc.vec.Vec validate.kernel.Aval) (ok1 : Bool) (i : Std.Usize) :
+  Result ((alloc.vec.Vec validate.kernel.Aval) × Bool)
+  := do
+  loop
+    (fun (avs1, ok2, i1) => validate.kernel.vec_of_loop1.body types ch avs1 ok2
+      i1)
+    (avs, ok1, i)
+
+/-- [rime_algebra::validate::kernel::vec_of]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1165:0-1206:1 -/
+def validate.kernel.vec_of
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  let b ← core.slice.Slice.is_empty ch
+  if b
+  then ok (core.result.Result.Ok validate.kernel.NodeType.Empty)
+  else
+    let i ← Slice.index_usize ch 0#usize
+    let nt ← Slice.index_usize types i
+    match nt with
+    | validate.kernel.NodeType.Int _ =>
+      let (vals, ok1) ←
+        validate.kernel.vec_of_loop0 types ch (alloc.vec.Vec.new Std.I64) true
+          0#usize
+      if ok1
+      then ok (core.result.Result.Ok (validate.kernel.NodeType.Ints vals))
+      else ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Float =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Str =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Empty =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Ints _ =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Terms _ =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Term _ =>
+      let (avs, ok1) ←
+        validate.kernel.vec_of_loop1 types ch (alloc.vec.Vec.new
+          validate.kernel.Aval) true 0#usize
+      if ok1
+      then ok (core.result.Result.Ok (validate.kernel.NodeType.Terms avs))
+      else ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Bundle _ =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Affine =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.NodeType.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+
+/-- [rime_algebra::validate::kernel::str_atom]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1209:0-1215:1 -/
+def validate.kernel.str_atom
+  (dag : validate.kernel.CheckedDag) (s : Std.U32) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  let i ← lift (UScalar.cast .Usize s)
+  let i1 := alloc.vec.Vec.len dag.str_indptr
+  let i2 ← i1 - 1#usize
+  if i < i2
+  then ok (core.result.Result.Ok validate.kernel.NodeType.Str)
+  else ok (core.result.Result.Err validate.kernel.Fault.Str)
+
+/-- [rime_algebra::validate::kernel::term_node]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1218:0-1400:1 -/
+def validate.kernel.term_node
+  (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract)
+  (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
+  (ch : Slice Std.Usize) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  match op with
+  | validate.kernel.CheckedOp.IntLit v =>
+    let r ← validate.kernel.arity ch 0#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (core.result.Result.Ok (validate.kernel.NodeType.Int v))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.FloatLit _ =>
+    let r ← validate.kernel.arity ch 0#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (core.result.Result.Ok validate.kernel.NodeType.Float)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.StrLit s =>
+    let r ← validate.kernel.arity ch 0#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      validate.kernel.str_atom dag s
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.VecEmpty =>
+    let r ← validate.kernel.arity ch 0#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (core.result.Result.Ok validate.kernel.NodeType.Empty)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.VecOf => validate.kernel.vec_of types ch
+  | validate.kernel.CheckedOp.TermLeaf =>
+    let r ← validate.kernel.arity ch 1#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.int_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 := alloc.vec.Vec.len c.leaves
+        let o ← validate.kernel.index_of val i1
+        match o with
+        | none => ok (core.result.Result.Err validate.kernel.Fault.Index)
+        | some k =>
+          let a ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              validate.kernel.Aval) c.leaves k
+          let a1 ← validate.kernel.copy_aval a
+          ok (core.result.Result.Ok (validate.kernel.NodeType.Term a1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermLiteral =>
+    let r ← validate.kernel.arity ch 1#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.int_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 := alloc.vec.Vec.len c.literals
+        let o ← validate.kernel.index_of val i1
+        match o with
+        | none => ok (core.result.Result.Err validate.kernel.Fault.Index)
+        | some k =>
+          let a ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              validate.kernel.Aval) c.literals k
+          let a1 ← validate.kernel.copy_aval a
+          ok (core.result.Result.Ok (validate.kernel.NodeType.Term a1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermBinary prim =>
+    let r ← validate.kernel.arity ch 3#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.term_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let i2 ← Slice.index_usize ch 2#usize
+          let r3 ← validate.kernel.param_at c types i2
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let b ← validate.kernel.binary_binds prim val2.prim
+            if b
+            then
+              let r4 ←
+                validate.kernel.binary_dtype c prim val.dtype val1.dtype
+              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let s := alloc.vec.Vec.deref val.dims
+                let s1 := alloc.vec.Vec.deref val1.dims
+                let o ← validate.kernel.broadcast2 s s1
+                validate.kernel.term o val3
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  validate.kernel.NodeType (core.convert.FromSame
+                  validate.kernel.Fault) residual
+            else ok (core.result.Result.Err validate.kernel.Fault.Param)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermCompare prim =>
+    let r ← validate.kernel.arity ch 3#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.term_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let i2 ← Slice.index_usize ch 2#usize
+          let r3 ← validate.kernel.param_at c types i2
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let b ← validate.kernel.compare_binds prim val2.prim
+            if b
+            then
+              let r4 ← validate.kernel.kind_of c val.dtype
+              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let r5 ← validate.kernel.kind_of c val1.dtype
+                let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let b1 ← validate.kernel.compare_accepts prim val3
+                  if b1
+                  then
+                    let b2 ← validate.kernel.compare_accepts prim val4
+                    if b2
+                    then
+                      if val.dtype = val1.dtype
+                      then
+                        let s := alloc.vec.Vec.deref val.dims
+                        let s1 := alloc.vec.Vec.deref val1.dims
+                        let o ← validate.kernel.broadcast2 s s1
+                        let r6 ← validate.kernel.bool_dtype c
+                        let cf6 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r6
+                        match cf6 with
+                        | core.ops.control_flow.ControlFlow.Continue val5 =>
+                          validate.kernel.term o val5
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            validate.kernel.NodeType (core.convert.FromSame
+                            validate.kernel.Fault) residual
+                      else
+                        ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                    else
+                      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                  else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  validate.kernel.NodeType (core.convert.FromSame
+                  validate.kernel.Fault) residual
+            else ok (core.result.Result.Err validate.kernel.Fault.Param)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermUnary prim =>
+    let r ← validate.kernel.arity ch 2#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.param_at c types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let b ← validate.kernel.unary_binds prim val1.prim
+          if b
+          then validate.kernel.unary c prim val val1
+          else ok (core.result.Result.Err validate.kernel.Fault.Param)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermSelect =>
+    let r ← validate.kernel.arity ch 3#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.term_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let i2 ← Slice.index_usize ch 2#usize
+          let r3 ← validate.kernel.term_at types i2
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r4 ← validate.kernel.kind_of c val.dtype
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let b ← validate.kernel.is_bool_or_int val3
+              if b
+              then
+                if val1.dtype != val2.dtype
+                then ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                else
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let s2 := alloc.vec.Vec.deref val2.dims
+                  let o ← validate.kernel.select_shape s s1 s2
+                  validate.kernel.term o val1.dtype
+              else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.kernel.NodeType (core.convert.FromSame
+                validate.kernel.Fault) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermClamp =>
+    let r ← validate.kernel.arity ch 3#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.term_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let i2 ← Slice.index_usize ch 2#usize
+          let r3 ← validate.kernel.term_at types i2
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r4 ← validate.kernel.kind_of c val1.dtype
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let b ← validate.kernel.is_any val3
+              if b
+              then
+                if val.dtype != val1.dtype
+                then ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                else
+                  if val2.dtype != val1.dtype
+                  then ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                  else
+                    let s := alloc.vec.Vec.deref val.dims
+                    let s1 := alloc.vec.Vec.deref val1.dims
+                    let s2 := alloc.vec.Vec.deref val2.dims
+                    let o ← validate.kernel.clamp_shape s s1 s2
+                    validate.kernel.term o val1.dtype
+              else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.kernel.NodeType (core.convert.FromSame
+                validate.kernel.Fault) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermConvert =>
+    let r ← validate.kernel.arity ch 2#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.param_at c types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let o ← validate.kernel.convert_target val1
+          match o with
+          | none => ok (core.result.Result.Err validate.kernel.Fault.Param)
+          | some new =>
+            let r3 ← validate.kernel.kind_of c val.dtype
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let b ← validate.kernel.is_any val2
+              if b
+              then
+                let r4 ← validate.kernel.kind_of c new
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let b1 ← validate.kernel.is_any val3
+                  if b1
+                  then
+                    let s := alloc.vec.Vec.deref val.dims
+                    let v ← validate.kernel.copy_dims s
+                    validate.kernel.term (some v) new
+                  else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.kernel.NodeType (core.convert.FromSame
+                validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermShaped prim =>
+    let r ← validate.kernel.arity ch 2#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.param_at c types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let b ← validate.kernel.shaped_binds prim val1.prim
+          if b
+          then
+            let s := alloc.vec.Vec.deref val.dims
+            let o ← validate.kernel.shaped prim s val1
+            validate.kernel.term o val.dtype
+          else ok (core.result.Result.Err validate.kernel.Fault.Param)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermReduce prim =>
+    let r ← validate.kernel.arity ch 3#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 2#usize
+        let r2 ← validate.kernel.param_at c types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let b ← validate.kernel.reduce_binds prim val1.prim
+          if b
+          then
+            let i2 ← Slice.index_usize ch 1#usize
+            let nt ← Slice.index_usize types i2
+            let s := alloc.vec.Vec.deref val1.axes
+            let b1 ← validate.kernel.axes_match nt s
+            if b1
+            then
+              let r3 ← validate.kernel.kind_of c val.dtype
+              let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                let b2 ← validate.kernel.reduce_accepts prim val2
+                if b2
+                then
+                  let s1 := alloc.vec.Vec.deref val.dims
+                  let s2 := alloc.vec.Vec.deref val1.axes
+                  let o ← validate.kernel.reduce_shape s1 s2
+                  validate.kernel.term o val.dtype
+                else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  validate.kernel.NodeType (core.convert.FromSame
+                  validate.kernel.Fault) residual
+            else ok (core.result.Result.Err validate.kernel.Fault.Param)
+          else ok (core.result.Result.Err validate.kernel.Fault.Param)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermDot =>
+    let r ← validate.kernel.arity ch 3#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.term_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let i2 ← Slice.index_usize ch 2#usize
+          let r3 ← validate.kernel.param_at c types i2
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let o ← validate.kernel.dot_of val2
+            match o with
+            | none => ok (core.result.Result.Err validate.kernel.Fault.Param)
+            | some d =>
+              if val.dtype != d.lhs_dtype
+              then ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              else
+                if val1.dtype != d.rhs_dtype
+                then ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+                else
+                  let i3 := alloc.vec.Vec.len val.dims
+                  let i4 := alloc.vec.Vec.len val1.dims
+                  let i5 ← core.num.Usize.MAX - i4
+                  if i3 > i5
+                  then ok (core.result.Result.Err validate.kernel.Fault.Shape)
+                  else
+                    let s := alloc.vec.Vec.deref val.dims
+                    let s1 := alloc.vec.Vec.deref val1.dims
+                    let s2 := alloc.vec.Vec.deref d.lhs_batch
+                    let s3 := alloc.vec.Vec.deref d.rhs_batch
+                    let s4 := alloc.vec.Vec.deref d.lhs_contracted
+                    let s5 := alloc.vec.Vec.deref d.rhs_contracted
+                    let dims ← validate.kernel.dot_shape s s1 s2 s3 s4 s5
+                    validate.kernel.term dims d.made_dtype
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermState =>
+    let r ← validate.kernel.arity ch 2#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.int_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.int_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r3 ← validate.kernel.side_ok val1
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let i2 := alloc.vec.Vec.len c.states
+            let o ← validate.kernel.index_of val i2
+            match o with
+            | none => ok (core.result.Result.Err validate.kernel.Fault.Index)
+            | some k =>
+              let a ←
+                alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                  validate.kernel.Aval) c.states k
+              let a1 ← validate.kernel.copy_aval a
+              ok (core.result.Result.Ok (validate.kernel.NodeType.Term a1))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermHeld =>
+    let r ← validate.kernel.arity ch 2#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i1 ← Slice.index_usize ch 1#usize
+        let r2 ← validate.kernel.int_at types i1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r3 ← validate.kernel.side_ok val1
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let a ← validate.kernel.copy_aval val
+            ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              validate.kernel.NodeType (core.convert.FromSame
+              validate.kernel.Fault) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermStepped =>
+    let r ← validate.kernel.arity ch 1#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let a ← validate.kernel.copy_aval val
+        ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermMerged =>
+    let r ← validate.kernel.arity ch 1#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let a ← validate.kernel.copy_aval val
+        ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermFinished =>
+    let r ← validate.kernel.arity ch 1#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let r1 ← validate.kernel.term_at types i
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let a ← validate.kernel.copy_aval val
+        ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TermBundle =>
+    let r ← validate.kernel.arity ch 1#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← Slice.index_usize ch 0#usize
+      let nt ← Slice.index_usize types i
+      match nt with
+      | validate.kernel.NodeType.Int _ =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Float =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Str =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Empty =>
+        ok (core.result.Result.Ok (validate.kernel.NodeType.Bundle
+          (alloc.vec.Vec.new validate.kernel.Aval)))
+      | validate.kernel.NodeType.Ints _ =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Terms avs =>
+        let s := alloc.vec.Vec.deref avs
+        let v ← validate.kernel.copy_avals s
+        ok (core.result.Result.Ok (validate.kernel.NodeType.Bundle v))
+      | validate.kernel.NodeType.Term _ =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Bundle _ =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Token =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Affine =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+      | validate.kernel.NodeType.Chunk =>
+        ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.TokenState =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenSecond =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenPair =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenValue =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenLiteral =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenZero =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenScalar =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenColumn =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenRow =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenTimes =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenPlus =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenRead =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenApplied =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenExp =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenExp2 =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineDecayed =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineDecayedAcross =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineCorrected =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineErasedBefore =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineCoupled =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineReadout =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineApplied =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkToken =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkEntering =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkPrefix =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkDecay =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkAcross =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkLoop =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkPlain =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkPair =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkOutputs =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkState =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkGram =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkRows =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkTimes =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkMatmul =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkPlus =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkMinus =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkSpread =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkWeighed =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkColumns =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkApplied =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkDecayed =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkWritten =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkSolve =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkDoubled =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkSubstituted =>
+    ok (core.result.Result.Err validate.kernel.Fault.Sort)
+
+/-- [rime_algebra::validate::kernel::roots_match]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+@[rust_loop_body]
+def validate.kernel.roots_match_loop0.body
+  (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
+  (n : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if i < n
+  then
+    let a ← Slice.index_usize got i
+    let a1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.Aval) v i
+    let b ← validate.kernel.same_aval a a1
+    if b
+    then let i1 ← i + 1#usize
+         ok (cont i1)
+    else ok (done i)
+  else ok (done i)
+
+/-- [rime_algebra::validate::kernel::roots_match]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+@[rust_loop]
+def validate.kernel.roots_match_loop0
+  (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
+  (n : Std.Usize) (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun i1 => validate.kernel.roots_match_loop0.body v got n i1)
+    i
+
+/-- [rime_algebra::validate::kernel::roots_match]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+@[rust_loop_body]
+def validate.kernel.roots_match_loop1.body
+  (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
+  (n : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if i < n
+  then
+    let a ← Slice.index_usize got i
+    let a1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.Aval) v i
+    let b ← validate.kernel.same_aval a a1
+    if b
+    then let i1 ← i + 1#usize
+         ok (cont i1)
+    else ok (done i)
+  else ok (done i)
+
+/-- [rime_algebra::validate::kernel::roots_match]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+@[rust_loop]
+def validate.kernel.roots_match_loop1
+  (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
+  (n : Std.Usize) (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun i1 => validate.kernel.roots_match_loop1.body v got n i1)
+    i
+
+/-- [rime_algebra::validate::kernel::roots_match]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1404:0-1414:1 -/
+def validate.kernel.roots_match
+  (c : validate.kernel.TermContract) (got : Slice validate.kernel.Aval) :
+  Result Bool
+  := do
+  let n := alloc.vec.Vec.len c.roots
+  let i := Slice.len got
+  if i < n
+  then ok false
+  else
+    if c.trailing_roots
+    then
+      let i1 ← validate.kernel.roots_match_loop0 c.roots got n 0#usize
+      ok (i1 = n)
+    else
+      let i1 := Slice.len got
+      if i1 != n
+      then ok false
+      else
+        let i2 ← validate.kernel.roots_match_loop1 c.roots got n 0#usize
+        ok (i2 = n)
+
+/-- [rime_algebra::validate::kernel::root_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1418:0-1427:1 -/
+def validate.kernel.root_ok
+  (c : validate.kernel.TermContract) (root : validate.kernel.NodeType) :
+  Result Bool
+  := do
+  match root with
+  | validate.kernel.NodeType.Int _ => ok false
+  | validate.kernel.NodeType.Float => ok false
+  | validate.kernel.NodeType.Str => ok false
+  | validate.kernel.NodeType.Empty => ok false
+  | validate.kernel.NodeType.Ints _ => ok false
+  | validate.kernel.NodeType.Terms _ => ok false
+  | validate.kernel.NodeType.Term a =>
+    let b ← alloc.vec.Vec.is_empty c.roots
+    if b
+    then
+      if c.trailing_roots
+      then ok true
+      else
+        let i := alloc.vec.Vec.len c.roots
+        if i = 1#usize
+        then
+          let a1 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              validate.kernel.Aval) c.roots 0#usize
+          validate.kernel.same_aval a a1
+        else ok false
+    else
+      let i := alloc.vec.Vec.len c.roots
+      if i = 1#usize
+      then
+        let a1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            validate.kernel.Aval) c.roots 0#usize
+        validate.kernel.same_aval a a1
+      else ok false
+  | validate.kernel.NodeType.Bundle avs =>
+    let s := alloc.vec.Vec.deref avs
+    validate.kernel.roots_match c s
+  | validate.kernel.NodeType.Token => ok false
+  | validate.kernel.NodeType.Affine => ok false
+  | validate.kernel.NodeType.Chunk => ok false
+
+/-- [rime_algebra::validate::kernel::type_term_dag]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1437:4-1446:5
+    Visibility: public -/
+@[rust_loop_body]
+def validate.kernel.type_term_dag_loop.body
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize)
+  (c : validate.kernel.TermContract) (n : Std.Usize)
+  (types : alloc.vec.Vec validate.kernel.NodeType)
+  (fault : Option validate.kernel.Fault) (i1 : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec validate.kernel.NodeType) × (Option
+    validate.kernel.Fault) × Std.Usize) ((alloc.vec.Vec
+    validate.kernel.NodeType) × (Option validate.kernel.Fault) × Std.Usize))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    if i1 < n
+    then
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 i1
+      let i3 ← i1 + 1#usize
+      let i4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 i3
+      let ch ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+          Std.Usize) v2 { start := i2, «end» := i4 }
+      let s := alloc.vec.Vec.deref types
+      let co ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.CheckedOp) v i1
+      let r ←
+        validate.kernel.term_node
+          {
+            ops := v,
+            child_indptr := v1,
+            child_indices := v2,
+            str_bytes := v3,
+            str_indptr := v4,
+            root := i
+          } c s co ch
+      match r with
+      | core.result.Result.Ok t =>
+        let types1 ← alloc.vec.Vec.push types t
+        ok (cont (types1, fault, i3))
+      | core.result.Result.Err f => ok (cont (types, some f, i1))
+    else ok (done (types, fault, i1))
+  else ok (done (types, fault, i1))
+
+/-- [rime_algebra::validate::kernel::type_term_dag]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1437:4-1446:5
+    Visibility: public -/
+@[rust_loop]
+def validate.kernel.type_term_dag_loop
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize)
+  (c : validate.kernel.TermContract) (n : Std.Usize)
+  (types : alloc.vec.Vec validate.kernel.NodeType)
+  (fault : Option validate.kernel.Fault) (i1 : Std.Usize) :
+  Result ((alloc.vec.Vec validate.kernel.NodeType) × (Option
+    validate.kernel.Fault) × Std.Usize)
+  := do
+  loop
+    (fun (types1, fault1, i2) => validate.kernel.type_term_dag_loop.body v v1
+      v2 v3 v4 i c n types1 fault1 i2)
+    (types, fault, i1)
+
+/-- [rime_algebra::validate::kernel::type_term_dag]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1431:0-1460:1
+    Visibility: public -/
+def validate.kernel.type_term_dag
+  (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
+  Result (core.result.Result (alloc.vec.Vec validate.kernel.NodeType)
+    validate.kernel.Rejected)
+  := do
+  let r ← validate.kernel.check_layout dag
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let n := alloc.vec.Vec.len dag.ops
+    let (types, fault, i) ←
+      validate.kernel.type_term_dag_loop dag.ops dag.child_indptr
+        dag.child_indices dag.str_bytes dag.str_indptr dag.root c n
+        (alloc.vec.Vec.new validate.kernel.NodeType) none 0#usize
+    match fault with
+    | none =>
+      let nt ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.NodeType) types dag.root
+      let b ← validate.kernel.root_ok c nt
+      if b
+      then ok (core.result.Result.Ok types)
+      else
+        ok (core.result.Result.Err
+          { node := dag.root, fault := validate.kernel.Fault.Roots })
+    | some f => ok (core.result.Result.Err { node := i, fault := f })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (alloc.vec.Vec validate.kernel.NodeType) (core.convert.FromSame
+      validate.kernel.Rejected) residual
+
+/-- [rime_algebra::validate::kernel::wanted]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1473:0-1482:1 -/
+def validate.kernel.wanted
+  (want : validate.kernel.Want) (t : validate.kernel.NodeType) :
+  Result Bool
+  := do
+  match want with
+  | validate.kernel.Want.Int =>
+    match t with
+    | validate.kernel.NodeType.Int _ => ok true
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok false
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok false
+  | validate.kernel.Want.Number =>
+    match t with
+    | validate.kernel.NodeType.Int _ => ok true
+    | validate.kernel.NodeType.Float => ok true
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok false
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok false
+  | validate.kernel.Want.Str =>
+    match t with
+    | validate.kernel.NodeType.Int _ => ok false
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok true
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok false
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok false
+  | validate.kernel.Want.Token =>
+    match t with
+    | validate.kernel.NodeType.Int _ => ok false
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok true
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok false
+  | validate.kernel.Want.Chunk =>
+    match t with
+    | validate.kernel.NodeType.Int _ => ok false
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok false
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok true
+
+/-- [rime_algebra::validate::kernel::sorts]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1490:4-1492:5 -/
+@[rust_loop_body]
+def validate.kernel.sorts_loop.body
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (wants : Slice validate.kernel.Want) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i1 := Slice.len ch
+  if i < i1
+  then
+    let w ← Slice.index_usize wants i
+    let i2 ← Slice.index_usize ch i
+    let nt ← Slice.index_usize types i2
+    let b ← validate.kernel.wanted w nt
+    if b
+    then let i3 ← i + 1#usize
+         ok (cont i3)
+    else ok (done i)
+  else ok (done i)
+
+/-- [rime_algebra::validate::kernel::sorts]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1490:4-1492:5 -/
+@[rust_loop]
+def validate.kernel.sorts_loop
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (wants : Slice validate.kernel.Want) (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun i1 => validate.kernel.sorts_loop.body types ch wants i1)
+    i
+
+/-- [rime_algebra::validate::kernel::sorts]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1485:0-1498:1 -/
+def validate.kernel.sorts
+  (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
+  (wants : Slice validate.kernel.Want) :
+  Result (core.result.Result Unit validate.kernel.Fault)
+  := do
+  let i := Slice.len ch
+  let i1 := Slice.len wants
+  if i != i1
+  then ok (core.result.Result.Err validate.kernel.Fault.Arity)
+  else
+    let i2 ← validate.kernel.sorts_loop types ch wants 0#usize
+    let i3 := Slice.len ch
+    if i2 = i3
+    then ok (core.result.Result.Ok ())
+    else ok (core.result.Result.Err validate.kernel.Fault.Sort)
+
+/-- [rime_algebra::validate::kernel::NONE]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1500:0-1500:27 -/
+@[global_simps, irreducible]
+def validate.kernel.NONE : Array validate.kernel.Want 0#usize :=
+  Std.Array.empty validate.kernel.Want
+
+/-- [rime_algebra::validate::kernel::INT]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1501:0-1501:35 -/
+@[global_simps, irreducible]
+def validate.kernel.INT : Array validate.kernel.Want 1#usize :=
+  Array.make 1#usize [ validate.kernel.Want.Int ]
+
+/-- [rime_algebra::validate::kernel::NUMBER]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1502:0-1502:41 -/
+@[global_simps, irreducible]
+def validate.kernel.NUMBER : Array validate.kernel.Want 1#usize :=
+  Array.make 1#usize [ validate.kernel.Want.Number ]
+
+/-- [rime_algebra::validate::kernel::STR]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1503:0-1503:35 -/
+@[global_simps, irreducible]
+def validate.kernel.STR : Array validate.kernel.Want 1#usize :=
+  Array.make 1#usize [ validate.kernel.Want.Str ]
+
+/-- [rime_algebra::validate::kernel::TOKEN]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:0-1504:39 -/
+@[global_simps, irreducible]
+def validate.kernel.TOKEN : Array validate.kernel.Want 1#usize :=
+  Array.make 1#usize [ validate.kernel.Want.Token ]
+
+/-- [rime_algebra::validate::kernel::TOKEN2]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1505:0-1505:53 -/
+@[global_simps, irreducible]
+def validate.kernel.TOKEN2 : Array validate.kernel.Want 2#usize :=
+  Array.make 2#usize [ validate.kernel.Want.Token, validate.kernel.Want.Token ]
+
+/-- [rime_algebra::validate::kernel::DECAYED]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1506:0-1506:89 -/
+@[global_simps, irreducible]
+def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
+  Array.make 5#usize [
+    validate.kernel.Want.Int, validate.kernel.Want.Int,
+    validate.kernel.Want.Token, validate.kernel.Want.Token,
+    validate.kernel.Want.Token
+    ]
+
+/-- [rime_algebra::validate::kernel::CORRECTED]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1507:0-1514:2 -/
+@[global_simps, irreducible]
+def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
+  Array.make 6#usize [
+    validate.kernel.Want.Int, validate.kernel.Want.Int,
+    validate.kernel.Want.Token, validate.kernel.Want.Token,
+    validate.kernel.Want.Token, validate.kernel.Want.Token
+    ]
+
+/-- [rime_algebra::validate::kernel::ERASED]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1515:0-1523:2 -/
+@[global_simps, irreducible]
+def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
+  Array.make 7#usize [
+    validate.kernel.Want.Int, validate.kernel.Want.Int,
+    validate.kernel.Want.Token, validate.kernel.Want.Token,
+    validate.kernel.Want.Token, validate.kernel.Want.Token,
+    validate.kernel.Want.Token
+    ]
+
+/-- [rime_algebra::validate::kernel::COUPLED]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1524:0-1532:2 -/
+@[global_simps, irreducible]
+def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
+  Array.make 7#usize [
+    validate.kernel.Want.Int, validate.kernel.Want.Token,
+    validate.kernel.Want.Token, validate.kernel.Want.Token,
+    validate.kernel.Want.Token, validate.kernel.Want.Token,
+    validate.kernel.Want.Token
+    ]
+
+/-- [rime_algebra::validate::kernel::CHUNK]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1533:0-1533:39 -/
+@[global_simps, irreducible]
+def validate.kernel.CHUNK : Array validate.kernel.Want 1#usize :=
+  Array.make 1#usize [ validate.kernel.Want.Chunk ]
+
+/-- [rime_algebra::validate::kernel::CHUNK2]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1534:0-1534:53 -/
+@[global_simps, irreducible]
+def validate.kernel.CHUNK2 : Array validate.kernel.Want 2#usize :=
+  Array.make 2#usize [ validate.kernel.Want.Chunk, validate.kernel.Want.Chunk ]
+
+/-- [rime_algebra::validate::kernel::CHUNK3]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1535:0-1535:66 -/
+@[global_simps, irreducible]
+def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
+  Array.make 3#usize [
+    validate.kernel.Want.Chunk, validate.kernel.Want.Chunk,
+    validate.kernel.Want.Chunk
+    ]
+
+/-- [rime_algebra::validate::kernel::CHUNK4]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1536:0-1536:79 -/
+@[global_simps, irreducible]
+def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
+  Array.make 4#usize [
+    validate.kernel.Want.Chunk, validate.kernel.Want.Chunk,
+    validate.kernel.Want.Chunk, validate.kernel.Want.Chunk
+    ]
+
+/-- [rime_algebra::validate::kernel::NAMED]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1537:0-1537:50 -/
+@[global_simps, irreducible]
+def validate.kernel.NAMED : Array validate.kernel.Want 2#usize :=
+  Array.make 2#usize [ validate.kernel.Want.Str, validate.kernel.Want.Chunk ]
+
+/-- [rime_algebra::validate::kernel::GRAM]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1538:0-1538:75 -/
+@[global_simps, irreducible]
+def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
+  Array.make 4#usize [
+    validate.kernel.Want.Chunk, validate.kernel.Want.Chunk,
+    validate.kernel.Want.Int, validate.kernel.Want.Chunk
+    ]
+
+/-- [rime_algebra::validate::kernel::sort_node]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1550:0-1689:1 -/
+def validate.kernel.sort_node
+  (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language)
+  (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
+  (ch : Slice Std.Usize) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  match op with
+  | validate.kernel.CheckedOp.IntLit v =>
+    let r ← validate.kernel.arity ch 0#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (core.result.Result.Ok (validate.kernel.NodeType.Int v))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.kernel.NodeType (core.convert.FromSame validate.kernel.Fault)
+        residual
+  | validate.kernel.CheckedOp.FloatLit _ =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let r ← validate.kernel.arity ch 0#usize
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Float)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.StrLit s =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let r ← validate.kernel.arity ch 0#usize
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        validate.kernel.str_atom dag s
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.VecEmpty =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.VecOf =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermLeaf =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermLiteral =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermBinary _ =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermCompare _ =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermUnary _ =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermSelect =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermClamp =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermConvert =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermShaped _ =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermReduce _ =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermDot =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermState =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermHeld =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermStepped =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermMerged =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermFinished =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TermBundle =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenState =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.NONE)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenSecond =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.NONE)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenPair =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenValue =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.INT)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenLiteral =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.NUMBER)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenZero =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.NONE)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenScalar =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenColumn =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenRow =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenTimes =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenPlus =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenRead =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenApplied =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenExp =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.TokenExp2 =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Token)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineDecayed =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.DECAYED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineDecayedAcross =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.CORRECTED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineCorrected =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.CORRECTED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineErasedBefore =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.ERASED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.CORRECTED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineCoupled =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.COUPLED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineReadout =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.AffineApplied =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      let s ← lift (Array.to_slice validate.kernel.TOKEN2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Affine)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+    | validate.kernel.Language.Chunk =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+  | validate.kernel.CheckedOp.ChunkToken =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.STR)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkEntering =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.NONE)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkPrefix =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.NONE)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkDecay =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.NAMED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.NONE)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkAcross =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.NAMED)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkLoop =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkPlain =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkPair =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkOutputs =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkState =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkGram =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.GRAM)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkRows =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkTimes =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkMatmul =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkPlus =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkMinus =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkSpread =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK4)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkWeighed =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK3)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkColumns =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkApplied =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkDecayed =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkWritten =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK3)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkSolve =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkDoubled =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+  | validate.kernel.CheckedOp.ChunkSubstituted =>
+    match lang with
+    | validate.kernel.Language.Token =>
+      ok (core.result.Result.Err validate.kernel.Fault.Sort)
+    | validate.kernel.Language.Chunk =>
+      let s ← lift (Array.to_slice validate.kernel.CHUNK2)
+      let r ← validate.kernel.sorts types ch s
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok validate.kernel.NodeType.Chunk)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.kernel.NodeType (core.convert.FromSame
+          validate.kernel.Fault) residual
+
+/-- [rime_algebra::validate::kernel::root_sorted]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1697:1 -/
+def validate.kernel.root_sorted
+  (lang : validate.kernel.Language) (root : validate.kernel.NodeType) :
+  Result Bool
+  := do
+  match lang with
+  | validate.kernel.Language.Token =>
+    match root with
+    | validate.kernel.NodeType.Int _ => ok false
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok true
+    | validate.kernel.NodeType.Affine => ok true
+    | validate.kernel.NodeType.Chunk => ok false
+  | validate.kernel.Language.Chunk =>
+    match root with
+    | validate.kernel.NodeType.Int _ => ok false
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term _ => ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok false
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok true
+
+/-- [rime_algebra::validate::kernel::sort_dag]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1707:4-1716:5
+    Visibility: public -/
+@[rust_loop_body]
+def validate.kernel.sort_dag_loop.body
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize)
+  (lang : validate.kernel.Language) (n : Std.Usize)
+  (types : alloc.vec.Vec validate.kernel.NodeType)
+  (fault : Option validate.kernel.Fault) (i1 : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec validate.kernel.NodeType) × (Option
+    validate.kernel.Fault) × Std.Usize) ((alloc.vec.Vec
+    validate.kernel.NodeType) × (Option validate.kernel.Fault) × Std.Usize))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    if i1 < n
+    then
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 i1
+      let i3 ← i1 + 1#usize
+      let i4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 i3
+      let ch ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+          Std.Usize) v2 { start := i2, «end» := i4 }
+      let s := alloc.vec.Vec.deref types
+      let co ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.CheckedOp) v i1
+      let r ←
+        validate.kernel.sort_node
+          {
+            ops := v,
+            child_indptr := v1,
+            child_indices := v2,
+            str_bytes := v3,
+            str_indptr := v4,
+            root := i
+          } lang s co ch
+      match r with
+      | core.result.Result.Ok t =>
+        let types1 ← alloc.vec.Vec.push types t
+        ok (cont (types1, fault, i3))
+      | core.result.Result.Err f => ok (cont (types, some f, i1))
+    else ok (done (types, fault, i1))
+  else ok (done (types, fault, i1))
+
+/-- [rime_algebra::validate::kernel::sort_dag]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1707:4-1716:5
+    Visibility: public -/
+@[rust_loop]
+def validate.kernel.sort_dag_loop
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize)
+  (lang : validate.kernel.Language) (n : Std.Usize)
+  (types : alloc.vec.Vec validate.kernel.NodeType)
+  (fault : Option validate.kernel.Fault) (i1 : Std.Usize) :
+  Result ((alloc.vec.Vec validate.kernel.NodeType) × (Option
+    validate.kernel.Fault) × Std.Usize)
+  := do
+  loop
+    (fun (types1, fault1, i2) => validate.kernel.sort_dag_loop.body v v1 v2 v3
+      v4 i lang n types1 fault1 i2)
+    (types, fault, i1)
+
+/-- [rime_algebra::validate::kernel::sort_dag]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1701:0-1730:1
+    Visibility: public -/
+def validate.kernel.sort_dag
+  (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language) :
+  Result (core.result.Result (alloc.vec.Vec validate.kernel.NodeType)
+    validate.kernel.Rejected)
+  := do
+  let r ← validate.kernel.check_layout dag
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let n := alloc.vec.Vec.len dag.ops
+    let (types, fault, i) ←
+      validate.kernel.sort_dag_loop dag.ops dag.child_indptr dag.child_indices
+        dag.str_bytes dag.str_indptr dag.root lang n (alloc.vec.Vec.new
+        validate.kernel.NodeType) none 0#usize
+    match fault with
+    | none =>
+      let nt ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.NodeType) types dag.root
+      let b ← validate.kernel.root_sorted lang nt
+      if b
+      then ok (core.result.Result.Ok types)
+      else
+        ok (core.result.Result.Err
+          { node := dag.root, fault := validate.kernel.Fault.Roots })
+    | some f => ok (core.result.Result.Err { node := i, fault := f })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (alloc.vec.Vec validate.kernel.NodeType) (core.convert.FromSame
+      validate.kernel.Rejected) residual
 
 end rime_algebra
