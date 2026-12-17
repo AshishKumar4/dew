@@ -190,26 +190,6 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
-@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
-                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
-def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(tmp_path):
-    """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
-    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a masked row norm's Triton launch lowered by a second
-    program of the process and by a second process is read back, where every process lowered every Triton
-    kernel again, about a second each."""
-    from process_support import fresh
-
-    def lowered(programs: int) -> list[dict]:
-        return fresh(TRITON_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
-                     variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
-
-    first, again = lowered(2)
-    assert first.get("miss") and not first.get("hit") and again.get("hit") and not again.get("miss"), (
-        first, again)
-    (second,) = lowered(1)
-    assert second.get("hit") and not second.get("miss"), second
-
-
 FREE_LOWERED = """
 import collections, json, sys
 import jax, jax.numpy as jnp
@@ -245,23 +225,29 @@ print(json.dumps([dict(counts) for counts in served]))
 
 @pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
                     reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
-def test_a_kernel_no_launch_names_is_kept_by_its_body_for_another_program_and_process(tmp_path):
-    """A Pallas kernel called outside any launch (a free-standing `launches.pallas_call`, as a sparse
-    selection's or an indexer's are), its name no launch's, is kept by its own body
-    (`kept_lowerings.body_identity`): a second program of the process and a second process read its lowering
-    back, where every lowering of it was unkeyed (row 17183: a recomputed frontier step lowered its free
-    kernels again in each program)."""
+@pytest.mark.parametrize("script", [TRITON_LOWERED, FREE_LOWERED], ids=["a launch's", "no launch's"])
+def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(
+        tmp_path, script):
+    """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
+    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a masked row norm's Triton launch lowered by a second
+    program of the process and by a second process is read back, where every process lowered every Triton
+    kernel again, about a second each; and a kernel called outside any launch (a free-standing
+    `launches.pallas_call`, as a sparse selection's or an indexer's are), its name no launch's, by its own
+    body (`kept_lowerings.body_identity`), where every lowering of it was unkeyed (row 17183: a recomputed
+    frontier step lowered its free kernels again in each program)."""
     from process_support import fresh
 
     def lowered(programs: int) -> list[dict]:
-        return fresh(FREE_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
+        return fresh(script, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
                      variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
 
     first, again = lowered(2)
-    assert first.get("miss") and not first.get("unkeyed") and again.get("hit") and not again.get("miss"), (
+    assert first.get("miss") and not first.get("hit") and again.get("hit") and not again.get("miss"), (
         first, again)
     (second,) = lowered(1)
     assert second.get("hit") and not second.get("miss"), second
+
+
 
 
 def test_a_lone_process_admits_the_default_cache_unopened_and_runs_uncached_where_it_cannot_be_made(tmp_path):

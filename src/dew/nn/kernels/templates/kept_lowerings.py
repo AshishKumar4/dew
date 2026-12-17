@@ -513,7 +513,7 @@ class PallasLowerings:
         if (named := self.identity(request.name)) is not None:
             return named
         with refusals._GUARD:
-            launched = kernel_names.named(request.name)
+            launched = kernel_names.launched(request.name)
         return None if launched else body_identity(request)
 
     def lookup(self, request) -> bytes | None:

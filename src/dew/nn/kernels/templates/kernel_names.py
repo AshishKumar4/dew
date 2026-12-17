@@ -77,7 +77,7 @@ def pricing() -> contextlib.AbstractContextManager[None]:
     return _records.scoped(_PRICING, value=True)
 
 
-def named(name: str) -> bool:
+def launched(name: str) -> bool:
     """Whether a launch named a kernel `name` in this process (`_STATED`), its identity stated or not. Read
     under `refusals._GUARD`."""
     return name in _STATED
