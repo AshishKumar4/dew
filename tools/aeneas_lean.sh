@@ -8,6 +8,7 @@
 #   sh tools/aeneas_lean.sh           # extract and compare, then build and audit
 #   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated, deleting what it no longer emits (and
 #                                     # pinning lake-manifest.json), then build
+#   sh tools/aeneas_lean.sh --setup   # install what follows and nothing else (CI installs before it checks)
 # Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
 # and its nightly from the Aeneas release pinned here (tools/rust_toolchain.sh's rustup); Aeneas built from that
 # release's commit with rust/lean/aeneas-ieee754.patch (Rust floats as rust/lean/Rime/Float/Model.lean's IEEE
@@ -31,8 +32,10 @@ case $(uname -m) in
   *) echo "aeneas_lean.sh: no toolchains pinned for $(uname -m)" >&2; exit 2 ;;
 esac
 write=false
+setup=false
 case "${1:-}" in
   --write) write=true ;;
+  --setup) setup=true ;;
   "") ;;
   *) echo "aeneas_lean.sh: unknown argument $1" >&2; exit 2 ;;
 esac
@@ -104,6 +107,9 @@ export ELAN_HOME="$home/elan"
     rm "$home/elan-init" "$home/elan-$elan_version.tar.gz"
   fi
 ) 9>"$home/.lock"
+if $setup; then
+  exit 0
+fi
 
 # Extract every pinned chain, then compare it with (or write it over) the extraction checked in. A module's
 # directory holds its chain (charon-args), the handwritten models of what the chain calls but Aeneas does not
