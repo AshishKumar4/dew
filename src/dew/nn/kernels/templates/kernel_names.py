@@ -44,6 +44,10 @@ def launch_name(kernel: str, launch: str | None, index: str | None = None) -> st
     return named if index is None else f"{named}__{index}"
 
 
+
+MOSAIC_TARGET = b"mosaic_gpu_v2"
+"""The custom call target of a Mosaic GPU kernel, which a lowered module and its thunk name (`assembled`)."""
+
 _STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
 """Each kernel name `report.named` gave in this process, by that name: the full digest of all its body is
 traced from (its launch's identity, the part of its config its emission reads, its form, its own name and the

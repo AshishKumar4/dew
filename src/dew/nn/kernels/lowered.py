@@ -11,7 +11,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.experimental.mosaic.gpu as mgpu
@@ -20,7 +20,7 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import assembled, compiling, kernel_names
+from dew.nn.kernels.templates import compiling, kernel_names
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,
@@ -29,6 +29,9 @@ from dew.telemetry.instrumentation import (
     counted_trips,
     custom_call_kind,
 )
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates import assembled
 
 Typed = tuple[tuple[int, ...], str]
 """An array as a kernel call reads or returns it: its shape and its element type."""
@@ -922,7 +925,7 @@ def _kernel(call: KernelCall) -> Hashable:
 
 TRITON_TARGET = "__gpu$xla.gpu.triton"
 """The custom call target of a Pallas-Triton kernel, whose backend config names it."""
-MOSAIC_CALL = assembled.MOSAIC_TARGET.decode()
+MOSAIC_CALL = kernel_names.MOSAIC_TARGET.decode()
 """The custom call target of a Mosaic GPU kernel (`MOSAIC_TARGET`), as a lowered module names it."""
 
 
@@ -1004,6 +1007,8 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                         del clone.attributes[attribute]
                     func.ReturnOp(clone.results)
         modules[name] = alone
+
+    from dew.nn.kernels.templates import assembled
 
     def compile_one(name: str) -> Alone:
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),

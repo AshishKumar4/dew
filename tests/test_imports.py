@@ -105,12 +105,15 @@ FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs",
             "dew.nn.kernels.templates.placements": ("dew.nn.kernels.templates.layout", "dew.nn.derivatives",
                                                     "dew.nn.programs", "dew.nn.kernels.generation")}
 
-# A launch's base, its derivations and Dew's program runner load no kernel certification (`report`: a
-# launch's kernels compiled alone, their binaries read) and no opt-in tuning run (`tuning_run`), each loaded
-# where a launch traces or a run is tuned: an edit to either re-runs none of a model's tests.
+# A launch's base, its derivations, Dew's program runner and a step's lowering load no kernel certification
+# (`report`: a launch's kernels compiled alone), no reader of their binaries (`assembled`), and no opt-in
+# tuning run (`tuning_run`), each loaded where a launch traces, a binary is read or a run is tuned: an edit
+# to any re-runs none of a model's tests.
 FOREIGN |= dict.fromkeys(("dew.nn.kernels.tuning", "dew.nn.kernels.templates.base", "dew.nn.kernels.options",
-                          "dew.nn.kernels.templates.refusals", "dew.nn.kernels.templates.compiling"),
-                         ("dew.nn.kernels.templates.report", "dew.nn.kernels.tuning_run"))
+                          "dew.nn.kernels.templates.refusals", "dew.nn.kernels.templates.compiling",
+                          "dew.nn.kernels.lowered", "dew.training._lowering"),
+                         ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled",
+                          "dew.nn.kernels.tuning_run"))
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).

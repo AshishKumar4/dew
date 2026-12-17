@@ -545,7 +545,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
 
     from dew.nn import programs, sparse_selection
     from dew.nn.kernels import generation, selection
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels.templates import assembled, kernel_names
     from dew.nn.sparse_selection import top_k_keys
 
     def chosen(s, k):
@@ -566,7 +566,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
         # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
-            assembled.MOSAIC_TARGET.decode())
+            kernel_names.MOSAIC_TARGET.decode())
         assert launched == ([1, 1], [512, 512, 512], ["data", ("data", "fsdp"), "fsdp"]), launched
 
 

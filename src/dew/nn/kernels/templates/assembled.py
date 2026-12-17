@@ -19,7 +19,7 @@ from jax.extend import mosaic_gpu as mosaic_gpu_records
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.refusals import Launch
 
-from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, kernel_of, launch_name
+from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, MOSAIC_TARGET, kernel_of, launch_name
 
 from dew.nn.kernels.templates.sass import (
     moves_of,
@@ -31,8 +31,6 @@ from dew.nn.kernels.templates.sass import (
     uses_tmem,
 )
 
-MOSAIC_TARGET = b"mosaic_gpu_v2"
-"""The custom call target of a Mosaic GPU kernel, which its thunk names (`_mosaic_entries`)."""
 MOSAIC_BINARY = 8
 """The direct gpu_binary field of jaxlib/mosaic/gpu/mosaic_gpu.proto's MosaicGpuKernelProto."""
 SERIALIZED = frozenset({*(f"C751{digit}" for digit in range(6)), "C7519", "C7520"})
