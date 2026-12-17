@@ -746,15 +746,14 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
                         _folded(context.key, _SCORE))
 
-    if admitted is not None:
-        prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
-        return
-    with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction",
-                          microbatches(microbatch)) as iterator:
-        # Read whole before any program's agreement, each batch under the pool's (row 17463's review: a
-        # rank whose read ended or failed met its close's agreement where a peer met a batch's), its
-        # signatures alone: no value of it read (`inputs` None), which admission and live scoring check.
-        prepare(list(_agreed_prefix(iterator, mesh, None, WARM_BATCHES)))
+    if admitted is None:
+        with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction") as read:
+            # Read whole before any program's agreement, each batch under the pool's (row 17463's review: a
+            # rank whose read ended or failed met its close's agreement where a peer met a batch's), for its
+            # shapes alone, as admission keeps them: no value read (`inputs` None, which admission and live
+            # scoring check), and its microbatches cut as shapes below, never its arrays.
+            admitted = [split_fields(batch)[0] for batch in _agreed_prefix(read, mesh, None, WARM_BATCHES)]
+    prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
 
 
 @contextlib.contextmanager
