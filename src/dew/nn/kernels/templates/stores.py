@@ -67,7 +67,9 @@ class Output(NamedTuple):
     whose shares store whole rows (a dense one's) alone takes one. `narrowed`, its value already a
     `divisor`-th of the tile's columns as its epilogue computes it (a wide gated product's hidden activation,
     one of each gate and up column pair, `templates.gemm.wide`), stored as computed, a chunk's `chunk //
-    divisor` columns, placed in its own columns (its caller's `place`)."""
+    divisor` columns, placed in its own columns (its caller's `place`). `reduces`, its `write` reduces each
+    block of a row's columns (a reduced or summed form's, `quantized.BlockRows`), for which
+    Mosaic GPU's lowering reserves its kernel's reduction scratch (`Family.reduction_scratch`)."""
 
     shape: tuple[int, int]
     dtype: jax.typing.DTypeLike
@@ -75,6 +77,7 @@ class Output(NamedTuple):
     write: Callable | None = None
     transposed: bool = False
     narrowed: bool = False
+    reduces: bool = False
 
     @classmethod
     def of(cls, output: "Output | tuple[tuple[int, int], jax.typing.DTypeLike]") -> "Output":

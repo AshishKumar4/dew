@@ -570,9 +570,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                                        hooks.epilogue_axes, strict=True)
                       if len(held_axes(axes)) > 1 and run_index(axes) == 0)
         traced = epilogue_live_registers(hooks, family, config, out_dtypes, target)
+        # A reduced or summed output's write masks the slices a block's columns touch, a chunk at a time.
+        written = quantized.written_registers(forms, config.share, (config.staging or (columns,))[0],
+                                              family.sliced_columns)
         return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
                                           tiles=tiles, has_hook=True, staging=config.staging,
-                                          hooked=hooked.columns, traced=traced)
+                                          hooked=hooked.columns, traced=traced, written=written)
 
     def _step_sizes(self, ba) -> tuple[int, ...] | None:
         del ba
@@ -1283,7 +1286,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         staged = ba if config.splits == 1 else self._partials(ba)
         stored = _stored_dtypes(staged)
         outputs = quantized.outputs((config.share, columns), stored,
-                                    quantized.forms_of(staged.arguments['hooks'].out_forms, stored))
+                                    quantized.forms_of(staged.arguments['hooks'].out_forms, stored),
+                                    family.sliced_columns)
         # Groups of whole tiles store each tile's shares whole as a dense call does (`row_tiles.whole_tiles`).
         whole = bool(ba.arguments.get('dense')) or (ba.arguments.get('scatter') is None and (
             row_tiles.whole_tiles(ba.arguments['sizes'], config.block_m * config.cluster)))
