@@ -156,3 +156,42 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(l
     for count, tokens in zip((1, 2), later, strict=True):
         np.testing.assert_array_equal(tokens, walk(count))
     np.testing.assert_array_equal(later[-1], np.stack([walk(1)[0], walk(3)[1]]))
+
+
+@pytest.mark.parametrize("cache", ["dense", "paged"])
+def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(cache):
+    """A server of a looped decoder draws each request at the count of its loop's passes the request gives
+    (`Server.submit`'s `loop_passes`), every pass where it gives none, as `generate` draws each row at its
+    own: requests at other counts side by side over a dense cache, whose admitting step runs every slot's
+    token and the prompts in one row, each token at its row's count, and over a pool of pages; a later
+    round at other counts on the one program its first count compiled (row 17291)."""
+    from steady_state import steady_state
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import PagedKV, Server
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.sampling import Sampling, generate
+
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                              loop=Loop(3, layers=(0, 2), step_norm=False))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    greedy = Sampling(temperature=0.0)
+    server = Server.from_task(TextGeneration(model, params, sampling=greedy), slots=2, capacity=16,
+                              **({"cache": PagedKV(page_size=4, pages=16)} if cache == "paged" else {}))
+
+    def served(counts) -> np.ndarray:
+        tickets = [server.submit(np.asarray(prompt), 4, key=0, loop_passes=count)
+                   for prompt, count in zip(prompts, counts, strict=True)]
+        server.run()
+        drawn = [ticket.result().host() for ticket in tickets]
+        return np.stack([each.tokens[0, each.prompt_width:] for each in drawn])
+
+    def generated(counts) -> np.ndarray:
+        return np.asarray(generate(model, params, prompts, 4, key=jax.random.key(0), sampling=greedy,
+                                   loop_passes=list(counts)).tokens)[:, prompts.shape[1]:]
+
+    np.testing.assert_array_equal(served((1, None)), generated((1, 3)))
+    with steady_state(allow=("host_to_device", "device_to_host")):
+        later = served((2, 1))
+    np.testing.assert_array_equal(later, generated((2, 1)))

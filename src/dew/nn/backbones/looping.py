@@ -974,20 +974,29 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     return x
 
 
+def count_refusal(loop: Loop) -> str | None:
+    """Why a count of passes given per call cannot run `loop`'s (`run_loop`'s `passes`, a served request's
+    `loop_passes`), None where it can."""
+    if loop.euler:
+        return ("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), which "
+                "fewer passes given per call would leave short of the block's output")
+    if loop.exit_threshold is not None or loop.blocks is not None:
+        return ("a count of passes given per call runs that many of one block's passes: not under an exit "
+                "threshold, which chooses each token's, or over several blocks")
+    return None
+
+
 def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass the
     loop allows cannot run them (`_Passes.counted_step`), or a cached call's, the first passes of a count it
     knows as it traces (a speculative draft's, `Speculative.draft_passes`), where they cannot."""
     loop = model.loop
-    if loop.euler:
-        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
-                         "which fewer passes given per call would leave short of the block's output")
+    refusal = count_refusal(loop)
+    if refusal is not None:
+        raise ValueError(refusal)
     known = decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
-    if loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a count of passes given per call runs that many of one block's passes: not under "
-                         "an exit threshold, which chooses each token's, or over several blocks")
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")

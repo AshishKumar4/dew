@@ -202,8 +202,10 @@ class Draw:
     log-probabilities, as many for every id (`Sampling.head`), -1 and -inf
     past the ids it gave mass, which score centering reads
     (`dew.rl.surrogate.score_centering_terms`); None where the engine records
-    none. Ids, likelihoods and records that do not match the sampled ids one
-    to one, or are not finite, raise ValueError.
+    none. `loop_passes` is the count of a looped model's passes the engine
+    ran the call at (`Server.submit`'s), which its scoring runs too; None for
+    every pass. Ids, likelihoods and records that do not match the sampled ids
+    one to one, or are not finite, raise ValueError.
     """
 
     prompt: tuple[int, ...]
@@ -216,6 +218,7 @@ class Draw:
     support: tuple[tuple[int, ...], ...] | None = None
     head_ids: tuple[tuple[int, ...], ...] | None = None
     head_log_probs: tuple[tuple[float, ...], ...] | None = None
+    loop_passes: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prompt", _token_ids("a draw's prompt", self.prompt))
@@ -232,6 +235,8 @@ class Draw:
                              f"got {self.finish_reason!r}")
         if type(self.version) is not int or self.version < 0:
             raise ValueError("a draw's policy version is a nonnegative integer")
+        if self.loop_passes is not None and (type(self.loop_passes) is not int or self.loop_passes < 1):
+            raise ValueError(f"a draw's count of passes is a positive integer, got {self.loop_passes!r}")
         if self.routed_experts is not None:
             object.__setattr__(self, "routed_experts",
                                _routing(self.routed_experts, len(self.prompt) + count - 1))
@@ -269,10 +274,11 @@ class Draw:
 
     @classmethod
     def generated(cls, prompt: Sequence[int], generation: Generation[np.ndarray], row: int,
-                  version: int) -> Draw:
+                  version: int, loop_passes: int | None = None) -> Draw:
         """The draw a host generation's `row` holds after `prompt`, the ids it read: the first `lengths[row]`
         ids past the row's padded prompt (`Generation.prompt_width`), each one's behavior and raw
-        likelihood, and `stop` where a criterion ended it, else `length`, under policy `version`."""
+        likelihood, and `stop` where a criterion ended it, else `length`, under policy `version` at a
+        looped model's `loop_passes`."""
         count, width = int(generation.lengths[row]), generation.prompt_width
         heads = ({} if generation.head_ids is None or generation.head_log_probs is None else {
             "head_ids": tuple(tuple(int(token) for token in ids) for ids in generation.head_ids[row, :count]),
@@ -281,7 +287,8 @@ class Draw:
         return cls(tuple(prompt), tuple(int(token) for token in generation.tokens[row, width:width + count]),
                    tuple(float(value) for value in generation.behavior_log_probs[row, :count]),
                    "stop" if bool(generation.terminated[row]) else "length", version,
-                   tuple(float(value) for value in generation.raw_log_probs[row, :count]), **heads)
+                   tuple(float(value) for value in generation.raw_log_probs[row, :count]), **heads,
+                   loop_passes=loop_passes)
 
     def checked(self, sampling: Sampling) -> Draw:
         """Admit a nonempty sampled action ending as `sampling` ends one (`check_ending`).
@@ -341,7 +348,8 @@ def check_ending(tokens: Sequence[int], terminated: bool, sampling: Sampling) ->
 class RolloutServer(Protocol):
     """Samples continuations of token prompts under a versioned policy whose weights can be reloaded.
 
-    `submit` returns a future without waiting for generation. `load`
+    `submit` returns a future without waiting for generation, at a looped
+    model's `loop_passes` where given (`Draw.loop_passes`). `load`
     replaces the served weights and sets `version`, and draws submitted
     after it report that version.
     """
@@ -352,7 +360,8 @@ class RolloutServer(Protocol):
     @property
     def version(self) -> int: ...
 
-    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array) -> Future[Draw]: ...
+    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
+               loop_passes: int | None = None) -> Future[Draw]: ...
 
     def load(self, variables: Variables, version: int) -> None: ...
 
@@ -468,8 +477,10 @@ class NativeRolloutServer:
     def version(self) -> int:
         return self._version
 
-    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array) -> Future[Draw]:
-        """Queue one draw and return its future.
+    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
+               loop_passes: int | None = None) -> Future[Draw]:
+        """Queue one draw and return its future, at a looped model's `loop_passes` where given
+        (`Server.submit`'s).
 
         A request the server refuses raises here, and the other requests keep
         running.
@@ -492,7 +503,8 @@ class NativeRolloutServer:
             server = self._server
         try:
             with self._loading:
-                ticket = server.submit(np.asarray(ids, np.int32), budget, key=request)
+                ticket = server.submit(np.asarray(ids, np.int32), budget, key=request,
+                                       loop_passes=loop_passes)
                 version = self._version
         except BaseException:
             self._claimed(future)
@@ -502,7 +514,7 @@ class NativeRolloutServer:
             if not self._claimed(future):  # settled by `close`
                 return
             try:
-                draw = Draw.generated(ids, done.result(), 0, version).checked(self.sampling)
+                draw = Draw.generated(ids, done.result(), 0, version, loop_passes).checked(self.sampling)
             except BaseException as failure:
                 # The generation's own failure, or a draw that fails its checks, such as non-finite
                 # likelihoods: the claimed future takes it, since a done-callback's error reaches no one.
@@ -875,7 +887,12 @@ class _RequestServer:
     def version(self) -> int:
         return self._version
 
-    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array) -> Future[Draw]:
+    def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
+               loop_passes: int | None = None) -> Future[Draw]:
+        if loop_passes is not None:
+            raise ValueError(f"loop_passes={loop_passes} runs a looped model's block that many passes, which "
+                             "no remote engine's route takes; serve the rollouts natively "
+                             "(NativeRolloutServer)")
         seed = key_seed(key)
         assert seed is not None
         return self._pool.submit(self._draw, _prompt(prompt), _budget(max_new_tokens), seed, self._version)

@@ -102,6 +102,7 @@ from dew.inference.serving_kernel import (
     Paged,
     Placement,
     StateTypes,
+    Step,
     admitted_types,
     decode_programs,
     dispatched,
@@ -132,6 +133,7 @@ from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
 from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
+from dew.nn.backbones.looping import count_refusal
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import (
     CONTEXT,
@@ -149,7 +151,15 @@ from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, le
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import pack_projections, packed_layout
-from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving, StagedStacks, cache_ceiling
+from dew.nn.protocols import (
+    CrossAttending,
+    Layered,
+    Looped,
+    ProjectionGroup,
+    Serving,
+    StagedStacks,
+    cache_ceiling,
+)
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.nn.visibility import with_served_blocks
@@ -326,6 +336,9 @@ class _Row:
     adapter: int = -1
     """The row's adapter of an adapter set's model, its place in the set's names (`dew.lora.AdapterSet`),
     -1 for the base model alone."""
+    passes: int | None = None
+    """The count of a looped model's passes the row's request runs (`Server.submit`'s `loop_passes`); None
+    for the loop's own, every pass."""
     restore: int | None = None
     """The `States` entry the row's slot starts from after its shared prefix pages, before its first piece;
     None where it starts afresh."""
@@ -795,6 +808,9 @@ class Server:
         self.decode_steps, self.steps, self.prng, self._made_under = (decode_steps, 0, rows.placement.prng,
                                                                       _cache.carried())
         self._waiting: Waiting[_Row] = Waiting("the server stopped after a device check failed")
+        self._counted: tuple[Step, Step] | None = None
+        """The steps that run each row at its own count of a looped model's passes (`_counted_programs`), made
+        at the first step a row's request gives one."""
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
         """Called after each submission: an `Engine` serving this kind wakes to it
@@ -988,6 +1004,15 @@ class Server:
         page of each pool leaf (`dew.inference.pages.Transfers`); None without one."""
         if isinstance(rows, PagedRows) and rows.pages[0].host:
             self._host = {}
+
+    def _counted_programs(self) -> tuple[Step, Step]:
+        """The decoding and admitting steps that run each row at its own count of a looped model's passes
+        (`Dense.counted`), over the state's formats as the server's own steps: made at the first step a row's
+        request gives one, and kept, one program of every count."""
+        if self._counted is None:
+            step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
+            self._counted = dispatched(step), dispatched(admitting)
+        return self._counted
 
     def _move_programs(self, formats) -> None:
         """The programs that move row states between the cache and their store (`state_programs`) and the
@@ -1218,25 +1243,29 @@ class Server:
                 self._open()
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
-               key: int | jax.Array, adapter: str | None = None) -> Ticket:
+               key: int | jax.Array, adapter: str | None = None, loop_passes: int | None = None) -> Ticket:
         """Queue a single prompt from any thread. The ticket resolves to its `Generation` when all
         continuations finish. A zero token budget resolves immediately. Without an explicit budget
         the task's `max_new_tokens` or the remainder of its `max_length` applies.
 
         Use text, a token row or `ModelInputs` with standard positions and no media. Context and
-        block groups travel with the row. Set `adapter` for an `AdapterSet`, or omit it for the base."""
+        block groups travel with the row. Set `adapter` for an `AdapterSet`, or omit it for the base.
+        Set `loop_passes` to run a looped model's block that many passes for the request, from one to the
+        loop's count, or omit it for every pass: while a request of its rows gives one, the server steps
+        the one program that runs each row at its own count (`Dense.counted`), and the program of every
+        pass otherwise."""
         # One row's key, folded the way `RowPlan.keys` folds row zero.
-        return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter)
+        return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter, loop_passes)
 
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
-                  fold: int, adapter: str | None = None) -> Ticket:
+                  fold: int, adapter: str | None = None, passes: int | None = None) -> Ticket:
         """One ticket covers every continuation in draw order. Each continuation has its own pages."""
         if self.released:
             raise ValueError("a released server admits a request once reload hands it weights")
-        first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
+        first = self._prepared(prompt, max_new_tokens, seed, fold, adapter, passes=passes)
         ticket = self._queued(first)
         for continuation in range(1, self.n):
-            row = self._prepared(prompt, max_new_tokens, seed, fold, adapter, continuation)
+            row = self._prepared(prompt, max_new_tokens, seed, fold, adapter, continuation, passes)
             self._queued(dataclasses.replace(row, ticket=ticket, continuation=continuation))
         return ticket
 
@@ -1251,12 +1280,13 @@ class Server:
         return row.ticket
 
     def _prepared(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array, fold: int,
-                  adapter: str | None = None, continuation: int = 0) -> _Row:
+                  adapter: str | None = None, continuation: int = 0, passes: int | None = None) -> _Row:
         names = adapter_names(self.model)
         if adapter is not None and adapter not in names:
             raise ValueError(f"this server's model holds no adapter named {adapter!r}"
                              + (f": it holds {', '.join(names)}" if names else ""))
         chosen = -1 if adapter is None else names.index(adapter)
+        passes = self._own_passes(passes)
         positions = None
         context = None
         if isinstance(prompt, (str, ModelInputs)):
@@ -1305,11 +1335,15 @@ class Server:
         groups = {name: np.asarray(fields[name])[0][valid[0]].astype(np.int32)
                   for name in GROUPS if name in fields and name in self.group_fields}
         salt = b""
-        if context is not None or groups or self.keyed or chosen >= 0:
+        if context is not None or groups or self.keyed or chosen >= 0 or passes is not None:
             hasher = hashlib.blake2b(digest_size=16)
             if chosen >= 0:
                 # A prompt's keys are its adapter's: its prefix pages are shared under that adapter alone.
                 hasher.update(b"adapter" + np.int32(chosen).tobytes())
+            if passes is not None:
+                # A looped model's passes past a row's count write none of its keys, and a cache its passes
+                # share holds the last one's: its prefix pages are shared at its count alone.
+                hasher.update(b"passes" + np.int32(passes).tobytes())
             if self.keyed:
                 # A cached memory rounds by the request's own key (`dew.nn.kv_cache.ROUNDING_KEYS`), so the
                 # state after a prefix is that key's: the prefix is shared only under one key, a
@@ -1333,7 +1367,22 @@ class Server:
                 hasher.update(tokens[:reach].tobytes())
             salt = hasher.digest()
         return _Row(tokens, budget, seed, fold, Ticket(), context=context, salt=salt, groups=groups,
-                    adapter=chosen)
+                    adapter=chosen, passes=passes)
+
+    def _own_passes(self, passes: int | None) -> int | None:
+        """A request's count of a looped model's passes (`submit`'s `loop_passes`), None where it runs every
+        pass, a count of the loop's own among them; refused for a model that loops none of its layers, a loop
+        no count given per call runs (`looping.count_refusal`) and a count outside one to the loop's."""
+        if passes is None:
+            return None
+        loop = self.model.loop if isinstance(self.model, Looped) else None
+        refusal = ("the model loops none of its layers" if loop is None else count_refusal(loop))
+        if refusal is not None:
+            raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
+        assert loop is not None
+        if type(passes) is not int or not 1 <= passes <= loop.steps:
+            raise ValueError(f"loop_passes runs from 1 to the loop's {loop.steps} passes, got {passes!r}")
+        return None if passes == loop.steps else passes
 
     def _book_capture(self, slot: int, row: _Row) -> None:
         """Keep the state the call leaves in `slot` where the row's piece ends at a boundary it keeps
@@ -1432,11 +1481,16 @@ class Server:
                 self._resident, self._carried = self._restored(
                     self._resident, self._carried, self._states, *_padded(restores, self.slots, 0))
                 self._restores = []
+            # Each row at its own count of a looped model's passes while a seated row on any process gives
+            # one, the one program of every count, compiled at the first (`Dense.counted`).
+            counted = any(held["counted"] for held in said)
+            placement = dataclasses.replace(self.rows.placement, counted=counted)
             if admission is not None and self.prefill_mesh is not None:
-                admission = self._prefilled_elsewhere(admission)
-            program = self._step if admission is None else self._admitting
+                admission = self._prefilled_elsewhere(admission, placement)
+            step, admitting = self._counted_programs() if counted else (self._step, self._admitting)
+            program = step if admission is None else admitting
             error, (self._resident, self._carried, draws) = program(
-                self.model, self.variables, self.pad_id, self.rows.placement, self.decode_steps,
+                self.model, self.variables, self.pad_id, placement, self.decode_steps,
                 self._resident, self._carried, admission, self.transforms, self.stopping, self.grammar,
                 self.progress, self.sampling.head)
             if captures:
@@ -1479,13 +1533,14 @@ class Server:
             stack.enter_context(context)
         return stack
 
-    def _prefilled_elsewhere(self, admission: Admission) -> Admission:
-        """Transfer a row from the prefill mesh onto its serving slots."""
-        assert isinstance(self.rows.placement, Dense) and self.prefill_mesh is not None
+    def _prefilled_elsewhere(self, admission: Admission, placement: Placement) -> Admission:
+        """Transfer a row from the prefill mesh onto its serving slots, prefilled as the step's `placement`
+        prefills it."""
+        assert isinstance(placement, Dense) and self.prefill_mesh is not None
         rows = self._on_prefill_mesh(admission)
         with self._prefilling():
-            prefilled = self._prefill(self.model, self._prefill_variables, self.pad_id, self.rows.placement,
-                                      rows, self.progress)
+            prefilled = self._prefill(self.model, self._prefill_variables, self.pad_id, placement, rows,
+                                      self.progress)
         # Onto the decoding rows: the server's mesh's, or the default device's, where an unmeshed state is.
         return dataclasses.replace(admission, prefilled=_moved(
             prefilled, default_placement() if self._admitted is None else self._admitted,
@@ -1686,8 +1741,10 @@ class Server:
         widest = max((self._piece_end(row) - row.prefilled for waiting in pending for _, row in waiting),
                      default=0)
         fields = sorted({name for waiting in pending for _, row in waiting for name in row.groups})
+        # Whether a seated row runs a count of a looped model's passes of its own (`_Row.passes`).
+        counted = any(row.passes is not None for row in self._rows.values())
         return pending, {"busy": busy, "waiting": max(map(len, pending)), "widest": widest, "fields": fields,
-                         "restores": [list(pair) for pair in self._restores]}
+                         "restores": [list(pair) for pair in self._restores], "counted": counted}
 
     def _admit(self, pending: list[list[tuple[int, _Row]]], waiting_most: int, longest: int,
                grouped: list[str]) -> Admission | None:
@@ -1726,6 +1783,9 @@ class Server:
         history = np.zeros((count, capacity), np.int32)
         history_valid = np.zeros((count, capacity), bool)
         adapters = np.full((count,), -1, np.int32)
+        # A row of no count of its own runs every pass of a looped model's (`Slots.passes`).
+        loop = self.model.loop if isinstance(self.model, Looped) else None
+        passes = np.full((count,), 0 if loop is None else loop.steps, np.int32)
         cross = self.cross
         # Every piece carries its row's context, so a row continuing over a former occupant's slot,
         # or after shared prefix pages, reads its own; a row without one reads none.
@@ -1756,6 +1816,8 @@ class Server:
             history[index, capacity - len(row.prompt):] = row.prompt
             history_valid[index, capacity - len(row.prompt):] = True
             adapters[index] = row.adapter
+            if row.passes is not None:
+                passes[index] = row.passes
             if cross is not None and row.context is not None:
                 contexts[index, :len(row.context)] = row.context
                 context_lengths[index] = len(row.context)
@@ -1773,15 +1835,16 @@ class Server:
             history,
             history_valid,
             adapters,
+            passes,
             *([] if cross is None else [contexts, context_lengths]),
             *pieces.values(),
         ])
-        conditioning = {} if cross is None else {CONTEXT: placed[11], CONTEXT_LENGTHS: placed[12]}
+        conditioning = {} if cross is None else {CONTEXT: placed[12], CONTEXT_LENGTHS: placed[13]}
         fields = {VALIDITY_FIELD: placed[1], **dict(zip(pieces, placed[len(placed) - len(pieces):],
                                                           strict=True))}
         names = ("slots", "budgets", "keys", "tables", "cursors", "final", "history", "history_valid",
-                 "adapters")
-        return Admission(ModelInputs(placed[0], fields, conditioning), **dict(zip(names, placed[2:11],
+                 "adapters", "passes")
+        return Admission(ModelInputs(placed[0], fields, conditioning), **dict(zip(names, placed[2:12],
                                                                                    strict=True)))
 
     def _placed(self, local: list) -> list[jax.Array]:
