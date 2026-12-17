@@ -977,12 +977,14 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
     run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
     loop = model.loop
-    if loop.euler:
-        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
-                         "which fewer passes given per call would leave short of the block's output")
     known = decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
+    # A draft's first passes of an Euler loop are the short walk it asks, each a share of the loop's steps.
+    if loop.euler and not known:
+        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
+                         "which fewer passes given per call would leave short of the block's output: only a "
+                         "cached call's first passes (a draft's) take fewer")
     # A shared cache is a cached call's: an uncached call's passes keep none.
     if (decode and not known) or loop.exit_threshold is not None or loop.blocks is not None:
         raise ValueError("a loop runs a count of passes given per call uncached, or cached as a count it "

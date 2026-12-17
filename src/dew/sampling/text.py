@@ -760,7 +760,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
 
 
-def _shallow(run: strategies.Verify, steps: int, state: DecoderState, token: jax.Array, active: jax.Array,
+def _shallow(run: Callable[..., tuple[DecoderState, jax.Array, jax.Array | None]], steps: int,
+             state: DecoderState, token: jax.Array, active: jax.Array,
              passes: int) -> tuple[DecoderState, jax.Array]:
     """`DecodeOps.shallow`: `token` fed through the first `passes` of a loop's `steps` passes by `run`
     (`decode_ops`' call), its state and logits, over a cache no verify reads after it: no rebuild, the full
