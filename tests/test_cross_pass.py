@@ -817,6 +817,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
             assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_cpu_owned_lora_runs_banks_an_earlier_dew_wrote_resume_as_their_clocks_reached_rows(tmp_path):
     """A LoRA run over a loop passing messages on a clock of nine knots, its frozen base the CPU owns and
     stores in banks of its scanned runs (`Layout(host=("variables",))`, a bank's leaves its layers' on a
