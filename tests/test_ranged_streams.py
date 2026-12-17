@@ -625,11 +625,35 @@ RELEASED_MTP = (
 `model.safetensors.index.json`)."""
 
 
-@pytest.mark.parametrize(("trunk", "kind"), [(None, "full_attention"), (None, "linear_attention"),
-                                             ("full_attention", "linear_attention"),
+@pytest.mark.parametrize(("trunk", "kind"), [("qwen_sparse_attention", "linear_attention"),
                                              ("linear_attention", "full_attention")],
-                         ids=["the release's", "a delta net depth", "a delta net depth over full attention",
+                         ids=["a delta net depth over full attention",
                               "a full attention depth over delta nets"])
+def test_a_qwen4_exp_release_of_one_layer_kind_reads_its_prediction_layer_of_the_other(tmp_path, trunk, kind):
+    """A Qwen4-Exp release whose layers are of one kind and whose prediction layer is of the other
+    (`mtp.layer_types`) reads its depth as that kind, its mixer the kind's as the release states it: a delta
+    net's beside full attention alone, a full attention's beside delta nets alone (row 17290's review: the
+    depth's kind was read after the kinds' mixers, which read no field of a kind no layer held, and a full
+    attention depth was left unstated, which over delta nets alone builds their kind)."""
+    import json
+
+    from dew.nn.mixers.attention import QSAAttentionMixer
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+    config = json.loads((FIXTURES / "qwen4-exp-tiny" / "config.json").read_text())
+    config |= {"layer_types": [trunk] * len(config["layer_types"]), "mtp_num_hidden_layers": 1,
+               "mtp": {"hybrid": True, "layer_types": [kind], "mtp_use_hidden_state_from_layer": None,
+                       "num_hidden_layers": 1}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model = Pretrained.load(tmp_path, weights=False, dtype="float32").model
+    assert model.mtp_layer_type == kind
+    mixer = {"linear_attention": GatedDeltaNetMixer, "full_attention": QSAAttentionMixer}[kind]
+    assert isinstance(model.kind_of(kind).mixer, mixer)
+
+
+@pytest.mark.parametrize(("trunk", "kind"), [(None, "full_attention"), (None, "linear_attention"),
+                                             ("linear_attention", "full_attention")],
+                         ids=["the release's", "a delta net depth", "a full attention depth over delta nets"])
 def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_back(tmp_path, trunk, kind):
     """Qwen4-Exp's prediction layer, drawn beside the fixture's trunk (one depth over its streams, its gated
     head and grouped hidden norm, no final norm: `MTPBlock`), saved in the family's layout holds the
@@ -637,10 +661,9 @@ def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_ba
     decoder, its trunk's and its depth's logits its own exactly, its depth drafting a speculative decode that
     emits the greedy walk (row 17290: the release's prediction layer was left unread); a depth of the delta
     net's kind (`mtp_layer_type`) reads back as its own (its review: the depth's `layer_types` were left
-    unwritten), a depth of a kind no layer of a trunk of one kind holds among them (its next review: the
-    depth's kind was read after the kinds' mixers, and a full attention depth over delta nets read as theirs),
-    and a load keeping no depth reads the release as the trunk alone (`prediction_depths=0`: the nested
-    count was left at one)."""
+    unwritten), a full attention depth over a trunk of delta nets alone reads back as its own (its next
+    review: it was left unstated, which over delta nets alone builds their kind), and a load keeping no depth
+    reads the release as the trunk alone (`prediction_depths=0`: the nested count was left at one)."""
     from safetensors import safe_open
 
     from dew.sampling import Sample, Sampling, Speculative, generate
