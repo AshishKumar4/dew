@@ -125,9 +125,7 @@ fn validate_launch_dims(desc: &LaunchDescriptor) -> Result<XLA_FFI_LaunchDims, S
         i32::try_from(v).map_err(|_| format!("launch dimension {label}={v} exceeds i32::MAX"))
     };
     let [cx, cy, cz] = desc.cluster;
-    let cluster = if cx == 0 && cy == 0 && cz == 0 {
-        XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
-    } else if cx == 1 && cy == 1 && cz == 1 {
+    let cluster = if (cx == 0 && cy == 0 && cz == 0) || (cx == 1 && cy == 1 && cz == 1) {
         XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
     } else if cx == 0 || cy == 0 || cz == 0 {
         return Err(format!("invalid partial-zero cluster dims {:?}", desc.cluster));
