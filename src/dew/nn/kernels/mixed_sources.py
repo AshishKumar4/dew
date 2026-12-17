@@ -204,7 +204,7 @@ def _reference(read: _Read, sources, weights, queries, starts, bias, known, vali
         out = out + share * u
     if not read.stream:
         return (out,)
-    return out, sum(starts[0, s] * v for s, v in enumerate(values))
+    return out, _weighed(starts[0], values)
 
 
 # -- the walked read: its forward and reverse, each column walks and a row's arithmetic between them --
