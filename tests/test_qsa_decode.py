@@ -28,6 +28,7 @@ from dew.nn.qsa import (
     closed_windows_compact,
     decode_slots,
     qsa_selection,
+    window_keys,
     window_means,
     window_slots,
 )
@@ -58,9 +59,10 @@ CALLS = (
 from a call taking none (its slots -1)."""
 
 
-def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots):
-    """A dense cache's window means, their first slots and its slots' documents' first slots, as a store
-    keeps them (`KVStore.put_entries`), after a call writing keys at `slots`, and the call's keys' starts."""
+def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots, turn, indexer: QSAIndexer):
+    """A dense cache's window keys (`window_keys`, turned by `turn`), their first slots and its slots'
+    documents' first slots, as a store keeps them (`KVStore.put_entries`), after a call writing keys at
+    `slots`, and the call's keys' starts."""
     ratio, total = spec.indexer_compress_ratio, documents.shape[1]
     first = jnp.min(jnp.where(slots >= 0, slots, total), axis=1, keepdims=True)
     at = call_starts(slots, jnp.take_along_axis(documents, jnp.maximum(slots, 0), axis=1),
@@ -68,7 +70,7 @@ def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots):
                      jnp.take_along_axis(starts, jnp.clip(first - 1, 0, total - 1), axis=1))
     closing = closed_windows_compact(spec, slots, at)
     raw = jnp.take_along_axis(keys, window_slots(spec, closing)[..., None], axis=1)
-    written = window_means(spec, raw.reshape(*closing.shape, ratio, -1))
+    written = window_keys(indexer, window_means(spec, raw.reshape(*closing.shape, ratio, -1)), closing, turn)
     entries = jnp.where(closing >= 0, closing // ratio, -1)
     return (write_cache(blocks, written, entries), write_cache(firsts, closing, entries),
             write_cache(starts, at, slots), at)
@@ -92,12 +94,12 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
         return blocks * (1 + 0.01 * first[..., None]).astype(blocks.dtype)
 
     def written(module, blocks, firsts, starts, keys, documents, slots):
-        return cached(spec, blocks, firsts, starts, keys, documents, slots)
+        return cached(spec, blocks, firsts, starts, keys, documents, slots, turn, module)
 
     def stepped(module, blocks, firsts, keys, documents, place, start, query):
         start = jnp.where(place >= 0, start, 0)
         kept, count = (each[:, 0] for each in decode_slots(spec, query, blocks, firsts, start[:, None],
-                                                            place[:, None], turn, module))
+                                                            place[:, None], module))
         own = jnp.take_along_axis(documents, jnp.maximum(place, 0)[:, None], axis=1)
         visible = (jnp.arange(capacity)[None] <= place[:, None]) & (documents == own)
         return kept, count, qsa_selection(spec, query, keys, visible[:, None], turn, module)[:, 0]
@@ -207,7 +209,8 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     read them all through a `[B, S, 96]` mask), and its documents' first slots are carried by the slots it
     writes and its document continues the slot's before it, so no running scan, sort, top-k or reduction
     reads them (where each step ran a running maximum over the cache's documents, and a maximum over its
-    row's)."""
+    row's), and its windows wait normed and turned (`window_keys`), so no root or rotary angle is taken over
+    the 48 (where each step normed and turned every window again)."""
     from jax._src.interpreters import partial_eval
 
     capacity = 96
@@ -225,10 +228,13 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
             for var in eq.invars if isinstance(var.aval, ShapedArray)]
     products = [shape for name, shape in read if name == "dot_general"]
     scans = [(name, shape) for name, shape in read if capacity in shape and name in SCANS]
+    windows = capacity // QSA_FIELDS["indexer_compress_ratio"]
+    rebuilt = [(name, shape) for name, shape in read if name in ("rsqrt", "cos", "sin") and windows in shape]
     assert products and not [shape for shape in products if capacity in shape], products
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
     assert not scans, scans
+    assert not rebuilt, rebuilt
 
 
 def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():
@@ -269,11 +275,12 @@ def _negated(next_fun, args, kwargs, context):
 def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_cache_as_a_plain_step(caller):
     """A decoder of one QSA layer (its cache what its inputs write, none of its outputs), its cached steps'
     caller capturing its indexer's norm (`capture_intermediates`) or replacing what it returns
-    (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, their means as
-    the cache keeps them (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks
-    them by the replaced norm alone. Either way the cache keeps the windows' means, which no norm reads, so a
-    step after them, no longer observed or replaced, computes what a step of a run never observed or
-    replaced does, bit for bit."""
+    (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, from their raw
+    keys (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks them by the
+    replaced norm alone. Either way the cache keeps its windows as the norm's arithmetic forms them
+    (`QSAIndexer.canonical`), which no observed or replaced call of the norm reaches, so a step after them,
+    no longer observed or replaced, computes what a step of a run never observed or replaced does, bit for
+    bit."""
     capacity = 32
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32",
                     num_layers=1)
@@ -398,8 +405,8 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
         return blocks
 
     def step(module, blocks, firsts, starts, keys, documents, slots, query):
-        blocks, firsts, _, at = cached(spec, blocks, firsts, starts, keys, documents, slots)
-        return decode_slots(spec, query, blocks, firsts, at, slots, turn, module)
+        blocks, firsts, _, at = cached(spec, blocks, firsts, starts, keys, documents, slots, turn, module)
+        return decode_slots(spec, query, blocks, firsts, at, slots, module)
 
     variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
                                                     method=lambda module, x: module.pooled(module(x)[1])))

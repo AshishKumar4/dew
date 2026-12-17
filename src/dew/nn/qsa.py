@@ -21,12 +21,13 @@ The attention is Qwen3.5's gated attention under that selection, in place of the
 layer's visibility running in order over each document's real keys, so each block pools once
 (`qsa_selection`); a training call reads its selection as its keys' bits (`qsa_bits`). The indexer's raw
 keys and their places wait in the `cache` collection beside the layer's keys, at the same slots, as
-`index_keys` and `index_places`; where a query may discard a window, each window's raw keys' mean waits
-beside them from the call whose key closes it (`closed_windows`), so a decode step norms, turns and scores
-the cache's windows and reads its kept keys alone (`decode_slots`), no pass over its capacity. The cache
-holds what the keys alone define: its windows' membership is their documents' (`call_starts`), and their
-norm is each call's own, so a call observing or replacing the indexer's norm (`capture_intermediates`,
-`nn.intercept_methods`) changes no later call.
+`index_keys` and `index_places`; where a query may discard a window, each window's key waits beside them
+from the call whose key closes it (`closed_windows`, `window_keys`), so a decode step scores the cache's
+windows and reads its kept keys alone (`decode_slots`), no pass over its capacity. The cache holds what the
+keys alone define: its windows' membership is their documents' (`call_starts`), their norm the norm's
+arithmetic (`QSAIndexer.canonical`), so a call observing or replacing the indexer's norm
+(`capture_intermediates`, `nn.intercept_methods`) changes no later call, and reads its own windows from
+their raw keys (`window_keys`, traced).
 """
 
 from __future__ import annotations
@@ -126,6 +127,15 @@ class QSAIndexer(nn.Module):
     def pooled(self, keys):
         """A block's key from its raw keys' mean, normed: `[B, G, width]`."""
         return self.k_layernorm(keys, axes=(*RESIDUAL[:2], None))
+
+    def canonical(self, keys):
+        """`pooled`'s norm by its arithmetic alone (`RMSNorm.rows`' `whole`, the module call's own), no call
+        of the norm a caller observes or replaces (`capture_intermediates`, `nn.intercept_methods`): what a
+        cache keeps of a window, the same bits a call never observed or replaced computes."""
+        norm = self.k_layernorm
+        rows = norm.rows(keys.dtype, axes=(*RESIDUAL[:2], None))
+        assert rows is not None, "the indexer's key norm is plain RMS arithmetic (`RMSNorm.rows`)"
+        return rows.whole(keys, norm.weight(keys.shape[-1]))
 
 
 def _block_keys(indexer, mean, first, turn):
@@ -336,9 +346,18 @@ def closed_windows_compact(spec: QSA, slots, starts) -> jax.Array:
 
 def window_means(spec: QSA, keys) -> jax.Array:
     """The means `[B, S, width]` of windows of raw keys `keys` `[B, S, ratio, width]` (the slots from each's
-    first, `window_slots`), in fp32 rounded to the keys' dtype, as `qsa_bits` pools a document's windows:
-    what a cache keeps of a window, its norm and turn each reading call's own (`decode_slots`)."""
+    first, `window_slots`), in fp32 rounded to the keys' dtype, as `qsa_bits` pools a document's windows."""
     return keys.astype(jnp.promote_types(keys.dtype, jnp.float32)).mean(axis=2).astype(keys.dtype)
+
+
+def window_keys(indexer: QSAIndexer, means, firsts, turn, *, traced: bool = False) -> jax.Array:
+    """Windows' keys `[B, S, width]` from their raw keys' means `means` (`window_means`) and first slots
+    `firsts` `[B, S]` (-1 none), turned there by `turn`: normed by the norm's arithmetic alone
+    (`QSAIndexer.canonical`), what a cache keeps of a window as a call never observed nor replaced computes
+    it; or, `traced`, by the call's own norm (`QSAIndexer.pooled`, observed or replaced as its caller asks),
+    what a call observing or replacing it scores, from the windows' raw keys."""
+    normed = indexer.pooled(means) if traced else indexer.canonical(means)
+    return turn(normed, jnp.maximum(firsts, 0))
 
 
 def window_slots(spec: QSA, firsts) -> jax.Array:
@@ -349,31 +368,30 @@ def window_slots(spec: QSA, firsts) -> jax.Array:
     return at.reshape(firsts.shape[0], -1)
 
 
-def decode_slots(spec: QSA, query, blocks, firsts, start, place, turn, indexer: QSAIndexer):
+def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer):
     """Each decoding query's keys (the module doc's step 3) as the cache's slots `[B, Q, budget + ratio - 1]`
     it reads and their counts `[B, Q]`, its queries `[B, Q, heads, width]` turned already, each at slot
     `place` `[B, Q]` (-1 none) of a document from slot `start` `[B, Q]`: the windows of its document it sees
-    whole among its row's (their means `blocks` and first slots `firsts`, `closed_windows`' entries, each at
-    its own: a paged cache's entry another row left names another), normed and turned by `turn`
-    (`_block_keys`, the call's own), scored and kept as `qsa_bits` keeps a query's (`_windows_chosen`), then
+    whole among its row's (their keys `blocks` and first slots `firsts`, `closed_windows`' entries, each at
+    its own: a paged cache's entry another row left names another; `window_keys`), scored and kept as
+    `qsa_bits` keeps a query's (`_windows_chosen`), then
     its unfinished prefix, in slot order, the slots past the count 0: a decode step's one query, or a cached
     call's several (a speculative block's), each over its own."""
     batch, count = place.shape
-    chosen = _windows_chosen(spec, query, blocks, firsts, start, place, turn, indexer)
+    chosen = _windows_chosen(spec, query, blocks, firsts, start, place, indexer)
     kept = functools.partial(_kept_slots, ratio=spec.indexer_compress_ratio, kept=spec.blocks)
     slots, held = rows_mapped(kept, chosen.reshape(batch * count, -1), jnp.repeat(firsts, count, axis=0),
                               start.reshape(-1), place.reshape(-1))
     return slots.reshape(batch, count, -1), held.reshape(batch, count)
 
 
-def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, turn, indexer: QSAIndexer) -> jax.Array:
-    """Which of a row's cached windows (means `blocks` `[B, G, width]` from slots `firsts` `[B, G]`, each at
-    its own entry) each query `[B, Q, heads, width]` keeps `[B, Q, G]`: those of its document (from slot
-    `start` `[B, Q]`) it sees whole at its slot `place` `[B, Q]` (-1 none), normed and turned by `turn`
-    (`_block_keys`), scored and kept as `qsa_bits` keeps a query's, their scores and choice sown (`_sown`)."""
+def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer) -> jax.Array:
+    """Which of a row's cached windows (keys `blocks` `[B, G, width]` from slots `firsts` `[B, G]`, each at
+    its own entry, `window_keys`) each query `[B, Q, heads, width]` keeps `[B, Q, G]`: those of its document
+    (from slot `start` `[B, Q]`) it sees whole at its slot `place` `[B, Q]` (-1 none), scored and kept as
+    `qsa_bits` keeps a query's, their scores and choice sown (`_sown`)."""
     ratio = spec.indexer_compress_ratio
-    scores, agreements = _scores(spec, query, _block_keys(indexer, blocks, jnp.maximum(firsts, 0), turn),
-                                 indexer)
+    scores, agreements = _scores(spec, query, blocks, indexer)
     first = firsts[:, None, :]
     opened = first - start[..., None]
     own = firsts // ratio == jnp.arange(firsts.shape[1], dtype=firsts.dtype)
@@ -383,17 +401,17 @@ def _windows_chosen(spec: QSA, query, blocks, firsts, start, place, turn, indexe
     return top_k_keys(scores, complete, spec.blocks)
 
 
-def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, turn, indexer: QSAIndexer) -> KeyBits:
+def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: QSAIndexer) -> KeyBits:
     """A prompt piece's selected keys as bits over its row's cache (`KeyBits`, `selected_bits`): its queries
     `[P, Q, heads, width]` turned already, at slots `slots` `[P, Q]` (-1 padding), each keeping the
-    windows of its document it sees whole among its row's (means `blocks` `[P, G, width]`, first slots
-    `firsts` `[P, G]`, normed and turned by `turn`), as `decode_slots` keeps a decoding query's
+    windows of its document it sees whole among its row's (keys `blocks` `[P, G, width]`, first slots
+    `firsts` `[P, G]`, `window_keys`), as `decode_slots` keeps a decoding query's
     (`_windows_chosen`), and its unfinished prefix, each key's window its document's (`starts` `[P, T]`, its
     slots' documents' first slots) where the row holds it (`held` `[P, T]`): no `[P, Q, T]` mask formed, its
     words `[P, T / 32, Q]` what its attention reads."""
     ratio = spec.indexer_compress_ratio
     own = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
-    chosen = _windows_chosen(spec, query, blocks, firsts, own, slots, turn, indexer)
+    chosen = _windows_chosen(spec, query, blocks, firsts, own, slots, indexer)
     keys = jnp.arange(starts.shape[1], dtype=jnp.int32)[None]
     groups = jnp.where(held, (starts + (keys - starts) // ratio * ratio) // ratio, -1)
     prefix = own + (slots - own + 1) // ratio * ratio
