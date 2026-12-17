@@ -596,13 +596,15 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("entries", "picked"), [(1024, 256), (8192, 256), (32768, 256), (16384, 8192)])
-def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, picked):
+@pytest.mark.parametrize(("entries", "picked", "target"), [
+    (1024, 256, "sm90"), (8192, 256, "sm90"), (32768, 256, "sm90"), (16384, 8192, "sm90"),
+    (16384, 8192, "sm100"), (16384, 8192, "sm103")])
+def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, picked, target):
     """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top `picked`; 8192 a
     32768-token call's 4-token blocks, 32768 a 131072-token one's, 16384 a 65536-token one's keeping 8192)
-    compiled for a compile-only H100 (`kernel_compile.lowered_for`): its one Mosaic launch (`top_k_mask`, a
-    row its threads' registers hold, or a wider one's tiles walked, whatever it keeps) spilling nothing, and
-    no sort in the program. On B300s whose Auto data axis splits the rows, whose tensor axis splits a layer's
+    compiled for a compile-only H100, B200 or B300 (`kernel_compile.lowered_for`): its one Mosaic launch
+    (`top_k_mask`, a row its threads' registers hold, or a wider one's tiles walked, whatever it keeps)
+    spilling nothing, and no sort in the program. On B300s whose Auto data axis splits the rows, whose tensor axis splits a layer's
     heads (which the scores have summed), or of an Explicit tensor axis beside Auto data replicas, the launch
     on each device's own rows."""
     from kernel_compile import lowered_for
@@ -617,11 +619,11 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
 
     scores = jax.ShapeDtypeStruct((2, 512, entries), jnp.float32)
     keep = jax.ShapeDtypeStruct((2, 512, entries), jnp.bool_)
-    with generation.assumed("sm90"):
+    with generation.assumed(target):
         equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
     assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
         "top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
-    compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
+    compiled = lowered_for(chosen, (scores, keep), target).compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
     if entries == 8192:
