@@ -24,6 +24,7 @@ from jax.extend import core as jcore
 
 from dew.algebra import forms, parted
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written
+from dew.nn import programs
 from dew.nn.programs import shape_of
 
 
@@ -118,9 +119,10 @@ def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[in
         return None
     (at,) = readers
     equation = jaxpr.eqns[at]
-    if at in held or equation.primitive is not jax.lax.dot_general_p or equation.invars[0] is not row:
+    product = _contraction(equation)
+    if at in held or product is None or equation.invars[0] is not row:
         return None
-    (contracted, taken), batches = equation.params["dimension_numbers"]
+    (contracted, taken), batches = product.params["dimension_numbers"]
     table = equation.invars[1]
     rank = len(shape_of(row))
     if (any(batches) or tuple(contracted) != (rank - 1,) or tuple(taken) != (0,) or len(shape_of(table)) != 2
@@ -128,6 +130,30 @@ def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[in
             or forms.aval(table).dtype != jnp.float32):
         return None
     return at, table
+
+
+def _contraction(equation: jcore.JaxprEqn) -> jcore.JaxprEqn | None:
+    """The contraction `equation` computes of its own operands, in their order: itself where it is one, else
+    the one a call choosing by the platform it lowers for takes as its default, which is that contraction
+    alone (`precision.accumulated` under Dew's wide CPU arithmetic: a CPU's float64 sum, else the product as
+    written). None for any other equation."""
+    if equation.primitive is jax.lax.dot_general_p:
+        return equation
+    body = programs.purely_called(equation)
+    if body is None or not body.eqns:
+        return None
+    choice = body.eqns[-1]
+    default = forms.platform_default(choice, {out: each for each in body.eqns for out in each.outvars})
+    if default is None or choice.invars[1:] != body.invars or choice.outvars != body.outvars:
+        return None
+    branch = default.jaxpr
+    if len(branch.eqns) != 1:
+        return None
+    (product,) = branch.eqns
+    if (product.primitive is not jax.lax.dot_general_p or product.invars != branch.invars
+            or product.outvars != branch.outvars):
+        return None
+    return product
 
 
 def _producer(index: Index, atom) -> int | None:

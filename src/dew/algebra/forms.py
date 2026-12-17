@@ -263,7 +263,7 @@ def inlined(
     return run
 
 
-def _platform_default(equation: jcore.JaxprEqn,
+def platform_default(equation: jcore.JaxprEqn,
                       producers: Mapping[jcore.Var, jcore.JaxprEqn]) -> jcore.Jaxpr | None:
     """The branch a choice by the platform a program lowers for (`lax.platform_dependent`: a `cond` on a
     `platform_index`, `producers` mapping each value to its equation) takes on a platform it names no branch
@@ -370,7 +370,7 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
     producers = {out: equation for equation in jaxpr.eqns for out in equation.outvars}
 
     def inline(equation: jcore.JaxprEqn, operands: list) -> Sequence:
-        if (default := _platform_default(equation, producers)) is not None:
+        if (default := platform_default(equation, producers)) is not None:
             return call(default, equation.invars[1:], operands[1:])
         if given is not None and (kind := _walk_law(equation)) is not None:
             weight = equation.invars[kind.weight]
