@@ -23,7 +23,10 @@ use rime_canon::framing::to_hex;
 use thiserror::Error;
 
 use crate::engine::AlgebraError;
-use crate::store::{StoreError, read_framed_from_dirs, write_framed_file};
+use crate::store::{
+    MAX_VERDICT_BYTES, StoreError, encode_bounded_entry, read_bounded_regular_framed_file,
+    write_framed_file,
+};
 
 /// Magic prefix for compact binary verdict payloads stored inside `RIMEDER1` BLAKE3 frames.
 const VERDICT_PAYLOAD_MAGIC: &[u8; 8] = b"RIMEMLP1";
@@ -256,11 +259,9 @@ pub fn encode_verdict_payload(proposal: &MilpProposal) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decodes and strictly validates one `RIMEMLP1` payload against `expected_width`.
-pub fn decode_verdict_payload(raw: &[u8], expected_width: usize) -> Option<MilpProposal> {
-    let body_bytes = expected_width.checked_mul(8)?;
-    let expected_len = VERDICT_PAYLOAD_HEADER_BYTES.checked_add(body_bytes)?;
-    if raw.len() != expected_len {
+/// Decodes and strictly validates one `RIMEMLP1` payload regardless of column width.
+pub fn decode_verdict_payload_any_width(raw: &[u8]) -> Option<MilpProposal> {
+    if raw.len() < VERDICT_PAYLOAD_HEADER_BYTES {
         return None;
     }
     if &raw[0..8] != VERDICT_PAYLOAD_MAGIC {
@@ -291,13 +292,16 @@ pub fn decode_verdict_payload(raw: &[u8], expected_width: usize) -> Option<MilpP
         }
         _ => return None,
     };
-    let width = u64::from_le_bytes(raw[29..37].try_into().ok()?);
-    if width != expected_width as u64 {
+    let width_u64 = u64::from_le_bytes(raw[29..37].try_into().ok()?);
+    let width = usize::try_from(width_u64).ok()?;
+    let body_bytes = width.checked_mul(8)?;
+    let expected_len = VERDICT_PAYLOAD_HEADER_BYTES.checked_add(body_bytes)?;
+    if raw.len() != expected_len {
         return None;
     }
-    let mut col_values = Vec::with_capacity(expected_width);
+    let mut col_values = Vec::with_capacity(width);
     let mut pos = VERDICT_PAYLOAD_HEADER_BYTES;
-    for _ in 0..expected_width {
+    for _ in 0..width {
         let v = f64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?);
         if !v.is_finite() {
             return None;
@@ -310,6 +314,11 @@ pub fn decode_verdict_payload(raw: &[u8], expected_width: usize) -> Option<MilpP
         col_values,
         dual_bound,
     })
+}
+
+/// Decodes and strictly validates one `RIMEMLP1` payload against `expected_width`.
+pub fn decode_verdict_payload(raw: &[u8], expected_width: usize) -> Option<MilpProposal> {
+    decode_verdict_payload_any_width(raw).filter(|p| p.col_values.len() == expected_width)
 }
 
 /// On-disk verdict cache backed by `RIMEDER1` BLAKE3-verified atomic files (`crate::store`).
@@ -334,24 +343,31 @@ impl DiskVerdictCache {
         }
     }
 
-    fn entry_filename(key: &[u8; 32]) -> String {
+    pub fn entry_filename(key: &[u8; 32]) -> String {
         format!("{}.bin", to_hex(key))
     }
 }
 
 impl VerdictCache for DiskVerdictCache {
     fn read(&self, key: &[u8; 32], width: usize) -> VerdictLookup {
-        let dirs: Vec<&Path> = self.search_dirs.iter().map(PathBuf::as_path).collect();
         let fname = Self::entry_filename(key);
-        match read_framed_from_dirs(&dirs, &fname, key) {
-            Ok(Some((_, payload))) => match decode_verdict_payload(&payload, width) {
-                Some(proposal) => VerdictLookup::Held(proposal),
-                None => VerdictLookup::Refused,
-            },
-            Ok(None) => VerdictLookup::Missing,
-            Err(StoreError::NotFound(_)) => VerdictLookup::Missing,
-            Err(_) => VerdictLookup::Refused,
+        for dir in &self.search_dirs {
+            let path = dir.join(&fname);
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return VerdictLookup::Refused,
+            };
+            match read_bounded_regular_framed_file(file, key, MAX_VERDICT_BYTES) {
+                Ok(payload) => match decode_verdict_payload(&payload, width) {
+                    Some(proposal) => return VerdictLookup::Held(proposal),
+                    None => return VerdictLookup::Refused,
+                },
+                Err(StoreError::NotFound(_)) => continue,
+                Err(_) => return VerdictLookup::Refused,
+            }
         }
+        VerdictLookup::Missing
     }
 
     fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
@@ -361,6 +377,9 @@ impl VerdictCache for DiskVerdictCache {
         let Some(payload) = encode_verdict_payload(proposal) else {
             return;
         };
+        if encode_bounded_entry(key, &payload, MAX_VERDICT_BYTES).is_none() {
+            return;
+        }
         let path = dir.join(Self::entry_filename(key));
         // Best-effort cache write (e.g., read-only store directory never aborts an extraction).
         let _ = write_framed_file(&path, key, &payload);

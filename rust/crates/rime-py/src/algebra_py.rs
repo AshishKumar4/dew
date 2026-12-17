@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList};
 
 use rime_algebra::ast::{
     Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec, compile_runtime_ruleset,
@@ -41,6 +41,9 @@ pub(crate) fn val_err(msg: impl ToString) -> PyErr {
 fn store_err(err: StoreError) -> PyErr {
     match err {
         StoreError::Torn(msg) => StoreTornError::new_err(msg),
+        StoreError::UnsupportedVersion { .. } | StoreError::PayloadLengthMismatch { .. } => {
+            StoreTornError::new_err(err.to_string())
+        }
         StoreError::Io(msg) => PyOSError::new_err(msg),
         other => PyValueError::new_err(other.to_string()),
     }
@@ -1052,6 +1055,138 @@ fn algebra_store_read_from_dirs<'py>(
     }
 }
 
+fn extract_finite_json_number(val: &Bound<'_, PyAny>) -> Option<f64> {
+    if val.is_instance_of::<PyBool>() {
+        return None;
+    }
+    if !(val.is_instance_of::<PyInt>() || val.is_instance_of::<PyFloat>()) {
+        return None;
+    }
+    let num = val.extract::<f64>().ok()?;
+    num.is_finite().then_some(num)
+}
+
+type ParsedVerdict = (f64, Vec<f64>, Option<f64>);
+
+fn verdict_entry_key(name: &str) -> ([u8; 32], bool) {
+    if name.len() == 64
+        && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && let Some(raw_key) = from_hex(name)
+    {
+        return (raw_key, true);
+    }
+    (store::derive_entry_key(name), false)
+}
+
+fn parse_verdict_payload_json(py: Python<'_>, payload: &[u8]) -> Option<ParsedVerdict> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let json_mod = py.import("json").ok()?;
+    let parsed = json_mod.call_method1("loads", (text,)).ok()?;
+    let record = parsed.downcast::<PyDict>().ok()?;
+    let format_val = record.get_item("format").ok()??;
+    if format_val.is_instance_of::<PyBool>() || !format_val.is_instance_of::<PyInt>() {
+        return None;
+    }
+    if format_val.extract::<i64>().ok() != Some(store::VERDICT_FORMAT_VERSION) {
+        return None;
+    }
+    let optimum_obj = record.get_item("optimum").ok()??;
+    let optimum = extract_finite_json_number(&optimum_obj)?;
+    let chosen_obj = record.get_item("chosen").ok()??;
+    let chosen_list = chosen_obj.downcast::<PyList>().ok()?;
+    let mut chosen = Vec::with_capacity(chosen_list.len());
+    for elem in chosen_list.iter() {
+        chosen.push(extract_finite_json_number(&elem)?);
+    }
+    let dual_bound = match record.get_item("dual_bound").ok()? {
+        Some(val) if !val.is_none() => Some(extract_finite_json_number(&val)?),
+        _ => None,
+    };
+    Some((optimum, chosen, dual_bound))
+}
+
+fn parse_verdict_payload(
+    py: Python<'_>,
+    is_binary: bool,
+    payload: &[u8],
+) -> Option<ParsedVerdict> {
+    if is_binary {
+        let proposal = rime_algebra::milp::decode_verdict_payload_any_width(payload)?;
+        return Some((proposal.objective, proposal.col_values, proposal.dual_bound));
+    }
+    parse_verdict_payload_json(py, payload)
+}
+
+#[pyfunction]
+fn algebra_store_key_hex(name: &str) -> String {
+    store::derive_entry_key_hex(name)
+}
+
+#[pyfunction]
+fn algebra_store_verify_verdict_bytes(py: Python<'_>, name: &str, raw: &[u8]) -> bool {
+    let (key, is_binary) = verdict_entry_key(name);
+    let Ok(payload) = store::decode_bounded_entry(&key, raw, store::MAX_VERDICT_BYTES) else {
+        return false;
+    };
+    parse_verdict_payload(py, is_binary, payload).is_some()
+}
+
+fn read_verdict_file_inner(
+    py: Python<'_>,
+    name: &str,
+    path: &str,
+) -> Result<Option<ParsedVerdict>, store::StoreError> {
+    let (key, is_binary) = verdict_entry_key(name);
+    let path_buf = PathBuf::from(path);
+    let payload = match py.allow_threads(move || {
+        let file = crate::store_io::open_regular_nofollow(&path_buf)?;
+        store::read_bounded_regular_framed_file(file, &key, store::MAX_VERDICT_BYTES)
+    }) {
+        Ok(bytes) => bytes,
+        Err(store::StoreError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match parse_verdict_payload(py, is_binary, &payload) {
+        Some(parsed) => Ok(Some(parsed)),
+        None => Err(store::StoreError::Torn("malformed verdict payload".into())),
+    }
+}
+
+#[pyfunction]
+fn algebra_store_verify_verdict_file(py: Python<'_>, name: &str, path: &str) -> bool {
+    matches!(read_verdict_file_inner(py, name, path), Ok(Some(_)))
+}
+
+#[pyfunction]
+fn algebra_store_read_verdict_file(
+    py: Python<'_>,
+    name: &str,
+    path: &str,
+) -> PyResult<Option<ParsedVerdict>> {
+    read_verdict_file_inner(py, name, path).map_err(store_err)
+}
+
+#[pyfunction]
+fn algebra_store_write_verdict_file(
+    py: Python<'_>,
+    name: &str,
+    path: &str,
+    payload: &[u8],
+) -> PyResult<bool> {
+    let (key, _) = verdict_entry_key(name);
+    let path_buf = PathBuf::from(path);
+    let owned = payload.to_vec();
+    py.allow_threads(move || {
+        crate::store_io::write_bounded_nofollow_file(
+            &path_buf,
+            &key,
+            &owned,
+            store::MAX_VERDICT_BYTES,
+        )
+    })
+    .map_err(store_err)
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
@@ -1174,6 +1309,8 @@ fn algebra_lag_cancels(
 
 pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ALGEBRA_STORE_FORMAT_VERSION", store::STORE_FORMAT_VERSION)?;
+    m.add("ALGEBRA_VERDICT_FORMAT", store::VERDICT_FORMAT_VERSION)?;
+    m.add("ALGEBRA_MAX_VERDICT_BYTES", store::MAX_VERDICT_BYTES)?;
 
     m.add(
         "GreedyDearerError",
@@ -1190,11 +1327,16 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_smt_audit_runtime, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_product_work, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_plan_contraction_sums, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_key_hex, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_encode, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_decode, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_write_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_read_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_read_from_dirs, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_file, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_read_verdict_file, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_write_verdict_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_axis_moves, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_lag_cancels, m)?)?;
     Ok(())

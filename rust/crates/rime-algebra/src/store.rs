@@ -10,13 +10,28 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rime_canon::framing::to_hex;
+use rime_canon::framing::{DigestWriter, to_hex};
 use thiserror::Error;
 
 pub const STORE_MAGIC: &[u8; 8] = b"RIMEDER1";
 pub const STORE_FORMAT_VERSION: u32 = 1;
+pub const STORE_KEY_DOMAIN: &str = "dew.algebra.stored.v1";
+pub const VERDICT_FORMAT_VERSION: i64 = 2;
+pub const MAX_VERDICT_BYTES: usize = 16 * 1024 * 1024;
 const HEADER_BYTES: usize = 8 + 4 + 32 + 8;
 const CHECKSUM_BYTES: usize = 32;
+
+/// Derives the 32-byte domain-separated BLAKE3 key binding a `RIMEDER1` frame to `name`.
+pub fn derive_entry_key(name: &str) -> [u8; 32] {
+    let mut w = DigestWriter::new(STORE_KEY_DOMAIN.as_bytes());
+    w.write_bytes(name.as_bytes());
+    w.finalize().0
+}
+
+/// Hex-encoded 32-byte domain-separated BLAKE3 key binding a `RIMEDER1` frame to `name`.
+pub fn derive_entry_key_hex(name: &str) -> String {
+    to_hex(&derive_entry_key(name))
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -236,6 +251,19 @@ pub fn write_framed_file(
     Ok(())
 }
 
+/// Encodes one `RIMEDER1` frame if its framed size fits within `max_bytes`, returning `None`
+/// without allocating a frame when it exceeds `max_bytes`.
+pub fn encode_bounded_entry(
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if payload.len().saturating_add(HEADER_BYTES + CHECKSUM_BYTES) > max_bytes {
+        return None;
+    }
+    Some(encode_entry(key_digest, payload))
+}
+
 /// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` (returning `StoreError::NotFound` if
 /// absent and `StoreError::Torn` if truncated/corrupted/wrong-key).
 pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
@@ -247,6 +275,48 @@ pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, S
         Err(err) => return Err(StoreError::Io(err.to_string())),
     };
     Ok(decode_entry(key_digest, &raw)?.to_vec())
+}
+
+/// Verifies that `raw` stays within `max_bytes` before BLAKE3-verifying and decoding one
+/// `RIMEDER1` frame bound to `key_digest`.
+pub fn decode_bounded_entry<'a>(
+    key_digest: &[u8; 32],
+    raw: &'a [u8],
+    max_bytes: usize,
+) -> Result<&'a [u8], StoreError> {
+    if raw.len() > max_bytes {
+        return Err(StoreError::Torn(format!(
+            "entry frame exceeds maximum size ({} > {max_bytes} bytes)",
+            raw.len()
+        )));
+    }
+    decode_entry(key_digest, raw)
+}
+
+/// Reads and BLAKE3-verifies one `RIMEDER1` frame from an already-opened descriptor, checking
+/// regular-file mode and bounding both allocation and read bytes to `max_bytes`.
+pub fn read_bounded_regular_framed_file(
+    file: std::fs::File,
+    key_digest: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let open_meta = file.metadata().map_err(|err| StoreError::Io(err.to_string()))?;
+    if !open_meta.is_file() {
+        return Err(StoreError::Torn("entry path is not a regular file".into()));
+    }
+    let limit = max_bytes as u64;
+    if open_meta.len() > limit {
+        return Err(StoreError::Torn(format!(
+            "entry exceeds maximum size ({} > {max_bytes} bytes)",
+            open_meta.len()
+        )));
+    }
+    let initial_cap = usize::try_from(open_meta.len().min(64 * 1024)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| StoreError::Io(err.to_string()))?;
+    Ok(decode_bounded_entry(key_digest, &raw, max_bytes)?.to_vec())
 }
 
 /// Searches `dirs` in priority order for `filename`, reading and BLAKE3-verifying the first found
@@ -313,6 +383,37 @@ mod tests {
             .expect("shipped fallback hit");
         assert_eq!(found.0, shipped_file);
         assert_eq!(found.1, payload);
+
+        let derived = derive_entry_key("0123456789abcdef0123456789abcdef01234567");
+        let reg_file = dir_a.join("derived_key.json");
+        write_framed_file(&reg_file, &derived, payload).unwrap();
+        let f_ok = std::fs::File::open(&reg_file).unwrap();
+        assert_eq!(
+            read_bounded_regular_framed_file(f_ok, &derived, MAX_VERDICT_BYTES).unwrap(),
+            payload
+        );
+        let f_small = std::fs::File::open(&reg_file).unwrap();
+        assert!(matches!(
+            read_bounded_regular_framed_file(f_small, &derived, 16),
+            Err(StoreError::Torn(_))
+        ));
+        #[cfg(unix)]
+        {
+            let f_dir = std::fs::File::open(&dir_a).unwrap();
+            assert!(matches!(
+                read_bounded_regular_framed_file(f_dir, &derived, MAX_VERDICT_BYTES),
+                Err(StoreError::Torn(_))
+            ));
+        }
+        assert!(encode_bounded_entry(&derived, payload, 16).is_none());
+        assert_eq!(
+            encode_bounded_entry(&derived, payload, MAX_VERDICT_BYTES),
+            Some(encode_entry(&derived, payload))
+        );
+        assert!(matches!(
+            decode_bounded_entry(&key, &encoded, encoded.len() - 1),
+            Err(StoreError::Torn(_))
+        ));
 
         // Concurrent writers racing on the exact same key and path must never collide on a shared
         // temp inode or leave torn bytes / stray `.tmp` files behind.

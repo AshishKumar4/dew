@@ -260,6 +260,7 @@ name = "rime-py"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libc",
  "pyo3",
  "rime-algebra",
  "rime-canon",

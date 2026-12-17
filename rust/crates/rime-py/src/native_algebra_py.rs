@@ -17,9 +17,7 @@ use rime_algebra::egraph::driver::{
 };
 use rime_algebra::egraph::session::{NativeSession, TypedNodeDef, TypedRegionJob, TypedSeed};
 use rime_algebra::engine::{DEFAULT_SATURATION, Saturation};
-use rime_algebra::milp::{
-    DiskVerdictCache, MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
-};
+use rime_algebra::milp::{MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry};
 use rime_algebra::pricing::ChunkPriceSpec;
 use rime_algebra::scan_rules::ChunkSpec;
 use rime_algebra::schema::{ALL_CTORS, ALL_FUNCS, ALL_RELS, CtorId};
@@ -30,6 +28,7 @@ use crate::algebra_py::{
     alg_err, build_price_spec, cost_to_py, parse_schedule, report_to_py, val_err,
 };
 use crate::facts_py::{PyWork, extract_target};
+use crate::store_io::SafeDiskVerdictCache;
 
 const _: fn() = || {
     fn assert_send<T: Send>() {}
@@ -253,11 +252,11 @@ fn parse_milp_options(
 fn build_verdict_cache(
     writable_dir: Option<String>,
     fallback_dirs: Vec<String>,
-) -> Option<DiskVerdictCache> {
+) -> Option<SafeDiskVerdictCache> {
     if writable_dir.is_none() && fallback_dirs.is_empty() {
         return None;
     }
-    Some(DiskVerdictCache::new(
+    Some(SafeDiskVerdictCache::new(
         writable_dir.map(PathBuf::from),
         fallback_dirs.into_iter().map(PathBuf::from).collect(),
     ))

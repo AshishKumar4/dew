@@ -284,12 +284,13 @@ def entry(path: str | os.PathLike) -> bool:
 
 def _store_key(name: str) -> str:
     """Domain-separated 32-byte BLAKE3 key hex binding `RIMEDER1` frames to `name`."""
-    return _rime.blake3_domain_bytes("dew.algebra.stored.v1", name.encode("utf-8"))
+    return _rime.algebra_store_key_hex(name)
 
 
 def _decode_payload(payload: bytes, layout: int = FORMAT) -> dict:
     record = json.loads(payload.decode("utf-8"))
-    if not isinstance(record, dict) or record.get("format") != layout:
+    fmt = record.get("format") if isinstance(record, dict) else None
+    if not isinstance(record, dict) or type(fmt) is not int or fmt != layout:
         raise ValueError("an entry of another layout")
     return record
 

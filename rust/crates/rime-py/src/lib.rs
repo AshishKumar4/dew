@@ -5,6 +5,7 @@ mod algebra_proofs_py;
 mod algebra_py;
 mod facts_py;
 mod native_algebra_py;
+mod store_io;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
