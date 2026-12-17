@@ -385,16 +385,17 @@ def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another
 
 
 def vocabulary_products(jaxpr, vocab: int) -> int:
-    """The products of `jaxpr`, at any depth, that make a row of logits over the `vocab` (a head's)."""
+    """The products of `jaxpr`, at any depth, that make a row of logits over the `vocab` (a head's), as a
+    call runs them: a branch of a `cond` alone, the one that runs the most."""
     count = 0
     for equation in jaxpr.eqns:
         if equation.primitive.name == "dot_general" and equation.outvars[0].aval.shape[-1:] == (vocab,):
             count += 1
-        for param in equation.params.values():
-            for held in param if isinstance(param, (tuple, list)) else (param,):
-                inner = getattr(held, "jaxpr", held)
-                if hasattr(inner, "eqns"):
-                    count += vocabulary_products(inner, vocab)
+        inner = [getattr(held, "jaxpr", held) for param in equation.params.values()
+                 for held in (param if isinstance(param, (tuple, list)) else (param,))]
+        counts = [vocabulary_products(held, vocab) for held in inner if hasattr(held, "eqns")]
+        if counts:
+            count += max(counts) if equation.primitive.name == "cond" else sum(counts)
     return count
 
 
