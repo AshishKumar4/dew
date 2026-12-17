@@ -2297,82 +2297,118 @@ fn algebra_store_read_from_dirs<'py>(
     }
 }
 
-fn is_finite_json_number(val: &Bound<'_, PyAny>) -> bool {
-    if val.is_instance_of::<PyBool>() {
-        return false;
+fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    if !(val.is_instance_of::<PyInt>() || val.is_instance_of::<PyFloat>()) {
-        return false;
-    }
-    val.extract::<f64>().is_ok_and(f64::is_finite)
-}
-
-fn validate_verdict_payload_json(py: Python<'_>, payload: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return false;
-    };
-    let Ok(json_mod) = py.import("json") else {
-        return false;
-    };
-    let Ok(parsed) = json_mod.call_method1("loads", (text,)) else {
-        return false;
-    };
-    let Ok(record) = parsed.downcast::<PyDict>() else {
-        return false;
-    };
-    let Ok(Some(format_val)) = record.get_item("format") else {
-        return false;
-    };
-    if format_val.is_instance_of::<PyBool>() || !format_val.is_instance_of::<PyInt>() {
-        return false;
-    }
-    if format_val.extract::<i64>().ok() != Some(store::VERDICT_FORMAT_VERSION) {
-        return false;
-    }
-    let Ok(Some(optimum)) = record.get_item("optimum") else {
-        return false;
-    };
-    if !is_finite_json_number(&optimum) {
-        return false;
-    }
-    let Ok(Some(chosen_obj)) = record.get_item("chosen") else {
-        return false;
-    };
-    let Ok(chosen) = chosen_obj.downcast::<PyList>() else {
-        return false;
-    };
-    for elem in chosen.iter() {
-        if !is_finite_json_number(&elem) {
-            return false;
+    match opts.open(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(store::StoreError::NotFound(path.display().to_string()))
+        }
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(store::StoreError::Torn(
+                    "entry path is a symbolic link".into(),
+                ));
+            }
+            Err(store::StoreError::Io(err.to_string()))
         }
     }
-    if let Ok(Some(dual_bound)) = record.get_item("dual_bound")
-        && !dual_bound.is_none()
-        && !is_finite_json_number(&dual_bound)
-    {
-        return false;
+}
+
+fn extract_finite_json_number(val: &Bound<'_, PyAny>) -> Option<f64> {
+    if val.is_instance_of::<PyBool>() {
+        return None;
     }
-    true
+    if !(val.is_instance_of::<PyInt>() || val.is_instance_of::<PyFloat>()) {
+        return None;
+    }
+    let num = val.extract::<f64>().ok()?;
+    num.is_finite().then_some(num)
+}
+
+type ParsedVerdict = (f64, Vec<f64>, Option<f64>);
+
+fn parse_verdict_payload_json(py: Python<'_>, payload: &[u8]) -> Option<ParsedVerdict> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let json_mod = py.import("json").ok()?;
+    let parsed = json_mod.call_method1("loads", (text,)).ok()?;
+    let record = parsed.downcast::<PyDict>().ok()?;
+    let format_val = record.get_item("format").ok()??;
+    if format_val.is_instance_of::<PyBool>() || !format_val.is_instance_of::<PyInt>() {
+        return None;
+    }
+    if format_val.extract::<i64>().ok() != Some(store::VERDICT_FORMAT_VERSION) {
+        return None;
+    }
+    let optimum_obj = record.get_item("optimum").ok()??;
+    let optimum = extract_finite_json_number(&optimum_obj)?;
+    let chosen_obj = record.get_item("chosen").ok()??;
+    let chosen_list = chosen_obj.downcast::<PyList>().ok()?;
+    let mut chosen = Vec::with_capacity(chosen_list.len());
+    for elem in chosen_list.iter() {
+        chosen.push(extract_finite_json_number(&elem)?);
+    }
+    let dual_bound = match record.get_item("dual_bound").ok()? {
+        Some(val) if !val.is_none() => Some(extract_finite_json_number(&val)?),
+        _ => None,
+    };
+    Some((optimum, chosen, dual_bound))
+}
+
+#[pyfunction]
+fn algebra_store_key_hex(name: &str) -> String {
+    store::derive_entry_key_hex(name)
 }
 
 #[pyfunction]
 fn algebra_store_verify_verdict_bytes(py: Python<'_>, name: &str, raw: &[u8]) -> bool {
     let key = store::derive_entry_key(name);
-    let Ok(payload) = store::decode_entry(&key, raw) else {
+    let Ok(payload) = store::decode_bounded_entry(&key, raw, store::MAX_VERDICT_BYTES) else {
         return false;
     };
-    validate_verdict_payload_json(py, payload)
+    parse_verdict_payload_json(py, payload).is_some()
+}
+
+fn read_verdict_file_inner(
+    py: Python<'_>,
+    name: &str,
+    path: &str,
+) -> Result<Option<ParsedVerdict>, store::StoreError> {
+    let key = store::derive_entry_key(name);
+    let path_buf = PathBuf::from(path);
+    let payload = match py.allow_threads(move || {
+        let file = open_regular_nofollow(&path_buf)?;
+        store::read_bounded_regular_framed_file(file, &key, store::MAX_VERDICT_BYTES)
+    }) {
+        Ok(bytes) => bytes,
+        Err(store::StoreError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match parse_verdict_payload_json(py, &payload) {
+        Some(parsed) => Ok(Some(parsed)),
+        None => Err(store::StoreError::Torn("malformed verdict payload".into())),
+    }
 }
 
 #[pyfunction]
 fn algebra_store_verify_verdict_file(py: Python<'_>, name: &str, path: &str) -> bool {
-    let key = store::derive_entry_key(name);
-    let path_buf = PathBuf::from(path);
-    let Ok(payload) = py.allow_threads(move || store::read_regular_framed_file(&path_buf, &key))
-    else {
-        return false;
-    };
-    validate_verdict_payload_json(py, &payload)
+    matches!(read_verdict_file_inner(py, name, path), Ok(Some(_)))
+}
+
+#[pyfunction]
+fn algebra_store_read_verdict_file(
+    py: Python<'_>,
+    name: &str,
+    path: &str,
+) -> PyResult<Option<ParsedVerdict>> {
+    read_verdict_file_inner(py, name, path).map_err(store_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -3169,6 +3205,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ALGEBRA_WHOLE", PyApart { inner: proofs::WHOLE })?;
     m.add("ALGEBRA_STORE_FORMAT_VERSION", store::STORE_FORMAT_VERSION)?;
     m.add("ALGEBRA_VERDICT_FORMAT", store::VERDICT_FORMAT_VERSION)?;
+    m.add("ALGEBRA_MAX_VERDICT_BYTES", store::MAX_VERDICT_BYTES)?;
 
     m.add(
         "GreedyDearerError",
@@ -3203,6 +3240,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_derive_scan_token, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_derive_scan_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_run_custom_saturation, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_key_hex, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_encode, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_decode, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_write_file, m)?)?;
@@ -3210,6 +3248,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_store_read_from_dirs, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_file, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_read_verdict_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_log2_ceil, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_floor_log2, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_count_log2_ceil, m)?)?;
