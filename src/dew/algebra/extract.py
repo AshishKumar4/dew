@@ -55,6 +55,8 @@ FEASIBLE = 1e-6
 (1e-7), below any price difference a level resolves (a millionth of its unit)."""
 
 HIGHS_DEFAULTS = ("random_seed", "parallel", "threads", "time_limit", "mip_max_nodes",
+                  "mip_abs_gap", "mip_feasibility_tolerance",
+                  "primal_feasibility_tolerance", "dual_feasibility_tolerance",
                   "simplex_iteration_limit", "ipm_iteration_limit")
 """HiGHS's options a solve runs under that the oracle's (`Passes.oracle`) do not set."""
 

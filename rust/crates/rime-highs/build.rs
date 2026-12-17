@@ -104,17 +104,6 @@ fn cache_root() -> PathBuf {
 }
 
 fn resolve_highs_source() -> PathBuf {
-    println!("cargo:rerun-if-env-changed=DEW_HIGHS_SRC");
-    if let Ok(explicit) = env::var("DEW_HIGHS_SRC") {
-        let p = PathBuf::from(explicit);
-        assert!(
-            p.join("CMakeLists.txt").is_file(),
-            "DEW_HIGHS_SRC={} does not contain CMakeLists.txt",
-            p.display()
-        );
-        return p;
-    }
-
     // Sanity-check pure-Rust SHA-256 against NIST "abc" vector before trusting verification.
     assert_eq!(
         sha256_hex(b"abc"),

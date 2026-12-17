@@ -829,13 +829,13 @@ def shared_component_28(p0, p1, p2, p3):
 
 def shared_component_29(p0, p2, p3, p1):
     v0 = lax.reduce_max_p.bind(p0, axes=p1, out_sharding=None)
-    v1 = _generated.bound(lax.add_p, np.array(float.fromhex('0x1.0000000000000p+3'), dtype=p2.dtype), p3)
+    v1 = _generated.bound(lax.add_p, p2, np.array(float.fromhex('0x1.0000000000000p+3'), dtype=p3.dtype))
     v2 = _generated.bound(lax.gt_p, v0, v1)
-    v3 = _generated.bound(lax.max_p, p3, v0)
-    v4 = _generated.bound(lax.select_n_p, v2, p3, v3)
-    v5 = _generated.bound(lax.max_p, v4, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=p2.dtype))
-    v6 = _generated.bound(lax.max_p, v5, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=p2.dtype))
-    v7 = _generated.bound(lax.sub_p, p3, v6)
+    v3 = _generated.bound(lax.max_p, p2, v0)
+    v4 = _generated.bound(lax.select_n_p, v2, p2, v3)
+    v5 = _generated.bound(lax.max_p, v4, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=p3.dtype))
+    v6 = _generated.bound(lax.max_p, v5, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=p3.dtype))
+    v7 = _generated.bound(lax.sub_p, p2, v6)
     v8 = lax.exp2_p.bind(v7, accuracy=None)
     return (v4, v5, v8)
 
@@ -1214,7 +1214,7 @@ def shared_component_57(p0, p1, p2, p3, p4, p5, p6, p7):
 
 
 def shared_component_58(p0, p1, p2, p3, p4):
-    v0, v1, v2 = shared_component_29(p0, p0, p1, p2)
+    v0, v1, v2 = shared_component_29(p0, p1, p0, p2)
     v3 = lax.broadcast_in_dim_p.bind(v1, shape=p3, broadcast_dimensions=p4, sharding=None)
     v4 = _generated.bound(lax.sub_p, p0, v3)
     v5 = lax.exp2_p.bind(v4, accuracy=None)

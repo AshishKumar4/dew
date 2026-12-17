@@ -31,12 +31,16 @@ use rime_algebra::milp::{
 
 /// Default HiGHS options whose values affect solver trajectories when not explicitly overridden
 /// by `Passes.oracle` (mirrors `dew.algebra.extract.HIGHS_DEFAULTS`).
-const HIGHS_DEFAULT_OPTIONS: [&str; 7] = [
+const HIGHS_DEFAULT_OPTIONS: [&str; 11] = [
     "random_seed",
     "parallel",
     "threads",
     "time_limit",
     "mip_max_nodes",
+    "mip_abs_gap",
+    "mip_feasibility_tolerance",
+    "primal_feasibility_tolerance",
+    "dual_feasibility_tolerance",
     "simplex_iteration_limit",
     "ipm_iteration_limit",
 ];
@@ -623,5 +627,49 @@ mod tests {
         assert_eq!(id1, id2);
         assert_eq!(id1.solver_name, "highs");
         assert!(id1.major >= 1);
+        for key in [
+            "mip_abs_gap",
+            "mip_feasibility_tolerance",
+            "primal_feasibility_tolerance",
+            "dual_feasibility_tolerance",
+        ] {
+            assert!(
+                id1.defaults.iter().any(|(k, _)| k == key),
+                "expected {key} in default solver identity"
+            );
+        }
+        let tight = vec![
+            ("mip_rel_gap".to_owned(), MilpOptionValue::Float(0.0)),
+            ("mip_abs_gap".to_owned(), MilpOptionValue::Float(0.0)),
+            ("mip_feasibility_tolerance".to_owned(), MilpOptionValue::Float(1e-8)),
+            ("presolve".to_owned(), MilpOptionValue::Bool(false)),
+        ];
+        let id_tight = HighsOracle::global().identity(&tight).expect("tight identity");
+        assert_ne!(id1, id_tight);
+        assert!(!id_tight.defaults.iter().any(|(k, _)| k == "mip_abs_gap"));
+        assert!(
+            !id_tight
+                .defaults
+                .iter()
+                .any(|(k, _)| k == "mip_feasibility_tolerance")
+        );
+
+        let tight_prob = MilpProblem {
+            width: 2,
+            cost_vec: vec![2.0, 5.0],
+            row_data: vec![1.0, 1.0],
+            row_indices: vec![0, 1],
+            row_indptr: vec![0, 2],
+            row_lower: vec![1.0],
+            row_upper: vec![f64::INFINITY],
+            integrality: vec![1, 1],
+            var_lower: vec![0.0, 0.0],
+            var_upper: vec![1.0, 1.0],
+        };
+        let prop = HighsOracle::global()
+            .solve(&tight_prob, &tight)
+            .expect("tight solve optimal");
+        assert!((prop.objective - 2.0).abs() < 1e-9);
+        assert!((prop.dual_bound.expect("dual bound") - 2.0).abs() < 1e-8);
     }
 }
