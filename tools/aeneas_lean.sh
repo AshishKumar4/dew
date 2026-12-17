@@ -36,6 +36,9 @@ lean=$root/rust/lean
 # lake-manifest.json's `aeneas` package must resolve to, from the same repository and directory (--write
 # updates the manifest). The extractor is that revision's release, each archive's SHA-256 pinned here a
 # revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
+# What the commit gets wrong (its manifest, its revision with no release pinned, its float patch, which does
+# not apply) is refused with exit 3, the commit's red; any other failure, a download's among them, the
+# machine's.
 aeneas_rev=$(python3 - "$lean" "$write" <<'EOF'
 import json
 import sys
@@ -64,17 +67,17 @@ if not write:
                  f"{pinned} (run --write)")
 print(pinned["rev"])
 EOF
-)
+) || exit 3
 case $aeneas_rev in
   b89ab1eb38812ae8d668fae9974bbb92ca3eb37f)
     aeneas_tag=nightly-2026.12.15-b89ab1e
     aeneas_sha_x86_64=a1362b9955f1cd5540984419cb855776828a4ff938abc87139e9030473c2bbc2
     aeneas_sha_aarch64=a326434eb3eae1569f3a213f6d2fc1280d50d020741f149b610f5bf471ddc1c3 ;;
-  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 2 ;;
+  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 3 ;;
 esac
 case $aeneas_tag in
   *-"$(echo "$aeneas_rev" | cut -c1-7)") ;;
-  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 2 ;;
+  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 3 ;;
 esac
 case $(uname -m) in
   x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
@@ -139,7 +142,7 @@ if $setup; then (
     git -C "$src" checkout -q "$aeneas_rev"
     git clone -q https://github.com/AeneasVerif/charon "$src/charon"
     git -C "$src/charon" checkout -q "$(tail -1 "$src/charon-pin")"
-    git -C "$src" apply "$patch"
+    git -C "$src" apply "$patch" || exit 3
     "$opam" install -q --switch="$ocaml_version" "$src/src" "$src/charon" --deps-only
     (cd "$src/src" && "$opam" exec --switch="$ocaml_version" -- dune build ./main.exe)
     mkdir -p "$build" && cp "$src/src/_build/default/main.exe" "$build/aeneas"
@@ -167,9 +170,11 @@ export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust
 # then reads them with nothing more to fetch, Cargo offline.
 mkdir -p "$home/lake-packages" "$lean/.lake"
 [ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
-if $setup && ! $write; then
+# rust/'s locked dependencies are fetched whenever setup runs, a regeneration's (--write) too, whose Charon
+# builds them offline as the check's does; Mathlib's build alone waits for the check.
+if $setup; then
   sh "$tools/rust_toolchain.sh" cargo fetch --manifest-path "$root/rust/Cargo.toml" --locked
-  (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
+  $write || (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
 fi
 $check || exit 0
 export CARGO_NET_OFFLINE=true

@@ -179,13 +179,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          query="key=rust-verdict-$RUNNER_OS-&ref=refs/heads/main&per_page=100"
+          prefix=$(python3 tools/rust_gates.py caches --runner "$RUNNER_OS")
+          query="key=$prefix&ref=refs/heads/main&per_page=100"
           for try in 1 2 3; do
             gh api --paginate --jq '.actions_caches[].key' "repos/$GITHUB_REPOSITORY/actions/caches?$query" \
               > "$RUNNER_TEMP/rust-kept.txt" && break
             [ "$try" -lt 3 ] && sleep 20 || exit 1
           done
-          python3 tools/rust_gates.py keys > "$RUNNER_TEMP/rust-keys.json"
+          python3 tools/rust_gates.py keys --runner "$RUNNER_OS" --kept "$RUNNER_TEMP/rust-kept.txt" \
+            > "$RUNNER_TEMP/rust-keys.json"
       - id: plan
         shell: bash
         run: |
@@ -195,13 +197,12 @@ jobs:
           from pathlib import Path
 
           temp = Path(os.environ["RUNNER_TEMP"])
-          kept = set((temp / "rust-kept.txt").read_text().split())
           shards, families = [], set()
           for gate, held in json.loads((temp / "rust-keys.json").read_text()).items():
-              if f"rust-verdict-{os.environ['RUNNER_OS']}-{held['key']}" in kept:
+              if held["kept"]:
                   continue
               shards.append({"name": gate, "gates": [gate], "rust": held["family"], "key": held["key"],
-                             "saves": held["family"] not in families})
+                             "cache": held["cache"], "saves": held["family"] not in families})
               families.add(held["family"])
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
               fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
@@ -277,7 +278,7 @@ jobs:
       - uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust-verdicts/${{ matrix.shard.key }}
-          key: rust-verdict-${{ runner.os }}-${{ matrix.shard.key }}
+          key: ${{ matrix.shard.cache }}
       - uses: actions/cache/save@v4
         if: matrix.shard.saves && steps.rust-tools.outputs.cache-hit != 'true'
         with:
@@ -349,10 +350,8 @@ jobs:
           # is kept, run nowhere, its outcome main's (lint-finalize); any other runs on a job of its own,
           # its tool family's installs restored and no Python environment made.
           temp = Path(os.environ["RUNNER_TEMP"])
-          on_main = set((temp / "rust-kept.txt").read_text().split())
           rust = json.loads((temp / "rust-keys.json").read_text())
-          kept = {gate: rust[gate]["key"] for gate in requested if gate in rust
-                  and f"rust-verdict-{os.environ['RUNNER_OS']}-{rust[gate]['key']}" in on_main}
+          kept = {gate: rust[gate]["key"] for gate in requested if gate in rust and rust[gate]["kept"]}
           held = {}
           fast = []
           for gate in requested:
@@ -584,10 +583,11 @@ jobs:
           # install could not fetch (tools/rust_gates.py), an environment not made (tools/check_tool_types.py).
           unjudged = [g for g in expected if g in outcomes and outcomes[g]["exit"] == 75]
           failed = [g for g in expected if g in outcomes and outcomes[g]["exit"] not in (0, 75)]
-          if not expected or missing or unjudged:
-              conclusion = "infra"
-          elif failed:
+          # A proven red is the commit's whatever else went unjudged, as the fleet's lint grades it.
+          if failed:
               conclusion = "failure"
+          elif not expected or missing or unjudged:
+              conclusion = "infra"
           else:
               conclusion = "success"
 

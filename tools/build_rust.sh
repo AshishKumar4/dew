@@ -58,37 +58,43 @@ if [ ! -f "$kept/$extension" ]; then
   else
     mkdir -p "$home/src"
     (
-      flock 8
+      # The store is a network filesystem, whose calls (a close flushing a copy) can hang past any signal: its
+      # lock for the key is taken first, and the machine's lock (8) is held over the local build alone, in a
+      # subshell the store's lock file is closed in (no process it starts holds it open, each closing it as it
+      # ends), so a store call that hangs stalls its own build and no other of the machine's.
       if [ -n "${DEW_RUST_ARTIFACTS:-}" ]; then
         mkdir -p "$DEW_RUST_ARTIFACTS"
         exec 9>"$DEW_RUST_ARTIFACTS/$key.lock"
         flock 9
+        if [ -f "$DEW_RUST_ARTIFACTS/$key/$extension" ]; then
+          copied "$DEW_RUST_ARTIFACTS/$key/$extension" "$kept/$extension"
+          exit 0
+        fi
       fi
-      if [ -n "${DEW_RUST_ARTIFACTS:-}" ] && [ -f "$DEW_RUST_ARTIFACTS/$key/$extension" ]; then
-        copied "$DEW_RUST_ARTIFACTS/$key/$extension" "$kept/$extension"
-        exit 0
-      fi
-      # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
-      # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
-      python3 "$tools/sync_tree.py" rust "$home/src/rust" --except target
-      if [ -f rust-toolchain.toml ]; then
-        cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
-      fi
-      set -- -q --release --locked --manifest-path rust/Cargo.toml -p "$crate"
-      if [ -n "${DEW_RUST_GLIBC:-}" ]; then
-        triple=$(uname -m)-unknown-linux-gnu
-        set -- zigbuild "$@" --target "$triple.$DEW_RUST_GLIBC"
-        built=$target/$triple/release/lib$library.so
-      else
-        set -- build "$@"
-        built=$target/release/lib$library.so
-      fi
-      (cd "$home/src" && CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
-      copied "$built" "$kept/$extension"
+      (
+        flock 8
+        # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
+        # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
+        python3 "$tools/sync_tree.py" rust "$home/src/rust" --except target
+        if [ -f rust-toolchain.toml ]; then
+          cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
+        fi
+        set -- -q --release --locked --manifest-path rust/Cargo.toml -p "$crate"
+        if [ -n "${DEW_RUST_GLIBC:-}" ]; then
+          triple=$(uname -m)-unknown-linux-gnu
+          set -- zigbuild "$@" --target "$triple.$DEW_RUST_GLIBC"
+          built=$target/$triple/release/lib$library.so
+        else
+          set -- build "$@"
+          built=$target/release/lib$library.so
+        fi
+        (cd "$home/src" && CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
+        copied "$built" "$kept/$extension"
+      ) 8>"$home/.build.lock" 9>&-
       if [ -n "${DEW_RUST_ARTIFACTS:-}" ]; then
         copied "$kept/$extension" "$DEW_RUST_ARTIFACTS/$key/$extension"
       fi
-    ) 8>"$home/.build.lock"
+    )
   fi
 fi
 copied "$kept/$extension" "$destination"

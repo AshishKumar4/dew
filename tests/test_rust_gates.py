@@ -2,8 +2,11 @@
 nothing else, a green is kept by its key and a red never, and every harness Kani's compiler lists is verified
 in its shard's time."""
 
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import shutil
 import subprocess
 import types
@@ -31,7 +34,7 @@ def git(root: Path, *args: str) -> None:
                    capture_output=True)
 
 
-def test_a_gates_key_reads_rust_its_toolchain_and_its_own_tool_and_nothing_else(gates, tmp_path):
+def test_a_gates_key_reads_rust_its_toolchain_and_its_own_tool_and_nothing_else(gates, tmp_path, monkeypatch):
     """A gate's key moves with rust/ (committed, changed in the working tree or untracked), its toolchain's
     pin and install and its own tool script; another gate's tool, a file outside them, and a build's output
     git ignores leave it."""
@@ -65,6 +68,26 @@ def test_a_gates_key_reads_rust_its_toolchain_and_its_own_tool_and_nothing_else(
         before = keyed()
         laid(root, change)
         assert all(keyed()[gate] != before[gate] for gate in before)
+    # The workflow's one reading of a verdict: a gate is kept where main holds its runner's cache at its key,
+    # and only there, the cache main's caches are queried by beginning with the runner's prefix.
+    now = keyed()
+    monkeypatch.setattr(gates, "ROOT", root)
+    saved = tmp_path / "kept.txt"
+    saved.write_text(f'{gates.cached("Linux", now["rust-test"])}\n'
+                     f'{gates.cached("macOS", now["rust-miri"])}\n')
+    read = json.loads(run_main(gates, ["keys", "--runner", "Linux", "--kept", str(saved)]))
+    assert {gate: held["kept"] for gate, held in read.items()} == {
+        "rust-test": True, "rust-miri": False, "rust-kani-1": False, "rust-kani-2": False}
+    assert all(held["cache"].startswith(run_main(gates, ["caches", "--runner", "Linux"]).strip())
+               and held["key"] == now[gate] for gate, held in read.items())
+
+
+def run_main(gates, argv: list[str]) -> str:
+    """What `gates.main(argv)` prints, its exit 0."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert gates.main(argv) == 0
+    return out.getvalue()
 
 
 def test_a_green_is_kept_by_its_key_on_the_machine_and_in_the_store_and_a_red_never(gates):
@@ -90,7 +113,8 @@ def test_a_green_is_kept_by_its_key_on_the_machine_and_in_the_store_and_a_red_ne
 
 def test_a_gate_whose_tools_never_install_is_infra_and_its_check_never_runs(gates, monkeypatch):
     """A gate's install is tried again on failure (a release server's 504); one that never installs exits 75,
-    infrastructure's, its check unrun and nothing kept; one installed on a later try is checked."""
+    infrastructure's, its check unrun and nothing kept; one installed on a later try is checked; one that
+    refuses the commit's own inputs is the commit's red."""
     installs = iter([1, 1, 1, 1, 0, 0])
     tried = []
     monkeypatch.setattr(gates, "ran", lambda argv: tried.append(argv) or next(installs))
@@ -100,15 +124,42 @@ def test_a_gate_whose_tools_never_install_is_infra_and_its_check_never_runs(gate
     assert len(tried) == gates.INSTALL_TRIES and not checks
     assert gates.gated("k", lambda: gates.checked("kani", lambda: checks.append(1) or 0), None) == 0
     assert checks == [1] and gates.gated("k", lambda: 1, None) == 0
+    # An install that refuses the commit's own inputs (a Lean manifest resolving another Aeneas) is its red,
+    # at once: never retried, never infrastructure's, its check unrun.
+    tried.clear()
+    installs = iter([gates.REFUSED])
+    assert gates.checked("lean", lambda: checks.append(2) or 0) == 1
+    assert len(tried) == 1 and checks == [1]
+
+
+def test_a_lean_manifest_the_commit_gets_wrong_is_its_red_before_anything_is_fetched(gates, tmp_path):
+    """tools/aeneas_lean.sh's install (--setup) refuses a lake-manifest.json resolving another Aeneas than
+    lakefile.toml pins with `REFUSED`, the commit's red, before it installs or fetches anything."""
+    root = tmp_path / "checkout"
+    (root / "tools").mkdir(parents=True)
+    (root / "rust/lean").mkdir(parents=True)
+    shutil.copy(TOOL.parent / "aeneas_lean.sh", root / "tools")
+    shutil.copy(TOOL.parents[1] / "rust/lean/lakefile.toml", root / "rust/lean")
+    manifest = json.loads((TOOL.parents[1] / "rust/lean/lake-manifest.json").read_text())
+    for package in manifest["packages"]:
+        if package["name"] == "aeneas":
+            package["rev"] = "0" * 40
+    (root / "rust/lean/lake-manifest.json").write_text(json.dumps(manifest))
+    home = tmp_path / "verify"
+    done = subprocess.run(["sh", "tools/aeneas_lean.sh", "--setup"], cwd=root, capture_output=True, text=True,
+                          env={**os.environ, "DEW_VERIFY_HOME": str(home), "HOME": str(tmp_path)})
+    assert done.returncode == gates.REFUSED, done.stderr
+    assert "resolves aeneas to" in done.stderr and not home.exists()
 
 
 class Kani:
     """tools/kani.sh as `verified` starts it, offline in a session of its own: `list` writes kani-list.json
-    where it runs (its crate's directory), its harnesses `listed`'s; a verifying run's argv kept, its
-    exit `code`; a run of `slow` never ends on its own, and one `interrupted` is interrupted (Ctrl-C) as
-    it is awaited."""
+    where it runs, its package's harnesses `listed`'s, and keeps where that was and the toolchain file it
+    found there; a verifying run's argv kept, its exit `code`; a run of `slow` never ends on its own, and
+    one `interrupted` is interrupted (Ctrl-C) as it is awaited."""
 
     runs: ClassVar[list[list[str]]] = []
+    lists: ClassVar[list[tuple[list[str], Path, str]]] = []
     listed: ClassVar[dict[str, list[str]]] = {}
     code = 0
     slow = False
@@ -119,10 +170,11 @@ class Kani:
         assert start_new_session and env["CARGO_NET_OFFLINE"] == "true" and argv[:2] == ["sh", "-c"]
         assert "oom_score_adj" in argv[2] and argv[3] == "sh"
         argv = argv[4:]
-        self.pid, self.argv = 4242, argv
-        if argv[2] == "list":
+        self.pid, self.argv, self.listing = 4242, argv, "list" in argv
+        if self.listing:
             assert argv[-2:] == ["-Z", "stubbing"]
-            crate = Path(cwd).name
+            crate = argv[argv.index("-p") + 1]
+            Kani.lists.append((argv, Path(cwd), (Path(cwd) / "rust-toolchain.toml").read_text()))
             (Path(cwd) / "kani-list.json").write_text(json.dumps({
                 "standard-harnesses": {f"crates/{crate}/src/lib.rs": Kani.listed[crate]},
                 "contract-harnesses": {}}))
@@ -130,40 +182,49 @@ class Kani:
             Kani.runs.append(argv)
 
     def wait(self, timeout=None):
-        if timeout is not None and self.argv[2] != "list":
+        if timeout is not None and not self.listing:
             if Kani.interrupted:
                 raise KeyboardInterrupt
             if Kani.slow:
                 raise subprocess.TimeoutExpired(self.argv, timeout)
-        return 0 if self.argv[2] == "list" else Kani.code
+        return 0 if self.listing else Kani.code
 
 
 def test_a_kani_shard_verifies_its_share_of_the_harnesses_kani_lists_and_is_red_past_its_time(
         gates, monkeypatch, tmp_path):
-    """A shard's harnesses are those Kani's own compiler lists of each crate, contracts' among them, one
-    list at a time in its crate's directory with the unstable features the workspace's Kani metadata
-    enables, sorted and dealt in turn, each crate's share verified by their exact names over the
-    workspace's manifest, a crate that declares `kani-pure` built with it; red where Kani fails, and
-    where the shard outruns its time. However a run ends, interrupted among them, its whole process
-    group is killed."""
+    """A shard's harnesses are those Kani's own compiler lists of each crate, contracts' among them, built as
+    it verifies them, each list in a directory of its own outside the checkout (beside the checkout's
+    toolchain file, gone once read) with the unstable features the workspace's Kani metadata enables, sorted
+    and dealt in turn, each crate's share verified by their exact names over the workspace's manifest, a
+    crate that declares `kani-pure` built with it; red where Kani fails, and where the shard outruns its
+    time. However a run ends, interrupted among them, its whole process group is killed."""
     root = tmp_path / "checkout"
     laid(root, {"rust/Cargo.toml": '[workspace]\nmembers = ["crates/pure", "crates/plain"]\n'
                                    '[workspace.metadata.kani.unstable]\nstubbing = true\n',
                 "rust/crates/pure/Cargo.toml": '[package]\nname = "pure"\n[features]\nkani-pure = []\n',
-                "rust/crates/plain/Cargo.toml": '[package]\nname = "plain"\n'})
+                "rust/crates/plain/Cargo.toml": '[package]\nname = "plain"\n',
+                "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.1"\n'})
     monkeypatch.setattr(gates, "ROOT", root)
-    monkeypatch.setattr(gates, "installed", lambda gate: True)
+    monkeypatch.setattr(gates, "installed", lambda gate: None)
     monkeypatch.setattr(gates.subprocess, "Popen", Kani)
-    monkeypatch.setattr(gates, "LISTING", tmp_path / "kani-list.lock")
     monkeypatch.setattr(Kani, "runs", [])
+    monkeypatch.setattr(Kani, "lists", [])
     monkeypatch.setattr(Kani, "listed", {"pure": ["store::kani_proofs::b", "store::kani_proofs::a"],
                                          "plain": ["kani_proofs::c"]})
     killed = []
     monkeypatch.setattr(gates.os, "killpg", lambda pid, signal: killed.append(pid))
     assert gates.verified(1, 2) == 0 and gates.verified(2, 2) == 0
     by_crate = {run[run.index("-p") + 1]: run for run in Kani.runs}
-    assert all(run[run.index("--manifest-path") + 1] == "rust/Cargo.toml" for run in Kani.runs)
+    assert all(run[run.index("--manifest-path") + 1] == str(root / "rust/Cargo.toml") for run in Kani.runs)
     assert "kani-pure" in by_crate["pure"] and "--features" not in by_crate["plain"]
+    # Each list builds its crate as its verification does, where nothing else lists, outside the checkout.
+    for argv, _, _ in Kani.lists:
+        run = by_crate[argv[argv.index("-p") + 1]]
+        assert argv[2:argv.index("list")] == run[2:run.index("--exact")]
+    places = [where for _, where, _ in Kani.lists]
+    assert len(set(places)) == len(places) == 4 and not any(where.exists() for where in places)
+    assert not any(where.is_relative_to(root) for where in places)
+    assert {toolchain for _, _, toolchain in Kani.lists} == {(root / "rust-toolchain.toml").read_text()}
     ran = [run[index + 1] for run in Kani.runs for index, word in enumerate(run) if word == "--harness"]
     assert sorted(ran) == ["kani_proofs::c", "store::kani_proofs::a", "store::kani_proofs::b"]
     assert not list(root.glob("rust/crates/*/kani-list.json"))
