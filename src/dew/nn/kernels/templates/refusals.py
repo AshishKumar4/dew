@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import jax
+import numpy as np
 
 from dew import _cache, _facts, _records
 from dew._devices import deterministic_ops_requested
@@ -232,8 +233,8 @@ class Miss:
 
 def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget | None) -> str:
     """A launch's identity apart from its config, the same in every process: its op as its picks name it
-    (`tuning._identity`) and its arguments exactly, its arrays by their own shapes and dtypes (no key's
-    bucket: two launches a key shares compile two kernels), its hooks, the op's and its arguments', by what
+    (`tuning._identity`) and its arguments exactly, its arrays by shape, dtype and a host one's values (no key
+    bucket's: two launches a key shares compile two kernels), its hooks, the op's and its arguments', by what
     they compute (`tuning.KernelOp.identified`: every launch reads it, so it traces nothing), and the
     capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
@@ -246,8 +247,10 @@ def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget |
     def described(name, value):
         if name in op.HOOKS:
             return op.identified(name, value)
-        return jax.tree.map(lambda leaf: (tuple(leaf.shape), str(leaf.dtype)) if hasattr(leaf, "dtype")
-                            and hasattr(leaf, "shape") else leaf, value)
+        # A host constant (stated group sizes) by its values too: its tile's legality and walks read them.
+        return jax.tree.map(lambda leaf: (tuple(leaf.shape), str(leaf.dtype)) + (
+            (hashlib.sha256(leaf.tobytes()).hexdigest()[:16],) if isinstance(leaf, np.ndarray) else ())
+            if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf, value)
     # The tuner imports this module: read at a call.
     from dew.nn.kernels import tuning
 

@@ -31,7 +31,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
 from dew import _cache, _faults
-from dew._cleanup import attempted
+from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
@@ -1243,23 +1243,9 @@ class Trainer(Generic[Loss, Effects]):
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
             ahead = self._compiler.ahead
-            # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds.
-            primary: BaseException | None = None
-            try:
-                # A run handed a step compiled ahead runs every program compiled with it as compiled
-                # (`_taking`).
-                with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
-                # The state a checkpoint would hold: the step rebuilds its narrow copies.
-                trained = dataclasses.replace(trained, compute=None)
-                # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
-                # that fails is the run's outcome.
-                if plan.restore_best and run.preempted is None:
-                    trained = self._best_model(trained, run)
-            except BaseException as raised:
-                primary = raised
-                raise
-            finally:
+            # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
+            # (`dew._cleanup.exited`).
+            def closing(primary: BaseException | None) -> None:
                 error = self._closed(run, primary, profiler)
                 # After the run's log, tracker and outcome closed: a plan still running off the loop is
                 # waited for, which a run that failed or stopped need not wait on to close.
@@ -1273,6 +1259,18 @@ class Trainer(Generic[Loss, Effects]):
                 self._compiler.abandoned()
                 if primary is None and error is not None:
                     raise error
+
+            with exited(closing):
+                # A run handed a step compiled ahead runs every program compiled with it as compiled
+                # (`_taking`).
+                with self._taking(), streaming.noting(self):
+                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
+                # The state a checkpoint would hold: the step rebuilds its narrow copies.
+                trained = dataclasses.replace(trained, compute=None)
+                # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
+                # that fails is the run's outcome.
+                if plan.restore_best and run.preempted is None:
+                    trained = self._best_model(trained, run)
         if run.preempted is not None:
             raise Preempted(run.preempted)
         # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
