@@ -51,7 +51,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Hashable
-from typing import Any, ClassVar, NamedTuple, Protocol, overload
+from typing import ClassVar, NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -423,11 +423,13 @@ def whole_rows(first, axes, whole: int) -> tuple:
 
 
 @overload
-def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | None = None) -> Any: ...
+def _per_shard[R](local: Callable[..., R], axes, operands, replicated, whole: int = 0,
+                  kept: int | None = None) -> R: ...
 
 
 @overload
-def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, ...]) -> tuple: ...
+def _per_shard(local: Callable[..., tuple], axes, operands, replicated, whole: int,
+               kept: tuple[int, ...]) -> tuple: ...
 
 
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
@@ -1343,7 +1345,7 @@ def _collapsed_rows(streams, pre, formed: Hook | None) -> tuple:
         raise ValueError("a collapsed norm reads its streams or forms them, one of the two")
     *lead, parts = pre.shape
     if formed is None:
-        return streams.reshape(math.prod(lead), -1), (), None, streams.shape
+        return streams.reshape(math.prod(lead), parts * streams.shape[-1]), (), None, streams.shape
     made, (x, *rest) = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
     return x, tuple(rest), made, (*lead, parts, x.shape[1] // parts)
 
@@ -1700,9 +1702,8 @@ def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, inter
         # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`).
         sums = None if table is None else float32_matmul(flat, table.astype(jnp.float32).T)
     else:
-        flat, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made,
-                                                 interpret=interpret)
-        streams = flat.reshape(-1, parts, width)
+        streams, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made,
+                                                    interpret=interpret)
     written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
     if sums is None:
         return written

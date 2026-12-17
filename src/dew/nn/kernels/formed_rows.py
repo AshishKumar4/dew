@@ -66,7 +66,8 @@ def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, wi
             raise refused(f"a {kind} side of shape {value.shape} lies on none of the rows {lead} of {parts} "
                           f"streams {width} wide")
         groups.append(tuple(value[..., j, :].reshape(rows, parts) for j in range(parts)) if kind == "pairs"
-                      else (value.reshape(rows) if kind == "value" else value.reshape(rows, -1),))
+                      else (value.reshape(rows, math.prod(extents[kind])) if extents[kind] else
+                            value.reshape(rows),))
     return tuple(groups)
 
 
