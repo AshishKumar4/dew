@@ -76,6 +76,12 @@ def moved_reads(variables, seed: int):
     return {**variables, "params": moved(variables["params"], jax.random.key(seed))}
 
 
+def moved_draw(model):
+    """A check-1 draw of a looped `model`'s arms: seed `seed`'s variables, its reads drawn away from their
+    starts (`moved_reads`), and its token ids."""
+    return lambda seed: (moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed))
+
+
 def reached(model, variables, params, tokens, name: str) -> bool:
     """Whether a step's gradient of `model`'s squared logits over `tokens` at `params` (beside `variables`'
     other collections) reaches some leaf under a key starting with `name`, nonzero."""
@@ -733,10 +739,8 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
     np.testing.assert_array_equal(np.asarray(first.lanes), np.asarray(walk(
         first.pending, [], [], count=reads.memory_lanes, dtype=first.lanes.dtype, moved=None)[0]))
 
-    def draw(seed):
-        return moved_reads(looped.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed)
-
-    assert_as_exact(lanes_of(looped, recursed=False), dew_path(lanes_of(looped, recursed=True)), draw,
+    assert_as_exact(lanes_of(looped, recursed=False), dew_path(lanes_of(looped, recursed=True)),
+                    moved_draw(looped),
                     f"a {timing}'s memory lanes over {walked}", seeds=WALK_SEEDS,
                     truth_fn=lanes_of(looped.clone(dtype=jnp.float64), recursed=True))
     # One lane at its drawn rate, a half, its totals each 2.
@@ -874,9 +878,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
                     return jnp.stack(estimates) if queried else sown["estimates"][0]
                 return jax.jit(run)
 
-            def draw(seed, model=model):
-                return moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed)
-            assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), draw,
+            assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), moved_draw(model),
                             f"a spread walk of {steps} passes", seeds=WALK_SEEDS,
                             truth_fn=walked(queried=True, model=model.clone(dtype=jnp.float64)))
     for sampler, steps in (("spread", 1), ("rising", 2), ("euler", 2)):
