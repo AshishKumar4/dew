@@ -763,16 +763,16 @@ class _Making(kept_lowerings.PallasLowerings):
         self.unkeyed: list[str] = []
 
     def lookup(self, request) -> bytes | None:
-        if (key := kept_lowerings.lowering_key(request, self.identity(request.name))) is None:
+        if (key := kept_lowerings.lowering_key(request, self.identity_of(request))) is None:
             self.unkeyed.append(request.name)
         artifact = super().lookup(request)
         if artifact is not None and key is not None:
-            self.read[request.name] = kept_lowerings.key_parts(request, self.identity(request.name))
+            self.read[request.name] = kept_lowerings.key_parts(request, self.identity_of(request))
             self.taken.append(key)
         return artifact
 
     def store(self, request, artifact: bytes) -> None:
-        identity = self.identity(request.name)
+        identity = self.identity_of(request)
         if (key := kept_lowerings.lowering_key(request, identity)) is None:
             return
         self._hold(key, artifact)

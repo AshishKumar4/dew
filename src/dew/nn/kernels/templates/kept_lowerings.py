@@ -457,11 +457,11 @@ asked for let go past them, its directory keeping each."""
 class PallasLowerings:
     """The Pallas lowerings of Dew's kernels it holds (`held`) and keeps in `directory` for every process
     (none where None), as JAX's lowering providers ask for and hand them (`_PROVIDERS`: Mosaic GPU's and
-    Pallas Triton's), each by its full key (`lowering_key`). A kernel no
-    launch named alone is lowered as it is with none kept. An entry holds its artifact's digest, which a read
-    checks: one of other bytes (torn, of another version) reads as none, and the lowering then made is
-    published over whatever holds its name by then (`_files.write_atomically`), never removed, so a reader
-    repairing it never removes another's repair."""
+    Pallas Triton's), each by its full key (`lowering_key`). A kernel no launch named alone is kept by its own
+    body where every process states it (`body_identity`), else lowered as it is with none kept. An entry
+    holds its artifact's digest, which a read checks: one of other bytes (torn, of another version) reads as
+    none, and the lowering then made is published over whatever holds its name by then
+    (`_files.write_atomically`), never removed, so a reader repairing it never removes another's repair."""
 
     def __init__(self, directory: str | None, identity: Callable[[str], str | None]) -> None:
         from dew.nn.kernels import options
@@ -503,9 +503,15 @@ class PallasLowerings:
             while self._bytes > HELD_BYTES:
                 self._bytes -= len(self.held.popitem(last=False)[1])
 
+    def identity_of(self, request) -> str | None:
+        """The identity of `request`'s kernel: as the launch that named it states it (`identity`), else, a
+        kernel no launch named (a free-standing `pallas_call`, a row map traced outside any launch), its own
+        body's (`body_identity`)."""
+        return self.identity(request.name) or body_identity(request)
+
     def lookup(self, request) -> bytes | None:
         events = _EVENTS[_kind(request)]
-        if (key := lowering_key(request, self.identity(request.name))) is None:
+        if (key := lowering_key(request, self.identity_of(request))) is None:
             jax.monitoring.record_event(events + "unkeyed")
             return None
         if (artifact := self._asked(key)) is None and (artifact := self._read(key)) is not None:
@@ -537,21 +543,21 @@ class PallasLowerings:
         """A lowering missed or kept, logged with a digest of each part of its key, so a reader of two
         programs' logs finds the part a kernel's two requests differ in (a step missing what its
         certification kept)."""
-        if _log.isEnabledFor(logging.DEBUG) and (parts := key_parts(request, self.identity(request.name))):
+        if _log.isEnabledFor(logging.DEBUG) and (parts := key_parts(request, self.identity_of(request))):
             _log.debug("%s the lowering of %s: %s", what, request.name, parts)
 
     def _unshared(self, request, shipped: dict[str, dict[str, str]]) -> None:
         """A kernel this process lowers again although a lowering worker lowered its launch (`SHIPPED`), told
         loudly with the parts of its key the worker's differs in: a state the worker's trace missed."""
         jax.monitoring.record_event(_EVENTS[_kind(request)] + "unshared")
-        mine, theirs = key_parts(request, self.identity(request.name)), shipped.get(request.name)
+        mine, theirs = key_parts(request, self.identity_of(request)), shipped.get(request.name)
         differing = (f"no kernel of that name (it lowered {sorted(shipped)})" if theirs is None else
                      sorted(part for part in {*mine, *theirs} if mine.get(part) != theirs.get(part)))
         _log.warning("the lowering of %s is made again although a lowering worker lowered its launch: its "
                      "key differs in %s", request.name, differing)
 
     def store(self, request, artifact: bytes) -> None:
-        if (key := lowering_key(request, self.identity(request.name))) is None:
+        if (key := lowering_key(request, self.identity_of(request))) is None:
             return
         self.kept(key, artifact)
         self._said("kept", request)
@@ -573,6 +579,24 @@ class PallasLowerings:
             _log.debug("the lowering kept as %s is kept by no process: %s", key, unwritten)
 
 
+def body_identity(request) -> str | None:
+    """The identity of a kernel no launch named alone, by the body its lowering is asked of: its program
+    (`hooked_program`: its equations, their parameters and the code of Dew's each inline body runs) where
+    every process states it alike, beside the code of Dew's that lowers its primitives (`launches`' rules);
+    None where its body holds a value no process states."""
+    from dew import _code
+
+    program, portable = hooked_program(request.jaxpr)
+    if not portable:
+        return None
+    return hashlib.sha256(json.dumps([program, _code.code_digest(_LOWERING_RULES)]).encode()).hexdigest()
+
+
+_LOWERING_RULES = "dew.nn.kernels.launches"
+"""The module whose rules lower Dew's own primitives within a kernel's body (`launches.triton_rules`,
+`launches.mosaic_gpu_rules`): code a body's lowering runs that the body names only by its primitives."""
+
+
 def key_parts(request, identity: str | None) -> dict[str, str]:
     """A digest of each part of `request`'s full key (`_keyed`), so the logs of two processes, or a lowering
     worker's lowering and this process's request (`PallasLowerings._unshared`), tell the part two keys of one
@@ -591,8 +615,8 @@ def lowering_key(request, identity: str | None) -> str | None:
     identity (`launch_names.kernel_identity`: the launch that named it, all its body is traced from and Dew's
     code it runs), what the lowering is given and reads of the process (`_given`), and the installed JAX,
     jaxlib and CUDA plugins (`dew._builds.installation`). None
-    where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
-    given of no exact form (`_typed`)."""
+    where no process may serve it: a kernel of no identity (no launch named it alone, nor does its body state
+    it, `body_identity`), an installation of no identity, a value given of no exact form (`_typed`)."""
     keyed = _keyed(request, identity)
     return None if keyed is None else _key(keyed)
 
@@ -602,7 +626,8 @@ def _keyed(request, identity: str | None) -> list | None:
     and what it reads, each by name; None where it keys none."""
     installed = _builds.installation()
     if identity is None:
-        _log.debug("the lowering of %s is kept by no process: no launch named it alone", request.name)
+        _log.debug("the lowering of %s is kept by no process: no launch named it alone, nor does its body "
+                   "state it", request.name)
         return None
     if installed is None:
         return None
