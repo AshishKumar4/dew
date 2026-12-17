@@ -419,24 +419,27 @@ fn op_code(op: CheckedOp) -> u8 {
     }
 }
 
-/// An operator's atom or primitive as a number (an integer by its two's-complement bits).
-fn op_payload(op: CheckedOp) -> u64 {
+/// A `Term` operator's primitive code (0 for an operator without one).
+fn op_prim(op: CheckedOp) -> u8 {
     match op {
-        CheckedOp::IntLit(v) => v as u64,
-        CheckedOp::FloatLit(bits) => bits,
-        CheckedOp::StrLit(s) => s as u64,
-        CheckedOp::TermBinary(p) => binary_code(p) as u64,
-        CheckedOp::TermCompare(p) => compare_code(p) as u64,
-        CheckedOp::TermUnary(p) => unary_code(p) as u64,
-        CheckedOp::TermShaped(p) => shaped_code(p) as u64,
-        CheckedOp::TermReduce(p) => reduce_code(p) as u64,
+        CheckedOp::TermBinary(p) => binary_code(p),
+        CheckedOp::TermCompare(p) => compare_code(p),
+        CheckedOp::TermUnary(p) => unary_code(p),
+        CheckedOp::TermShaped(p) => shaped_code(p),
+        CheckedOp::TermReduce(p) => reduce_code(p),
         _ => 0,
     }
 }
 
-/// Whether two operators are one: the same constructor over the same atom or primitive.
+/// Whether two operators are one: two atoms of one value, or the same constructor over the same
+/// primitive.
 fn same_ops(a: CheckedOp, b: CheckedOp) -> bool {
-    op_code(a) == op_code(b) && op_payload(a) == op_payload(b)
+    match (a, b) {
+        (CheckedOp::IntLit(x), CheckedOp::IntLit(y)) => x == y,
+        (CheckedOp::FloatLit(x), CheckedOp::FloatLit(y)) => x == y,
+        (CheckedOp::StrLit(x), CheckedOp::StrLit(y)) => x == y,
+        _ => op_code(a) == op_code(b) && op_prim(a) == op_prim(b),
+    }
 }
 
 /// String `s` of a string table.
