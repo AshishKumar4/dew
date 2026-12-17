@@ -1280,7 +1280,7 @@ def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_st
     q = jax.ShapeDtypeStruct((1, 512, 2, 64), dtype)
     spans = template.spans(512, 512, 1, causal=True)
 
-    def arithmetic(accurate: bool) -> int:
+    def arithmetic(*, accurate: bool) -> int:
         with generation.assumed(target):
             traced = jax.make_jaxpr(lambda q_: attention_route.attend(q_, q_, q_, spans, natural=True,
                                                                       accurate=accurate))(q)
@@ -1290,7 +1290,7 @@ def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_st
         return sum(inner.primitive.name in ("add", "sub", "mul") for body in bodies
                    for inner in programs.equations(getattr(body, "jaxpr", body)))
 
-    fast, accurate = arithmetic(False), arithmetic(True)
+    fast, accurate = arithmetic(accurate=False), arithmetic(accurate=True)
     assert fast < accurate, (fast, accurate)
 
 
