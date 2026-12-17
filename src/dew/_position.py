@@ -23,7 +23,7 @@ import dataclasses
 import json
 from collections.abc import Mapping
 
-from dew._records import JSON, integer, json_value, listed, record, text
+from dew._records import JSON, boolean, integer, json_value, listed, record, text
 
 ENVELOPE = "dew_global_position"
 """The key a global position is written under.
@@ -304,13 +304,15 @@ reader's position (`position`, base64), which is what a process count reads."""
 class Phased:
     """A read of phases' saved place (`STEP_PHASES`, `dew.data.dataset.StepPhases`): the phase it stands in,
     the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
-    (`identities`), its phase's own reader's position (None for a phase it has read nothing of), the steps
-    it has read and the committed tokens each finished phase ended at (`tokens`)."""
+    (`identities`), its phase's own reader's position (None for a phase it has read nothing of) and whether
+    that position is its reader's bytes as they are (`encoded`) or their JSON, the steps it has read and the
+    committed tokens each finished phase ended at (`tokens`)."""
 
     phase: int
     ends: tuple[int, ...]
     identities: tuple[str, ...]
     position: bytes | None
+    encoded: bool
     steps: int
     tokens: tuple[int, ...]
 
@@ -322,8 +324,12 @@ def phased(held: Mapping[str, object]) -> Phased:
     ends = tuple(listed(held.get("ends"), "saved phase ends", read=integer, what="a list of steps"))
     identities = tuple(listed(held.get("identities"), "saved phase identities", read=text,
                               what="a list of plan identities"))
-    position = held.get("position")
+    if "position" not in held:
+        raise MalformedPosition("a saved phases' position names no position of its phase's reader, none or "
+                                "one: it was written by dew and is damaged")
+    position = held["position"]
     own = None if position is None else base64.b64decode(text(position, "the saved phase's position"))
+    encoded = own is not None and boolean(held.get("encoded"), "the saved position's encoding")
     steps = integer(held.get("steps"), "the saved steps")
     tokens = tuple(listed(held.get("tokens", []), "saved phase tokens", read=integer,
                           what="a list of committed tokens"))
@@ -332,7 +338,7 @@ def phased(held: Mapping[str, object]) -> Phased:
         # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
         raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
                                 "reader: it was written by dew and is damaged")
-    return Phased(phase, ends, identities, own, steps, tokens)
+    return Phased(phase, ends, identities, own, encoded, steps, tokens)
 
 
 def per_share(position: bytes) -> Mapping[str, object]:

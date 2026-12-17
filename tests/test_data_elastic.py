@@ -829,15 +829,27 @@ def test_a_per_share_read_refuses_a_damaged_elastic_position_and_takes_a_whole_o
     assert isinstance(refused.value, PlanChanged) == (damage == "older")
 
 
-@pytest.mark.parametrize("saved", ["ramp", "phases", "global", "whole global"])
+@pytest.mark.parametrize("saved", ["ramp", "phases", "global", "whole global", "phases unpositioned",
+                                   "phases unencoded"])
 def test_an_elastic_read_refuses_another_reads_damaged_position_and_takes_a_whole_one_as_its_change(saved):
     """An elastic read handed a position of another read Dew writes: a ramp's, phases' or a global order's
-    holding no record of its own, it is damage (`ValueError`), never the lowering's change (`PlanChanged`) a
+    holding no record of its own, or phases' written by their read but for the position of their phase's
+    reader or how it is encoded, it is damage (`ValueError`), never the lowering's change (`PlanChanged`) a
     relaxed resume starts the data again past; a global order's whole, written by its read, it is that
     change (row 17475: a recognized key was taken for the whole position)."""
+    from saved_positions_support import SAVED
+
     from dew.data.plan import PlanChanged
 
-    if saved == "whole global":
+    if saved.startswith("phases "):
+        loader, steps = SAVED["step_phases"]
+        with contextlib.closing(loader().train(DataPartition())) as written:
+            for _ in range(steps):
+                next(written)
+            held = json.loads(written.get_state())
+        del held[_position.STEP_PHASES]["position" if saved == "phases unpositioned" else "encoded"]
+        state = json.dumps(held).encode()
+    elif saved == "whole global":
         with contextlib.closing(compile(Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH),
                                         loading=READ, seed=3).train(DataPartition())) as written:
             next(written)

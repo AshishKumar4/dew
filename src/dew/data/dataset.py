@@ -2335,8 +2335,7 @@ class StepPhases(Forwarding):
             stream = self._stream(phase, carry=False)
             if not isinstance(stream, Checkpointable):
                 raise TypeError(f"phase {phase}'s stream keeps no position")
-            encoded = boolean(saved["encoded"], "the saved position's encoding")
-            stream.set_state(own if encoded else json.loads(own))
+            stream.set_state(own if place.encoded else json.loads(own))
         if self._staging is not None:
             # Staged by the rule it was saved under, once restored: an earlier Dew's where none
             # (`_position.STAGES`).
