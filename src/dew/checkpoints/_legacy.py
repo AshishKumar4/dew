@@ -168,8 +168,7 @@ def migrated(tree, held: Migration, placed=None):
     shardings, or leaves holding one) places the template's leaf, its placement derived on the rows the
     template holds and not on the step's (rows 17181, 17320), else whole along its rows (`row_free`): a
     device array put there, a shape or a placement's leaf carrying it, a host array's rows taken."""
-    back = {path: {stored: own for own, stored in names.items()} for path, names in held.renames.items()}
-    named = _rekeyed(tree, back, dropped=held.dropped)
+    named = migrated_paths(tree, held)
     if not held.rows:
         return named
     targets = {} if placed is None else {_names(path): getattr(leaf, "sharding", leaf) for path, leaf
@@ -189,6 +188,15 @@ def migrated(tree, held: Migration, placed=None):
         return target
 
     return jax.tree_util.tree_map_with_path(kept, named)
+
+
+def migrated_paths(tree, held: Migration):
+    """`tree`, read as the step holds it, keyed as the template keys it (`migrated`'s renames and drops), each
+    leaf as it is: what a read finds at each of the template's paths, whatever rows the step holds more of,
+    for any leaf (a path in the step carried as one, `dew.inference.tasks.SavedRun`; row 17434: a value
+    migration of such leaves dropped those it takes rows of)."""
+    back = {path: {stored: own for own, stored in names.items()} for path, names in held.renames.items()}
+    return _rekeyed(tree, back, dropped=held.dropped)
 
 
 def row_free(placement, axis: int = 0):
