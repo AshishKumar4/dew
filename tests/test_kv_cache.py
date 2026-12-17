@@ -304,3 +304,40 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
     assert_paged_decode_on_par(model, "softcapped paged decode", seeds=SOFTCAP_PAGED_SEEDS)
 
 
+def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
+    """A retention of each exited row's last pass in a pool a run's bank keeps in host memory
+    (`kv_cache.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
+    compile-only H100, moves a slot at a time between host and device memory: every placement of a value in
+    either memory (`annotate_device_placement`) is a slot of one layer's page, `[1, heads, 1, 1, head_dim]`,
+    or the bank the call takes and returns, none a page or a layer's pool (row 17480's review: each token
+    read its page twice and wrote it back whole)."""
+    import re
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kv_cache import CURSOR, TABLE, CallTokens, kept_rows
+
+    layers, heads, pages, size, dim, rows = 2, 2, 8, 4, 16, 2
+    mesh = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 1)), ("rows",))
+    host, device = NamedSharding(mesh, P(), memory_kind="pinned_host"), NamedSharding(mesh, P())
+    bank = jax.ShapeDtypeStruct((layers, heads, pages, size, dim), jnp.bfloat16, sharding=host)
+    table = jax.ShapeDtypeStruct((layers, rows, pages // rows), jnp.int32, sharding=device)
+    cursor = jax.ShapeDtypeStruct((layers, rows), jnp.int32, sharding=device)
+    exited = jax.ShapeDtypeStruct((rows,), jnp.bool_, sharding=device)
+
+    def retained(held, latest, table, cursor, exited):
+        def store(pool):
+            # A run of two layers' bank (`row_axis`), its table and cursors beside it.
+            return {"layers_0_1": {"attention": {"cached_key": pool, TABLE: table, CURSOR: cursor}}}
+        return kept_rows(store(held), store(latest), exited, store(held),
+                         CallTokens((rows, 1)))["layers_0_1"]["attention"]["cached_key"]
+
+    with compiling_for("sm90", mesh):
+        lowered = jax.jit(retained, out_shardings=host).trace(bank, bank, table, cursor, exited).lower()
+        lowered.compile()
+    placed = {tuple(int(each) for each in shape.split("x")[:-1]) for shape in re.findall(
+        r"custom_call @annotate_device_placement\(.*?\) -> tensor<([0-9x]+x\w+)>", lowered.as_text())}
+    assert (1, heads, 1, 1, dim) in placed, placed
+    assert placed <= {(1, heads, 1, 1, dim), bank.shape}, placed
