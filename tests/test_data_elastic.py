@@ -795,7 +795,6 @@ def test_a_ramp_refuses_a_damaged_elastic_position_as_no_plans_change(saved, tar
         state = damaged(read.get_state(), damage)
     globally = Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH)
     target_read = ramped(compile(stream() if target == "elastic" else globally, loading=READ, seed=3), ramp)
-    with contextlib.closing(target_read.train(DataPartition())) as read:
-        with pytest.raises(ValueError) as refused:
-            read.set_state(state)
+    with contextlib.closing(target_read.train(DataPartition())) as read, pytest.raises(ValueError) as refused:
+        read.set_state(state)
     assert not isinstance(refused.value, PlanChanged)
