@@ -38,10 +38,9 @@ const _: fn() = || {
     assert_send::<CompiledRuleset>();
 };
 
-/// Active in-process MILP oracle (switched onto `rime_highs::HighsOracle::global()` once the
-/// leaf `rime-highs` crate is linked into `rime-py`).
+/// Active in-process MILP oracle backed by the isolated leaf `rime-highs` crate.
 fn active_milp_oracle() -> Option<&'static (dyn MilpOracle + Sync)> {
-    None
+    Some(rime_highs::HighsOracle::global())
 }
 
 /// Immutable compiled runtime ruleset (`rules.register`) validated once against the closed schema.

@@ -8,7 +8,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
-import importlib
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -80,14 +79,10 @@ def solver(*, exact: bool) -> tuple | None:
 
 @functools.cache
 def _oracle(options: tuple[tuple[str, float | bool], ...]) -> tuple:
-    import scipy
-
-    core = importlib.import_module("scipy.optimize._highspy._core")
-    solver_inst = core._Highs()
-    defaults = tuple((name, solver_inst.getOptionValue(name)[1]) for name in HIGHS_DEFAULTS
-                     if name not in dict(options))
-    version = (core.HIGHS_VERSION_MAJOR, core.HIGHS_VERSION_MINOR, core.HIGHS_VERSION_PATCH)
-    return scipy.__version__, version, options, defaults, FEASIBLE
+    identity = _rime.native_algebra_oracle_identity(list(options))
+    if identity is None:
+        raise RuntimeError("Rime was built without an in-process MILP oracle")
+    return identity
 
 
 def _drive_milp_session(
@@ -144,11 +139,17 @@ def _drive_milp_session(
 
 
 def verdict_cache_dirs() -> tuple[str | None, list[str]]:
-    """Returns `(writable_dir, fallback_dirs)` for Rust's BLAKE3 `RIMEMLP1` verdict cache."""
-    writable = os.path.join(stored.directory(), stored.VERDICTS)
-    shipped_dir = os.path.join(stored.shipped(), stored.VERDICTS)
-    fallbacks = [shipped_dir] if shipped_dir != writable else []
-    return writable, fallbacks
+    """Returns `(writable_dir, fallback_dirs)` for Rust's BLAKE3 `RIMEMLP1` verdict cache.
+
+    Never writes into the read-only shipped/`DEW_DERIVATIONS` store when both resolve to one directory.
+    """
+    cache_root = stored.directory()
+    shipped_root = stored.shipped()
+    shipped_dir = os.path.join(shipped_root, stored.VERDICTS)
+    if stored._one_directory(cache_root, shipped_root):
+        return None, [shipped_dir]
+    writable = os.path.join(cache_root, stored.VERDICTS)
+    return writable, [shipped_dir]
 
 
 def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str, int] | None) -> None:

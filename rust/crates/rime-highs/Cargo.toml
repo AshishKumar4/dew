@@ -1,0 +1,15 @@
+[package]
+name = "rime-highs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Pinned past rust-or/highs-sys#62 (unconditional BUILD_SHARED_EXTRAS_LIB=OFF with static stubs,
+# avoiding runtime dlopen of extras and omitting `hipo` / BLAS linkage).
+highs-sys = { git = "https://github.com/rust-or/highs-sys.git", rev = "ac37e13164207d52584ac62b6d098e9202bf847b", default-features = false, features = ["build", "highs_release"] }
+rime-algebra = { path = "../rime-algebra" }
+
+[lints]
+workspace = true

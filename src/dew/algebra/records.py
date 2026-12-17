@@ -1,7 +1,7 @@
 """What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
 derivation's, a scan's token or chunk programs'), each program's whole pass in seconds (`program._passed`),
 each stored derivation's lookup by its outcome (`dew.algebra.stored`), each exact extraction's solve by
-its verdict's (`dew.algebra.extract._solved`, `verdicts`, which a session's receipt reads) and each marked
+its verdict's (`dew.algebra.extract`, `verdicts`, which a session's receipt reads) and each marked
 span that falls short of being shared (`dew.nn.derivatives`, `spans`). The kernel report
 reads them beside the kernels' misses (`dew.nn.kernels.templates.report.rewrites`, `passes`, `stored`) and
 holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
@@ -40,10 +40,9 @@ protected span's statics no statement holds, its declaration left out (`_called`
 right and loses work, so each is counted where the records are read."""
 
 VerdictOutcome = Literal["held", "solved", "refused", "unkeyable"]
-"""An exact extraction's integer program at its solve (`dew.algebra.extract._solved`): its verdict read from
-the store, no solve made; solved, none held; solved again past a verdict the store held but refused (not its
-own text, another layout, width or no finite optimum); or solved with no verdict named (its writer's source
-unread, `stored.verdict_code`)."""
+"""An exact extraction's integer program at its solve (`dew.algebra.extract`): its verdict read from the
+store, no solve made; solved, none held; solved again past a verdict the store held but refused (torn
+frame, wrong layout or width, or failed primal/DAG replay); or solved with no verdict keyed."""
 
 
 @dataclasses.dataclass
