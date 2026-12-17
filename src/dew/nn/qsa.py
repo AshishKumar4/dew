@@ -412,7 +412,9 @@ def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: Q
     `firsts` `[P, G]`, `window_keys`), as `decode_slots` keeps a decoding query's
     (`_windows_chosen`), and its unfinished prefix, each key's window its document's (`starts` `[P, T]`, its
     slots' documents' first slots) where the row holds it (`held` `[P, T]`): no `[P, Q, T]` mask formed, its
-    words `[P, T / 32, Q]` what its attention reads."""
+    words `[P, T / 32, Q]` what its attention reads. A window's entry is its first slot over the ratio, which
+    a document opening off the ratio shares with the keys before it of another's; its bits hold each query's
+    own document's keys alone, the documents named by their first slots (`KeyBits.documented`)."""
     ratio = spec.indexer_compress_ratio
     own = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
     chosen = _windows_chosen(spec, query, blocks, firsts, own, slots, indexer)
@@ -420,7 +422,9 @@ def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: Q
     groups = jnp.where(held, (starts + (keys - starts) // ratio * ratio) // ratio, -1)
     prefix = own + (slots - own + 1) // ratio * ratio
     runs = jnp.stack((prefix, jnp.maximum(slots + 1, prefix)), axis=-1)
-    return selected_bits(chosen, groups, jnp.where((slots >= 0)[..., None], runs, 0))
+    # A document's id its first slot past zero, a slot the row holds no key at none's.
+    documents = (own + 1, jnp.where(held, starts + 1, 0))
+    return selected_bits(chosen, groups, jnp.where((slots >= 0)[..., None], runs, 0), documents)
 
 
 def _kept_slots(chosen, firsts, start, place, *, ratio: int, kept: int):

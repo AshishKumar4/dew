@@ -44,10 +44,11 @@ SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa
          "qsa cached decode, 33 slots in pages of 3": 16, "qsa blocked decode": 16,
          "qsa blocked decode, gated and paged": 16, "qsa blocked decode of eight, packed": 16,
          "served qsa": 16, "served qsa, paged": 16, "served qsa, paged in pieces": 16,
-         "served qsa, paged, its prefixes shared and spilled": 16,
-         "served qsa, paged in threes, its prefixes shared and spilled": 16,
+         "served qsa, paged, its prefixes shared": 16,
+         "served qsa, paged in threes, its prefixes shared": 16,
          "served qsa, prompts within its budget": 16,
-         "served qsa, paged, its prefix spilled to the host and read back": 16}
+         "served qsa, paged, its prefix spilled to the host and read back": 16,
+         "qsa packed documents, cached past its slots": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -223,56 +224,59 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
                     seeds=SEEDS[label], truth_fn=full(float64(model)))
 
 
+SERVED = {
+    "served qsa": ((Served(7), Served(5), Served(9)), {"slots": 4, "capacity": 64}, {}),
+    "served qsa, paged": ((Served(7), Served(5), Served(9)),
+                          {"slots": 4, "capacity": 64, "cache": PagedKV(page_size=4, pages=48)}, {}),
+    "served qsa, paged in pieces": ((Served(7), Served(5), Served(9)),
+                                    {"slots": 4, "capacity": 64, "cache": PagedKV(page_size=4, pages=48),
+                                     "chunk": 3}, {}),
+    # A repeat shares its prompt's full pages before its last token's: eight tokens of pages of 4, nine of
+    # pages of 3; the prompt flipped at its tenth token as many.
+    "served qsa, paged, its prefixes shared": (
+        (Served(12), Served(12), Served(12, flipped=(9,))),
+        {"slots": 2, "capacity": 32, "cache": PagedKV(page_size=4, pages=20, prefix_cache=True)},
+        {"hits": (0, 8, 16)}),
+    "served qsa, paged in threes, its prefixes shared": (
+        (Served(12), Served(12), Served(12, flipped=(9,))),
+        {"slots": 2, "capacity": 24, "cache": PagedKV(page_size=3, pages=20, prefix_cache=True)},
+        {"hits": (0, 9, 18)}),
+    # Two rows' 16 pages the whole pool: the first prompt's shared pages leave for the host while two prompts
+    # of another first token decode, and its repeat reads them back.
+    "served qsa, paged, its prefix spilled to the host and read back": (
+        (Served(12), Served(10, flipped=(0,)), Served(11, flipped=(0,)), Served(12)),
+        {"slots": 2, "capacity": 32,
+         "cache": PagedKV(page_size=4, pages=16, prefix_cache=True, host_pages=8)},
+        {"rounds": (1, 2, 1)}),
+    # Prompts within a budget of 64 keys at their bucket's width of 64, their rows drawing past it.
+    "served qsa, prompts within its budget": ((Served(40), Served(33)), {"slots": 4, "capacity": 128},
+                                              {"budget": 30}),
+}
+"""Each served QSA scenario: its requests, its server's options and `assert_served_as_exact`'s own."""
+
+
 @attending("reference")
-@pytest.mark.parametrize("label", ["served qsa", "served qsa, paged", "served qsa, paged in pieces",
-                                   "served qsa, paged, its prefixes shared and spilled",
-                                   "served qsa, paged in threes, its prefixes shared and spilled",
-                                   "served qsa, prompts within its budget",
-                                   "served qsa, paged, its prefix spilled to the host and read back"])
+@pytest.mark.parametrize("label", list(SERVED))
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
     """A server of four rows over a QSA decoder, its prompts admitted in the step its rows decode in (a mixed
     step: its decoding rows each reading the keys it keeps, its prompts' queries their selections as bits),
     whole or in pieces of 3, its rows' windows kept in its cache as their prompts and draws close them, the
     cache dense or a pool of pages of 4 its rows share; or two rows whose pool of pages of 4, or of 3 that
-    windows of two span, shares full pages of their prompts' (`prefix_cache`) and spills pages to a host
-    tier, a repeated prompt's indexer keys, places, starts and windows read off the pages it shares as its
-    keys are (`POOLED`), each window in the page its last key closes it in, its pages spilled to the host
-    by two other rows filling the pool and read back into pages of their own (`Transfers`, `pages_read`);
-    or prompts within a budget of 64 keys (16 windows of four) over a resident cache of 128 slots, prefilled
-    at their bucket's width of 64, whose queries see all its windows, their rows drawing past the budget
+    windows of two span, shares full pages of their prompts' (`prefix_cache`), a repeated prompt's indexer
+    keys, places, starts and windows read off the pages it shares as its keys are (`POOLED`), each window in
+    the page its last key closes it in; or whose pages a prefix leaves for a host tier, two other rows
+    filling the pool, and its repeat reads back into pages of their own (`Transfers`, `pages_read`); or
+    prompts within a budget of 64 keys (16 windows of four) over a resident cache of 128 slots, prefilled at
+    their bucket's width of 64, whose queries see all its windows, their rows drawing past the budget
     (`_indexed`): every request draws what it draws alone, its likelihoods on par with a full forward
     (check 1, `assert_served_as_exact`)."""
+    requests, serving, given = SERVED[label]
     within = "within" in label
     fields = {**QSA_FIELDS, "indexer_budget": 64, "indexer_compress_ratio": 4} if within else QSA_FIELDS
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=128 if within else 64)
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=serving["capacity"])
     task = TextGeneration(model, initialized(model))
-    if within:
-        assert_served_as_exact(task, (Served(40), Served(33)), label, serving={"slots": 4, "capacity": 128},
-                               seeds=(SEEDS[label],) * 2, budget=30)
-        return
-    if "spilled" in label:
-        # Two rows' 16 pages the whole pool: the first prompt's shared pages leave for the host while two
-        # prompts of other first tokens decode, and its repeat reads them back.
-        serving = {"slots": 2, "capacity": 32,
-                   "cache": PagedKV(page_size=4, pages=16, prefix_cache=True, host_pages=8)}
-        requests = (Served(12), Served(10, flipped=(0,)), Served(11, flipped=(0,)), Served(12))
-        assert_served_as_exact(task, requests, label, serving=serving, rounds=(1, 2, 1),
-                               seeds=(SEEDS[label],) * 2, budget=8)
-        return
-    if "prefixes" in label:
-        # A repeat shares its prompt's full pages before its last token's: eight tokens of pages of 4, nine
-        # of pages of 3; the flipped tenth token's prompt as many.
-        page, shared = (3, 9) if "threes" in label else (4, 8)
-        serving = {"slots": 2, "capacity": 8 * page,
-                   "cache": PagedKV(page_size=page, pages=20, prefix_cache=True, host_pages=8)}
-        assert_served_as_exact(task, (Served(12), Served(12), Served(12, flipped=(9,))), label,
-                               serving=serving, hits=(0, shared, 2 * shared), seeds=(SEEDS[label],) * 2,
-                               budget=8)
-        return
-    serving = {"slots": 4, "capacity": 64, **({"cache": PagedKV(page_size=4, pages=48)} if "paged" in label
-                                              else {}), **({"chunk": 3} if "pieces" in label else {})}
-    assert_served_as_exact(task, (Served(7), Served(5), Served(9)), label, serving=serving,
-                           seeds=(SEEDS[label],) * 2, budget=8)
+    assert_served_as_exact(task, requests, label, serving=serving, seeds=(SEEDS[label],) * 2,
+                           **{"budget": 8, **given})
 
 
 @pytest.mark.parametrize("queries", [1, 4])
@@ -340,6 +344,37 @@ def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keep
                and eq.primitive.name in ("rsqrt", "cos", "sin")
                and {capacity, windows} & set(var.aval.shape)]
     assert not rebuilt, rebuilt
+
+
+@attending("reference")
+def test_a_cached_qsa_prefill_of_packed_documents_reads_each_documents_own_keys():
+    """A QSA decoder's cached prefill of two packed documents over 16 slots, windows of four and one kept
+    (`[A, A, A, B, B, B, B]`: its queries' kept keys, seven of seven, past the row's slots, so its selections
+    are packed as bits, `_bits_kept`): B opens off the windows' parity, so its first window's entry (its first
+    slot over the ratio) names A's keys too, and its logits are those of B prefilled alone (check 1), its
+    bits each query's own document's (`piece_bits`' documents), where they took A's keys."""
+    label = "qsa packed documents, cached past its slots"
+    fields = {**QSA_FIELDS, "indexer_budget": 4, "indexer_compress_ratio": 4}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=16)
+    segments = jnp.asarray([[1, 1, 1, 2, 2, 2, 2]], jnp.int32)
+    laid = coordinates(segments=segments, valid=segments > 0, max_segments=2,
+                       positions=jnp.asarray([[0, 1, 2, 0, 1, 2, 3]], jnp.int32))
+
+    def packed(params, ids):
+        cache = allocated_cache(model, params, ids.shape[0])
+        out, _ = model.apply({**params, "cache": cache}, ids, decode=True, coordinates=laid, mutable=["cache"])
+        return out[:, 3:]
+
+    def alone(model):
+        def run(params, ids):
+            cache = allocated_cache(model, params, ids.shape[0])
+            out, _ = model.apply({**params, "cache": cache}, ids[:, 3:], decode=True, mutable=["cache"])
+            return out
+
+        return jax.jit(run)
+
+    assert_as_exact(jax.jit(packed), alone(model), drawn(model, batch=1, length=7), label,
+                    seeds=SEEDS[label], truth_fn=alone(float64(model)))
 
 
 def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():
