@@ -577,9 +577,10 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
             if each.element in ("bf16", "f32") and len(each.dims) > 1 and each.dims[-1] == width}
     bound = max(slots, shards * share * top_k, shards * (share + top_k - 1) + 1)
     assert rows and max(rows.values()) <= bound, sorted(rows.items(), key=lambda item: -item[1])[:4]
-    # No scatter of float rows: each landed row's slots' sums reverse at the slots' rows (`_slot_sums`).
-    scattered = [name for name, each in hlo_instructions(compiled).items()
-                 if each.op == "scatter" and each.element in ("bf16", "f32")]
+    # No scatter of float rows: each landed row's slots' sums reverse at the slots' rows (`_slot_sums`); the
+    # experts' scales' gradient a scatter of the projection's own.
+    scattered = [name for name, each in hlo_instructions(compiled).items() if each.op == "scatter"
+                 and each.element in ("bf16", "f32") and len(each.dims) == 2 and each.dims[-1] == width]
     assert not scattered, scattered
 
 
