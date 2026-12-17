@@ -428,8 +428,10 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     stored transposed (`ROW_SUMS`): mma.sync's launch takes the form, its output staged in chunks
     (`quantized.formed`, whole slices of its accumulator: `Issuer.sliced_columns`) each written in its form
     and copied out through its registers (`stores.Registers`), where it staged each tile whole and the call
-    fell to XLA's f32 product of every column; its kernel compiles within the A100's resources."""
-    from test_kernel_configs import _compile_tiles
+    fell to XLA's f32 product of every column; its kernel compiles within the A100's resources, its sizes
+    stated to the compiled program as to the call (a pinned launch's abstract operands state none)."""
+    import kernel_compile as kc
+    from fla_gdn_support import KernelCase
 
     rows, depth, width, groups = 2048, 128, 512, 2
     sizes = np.full((groups,), rows // groups, np.int32)
@@ -447,7 +449,11 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
     tile = launch.config
     assert capable and isinstance(tile, tiling.Tiles) and tile.staging is not None, (capable, tile)
-    _compile_tiles("sm80", launch.op, launch.arguments, [("indexer-shaped row sums", tile)])
+    with generation.chosen(grouped_matmul="mosaic"):
+        found = kc.compile_mosaic_kernels([KernelCase("indexer-shaped row sums", lambda: (summed, shapes))],
+                                          "sm80")
+    assert len(found) == 1 and found[0].get("kernels"), found
+    assert not (failed := kc.mosaic_failures(found)), failed
 
 
 @pytest.mark.parametrize("name", ["sm90", "sm100"])
