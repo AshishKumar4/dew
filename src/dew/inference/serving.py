@@ -1372,7 +1372,7 @@ class Server:
         if passes is None:
             return None
         loop = self.model.loop if isinstance(self.model, Looped) else None
-        refusal = ("the model loops none of its layers" if loop is None else count_refusal(loop))
+        refusal = ("the model loops none of its layers" if loop is None else count_refusal(loop, traced=True))
         if refusal is not None:
             raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
         assert loop is not None

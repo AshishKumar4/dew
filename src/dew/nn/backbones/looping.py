@@ -633,8 +633,7 @@ def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     which a partitioner lowers to an all-to-all where the times and the tokens are placed apart. The times in
     at least float32, a wider time's own (a float64 twin's)."""
     if isinstance(tau, TimedStep):
-        # A shortcut already names tokens. Give row coordinates a singleton token
-        # axis before broadcasting a row time against a token step or vice versa.
+        # A shortcut names tokens: row coordinates take a singleton token axis before a row time broadcasts.
         def token(value):
             value = jnp.asarray(value)
             return value[:, None] if value.ndim == 1 else value
@@ -694,8 +693,7 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
         del store  # The block alone runs, reading no publication.
         point = offsets
         if held is not None:
-            # Each offset has the same token placement as the anchor. Replicating it
-            # like a scalar query time would copy the entire trajectory to every shard.
+            # Each offset lies as the anchor's tokens; replicated as a scalar time it copied every shard's.
             spec = jax.typeof(x).sharding.spec
             placed = jax.sharding.PartitionSpec(None, *spec.partitions)
             point = jax.tree.map(lambda leaf: jax.sharding.reshard(leaf, placed), offsets)
@@ -974,24 +972,26 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     return x
 
 
-def count_refusal(loop: Loop) -> str | None:
+def count_refusal(loop: Loop, *, traced: bool = False) -> str | None:
     """Why a count of passes given per call cannot run `loop`'s (`run_loop`'s `passes`, a served request's
-    `loop_passes`), None where it can."""
+    `loop_passes`), a `traced` one (an input of the call's program) among them, None where it can."""
     if loop.euler:
         return ("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), which "
                 "fewer passes given per call would leave short of the block's output")
     if loop.exit_threshold is not None or loop.blocks is not None:
         return ("a count of passes given per call runs that many of one block's passes: not under an exit "
                 "threshold, which chooses each token's, or over several blocks")
+    if traced and residual_reads(loop) is not None and not loop.walk.latest:
+        return (f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
+                "evaluations, a count it knows as it traces (`_Passes.sampled`)")
     return None
 
 
 def _refuse_count(model, passes, *, decode: bool) -> None:
-    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass the
-    loop allows cannot run them (`_Passes.counted_step`), or a cached call's, the first passes of a count it
-    knows as it traces (a speculative draft's, `Speculative.draft_passes`), where they cannot."""
+    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
+    run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
     loop = model.loop
-    refusal = count_refusal(loop)
+    refusal = count_refusal(loop, traced=type(passes) is not int)
     if refusal is not None:
         raise ValueError(refusal)
     known = decode and type(passes) is int
@@ -1000,7 +1000,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
-    if known:  # Its first passes run as every pass does (`_Passes.fixed`), no switch of them.
+    if known:  # Its first passes run as every pass does (`_Passes.fixed`, `sampled`), no switch of them.
         return
     if captures_any_method(model):
         raise ValueError("a count of passes given per call switches each pass on it, which returns no "
@@ -1252,8 +1252,7 @@ def handed_copy(leaf: jax.Array, axes: Collection[str],
     stacked = stacked_axes(mesh, axes)
     placement = jax.sharding.PartitionSpec(stacked)
     if spec is not None:
-        # A query differentiates the gather. Its transpose must scatter partial sums
-        # back to the original shards. A window folds them itself at commit.
+        # A query differentiates the gather, whose transpose scatters partial sums; a window folds its own.
         return on_shards(lambda local: local[None], placement, (leaf,), gathered={0: spec})
     count = math.prod(mesh.shape[name] for name in stacked)
     stacked_spec = jax.sharding.NamedSharding(mesh, placement)
@@ -1672,7 +1671,7 @@ class _Passes:
             else:
                 self.mid_step = jnp.where(passes > 1, jnp.maximum(1, (passes - 1) // 2), 0)
         if reads is not None and not loop.walk.latest:
-            x, bank = self.sampled(module, x, bank)
+            x, bank = self.sampled(module, x, bank, passes)
         elif passes is None or self.decode:
             # A cached call's count is one it knows as it traces (`_refuse_count`): its first passes alone.
             x, bank = self.fixed(x, bank, passes)
@@ -1797,20 +1796,20 @@ class _Passes:
         _, estimate, _ = unwritten(module, anchor, (point, weights), **self.inputs)
         return bank_point(estimate)
 
-    def sampled(self, module, x, first):
-        """A residual-read loop's later evaluations by its sampler (`Loop.sampler`, `evaluation_plan`), its
+    def sampled(self, module, x, first, count: int | None = None):
+        """A residual-read loop's later evaluations by its sampler (`Loop.sampler`, `evaluation_plan`), the
+        plan's first `count - 1` at their own times where a call gives its passes' `count` (a draft's), its
         exit the pass before's where every pass exits: each evaluation's point formed from the walk
         (`walked_point`: the latest estimate, the chord toward it from the first pass's offsets `first`, an
         integration's state or a Heun step's trial point) and its weights at its time, and what it leaves
         moving the walk (`walked_moved`). An inference's evaluations run as `fixed` runs its passes
-        (`form`): under one scan of their collections, a row of the plan a step (`scanned`), but a last one
-        apart where the coda reads the last evaluation's publications or a shared cache's; a training step's,
-        and any other, each traced alone over its own (`own_view`), drawing every stream it reads (its
-        dropout's, its stochastic rounding's) as each pass alone does. The state the coda reads
-        (`integrated`)."""
+        (`form`): under one scan of their collections, a row of the plan a step (`scanned`), the last apart
+        where the coda reads its publications or a shared cache's; a training step's, and any other, each
+        traced alone over its own (`own_view`), drawing every stream it reads (its dropout's, its stochastic
+        rounding's) as each pass alone does. The state the coda reads (`integrated`)."""
         loop = self.loop
         reads = residual_reads(loop)
-        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)
+        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)[:None if count is None else count - 1]
         if not plan:
             # One evaluation, its first pass: no offsets formed where none are read or sown.
             return x, first

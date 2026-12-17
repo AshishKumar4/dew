@@ -466,6 +466,79 @@ def test_a_loops_first_passes_draft_blocks_that_emit_the_greedy_walk(passes):
                                   greedy_walk(model, params, prompts, 6))
 
 
+SAMPLED_DRAFT_SEEDS = 8
+
+
+@attending("reference")
+def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluations_alone():
+    """A draft through the first passes of a residual-read loop walking by a sampler of its own (Heun's,
+    `Loop.sampler`) runs the first evaluations of the loop's plan alone, each at its own time
+    (`_Passes.sampled`): its logits the loop's uncached forward's at that count (check 1, over drawn
+    prompts and tokens), each later evaluation's cache entries as the prefill left them and each earlier
+    one's written (row 17290's review: the draft ran every evaluation of the plan, writing every later
+    pass's cache, at the cost of the whole model)."""
+    from reference_error import as_given, assert_as_exact, widened
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.sampling.text import decode_ops, prefill_state
+
+    loop = Loop(5, layers=(1, 3), step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3)))
+    model = predictor("attention", num_layers=4, num_nextn_predict_layers=0, loop=loop)
+    params = jax.jit(model.init)(jax.random.key(0), jnp.ones((2, 3), jnp.int32))
+    passes = 3
+
+    @jax.jit
+    def drafted(prompts, token):
+        ops = decode_ops(model, params, 0, None)
+        state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+        return state, *ops.shallow(state, token, jnp.ones(token.shape[0], bool), passes)
+
+    def forward(model, params):
+        return lambda prompts, token: np.asarray(model.apply(
+            params, jnp.concatenate([jnp.asarray(prompts), jnp.asarray(token)[:, None]], axis=1),
+            loop_passes=passes)[:, -1])
+
+    with jax.enable_x64(new_val=True):
+        wide = forward(model.clone(dtype=jnp.float64), widened(params))
+
+    @as_given
+    def truth(prompts, token):
+        with jax.enable_x64(new_val=True):
+            return wide(prompts, token)
+
+    def draw(seed):
+        rng = np.random.default_rng([0x1729, seed])
+        return (rng.integers(1, model.vocab_size, (2, 3)).astype(np.int32),
+                rng.integers(1, model.vocab_size, (2,)).astype(np.int32))
+
+    assert_as_exact(as_given(lambda prompts, token: np.asarray(drafted(prompts, token)[2])),
+                    as_given(forward(model, params)), draw, "a Heun loop's draft through its first passes",
+                    seeds=SAMPLED_DRAFT_SEEDS, truth_fn=truth)
+
+    def by_layer(cache) -> dict[int, list[np.ndarray]]:
+        # Each layer's entries, a run's (`layers_4_7`) cut from its stack, whose leading axis its layers are.
+        held: dict[int, list[np.ndarray]] = {}
+        for name, entry in cache.items():
+            layers = group_layers(name) or ()
+            for leaf in jax.tree.leaves(entry):
+                for place, index in enumerate(layers):
+                    held.setdefault(index, []).append(np.asarray(leaf[place] if len(layers) > 1 else leaf))
+        return held
+
+    before, after = (by_layer(each.cache) for each in drafted(*draw(0))[:2])
+    # The block's later evaluations' layers after the trunk's four, two an evaluation: the draft's first
+    # two, and the plan's last two, which no draft reaches.
+    ran, beyond = range(4, 4 + 2 * (passes - 1)), range(4 + 2 * (passes - 1), 4 + 2 * (loop.steps - 1))
+    assert set(ran) | set(beyond) <= set(before)
+    for index in ran:
+        assert any(not np.array_equal(new, old) for new, old in zip(after[index], before[index], strict=True))
+    for index in beyond:
+        assert all(np.array_equal(new, old) for new, old in zip(after[index], before[index], strict=True))
+
+
 def test_a_draft_of_a_loops_first_passes_writes_their_caches_alone():
     """A draft's step through a loop's first passes (`DecodeOps.shallow`) hands back the cache tree of every
     pass as the decode keeps it, each leaf of its shape, having written the more of it the more passes it
