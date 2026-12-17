@@ -177,12 +177,12 @@ def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisso
 def test_a_discrete_law_of_large_finite_weights_draws_each_choice_at_its_share():
     """A discrete law whose weights are finite but sum past float64's largest draws each choice at its share,
     their sum taken over the largest (row 17413: the sum overflowed, every chance 0, and the law drew its last
-    choice alone); a run counts a step's work at the counts its law draws alone, none at a count outside
-    its choices (row 17414)."""
+    choice alone); a run counts a step's work at the counts its law draws alone, none at a choice of no
+    weight (row 17414)."""
     from dew.training import Trainer
 
-    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1e308, 1e308))
-    assert law.cumulative().tolist() == [0.5, 0.5, 1.0]
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, 2, CAP), weights=(1e308, 0.0, 1e308))
+    assert law.cumulative.tolist() == [0.5, 0.5, 1.0]
     trainer = Trainer(LMObjective(looped(steps=CAP), 16), optax.sgd(0.1), key=jax.random.key(0),
                       advanced=TrainerAdvanced(sampled_passes=law))
     counted = trainer.phase_passes.counted()
