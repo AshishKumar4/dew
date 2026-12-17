@@ -497,6 +497,17 @@ def scale_shape(shape: tuple[int, ...], layout: KVCache) -> tuple[int, ...]:
     return rows, heads, capacity
 
 
+def _row_index(at: jax.Array, rows: jax.Array | None) -> jax.Array:
+    """The row of each of `at`'s `[R, K]` entries `[R, 1]`: `rows`' `[R]` where given, else row `r` its own."""
+    return (jnp.arange(at.shape[0]) if rows is None else rows)[:, None]
+
+
+def _at_rows(held: jax.Array, at: jax.Array, rows: jax.Array | None) -> jax.Array:
+    """`held` `[rows, entries, ...]` at each of `rows`' `[R]` (every row in order where None) entries `at`
+    `[R, K]`, `[R, K, ...]`: a gather of those entries alone, no row copied whole."""
+    return held[_row_index(at, rows), at]
+
+
 def write_cache(buffer: jax.Array, values: jax.Array, positions: jax.Array,
                 layer: jax.Array | int | None = None) -> jax.Array:
     """`values` `[rows, tokens, ...]` written at per-row slots `positions`; a slot of -1 drops. With
@@ -1094,7 +1105,7 @@ class KVStore:
         through its pages where it is paged."""
         held = self._get(name)
         if self.layout.page_size is None:
-            return jnp.take_along_axis((held if rows is None else held[rows])[..., 0], at, axis=1)
+            return _at_rows(held, at, rows)[..., 0]
         size = self.layout.page_size
         return held[0, jnp.take_along_axis(self._tables(rows), at // size, axis=1), at % size]
 
@@ -1131,10 +1142,9 @@ class KVStore:
         other entries)."""
         held = self._get(name)
         if self.layout.page_size is None:
-            held = held if rows is None else held[rows]
             if at is None:
-                return held
-            return jnp.take_along_axis(held, at.reshape(*at.shape, *(1,) * (held.ndim - 2)), axis=1)
+                return held if rows is None else held[rows]
+            return _at_rows(held, at, rows)
         if at is None:
             return _gather_pages(held, self._tables(rows), 1)[:, :, 0]
         size = held.shape[2]
@@ -1161,11 +1171,10 @@ class KVStore:
         stored = self._get(name)
         scale = None if self.layout.quantized is None else self._get(scale_name)
         if self.layout.page_size is None:
-            stored = stored if rows is None else stored[rows]
-            stored = jnp.take_along_axis(stored, slots[:, :, None, None], axis=1)
-            # Head-major, `[rows, heads, capacity]` (`scale_shape`): each row's heads at the slots.
-            scale = None if scale is None else jnp.swapaxes(jnp.take_along_axis(
-                scale if rows is None else scale[rows], slots[:, None, :], axis=2), 1, 2)
+            stored = _at_rows(stored, slots, rows)
+            # Head-major, `[rows, heads, capacity]` (`scale_shape`): each row's heads at the slots, the
+            # indexed axes leading (`[rows, K, heads]`).
+            scale = None if scale is None else scale[_row_index(slots, rows), :, slots]
         else:
             size = self.layout.page_size
             page = jnp.take_along_axis(self._tables(rows), slots // size, axis=1)
@@ -1191,10 +1200,15 @@ class KVStore:
         # The last payload serves as the values (`payloads`): its bound laid out as a scale is.
         scales.append((BOUND, value_bound(*encoded[-1][1:])))
         leaves += [(GROUPS[field], held[:, None].astype(jnp.int32)) for field, held in (groups or {}).items()]
-        # Each token continues its row's last document (`Append.documents`; a serving row holds one), its
-        # row's largest kept, the row's first 1: a reduction a row, no slot of it a token.
-        last = jnp.max(self.read_slots(DOCUMENTS), axis=-1)
-        leaves.append((DOCUMENTS, jnp.maximum(last[jnp.clip(rows, 0, last.shape[0] - 1)], 1)[:, None]))
+        # Each token continues its row's last document (`Append.documents`; a serving row holds one): the
+        # document of the slot before its row's first in the call, a row's documents ascending over the slots
+        # it fills in order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
+        owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
+        first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
+                                    num_segments=self.rows)[owner]
+        first = jnp.where(first == none, 0, first)
+        before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
+        leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
         size = self.layout.page_size
         # A paged pool's scales `[heads, pages, page]` written as its groups are, a dense cache's head-major
         # `[rows, heads, capacity]` at each token's row and slot (`scale_shape`).
