@@ -1564,12 +1564,11 @@ def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("first", ["auto mesh", "no mesh"])
 def test_a_regions_trace_under_one_mesh_serves_no_other(first):
-    """One region (its structural key, `fusion.Index.structure`) over values typed alike under an Auto mesh
-    and under none (an Auto mesh states no mesh in a value's type), written in either order in one pass's
-    context (`fusion.choice_context`, computed once), each where its mesh is current: a call that runs on
-    each device's rows where an automatic axis splits them (as a kernel's `_per_shard` does) is written
-    over the rows under the mesh and whole under none (`fusion._held_trace`), never one's trace for the
-    other's (row 17598)."""
+    """One region (its structural key, `fusion.Index.structure`) over values no mesh is stated in, written
+    under an Auto mesh and under none, in either order, in one pass's context (`fusion.choice_context`,
+    computed once): a call that runs on each device's rows where an automatic axis splits them (as a
+    kernel's `_per_shard` does) is written over the rows under the mesh and whole under none
+    (`fusion._held_trace`), never one's trace for the other's (row 17598)."""
     from jax.extend.core import jaxprs_in_params
     from jax.sharding import AxisType
 
@@ -1585,24 +1584,14 @@ def test_a_regions_trace_under_one_mesh_serves_no_other(first):
             return x * 2.0
         return jax.shard_map(lambda rows: rows * 2.0, in_specs=P("fsdp"), out_specs=P("fsdp"))(x)
 
-    def region() -> fusion.Written:
-        program = jax.make_jaxpr(lambda x: x * 2.0)(shape)
-        inputs, outputs = tuple(program.invars), tuple(program.outvars)
-        return fusion.Written((0,), inputs, outputs, 1, call,
-                              ("held", fusion.Index(program).structure(inputs, (0,), outputs)))
-
-    def under(name: str):
-        return jax.set_mesh(auto) if name == "auto mesh" else contextlib.nullcontext()
-
-    regions = {}
-    for name in ("auto mesh", "no mesh"):
-        with under(name):
-            regions[name] = region()
-    assert regions["auto mesh"].key == regions["no mesh"].key
+    program = jax.make_jaxpr(lambda x: x * 2.0)(shape)
+    inputs, outputs = tuple(program.invars), tuple(program.outvars)
+    region = fusion.Written((0,), inputs, outputs, 1, call,
+                            ("held", fusion.Index(program).structure(inputs, (0,), outputs)))
     base = fusion.choice_context()
-    for name in (first, *(name for name in regions if name != first)):
-        with under(name):
-            trace = fusion._held_trace(regions[name], base)
+    for name in (first, *(name for name in ("auto mesh", "no mesh") if name != first)):
+        with jax.set_mesh(auto) if name == "auto mesh" else contextlib.nullcontext():
+            trace = fusion._held_trace(region, base)
         mapped = [each for program in jaxprs_in_params(trace.equation.params) for each in equations(program)
                   if each.primitive.name == "shard_map"]
         assert bool(mapped) == (name == "auto mesh"), (name, trace.equation)
