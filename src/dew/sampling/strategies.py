@@ -90,7 +90,12 @@ class Draws:
     of budget or that a length limit cut short (`decoding.Finish`).
     `boundaries`, `[rows, budget, rankings, 2]`, is each ranking's last
     score kept and first passed over at each step of a search asked to report
-    them (`Beam.boundaries`), else None.
+    them (`Beam.boundaries`), else None. `head_ids` and `head_log_probs`,
+    `[rows, budget, head]`, are the likeliest tokens of the distribution that
+    drew each slot and their log-probabilities, as `behavior_log_probs` scores
+    the drawn one, -1 and -inf past those it gives any mass and at a slot no
+    token filled (`Head`), where its chain records a head (`LogitsChain.head`),
+    else None.
     """
 
     tokens: jax.Array
@@ -99,6 +104,47 @@ class Draws:
     raw_log_probs: jax.Array
     terminated: jax.Array
     boundaries: jax.Array | None = None
+    head_ids: jax.Array | None = None
+    head_log_probs: jax.Array | None = None
+
+
+class Head(NamedTuple):
+    """A drawing distribution's likeliest tokens at a slot and their log-probabilities, -1 and -inf past
+    the tokens it gives any mass (`Draws.head_ids`, `head_log_probs`)."""
+
+    ids: jax.Array
+    log_probs: jax.Array
+
+    @classmethod
+    def of(cls, scores: jax.Array, count: int) -> Head:
+        """The `count` likeliest tokens of the distribution `scores` draws from (`draw`'s, after the chain),
+        in float32 as it draws."""
+        values, ids = lax.top_k(categorical.log_probs(scores.astype(jnp.float32)), count)
+        return cls(jnp.where(jnp.isfinite(values), ids, -1).astype(jnp.int32), values)
+
+    @classmethod
+    def point(cls, tokens: jax.Array, count: int) -> Head:
+        """The head of a distribution all of whose mass is on `tokens` (an argmax's, a search's pick)."""
+        first = jnp.arange(count) == 0
+        return cls(jnp.where(first, tokens[..., None], -1).astype(jnp.int32),
+                   jnp.where(first, 0.0, -jnp.inf) + jnp.zeros((*tokens.shape, count), jnp.float32))
+
+    def kept(self, where: jax.Array) -> Head:
+        """This head at the slots `where` marks, none at the others."""
+        return Head(jnp.where(where[..., None], self.ids, -1),
+                    jnp.where(where[..., None], self.log_probs, -jnp.inf))
+
+
+def recorded_head(transform) -> int:
+    """How many of its likeliest tokens a draw under `transform` records (`LogitsChain.head`): none under a
+    transform of the caller's own."""
+    return transform.head if isinstance(transform, decoding.LogitsChain) else 0
+
+
+def headed(draws: Draws, head: Head | None) -> Draws:
+    """`draws` carrying `head`, `[rows, budget, count]`, where it records one."""
+    return draws if head is None else dataclasses.replace(draws, head_ids=head.ids,
+                                                          head_log_probs=head.log_probs)
 
 
 Advance = Callable[[DecoderState, jax.Array, jax.Array], DecoderState]
@@ -265,9 +311,10 @@ def select(keys: jax.Array, scores: jax.Array, active: jax.Array) -> jax.Array:
 
 
 def draw(state: StepState, logits: jax.Array,
-         transform: Callable[[StepState, jax.Array], jax.Array]
-         ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """One categorical draw per row, with its behaviour and raw likelihood.
+         transform: Callable[[StepState, jax.Array], jax.Array], head: int = 0
+         ) -> tuple[jax.Array, jax.Array, jax.Array, Head | None]:
+    """One categorical draw per row, with its behaviour and raw likelihood, and where `head` asks, the
+    likeliest `head` tokens of the distribution that drew it (`Head`; an argmax's its one token).
 
     The raw log probabilities come from the model's own distribution, before
     any transform, at its logits' width (float32 at least, a float64 truth's
@@ -288,13 +335,15 @@ def draw(state: StepState, logits: jax.Array,
                        "the transform chain left an active row without a distribution to draw from")
         token = jnp.argmax(scores, axis=-1).astype(jnp.int32)
         behavior = jnp.zeros(token.shape, jnp.float32)
+        drawn = Head.point(token, head) if head else None
     else:
         scores = transform(state, raw)
         keys = jax.vmap(jax.random.fold_in)(state.keys, state.step)
         token = select(keys, scores, state.active)
         behavior = categorical.token_log_probs(scores, token)
+        drawn = Head.of(scores, head) if head else None
     selected = categorical.token_log_probs(model, token)
-    return token, behavior, selected
+    return token, behavior, selected, drawn
 
 
 @struct.dataclass
@@ -309,6 +358,9 @@ class RowStep:
     committed: StepState
     finished: Finish
     automaton: jax.Array | None
+    head: Head | None = None
+    """The drawing distribution's likeliest tokens where its chain records them (`draw`), none where the
+    row did not draw."""
 
 
 def row_step(state: StepState, logits: jax.Array, transform: Callable[[StepState, jax.Array], jax.Array],
@@ -320,11 +372,12 @@ def row_step(state: StepState, logits: jax.Array, transform: Callable[[StepState
     each keeping its own model call and its own rule for which rows go on drawing."""
     active = state.active
     guided = transform if guide is None else guide[0].guiding(transform, guide[1])
-    token, behavior, raw = draw(state, logits, guided)
+    token, behavior, raw, head = draw(state, logits, guided, recorded_head(transform))
     committed = state.commit(token, active)
     return RowStep(token, jnp.where(active, behavior, 0.0), jnp.where(active, raw, 0.0), committed,
                    stopping(committed, token),
-                   None if guide is None else guide[0].advanced(guide[1], token, active))
+                   None if guide is None else guide[0].advanced(guide[1], token, active),
+                   None if head is None else head.kept(active))
 
 
 def continuations(start: StepState, n: int,
@@ -389,13 +442,13 @@ def _sample_rows(state: DecoderState, start: StepState, ops: DecodeOps,
             following = ops.advance(state, drew.token, active)
         carry = (following, dataclasses.replace(drew.committed, active=active & ~stopped),
                  terminated | (active & drew.finished.ended), drew.automaton)
-        return carry, (drew.token, active, drew.behavior, drew.raw)
+        return carry, (drew.token, active, drew.behavior, drew.raw, drew.head)
 
     initial = (state, start, jnp.zeros(start.rows, bool),
                None if grammar is None else grammar.start(start.rows))
     (_, _, terminated, _), columns = lax.scan(step, initial, None, length=budget)
-    tokens, valid, behavior, raw = (jnp.swapaxes(value, 0, 1) for value in columns)
-    return Draws(tokens, valid, behavior, raw, terminated)
+    tokens, valid, behavior, raw, head = jax.tree.map(lambda value: jnp.swapaxes(value, 0, 1), columns)
+    return headed(Draws(tokens, valid, behavior, raw, terminated), head)
 
 
 DEAD = -1.0e9
@@ -644,7 +697,8 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
     initial = _beam_start(state, start, ops, prompts, width, budget)
     finished, boundaries = lax.scan(step, initial, jnp.arange(budget))
     return _beam_draws(finished.done, start, prompts, n, budget,
-                       None if boundaries is None else jnp.repeat(jnp.moveaxis(boundaries, 0, 1), n, axis=0))
+                       None if boundaries is None else jnp.repeat(jnp.moveaxis(boundaries, 0, 1), n, axis=0),
+                       recorded_head(transform))
 
 
 def _beam_candidates(state: DecoderState, beams: StepState, transform, live, real, extending,
@@ -701,15 +755,16 @@ def _beam_start(state: DecoderState, start: StepState, ops: DecodeOps, prompts: 
 
 
 def _beam_draws(done: Completed, start: StepState, prompts: int, n: int, budget: int,
-                boundaries: jax.Array | None) -> Draws:
-    """The best `n` completed hypotheses per prompt, as output rows, with the search's `boundaries`."""
+                boundaries: jax.Array | None, head: int) -> Draws:
+    """The best `n` completed hypotheses per prompt, as output rows, with the search's `boundaries`; where
+    `head` asks, each slot's head that of a search's pick, its one token (`Head.point`)."""
     lengths = jnp.where(start.active[:, None], done.length, 0)[:, :n]
-    valid = jnp.arange(budget)[None, None, :] < lengths[:, :, None]
-    return Draws(done.tokens[:, :n].reshape(prompts * n, budget),
-                 valid.reshape(prompts * n, budget),
-                 jnp.zeros((prompts * n, budget), jnp.float32),
-                 jnp.where(valid, done.raw[:, :n], 0.0).reshape(prompts * n, budget),
-                 (done.terminated[:, :n] & start.active[:, None]).reshape(prompts * n), boundaries)
+    valid = (jnp.arange(budget)[None, None, :] < lengths[:, :, None]).reshape(prompts * n, budget)
+    tokens = done.tokens[:, :n].reshape(prompts * n, budget)
+    return headed(Draws(tokens, valid, jnp.zeros((prompts * n, budget), jnp.float32),
+                        jnp.where(valid, done.raw[:, :n].reshape(prompts * n, budget), 0.0),
+                        (done.terminated[:, :n] & start.active[:, None]).reshape(prompts * n), boundaries),
+                  Head.point(tokens, head).kept(valid) if head else None)
 
 
 class _Speculating:
@@ -1077,9 +1132,10 @@ def _accepted(block_size: int, keys: jax.Array, targets: list[jax.Array], drafte
 
 def _emission(block_size: int, slots: jax.Array, matched: jax.Array, replacement: jax.Array,
               proposed: jax.Array, targets: list[jax.Array], raw: list[jax.Array],
-              rows: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+              rows: int, head: int) -> tuple[jax.Array, jax.Array, jax.Array, Head | None]:
     """The block's tokens and the two log probabilities recorded for each,
-    the target's post-transform and the model's own (`Speculative`)."""
+    the target's post-transform and the model's own (`Speculative`), and where `head` asks, the target's
+    likeliest tokens at each slot, the distribution each token is drawn from as the walk draws it."""
     emitted = jnp.where(slots < matched[:, None],
                         jnp.concatenate([proposed, jnp.zeros((rows, 1), jnp.int32)], axis=1),
                         replacement[:, None])
@@ -1087,7 +1143,9 @@ def _emission(block_size: int, slots: jax.Array, matched: jax.Array, replacement
                           for at in range(block_size + 1)], axis=1)
     original = jnp.stack([categorical.token_log_probs(raw[at], emitted[:, at])
                           for at in range(block_size + 1)], axis=1)
-    return emitted, behavior, original
+    heads = None if not head else jax.tree.map(
+        lambda *slot: jnp.stack(slot, axis=1), *(Head.of(targets[at], head) for at in range(block_size + 1)))
+    return emitted, behavior, original, heads
 
 
 def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated: jax.Array,
@@ -1116,15 +1174,19 @@ def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated:
 
 
 def _written(out: Draws, emitted: jax.Array, behavior: jax.Array, original: jax.Array, keep: jax.Array,
-             step: StepState, index: jax.Array, terminated: jax.Array) -> Draws:
+             step: StepState, index: jax.Array, terminated: jax.Array, head: Head | None = None) -> Draws:
     """`out` with each kept slot at its own response position, the row's next ones in order, so a block
     that emitted two tokens writes two columns and the rest of the block writes none, and the rows that
     ended so far."""
     landing = jnp.where(keep, step.step[:, None] + jnp.cumsum(keep, axis=1) - 1, DROPPED)
-    return Draws(out.tokens.at[index, landing].set(emitted, mode="drop"),
-                 out.valid.at[index, landing].set(True, mode="drop"),
-                 out.behavior_log_probs.at[index, landing].set(behavior, mode="drop"),
-                 out.raw_log_probs.at[index, landing].set(original, mode="drop"), terminated)
+
+    def put(held, value):
+        return held.at[index, landing].set(value, mode="drop")
+
+    written = Draws(put(out.tokens, emitted), put(out.valid, value=True),
+                    put(out.behavior_log_probs, behavior), put(out.raw_log_probs, original), terminated)
+    return headed(written, None if head is None else Head(put(out.head_ids, head.ids),
+                                                          put(out.head_log_probs, head.log_probs)))
 
 
 class _SpeculativeCarry(NamedTuple):
@@ -1149,6 +1211,8 @@ class Block(NamedTuple):
     kept: jax.Array
     terminated: jax.Array
     stopped: jax.Array
+    head: Head | None = None
+    """Each slot's target's likeliest tokens where its chain records them (`_emission`)."""
 
 
 def _block(carry: _SpeculativeCarry, plan: Speculative | TreeSpeculative, ops: DecodeOps, transform, stopping,
@@ -1157,7 +1221,7 @@ def _block(carry: _SpeculativeCarry, plan: Speculative | TreeSpeculative, ops: D
     slots written at their response positions."""
     block = plan.stepped(carry.state, carry.step, carry.out.terminated, ops, transform, stopping, budget)
     out = _written(carry.out, block.tokens, block.behavior, block.raw, block.kept, carry.step, index,
-                   block.terminated)
+                   block.terminated, block.head)
     return _SpeculativeCarry(block.state, block.step, out), None
 
 
@@ -1203,8 +1267,8 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
                                      for at in range(1, block_size + 1)]
 
     matched, replacement = _accepted(block_size, keys, targets, drafted, origin, active, budget, walking)
-    emitted, behavior, original = _emission(block_size, slots, matched, replacement, proposed,
-                                            targets, raw, rows)
+    emitted, behavior, original, head = _emission(block_size, slots, matched, replacement, proposed,
+                                                  targets, raw, rows, recorded_head(transform))
     walked, count, terminated, stopped = _committed(block_size, step, emitted, terminated, budget,
                                                     stopping, matched, held)
     first = held.astype(jnp.int32)[:, None]
@@ -1218,7 +1282,7 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     # The block's last emitted token, the replacement or bonus after the kept ones, is the next block's first.
     emitted_last = count + first[:, 0] > matched
     following = dataclasses.replace(following, pending=jnp.where(emitted_last, replacement, -1))
-    return Block(following, walked, emitted, behavior, original, keep, terminated, stopped)
+    return Block(following, walked, emitted, behavior, original, keep, terminated, stopped, head)
 
 
 def _committed_state(ops: DecodeOps, state: DecoderState, after: DecoderState,
@@ -1275,7 +1339,7 @@ def _drafting_after(ops: DecodeOps, state: DecoderState, following: DecoderState
 
 def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: DecodeOps, stopping,
              budget: int | jax.Array, matched: jax.Array, replacement: jax.Array, proposed: jax.Array,
-             targets: list[jax.Array], raw: list[jax.Array]) -> Block:
+             targets: list[jax.Array], raw: list[jax.Array], head: int) -> Block:
     """A verified tree block's end (`tree_step`): its `matched` kept candidates of `proposed`
     `[rows, width]` (the first the target's own draw) and the `replacement` after them emitted, with the
     distributions each slot was drawn from (`targets`, `raw`: `width + 1` of them), committed under the
@@ -1285,8 +1349,8 @@ def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: D
     assert verify is not None
     slots = jnp.arange(block_size + 1)[None, :]
     base = _coordinates(state, step, slots)
-    emitted, behavior, original = _emission(block_size, slots, matched, replacement, proposed,
-                                            targets, raw, rows)
+    emitted, behavior, original, heads = _emission(block_size, slots, matched, replacement, proposed,
+                                                   targets, raw, rows, head)
     committed, count, terminated, stopped = _committed(block_size, step, emitted, terminated, budget,
                                                        stopping, matched, jnp.zeros(rows, bool))
     checkify.check(
@@ -1296,7 +1360,7 @@ def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: D
     following, again, seen = verify(state, emitted, keep)
     following = _drafting_after(ops, state, following, emitted, again, seen, count, base,
                                 prior=step.total())
-    return Block(following, committed, emitted, behavior, original, keep, terminated, stopped)
+    return Block(following, committed, emitted, behavior, original, keep, terminated, stopped, heads)
 
 
 @struct.dataclass
@@ -1437,7 +1501,8 @@ def tree_step(state: DecoderState, step: StepState, terminated: jax.Array, plan:
     behind = [jnp.maximum(held[:, at], 0) for at in range(deepest + 1)]
     return _settled(state, step, terminated, ops, stopping, budget, matched, replacement, proposed,
                     [first] + [row_of(targets, at) for at in behind],
-                    [state.logits.astype(jnp.float32)] + [row_of(raw, at) for at in behind])
+                    [state.logits.astype(jnp.float32)] + [row_of(raw, at) for at in behind],
+                    recorded_head(transform))
 
 def _speculate(state: DecoderState, start: StepState, ops: DecodeOps,
                transform: Callable[[StepState, jax.Array], jax.Array],
@@ -1457,9 +1522,12 @@ def _speculate(state: DecoderState, start: StepState, ops: DecodeOps,
                         lambda held: _block(held, plan, ops, transform, stopping, budget, index),
                         lambda held: (held, None), carry)
 
-    empty = Draws(jnp.zeros((rows, budget), jnp.int32), jnp.zeros((rows, budget), bool),
-                  jnp.zeros((rows, budget), jnp.float32), jnp.zeros((rows, budget), jnp.float32),
-                  jnp.zeros(rows, bool))
+    count = recorded_head(transform)
+    empty = headed(Draws(jnp.zeros((rows, budget), jnp.int32), jnp.zeros((rows, budget), bool),
+                         jnp.zeros((rows, budget), jnp.float32), jnp.zeros((rows, budget), jnp.float32),
+                         jnp.zeros(rows, bool)),
+                   Head.point(jnp.full((rows, budget), -1), count).kept(jnp.zeros((rows, budget), bool))
+                   if count else None)
     if state.pending is None:
         # No row holds a token unfed at first, and every block's carry holds one structure.
         state = dataclasses.replace(state, pending=jnp.full((rows,), -1, jnp.int32))

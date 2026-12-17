@@ -302,6 +302,10 @@ class _Row:
     tokens: list[int] = field(default_factory=list)
     behavior: list[float] = field(default_factory=list)
     raw: list[float] = field(default_factory=list)
+    head_ids: list[np.ndarray] = field(default_factory=list)
+    head_log_probs: list[np.ndarray] = field(default_factory=list)
+    """Each drawn token's distribution's likeliest tokens and their log-probabilities where the server's
+    policy records them (`Sampling.head`)."""
     pages: list[int] = field(default_factory=list)
     prefilled: int = 0
     """Prompt tokens the cache holds for the row: shared prefix pages and pieces run."""
@@ -847,7 +851,7 @@ class Server:
             formats, chosen = resident_formats(
                 model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
                 state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-                stopping, grammar, progress)
+                stopping, grammar, progress, self.sampling.head)
             self._step, self._admitting = map(dispatched, decode_programs(formats, self._admitted,
                                                                           compiler_options()))
             if chosen is not None:
@@ -1434,7 +1438,7 @@ class Server:
             error, (self._resident, self._carried, draws) = program(
                 self.model, self.variables, self.pad_id, self.rows.placement, self.decode_steps,
                 self._resident, self._carried, admission, self.transforms, self.stopping, self.grammar,
-                self.progress)
+                self.progress, self.sampling.head)
             if captures:
                 self._states = self._captured(self._states, self._resident, self._carried,
                                               *_padded(captures, self.admission, 1))
@@ -1815,6 +1819,9 @@ class Server:
                 row.tokens.extend(int(token) for token in draws.token[step, slot, kept])
                 row.behavior.extend(float(value) for value in draws.behavior[step, slot, kept])
                 row.raw.extend(float(value) for value in draws.raw[step, slot, kept])
+                if draws.head_ids is not None:
+                    row.head_ids.extend(draws.head_ids[step, slot, kept])
+                    row.head_log_probs.extend(draws.head_log_probs[step, slot, kept])
                 drew[slot] = row
                 if draws.stopped[step, slot] or len(row.tokens) >= row.budget:
                     del self._rows[slot]
@@ -1862,9 +1869,16 @@ class Server:
         drawn[0, :count] = row.tokens
         behavior[0, :count] = row.behavior
         raw[0, :count] = row.raw
+        heads = {}
+        if self.sampling.head:
+            # Each drawn slot's head, a slot past the row's draws none (`strategies.Head`).
+            ids = np.full((1, budget, self.sampling.head), -1, np.int32)
+            log_probs = np.full((1, budget, self.sampling.head), -np.inf, np.float32)
+            ids[0, :count], log_probs[0, :count] = row.head_ids, row.head_log_probs
+            heads = {"head_ids": ids, "head_log_probs": log_probs}
         generation = Generation(np.concatenate([row.prompt[None], drawn], axis=1),
                                 np.array([count], np.int32), np.array([terminated]), behavior, raw, rows=1,
-                                decoder=self._decoder)
+                                decoder=self._decoder, **heads)
         held = self._gathering.setdefault(row.ticket, {})
         held[row.continuation] = generation
         if len(held) < self.n:

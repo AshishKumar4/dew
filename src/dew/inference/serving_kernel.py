@@ -142,7 +142,9 @@ class Draws:
     """What one step drew, per slot: its tokens, `[slots, emitted]`, one a
     step or a speculative block's slots, which of them the row kept, whether
     a criterion finished the row and whether one that ends a row did
-    (`decoding.Finish`), and both likelihoods of each token."""
+    (`decoding.Finish`), and both likelihoods of each token, and where the server's policy asks for them,
+    each token's distribution's likeliest tokens and their log-probabilities, `[slots, emitted, head]`
+    (`Sampling.head`)."""
 
     token: jax.Array
     drawn: jax.Array
@@ -150,6 +152,8 @@ class Draws:
     ended: jax.Array
     behavior: jax.Array
     raw: jax.Array
+    head_ids: jax.Array | None = None
+    head_log_probs: jax.Array | None = None
 
 
 def _base_rows(model: nn.Module, rows: int) -> jax.Array | None:
@@ -436,9 +440,10 @@ Placement = Dense | Paged
 def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,
               admission: Admission | None, transforms: tuple[LogitsTransform, ...],
               stopping: decoding.Finishing, grammar: Grammar | None,
-              progress: Progress = END) -> tuple[Slots, Draws]:
+              progress: Progress = END, head: int = 0) -> tuple[Slots, Draws]:
     """One iteration: admit, feed every drawing row its last draw, then every active row draws, every
-    forward at the run's `progress` (`Server.progress`).
+    forward at the run's `progress` (`Server.progress`), each draw recording `head` of its distribution's
+    likeliest tokens (`Sampling.head`).
 
     This is `strategies._sample_rows`'s step over rows that carry their own
     budget, so a row that stops or spends its budget goes inactive while the
@@ -450,7 +455,8 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
     speculative blocks runs `_speculated` instead.
     """
     if placement.plan is not None:
-        return _speculated(model, params, pad_id, placement, state, admission, transforms, stopping, progress)
+        return _speculated(model, params, pad_id, placement, state, admission, transforms, stopping, progress,
+                           head)
     mixed = admission is not None and placement.mixed
     if mixed:
         assert admission is not None
@@ -481,7 +487,7 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
     view = StepState(state.tokens, state.valid, state.step, state.active,
                      jax.random.wrap_key_data(state.keys, impl=placement.prng), prompt_width=capacity,
                      budget=state.budget)
-    drew = row_step(view, decoder.logits, decoding.chain(transforms), decoding.finish(stopping),
+    drew = row_step(view, decoder.logits, decoding.chain(transforms, head), decoding.finish(stopping),
                     None if grammar is None else (grammar, state.automaton))
     drawn = state.active
     stopped = drawn & drew.finished.done
@@ -491,12 +497,14 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
                   drawn & ~stopped & (committed.step < state.budget), state.keys,
                   state.automaton if drew.automaton is None else drew.automaton),
             Draws(drew.token[:, None], drawn[:, None], stopped, drawn & drew.finished.ended,
-                  drew.behavior[:, None], drew.raw[:, None]))
+                  drew.behavior[:, None], drew.raw[:, None],
+                  *((None, None) if drew.head is None
+                    else (drew.head.ids[:, None], drew.head.log_probs[:, None]))))
 
 
 def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,
                 admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-                stopping: decoding.Finishing, progress: Progress = END) -> tuple[Slots, Draws]:
+                stopping: decoding.Finishing, progress: Progress = END, head: int = 0) -> tuple[Slots, Draws]:
     """One iteration of a server whose rows draw speculative blocks (`Dense.plan`): admit, then every
     active row drafts, verifies and emits a block (`block_step`) within its own budget, every forward at
     the run's `progress`. A row's cache holds every token it emitted but its last, which its block feeds
@@ -513,13 +521,15 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                      jax.random.wrap_key_data(state.keys, impl=placement.prng), prompt_width=capacity,
                      budget=state.budget)
     block = block_step(state.decoder, view, jnp.zeros_like(view.active), plan, ops,
-                       decoding.chain(transforms), decoding.finish(stopping), state.budget)
+                       decoding.chain(transforms, head), decoding.finish(stopping), state.budget)
     drawn, kept = state.active, block.kept
     committed = block.step
     return (Slots(block.state, committed.tokens, committed.valid, committed.step, state.budget,
                   committed.active, state.keys, state.automaton),
             Draws(block.tokens, kept & drawn[:, None], drawn & block.stopped, drawn & block.terminated,
-                  jnp.where(kept, block.behavior, 0.0), jnp.where(kept, block.raw, 0.0)))
+                  jnp.where(kept, block.behavior, 0.0), jnp.where(kept, block.raw, 0.0),
+                  *((None, None) if block.head is None
+                    else block.head.kept(kept & drawn[:, None]))))
 
 
 def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Placement, decoder: DecoderState,
@@ -612,7 +622,7 @@ def joined(resident: Slots, carried: Slots) -> Slots:
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress
+             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0
              ) -> tuple[checkify.Error, tuple[Slots, Slots, Draws]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
@@ -631,7 +641,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
         return checkify.checkify(
             lambda state, admission: _advanced(model, params, pad_id, placement, state, admission, transforms,
-                                               stopping, grammar, progress),
+                                               stopping, grammar, progress, head),
             errors=checkify.user_checks)(state, admission)
 
     error, (state, draws) = advanced(joined(resident, carried), admission)
@@ -728,7 +738,7 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
-    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4), donate_argnums=(5,),
+    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12), donate_argnums=(5,),
                          in_shardings=(None, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
@@ -736,7 +746,8 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
 def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-                      grammar: Grammar | None, progress: Progress) -> tuple[Formats, Step | None]:
+                      grammar: Grammar | None, progress: Progress, head: int = 0
+                      ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
 
@@ -764,7 +775,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
 
     program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
-                 transforms, stopping, grammar, progress)
+                 transforms, stopping, grammar, progress, head)
     # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
     # its compile finds by its fingerprint and runs, compiling nothing.
     tune(lambda: program.lower(*arguments))
@@ -801,9 +812,9 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, formats: For
         return None
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress):
+             grammar, progress, head=0):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress)
+                     stopping, grammar, progress, head)
         return program.invoked(compiled, arguments, {}, params, resident, carried, admission, transforms,
                                stopping, grammar, progress)
     return step
@@ -975,11 +986,12 @@ def dispatched(program: OuterProgram) -> Step:
     executables: dict[Hashable, jax.stages.Compiled] = {}
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress):
+             grammar, progress, head=0):
         size = None if admission is None else tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(admission))
-        key = (size, jax_config.trace_context())
+        # A server's head (`Sampling.head`) is one for its life, and static: a program a head.
+        key = (size, jax_config.trace_context(), head)
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress)
+                     stopping, grammar, progress, head)
         executable = executables.get(key)
         if executable is None:
             executable = executables[key] = program.executable(*arguments)

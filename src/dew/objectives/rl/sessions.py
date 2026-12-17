@@ -117,6 +117,13 @@ log-probabilities are (`onto_ids`); -1 on padding."""
 TEACHER_LOG_PROBS_KEY = "oprd_teacher_log_probs"
 """`[rows, width, K]`: the teacher's log-probabilities of each `oprd_ids` entry, renormalized on them where
 they are read."""
+HEAD_IDS_KEY = "head_ids"
+"""`[rows, width, K]`: at each sampled id's column, the likeliest ids of the distribution that drew it
+(`Draw.head_ids`), which score centering reads (`GRPOObjective.score_centering`); -1 past them, at every
+other column and in a pack none of whose calls recorded a head of its `K`."""
+HEAD_LOG_PROBS_KEY = "head_log_probs"
+"""`[rows, width, K]`: each `head_ids` entry's log-probability under the distribution that drew its column's
+id (`Draw.head_log_probs`); -inf where `head_ids` is -1."""
 
 Layout = Mapping[str, tuple[tuple[int, ...], np.dtype]]
 """A batch's routing records laid out by their batch keys (`_layout`): each one's `[layers, top_k]`
@@ -396,6 +403,8 @@ class _Chain:
     token p, and it covers every row an earlier call's record did."""
     supports: list[tuple[int, ...] | None] = field(default_factory=list)
     """Per token, the ids its sampler kept, or None."""
+    heads: list[tuple[tuple[int, ...], tuple[float, ...]] | None] = field(default_factory=list)
+    """Per token, the likeliest ids of the distribution that drew it and their log-probabilities, or None."""
 
     def continues(self, call: Call) -> bool:
         """Whether the token prefix and its recorded routing agree with `call`."""
@@ -417,6 +426,10 @@ class _Chain:
         self.members.append((index, len(self.tokens) - len(call.tokens), len(call.tokens)))
         self.supports.extend([None] * tail)
         self.supports.extend(call.support if call.support is not None else [None] * len(call.tokens))
+        self.heads.extend([None] * tail)
+        self.heads.extend(zip(call.head_ids, call.head_log_probs, strict=True)
+                          if call.head_ids is not None and call.head_log_probs is not None
+                          else [None] * len(call.tokens))
         if call.routed_experts is not None:
             self.routing = call.routed_experts
 
@@ -1014,6 +1027,7 @@ def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Seq
     for row, column, ids in standing:
         kept[row].append(ids)
         owners[row].append(column)
+    out.update(_heads(built, slots, shape))
     if any(kept):
         totals = [sum(len(group) for group in groups) for groups in kept]
         if support_capacity is None:
@@ -1033,6 +1047,27 @@ def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Seq
             )
         out.update(support)
     return out
+
+
+def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    """The packed heads (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), each sampled id's at its column, present only
+    where a call recorded one; every call's of one size (`Sampling.head`)."""
+    sizes = {len(head[0]) for chain in built for head in chain.heads if head is not None}
+    if not sizes:
+        return {}
+    if len(sizes) > 1:
+        raise ValueError(f"the pack's calls recorded heads of {sorted(sizes)} ids, which pack to one size")
+    ids, log_probs = _empty_heads(shape, sizes.pop())
+    for (row, columns), chain in zip(slots, built, strict=True):
+        for position, head in enumerate(chain.heads):
+            if head is not None:
+                ids[row, columns[position]], log_probs[row, columns[position]] = head
+    return {HEAD_IDS_KEY: ids, HEAD_LOG_PROBS_KEY: log_probs}
+
+
+def _empty_heads(shape: tuple[int, int], size: int) -> tuple[np.ndarray, np.ndarray]:
+    """The heads' empty form: `size` ids of no mass at every column, -1 and -inf."""
+    return np.full((*shape, size), -1, np.int32), np.full((*shape, size), -np.inf, np.float32)
 
 
 def agreed_records(packed: dict[str, np.ndarray], support_capacity: int | None) -> dict[str, np.ndarray]:
@@ -1057,8 +1092,9 @@ def agreed_records(packed: dict[str, np.ndarray], support_capacity: int | None) 
     routed = {name: [*map(int, value.shape[2:]), value.dtype.name] for name, value in packed.items()
               if name == ROUTED_EXPERTS_KEY or name.startswith(f"{ROUTED_EXPERTS_KEY}/")}
     documents = int(np.shape(packed[FORK_PARENTS_KEY])[1]) if FORK_PARENTS_KEY in packed else None
+    head = int(np.shape(packed[HEAD_IDS_KEY])[-1]) if HEAD_IDS_KEY in packed else None
     pool = from_every_process({"routing": routed or None, "support": SUPPORT_KEY in packed,
-                               "documents": documents})
+                               "documents": documents, "head": head})
     layouts = [share["routing"] for share in pool if share["routing"] is not None]
     if any(layout != layouts[0] for layout in layouts[1:]):
         raise ValueError(f"the pool's routed_experts disagree on their sites, [layers, top_k] or dtype: "
@@ -1073,6 +1109,11 @@ def agreed_records(packed: dict[str, np.ndarray], support_capacity: int | None) 
     if any(share["support"] for share in pool) and SUPPORT_KEY not in packed:
         assert support_capacity is not None, "a peer packed supports, which need a support_capacity"
         filled.update(_empty_support(shape[0], support_capacity))
+    heads = {share["head"] for share in pool if share["head"] is not None}
+    if len(heads) > 1:
+        raise ValueError(f"the pool's heads disagree on their size: {sorted(heads)}")
+    if heads and head is None:
+        filled.update(zip((HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY), _empty_heads(shape, heads.pop()), strict=True))
     most = max((share["documents"] for share in pool if share["documents"] is not None), default=None)
     if most is not None:
         parents = np.asarray(packed.get(FORK_PARENTS_KEY, np.zeros((shape[0], 0), np.int32)), np.int32)

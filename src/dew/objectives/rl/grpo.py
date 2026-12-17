@@ -32,7 +32,9 @@ from dew.nn.progress import END, Progress
 from dew.nn.protocols import head_table
 from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
 from dew.objectives.lm.chunked import (
+    centered_score_loss,
     final_read,
+    logits_centered_score_loss,
     logits_oprd_surrogate_loss,
     model_logits,
     oprd_surrogate_loss,
@@ -55,6 +57,8 @@ from .sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
     DISTILLED_SUPPORT_KEY,
+    HEAD_IDS_KEY,
+    HEAD_LOG_PROBS_KEY,
     IDS_KEY,
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
@@ -190,6 +194,14 @@ class GRPOObjective(TokenScorer):
     `sampling_temperature` to the engine's when the engine reports processed
     likelihoods; raw ones need 1.0.
 
+    `score_centering` subtracts from each trained token's ascent the score's expectation under its sampler
+    (Marek and Ryabinin, "Score Centering Stabilizes Off-policy Reinforcement Learning", eq. 8;
+    `chunked.centered_score_loss`): the sampler's head (`head_ids`, `head_log_probs`, which rollouts
+    record under `Sampling(head=K)`) and its tail, modeled by the policy's rescaled to the sampler's tail
+    mass, so a sampler that drifts from the trained policy moves it by no constant. It weighs each token as
+    the policy term's derivative does, so it composes with every `policy_loss`, aggregation, mask and
+    importance correction, at `sampling_temperature`.
+
     `oprd_lambda` adds on-policy reverse distillation's projected surrogate at that weight
     (`chunked.oprd_surrogate_loss`): within each trained token's student top-K support
     (`oprd_ids`), the policy term's own ascent in the logits moves further along the unit
@@ -222,7 +234,8 @@ class GRPOObjective(TokenScorer):
                  geometric_mask: tuple[float, float] | None = None,
                  sampling_temperature: float = 1.0, balance: ExpertBalance | None = None,
                  aggregation_tokens: int | None = None, kl_term: str = "k3", reward_kl: float = 0.0,
-                 oprd_lambda: float = 0.0, oprd_decay_steps: int | None = None, **options):
+                 oprd_lambda: float = 0.0, oprd_decay_steps: int | None = None, score_centering: bool = False,
+                 **options):
         if beta < 0 or reward_kl < 0:
             raise ValueError(f"beta and reward_kl scale a KL penalty, so they are non-negative, got {beta} "
                              f"and {reward_kl}")
@@ -248,6 +261,7 @@ class GRPOObjective(TokenScorer):
         self.reward_kl = reward_kl
         self.oprd_lambda = float(oprd_lambda)
         self.oprd_decay_steps = oprd_decay_steps
+        self.score_centering = score_centering
         super().__init__(model, seq_len, balance=balance, **options)
         # The reference is the starting policy, frozen at unit decay, where a KL term reads it.
         self.ema = EMASpec.constant(1.0 if beta > 0 or reward_kl > 0 else None)
@@ -341,7 +355,7 @@ class GRPOObjective(TokenScorer):
         # collection MuonClip reads and the routers the balance reads come from the
         # same live forward when asked for.
         routed = self.balance is not None
-        distilled = self.oprd_lambda > 0
+        distilled = self.oprd_lambda > 0 or self.score_centering
         if qk_stats or routed or watched or amax or distilled:
             policy, scores = self._packed_scores(params, batch, qk_stats=qk_stats, routing=routed,
                                                  watched=watched, progress=progress, amax=amax)
@@ -420,6 +434,10 @@ class GRPOObjective(TokenScorer):
             kl = self.reference_penalty(terms.policy, reference, weights, mass)
             metrics["kl"] = kl
             objective = Ratio(objective.total + self.beta * kl.total, mass)
+        if self.score_centering:
+            centered, centering = self.centered_scores(variables, batch, terms, effective, keep, importance)
+            metrics.update({"centering": Ratio(centered, mass), **centering})
+            objective = Ratio(objective.total + centered, mass)
         if self.oprd_lambda > 0:
             distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
                                                                 importance)
@@ -464,21 +482,52 @@ class GRPOObjective(TokenScorer):
             raise ValueError(f"the support columns are each [rows, width, K] beside {IDS_KEY}, {ids.shape}, "
                              f"one teacher log-probability an id; got {shapes}")
 
+        ascent, targets = self._ascent(batch, terms, effective, keep, importance)
+        support = jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32)[:, 1:]
+        teacher = jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:]
+        return self._over_head(variables, terms, oprd_surrogate_loss, logits_oprd_surrogate_loss, targets,
+                               support, teacher, ascent)
+
+    def centered_scores(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
+                        keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Score centering's correction summed over the trained tokens and its stats
+        (`chunked.centered_score_loss`, over the full logits of a head no matrix gives): each token's ascent
+        the policy term's (`policy_ratio`'s total's) negative derivative in its log-probability, so it moves
+        as its method, aggregation, masks and importance weigh it."""
+        missing = [key for key in (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY) if key not in batch]
+        if missing:
+            raise ValueError(f"score_centering reads each sampled id's sampler head, which the batch's "
+                             f"{missing} columns carry: roll out under Sampling(head=K)")
+        ascent, targets = self._ascent(batch, terms, effective, keep, importance)
+        # The head recorded at the column of the id it drew.
+        heads = jnp.asarray(batch[HEAD_IDS_KEY], jnp.int32)[:, 1:]
+        sampler = jnp.asarray(batch[HEAD_LOG_PROBS_KEY])[:, 1:]
+        return self._over_head(variables, terms, centered_score_loss, logits_centered_score_loss, targets,
+                               heads, sampler, terms.policy[:, 1:], ascent)
+
+    def _ascent(self, batch, terms: _Terms, effective: jax.Array, keep: jax.Array, importance
+                ) -> tuple[jax.Array, jax.Array]:
+        """Each trained token's ascent in its log-probability, the policy term's (`policy_ratio`'s total's)
+        negative derivative in it, held still, and its id, -1 for a token the term does not train: at the
+        columns whose states predict them (`onto_ids`: the state at column t - 1 predicts the id at t)."""
+        ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
+
         def total(policy):
             return self.policy_ratio(terms._replace(policy=policy), effective, keep, importance)[0].total
 
-        # The state at column t - 1 predicts the id at t (`onto_ids`).
         ascent = jax.lax.stop_gradient(-jax.grad(total)(terms.policy))[:, 1:]
-        targets = jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
-        support = jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32)[:, 1:]
-        teacher = jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:]
+        return ascent, jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
+
+    def _over_head(self, variables: Variables, terms: _Terms, blocked, whole, *operands):
+        """A term over the policy's states read through its head, at `sampling_temperature`: `blocked` over
+        the head's matrix a block of tokens at a time, or `whole` over the full logits of a head no matrix
+        gives."""
         params = thaw(variables)
         head = head_table(self.model, params)
         if head is not None:
-            return oprd_surrogate_loss(terms.hidden, head, targets, support, teacher, ascent,
-                                       temperature=self.sampling_temperature)
-        return logits_oprd_surrogate_loss(model_logits(self.model, params, terms.hidden), targets, support,
-                                          teacher, ascent, temperature=self.sampling_temperature)
+            return blocked(terms.hidden, head, *operands, temperature=self.sampling_temperature)
+        return whole(model_logits(self.model, params, terms.hidden), *operands,
+                     temperature=self.sampling_temperature)
 
     def policy_ratio(self, terms: _Terms, effective: jax.Array, keep: jax.Array, importance=None
                      ) -> tuple[Ratio, jax.Array, jax.Array, dict[str, jax.Array]]:
