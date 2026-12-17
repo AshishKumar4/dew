@@ -851,107 +851,183 @@ pub fn reconstruct_native_checked_dag(
             id
         }
 
-        fn emit_class(&mut self, cls: usize) -> Result<usize, String> {
-            if let Some(&id) = self.class_memo.get(&cls) {
-                return Ok(id);
-            }
-            if cls >= self.in_progress.len() {
-                return Err(format!("class index {cls} out of bounds"));
-            }
-            if self.in_progress[cls] {
-                return Err(format!("cycle detected while reconstructing class {cls}"));
-            }
-            self.in_progress[cls] = true;
+        fn emit_class(&mut self, start_cls: usize) -> Result<usize, String> {
+            // Strictly iterative postorder reconstruction (O(1) call stack on arbitrarily deep DAGs).
+            let mut stack: Vec<(usize, bool)> = vec![(start_cls, false)];
+            while let Some((cls, ready)) = stack.pop() {
+                if self.class_memo.contains_key(&cls) {
+                    continue;
+                }
+                if cls >= self.in_progress.len() {
+                    return Err(format!("class index {cls} out of bounds"));
+                }
+                let &nid = self
+                    .chosen_by_class
+                    .get(&cls)
+                    .ok_or_else(|| format!("missing extracted choice for class {cls}"))?;
+                let nref = *self
+                    .bundle
+                    .node_refs
+                    .get(nid)
+                    .ok_or_else(|| format!("missing ExtractNodeRef for node {nid}"))?;
+                let row = &self.egraph.ctors[nref.ctor as usize].rows[nref.row_idx];
+                let sig = nref.ctor.sig();
 
-            let &nid = self
-                .chosen_by_class
-                .get(&cls)
-                .ok_or_else(|| format!("missing extracted choice for class {cls}"))?;
-            let nref = *self
-                .bundle
-                .node_refs
-                .get(nid)
-                .ok_or_else(|| format!("missing ExtractNodeRef for node {nid}"))?;
-            let op = nref.ctor.to_checked_op().ok_or_else(|| {
-                format!(
-                    "non-extractable constructor {} in chosen DAG",
-                    nref.ctor.sig().name
-                )
-            })?;
-            let row = &self.egraph.ctors[nref.ctor as usize].rows[nref.row_idx];
-            let sig = nref.ctor.sig();
-            let mut arg_nodes = Vec::with_capacity(sig.args.len());
-
-            for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
-                let raw_val = row.cols.vals[arg_i];
-                let child_node = match arg_sort {
-                    Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
-                        let si = arg_sort.eq_sort_index().unwrap();
-                        let ch_ec = self.egraph.uf[si].find_const(raw_val as u32);
-                        let ch_cls = self
-                            .bundle
-                            .eclass_to_class[si]
-                            .get(ch_ec as usize)
-                            .copied()
-                            .flatten()
-                            .ok_or_else(|| format!("unresolved {arg_sort:?} child eclass {ch_ec}"))?;
-                        self.emit_class(ch_cls)?
+                if !ready {
+                    if self.in_progress[cls] {
+                        return Err(format!("cycle detected while reconstructing class {cls}"));
                     }
-                    Sort::I64 => self.emit_int(raw_val as i64),
-                    Sort::F64 => self.push_node(CheckedOp::FloatLit(raw_val), &[]),
-                    Sort::Str => self.emit_str(raw_val as u32)?,
-                    Sort::I64Vec => {
-                        let elems = self
-                            .egraph
-                            .i64_vecs
-                            .get(raw_val as usize)
-                            .ok_or_else(|| format!("invalid I64Vec ID {raw_val}"))?;
-                        if elems.is_empty() {
-                            self.emit_empty_vec()
-                        } else {
-                            let mut elem_nodes = Vec::with_capacity(elems.len());
-                            for &v in elems {
-                                elem_nodes.push(self.emit_int(v));
-                            }
-                            self.push_node(CheckedOp::VecOf, &elem_nodes)
-                        }
-                    }
-                    Sort::TermVec => {
-                        let tv_id = self.egraph.term_vec_uf.find_const(raw_val as u32) as usize;
-                        let elems = &self
-                            .egraph
-                            .term_vecs
-                            .get(tv_id)
-                            .ok_or_else(|| format!("invalid TermVec ID {tv_id}"))?
-                            .canon_classes;
-                        if elems.is_empty() {
-                            self.emit_empty_vec()
-                        } else {
-                            let mut elem_nodes = Vec::with_capacity(elems.len());
-                            for &raw_ec in elems {
-                                let ch_ec = self.egraph.uf[0].find_const(raw_ec);
+                    self.in_progress[cls] = true;
+                    stack.push((cls, true));
+                    for (arg_i, &arg_sort) in sig.args.iter().enumerate().rev() {
+                        let raw_val = row.cols.vals[arg_i];
+                        match arg_sort {
+                            Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
+                                let si = arg_sort.eq_sort_index().unwrap();
+                                let ch_ec = self.egraph.uf[si].find_const(raw_val as u32);
                                 let ch_cls = self
                                     .bundle
-                                    .eclass_to_class[0]
+                                    .eclass_to_class[si]
                                     .get(ch_ec as usize)
                                     .copied()
                                     .flatten()
                                     .ok_or_else(|| {
-                                        format!("unresolved TermVec child eclass {ch_ec}")
+                                        format!("unresolved {arg_sort:?} child eclass {ch_ec}")
                                     })?;
-                                elem_nodes.push(self.emit_class(ch_cls)?);
+                                if self.in_progress[ch_cls] {
+                                    return Err(format!(
+                                        "cycle detected while reconstructing class {ch_cls}"
+                                    ));
+                                }
+                                if !self.class_memo.contains_key(&ch_cls) {
+                                    stack.push((ch_cls, false));
+                                }
                             }
-                            self.push_node(CheckedOp::VecOf, &elem_nodes)
+                            Sort::TermVec => {
+                                let tv_id =
+                                    self.egraph.term_vec_uf.find_const(raw_val as u32) as usize;
+                                let elems = &self
+                                    .egraph
+                                    .term_vecs
+                                    .get(tv_id)
+                                    .ok_or_else(|| format!("invalid TermVec ID {tv_id}"))?
+                                    .canon_classes;
+                                for &raw_ec in elems.iter().rev() {
+                                    let ch_ec = self.egraph.uf[0].find_const(raw_ec);
+                                    let ch_cls = self
+                                        .bundle
+                                        .eclass_to_class[0]
+                                        .get(ch_ec as usize)
+                                        .copied()
+                                        .flatten()
+                                        .ok_or_else(|| {
+                                            format!("unresolved TermVec child eclass {ch_ec}")
+                                        })?;
+                                    if self.in_progress[ch_cls] {
+                                        return Err(format!(
+                                            "cycle detected while reconstructing class {ch_cls}"
+                                        ));
+                                    }
+                                    if !self.class_memo.contains_key(&ch_cls) {
+                                        stack.push((ch_cls, false));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                };
-                arg_nodes.push(child_node);
-            }
+                    continue;
+                }
 
-            self.in_progress[cls] = false;
-            let node_id = self.push_node(op, &arg_nodes);
-            self.class_memo.insert(cls, node_id);
-            Ok(node_id)
+                let op = nref.ctor.to_checked_op().ok_or_else(|| {
+                    format!(
+                        "non-extractable constructor {} in chosen DAG",
+                        nref.ctor.sig().name
+                    )
+                })?;
+                let mut arg_nodes = Vec::with_capacity(sig.args.len());
+                for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
+                    let raw_val = row.cols.vals[arg_i];
+                    let child_node = match arg_sort {
+                        Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
+                            let si = arg_sort.eq_sort_index().unwrap();
+                            let ch_ec = self.egraph.uf[si].find_const(raw_val as u32);
+                            let ch_cls = self
+                                .bundle
+                                .eclass_to_class[si]
+                                .get(ch_ec as usize)
+                                .copied()
+                                .flatten()
+                                .ok_or_else(|| {
+                                    format!("unresolved {arg_sort:?} child eclass {ch_ec}")
+                                })?;
+                            *self.class_memo.get(&ch_cls).ok_or_else(|| {
+                                format!("missing postorder node for class {ch_cls}")
+                            })?
+                        }
+                        Sort::I64 => self.emit_int(raw_val as i64),
+                        Sort::F64 => self.push_node(CheckedOp::FloatLit(raw_val), &[]),
+                        Sort::Str => self.emit_str(raw_val as u32)?,
+                        Sort::I64Vec => {
+                            let elems = self
+                                .egraph
+                                .i64_vecs
+                                .get(raw_val as usize)
+                                .ok_or_else(|| format!("invalid I64Vec ID {raw_val}"))?;
+                            if elems.is_empty() {
+                                self.emit_empty_vec()
+                            } else {
+                                let mut elem_nodes = Vec::with_capacity(elems.len());
+                                for &v in elems {
+                                    elem_nodes.push(self.emit_int(v));
+                                }
+                                self.push_node(CheckedOp::VecOf, &elem_nodes)
+                            }
+                        }
+                        Sort::TermVec => {
+                            let tv_id =
+                                self.egraph.term_vec_uf.find_const(raw_val as u32) as usize;
+                            let elems = &self
+                                .egraph
+                                .term_vecs
+                                .get(tv_id)
+                                .ok_or_else(|| format!("invalid TermVec ID {tv_id}"))?
+                                .canon_classes;
+                            if elems.is_empty() {
+                                self.emit_empty_vec()
+                            } else {
+                                let mut elem_nodes = Vec::with_capacity(elems.len());
+                                for &raw_ec in elems {
+                                    let ch_ec = self.egraph.uf[0].find_const(raw_ec);
+                                    let ch_cls = self
+                                        .bundle
+                                        .eclass_to_class[0]
+                                        .get(ch_ec as usize)
+                                        .copied()
+                                        .flatten()
+                                        .ok_or_else(|| {
+                                            format!("unresolved TermVec child eclass {ch_ec}")
+                                        })?;
+                                    let child_id = *self.class_memo.get(&ch_cls).ok_or_else(|| {
+                                        format!("missing postorder node for TermVec class {ch_cls}")
+                                    })?;
+                                    elem_nodes.push(child_id);
+                                }
+                                self.push_node(CheckedOp::VecOf, &elem_nodes)
+                            }
+                        }
+                    };
+                    arg_nodes.push(child_node);
+                }
+
+                self.in_progress[cls] = false;
+                let node_id = self.push_node(op, &arg_nodes);
+                self.class_memo.insert(cls, node_id);
+            }
+            self.class_memo
+                .get(&start_cls)
+                .copied()
+                .ok_or_else(|| format!("root class {start_cls} was not reconstructed"))
         }
     }
 

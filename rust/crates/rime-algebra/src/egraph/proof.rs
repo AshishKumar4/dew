@@ -180,22 +180,51 @@ impl<'a> CertEmitter<'a> {
         }
     }
 
-    /// Lowers an immutable `OrigENode` recursively into `self.pool` (memoized).
-    pub fn lower_enode(&mut self, enode_id: u32) -> usize {
-        if let Some(&tid) = self.enode_to_term.get(&enode_id) {
+    /// Lowers an immutable `OrigENode` iteratively in postorder into `self.pool` (memoized, O(1) stack).
+    pub fn lower_enode(&mut self, start_enode: u32) -> usize {
+        if let Some(&tid) = self.enode_to_term.get(&start_enode) {
             return tid;
         }
-        let node = &self.egraph.orig_enodes[enode_id as usize];
-        let sig = node.ctor.sig();
-        let mut children = Vec::with_capacity(sig.args.len());
-        for (i, &arg_sort) in sig.args.iter().enumerate() {
-            let v = node.orig_args.vals[i];
-            let child_tid = self.lower_val(arg_sort, v);
-            children.push(child_tid);
+        let mut stack: Vec<(u32, bool)> = vec![(start_enode, false)];
+        while let Some((enode_id, ready)) = stack.pop() {
+            if self.enode_to_term.contains_key(&enode_id) {
+                continue;
+            }
+            let node = &self.egraph.orig_enodes[enode_id as usize];
+            let sig = node.ctor.sig();
+            if !ready {
+                stack.push((enode_id, true));
+                for (i, &arg_sort) in sig.args.iter().enumerate().rev() {
+                    let v = node.orig_args.vals[i];
+                    if arg_sort.is_eq_sort() {
+                        let child_e = v as u32;
+                        if !self.enode_to_term.contains_key(&child_e) {
+                            stack.push((child_e, false));
+                        }
+                    } else if arg_sort == Sort::TermVec {
+                        for &elem_e in self.egraph.term_vecs[v as usize].orig_enodes.iter().rev() {
+                            if !self.enode_to_term.contains_key(&elem_e) {
+                                stack.push((elem_e, false));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut children = Vec::with_capacity(sig.args.len());
+            for (i, &arg_sort) in sig.args.iter().enumerate() {
+                let v = node.orig_args.vals[i];
+                let child_tid = if arg_sort.is_eq_sort() {
+                    self.enode_to_term[&(v as u32)]
+                } else {
+                    self.lower_val(arg_sort, v)
+                };
+                children.push(child_tid);
+            }
+            let tid = self.push_term(CertTermOp::Ctor(node.ctor), &children);
+            self.enode_to_term.insert(enode_id, tid);
         }
-        let tid = self.push_term(CertTermOp::Ctor(node.ctor), &children);
-        self.enode_to_term.insert(enode_id, tid);
-        tid
+        self.enode_to_term[&start_enode]
     }
 
     fn lower_val(&mut self, sort: Sort, val: Val) -> usize {

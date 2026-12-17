@@ -1967,15 +1967,15 @@ pub fn builtin_scan_static_rulesets() -> &'static BTreeMap<String, CompiledRules
         let mut map = BTreeMap::new();
         let mut next_rule_id = 20_000u32;
         let specs = [
-            ("rs_token_uncoupled", crate::scan_rules::token_affine_ruleset(false)),
-            ("rs_token_coupled", crate::scan_rules::token_affine_ruleset(true)),
-            ("rs_chunk_stateful", crate::scan_rules::chunk_stateful_ruleset()),
+            crate::scan_rules::token_affine_ruleset(false),
+            crate::scan_rules::token_affine_ruleset(true),
+            crate::scan_rules::chunk_stateful_ruleset(),
         ];
-        for (key, rs) in specs {
+        for rs in specs {
             let compiled = compile_ruleset_spec(next_rule_id, &rs, &empty, false)
-                .unwrap_or_else(|e| panic!("built-in scan ruleset {key} failed to compile: {e:?}"));
+                .unwrap_or_else(|e| panic!("built-in scan ruleset {} failed to compile: {e:?}", rs.egglog_id));
             next_rule_id += rs.rules.len() as u32;
-            map.insert(key.to_owned(), compiled);
+            map.insert(rs.egglog_id.to_owned(), compiled);
         }
         map
     })
@@ -1993,13 +1993,13 @@ pub fn cached_chunk_rulesets(
     {
         return Ok(Arc::clone(hit));
     }
-    let (facts_rs, rules_rs) = crate::scan_rules::chunk_rulesets(spec).map_err(|e| e.to_owned())?;
+    let (id_rs, sh_rs) = crate::scan_rules::chunk_rulesets(spec).map_err(|e| e.to_owned())?;
     let empty = BTreeMap::new();
-    let c_facts = compile_ruleset_spec(30_000, &facts_rs, &empty, false)
-        .map_err(|e| format!("chunk facts compile error: {e:?}"))?;
-    let c_rules = compile_ruleset_spec(31_000, &rules_rs, &empty, false)
-        .map_err(|e| format!("chunk rules compile error: {e:?}"))?;
-    let pair = Arc::new((c_facts, c_rules));
+    let c_ids = compile_ruleset_spec(30_000, &id_rs, &empty, false)
+        .map_err(|e| format!("chunk identities compile error: {e:?}"))?;
+    let c_shapes = compile_ruleset_spec(31_000, &sh_rs, &empty, false)
+        .map_err(|e| format!("chunk shapes compile error: {e:?}"))?;
+    let pair = Arc::new((c_ids, c_shapes));
     if let Ok(mut guard) = mutex.lock() {
         guard.entry(spec).or_insert_with(|| Arc::clone(&pair));
     }
