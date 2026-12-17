@@ -149,7 +149,7 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program()
     np.testing.assert_array_equal(drawn(3), walk(3))
     with steady_state(allow=("host_to_device", "device_to_host")):
         later = [drawn(count) for count in (1, 2, [1, 3])]
-    for count, tokens in zip((1, 2), later, strict=True):
+    for count, tokens in zip((1, 2), later[:2], strict=True):
         np.testing.assert_array_equal(tokens, walk(count))
     np.testing.assert_array_equal(later[-1], np.stack([walk(1)[0], walk(3)[1]]))
 
