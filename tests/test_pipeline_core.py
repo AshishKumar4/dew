@@ -528,6 +528,11 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
     from dew.data.sources import codec
     from dew.layout import Coordinates, Forks, coordinates
 
+    def spelled(encoded: bytes, now: bytes, earlier: bytes) -> bytes:
+        # The artifact naming `now` as `earlier`: its schema entry rewritten, its packed length with it.
+        held = codec.unpack_dict_of_byte_arrays(encoded)
+        return codec.pack_dict_of_byte_arrays({**held, "schema": held["schema"].replace(now, earlier)})
+
     parents = [[0, 1, 1]]
     forks = Forks(np.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
     # Host arrays, as an export stores them.
@@ -535,7 +540,7 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
         coordinates((1, 6), segments=np.asarray([[1, 1, 2, 2, 3, 3]])), forks=forks))
     encoded = codec.encode(laid)
     # The bytes an export written before the move holds: every type under its first module's name.
-    stored = encoded.replace(b"dew.layout", b"dew.batch")
+    stored = spelled(encoded, b"dew.layout", b"dew.batch")
     assert encoded == stored
     restored = codec.decode(stored)
     assert isinstance(restored, Coordinates) and isinstance(restored.forks, Forks)
@@ -547,6 +552,6 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
 
     options = codec.encode(SourceOptions())
     assert b"dew.interop.source_options" in options and b"dew.config.trainer" not in options
-    earlier = codec.decode(options.replace(b"dew.interop.source_options", b"dew.config.trainer"))
+    earlier = codec.decode(spelled(options, b"dew.interop.source_options", b"dew.config.trainer"))
     assert isinstance(earlier, SourceOptions)
 
