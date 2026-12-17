@@ -353,7 +353,7 @@ def _top_k_tiled(keys, *, top_k: int) -> jax.Array:
         jax.lax.fori_loop(0, count, tie, jnp.zeros((), jnp.float32))
 
     return rows.map_row_tiles(keys, choose, tile=rows.widest(TOP_K_ROWS), out_dtype=jnp.int8,
-                              name="top_k_mask", pad=least, ranked=TOP_K_BITS, held=TOP_K_ROWS) != 0
+                              name="top_k_mask", pad=least, ranked=TOP_K_BITS, held=TOP_K_ROWS)
 
 
 TOP_K_BITS = 3
