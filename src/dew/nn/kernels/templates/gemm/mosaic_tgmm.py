@@ -418,19 +418,20 @@ def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple,
               (row_start, first_row, stored, at, *ladder))
 
 
-def _side_tiles(family: mosaic.Family, sides: tuple, wg, group, origins: dict, rows: int) -> Callable:
+def _side_tiles(family: mosaic.Family, sides: tuple, wg, group, origins: dict) -> Callable:
     """Dew: a consumer's share of a `tgmm` tile's epilogue side tiles (`sides`, each its global ref, axes,
     staging and barrier, `_tgmm_streamed`'s), loaded once at `origins` (its share's depth rows and the tile's
     columns), a side operand by group at the tile's `group` (`mosaic_gpu._side_copies`, as `gmm`'s): each
-    chunk's columns of them (`at(start, columns)`), each handed the epilogue at each of the share's `rows`."""
+    chunk's columns of them (`at(start, columns)`), each handed the epilogue as its tile holds it, its
+    groups indexed away (`axes.held`: the gradient's group is the tile's, no row's of a product's)."""
     copies, held = _side_copies(sides, origins, group, wg)
     family.loaded(copies, **held)
 
     def at(start, width: int) -> tuple:
         columns = {'columns': slice(start, start + width)}
-        return tuple(axes.by_rows(family.side_tile(
+        return tuple(family.side_tile(
             smem.at[wg].at[axes.placed(axes.held(side_axes), axes.run_columns(columns, side_axes))],
-            axes.held(side_axes)), side_axes, rows) for _, side_axes, smem, _ in sides)
+            axes.held(side_axes)) for _, side_axes, smem, _ in sides)
 
     return at
 
@@ -648,7 +649,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
         share_row = depth.start + tiles.share_row(wg)
         sides_at = None if not sides else _side_tiles(family, sides, wg, g_i, {
             'rows': pl.ds(share_row, tiles.share),
-            'columns': pl.ds(columns.start, tile_columns(tiles, family))}, tiles.share)
+            'columns': pl.ds(columns.start, tile_columns(tiles, family))})
         _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place, finish,
                        sides_at)
         return

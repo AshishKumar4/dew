@@ -675,11 +675,16 @@ def hooks_lower(ba, dtype, target) -> bool:
     from .locality import dense_hook_shape
 
     def lower(name, operands, count, kind, *, epilogue):
+        from dew.nn.kernels.templates import axes as axes_of
+
         fn = getattr(hooks, name)
         shape = dense_hook_shape(fn, (128, 128))
         args = (jax.ShapeDtypeStruct(shape, kind),) * count
         dims = {'rows': shape[0], 'groups': shape[0], 'depth': shape[1], 'columns': shape[1]}
-        sides = [jax.ShapeDtypeStruct(side_shape(axes, dims), side.dtype) for axes, side in zip(
+        # A kernel gradient's epilogue reads each side at its tile's group, its groups indexed away
+        # (`sides.GRADIENT_AXES`); a product's side by group at each of its rows.
+        held = axes_of.held if epilogue and 'cotangent' in ba.arguments else tuple
+        sides = [jax.ShapeDtypeStruct(side_shape(held(axes), dims), side.dtype) for axes, side in zip(
             getattr(hooks, name + '_axes'), ba.arguments.get(operands, ()), strict=True)]
         tile_hook = hooks.after() if epilogue else hooks.before()
         return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)
