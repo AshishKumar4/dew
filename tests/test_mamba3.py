@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import mamba3_sites
 import numpy as np
 import pytest
+from generation_support import COMPILES_ON_CPU, lowers
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, marked, sigmoid, softplus
 
@@ -191,6 +192,28 @@ def test_a_bf16_layer_trains_on_the_template():
             jax.eval_shape(product, *operands)
         kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
         assert kernels == {"mosaic_gpu"}, found
+
+
+@COMPILES_ON_CPU
+@lowers("sm80")
+def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
+    """A bf16 layer's gradient (`chunk_mamba3`) at mamba_ssm's state of 128, compiled for a compile-only A100
+    as a start compiles it (`kernel_compile.compile_mosaic_kernels`): it takes the template's fast backward,
+    every launch compiled spilling nothing at the tiles its derivation steps to. Its operands in fp32's three
+    parts there (`recurrence_chunk.chunk_rounding`), its scores' backward held the scores' accumulator beside
+    the compensated value sum's running total, carry and partial, and spilled at every value block, and the
+    template refused the training call (row 17164)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, spills
+
+    from dew.nn.kernels import generation
+
+    sites = mamba3_sites
+    _, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, 128, sites.CHUNK)
+    case = KernelCase("an A100's bf16 Mamba-3 training", lambda: (trained, operands))
+    with generation.chosen(gated_delta_rule="mosaic_gpu"):
+        found = compile_mosaic_kernels([case], "sm80")
+    assert not failures(found) and not spills(found), (failures(found), spills(found))
 
 
 def test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_the_template():
