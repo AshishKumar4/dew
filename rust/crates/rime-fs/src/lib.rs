@@ -160,12 +160,15 @@ impl PrivateTempDir {
         let pid = std::process::id();
         for attempt in 0..64u64 {
             let candidate = scratch_root.join(format!("{prefix}-{}", unique_token(pid, attempt)));
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
             match builder.create(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
