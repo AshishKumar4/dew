@@ -180,7 +180,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             "the server stopped after a step failed")
         """The requests waiting for a pass, or for the rest of their rows."""
         self.arrived: Callable[[], None] = _nothing
-        """Called after each submission: an `Engine` serving this kind wakes to it."""
+        self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self.pooled = self.mesh is not None and not jax.sharding.NamedSharding(
             self.mesh, jax.sharding.PartitionSpec()).is_fully_addressable
         """Whether its weights' mesh spans several processes (`Kind.pooled`), which an `Engine`, stepping a
@@ -245,10 +245,14 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         # Laid out by the task served now, which scores it with its weights, whatever reloads meanwhile.
         served = self._served
         waiting: _Request[Row, Payload, Output, Answer] = _Request(served[0].admit(request), served)
-        if waiting.scored.rows:
-            self._waiting.append(waiting)
-        else:
-            self._waiting.check()
+        # Queued under an engine's fence (`dew.inference.engine.Kind.admitting`), refused once it closes: the
+        # queue alone changes under it, an answer and its callbacks after it.
+        with self.admitting():
+            if waiting.scored.rows:
+                self._waiting.append(waiting)
+            else:
+                self._waiting.check()
+        if not waiting.scored.rows:
             # A request of no rows needs no pass: it is answered as it is admitted.
             waiting.future.set_running_or_notify_cancel()
             waiting.future.admitted = waiting.future.finished = time.perf_counter()

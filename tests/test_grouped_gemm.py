@@ -790,6 +790,14 @@ def _down_input_gradients(target: str) -> list:
 def _gated_experts_launches(target: str, extents: tuple[int, int, int, int] = GATED_EXPERTS) -> list:
     """Every launch a gated experts layer's loss and its gradient make on `target` (of `extents`, rows, depth,
     width and experts: `GATED_EXPERTS`)."""
+    with generation.assumed(target), tuning.seen() as launched:
+        _gated_experts_traced(extents)
+    return list(launched)
+
+
+def _gated_experts_traced(extents: tuple[int, int, int, int] = GATED_EXPERTS) -> None:
+    """A gated experts layer's loss and its gradient traced abstractly (of `extents`, rows, depth, width and
+    experts), as a step's makes them, on the target in scope."""
     from dew.nn import moe
 
     rows, depth, width, experts = extents
@@ -802,9 +810,330 @@ def _gated_experts_launches(target: str, extents: tuple[int, int, int, int] = GA
     shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
               jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
-    with generation.assumed(target), tuning.seen() as launched:
-        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
-    return list(launched)
+    jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_down_tile_leaves(target):
+    """Row 16796: a step's gated experts layer (`GATED_EXPERTS`) on an H100, a B200 and a B300, whose down
+    projection's input gradient leaves the gated product's pullback (its tile's registers refuse it as its
+    epilogue, `gemm._prologue_pulled`), takes that pullback on the rows' launch (`pulled.PULLED`: each
+    element's cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a
+    third of its bandwidth (605 of 973 us); XLA's where the call names it."""
+    taken = {}
+    for named in ("pallas", "xla"):
+        with generation.assumed(target), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            _gated_experts_traced()
+        taken[named] = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
+    assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
+
+
+def _combined_down(seed: int) -> tuple:
+    """A mixture's down projection's operands: 8 tokens of 2 routes each (their order and table), a slot's
+    gate and up of 64, three experts' 64 -> 32 down matrices, the routes' weights and the tokens'
+    cotangent."""
+    tokens, top_k, hidden, width = 8, 2, 64, 32
+    draw = np.random.default_rng(seed)
+    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    gate, up = (jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.bfloat16) for _ in range(2))
+    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
+    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
+    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.float32)
+    return order, table, gate, up, down, weights, cotangent
+
+
+def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch_as_xla_does():
+    """Row 16796: a mixture's down projection of a gated product its prologue (`activations.gated_hook`, the
+    up its side), its rows weighed and summed into their tokens (`combined.Combined`, whose reverse pulls the
+    prologue back apart, `gemm._prologue_cotangents`), differentiated: the prologue's pullback on the rows'
+    launch (`pulled.PULLED`, the fused epilogue's arithmetic, `hooks.PulledPrologue`) gives every gradient
+    bitwise as XLA's fusion of the same VJP does, the gate's, the up's, the matrices' and the weights'."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    order, table, gate, up, down, weights, cotangent = _combined_down(16796)
+
+    def loss(gate, up, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
+                        scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    found = {}
+    for named in ("pallas", "xla"):
+        with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            found[named] = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
+        taken = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
+        assert taken == [named], taken
+    for ours, theirs in zip(found["pallas"], found["xla"], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+
+
+def _converted(rows):
+    """FP8 rows converted to bf16 in a column-local prologue, each entry its own."""
+    return rows.astype(jnp.bfloat16)
+
+
+def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_either_route():
+    """Row 16796: a mixture's down projection of FP8 rows a column-local prologue converts to bf16, its
+    products at bf16 compute, summed into their tokens (`combined.Combined`): its pullback's selector reads
+    each operand's storage dtype (`pulled.PulledCase.dtypes`), where promoting an 8-bit row beside a bf16
+    cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
+    alike; a call naming the rows' launch, which reads no 8-bit rows, is refused, not handed to XLA (row
+    17309)."""
+    from dew.nn.kernels.combined import Combined
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    tokens, top_k, hidden, width = 8, 2, 64, 32
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    draw = np.random.default_rng(16797)
+    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    rows = jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.float8_e4m3fn)
+    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
+    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
+    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.float32)
+
+    def loss(rows, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        out = gemm.gemm(rows, down, sizes, prologue=Hook(ColumnLocal(_converted, rows_local=True)),
+                        compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                        scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    found = {}
+    for named in (None, "xla"):
+        with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            found[named] = jax.grad(loss, argnums=(0, 1, 2))(rows, down, weights)
+        taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+        assert taken <= {"xla"}, taken
+    for ours, theirs in zip(found[None], found["xla"], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback="pallas"), \
+            pytest.raises(KernelRefused):
+        jax.grad(loss, argnums=(0, 1, 2))(rows, down, weights)
+
+
+def test_a_dense_products_prologue_reading_other_rows_pulls_back_whole():
+    """Row 17305: a dense product on a B200 (interpreted) whose prologue centres its operand across the rows,
+    its operand preformed (`gemm`'s `applied`, so no tile of the product ran the prologue), differentiated:
+    its pullback reads every row's entries, which no tile of the rows' launch holds (its whole program
+    restricts to no entry, `locality.RowProgram.cell`), so XLA's pullback runs it (a row a program gave
+    zeros), every gradient as a call naming XLA's has it, and a call naming the rows' launch is refused."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    draw = np.random.default_rng(17305)
+    x = jnp.asarray(draw.standard_normal((256, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.standard_normal((128, 64)) / 8, jnp.bfloat16)
+    cotangent = jnp.asarray(draw.standard_normal((256, 64)), jnp.float32)
+
+    def centred(rows):
+        return (rows.astype(jnp.float32) - jnp.mean(rows.astype(jnp.float32), axis=0)).astype(rows.dtype)
+
+    def loss(x, w):
+        out = gemm.gemm(x, w, prologue=Hook(centred), applied=jax.lax.stop_gradient(centred(x)),
+                        out_dtype=jnp.float32)
+        return jnp.sum(out * cotangent)
+
+    found = {}
+    for named in (None, "xla"):
+        with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            found[named] = jax.grad(loss, argnums=(0, 1))(x, w)
+        taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+        assert taken <= {"xla"}, taken
+    assert float(jnp.max(jnp.abs(found["xla"][0].astype(jnp.float32)))) > 0
+    for ours, theirs in zip(found[None], found["xla"], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback="pallas"), \
+            pytest.raises(KernelRefused):
+        jax.grad(loss, argnums=(0, 1))(x, w)
+
+
+def test_a_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_its_whole_vjp():
+    """Row 16796: the rows' launch (`pulled.launched`, the pullback a down projection's input gradient runs
+    apart, or a named CUTLASS product's, whose launch takes no epilogue) of a prologue scaling its operand by
+    its row count, a constant of the whole operand's shape, on a B200 (interpreted): it runs the pullback's
+    whole program restricted to each tile (`locality.RowProgram`), so each gradient divides by the call's
+    256 rows, bitwise the whole VJP's, where a pullback traced again at a tile's rows divided by the
+    tile's."""
+    from dew.nn.kernels.templates.gemm import pulled
+
+    draw = np.random.default_rng(16796)
+    x, d = (jnp.asarray(draw.standard_normal((256, 128)), jnp.bfloat16) for _ in range(2))
+
+    def averaged(rows):
+        return (rows.astype(jnp.float32) / rows.shape[0]).astype(rows.dtype)
+
+    with generation.assumed("sm100", interpreted=True), generation.routes() as routes:
+        found = jax.jit(lambda d, x: pulled.launched(averaged, jnp.bfloat16, d, x, (), None))(d, x)
+    taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+    assert taken == {"pallas"} and found is not None, taken
+    (expected,) = jax.vjp(averaged, x)[1](d)
+    np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
+
+
+def test_a_gated_experts_pullback_lowers_once_however_many_layers_call_it():
+    """Row 17311: a B200 step's gated experts layers, two of one shape, their gated products' pullbacks on
+    the rows' launch, lowered for the GPU: the launch lowered once (`pulled._pulled`, `tuning.lowered_once`,
+    its hook a key), where each layer built and lowered a Triton kernel of its own, none keyed."""
+    import kernel_compile
+
+    from dew.nn import moe
+    from dew.nn.kernels import lowered
+
+    rows, depth, width, experts = 8192, 512, 256, 16
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
+              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
+
+    def pullbacks(count: int) -> int:
+        def loss(x, gate, up, down):
+            outs = [moe.gated_experts(x * (layer + 1), gate, up, down, sizes, jnp.bfloat16, "auto", None,
+                                      "swiglu", None) for layer in range(count)]
+            return sum(jnp.sum(out.astype(jnp.float32)) for out in outs)
+
+        with generation.chosen(prologue_pullback="pallas"):
+            program = kernel_compile.lowered_for(jax.grad(loss, argnums=(0, 1, 2, 3)), shapes, "sm100")
+        return len([call for call in lowered.kernel_calls(program) if "prologue_pullback" in call.name])
+
+    one = pullbacks(1)
+    assert one > 0 and pullbacks(2) == one
+
+
+def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
+    """Row 16796: a mixture's down projection of a gated product its prologue, summed into its tokens
+    (`combined.Combined`, whose reverse pulls the prologue back apart), its VJP formed where a block names
+    XLA's prologue pullback and its returned pullback called past the block: the reverse keeps the named
+    route (`gemm._grouped_bound`, the product's and the pullback's choices held at the derivative's
+    boundary), where it decided again where it ran and took the rows' launch."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    order, table, gate, up, down, weights, cotangent = _combined_down(16798)
+
+    def projected(gate, up):
+        scales = weights.ravel()[order]
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        return gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
+                         scatter=Combined(order, table, weights, scales))
+
+    with generation.assumed("sm90", interpreted=True):
+        with generation.chosen(prologue_pullback="xla"):
+            _, pull = jax.vjp(projected, gate, up)
+        with generation.routes() as routes:
+            jax.block_until_ready(pull(cotangent.astype(jnp.bfloat16)))
+    taken = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
+    assert taken == ["xla"], taken
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("axes", ["explicit", "explicit-beside-auto", "auto"])
+def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_its_own(axes):
+    """Rows 16796 and 17491: the prologue pullback's rows launch (`pulled.launched`) on devices whose axes
+    split its operands' rows: an Explicit axis, alone or beside an Auto one, or the public default's Auto
+    data axis alone, the rows laid as a call's rows lie (`sharding.rows_on_mesh`: their type's Explicit
+    axes and the Auto ones the residual stream's layout lays rows by, `DEFAULT_RULES`): each shard pulls
+    back its own rows (`sharding.manual_map`, the grouped row mask split along the rows alone), the route
+    the rows launch, every cotangent bitwise one device's and typed as its operand is; operands an Explicit
+    type places apart (the cotangent split, the rows whole) leave the pullback to XLA (None)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.templates.gemm import pulled
+
+    draw = np.random.default_rng(16799)
+    d, gate, up = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(3))
+    sizes = jnp.asarray([5, 6, 3], jnp.int32)  # two rows past the routed ones
+
+    def pulled_back(d, gate, up):
+        return pulled.launched(gated_hook("swiglu"), jnp.bfloat16, d, gate, (up,), sizes)
+
+    devices = np.asarray(jax.devices()[:4])
+    mesh, axis = {"explicit": (Mesh(devices[:2], ("fsdp",), axis_types=(AxisType.Explicit,)), "fsdp"),
+                  "explicit-beside-auto": (Mesh(devices.reshape(2, 2), ("fsdp", "data"),
+                                                axis_types=(AxisType.Explicit, AxisType.Auto)), "fsdp"),
+                  "auto": (Mesh(devices[:2], ("data",), axis_types=(AxisType.Auto,)), "data")}[axes]
+    with generation.assumed("sm90", interpreted=True):
+        alone = jax.jit(pulled_back)(d, gate, up)
+        rows = NamedSharding(mesh, PartitionSpec(axis, None))
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes:
+            split = [jax.device_put(each, rows) for each in (d, gate, up)]
+            together = jax.jit(pulled_back)(*split)
+            apart = None if axes == "auto" else jax.eval_shape(pulled_back, split[0], gate, up)
+    taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+    assert apart is None and "pallas" in taken, (apart, taken)
+    for got, want in zip(together, alone, strict=True):
+        assert jax.typeof(got).sharding.spec == jax.typeof(split[1]).sharding.spec, jax.typeof(got)
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_whole_vjps():
+    """Row 16796: a prologue scaling its operand by its mesh's fsdp extent (`jax.sharding.get_abstract_mesh`),
+    one branching on its rows' own Explicit split (their type's), and one branching on the axes a checked
+    map's body varies its rows over (their manual axis type), pulled back on the rows' launch
+    (`pulled.launched`) over two Explicit fsdp devices splitting its rows, the last within the map: its whole
+    program traced in its caller's mesh on the operands' own abstract values (`RowProgram.placed`,
+    `forms.typed`), the payload-preserving placements alone set aside for its tiles (`locality._preserves`),
+    so each gradient is the whole VJP's, where a program traced on no mesh scaled by one and one on unplaced
+    operands took the other branch; within the map, the launch's program read its rows varying, where one
+    traced on invariant operands read them not. That one is traced alone: an interpreted launch within a
+    checked map runs none (the interpreter's bounded loads pad a varying block with an invariant zero)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.gemm import pulled
+
+    draw = np.random.default_rng(16797)
+    x, d = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(2))
+    read = []
+
+    def shared(rows):
+        extent = jax.sharding.get_abstract_mesh().shape.get("fsdp", 1)
+        return (rows.astype(jnp.float32) / extent).astype(rows.dtype)
+
+    def placed(rows):
+        # A branch on the rows' own placement (their type's Explicit split), doubling them where split.
+        split = tuple(jax.typeof(rows).sharding.spec)[:1] == ("fsdp",)
+        return (rows.astype(jnp.float32) * (2.0 if split else 1.0)).astype(rows.dtype)
+
+    def varied(rows):
+        # A branch on the axes a map's body varies the rows over, tripling them where they vary.
+        varying = "fsdp" in jax.typeof(rows).manual_axis_type.varying
+        read.append(varying)
+        return (rows.astype(jnp.float32) * (3.0 if varying else 1.0)).astype(rows.dtype)
+
+    def mapped(d, x):
+        return pulled.launched(varied, jnp.bfloat16, d, x, (), None)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
+    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh), generation.routes() as routes:
+        rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
+        x, d = (jax.device_put(each, rows) for each in (x, d))
+        pulls = [(jax.jit(lambda d, x, fn=fn: pulled.launched(fn, jnp.bfloat16, d, x, (), None))(d, x),
+                  jax.jit(lambda x, d, fn=fn: jax.vjp(fn, x)[1](d))(x, d)[0]) for fn in (shared, placed)]
+        split = PartitionSpec("fsdp", None)
+        with generation.routes() as within:
+            jax.make_jaxpr(jax.shard_map(mapped, in_specs=(split, split), out_specs=split))(d, x)
+    # A nested scope reports to its enclosing one: `routes` holds the map's route besides the others'.
+    pullback = generation.Choice.PROLOGUE_PULLBACK
+    taken, mapped_taken = ({each.kernel for each in seen if each.choice is pullback}
+                           for seen in (routes, within))
+    assert taken == mapped_taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
+    assert read and all(read), read
+    for found, expected in pulls:
+        np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
 
 
 def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():

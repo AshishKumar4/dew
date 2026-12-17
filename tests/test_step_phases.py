@@ -3,6 +3,7 @@ token budget after steps that drop the rows that do not fit, so its order is eac
 read each its own stream (`dew.data.dataset.StepPhases`), opened at the step the phase before it ends, its
 position saved and resumed as its own; every batch says the phase it was read in (`dew.batch.PHASE`)."""
 
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -1750,3 +1751,36 @@ def test_a_run_ending_before_a_phase_that_waits_reads_none_of_it_and_returns(fed
     assert not read, "the run ran a reader of the phase it never entered"
     assert steps == [2]
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]
+
+
+@pytest.mark.parametrize("damage", ["unbased", "null", "unmapped"])
+def test_a_checkpoints_damaged_phases_position_is_refused_on_another_share_count(damage):
+    """A phases' position whose reader's position is no base64 (characters a lenient decode drops), whose
+    envelope holds nothing (`null`), or whose stream position is JSON of no mapping (`unmapped`, a list), in a
+    checkpoint's position table read on another process count (`read_position`): refused as damage
+    (`ValueError`), as the phases' own restore refuses it, never taken for one share's own offset, the
+    topology's change (`PlanChanged`) a relaxed resume starts the data again past (row 17501's review: the
+    table decoded the first leniently, and took the second for no envelope; row 17543: the third read as a
+    stream's)."""
+    from saved_positions_support import SAVED
+
+    from dew.checkpoints._step_records import read_position
+    from dew.data.plan import PlanChanged
+
+    loader, steps = SAVED["step_phases"]
+    with contextlib.closing(loader().train(DataPartition())) as written:
+        for _ in range(steps):
+            next(written)
+        held = json.loads(written.get_state())
+    if damage == "unbased":
+        held[_position.STEP_PHASES]["position"] = "AAAA!AAAA"
+    elif damage == "unmapped":
+        held[_position.STEP_PHASES].update(encoded=False, position=base64.b64encode(b"[]").decode())
+    else:
+        held[_position.STEP_PHASES] = None
+    saved = json.dumps(held).encode()
+    table = {"rows": np.frombuffer(saved, np.uint8)[None], "lengths": np.asarray([len(saved)]),
+             "shares": np.asarray([[0, 1]])}
+    with pytest.raises(ValueError) as refused:
+        read_position(table, "a checkpoint", DataPartition(0, 2))
+    assert not isinstance(refused.value, PlanChanged)

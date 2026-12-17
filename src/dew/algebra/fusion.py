@@ -1689,24 +1689,22 @@ class _Narrowing(NamedTuple):
 
 
 def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region) -> Region | None:
-    """`region` (`_epilogued_region`'s, ended at a reshape) with the stages after it splitting its product's
-    columns into whole runs of streams and summing them (`_Narrowing`): a dense product of one dtype
-    (`FORWARD`) read only through its rounding; entrywise stages of it alone to the split, then over the split
-    shape (outside operands of that shape, `_Narrowing.sides`), a sum over the streams, entrywise ones over
-    the sum; read past it only its last value and its rounding or a chain's stage, which the call forms again
-    from its rounding; `plain` the region weighed where it is not taken (`_fewer`). None where that fails."""
+    """`region` (`_epilogued_region`'s, ended at a reshape) with the stages splitting its product's columns
+    into whole runs of streams and summing them (`_Narrowing`): a dense product of one dtype (`FORWARD`) read
+    through its rounding; entrywise stages of it to the split, then over the split shape (`_Narrowing.sides`),
+    a sum over the streams, entrywise ones over the sum; read past it only its last value and values the call
+    forms again from its rounding; `plain` weighed where it is not taken (`_fewer`). None where that fails."""
     from dew.nn.kernels.templates.gemm import wide
 
     if region.form != FORWARD:
         return None
     jaxpr, inside = index.jaxpr, set(region.places)
     made = {var for place in region.places for var in jaxpr.eqns[place].outvars}
-    # The first equation past the region reading its values: the split, where it is one.
     at = min((reader for var in made for reader in index.readers.get(var, ()) if reader not in inside),
              default=None)
     if at is None or at in claimed:
         return None
-    split = jaxpr.eqns[at]
+    split = jaxpr.eqns[at]  # The first equation past the region reading its values, where it is the split.
     source = split.invars[0]
     if not ordered_reshape(split) or not isinstance(source, jcore.Var) or source not in made:
         return None
@@ -1752,8 +1750,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         return None
     tail, sides, total = streamed
     places = sorted({region.product, *rounds, *chain, *tail})
-    # A side laid out from a value made outside (the normed rows) is laid again in the region; on split rows,
-    # only one its map places as all that value's layouts alike do (`shards.placement`), else kept outside.
+    # A side's layout of a value made outside is laid again in it, on split rows where all uses place alike.
     inside = {var for place in places for var in jaxpr.eqns[place].outvars}
     (lhs, matrix), divided = product.invars[:2], shards.row_split(product) is not None
     rows = shape_of(lhs)[:-1]
@@ -1761,12 +1758,18 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
              and (layout := jaxpr.eqns[index.producer[var]]).primitive in CAPTURED
              and not any(atom in inside for atom in layout.invars if isinstance(atom, jcore.Var))]
     placed: dict[Hashable, set[bool | None]] = {lhs: {True}, matrix: {False}}  # The product's own.
+    laying, uses = {jaxpr.eqns[one].outvars[0] for one in found}, dict[Hashable, set[bool | None]]()
+    for var in sides:  # A side read as it is, led by the rows: split as they are (row 17514).
+        if var not in laying and rows and shape_of(var)[:len(rows)] == rows != shape_of(var):
+            placed.setdefault(var, set()).update({True})
     for one in found:  # A literal's layout whole (read by value).
         if isinstance(given := jaxpr.eqns[one].invars[0], jcore.Var):
-            placed.setdefault(given, set()).add(shards.placement(jaxpr.eqns[one], rows))
+            uses.setdefault(given, set()).add(shards.placement(jaxpr.eqns[one], rows))
     laid = [one for one in found if not divided
             or not isinstance(given := jaxpr.eqns[one].invars[0], jcore.Var)
-            or placed[given] in ({True}, {False})]
+            or (placed.get(given, set()) | uses[given]) in ({True}, {False})]
+    for given in {given for one in laid if isinstance(given := jaxpr.eqns[one].invars[0], jcore.Var)}:
+        placed.setdefault(given, set()).update(uses[given])  # Its uses outside the map read it whole.
     covered = set(places)
 
     def read_past(var) -> bool:
@@ -1802,10 +1805,9 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
 
 def _narrowed_tail(index: Index, at: int, shape: tuple[int, ...], made: set[jcore.Var], claimed: set[int]
                    ) -> tuple[list[int], list[jcore.Var], int] | None:
-    """The stages from the split at `at` (`_narrowed`): entrywise ones over its `shape` whose operands from
-    outside are of that shape and made outside the region (`made`), its sides; a sum over the streams' axis;
-    then entrywise ones over the sum's shape; the places (the split's first), the sides and the sum's place,
-    None where no sum follows."""
+    """The stages from the split at `at` (`_narrowed`): entrywise ones over its `shape` (outside operands of
+    that shape made outside the region, `made`: its sides), a sum over the streams' axis, entrywise ones over
+    the sum's: the places (the split's first), the sides and the sum's place; None where no sum follows."""
     jaxpr = index.jaxpr
     tail, sides, total, summed = [at], [], None, ()
     reached = set(jaxpr.eqns[at].outvars)
@@ -2058,13 +2060,11 @@ def _rows(jaxpr: jcore.Jaxpr, region: Region) -> tuple[int, ...] | None:
 
 
 class LaidRows(NamedTuple):
-    """The layout plan of a region whose product holds its rows in the axes `rows` (`_rows`): its replay
-    runs over them flattened, as a matrix's region's does, every value it makes and each input in `flat`
-    laid flat (`_flat_shape`), every other input (the product's matrix, a reshape's or a broadcast's
-    operand it reads as written) as written (`_reads`). The one account of the region's values: what its
-    stages are (`_lays`, `_laid_plan`), the types its weighing reads (`analyzed`), the values its call lays
-    flat and back outside its launch (`shards.called`), and each equation its replay binds (`bound`). Made
-    where the region is found (`_planned`), specialized at a device's rows (`local`, `shards.of`)."""
+    """The layout plan of a region whose product holds its rows in the axes `rows` (`_rows`): its replay runs
+    over them flattened as a matrix's region's does, each value it makes and input in `flat` laid flat
+    (`_flat_shape`), any other (its matrix, a layout's operand read as written) as written (`_reads`). The one
+    account of its values: its stages (`_lays`, `_laid_plan`), its weighing's types (`analyzed`), its call's
+    layouts (`shards.called`) and replay (`bound`); made where found (`_planned`), local by `shards.of`."""
 
     rows: tuple[int, ...]
     flat: frozenset[jcore.Var]

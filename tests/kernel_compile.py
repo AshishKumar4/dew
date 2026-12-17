@@ -38,6 +38,7 @@ import numpy as np
 from jax.experimental.mosaic.gpu import SharedMemoryExceeded, core as mgpu_core
 from jax.extend import mosaic_gpu as mosaic_gpu_records
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from lowered_reads import mosaic_launch
 from sharded import collective_axes
 
 from dew import _cache
@@ -45,7 +46,7 @@ from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvdisasm, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
+from dew.nn.kernels.lowered import kernel_callers, kernel_calls, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, resources, sass
 
@@ -157,7 +158,7 @@ def reports(scratch: Mapping[str, tuple[int | None, int | None]], binaries: list
             modules: dict[str, str] | None = None, *, allocated: Mapping[str, int | None] | None = None
             ) -> list[Report]:
     """Join the scratch each Mosaic body's lowering states (its shared bytes and tensor memory columns,
-    `lowered.MosaicLaunch`) to binaries by body. A Triton launch states none,
+    `lowered_reads.MosaicLaunch`) to binaries by body. A Triton launch states none,
     so its own cubin supplies the register and spill counts and disassembly must rule out TMEM."""
     indexed: dict[tuple[bool, str], assembled.Binary] = {}
     for binary in binaries:

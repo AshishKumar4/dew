@@ -793,8 +793,7 @@ class Server:
         self._waiting: Waiting[_Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
-        """Called after each submission: an `Engine` serving this kind wakes to it
-        (`dew.inference.engine.Kind`)."""
+        self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, _Row] = {}
         self._pending: tuple[checkify.Error, Draws] | None = None
         self.rows = rows
@@ -1226,25 +1225,28 @@ class Server:
 
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None) -> Ticket:
-        """One ticket covers every continuation in draw order. Each continuation has its own pages."""
+        """One ticket covers every continuation in draw order. Each continuation has its own pages. Every
+        continuation queues under one admission (`Kind.admitting`): an engine closing takes all or none."""
         if self.released:
             raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
-        ticket = self._queued(first)
-        for continuation in range(1, self.n):
-            row = self._prepared(prompt, max_new_tokens, seed, fold, adapter, continuation)
-            self._queued(dataclasses.replace(row, ticket=ticket, continuation=continuation))
-        return ticket
-
-    def _queued(self, row: _Row) -> Ticket:
-        if row.budget:
-            self._waiting.append(row)
-        else:
-            self._waiting.check()
+        rows = [first, *(dataclasses.replace(self._prepared(prompt, max_new_tokens, seed, fold, adapter,
+                                                            continuation), ticket=first.ticket,
+                                             continuation=continuation)
+                         for continuation in range(1, self.n))]
+        # The queue alone changes under the fence; a row of no budget settles after it, its callbacks free to
+        # submit or close.
+        with self.admitting():
+            for row in rows:
+                if row.budget:
+                    self._waiting.append(row)
+                else:
+                    self._waiting.check()
         self.arrived()
-        if not row.budget:
-            self._finish(row, terminated=False)
-        return row.ticket
+        for row in rows:
+            if not row.budget:
+                self._finish(row, terminated=False)
+        return first.ticket
 
     def _prepared(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array, fold: int,
                   adapter: str | None = None, continuation: int = 0) -> _Row:
