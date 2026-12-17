@@ -543,7 +543,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
     plain = (tail, scales if scales is not None else packed_format, mx_scales, gather, chained, when)
     reads = _ahead(settled, tiles, family, interpret, dense=dense, parts=plain)
-    producer, rewriting = producer_registers(tiles, family, rewritten), rewriters(family, rewritten)
+    _, rewriting, _, _, producer = launch_roles(tiles, family, rewritten)
     reading = read_out(family, part, dtypes, forms, tiles.staging, epilogue)
     allocations, (matrices, streamed, products) = _gmm_allocated(
         tiles, family, (lhs, rhs, paired, scales, step_scales, mx_scales, gather), hooks, sides, dtypes,
@@ -2071,6 +2071,30 @@ def prologue_rewritten(family: mosaic.Family, prologue) -> bool:
     Llama-3-8B qkv behind its plain product). The one decision: the kernel's role and its
     planning's (`grouped_matmul._Mosaic.rewritten`)."""
     return prologue is not None and (family.rewrites_in_persist or family.rewrite_producer is not None)
+
+
+class LaunchRoles(NamedTuple):
+    """Dew: a GEMM launch's roles as its emitter runs them and its planner and producer ladder price them
+    (`launch_roles`): its family, the warpgroups a role of the family's own rewriting its stage runs beside
+    its consumers (`rewriters`), its raised warpgroups (its consumers and those), all its warpgroups (a
+    producer's beside them, `mosaic.Family.warpgroups`) and the registers its producer lowers to
+    (`producer_registers`)."""
+
+    family: mosaic.Family
+    rewriting: int
+    raised: int
+    warpgroups: int
+    producer: int | None
+
+
+def launch_roles(tiles: Tiles, family: mosaic.Family, rewritten: bool, kernel: str = GMM) -> LaunchRoles:
+    """Dew: the roles a launch of `kernel` at `tiles` on `family` runs, its stage rewritten by its family's
+    own role where `rewritten` (`LaunchRoles`): the one statement its emitter, its planner
+    (`grouped_mosaic._Mosaic.launch_roles`) and its producer ladder (`producers`) read."""
+    rewriting = rewriters(family, rewritten)
+    raised = tiles.warpgroups + rewriting
+    return LaunchRoles(family, rewriting, raised, family.warpgroups(raised),
+                       producer_registers(tiles, family, rewritten, kernel))
 
 
 def rewriters(family: mosaic.Family, rewritten: bool) -> int:

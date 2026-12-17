@@ -1287,6 +1287,18 @@ def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_w
 
 
 @pytest.mark.distributed
+def test_a_pools_local_step_an_earlier_dew_wrote_restores_its_clocks_reached_rows(tmp_path):
+    """A pool's local step holding a message clock's tables as an earlier Dew wrote them, a row a knot some
+    no count reaches, each split over the pool along its rows, restores onto the run's own template on every
+    process, each table read where the step wrote it and its reached rows taken (`checkpoints._legacy.asked`;
+    row 17320's review: the read asked them whole along their rows, which the step's placement check
+    refused)."""
+    reports = run_pool("legacy_clocks", tmp_path / "out", 2, name="clocks", run_dir=tmp_path / "run",
+                       fsdp_size=2, local_dir=tmp_path / "local")
+    assert reports == [{"as_written": True}] * 2, reports
+
+
+@pytest.mark.distributed
 def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
     """A process whose local checkpoint fails in orbax's background thread
     (its tmp directory not made, as FileExistsError left one on a CI shard on

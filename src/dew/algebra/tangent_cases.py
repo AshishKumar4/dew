@@ -125,6 +125,23 @@ def _tied(seed: int, operands) -> tuple:
     return tuple(found)
 
 
+def _finite_tails(seed: int, operands) -> tuple:
+    """Primals across each dtype's upper and lower finite tails (`±[0.5 * fmax, fmax]`, including exact
+    `±fmax`), catching product orders that overflow an intermediate before scaling it down."""
+    rng = np.random.default_rng(seed)
+    found = []
+    for operand in operands:
+        fmax = float(np.finfo(operand.dtype).max)
+        signs = np.where(rng.random(operand.shape) < 0.5, -1.0, 1.0)
+        mags = rng.uniform(0.5, 1.0, operand.shape) * fmax
+        values = np.asarray(signs * mags, operand.dtype)
+        if values.size >= 2:
+            values.flat[0] = np.asarray(fmax, operand.dtype)
+            values.flat[1] = np.asarray(-fmax, operand.dtype)
+        found.append(values)
+    return tuple(found)
+
+
 def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *, seeds: int = 16,
                  truth=None, ranges: dict | None = None, baseline=None) -> TangentForm:
     """An elementwise meaning's declaration: one rank-one case a dtype of `dtypes`, drawn uniform on
@@ -135,8 +152,10 @@ def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *
         cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
     drawn = {label: _uniform(*bounds) if isinstance(bounds, tuple) else bounds
              for label, bounds in families.items()}
+    ranged = {label: _uniform(*bounds) if isinstance(bounds, tuple) else bounds
+              for label, bounds in (ranges or {}).items()}
     return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families=drawn), truth=truth,
-        ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()}, baseline=baseline)
+                       ranges=ranged, baseline=baseline)
 
 
 def _rows(meaning, operands_of, draw, families: dict, *, seeds: int = 16) -> TangentForm:
@@ -174,8 +193,13 @@ declare(__name__, "logistic", _elementwise(logistic, WIDE, (-8.0, 8.0), {
     # computes a zero slope though the true one, about `e^-x`, stays a normal number (to 87 and 708): a
     # form is judged there against the float64 truth, so one that rounds the slope away is not admitted.
     "the upper tail": (17.0, 85.0), "float64's upper tail": (85.0, 700.0)}, truth=logistic_truth))
-declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
-    "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))
+declare(__name__, "gelu_exact", _elementwise(
+    gelu_exact,
+    FLOATS,
+    (-6.0, 6.0),
+    {"wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)},
+    ranges={"finite tails": _finite_tails},
+))
 declare(__name__, "squash", _elementwise(squash, WIDE, (-8.0, 8.0), {
     "wide ranges": (-1e4, 1e4), "near zero": (-2.0 ** -20, 2.0 ** -20),
     # Where `1 + |r|` rounds to `|r|` (ATK's center of -2^25; float64's past 2^53), and past where

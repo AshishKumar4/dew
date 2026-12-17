@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rime-facts",
     "crates/rime-canon",
+    "crates/rime-algebra",
     "crates/rime-ptx",
     "crates/rime-ffi",
     "crates/rime-py",
