@@ -263,6 +263,42 @@ def test_a_looped_decoder_on_a_mesh_draws_each_prompt_at_its_count_over_its_padd
                                   drawn(params))
 
 
+def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_asked():
+    """A generation asking a looped decoder for a count of its passes (`generate`'s `loop_passes`) none of its
+    loop's whole counts from one to its passes (none, one past them, a fraction, a JAX float, a prompt's own
+    among them) is refused as it is asked, and a server's request so; a server's request for every pass runs
+    the loop as one that asks none does, over one cache its passes share in a pool of pages too, whose
+    fewer passes are refused at the request (row 17291's review: a count of none ran the first pass, one past
+    the loop's ran every pass, a fraction was cut to a whole one, and a request for every pass over a paged
+    shared cache was refused)."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import PagedKV, Server
+    from dew.sampling import Sampling, generate
+
+    greedy = Sampling(temperature=0.0)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    for shared in (False, True):
+        loop = Loop(3, layers=(0, 2), step_norm=False, shared_cache=shared)
+        model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                                  loop=loop)
+        params = jax.jit(model.init)(jax.random.key(0), prompts)
+        for asked in (0, 4, 2.0, jnp.float32(2.0), [1, 0], [1.5, 2]):
+            with pytest.raises(ValueError):
+                generate(model, params, prompts, 2, key=jax.random.key(0), sampling=greedy, loop_passes=asked)
+        server = Server.from_task(TextGeneration(model, params, sampling=greedy), slots=2, capacity=16,
+                                  cache=PagedKV(page_size=4, pages=16))
+        tickets = [server.submit(np.asarray(prompts[0]), 4, key=0, loop_passes=count) for count in (None, 3)]
+        server.run()
+        whole, every = (ticket.result().host().tokens for ticket in tickets)
+        np.testing.assert_array_equal(every, whole)
+        for asked in (0, 4):
+            with pytest.raises(ValueError):
+                server.submit(np.asarray(prompts[0]), 4, key=0, loop_passes=asked)
+        if shared:
+            with pytest.raises(ValueError):
+                server.submit(np.asarray(prompts[0]), 4, key=0, loop_passes=2)
+
+
 @pytest.mark.parametrize("cache", ["dense", "paged"])
 def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(cache):
     """A server of a looped decoder draws each request at the count of its loop's passes the request gives

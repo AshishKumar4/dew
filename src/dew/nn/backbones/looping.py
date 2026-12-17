@@ -973,12 +973,12 @@ def _integrates(plan) -> bool:
     return any(evaluation.moves != "estimate" for evaluation in plan)
 
 
-def count_refusal(loop: Loop) -> str | None:
+def count_refusal(loop: Loop, *, known: bool = False) -> str | None:
     """Why a count of passes given per call cannot run `loop`'s (`run_loop`'s `passes`, a served request's
-    `loop_passes`), None where it can."""
-    if loop.euler:
+    `loop_passes`), a cached call's count `known` as it traces (a draft's) among them; else None."""
+    if loop.euler and not known:
         return ("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), which "
-                "fewer passes given per call would leave short of the block's output")
+                "fewer passes leave short of the block's output: only a cached call's first (a draft's) do")
     if loop.exit_threshold is not None or loop.blocks is not None:
         return ("a count of passes given per call runs that many of one block's passes: not under an exit "
                 "threshold, which chooses each token's, or over several blocks")
@@ -989,12 +989,12 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
     run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
     loop = model.loop
-    refusal = count_refusal(loop)
-    if refusal is not None:
-        raise ValueError(refusal)
     known = decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
+    refusal = count_refusal(loop, known=known)
+    if refusal is not None:
+        raise ValueError(refusal)
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")

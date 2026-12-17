@@ -785,7 +785,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
 
 
-def _shallow(run: strategies.Verify, steps: int, state: DecoderState, token: jax.Array, active: jax.Array,
+def _shallow(run: Callable[..., tuple[DecoderState, jax.Array, jax.Array | None]], steps: int,
+             state: DecoderState, token: jax.Array, active: jax.Array,
              passes: int) -> tuple[DecoderState, jax.Array]:
     """`DecodeOps.shallow`: `token` fed through the first `passes` of a loop's `steps` passes by `run`
     (`decode_ops`' call), its state and logits, over a cache no verify reads after it: no rebuild, the full
@@ -1105,15 +1106,32 @@ def _digest(components: Components) -> tuple[str, str]:
     return (_stable(components, arrays), payload.hexdigest())
 
 
-def _counted_check(checked: tuple, inputs: ModelInputs, loop_passes) -> tuple:
-    """`_check`'s request with its count of a looped model's passes (`generate`'s `loop_passes`) refused
-    unless it is one for every prompt or one each of this process's, and whether it gives one among the
-    controls a pool compares, so every process runs one program."""
+def _counted_check(model: nn.Module, checked: tuple, inputs: ModelInputs, loop_passes) -> tuple:
+    """`_check`'s request with its count of a looped model's passes (`generate`'s `loop_passes`), each of
+    this process's prompts' as `int32` beside its components (`_given_passes`), and whether it gives one
+    among the controls a pool compares, so every process runs one program."""
     prepared, controls, components = checked
-    if loop_passes is not None and np.ndim(loop_passes) and np.shape(loop_passes) != inputs.tokens.shape[:1]:
-        raise ValueError(f"loop_passes gives a count for every prompt or one for each of the "
-                         f"{inputs.tokens.shape[0]} prompts, not {np.shape(loop_passes)}")
-    return prepared, (*controls, loop_passes is not None), components
+    counts = None if loop_passes is None else _given_passes(model, loop_passes, inputs.tokens.shape[0])
+    return prepared, (*controls, loop_passes is not None), (components, counts)
+
+
+def _given_passes(model: nn.Module, loop_passes, prompts: int) -> np.ndarray:
+    """`generate`'s `loop_passes` as each of `prompts`' count of `model`'s loop's passes: one for every prompt
+    or one each, whole numbers from one to the loop's passes; else refused, as for a model that loops none of
+    its layers (row 17291's review: a count of none ran the first pass, one past the loop's ran its passes,
+    and a fraction was cut to a whole one)."""
+    loop = model.loop if isinstance(model, Looped) else None
+    if loop is None:
+        raise ValueError(f"loop_passes={loop_passes!r} runs no count of passes: the model loops none of its "
+                         "layers")
+    given = np.asarray(loop_passes)
+    if given.ndim and given.shape != (prompts,):
+        raise ValueError(f"loop_passes gives a count for every prompt or one for each of the {prompts} "
+                         f"prompts, not {given.shape}")
+    if not np.issubdtype(given.dtype, np.integer) or not np.all((given >= 1) & (given <= loop.steps)):
+        raise ValueError(f"loop_passes gives whole counts from 1 to the loop's {loop.steps} passes, got "
+                         f"{loop_passes!r}")
+    return np.broadcast_to(given.astype(np.int32), (prompts,))
 
 
 def _check(model: nn.Module, params: Variables, inputs: ModelInputs, max_new_tokens: int, trips: int,
@@ -1253,10 +1271,10 @@ def generate(model: nn.Module, params: Variables,
                          "have; generate through a TextGeneration with a processor, or pass "
                          "Sampling(stopping=(decoding.stop_strings(tokenizer, strings, vocab_size),))")
     scanned = max_new_tokens if trips is None else trips
-    request, components = Request.prepare(
+    request, (components, counts) = Request.prepare(
         inputs, key, mesh_of(params),
         lambda canonical, pooled: _counted_check(
-            _check(model, params, canonical, max_new_tokens, scanned, sampling, n, prefix, pooled),
+            model, _check(model, params, canonical, max_new_tokens, scanned, sampling, n, prefix, pooled),
             canonical, loop_passes),
         phase="generation")
     plan = request.plan
@@ -1281,9 +1299,8 @@ def generate(model: nn.Module, params: Variables,
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
         # A count of a looped model's passes a row's own, traced: one program for every count, this process's
-        # rows' padded and placed as their prompts are (`RowPlan`).
-        passes = (None if loop_passes is None else plan.place(plan.pad(
-            np.broadcast_to(np.asarray(loop_passes, np.int32), (plan.rows,)))))
+        # rows' checked counts padded and placed as their prompts are (`RowPlan`).
+        passes = None if counts is None else plan.place(plan.pad(counts))
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
                                    progress, passes, packing, sampling.head)
     # The error's flags are the one read a request waits on.

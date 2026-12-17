@@ -1367,23 +1367,27 @@ class Server:
 
     def _own_passes(self, passes: int | None) -> int | None:
         """A request's count of a looped model's passes (`submit`'s `loop_passes`), None where it runs every
-        pass, a count of the loop's own among them; refused for a model that loops none of its layers, a loop
-        no count given per call runs (`looping.count_refusal`), one whose passes share a cache over a pool of
-        pages, which keeps no row's last pass apart (`looping._Passes.kept_rows`), and a count outside one
-        to the loop's."""
+        pass, the loop's own count among them, which every model and cache runs; refused for a model that
+        loops none of its layers, a count outside one to the loop's, and a fewer a loop no count given per
+        call runs (`looping.count_refusal`) or whose passes share a cache over a pool of pages, which keeps no
+        row's last pass apart (`looping._Passes.kept_rows`)."""
         if passes is None:
             return None
         loop = self.model.loop if isinstance(self.model, Looped) else None
-        paged = loop is not None and loop.shared_cache and isinstance(self.rows, PagedRows)
-        refusal = ("the model loops none of its layers" if loop is None else count_refusal(loop) or (
-            "its passes share one cache, whose rows each keep their last pass's entries, which a pool of "
-            "pages holds no row of: serve it over a dense cache" if paged else None))
-        if refusal is not None:
-            raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
-        assert loop is not None
+        if loop is None:
+            raise ValueError(f"loop_passes={passes} runs no count of passes here: the model loops none of "
+                             "its layers")
         if type(passes) is not int or not 1 <= passes <= loop.steps:
             raise ValueError(f"loop_passes runs from 1 to the loop's {loop.steps} passes, got {passes!r}")
-        return None if passes == loop.steps else passes
+        if passes == loop.steps:
+            return None
+        paged = loop.shared_cache and isinstance(self.rows, PagedRows)
+        refusal = count_refusal(loop) or (
+            "its passes share one cache, whose rows each keep their last pass's entries, which a pool of "
+            "pages holds no row of: serve it over a dense cache" if paged else None)
+        if refusal is not None:
+            raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
+        return passes
 
     def _book_capture(self, slot: int, row: _Row) -> None:
         """Keep the state the call leaves in `slot` where the row's piece ends at a boundary it keeps
