@@ -28,6 +28,7 @@ from dew._coordination import (
     agreed,
     agreed_outcome,
     agreed_same,
+    agreed_values,
     broadcast_from_process_zero,
     from_every_process,
 )
@@ -754,7 +755,8 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         # read ended or failed met its close's agreement where a peer met a batch's), for its shapes alone,
         # as admission keeps them: no value read (`inputs` None, which admission and live scoring check), its
         # microbatches cut as shapes, never its arrays, and no batch read past the one whose cuts complete
-        # the warm (every rank's batch the same placed shape, so every rank stops at the same one).
+        # the warm (every rank's batch the same rows, agreed in its cover's round, so every rank stops at
+        # the same one).
         cut = (part for batch in _agreed_prefix(read, mesh, None, WARM_BATCHES)
                for part in _microbatch_shapes([split_fields(batch)[0]], microbatch))
         prepare(list(itertools.islice(cut, WARM_BATCHES)))
@@ -969,7 +971,16 @@ def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
             held, kept = {**last, VALID_ROWS: np.zeros(rows_of(last), bool)}, last
         return held, kept, place(mesh, held)
 
-    return agreed(f"batch cover and placement {index}", cover)
+    # Each rank's rows said in the cover's own round: an abstract pass's signatures are its share's rows
+    # placed (`placed_abstract`), which every rank's has to be alike before any cuts or scores them (row
+    # 17463's review: a rank of a shorter share cut fewer microbatches and went on alone).
+    covered, rows = agreed_values(f"batch cover and placement {index}", cover,
+                                  lambda covered: rows_of(covered[0]))
+    if abstract and len(set(rows)) > 1:
+        raise ValueError(f"the validation shares' batch {index} holds {rows} rows, process by process: each "
+                         "process's share of a batch holds as many rows (Dew's readers fill a short one with "
+                         "repeats, `VALID_ROWS` False), and a reader of your own has to as well")
+    return covered
 
 
 def _validated(batch: Batch) -> Batch:
