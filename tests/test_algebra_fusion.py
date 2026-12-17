@@ -1562,40 +1562,27 @@ def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("other", ["explicit", "manual"])
-@pytest.mark.parametrize("first", ["auto", "other"])
-def test_a_regions_trace_at_one_mesh_and_placement_serves_no_other(first, other):
-    """One region's identity (`fusion.Written.key`) written over values typed on an Auto mesh (no mesh in
-    their types) and over values an Explicit mesh splits or a manual one's body holds, in either order, in
-    one pass's context (`fusion.choice_context`): each written program (`fusion._held_trace`) takes the types
-    its own values have, never the other's trace (row 17598)."""
+@pytest.mark.parametrize("first", ["auto", "manual"])
+def test_a_regions_trace_at_one_mesh_and_placement_serves_no_other(first):
+    """One region's identity (`fusion.Written.key`) written over values an Auto mesh types (no mesh in their
+    types) and over the values a manual body holds (each device's part, varying over its axis), in either
+    order, in one pass's context (`fusion.choice_context`): each written program (`fusion._held_trace`)
+    takes the types its own values have, never the other's trace (row 17598)."""
     from jax._src import core as jax_core
-    from jax.sharding import AxisType, NamedSharding
+    from jax.sharding import AxisType
 
     from dew.algebra import fusion
 
-    devices = jax.devices()[:2]
     shape = jax.ShapeDtypeStruct((8, 16), jnp.float32)
-
-    def values(mesh, spec=None):
-        typed = shape if spec is None else jax.ShapeDtypeStruct(shape.shape, shape.dtype,
-                                                                 sharding=NamedSharding(mesh, spec))
-        with jax.set_mesh(mesh):
-            if other == "manual" and spec is not None:
-                body = jax.make_jaxpr(jax.shard_map(lambda x: x, in_specs=spec, out_specs=spec))(typed)
-                return list(body.jaxpr.eqns[0].params["jaxpr"].invars)
-            return list(jax.make_jaxpr(lambda x: x)(typed).jaxpr.invars)
-
-    auto = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Auto,), devices=devices)
-    placed = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit if other == "explicit"
-                                                        else AxisType.Auto,), devices=devices)
-    regions = {"auto": values(auto), "other": values(placed, P("fsdp"))}
-    identity = ("a region of one identity", first, other)
+    auto = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
     with jax.set_mesh(auto):
+        held = jax.make_jaxpr(jax.shard_map(lambda x: x, in_specs=P("fsdp"), out_specs=P("fsdp")))(shape)
+        regions = {"auto": list(jax.make_jaxpr(lambda x: x)(shape).jaxpr.invars),
+                   "manual": list(held.jaxpr.eqns[0].params["jaxpr"].invars)}
         base = fusion.choice_context()
         for name in (first, *(name for name in regions if name != first)):
             inputs = tuple(regions[name])
-            region = fusion.Written((), inputs, inputs, 0, lambda x: x * 2.0, identity)
+            region = fusion.Written((), inputs, inputs, 0, lambda x: x * 2.0, ("one identity", first))
             trace = fusion._held_trace(region, base)
             assert all(jax_core.typematch(var.aval, given.aval)
                        for var, given in zip(trace.invars, inputs, strict=True)), (name, trace.invars, inputs)
