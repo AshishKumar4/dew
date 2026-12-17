@@ -171,9 +171,11 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                                     inject=injection, axes=axes, epilogue=activation)
 
     def portable(x, branch, *rest):
+        from .hyper_connections import gated_write  # the streams' module reads this one's norms
+
         *injected, scale = rest
         stream = (x if branch is None else x + branch if not injected
-                  else x + injected[0][..., None].astype(x.dtype) * branch[..., None, :].astype(x.dtype))
+                  else gated_write(x, injected[0], branch))
         return stream, _xla_rms_normalized(stream, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            fp32_statistics, activation, weight_first)
 
