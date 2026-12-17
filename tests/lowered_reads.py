@@ -19,7 +19,6 @@ from jax.extend.mlir import ir
 
 from dew.nn.kernels.lowered import _functions, _result_of
 
-
 BARRIER_WAIT = "nvvm.mbarrier.try_wait.parity"
 """A thread's wait at a barrier's phase in a Mosaic GPU kernel's module (`BarrierRef.wait_parity`)."""
 
