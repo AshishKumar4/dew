@@ -288,7 +288,9 @@ def select(tree: Variables, keep: PathFilter) -> Variables:
 
 
 def without(tree: Variables, paths: Sequence[Sequence[str]]) -> Variables:
-    """`tree` without the subtree at each of `paths`, a path the tree does not hold left as it is."""
+    """`tree` without the subtree at each of `paths`, a path the tree does not hold left as it is: `tree`
+    itself where it holds none of them, each subtree it keeps the object it was, which a reader finding a
+    subtree by identity reads as stored (`dew.training.narrow.stored_root`; row 17557)."""
     kept = dict(tree)
     for path in paths:
         name, *rest = path
@@ -298,7 +300,7 @@ def without(tree: Variables, paths: Sequence[Sequence[str]]) -> Variables:
                 kept[name] = without(held, [rest]) if isinstance(held, Mapping) else held
             else:
                 del kept[name]
-    return kept
+    return tree if kept.keys() == tree.keys() and all(kept[name] is tree[name] for name in kept) else kept
 
 
 def at_path(tree, path: Sequence[str]):

@@ -1392,9 +1392,12 @@ class _Table(NamedTuple):
 def _read_table(head: OutputTable, states: jax.Array) -> _Table:
     """`head`'s table as its products over `states` read it (`_Table`): every head's one read of its table
     (row 17397: a distillation read the stored fp32 matrix past the narrow read and gathered it whole; its
-    review: the narrow read gathered, its ranks' cotangents rounded before they met)."""
+    review: the narrow read gathered, its ranks' cotangents rounded before they met), gathered in the dtype
+    its product takes its operands in (`_operand_dtype`), an untied fp32 table's under the bf16 algorithm
+    bf16 (row 17558: it read no narrow copy, and was gathered in fp32, twice the bytes its product reads)."""
     read, stored = head.product_matrix(states), head.scored_matrix()
-    narrow = read.dtype if narrower(read.dtype, stored.dtype) else None
+    gathered = jnp.dtype(_operand_dtype(_head_product(head, states), read.dtype))
+    narrow = gathered if narrower(gathered, stored.dtype) else None
     if not head.vocab_major:
         read, stored = read.T, stored.T
     return _Table(read, stored, narrow)

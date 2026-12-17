@@ -530,15 +530,19 @@ def test_a_tiled_distillation_scores_on_a_mesh_whose_every_axis_is_explicit():
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_tiled_distillation_gathers_its_tied_students_table_as_its_products_read_it():
-    """A bf16 tiled distillation whose student's head is its embeddings, split over two devices: its head
-    gathers the table's shards as its products read them, narrowed to bf16 (`OutputTable.product_matrix`),
-    and its gradient's transpose of that gather sums the ranks' cotangents at the fp32 parameter's width,
-    none rounded to bf16 before they meet (row 17397: the distillation gathered the fp32 parameter whole;
-    its review: the narrow read gathered, each rank's cotangent rounded first)."""
+@pytest.mark.parametrize("tied", [True, False], ids=["tied", "untied"])
+@pytest.mark.parametrize("precision", ["default", "highest"])
+def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it(tied, precision):
+    """A bf16 tiled distillation over fp32 parameters, its student's head its embeddings or a table of its
+    own, split over two devices: at the default precision, a bf16 product's own, its head gathers the
+    table's shards as its products read them, in bf16, and its gradient's transpose of that gather sums the
+    ranks' cotangents at the fp32 parameter's width, none rounded to bf16 before they meet; at the highest,
+    whose product reads fp32, it gathers fp32. Its gradient is the unsplit step's either way (row 17397: the
+    distillation gathered the fp32 parameter whole; its review: the narrow read gathered, each rank's
+    cotangent rounded first; row 17558: an untied fp32 table read no narrow copy, and gathered fp32)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    objective, params, batch = mesh_distillation(tied=True)
+    objective, params, batch = mesh_distillation(tied=tied)
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
 
     def placed(leaf):
@@ -547,16 +551,80 @@ def test_a_tiled_distillation_gathers_its_tied_students_table_as_its_products_re
             spec[leaf.shape.index(64)] = "fsdp"
         return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
 
-    # At the default precision, a bf16 product's own, where its head reads its table narrowed (the suite's
-    # "highest" reads it whole).
-    with jax.set_mesh(mesh), jax.default_matmul_precision("default"):
-        traced = jax.make_jaxpr(functools.partial(student_gradient, objective))(
-            jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp"))))
-    # The student's 64 x 32 embedding, half of it on each device.
+    gradient = functools.partial(student_gradient, objective)
+    with jax.default_matmul_precision(precision):
+        whole = jax.jit(gradient)(params, batch)
+        with jax.set_mesh(mesh):
+            arguments = jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp")))
+            traced = jax.make_jaxpr(gradient)(*arguments)
+            split = jax.jit(gradient)(*arguments)
+    # The student's 64 x 32 table, half of it on each device.
     gathered, scattered = (collected_dtypes(traced.jaxpr, name, 64 * 32 // 2)
                            for name in ("all_gather", "reduce_scatter"))
-    assert jnp.dtype(jnp.bfloat16) in gathered, gathered
+    narrow = jnp.dtype(jnp.bfloat16 if precision == "default" else jnp.float32)
+    assert gathered == {narrow}, gathered
     assert scattered == {jnp.dtype(jnp.float32)}, scattered
+    for got, want in zip(jax.tree.leaves(split), jax.tree.leaves(whole), strict=True):
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-6)
+
+
+def test_a_distillation_over_held_trees_draws_both_models_axes():
+    """A distillation whose student and teacher hold their trees (pretrained weights, unboxed) reads its
+    parameters' axes off a draw of both models anew (`Objective.parameter_axes`, an empty tree): every
+    matrix of each names its axes, as a run's placement and Muon's banks read them (row 17556: the draw took
+    each model's held, unboxed tree, and an expert bank's rank-3 kernel lost its axes)."""
+    objective, params = fixture_objective(fixture())
+    axes = objective.parameter_axes()
+    matrices = {path for path, leaf in flatten_dict(params).items()
+                if np.ndim(leaf) >= 2 and PROJECTIONS not in path}
+    assert any(path[0] == TEACHER for path in matrices), sorted(matrices)
+    assert matrices <= axes.keys(), sorted(matrices - axes.keys())
+
+
+def test_a_distillations_record_holds_its_students_and_teachers_settings():
+    """A distillation's training record holds its student's and its teacher's own (`training_record`):
+    a resume of one whose student's loss scores another role differs (row 17556: the record held neither,
+    and a run resumed past a changed `loss_role`)."""
+    from dew.data.chat import Role
+    from dew.training.startup import training_differs
+
+    def distilled(role):
+        student_model, teacher_model = models()
+        return DistillationObjective(LMObjective(student_model, SEQ, ema_decay=None, loss_role=role),
+                                     LMObjective(teacher_model, SEQ, ema_decay=None))
+
+    record = distilled(Role.ASSISTANT).training_record()
+    assert record["student"]["loss_role"] == int(Role.ASSISTANT) and "teacher" in record, record
+    assert training_differs(record, distilled(Role.USER).training_record()), record
+    assert not training_differs(record, distilled(Role.ASSISTANT).training_record())
+
+
+def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
+    """Under a run's low-precision recipe (FP8's blockwise projections), a distillation's student's
+    projections take the recipe and its frozen teacher's none, its targets at its own precision: the
+    distillation's step takes the recipe's products the student's own step takes, no more (row 17561: the
+    teacher's projections were quantized too, and the KL's targets moved)."""
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import FP8
+
+    def model():
+        return CausalTransformer(vocab_size=256, emb_features=128, num_layers=1, num_heads=2,
+                                 mlp_features=256, max_seq_len=16, dtype=jnp.bfloat16)
+
+    objective = DistillationObjective(LMObjective(model(), 8, ema_decay=None),
+                                      LMObjective(model(), 8, ema_decay=None))
+    params = jax.eval_shape(lambda: nn.unbox(objective.init(jax.random.key(0))))
+    batch = {TEXT_KEY: jnp.ones((2, 9), jnp.int32)}
+
+    def taken(loss, variables):
+        with (generation.run_precision(FP8), generation.chosen(qkv="apart", gate_up="apart"),
+              generation.routes() as found):
+            jax.eval_shape(lambda: loss(variables, batch, step_at()))
+        return [route for route in found if route.choice == "blockwise_fp8" and route.kernel != "unquantized"]
+
+    own = taken(objective.student.loss, objective.student_variables(params))
+    assert own and len(taken(objective.loss, params)) == len(own), own
+    assert objective.training_record()["teacher_recipe"] is None
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():

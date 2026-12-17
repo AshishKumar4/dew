@@ -32,8 +32,9 @@ so they must share a tokenizer, and a vocabulary mismatch is refused.
 
 from __future__ import annotations
 
+import contextlib
 import functools
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, Generic, Literal
 
@@ -44,12 +45,12 @@ import optax
 from flax import linen as nn
 from typing_extensions import TypeVar
 
-from dew._records import UNREAD
+from dew._records import JSON, UNREAD
 from dew.artifacts import Artifacts
 from dew.batch import LOOP_PASSES, Batch, Variables, without
 from dew.nn import categorical
 from dew.nn.precision import accumulated, at_least_fp32
-from dew.nn.protocols import OutputTable, StatesVocabulary, logits_width
+from dew.nn.protocols import LoopGathering, OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
     OMITTED,
     TEACHER,
@@ -88,6 +89,18 @@ projections, which the student's methods, its task and a loader of its run never
 
 Weight = float | optax.Schedule
 FeatureLoss = Literal["cosine", "l2"]
+
+
+@contextlib.contextmanager
+def _recipe_free() -> Iterator[None]:
+    """Within the block, the run's numerics without its low-precision recipe (`Numerics.low_precision`): the
+    frozen teacher's forward, which trains nothing, computes its targets at its own stated precision, the
+    recipe the student's alone (row 17561: a run's FP8 recipe quantized the teacher's projections, and moved
+    the KL's targets). Its record states it (`DistillationObjective.training_record`)."""
+    from dew.nn.kernels.generation import numerics, run_precision
+
+    with run_precision(replace(numerics(), low_precision=None)):
+        yield
 
 
 def _schedule(value: Weight) -> optax.Schedule:
@@ -329,10 +342,13 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         return held or None
 
     def init(self, key: jax.Array, variables: Variables | None = None) -> Variables:
-        held = dict((self.held_variables() if variables is None else variables) or {})
-        teacher_held = held.pop(TEACHER, None)
+        """Both models' trees, each drawn from its held one, or from `variables` where given: an empty one
+        draws both anew, as a draw of their axes asks (`Objective.parameter_axes`; row 17556: it drew each
+        over its held, unboxed tree, whose axes a rank-3 expert bank lost)."""
+        held = dict(self.held_variables() or {}) if variables is None else dict(variables)
+        teacher_held = held.pop(TEACHER, None if variables is None else {})
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
-        tree = {**self.student.init(student_key, held or None),
+        tree = {**self.student.init(student_key, held or None if variables is None else held),
                 TEACHER: self.teacher.init(teacher_key, teacher_held)}
         if not self.features:
             return tree
@@ -377,6 +393,22 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """
         return without(params, NOT_STUDENT)
 
+    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
+        """The student's looped decoder and its own variables (`Objective.looped`), cut from the student's
+        tree, the one whose loop the step runs gathered or not (row 17557: a distillation said none, so its
+        plan never read its student's block gathered); the frozen teacher's loop trains nothing."""
+        return self.student.looped(self.student_variables(variables))
+
+    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
+        """The student's decoder's [rows, tokens] a microbatch (`Objective.loop_input_shape`)."""
+        return self.student.loop_input_shape(batch)
+
+    def training_record(self) -> dict[str, JSON]:
+        """`Objective.training_record`, its student's and teacher's records among it, and the recipe its
+        teacher's forward computes in, none whatever the run's (`_recipe_free`): the student's is the run's
+        numerics' record, which a resume reads beside it (row 17561)."""
+        return {**super().training_record(), "teacher_recipe": None}
+
     def model_variables(self, variables: Variables) -> Variables:
         """Return the student's model tree, without the teacher or the feature projections."""
         return self.student.model_variables(self.student_variables(variables))
@@ -414,8 +446,9 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             statistics, aux, student = self.student.predict(
                 student_variables, batch, student_step, train=step.training, layers=student_layers,
                 logits=whole)
-            _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
-                                                 layers=layers, logits=whole)
+            with _recipe_free():
+                _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
+                                                     layers=layers, logits=whole)
             if (student.logits is not None and teacher.logits is not None
                     and student.logits.shape[-1] != teacher.logits.shape[-1]):
                 raise ValueError(
@@ -428,7 +461,8 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # language model's.
         from dew.objectives.lm.chunked import head_distillation
 
-        final, states = self.teacher.final_states(params[TEACHER], taught, teacher_step, layers=layers)
+        with _recipe_free():
+            final, states = self.teacher.final_states(params[TEACHER], taught, teacher_step, layers=layers)
         # Where its final or a paired layer's states are not finite the teacher gives nothing there.
         kept = functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(state), axis=-1) for state in states),
                                 jnp.all(jnp.isfinite(final), axis=-1))
