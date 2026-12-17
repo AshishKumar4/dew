@@ -215,6 +215,7 @@ import collections, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
+from jax.experimental.pallas import triton
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.runtime import ready_process
@@ -232,7 +233,8 @@ def doubled(x_ref, out_ref):
 
 
 free = launches.pallas_call(doubled, name="free_doubled",
-                            out_shape=jax.ShapeDtypeStruct((128, 256), jnp.float32))
+                            out_shape=jax.ShapeDtypeStruct((128, 256), jnp.float32),
+                            compiler_params=triton.CompilerParams(num_warps=4, num_stages=1))
 with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at in range(int(sys.argv[1])):
         served.append(collections.Counter())
