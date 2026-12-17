@@ -438,9 +438,11 @@ def _nucleus_rows(values: jax.Array, excluded_mass, vocab) -> jax.Array:
     tied = values == score
     count = summed(jnp.sum(tied, axis=1, keepdims=True, dtype=jnp.int32))
     share = jnp.exp(score - top) / total
-    fits = jnp.where(share > 0, jnp.floor((excluded_mass - below(score)) / jnp.where(share > 0, share, 1)),
-                     count)
-    shed = jnp.clip(fits, 0, count - (score == top)).astype(jnp.int32)
+    # How many of them the share fits, taken to their count as integers (a low precision's float of the count
+    # would round the last one's place away), the row's last entry kept.
+    room = jnp.floor((excluded_mass - below(score)) / jnp.where(share > 0, share, 1)).astype(jnp.float32)
+    fits = jnp.where((share > 0) & (room < count), jnp.maximum(room, 0).astype(jnp.int32), count)
+    shed = jnp.minimum(fits, count - (score == top))
     present = summed(jnp.sum(values <= bound, axis=1, keepdims=True, dtype=jnp.int32)) > 0
     tail = (values < score) | (tied & (_tied_before(tied, vocab) < shed))
     return jnp.where(tail & present & ~jnp.isnan(total), FILTER, values)

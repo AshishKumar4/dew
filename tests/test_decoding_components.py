@@ -258,9 +258,10 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
     served batch's rows and an Explicit axis its vocabulary split, the rows' axis Explicit too or Auto,
     filters each entry where it lies as `TopP` filters the whole row off the mesh (`nucleus_kept`): over drawn
     rows, and rows whose ties span both vocabulary shards; in the scores' own precision, float64 scores a
-    float32 rounds alike kept apart as `TopP` keeps them; its collectives gather no row's vocabulary (row
-    17469: its sort of the row was refused the split axis; its review: the fused filter's every entry a
-    candidate gathered each row's vocabulary, and weighed float32 casts)."""
+    float32 rounds alike kept apart as `TopP` keeps them, and of bfloat16 rows of one tied score at a top-p
+    of zero the last entry kept; its collectives gather no row's vocabulary (row 17469: its sort of the row
+    was refused the split axis; its review: the fused filter's every entry a candidate gathered each row's
+    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.sampling import Sampling
@@ -297,3 +298,13 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
         assert split.dtype == whole.dtype == jnp.float64
         np.testing.assert_array_equal(np.asarray(split), np.asarray(whole))
         assert np.isfinite(np.asarray(whole)).tolist() == [[True, False], [False, True]]
+    # Rows of one tied score whose share, in bfloat16, fits every entry: each row's last kept alone.
+    tied, every = jnp.zeros((2, 512), jnp.bfloat16), decoding.TopP(0.0)
+    with jax.set_mesh(mesh):
+        split = jax.jit(lambda logits: every(None, logits))(
+            jax.device_put(tied, NamedSharding(mesh, P("data", "tensor"))))
+    whole = every(None, tied)
+    assert split.dtype == whole.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(split, np.float32), np.asarray(whole, np.float32))
+    kept = [np.flatnonzero(np.isfinite(row)).tolist() for row in np.asarray(whole, np.float32)]
+    assert kept == [[511], [511]], kept
