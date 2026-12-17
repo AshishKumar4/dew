@@ -475,7 +475,7 @@ def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_size
     side operand's place."""
     import json
 
-    from dew.nn.kernels import tuning_run
+    from dew.nn.kernels import pick_store, tuning_run
 
     def observed(sizes):
         summed, shapes = _indexer_row_sums(sizes)
@@ -496,7 +496,7 @@ def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_size
         with tuning.pinned({type(call.op): call.config}), tuning.seen() as replayed:
             jax.eval_shape(lambda: call.op(*args, **kwargs))
         assert [each.config for each in replayed] == [call.config], replayed
-    stored = tuning_run._launch(json.loads(json.dumps(tuning_run._launch_json(call.keyed))))
+    stored = pick_store._launch(json.loads(json.dumps(pick_store._launch_json(call.keyed))))
     [held] = [value for value in stored.arguments.values() if isinstance(value, np.ndarray)]
     np.testing.assert_array_equal(held, sizes)
     assert stored.autotuning_cache_key == call.keyed.autotuning_cache_key
