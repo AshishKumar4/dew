@@ -803,6 +803,80 @@ def swizzled_pieces(smem, dest, start, first, stored, *, swizzle: int) -> None:
     row_pieces(smem, dest, first, stored, lambda row: (mgpu_arith.addi(start, row), None), swizzle=swizzle)
 
 
+def transposed_share(smem, ref, row_start, first, stored, column) -> None:
+    """Rows `first` to `first + stored` of a transposed output's staged share (`smem`, `[columns, rows]`,
+    its rows contiguous, unswizzled: `stores.Output.transposed`'s buffer) written to `ref` (`[columns,
+    rows]`) at `column` and row `row_start` on, those rows alone: a grouped tile's share, whose rows start or
+    end mid-tile beside another group's, which no whole-share copy leaves alone (`stores.staged`). By the
+    warpgroup's threads, consecutive ones consecutive rows, an entry at a time, each written where its row
+    is stored (`_transposed_pieces`); interpreted, a row at a time."""
+    columns = smem.shape[0]
+    view = ref.at[pl.ds(column, columns)]
+    if launches.interpreting() is not False:
+        @pl.loop(first, first + stored)
+        def _(row):
+            view[:, pl.ds(row_start + row, 1)] = smem[:, pl.ds(row, 1)]
+        return
+    scalar = plgpu.Layout.WG_SPLAT(())
+    copy = plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar, scalar))
+    copy(TransposedPieces())(smem, view, *(jnp.asarray(each, jnp.int32)
+                                           for each in (row_start, first, stored)))
+
+
+@dataclasses.dataclass(frozen=True)
+class TransposedPieces:
+    """`transposed_share`'s body (`plgpu.inline_mgpu`'s, `_transposed_pieces`): a form of its own type, so a
+    launch holding it is keyed by it (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, smem, dest, row_start, first, stored) -> None:
+        del ctx
+        _transposed_pieces(smem, dest, *(splat_value(each) for each in (row_start, first, stored)))
+
+
+def _transposed_pieces(smem, dest, row_start, first, stored) -> None:
+    """`transposed_share`'s lane-level copy: thread `t` takes entries `t`, `t + 128`, ... of the staged
+    `[columns, rows]` buffer (a loop), each written to its column's and its row's place of `dest` from
+    `row_start` where its row lies in `first` to `first + stored`; the threads meet before
+    (the buffer staged by all) and after (before it is written again)."""
+    i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
+    element = mgpu_ir.MemRefType(smem.type).element_type
+    columns, rows = tuple(mgpu_ir.MemRefType(smem.type).shape)
+    [column_stride, row_stride], _offset = mgpu_ir.MemRefType(dest.type).get_strides_and_offset()
+    source = mgpu_utils.memref_ptr(smem)
+    base = mgpu_llvm.addrspacecast(mgpu_llvm.PointerType.get(address_space=1), mgpu_utils.memref_ptr(dest))
+    thread = mgpu_arith.remui(mgpu_arith.index_cast(i32, mgpu_gpu.thread_id(mgpu_gpu.Dimension.x)),
+                              mgpu_utils.c(128, i32))
+
+    def c(value: int):
+        return mgpu_utils.c(value, i32)
+
+    entries = columns * rows
+    end = mgpu_arith.addi(first, stored)
+    mgpu_utils.warpgroup_barrier()
+
+    @mgpu_utils.fori(c(-(-entries // 128)), ())
+    def _turns(turn, carry):
+        entry = mgpu_arith.addi(thread, mgpu_arith.muli(turn, c(128)))
+        column = mgpu_arith.divui(entry, c(rows))
+        row = mgpu_arith.remui(entry, c(rows))
+        inside = mgpu_arith.andi(
+            mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.slt, entry, c(entries)),
+            mgpu_arith.andi(mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.sge, row, first),
+                            mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.slt, row, end)))
+        branch = mgpu_scf.IfOp(inside)
+        with mgpu_ir.InsertionPoint(branch.then_block):
+            value = mgpu_llvm.load(element, mgpu_utils.getelementptr(source, [entry], element))
+            place = mgpu_arith.addi(
+                mgpu_arith.muli(mgpu_arith.extui(i64, column), mgpu_utils.c(column_stride, i64)),
+                mgpu_arith.muli(mgpu_arith.extsi(i64, mgpu_arith.addi(row_start, row)),
+                                mgpu_utils.c(row_stride, i64)))
+            mgpu_llvm.store(value, mgpu_utils.getelementptr(base, [place], element))
+            mgpu_scf.YieldOp([])
+        return carry
+
+    mgpu_utils.warpgroup_barrier()
+
+
 def row_pieces(smem, dest, first, stored, placed, *, swizzle: int) -> None:
     """A staged tile's rows `first` to `first + stored` written to `dest` by the warpgroup's threads once met
     (the tile staged by all): thread `t` loops over 16-byte pieces `t`, `t + 128`, ... (unrolled, the turns'

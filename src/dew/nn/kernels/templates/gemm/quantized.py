@@ -642,15 +642,16 @@ def _block_chunk(issued: tuple[int, int], unit: int, sliced: int) -> int:
     return piece if piece < columns and piece % unit == 0 else math.lcm(unit, sliced)
 
 
-def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None:
+def forms_refusal(out_forms: tuple | None, config, *, whole: bool, scattered: bool = False) -> str | None:
     """Why a GEMM launch at `config` stores no output in its form (`Hooks.out_forms`), None where it does or
     the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `BlockRows`
     and `paired` write), each reduced output transposed (`BlockRows` writes a block's maxima or sums as its
-    buffer's row, no strided column), and its tiles' shares stored `whole`
-    (a transposed store takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a
-    share's from its first, `stores._aligned_ladder`): a dense call's, or a grouped one's whose groups are
-    whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), not one whose
-    tile's share starts mid-tile; a narrowed output (`Form.narrowed`) where the tile's family stores one
+    buffer's row, no strided column), its rows landing where they are walked (not `scattered`: a scattered
+    output's rows land a row at a time as computed), and a packed row-major output's tiles' shares stored
+    `whole` (its store starts at a share's first row, `stores._aligned_ladder`): a dense call's, or a grouped
+    one's whose groups are whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's
+    length), not one whose tile's share starts mid-tile, whose transposed outputs store the share's own rows
+    by its threads (`stores.staged`); a narrowed output (`Form.narrowed`) where the tile's family stores one
     (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
     from dew.nn.kernels.templates import bundles
 
@@ -678,8 +679,10 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None
     if any(form is not None and not (form.packed or form.transposed or form.narrowed)
            for form in _formed(out_forms)):
         return "a launch stores a reduced output transposed, a buffer row a block"
-    if not whole:
-        return "an output in a form is a call's whose tiles store whole shares (dense, or whole-tile groups)"
+    if scattered:
+        return "a scattered output's rows land a row at a time as computed, none in a form"
+    if not whole and any(form is not None and not form.transposed for form in _formed(out_forms)):
+        return "a packed output is a call's whose tiles store whole shares (dense, or whole-tile groups)"
     return None
 
 
@@ -716,12 +719,13 @@ def trimmed(outs: tuple, forms: tuple, rows: int | None, columns: int | None = N
     return tuple(one(out, form) for out, form in zip(outs, held, strict=True))
 
 
-def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool) -> tuple[tuple, tuple]:
+def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool,
+                  scattered: bool = False) -> tuple[tuple, tuple]:
     """A `gmm` call's outputs' dtypes and forms (`forms_of`), refused where its tile stores none of them
     (`forms_refusal`): a direct call's as a launch's planning refuses it."""
     typed = tuple(jnp.dtype(dtype) for dtype in dtypes)
     forms = forms_of(out_forms, typed)
-    if (refusal := forms_refusal(forms, config, whole=whole)) is not None:
+    if (refusal := forms_refusal(forms, config, whole=whole, scattered=scattered)) is not None:
         raise ValueError(f"{config}: {refusal}")
     return typed, forms
 

@@ -1298,8 +1298,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return False
         if config.warpgroups > family.consumers and not _stages_for(family, outputs, config):
             return False
-        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(hooks.out_forms, config,
-                                                                                  whole=whole)):
+        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
+                hooks.out_forms, config, whole=whole, scattered=ba.arguments.get('scatter') is not None)):
             return False
         if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
                                    family):

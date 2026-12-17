@@ -662,7 +662,7 @@ def read_holds(chunk: int, native: int, forms: tuple) -> bool:
     output's form whole (`quantized.Form`): whole `unit`s a chunk (a wide gated product's gate and up runs,
     a block scale's columns), and a transposed output no fewer stored columns a chunk than two where it
     stored as many (one a chunk whose last share passes the rows' end writes into its next column,
-    `stores._whole_shares`)."""
+    `stores.into_next_column`)."""
     return all(form is None or (chunk % form.unit == 0 and (
         not form.transposed or chunk // form.divisor >= min(2, native // form.divisor))) for form in forms)
 

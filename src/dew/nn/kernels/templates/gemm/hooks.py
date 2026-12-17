@@ -253,9 +253,10 @@ class Formed(Protocol):
 
 def stated_forms(hook) -> tuple | None:
     """How `hook`'s several outputs store (`Formed.out_forms`) as a launch holds it, through the form every
-    launch takes it in (`given_hook`), which its launch's stores and XLA's whole program (`gemm_xla`) both
-    read; None where it states none."""
+    launch takes it in (`given_hook`) and its declared locality (`ColumnLocal`'s hook's), which its launch's
+    stores and XLA's whole program (`gemm_xla`) both read; None where it states none."""
     given = given_hook(hook)
+    given = given.hook if isinstance(given, ColumnLocal) else given
     return given.out_forms if isinstance(given, Formed) else None
 
 
@@ -364,10 +365,10 @@ def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool
 class ColumnLocal:
     """An epilogue or prologue `hook` its caller declares column-local: evaluated on any slice of its tile's
     columns (and its side tiles' same columns) it computes that slice of its result, its extents read
-    nowhere, and so does its pullback where a reverse pass forms it (`gemm._prologue_pulled`, which declares
-    its prologue's VJP only where the prologue is declared; `activations.gated_hook`, entrywise). A launch
-    reads such an epilogue's tile out a chunk of columns at a time (`read_out`, `pricing.hook_chunk`); any
-    other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
+    nowhere, and so does its pullback where a reverse pass forms it (`gemm_route.prologue_pulled`, which
+    declares its prologue's VJP only where the prologue is declared; `activations.gated_hook`, entrywise). A
+    launch reads such an epilogue's tile out a chunk of columns at a time (`read_out`, `pricing.hook_chunk`);
+    any other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
 
     hook: Callable
     rows_local: bool = False
@@ -379,8 +380,8 @@ class ColumnLocal:
 
 @dataclasses.dataclass(frozen=True)
 class PulledPrologue:
-    """`gemm._prologue_pulled`'s epilogue: the accumulator (plus a paired product's prior, the first tile,
-    where `prior`) pulled back through the prologue's `meaning` at its tiles of the rows and the sides,
+    """`gemm_route.prologue_pulled`'s epilogue: the accumulator (plus a paired product's prior, the first
+    tile, where `prior`) pulled back through the prologue's `meaning` at its tiles of the rows and the sides,
     rounded to `dtype`, one output each, and the operand it formed where `emit_operand`; a grouped call's
     unrouted rows (`grouped`: its last tile, each row's mask) zeros, since no prologue formed them even where
     their sides hold NaN. A value, not a closure: a lowering keyed by it holds, and a worker process takes it
@@ -407,6 +408,41 @@ class PulledPrologue:
         gradients = pull(acc.astype(self.dtype))
         outputs = (*gradients, operand) if self.emit_operand else gradients
         return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
+
+
+@dataclasses.dataclass(frozen=True)
+class PulledCombined(PulledPrologue):
+    """`gemm_route.combined_pulled`'s epilogue: a combined product's input gradient (`combined.Combined`'s,
+    each slot's token's cotangent through the matrix, its accumulator `combined.pulled`'s `product`), its
+    sides the prologue's tiles, then the slots' weights (`[rows]`, `Combined.scales`), then a grouped call's
+    row mask: the accumulator times its slot's weight pulled back through the prologue (`PulledPrologue`'s,
+    `gradients` outputs: the rows' and each side's), the operand it formed times the weight (the kernel
+    gradient's rows, `combined.scaled_operand`'s), and each `block`-column block's sum of the accumulator
+    against the operand (fp32, one a block a row, transposed: `out_forms`), the partial sums of each slot's
+    weight's cotangent (`combined.routed_weights`), each at the working width `combined.pulled` sums at."""
+
+    gradients: int
+    block: int
+
+    @property
+    def out_forms(self) -> tuple:
+        from dew.nn.kernels.templates.gemm.quantized import Form
+
+        return (None,) * (self.gradients + 1) + (Form(self.block, transposed=True, summed=True),)
+
+    def __call__(self, acc, *sides):
+        tiles, scales, active = ((sides[:-2], sides[-2], sides[-1]) if self.grouped
+                                 else (sides[:-1], sides[-1], None))
+        weight = jnp.reshape(scales, (scales.shape[0], 1))
+        wide = jnp.result_type(acc.dtype, weight.dtype)
+        product, weighed = acc.astype(wide), weight.astype(wide)
+        operand, pull = jax.vjp(self._formed, *tiles)
+        outputs = (*pull((product * weighed).astype(acc.dtype).astype(self.dtype)),
+                   (operand.astype(wide) * weighed).astype(self.dtype), product * operand.astype(wide))
+        if active is None:
+            return outputs
+        live = jnp.reshape(active, (active.shape[0], 1)) != 0
+        return tuple(jnp.where(live, each, 0) for each in outputs)
 
 
 @dataclasses.dataclass(frozen=True)

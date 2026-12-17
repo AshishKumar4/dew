@@ -343,9 +343,11 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
     """`a_dense_products_row_sums_hold_check_1`, interpreted, and natively on a GPU (`test_gpu_gemm`)."""
     a_dense_products_row_sums_hold_check_1(kernel, block)
     staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
-    quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=True)
+    for whole in (True, False):
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=whole)
     with pytest.raises(ValueError):
-        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False)
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False,
+                                scattered=True)
 
 
 def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
@@ -356,9 +358,9 @@ def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
     blocks summed whole (check 1) against float64, its rows whole 128-row shares (a transposed chunk of one
     stored column runs a share past the rows' end into its next column, `stores.into_next_column`); a block
     no power of two its own columns (24: an indexer's 24 heads' sums, which a block's column shift grouped
-    in 16s, dropping its trailing columns). A grouped call whose groups start mid-tile refused: a
-    transposed store takes a share's whole rows
-    (`test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks`)."""
+    in 16s, dropping its trailing columns). A grouped call whose groups start mid-tile stores each group's
+    own rows of a share (`test_a_grouped_products_row_sums_are_its_blocks_wherever_its_groups_start`); a
+    scattered one's rows, landing a row at a time, take no form."""
     rows, depth, width = 256, 128, 192
     forms = (None, quantized.Form(block, transposed=True, summed=True))
 
@@ -388,16 +390,20 @@ def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
 
 
 @INTERPRETS
+@pytest.mark.parametrize("sizes", [(128, 128, 128), (100, 156, 128)], ids=["whole tiles", "mid-tile"])
 @pytest.mark.parametrize("generation_name", ["sm90", "sm80"])
-def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generation_name):
-    """Row 17199: a grouped product of three 128-row groups (`np` sizes, known as it traces: a vmapped batch's
-    groups of its sequence's length), each its own matrix, its epilogue's second output stored summed
-    (`ROW_SUMMED`): its groups whole tiles (`row_tiles.whole_tiles`), each tile's shares store their whole
-    rows as a dense call's do, so the launch takes its forms (`quantized.forms_refusal`'s `whole`); an sm90's
-    launch, and an sm80's staging its outputs in chunks copied through its registers (`stores.Registers`),
-    interpreted on par with each group's product summed whole (check 1) against float64."""
+def test_a_grouped_products_row_sums_are_its_blocks_wherever_its_groups_start(generation_name, sizes):
+    """Row 17199: a grouped product of three groups (`np` sizes, known as it traces), each its own matrix, its
+    epilogue's second output stored summed (`ROW_SUMMED`): groups of whole tiles (`row_tiles.whole_tiles`: a
+    vmapped batch's of its sequence's length), each tile's shares storing their whole rows as a dense call's
+    do, or groups starting mid-tile (a mixture's experts'), each group's walk storing its own rows of a share
+    alone by the warpgroup's threads (`stores.staged`, `gathered.transposed_share`), another group's beside
+    them left to its own walk; an sm90's launch, and an sm80's staging its outputs in chunks copied through
+    its registers (`stores.Registers`), interpreted on par with each group's product summed whole (check 1)
+    against float64, and capable at either sizes (`gemm.epilogue_capable`'s `group_sizes`)."""
     rows, depth, width, groups = 384, 128, 256, 3
-    sizes = np.full((groups,), rows // groups, np.int32)
+    sizes = np.asarray(sizes, np.int32)
+    owner = np.repeat(np.arange(groups), sizes)  # each row's group
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -412,22 +418,17 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generat
         return product, partials.sum(axis=0)
 
     def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):
-        acc = jnp.einsum("gtd,gdw->gtw", x.reshape(groups, -1, depth).astype(wide), w.astype(wide))
-        acc = acc.reshape(rows, width)
+        acc = jnp.einsum("td,tdw->tw", x.astype(wide), w[owner].astype(wide))
         return acc.astype(out), jax.nn.silu(acc).sum(axis=-1)
 
     with tuning.seen() as launched:
         jax.eval_shape(summed, *draw(0))
     assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launched), launched
-    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, "row partials of whole-tile groups", seeds=SEEDS,
+    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, f"row partials of groups {sizes}", seeds=SEEDS,
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
-    # Its capability read at the call's sizes (`gemm.epilogue_capable`'s `group_sizes`): groups starting
-    # mid-tile decline.
     with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
-        capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
-                                         group_sizes=np.asarray(held, np.int32))
-                   for held in (sizes, (100, 156, 128))]
-    assert capable == [True, False], capable
+        assert gemm.epilogue_capable(*draw(0), out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
+                                     group_sizes=sizes)
 
 
 def _indexer_row_sums(sizes: np.ndarray) -> tuple:

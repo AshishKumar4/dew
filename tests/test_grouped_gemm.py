@@ -874,6 +874,49 @@ def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
 
 
+def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogue():
+    """A mixture's down projection of a gated product its prologue (`activations.gated_hook`, the up its
+    side), its rows weighed and summed into their tokens (`combined.Combined`), its groups starting mid-tile,
+    differentiated: its input gradient's epilogue (`gemm_route.combined_pulled`, `hooks.PulledCombined`)
+    pulls each slot's row back through its weight and the prologue, weighs the kernel gradient's rows and
+    sums each weight's partials over 64-column blocks, a row's stored by its own group's walk
+    (`stores.staged`), so no `[slots, hidden]` wide product is stored: the gate's, the up's and the
+    matrices' gradients bitwise those of the pullback run apart (a block naming the prologue's pullback,
+    `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs."""
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    order, table, gate, up, down, weights, cotangent = _combined_down(16796)
+
+    def loss(gate, up, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
+                        scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    with generation.assumed("sm90", interpreted=True):
+        with tuning.seen() as launches:
+            fused = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
+        with generation.chosen(prologue_pullback="xla"):
+            apart = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
+    summed = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+        getattr(form, "summed", False) for form in each.arguments.arguments["hooks"].out_forms or ())]
+    assert summed, launches
+    for ours, theirs in zip(fused[:3], apart[:3], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    # Each route's weight's terms: its slot's row of the input gradient's product against the gated product.
+    experts = np.repeat(np.arange(down.shape[0]), np.asarray(sizes))
+    rows = np.asarray(cotangent.astype(jnp.bfloat16), np.float64)[np.asarray(order) // table.shape[1]]
+    product = np.einsum("rw,rhw->rh", rows, np.asarray(down, np.float64)[experts])
+    hidden = np.asarray(gated_hook("swiglu")(gate, up), np.float64)
+    magnitudes = np.sum(np.abs(product * hidden), axis=-1)[np.asarray(table)]
+    assert_fp32_reduction_bound(fused[3], apart[3], magnitudes, terms=gate.shape[1])
+
+
 def _converted(rows):
     """FP8 rows converted to bf16 in a column-local prologue, each entry its own."""
     return rows.astype(jnp.bfloat16)

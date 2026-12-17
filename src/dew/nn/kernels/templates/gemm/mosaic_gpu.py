@@ -648,7 +648,8 @@ def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bo
     (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), its outputs in forms too."""
     row_tile = tiles.block_m * tiles.cluster
     aligned = not dense and scatter is None and row_tiles.whole_tiles(group_sizes, row_tile)
-    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned), aligned)
+    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned,
+                                     scattered=scatter is not None), aligned)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:

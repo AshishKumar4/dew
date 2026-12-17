@@ -15,10 +15,18 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
 from dew import _cache
-from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
-from dew.nn.kernels.gemm import _gemm_call
-from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
+from dew.nn.kernels import combined, generation, grouped_matmul, selection, tuning, xla_products
+from dew.nn.kernels.gemm import _entrywise, _gemm, _gemm_call, _meaning_of
+from dew.nn.kernels.templates.gemm import launched_whole, routed_rows, sides as hook_sides
+from dew.nn.kernels.templates.gemm.hooks import (
+    NO_HOOKS,
+    ColumnLocal,
+    Hooks,
+    PulledCombined,
+    PulledPrologue,
+    column_local,
+    launch_parts,
+)
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
@@ -147,6 +155,87 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
         if kernels[0] == grouped_matmul.MOSAIC.name:
             return _keeps_tile(cases[0], cases[1])
         return True
+
+
+WEIGHT_BLOCKS = (64, 32, 16, 8)
+"""The column blocks a combined input gradient's epilogue sums its routes' weights' partial sums over
+(`combined_pulled`), widest first: the first dividing the rows' width, a block a row stored
+(`PulledCombined`)."""
+
+
+def prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior, compute, options: dict, *,
+                    emit_operand: bool):
+    """`lhs`'s and an entrywise prologue's side operands' cotangents (`gemm._entrywise`) as the epilogue of
+    the product forming the operand's (`d @ matrix`, plus a paired product's `prior` where given): each
+    entry's sum rounded to `compute` as the operand's cotangent, then the VJP of the prologue rounded to it,
+    traced by JAX on the hook's tiles of `lhs` and the sides, one output each, and the prologue's operand
+    the VJP formed (the kernel gradient's rows, `gemm._pulled`); None where that hook would move the product
+    off the launch its plain product runs on (`_keeps_launch`), whose caller then pulls the cotangent back in
+    XLA."""
+    dtype = jnp.dtype(compute)
+    pulled = PulledPrologue(_meaning_of(prologue), dtype, prior is not None, not options['dense'],
+                            emit_operand)
+    sides = (*(() if prior is None else (prior,)), lhs, *arrays)
+    outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays),
+            *((dtype,) if emit_operand else ()))
+    found = _pulled_launch(prologue, pulled, sides, (('rows', 'columns'),) * len(sides), d, matrix,
+                           group_sizes, outs, options)
+    if found is None:
+        return None
+    d_lhs, *found = found
+    if emit_operand:
+        return d_lhs, tuple(found[:-1]), found[-1]
+    return d_lhs, tuple(found), None
+
+
+def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: tuple, group_sizes, compute,
+                    options: dict, combine: combined.Combined) -> tuple | None:
+    """A combined product's (`combined.Combined`) reverse through its input gradient's epilogue
+    (`PulledCombined`): `d` (each slot's token's cotangent, read through `options`' table) times the one
+    matrix, each slot's row times its weight pulled back through the entrywise prologue (`gemm._entrywise`) to
+    `lhs` and its side operands, its operand weighed (the kernel gradient's rows), and each route's weight's
+    cotangent summed from its slot's block sums: `(d_lhs, d_sides, weighed rows, d_weights)`, as
+    `combined.pulled` and `gemm._prologue_cotangents` give them, its weights' sums in another order; no
+    `[slots, depth]` wide product stored. None where a block names the prologue's pullback apart
+    (`generation.Choice.PROLOGUE_PULLBACK`), the call is no plain product's in `compute` (a pair or matrices
+    beside, rows or a cotangent of another dtype), the rows' width holds no `WEIGHT_BLOCKS`, or the hook
+    would move the product off its plain launch (`_pulled_launch`)."""
+    dtype = jnp.dtype(compute)
+    block = next((each for each in WEIGHT_BLOCKS if lhs.shape[1] % each == 0), None)
+    if (generation.kernel_named(generation.Choice.PROLOGUE_PULLBACK) is not None or block is None
+            or len(matrices) != 1 or {jnp.dtype(lhs.dtype), jnp.dtype(d.dtype)} != {dtype}
+            or not _entrywise(lhs, prologue, arrays, axes_of, {**options, 'gather': None})):
+        return None
+    pulled = PulledCombined(_meaning_of(prologue), dtype, False, not options['dense'], True,
+                            gradients=1 + len(arrays), block=block)
+    outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype,
+            jnp.dtype(jnp.float32))
+    found = _pulled_launch(prologue, pulled, (lhs, *arrays, combine.scales),
+                           (('rows', 'columns'),) * (1 + len(arrays)) + (('rows',),), d, matrices[0],
+                           group_sizes, outs, options)
+    if found is None:
+        return None
+    d_lhs, *found = found
+    *d_sides, weighed, sums = found
+    return d_lhs, tuple(d_sides), weighed, combined.routed_weights(jnp.sum(sums, axis=0), combine)
+
+
+def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group_sizes, outs: tuple,
+                   options: dict) -> list | None:
+    """`d @ matrix` with `pulled` its epilogue over `sides` (each laid on `axes`) and, a grouped call's, its
+    row mask (`routed_rows`), its outputs `outs`: `_gemm`'s, where it runs on the launch its plain product
+    runs on (`_keeps_launch`), else None. `pulled` declared as the prologue is: column-local, each row its own
+    where the prologue's is (a grouped call's, `gemm._entrywise`), so a launch binds it on its tiles whole
+    (`locality.bound`), never handed off."""
+    rows_local = isinstance(prologue, ColumnLocal) and prologue.rows_local
+    hook = ColumnLocal(pulled, rows_local=rows_local) if column_local(prologue) else pulled
+    if not options['dense']:
+        active = routed_rows(group_sizes, sides[0].shape[0]).astype(jnp.int32)
+        sides, axes = (*sides, active), (*axes, ('rows',))
+    if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (pulled.dtype,), options, side_axes=axes):
+        return None
+    return list(_gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, outs, several=True,
+                      summed_as=(pulled.dtype,), **options))
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:

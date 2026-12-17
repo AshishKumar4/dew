@@ -63,12 +63,12 @@ class Output(NamedTuple):
     packing). `transposed`, stored `[columns // divisor, rows]`, its rows contiguous (a block-scaled
     product's scales as its consumer reads them: a 128-row share's 128 bytes of E8M0 or 512 of fp32 a
     stored row, whatever the tile's width): its chunk's buffer `[chunk // divisor, rows]`, stored whole at
-    its share's first row, the tensor's bound clipping the rows past its last (`staged_rows`), so a call
-    whose shares store whole rows (a dense one's) alone takes one. `narrowed`, its value already a
-    `divisor`-th of the tile's columns as its epilogue computes it (a wide gated product's hidden activation,
-    one of each gate and up column pair, `templates.gemm.wide`), stored as computed, a chunk's `chunk //
-    divisor` columns, placed in its own columns (its caller's `place`). `reduces`, its `write` reduces each
-    block of a row's columns (a reduced or summed form's, `quantized.BlockRows`), for which
+    its share's first row, the tensor's bound clipping the rows past its last (`transposed_rows`), or, a
+    share of a grouped tile's rows, those rows alone by its threads (`staged`). `narrowed`, its value
+    already a `divisor`-th of the tile's columns as its epilogue computes it (a wide gated product's hidden
+    activation, one of each gate and up column pair, `templates.gemm.wide`), stored as computed, a chunk's
+    `chunk // divisor` columns, placed in its own columns (its caller's `place`). `reduces`, its `write`
+    reduces each block of a row's columns (a reduced or summed form's, `quantized.BlockRows`), for which
     Mosaic GPU's lowering reserves its kernel's reduction scratch (`Family.reduction_scratch`)."""
 
     shape: tuple[int, int]
@@ -191,7 +191,7 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
                 f"{', '.join(partial)}")
     if first is None:
         # Each output's staged row: a packed one's its divisor's columns of its dtype, a transposed one's
-        # stored whole (`_whole_shares`).
+        # stored by no ladder (`staged`: a share's own rows by its threads).
         rows = [*((chunk, dtype) for dtype in dtypes if not packed),
                 *((chunk // output.divisor, output.dtype) for output in packed if not output.transposed)]
         unaligned = sorted({jnp.dtype(dtype).name for width, dtype in rows
@@ -213,7 +213,7 @@ def into_next_column(columns: int, rows: int, extent: int | None) -> bool:
     output of `extent` rows (None: unknown, taken as whole shares), runs its last share into its next
     column: one column a chunk is one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped
     at the whole tensor's end, not its row's (`launch_context.async_copy`), so a share passing the rows' end
-    writes the next column's first rows. The one rule its stores (`_whole_shares`) and a tile's staging
+    writes the next column's first rows. The one rule its stores (`staged`) and a tile's staging
     (`staging_refusal`) refuse by (row 14312: a 136-row output's one-column chunk at 128-row shares)."""
     return columns == 1 and extent is not None and extent % rows != 0
 
@@ -370,7 +370,8 @@ def staged_chunks(smem, value: jax.Array, ref, place: tuple, *, write: Callable 
     rows (a ragged last tile's second consumer's) stages nothing: no buffer written, no group issued, so
     every chunk staged commits at least one (`buffer_waits`). An output stored packed (`divisor`,
     `Output.divisor`) stages a buffer's columns times it of the tile a chunk, stored at its tile column over
-    it; `transposed` (`Output.transposed`), its buffer `[columns, rows]`, stored whole (`transposed_rows`);
+    it; `transposed` (`Output.transposed`), its buffer `[columns, rows]`, stored whole (`transposed_rows`),
+    or, a share of its tile's rows alone (a grouped tile's), those rows by its threads;
     `narrowed` (`Output.narrowed`), its value and `place` already its stored columns, a buffer's at a time.
     `within` (the value's first column in its tile and the tile's columns, where an epilogue reads its tile
     out a part at a time, `hooks.ReadOut.columns`): its chunks the tile's from that column on, each in its
@@ -389,14 +390,18 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     its stores."""
     buffers, width = smem.shape[0], smem.shape[-2 if transposed else -1]
     row_start, first, stored, column, *ladder = place
+    # A transposed share's rows stored whole by one copy, or, a share of its tile's rows alone (a grouped
+    # tile's, from mid-tile), by its threads (`gathered.transposed_share`).
+    partial = transposed and not (_static(first, 0) and _static(stored, smem.shape[-1]))
     if isinstance(ref, Scattered):
         if registers is not None:
             raise ValueError("a scattered output's rows land through a table no copy through registers takes")
         if divisor > 1 or transposed:
             raise ValueError("a scattered output's rows land a row at a time as computed, none packed")
-    elif transposed:
-        _whole_shares(smem.shape[-1], width, ref.shape[-1], first, stored)
-    elif not narrowed:
+    elif transposed and not partial and into_next_column(width, smem.shape[-1], ref.shape[-1]):
+        raise ValueError(f"a transposed output's one-column chunk of {smem.shape[-1]}-row shares over "
+                         f"{ref.shape[-1]} rows runs its last share into its next column")
+    elif not narrowed and not transposed:
         # Every chunk's rows start a tensor copy at an aligned shared address, packed or not (row 14182: an
         # ordinary 32-column bf16 chunk of a grouped tile started its copy 64 bytes into a row).
         _aligned_ladder(width * jax.dtypes.itemsize_bits(smem.dtype) // 8, first, stored, ladder)
@@ -422,6 +427,12 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
             registers.synced()
         at = column + start if narrowed else (column + start) // divisor
         buffer = smem.at[(offset + chunk) % buffers]
+        if partial:
+            from dew.nn.kernels.templates import gathered  # it builds on `Ring`
+
+            write(buffer, piece)
+            gathered.transposed_share(buffer, ref, row_start, first, stored, at)
+            continue
         if transposed:
             transposed_rows(buffer, piece, ref, row_start, at, write=write, registers=registers)
             continue
@@ -430,23 +441,6 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     if registers is not None:
         # Every thread's copies read before any goes on (a scoped buffer's memory taken by its next owner).
         registers.synced()
-
-
-def _whole_shares(rows: int, columns: int, extent: int, first, stored) -> None:
-    """Refuse a transposed output's share of `rows` rows, `columns` packed columns a chunk, into an output
-    of `extent` rows, stored from `first` for `stored`, where its whole-share copy writes rows not its own:
-    its first row and rows not the static 0 and the share's (a grouped tile's, one ending mid-tensor; a dense
-    call states its last share whole, the tensor's bound clipping); or one column a chunk whose last share
-    passes the rows' end, one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped at the
-    whole tensor's end, not its row's (`into_next_column`)."""
-    if not (_static(first, 0) and _static(stored, rows)):
-        raise ValueError(f"a transposed output stores its share's {rows} rows whole, from its first: a "
-                         f"share of rows {first} to {first} + {stored} (a grouped tile's, or one ending "
-                         "mid-tensor) takes none; a dense call's last share states them all, the tensor's "
-                         "bound clipping")
-    if into_next_column(columns, rows, extent):
-        raise ValueError(f"a transposed output's one-column chunk of {rows}-row shares over {extent} rows "
-                         "runs its last share into its next column")
 
 
 def _static(value, expected: int) -> bool:
