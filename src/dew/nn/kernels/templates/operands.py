@@ -37,8 +37,11 @@ def formed(call: Issuing, value: jax.Array, count: int) -> tuple[jax.Array, ...]
 
 def staged(call: Issuing, value: jax.Array, buffers: Sequence[mosaic.Ref], *,
            before: Callable[[mosaic.Ref], None] | None = None) -> "Parts":
-    """Stage one value, waiting on prior uses before each write."""
-    return _stage(call, formed(call, value, len(buffers)), buffers, value.dtype, before)
+    """Stage one value, waiting on prior uses before each write, its parts published once
+    (`Family.staged_together`)."""
+    parts = formed(call, value, len(buffers))
+    with call.family.staged_together():
+        return _stage(call, parts, buffers, value.dtype, before)
 
 
 def _stage(call: Issuing, parts, buffers, dtype, before=None) -> "Parts":

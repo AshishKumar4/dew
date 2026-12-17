@@ -697,6 +697,8 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
 
     operands_in_registers = False
 
+    staged_ordered = True
+
     products_overlap = True
 
     topology: Topology = SINGLE

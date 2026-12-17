@@ -724,7 +724,8 @@ def _stored_tiles(parts: int, *, apart: bool, interpret=False):
     from dew.nn.kernels.templates import mosaic_sm100, swizzling
 
     rows, columns = STORED_TILE
-    staging = plgpu.SMEM(STORED_TILE, jnp.bfloat16, transforms=swizzling.swizzle_transforms(jnp.bfloat16, 128))
+    swizzled = swizzling.swizzle_transforms(jnp.bfloat16, 128)
+    staging = plgpu.SMEM(STORED_TILE, jnp.bfloat16, transforms=swizzled)
 
     def body(o_ref, *tiles):
         values = [plgpu.layout_cast(jnp.full(STORED_TILE, part + 1.0, jnp.bfloat16), plgpu.Layout.WGMMA)
@@ -758,6 +759,49 @@ def test_a_stores_writes_meet_no_barrier_of_their_own_and_parts_apart_share_one_
 
     none, one = barriers(0), barriers(1)
     assert (one - none, barriers(2) - one, barriers(2, apart=True) - one) == (3, 2, 0)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
+def test_a_staged_blocks_stores_meet_one_barrier_entering_it_and_its_publishs_leaving(generation_name):
+    """Tiles staged for a product that reads them asynchronously (`Family.staged_together`, warpgroup MMA's
+    on an H100, tcgen05's on a B200), compiled for each: a block meets two warpgroup barriers (`BAR.SYNC`)
+    whatever it stages, one as it enters, past every earlier read of its tiles, and its publish's, past its
+    stores' proxy fences; its stores take none of their own (`Issuer.staged_ordered`), which with its
+    publish's met a GDN reverse walk's two-part operand three times (row 16802). One tile staged alone
+    (`Family.staged`) is a block of its own."""
+    from dew.nn.kernels.templates import assembled, mosaic_sm90, mosaic_sm100, sass, swizzling
+
+    family = mosaic_sm90.WGMMA if generation_name == "sm90" else mosaic_sm100.RINGS
+    swizzled = swizzling.swizzle_transforms(jnp.bfloat16, 128)
+    staging = plgpu.SMEM(STORED_TILE, jnp.bfloat16, transforms=swizzled)
+
+    def barriers(tiles: int) -> int:
+        def body(o_ref, *buffers):
+            values = [plgpu.layout_cast(jnp.full(STORED_TILE, tile + 1.0, jnp.bfloat16),
+                                        plgpu.Layout.WGMMA) for tile in range(tiles)]
+            if tiles == 1:
+                family.staged(values[0], buffers[0])
+            elif tiles:
+                with family.staged_together():
+                    for value, buffer in zip(values, buffers, strict=False):
+                        family.staged(value, buffer)
+            # The staged tiles copied out, so no store is dead; every launch's last wait alike.
+            for tile, buffer in enumerate(buffers[:tiles]):
+                plgpu.copy_smem_to_gmem(buffer, o_ref.at[tile])
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+        out = jax.ShapeDtypeStruct((2, *STORED_TILE), jnp.bfloat16)
+        launch = plgpu.kernel(body, out_type=out, scratch_types=[staging, staging])
+        executable = lowered_for(launch, (), generation_name).compile()
+        elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
+            executable)) if entry.kind == "mosaic_gpu")
+        listing = sass.sass_listing(elf)
+        assert listing is not None
+        return listing.count("BAR.SYNC")
+
+    none = barriers(0)
+    assert (barriers(1) - none, barriers(2) - none) == (2, 2)
 
 
 @INTERPRETS

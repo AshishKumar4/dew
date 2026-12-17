@@ -302,6 +302,12 @@ class Issuer[Accumulator](abc.ABC):
         del tile
         return self
 
+    staged_ordered: ClassVar[bool] = False
+    """Whether a tile staged for its products (`Family.staged_together`) is stored with no barrier of its own:
+    its products read shared memory asynchronously, so its family's publish fences the stores and ends on
+    the warpgroup's barrier (`plgpu.commit_smem`), which orders them before any thread's read too
+    (warpgroup MMA's, tcgen05's); not mma.sync's, whose consumers read the tile through their own loads."""
+
     scalars_whole: bool = False
     """Whether `scalar_registers` is a measured whole of a consumer thread's scalars, its addresses, indices
     and a select's predicates among them, which a launch's own scalar terms do not add to (mma.sync's)."""

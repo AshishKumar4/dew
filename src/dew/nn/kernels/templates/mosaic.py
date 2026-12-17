@@ -47,7 +47,7 @@ from dew.nn.kernels.templates.bodies import role_waited
 from dew.nn.kernels.templates.issuer import STAGING, Issuer, Product
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, drain, loaded_once, produced, released_once
-from dew.nn.kernels.templates.stores import Output, column_spans
+from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.nn.kernels.templates.walks import Walk
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -1203,8 +1203,13 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return self.depths(dtype)[-1]
 
     def _store_staged(self, value: jax.Array, buffer) -> None:
-        # Mosaic GPU brackets an optimized store with the warpgroup's barriers itself.
-        buffer[...] = value.astype(buffer.dtype)
+        # Within its staging block (`staged_together`): ordered by the block's entry barrier and its publish
+        # where its issuer's products read the tile asynchronously (`Issuer.staged_ordered`), else bracketed
+        # by the warpgroup's barriers Mosaic GPU puts around an optimized store itself.
+        if self.staged_ordered:
+            written(buffer, value, ordered=True)
+        else:
+            buffer[...] = value.astype(buffer.dtype)
 
     def formed(self, value: jax.Array, count: int, interpret: bool) -> tuple[jax.Array, ...]:
         """fp32 `value`'s `count` bf16 parts (`product.formed`), natively each saturating one in the family's
@@ -1217,13 +1222,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
     def staged(self, value: jax.Array, buffer) -> Ref:
         """`value` in the shared-memory tile `buffer`, in its dtype, for a product to read: a register
-        operand's way to an MMA. Mosaic GPU brackets a store with the warpgroup's barriers (its automatic
-        barriers), so every warp's reads of `buffer` are done before it and its writes seen after; the
-        family publishes them to its asynchronous readers (`published`), at once or, within
+        operand's way to an MMA, every warp's reads of `buffer` done before its store and its writes seen
+        after; the family publishes them to its asynchronous readers (`published`), at once or, within
         `staged_together`, with the block's others as it ends."""
-        self._store_staged(value, buffer)
-        if not STAGING.get():
-            self.published()
+        with self.staged_together():
+            self._store_staged(value, buffer)
         return buffer
 
     @contextlib.contextmanager
@@ -1231,8 +1234,17 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """Within the block, each tile `staged` is stored unpublished, and all of them published once as it
         ends (`published`): one fence for a step's every staged buffer where each took its own (a B200's
         Kimi Linear intra walk staged 18 a step, their fences 5.7k of a warp's 85.1k cycles). No product
-        issues within it (`issuing`). Each store keeps its own barriers, the fork dropping one that repeats
-        the one before it (`core._drop_repeated_barriers`): stores in a row meet once between each two."""
+        issues within it (`issuing`), and a block within another publishes with it. Where its issuer's
+        products read the tiles asynchronously (`Issuer.staged_ordered`), its stores take no barrier of their
+        own: one as it enters, past every earlier read of its tiles, and its publish's fence and barrier as it
+        ends order them, two a block (each store's own two and its publish's met a GDN reverse walk's
+        two-part operand three times, row 16802). Else each store keeps its own barriers, the fork dropping
+        one that repeats the one before it (`core._drop_repeated_barriers`)."""
+        if STAGING.get():
+            yield
+            return
+        if self.staged_ordered:
+            synced(launches.interpreting())
         with _records.scoped(STAGING, value=True):
             yield
         self.published()
