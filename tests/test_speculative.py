@@ -333,3 +333,57 @@ def pair_law(model):
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
         second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
+
+
+def test_a_row_holding_its_pending_token_draws_no_opening_token():
+    """A row whose last block left its token pending (`DecoderState.pending`) feeds it as its block's first
+    candidate and draws none at the block's opening: under a chain no draw of which repeats a token
+    (`NoRepeatNGram(1)` after `TopK(1)`), the opening draw from the logits before the pending token, over a
+    history already holding it, was left nothing to draw and refused, though its draw was discarded (row
+    17289's review). The speculative walk draws the tokens the plain one does."""
+    from dew.sampling.decoding import NoRepeatNGram, TopK
+
+    model = predictor("attention")
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+
+    def drawn(strategy):
+        sampling = Sampling(logits=(TopK(1), NoRepeatNGram(1)), strategy=strategy)
+        drew = generate(model, params, prompts, 6, key=jax.random.key(1), sampling=sampling)
+        return np.asarray(drew.tokens)
+
+    np.testing.assert_array_equal(drawn(Speculative(block=2)), drawn(None))
+
+
+def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
+    """Under a staged call (a speculative block's one verify, `kv_cache.staged`), a cache leaf written after
+    the call's last token alone is refused, since a commit keeping fewer of its tokens would keep the
+    rejected ones' write in it: a leaf kept after each token (a leading axis of them, in `STAGED`) and one
+    written at its tokens' places behind the row's cursor (`positioned`) are taken (row 17289's review: a
+    mixer's rolling state written so was committed as the call left it)."""
+    from flax import linen as nn
+
+    from dew.nn.kv_cache import STAGED, Opened, cache_variables, kept, staged
+
+    class Rolling(nn.Module):
+        written: str
+
+        @nn.compact
+        def __call__(self, x):
+            held = cache_variables(self, {"state": Opened((x.shape[0],), jnp.float32)})["state"]
+            steps = held.value + jnp.cumsum(x, axis=1).T
+            kept(held, steps if self.written == "every token" else steps[-1], "state",
+                 positioned=self.written == "positioned")
+            return x
+
+    x = jnp.ones((2, 3), jnp.float32)
+    for written in ("every token", "positioned", "after the call"):
+        module = Rolling(written)
+        cache = module.apply({}, x, mutable=["cache"])[1]
+        with staged():
+            if written == "after the call":
+                with pytest.raises(ValueError, match="'state'"):
+                    module.apply(cache, x, mutable=["cache", STAGED])
+                continue
+            _, held = module.apply(cache, x, mutable=["cache", STAGED])
+        assert (STAGED in held) == (written == "every token"), (written, held)
