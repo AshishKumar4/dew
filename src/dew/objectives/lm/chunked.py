@@ -1673,6 +1673,25 @@ def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher
     `[B, S, vocab]` logits, nor a `[B, S, K, features]` gather across blocks. Returns the loss and, over the
     tokens it moves, the share whose ascent agrees with the descent (`oprd/agree_frac`) and the mean
     projection (`oprd/proj_mean`)."""
+    def descent(z, ids, labels, teacher, ascent):
+        return _projected_descent(z, labels, ids, teacher, ascent)
+
+    pieces = ((targets, -1), (teacher_log_probs, 0), (ascent_weights, 0))
+    sums = support_sums(hidden, head, support_ids, pieces, descent, count=4, temperature=temperature)
+    return _projected_result(*sums)
+
+
+def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, count: int,
+                 temperature: float = 1.0) -> tuple[jax.Array, ...]:
+    """`count` sums over each token's support logits: `per_block(z, ids, *pieces)` of a block of tokens'
+    tempered logits `z` `[B, b, K]` of the head's rows for their `support_ids` `[B, S, K]` (-1 on padding),
+    each of `pieces` `(value [B, S, ...], fill)` the block's rows of it, summed over the blocks at the logits'
+    width, at least float32. Only the support's head rows are scored, through the head's own product
+    (`head_product`), a block of tokens at a time within `SUPPORT_BLOCK` entries and rematerialized in the
+    backward pass: no `[B, S, vocab]` logits, nor a `[B, S, K, features]` gather across blocks. The one
+    scan
+    on-policy reverse distillation (`oprd_surrogate_loss`) and score centering (`centered_score_loss`) sum
+    their terms by."""
     hidden = head.states(hidden)
     held = jnp.asarray(head.scored_matrix())
     table = held if head.vocab_major else held.T
@@ -1681,26 +1700,80 @@ def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher
     blocks = -(-width // block)
     pad = blocks * block - width
 
-    def pieces(value, fill):
+    def pieced(value, fill):
         padded = jnp.pad(value, [(0, 0), (0, pad)] + [(0, 0)] * (value.ndim - 2), constant_values=fill)
         return padded.reshape(rows, blocks, block, *value.shape[2:]).swapaxes(0, 1)
 
     @jax.checkpoint
     def chunk(carried, piece):
-        states, labels, ids, teacher, ascent = piece
+        states, ids, *given = piece
         chosen = jnp.maximum(ids, 0)
         logits = head_product('btd,btkd->btk', states, table[chosen], head.precision, compute=head.compute)
         scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
         z = capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
-        sums = _projected_descent(z, labels, ids, teacher, ascent)
+        sums = per_block(z, ids, *given)
         return tuple(each + value.astype(each.dtype) for each, value in zip(carried, sums, strict=True)), None
 
     # The sums carried at the logits' width, at least float32 (a float64 twin's in float64).
     zero = jnp.zeros((), at_least_fp32(jnp.result_type(hidden, table)))
-    read = (pieces(hidden, 0), pieces(targets, -1), pieces(support_ids, -1), pieces(teacher_log_probs, 0),
-            pieces(ascent_weights, 0))
-    sums, _ = jax.lax.scan(chunk, (zero,) * 4, read)
-    return _projected_result(*sums)
+    read = (pieced(hidden, 0), pieced(support_ids, -1), *(pieced(value, fill) for value, fill in pieces))
+    return jax.lax.scan(chunk, (zero,) * count, read)[0]
+
+
+def centered_score_loss(hidden, head: OutputTable, targets, head_ids, head_log_probs, log_probs,
+                        ascent_weights, *, temperature: float = 1.0
+                        ) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Score centering's correction to a policy gradient (Marek and Ryabinin, "Score Centering Stabilizes
+    Off-policy Reinforcement Learning", eq. 8), summed over the tokens: `sum_t c_t sum_{v in H_t} sg(q_v - rho
+    p_v) log p_v`, `H_t` the sampler's head at token `t` (`head_ids` `[B, S, K]`, -1 past it), `q` its
+    probabilities (`head_log_probs`), `p` the policy's, `rho` the sampler's tail mass over the policy's
+    held still, and `c_t` the token's `ascent_weights`, the policy loss's `-d total / d log p_y`: the
+    score's expectation under the sampler subtracted from the policy's ascent `c_t grad log p_y`, so a
+    sampler that drifts from the policy moves it by no constant. Each head entry's log-probability is read
+    as `z_v - z_y + log p_y` from the token's own (`log_probs` `[B, S]`, the policy's likelihood of its
+    `targets`, a negative id ignored), so it is normalized as the policy's likelihood is, derivative and all;
+    the logits `z` of the head and the target scored blockwise as `support_sums` scores them. Returns the
+    correction and the mean of the sampler's tail mass over the tokens it moves (`centering/tail`)."""
+    ids = jnp.concatenate([head_ids, jnp.where(targets >= 0, targets, -1)[..., None]], axis=-1)
+    pieces = ((head_log_probs, -jnp.inf), (log_probs, 0), (ascent_weights, 0))
+    sums = support_sums(hidden, head, ids, pieces, _centered, count=3, temperature=temperature)
+    return _centered_result(*sums)
+
+
+def logits_centered_score_loss(logits, targets, head_ids, head_log_probs, log_probs, ascent_weights, *,
+                               temperature: float = 1.0) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """`centered_score_loss` over a head no matrix gives: `[B, S, vocab]` logits, whose head and target
+    entries are read and tempered in at least float32."""
+    ids = jnp.concatenate([head_ids, jnp.where(targets >= 0, targets, -1)[..., None]], axis=-1)
+    z = jnp.take_along_axis(logits, jnp.maximum(ids, 0), axis=-1)
+    return _centered_result(*_centered(z.astype(at_least_fp32(z.dtype)) / temperature, ids, head_log_probs,
+                                       log_probs, ascent_weights))
+
+
+def _centered(z, ids, sampler, log_probs, ascent):
+    """Score centering's sums over `[..., K + 1]` logits `z` of the head's `K` ids and the target last
+    (`centered_score_loss`): its correction, the sampler's tail mass summed over the tokens it moves, and
+    their count."""
+    wide = at_least_fp32(z.dtype)
+    head, target = ids[..., :-1], ids[..., -1]
+    moving = (target >= 0) & (ascent != 0)
+    valid = (head >= 0) & moving[..., None]
+    log_p = jnp.where(valid, z[..., :-1].astype(wide) - z[..., -1:].astype(wide)
+                      + jnp.where(moving, log_probs, 0.0).astype(wide)[..., None], 0.0)
+    p = jax.lax.stop_gradient(jnp.where(valid, jnp.exp(log_p), 0.0))
+    q = jnp.where(valid, jnp.exp(sampler), 0.0)
+    q_tail = jnp.maximum(1.0 - jnp.sum(q, axis=-1), 0.0)
+    p_tail = jnp.maximum(1.0 - jnp.sum(p, axis=-1), 0.0)
+    rho = jnp.where(p_tail > 0, q_tail / jnp.where(p_tail > 0, p_tail, 1.0), 0.0)
+    coefficient = jax.lax.stop_gradient(jnp.where(valid, q - rho[..., None] * p, 0.0))
+    correction = jnp.sum(jnp.where(moving, ascent.astype(wide), 0.0)[..., None] * coefficient * log_p)
+    return correction, jnp.sum(jnp.where(moving, q_tail, 0.0)), jnp.sum(moving)
+
+
+def _centered_result(correction, tail, moving) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Score centering's correction and the sampler's mean tail mass over the tokens it moves."""
+    moved = jnp.maximum(moving, 1).astype(correction.dtype)
+    return correction, {"centering/tail": tail.astype(correction.dtype) / moved}
 
 
 def logits_oprd_surrogate_loss(logits, targets, support_ids, teacher_log_probs, ascent_weights, *,

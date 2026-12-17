@@ -28,6 +28,8 @@ from dew.objectives.rl.sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
     DISTILLED_SUPPORT_KEY,
+    HEAD_IDS_KEY,
+    HEAD_LOG_PROBS_KEY,
     IDS_KEY,
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
@@ -353,6 +355,118 @@ def test_on_policy_reverse_distillations_surrogate_is_its_dense_formula_over_eac
         hidden, OutputTable(matrix, vocab_major=False), targets, ids, teacher, ascent)[0])(hidden)
     still = np.asarray(projection) <= 0
     assert still.any() and (~still).any() and not np.any(np.asarray(gradient)[still]), projection
+
+
+CENTERED_SEEDS = 16
+"""Check 1's declared seeds for a GRPO step centering its scores against its policy term plus the correction's
+dense formula."""
+
+
+def _centered_dense(logits, heads, sampler, targets, ascent):
+    """Score centering's correction (Marek and Ryabinin, eq. 8) over the full vocabulary's `logits`: each
+    trained token's ascent times `sum_{v in H} sg(q_v - rho p_v) log p_v`, `rho` the sampler's tail mass over
+    the policy's."""
+    log_p = jnp.take_along_axis(jax.nn.log_softmax(logits), jnp.maximum(heads, 0), axis=-1)
+    valid = (heads >= 0) & (targets >= 0)[..., None] & (ascent != 0)[..., None]
+    p = jax.lax.stop_gradient(jnp.where(valid, jnp.exp(log_p), 0.0))
+    q = jnp.where(valid, jnp.exp(sampler), 0.0)
+    q_tail, p_tail = 1.0 - jnp.sum(q, axis=-1), 1.0 - jnp.sum(p, axis=-1)
+    rho = jnp.where(p_tail > 0, q_tail / jnp.where(p_tail > 0, p_tail, 1.0), 0.0)
+    coefficient = jax.lax.stop_gradient(jnp.where(valid, q - rho[..., None] * p, 0.0))
+    return jnp.sum(ascent[..., None] * coefficient * jnp.where(valid, log_p, 0.0))
+
+
+def _centered_batch(seed):
+    """Three rows of twelve ids over a vocabulary of 16, each trained after its fourth (a row's last three
+    not), and each id's sampler head of four: the likeliest of a drawn distribution with their
+    log-probabilities, a quarter of the heads cut to three (-1, -inf past them)."""
+    rng = np.random.default_rng([0x5C0E, seed])
+    rows, width, vocab, kept = 3, 12, 16, 4
+    ids = rng.integers(1, vocab, (rows, width))
+    drawn = rng.standard_normal((rows, width, vocab)) * 2.0
+    log_q = drawn - np.log(np.sum(np.exp(drawn), axis=-1, keepdims=True))
+    heads = np.argsort(-log_q, axis=-1)[..., :kept]
+    sampler = np.take_along_axis(log_q, heads, axis=-1)
+    cut = rng.random((rows, width)) < 0.25
+    heads[..., -1] = np.where(cut, -1, heads[..., -1])
+    sampler[..., -1] = np.where(cut, -np.inf, sampler[..., -1])
+    mask = np.zeros((rows, width), np.float32)
+    mask[:, 4:] = 1
+    mask[-1, -3:] = 0
+    return {IDS_KEY: ids.astype(np.int32), SEGMENT_IDS_KEY: np.ones((rows, width), np.int32),
+            POSITIONS_KEY: np.broadcast_to(np.arange(width, dtype=np.int32), (rows, width)).copy(),
+            RESPONSE_MASK_KEY: mask,
+            ADVANTAGES_KEY: np.repeat(rng.standard_normal((rows, 1)), width, axis=1).astype(np.float32),
+            HEAD_IDS_KEY: heads.astype(np.int32), HEAD_LOG_PROBS_KEY: sampler.astype(np.float32)}
+
+
+def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_terms_own_ascent():
+    """A GRPO step with `score_centering` (its old and behavior likelihoods the policy's, so each trained
+    token's ascent in its log-probability is its advantage) is its policy term plus score centering's
+    correction (`chunked.centered_score_loss`, the head's rows scored a block of tokens at a time) as its
+    dense formula over the policy's full logits, tempered as the sampler's, reduced over the policy term's
+    tokens, in its loss and its parameters' gradient (check 1); a batch holding no heads is refused."""
+    from dew.objectives.base import Step
+
+    vocab, width, temperature = 16, 12, 0.7
+    model = TinyHead(vocab_size=vocab)
+    plain = GRPOObjective(model, width - 1, sampling_temperature=temperature)
+    centering = GRPOObjective(model, width - 1, sampling_temperature=temperature, score_centering=True)
+    initialize = jax.jit(plain.init)
+
+    def drawn(seed):
+        params = initialize(jax.random.key(seed))
+        batch = _centered_batch(seed)
+        policy = np.asarray(plain.packed_log_probs(params, batch))
+        return params, {**batch, OLD_LOG_PROBS_KEY: policy, BEHAVIOR_LOG_PROBS_KEY: policy}
+
+    def loss(objective, params, batch):
+        step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=None)
+        return objective.loss(params, batch, step)[0].mean()[0]
+
+    def correction(params, batch):
+        ids = jnp.asarray(batch[IDS_KEY])
+        states = model.apply(params, ids, method=TinyHead.hidden_states)[:, :-1]
+        logits = states @ params["params"]["lm_head"]["kernel"] / temperature
+        mask = jnp.asarray(batch[RESPONSE_MASK_KEY], logits.dtype)
+        targets = jnp.where(mask[:, 1:] != 0, ids[:, 1:], -1)
+        ascent = (jnp.asarray(batch[ADVANTAGES_KEY], logits.dtype) * mask)[:, 1:]
+        total = _centered_dense(logits, jnp.asarray(batch[HEAD_IDS_KEY])[:, 1:],
+                                jnp.asarray(batch[HEAD_LOG_PROBS_KEY], logits.dtype)[:, 1:], targets, ascent)
+        return total / jnp.sum(mask)
+
+    def centered(params, batch):
+        return jax.value_and_grad(lambda params: loss(centering, params, batch))(params)
+
+    def formula(params, batch):
+        return jax.value_and_grad(
+            lambda params: loss(plain, params, batch) + correction(params, batch))(params)
+
+    assert_as_exact(centered, formula, drawn, "a GRPO step centering its scores", seeds=CENTERED_SEEDS)
+    params, batch = drawn(0)
+    with pytest.raises(ValueError):
+        loss(centering, params, {key: value for key, value in batch.items() if key != HEAD_IDS_KEY})
+
+
+def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
+    """A session's calls recording their sampler's heads (`Draw.head_ids`, `head_log_probs`) pack them at
+    their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a
+    head of another size than its id's tokens, or an id of no mass holding a probability, is refused."""
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+
+    heads = ((3, 5, -1), (7, 2, 1))
+    logs = ((-0.25, -1.5, -np.inf), (-0.5, -1.0, -3.0))
+    call = Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, head_ids=heads, head_log_probs=logs)
+    packed = pack([Session("t", "g", 0, 0, (call,), Status.COMPLETED, 1.0)], 8, rows=1)
+    sampled = np.asarray(packed[RESPONSE_MASK_KEY][0]) != 0
+    np.testing.assert_array_equal(packed[HEAD_IDS_KEY][0][sampled], np.asarray(heads))
+    np.testing.assert_array_equal(packed[HEAD_LOG_PROBS_KEY][0][sampled], np.asarray(logs, np.float32))
+    assert (packed[HEAD_IDS_KEY][0][~sampled] == -1).all()
+    assert np.isneginf(packed[HEAD_LOG_PROBS_KEY][0][~sampled]).all()
+    for wrong in ({"head_ids": heads[:1], "head_log_probs": logs[:1]},
+                  {"head_ids": heads, "head_log_probs": ((-0.25, -1.5, -2.0), logs[1])}):
+        with pytest.raises(ValueError):
+            Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, **wrong)
 
 
 OPRD_GRPO_SEEDS = 16

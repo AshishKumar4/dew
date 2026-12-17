@@ -333,3 +333,33 @@ def pair_law(model):
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
         second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
+
+
+def test_a_draws_head_is_its_distributions_likeliest_tokens_whichever_strategy_draws():
+    """A policy asking for a head (`Sampling.head`) records at each drawn slot the likeliest tokens of the
+    distribution that drew it and their log-probabilities (`strategies.Head`), -1 and -inf past those it
+    gives mass and at every slot past a row's draws: at zero temperature its one drawn token at zero, a
+    speculative walk's as the plain walk's; under a top-k of three, the three it keeps, the drawn token among
+    them (row 17291: score centering reads a sampler's head)."""
+    model = predictor("attention")
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+
+    def drawn(**options):
+        sampling = Sampling(head=4, **options)
+        drew = generate(model, params, prompts, 6, key=jax.random.key(1), sampling=sampling)
+        tokens, lengths = np.asarray(drew.tokens)[:, prompts.shape[1]:], np.asarray(drew.lengths)
+        valid = np.arange(tokens.shape[1]) < lengths[:, None]
+        return tokens, valid, np.asarray(drew.head_ids), np.asarray(drew.head_log_probs)
+
+    tokens, valid, ids, log_probs = drawn(temperature=0.0)
+    np.testing.assert_array_equal(ids[..., 0], np.where(valid, tokens, -1))
+    np.testing.assert_array_equal(log_probs[..., 0], np.where(valid, 0.0, -np.inf))
+    assert (ids[..., 1:] == -1).all() and np.isneginf(log_probs[..., 1:]).all()
+    for plain, speculated in zip((ids, log_probs), drawn(temperature=0.0, strategy=Speculative(block=2))[2:],
+                                 strict=True):
+        np.testing.assert_array_equal(speculated, plain)
+    tokens, valid, ids, log_probs = drawn(temperature=1.0, top_k=3)
+    assert ((ids[..., :3] >= 0) == valid[..., None]).all() and (ids[..., 3] == -1).all(), ids
+    assert (np.any(ids == tokens[..., None], axis=-1) == valid).all()
+    assert (np.diff(log_probs[..., :3], axis=-1)[valid] <= 0).all(), log_probs
