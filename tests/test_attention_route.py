@@ -1162,10 +1162,11 @@ def test_a_decoders_qk_maxima_under_a_key_split_pairwise_mask_on_an_explicit_seq
     probe forms its visibility and logits of operands whole beside its queries (`whole_beside`), so its
     maxima are the same devices' Auto mesh's within fp32 roundings, where its logits on the queries' shards
     met the mask on the keys' and the probe refused to trace."""
+    from flax import linen as nn
     from jax.sharding import NamedSharding
     from test_causal_transformer import VOCAB, tiny
 
-    from dew.mesh import MESH_AXES
+    from dew.mesh import DEFAULT_RULES, MESH_AXES
     from dew.training import MeshSpec
 
     model = tiny(qk_norm=False)
@@ -1176,10 +1177,10 @@ def test_a_decoders_qk_maxima_under_a_key_split_pairwise_mask_on_an_explicit_seq
 
     def maxima(spec: MeshSpec) -> list[np.ndarray]:
         mesh = spec.build(jax.devices()[:2])
-        with jax.set_mesh(mesh):
-            # Rows on the data axis, as a batch's placement puts them (`batch_shardings`).
-            tokens = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data", "sequence")))
-            mask = jax.device_put(pairwise, NamedSharding(mesh, PartitionSpec("data", None, "sequence")))
+        # Under the logical rules a run's step traces under (`Trainer`), as the training witness's.
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            tokens = jax.device_put(ids, NamedSharding(mesh, PartitionSpec(None, "sequence")))
+            mask = jax.device_put(pairwise, NamedSharding(mesh, PartitionSpec(None, None, "sequence")))
             _, held = jax.jit(lambda p, t, m: model.apply(p, t, attention_pairwise_mask=m, mutable=["qk"]))(
                 params, tokens, mask)
         return [np.asarray(leaf) for leaf in jax.tree.leaves(held["qk"])]
