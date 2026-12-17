@@ -378,7 +378,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kernels.templates import report, refusals
+from dew.nn.kernels.templates import refusals, report
 from dew.nn.mixers.lightning import LIGHTNING
 
 shapes = [jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)] * 3

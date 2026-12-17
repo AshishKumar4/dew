@@ -512,7 +512,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, compiling, report, refusals
+from dew.nn.kernels.templates import attention as template, attention_mosaic, compiling, refusals, report
 
 stated = []
 compile_ = jax.stages.Lowered.compile

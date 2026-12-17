@@ -52,7 +52,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import gpu_target
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.options import owned_program
-from dew.nn.kernels.templates import report, refusals
+from dew.nn.kernels.templates import refusals, report
 from dew.nn.rope import rotation_prologue
 from dew.training.ahead import lowering_for
 

@@ -22,7 +22,7 @@ count_compilation_cache()
 from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
-from dew.nn.kernels.templates import report, compiling, refusals
+from dew.nn.kernels.templates import compiling, refusals, report
 # Compiled at once through the real compile pool, so misses overlap across its threads.
 lowered = [jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')) for k in range(1, 17)]
 with Costs() as cost:

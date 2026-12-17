@@ -22,7 +22,7 @@ BUILDS = ("Build cuda_12.9.r12.9/compiler.00000001_0", "Build cuda_12.9.r12.9/co
 EDITED_FORWARD = """
 import json, jax, jax.numpy as jnp
 from kernel_compile import lowered_for
-from dew.nn.kernels.templates import attention as template, attention_mosaic, hooks, report, refusals
+from dew.nn.kernels.templates import attention as template, attention_mosaic, hooks, refusals, report
 from dew.nn.kernels.generation import compile_only_gpus
 
 lowered, compiled = [], []
@@ -59,7 +59,7 @@ JUDGED_AND_TREE = """
 import contextlib, dataclasses, json, tempfile, jax, jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from dew.nn.kernels import generation, tuning, verdict_store
-from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report, refusals
+from dew.nn.kernels.templates import attention as a, attention_mosaic as am, refusals, report
 
 class Judged:
     def __init__(self, *, refusing):
@@ -177,7 +177,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.options import owned_program
-from dew.nn.kernels.templates import report, refusals
+from dew.nn.kernels.templates import refusals, report
 
 tokens, heads, kv_heads, width = 1600, 4, 2, 128
 device = compile_only_gpus("sm90")[0]
@@ -206,7 +206,7 @@ import dataclasses, json
 from test_attention_mosaic_compile import _gated_backward
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.templates import report, refusals
+from dew.nn.kernels.templates import refusals, report
 
 op, arguments, derived = _gated_backward("sm90", 64, accurate=True)
 config = dataclasses.replace(derived, block_q=128)

@@ -122,7 +122,7 @@ def spilled(tmp_path, script: str, *arguments: str):
 
 AHEAD = """
 import json, sys
-from test_kernel_spills import BATCH, experts, report, compile_only_gpus, generation, refusals
+from test_kernel_spills import BATCH, compile_only_gpus, experts, generation, refusals, report
 from dew.training import MeshSpec
 from dew.training.ahead import AheadOfTime, compile_ahead, handed
 
@@ -246,7 +246,7 @@ import json, sys
 import jax
 from test_kernel_spills import BATCH, experts
 from dew._records import listed, record
-from dew.nn.kernels.templates import report, refusals
+from dew.nn.kernels.templates import refusals, report
 from dew.training import MeshSpec
 from dew.training.ahead import AheadOfTime
 

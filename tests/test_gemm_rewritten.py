@@ -90,7 +90,7 @@ sys.path[:0] = ["tests"]
 import jax, jax.numpy as jnp
 from kernel_compile import lowered_for
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates import assembled, compiling, mosaic_sm90, report, sass, refusals
+from dew.nn.kernels.templates import assembled, compiling, mosaic_sm90, refusals, report, sass
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 mosaic_sm90.Wgmma.rewrite_producer = 120
