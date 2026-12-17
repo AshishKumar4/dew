@@ -218,9 +218,10 @@ def test_a_looped_decoders_cached_call_at_a_traced_count_exits_as_at_the_count_i
         for fed in (prompts, prompts[:, -1:]):
             logits, held = model.apply({**params, "cache": cache}, fed, decode=True, mutable=["cache", EXITS],
                                        loop_passes=count)
-            cache, exits = held["cache"], held[EXITS]
+            # A call at one pass exits none, and sows none.
+            cache, exits = held["cache"], held.get(EXITS, {})
             heads = [np.argmax(model.apply(params, state, method="logits_from_hidden"), axis=-1)
-                     for state in exits["states"]]
+                     for state in exits.get("states", ())]
             calls.append((np.argmax(logits, axis=-1), heads, [bool(ran) for ran in exits.get("ran", ())]))
         written = jax.tree.map(lambda leaf, before: bool(np.any(np.asarray(leaf) != np.asarray(before))),
                                cache, empty)
@@ -243,7 +244,7 @@ def test_a_looped_decoder_on_a_mesh_draws_each_prompt_at_its_count_over_its_padd
     `loop_passes`) on a mesh of two devices, which pads the request's rows to four (`RowPlan`), draws each
     prompt as it does off the mesh: the counts checked against the prompts, then padded and placed as they
     are (row 17291's review: the counts were laid out against the padded rows, which three do not fill)."""
-    from jax.sharding import NamedSharding, PartitionSpec
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.sampling import Sampling, generate
 
@@ -251,7 +252,7 @@ def test_a_looped_decoder_on_a_mesh_draws_each_prompt_at_its_count_over_its_padd
                               loop=Loop(3, layers=(0, 2), step_norm=False))
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompts)
-    mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
 
     def drawn(params) -> np.ndarray:
         return np.asarray(generate(model, params, prompts, 4, key=jax.random.key(0),
