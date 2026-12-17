@@ -524,7 +524,7 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
     out_type = outputs.output(operands[0].dtype, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
 
     direct = warpgroups(target, mosaic) and columns is not None
-    tile = columns if direct else most
+    tile = columns if direct and columns is not None else most
 
     def entry(source, table_ref, *refs):
         *inputs, out = refs
@@ -576,7 +576,7 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, 
     out_type = outputs.output(dtype, outputs.axis(operands[1], 0), outputs.axis(operands[1], 1))
 
     direct = warpgroups(target, mosaic) and columns is not None
-    tile = columns if direct else most
+    tile = columns if direct and columns is not None else most
     tiles = pl.cdiv(width, tile)
 
     def entry(source, table_ref, against_ref, out):
