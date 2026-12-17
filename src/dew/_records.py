@@ -419,57 +419,9 @@ MOVED_PATHS: Mapping[str, str] = {
 (`module.Class`, `dew.data.plan.structured`)."""
 
 _EARLIER_PATHS = {now: earlier for earlier, now in MOVED_PATHS.items()}
-_STORED_PATHS = frozenset(f"{now}{separator}{name}" for (earlier, now), names in MOVED_CLASSES.items()
-                          if (earlier, now) in STORED_EARLIER for name in names for separator in ":.")
 # Whether a text names any moved class at all, before a record is walked for where it names one.
-_NAMES_EARLIER = re.compile("|".join(map(re.escape, MOVED_PATHS)))
 _NAMES_NOW = re.compile("|".join(map(re.escape, _EARLIER_PATHS)))
-
-CLASS_KEYS = frozenset({"class", "function", "enum", "method"})
-"""The keys a Dew record names a class, or a member of one, by its path under: a record's class and a
-function's (`dew.registry.to_record`), and a data plan's description of a part's class, an enum's, a
-function's and a bound method's (`dew.data.plan.structured`). A moved class is read and hashed where a record
-names it so (`moved_classes`, `earlier_written`), never in any other string a record holds (a store's
-identity, a prompt), which says what its user wrote."""
-
-
-class Spelling:
-    """How a write within `spelled` names the classes a `STORED_EARLIER` move moved: by their module now
-    (`now`), as Dew wrote them between their move and row 17340, which a digest saved then hashes; by their
-    earlier module otherwise, as Dew wrote them before they moved and has since. `met` says whether a write
-    within named one, so a reader asks a second digest only of content that holds one."""
-
-    def __init__(self, now: bool) -> None:
-        self.now, self.met = now, False
-
-
-_SPELLING: contextvars.ContextVar[Spelling | None] = contextvars.ContextVar("dew._records._SPELLING",
-                                                                            default=None)
-
-
-@contextlib.contextmanager
-def spelled(*, now: bool) -> Iterator[Spelling]:
-    """Write within naming the classes a `STORED_EARLIER` move moved as `Spelling` says."""
-    spelling = Spelling(now)
-    with scoped(_SPELLING, spelling):
-        yield spelling
-
-
-def written_earlier() -> bool:
-    """Whether a write names a class a `STORED_EARLIER` move moved by its earlier module, as every write does
-    but one within `spelled(now=True)`; noted on the `Spelling` in force (`met`)."""
-    spelling = _SPELLING.get()
-    if spelling is None:
-        return True
-    spelling.met = True
-    return not spelling.now
-
-
-def spelled_now() -> bool:
-    """Whether a write within names a `STORED_EARLIER` move's classes by their module now (`spelled`): what a
-    cached digest of written content keys (`dew.data.sources.Memory.fingerprint`)."""
-    spelling = _SPELLING.get()
-    return spelling is not None and spelling.now
+_NAMES_EITHER = re.compile("|".join(map(re.escape, (*MOVED_PATHS, *_EARLIER_PATHS))))
 
 
 EARLIER_LAYOUTS: Mapping[str, Mapping[str, JSON]] = {
@@ -543,72 +495,51 @@ def earlier_layout(value: JSON) -> JSON:
 
 
 def moved_record(record: Mapping[str, object]) -> Mapping[str, object]:
-    """A saved record's fields, the JSON its file holds, with the classes they name read where they are now
-    (`moved_classes`)."""
-    return {name: moved_classes(json_value(value, name)) for name, value in record.items()}
-
-
-def moved_classes(value: JSON) -> JSON:
-    """`value`, JSON an earlier Dew saved (a run's record, a step's artifact, a data plan or a position's
-    order), with each moved class it names read by the path it has now (`MOVED_PATHS`): where a record names
-    a class (`CLASS_KEYS`, a step's identity, `_classes_spelled`), never another string of the same text.
-    Readers of saved records translate by it (`dew.inference.tasks.earlier_shapes`,
-    `dew.data.plan.Plan.check`); a path given today is read as given (`dew.registry.imported`)."""
-    if _NAMES_EARLIER.search(json.dumps(value)) is None:
-        return value
-    return _classes_spelled(value, MOVED_PATHS.get, _NAMES_EARLIER)
+    """A saved run's record, the JSON its file holds (`dew.registry.to_record`'s), with the classes its class
+    records and its functions' records name read where they are now (`MOVED_PATHS`), any other string as
+    written (`_registry_spelled`)."""
+    return {name: _registry_spelled(json_value(value, name), MOVED_PATHS.get)
+            for name, value in record.items()}
 
 
 def earlier_written(value: JSON, write: Callable[[JSON], str]) -> str:
-    """`write` of `value` with each moved class it names (as `moved_classes` reads them) spelled as an earlier
-    Dew wrote it: what a data plan's digests hash (`dew.data.plan.fingerprint`), so a position saved before a
-    class moved, which holds its members' and its parts' digests alone, compares equal to the same plan's
-    now; a `STORED_EARLIER` move's class by its module now within `spelled(now=True)` (`written_earlier`).
-    Written once where its text names no moved class."""
-    def earlier(path: str) -> str | None:
-        if path not in _EARLIER_PATHS or (path in _STORED_PATHS and not written_earlier()):
-            return None
-        return _EARLIER_PATHS[path]
-
+    """`write` of `value`, a data plan's part, with each moved class its steps' identities and its orders'
+    descriptions name spelled as an earlier Dew wrote it (`earlier_described_fields`' walk): what a data
+    plan's digests hash (`dew.data.plan.fingerprint`), so a position saved before a class moved, which holds
+    its members' and its parts' digests alone, compares equal to the same plan's now. Written once where its
+    text names no moved class."""
     text = write(value)
-    return text if _NAMES_NOW.search(text) is None else write(_classes_spelled(value, earlier, _NAMES_NOW))
+    if _NAMES_NOW.search(text) is None:
+        return text
+    return write(earlier_described_fields(value, spelled=_EARLIER_PATHS.get))
 
 
-def _classes_spelled(value: JSON, spelled_as: Callable[[str], str | None], names: re.Pattern[str]) -> JSON:
-    """`value` with each class path a record names (`CLASS_KEYS`; a step's identity's name and, a frozen
-    step's, its configuration, JSON text written as `dew.data.plan.StepIdentity.of` writes it, walked where
-    it holds any of the `names`), or a member of such a class (`module:Class.member`), spelled as
-    `spelled_as` spells it (None: as it is)."""
-    def path(held: str) -> str:
-        named = held
-        while named:
-            if (spelled := spelled_as(named)) is not None:
-                return spelled + held[len(named):]
-            named = named.rpartition(".")[0]
-        return held
+def _spelled_path(held: str, spelled: Callable[[str], str | None]) -> str:
+    """`held`, a class's path or a member's of a class (`module:Class.member`), the class spelled as `spelled`
+    spells it (None: as it is)."""
+    named = held
+    while named:
+        if (spelling := spelled(named)) is not None:
+            return spelling + held[len(named):]
+        named = named.rpartition(".")[0]
+    return held
 
-    def configuration(text: str) -> str:
-        if not text.startswith(("{", "[")) or names.search(text) is None:
-            return text
-        return json.dumps(walked(json.loads(text)), sort_keys=True)
 
-    def walked(held: JSON) -> JSON:
-        if isinstance(held, list):
-            return [walked(entry) for entry in held]
-        if not isinstance(held, dict):
-            return held
-        entries = {key: path(entry) if key in CLASS_KEYS and isinstance(entry, str) else walked(entry)
-                   for key, entry in held.items()}
-        name, config = entries.get("name"), entries.get("config")
-        # A step's identity (`StepIdentity.record`): an undeclared one is configured by its description, or,
-        # a step of no fields, by its name.
-        if ("declared" in entries and entries["declared"] is None and isinstance(name, str)
-                and isinstance(config, str)):
-            entries["name"] = path(name)
-            entries["config"] = path(config) if config == name else configuration(config)
-        return entries
-
-    return walked(value)
+def _registry_spelled(value: JSON, spelled: Callable[[str], str | None]) -> JSON:
+    """`value`, JSON in `dew.registry.to_record`'s form, with each class record's class (`class_record`) and
+    each function's record (`{"function": path}`) spelled as `spelled` spells it, any other string as
+    written."""
+    if isinstance(value, list):
+        return [_registry_spelled(entry, spelled) for entry in value]
+    if not isinstance(value, dict):
+        return value
+    entries = {key: _registry_spelled(entry, spelled) for key, entry in value.items()}
+    named = class_record(entries)
+    if named is not None:
+        entries["class"] = _spelled_path(named[0], spelled)
+    elif set(entries) == {"function"} and isinstance(path := entries["function"], str):
+        entries["function"] = _spelled_path(path, spelled)
+    return entries
 
 
 def strings_of(value: JSON) -> Iterator[str]:
@@ -651,8 +582,8 @@ def earlier_fields(value: JSON) -> JSON:
     return class_records(value, without_removed)
 
 
-def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None
-                             ) -> JSON:
+def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None,
+                             spelled: Callable[[str], str | None] | None = None) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
     (`REMOVED_FIELDS`) left out: a description names its class by its dotted path beside its fields
     (`dew.data.plan.structured`), wherever it nests, a plan's step's configuration (`StepIdentity.config`,
@@ -660,9 +591,26 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
     (`sort_keys`). A position saved before a field was retired resumes exactly (row 11938: a decision head's
     attention kernel). Only a plan's step's configuration is read as JSON, never a string a description
     holds, a caption's template or a step's own `config` field among them, which stays as written, where a
-    string under any `config` read as a record and one that was no JSON raised (the API02 review)."""
+    string under any `config` read as a record and one that was no JSON raised (the API02 review).
+
+    With `spelled`, each class those typed parts name spelled as it spells it (`MOVED_PATHS`' readers, row
+    17341): a description's class, enum, function and bound method (`structured`), a step identity's name
+    (that of a step `value` itself is among them) and a step of no fields' configuration, and its
+    dependencies' class records (`dew.registry.to_record`'s, `_registry_spelled`); a declared identity, a
+    store's facts and every other string as written."""
     removed = {path.replace(":", "."): fields for path, fields in REMOVED_FIELDS.items()}
     named = {field for fields in removed.values() for field in fields}
+
+    def path(held: str) -> str:
+        return held if spelled is None else _spelled_path(held, spelled)
+
+    def classed(held: dict) -> dict:
+        # A description's own class, enum, function or bound method, by the keys `structured` writes it with.
+        for key, alone in (("class", None), ("enum", {"enum", "name"}), ("function", {"function"}),
+                           ("method", {"method", "of"})):
+            if isinstance(held.get(key), str) and (alone is None or set(held) == alone):
+                return {**held, key: path(held[key])}
+        return held
 
     def kept(held: Mapping) -> dict:
         named_class = held.get("class")
@@ -680,7 +628,7 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
                 return {"step": described(held["step"]), "configured": {
                     k: identity(v) if k == "factory" else v for k, v in binding.items()}}
-            return {key: described(entry) for key, entry in kept(held).items()}
+            return classed({key: described(entry) for key, entry in kept(held).items()})
         return held
 
     def planned(held: JSON) -> JSON:
@@ -700,17 +648,28 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         # is no JSON, as written.
         if not isinstance(step, Mapping):
             return planned(step)
-        config = step.get("config")
-        # A declared identity (`StepIdentity.declared`, which a step's configuration then is too) is opaque,
-        # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised).
-        if not isinstance(config, str) or not config.startswith("{") or config == step.get("declared"):
-            return planned(step)
-        mentioned = any(f'"{field}"' in config for field in named)
-        if not mentioned and not (scalar_class and scalar_class[0] in config):
-            return planned(step)
-        return {key: json.dumps(described(json.loads(config)), sort_keys=True) if key == "config"
+        config, name = step.get("config"), step.get("name")
+        held = {key: _registry_spelled(entry, spelled) if key == "dependencies" and spelled is not None
                 else planned(entry) for key, entry in kept(step).items()}
+        if isinstance(name, str):
+            held["name"] = path(name)
+        # A declared identity (`StepIdentity.declared`, which a step's configuration then is too) is opaque,
+        # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised); a
+        # step of no fields is configured by its name, a frozen one by its description, declared or not.
+        if not isinstance(config, str) or config == step.get("declared"):
+            return held
+        if config == name:
+            held["config"] = path(config)
+            return held
+        mentioned = any(f'"{field}"' in config for field in named) or (
+            spelled is not None and _NAMES_EITHER.search(config) is not None)
+        if config.startswith("{") and (mentioned or (scalar_class and scalar_class[0] in config)):
+            held["config"] = json.dumps(described(json.loads(config)), sort_keys=True)
+        return held
 
+    # A step's identity hashed alone (`dew.data.plan._digests`, an entry of a plan's `steps`).
+    if isinstance(value, Mapping) and {"name", "config", "declared"} <= set(value):
+        return identity(value)
     return planned(value)
 
 

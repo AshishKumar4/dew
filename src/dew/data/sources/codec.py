@@ -22,7 +22,7 @@ import jax
 import numpy as np
 import numpy.lib.format as npy_format
 
-from dew._records import JSON, MOVED_CLASSES, STORED_EARLIER, integer, spelled, text, written_earlier
+from dew._records import JSON, MOVED_CLASSES, STORED_EARLIER, integer, text
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -173,9 +173,12 @@ def _header(dtype: np.dtype, shape: tuple[int, ...], f_order: bool) -> bytes:
 
 
 class _Stored(dict[str, bytes]):
-    """The leaves an encoded record stores by key: a bytes value, or an array's NPY file."""
+    """The leaves an encoded record stores by key: a bytes value, or an array's NPY file. `moved_now` writes a
+    class an artifact names by its earlier module (`_EARLIER`) by its module now, as Dew wrote it between
+    its move and row 17340, which `met` notes it held (`content_fingerprints`)."""
 
     opaque = False
+    moved_now = met = False
 
     def add(self, value: bytes | np.ndarray) -> str:
         key = str(len(self))
@@ -211,6 +214,7 @@ class _Hashed:
     by its type alone."""
 
     opaque = True
+    moved_now = met = False
 
     def __init__(self) -> None:
         self.hashes: list[bytes] = []
@@ -425,9 +429,9 @@ before it moved, its place now: an artifact written before the move reads from t
 _EARLIER = {(now, name): (earlier, name) for (earlier, now), names in MOVED_CLASSES.items()
             if (earlier, now) in STORED_EARLIER for name in names}
 """The moved dataclasses an artifact is written naming by their earlier module (`STORED_EARLIER`), so a
-content's fingerprint is the one its earlier write made (`content_fingerprint`), but within
-`dew._records.spelled(now=True)` (`content_fingerprints`); every other one is written naming its module now,
-as artifacts have named it since it moved."""
+content's fingerprint is the one its earlier write made (`content_fingerprint`), its leaves' `moved_now`
+aside (`content_fingerprints`); every other one is written naming its module now, as artifacts have named
+it since it moved."""
 
 
 def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool) -> dict[str, JSON]:
@@ -438,8 +442,10 @@ def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool
         raise Unencodable(f"artifact codec has no schema for {cls.__module__}.{cls.__qualname__}")
     named = (cls.__module__, cls.__qualname__)
     earlier = _EARLIER.get(named)
+    if earlier is not None:
+        leaves.met = True
     return {
-        tag: list(earlier if earlier is not None and written_earlier() else named),
+        tag: list(earlier if earlier is not None and not leaves.moved_now else named),
         _FIELDS: {
             field.name: _tree(getattr(value, field.name), leaves, canonical=canonical)
             for field in dataclasses.fields(value)
@@ -681,7 +687,10 @@ def _schema(tree: JSON) -> bytes:
 
 
 def encode(value: Value, *, canonical: bool = False) -> bytes:
-    leaves = _Stored()
+    return _encoded(value, _Stored(), canonical=canonical)
+
+
+def _encoded(value: Value, leaves: _Stored, *, canonical: bool) -> bytes:
     tree = _tree(value, leaves, canonical=canonical)
     leaves[_SCHEMA] = _schema(tree)
     return pack_dict_of_byte_arrays(leaves)
@@ -699,27 +708,31 @@ def content_fingerprint(value: Value, *, opaque: bool = False) -> bytes:
     keys of any type and an array in any storage order, hashing each leaf as it is read (`_Hashed`),
     for a digest that guards a stream rather than an artifact anyone decodes
     (`dew.data.dataset.Replayed`)."""
-    if not opaque:
-        return hashlib.sha256(encode(value, canonical=True)).digest()
-    leaves = _Hashed()
-    schema = _schema(_tree(value, leaves, canonical=True))
-    digest = hashlib.sha256(struct.pack("<Q", len(schema)) + schema)
-    for leaf in leaves.hashes:
-        digest.update(leaf)
-    return digest.digest()
+    return _digested(value, _Hashed() if opaque else _Stored())
 
 
 def content_fingerprints(value: Value, *, opaque: bool = False) -> tuple[bytes, ...]:
     """The digests a saved `content_fingerprint` of `value`'s content is: this Dew's, and, where `value` holds
     a class an artifact names by its earlier module (`STORED_EARLIER`), the one Dew wrote between that move
-    and row 17340, which named it by its module now (`dew._records.spelled`): two at most, whatever it
-    holds."""
-    with spelled(now=False) as spelling:
-        written = content_fingerprint(value, opaque=opaque)
-    if not spelling.met:
+    and row 17340, which named it by its module now: two at most, whatever it holds."""
+    leaves = _Hashed() if opaque else _Stored()
+    written = _digested(value, leaves)
+    if not leaves.met:
         return (written,)
-    with spelled(now=True):
-        return written, content_fingerprint(value, opaque=opaque)
+    moved = _Hashed() if opaque else _Stored()
+    moved.moved_now = True
+    return written, _digested(value, moved)
+
+
+def _digested(value: Value, leaves: _Leaves) -> bytes:
+    """`content_fingerprint` of `value` through `leaves`, an empty store (`_Stored`) or hasher (`_Hashed`)."""
+    if isinstance(leaves, _Stored):
+        return hashlib.sha256(_encoded(value, leaves, canonical=True)).digest()
+    schema = _schema(_tree(value, leaves, canonical=True))
+    digest = hashlib.sha256(struct.pack("<Q", len(schema)) + schema)
+    for leaf in leaves.hashes:
+        digest.update(leaf)
+    return digest.digest()
 
 
 def fingerprint(values: Iterable[Value]) -> str:

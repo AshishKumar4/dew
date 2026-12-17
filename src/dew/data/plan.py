@@ -27,13 +27,12 @@ from dew._position import PER_SHARE, PlanChanged, unplaced
 from dew._records import (
     ADDED,
     JSON,
+    MOVED_PATHS,
     earlier_described_fields,
     earlier_written,
     json_value,
     listed,
-    moved_classes,
     record,
-    spelled,
 )
 from dew._stated import Unestablished, stated
 from dew.data.compilation import checkout_now
@@ -142,13 +141,13 @@ def _dtype_class(named: str) -> dict[str, JSON] | None:
 
 
 def _earlier_fields(value: JSON) -> JSON:
-    return earlier_described_fields(moved_classes(value), scalar_class=("jax.numpy.", _dtype_class))
+    return earlier_described_fields(value, scalar_class=("jax.numpy.", _dtype_class), spelled=MOVED_PATHS.get)
 
 
 def _read_saved(saved: Mapping[str, object],
                 earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
-    (`moved_classes`, row 5996), their descriptions without the fields their classes lost since
+    (`MOVED_PATHS`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
     read = record(_earlier_fields(json_value(saved, "saved data plan")), "saved data plan")
@@ -1123,8 +1122,8 @@ def saved_identity(identity: str) -> str:
     """A plan's identity (`Plan.identity`) a position saved, as this Dew states it: one of 14 held its
     format's version among its parts, which no version this Dew reads tells rows apart by, so it is read
     without it; any other as saved (a phases' position's finished phases, `dew.data.dataset.StepPhases`);
-    a class an earlier Dew kept elsewhere, where its order names it (`moved_classes`), by the path it has now,
-    its parts' digests hashing the path it had (`fingerprint`)."""
+    a class an earlier Dew kept elsewhere, where its order's descriptions name it, by the path it has now
+    (`dew._records.earlier_described_fields`), its parts' digests hashing the path it had (`fingerprint`)."""
     order, separator, parts = identity.rpartition(" under plan ")
     try:
         held = json.loads(parts) if separator else None
@@ -1133,7 +1132,7 @@ def saved_identity(identity: str) -> str:
     if not isinstance(held, dict):
         return identity
     stages = json.loads(order)
-    if (moved := moved_classes(stages)) is not stages:
+    if (moved := earlier_described_fields(stages, spelled=MOVED_PATHS.get)) != stages:
         order = json.dumps(moved, sort_keys=True)
     if "version" in held:
         del held["version"]
@@ -1308,27 +1307,7 @@ class Plan:
         a position are the checkpoint step's (`running_environment`), warned of where they changed
         (`environment_changes`); a position of the previous format, which held them, has its changes
         returned and warned of (row 5862). A position saved under an earlier version is compared with this
-        plan as that version described its steps (`under`); one Dew saved between a `STORED_EARLIER` move and
-        row 17340, whose digests hash that move's classes by their module now, with this plan as Dew wrote
-        it then (`dew._records.spelled`), where it holds one; refused, as this Dew writes it."""
-        try:
-            return self._checked(saved, resume)
-        except PlanChanged as changed:
-            if self.rebuilt is None:
-                raise
-            refused = changed
-        with spelled(now=True) as spelling:
-            then = dataclasses.replace(self.rebuilt(), topology=self.topology)
-            if not spelling.met:
-                raise refused
-            try:
-                return then._checked(saved, resume)
-            except PlanChanged:
-                # The refusal as this Dew writes the plan, its own cause kept, the earlier writing's aside.
-                raise refused from refused.__cause__
-
-    def _checked(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
-        """`check` of `saved` against this plan as it is written."""
+        plan as that version described its steps (`under`)."""
         written = saved.get("version")
         if written not in PLAN_VERSIONS:
             raise PlanChanged(
@@ -1366,7 +1345,7 @@ class Plan:
 
     def _compared(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
         """`check` of all but the version and the rules, the changed environment and members returned; the
-        saved plan's classes by the paths they have now (`moved_classes`, row 5996)."""
+        saved plan's classes by the paths they have now (`MOVED_PATHS`, row 5996)."""
         raw_saved = saved
         saved = _read_saved(saved, self.earlier)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":

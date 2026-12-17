@@ -46,7 +46,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cgroups as cgroups, _pool, _position
-from dew._records import boolean, integer, json_value, listed, record, spelled, spelled_now, strings, text
+from dew._records import boolean, integer, json_value, listed, record, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
@@ -1050,7 +1050,8 @@ class Replayed(Forwarding, Iterator[Batch]):
                 except StopIteration:
                     raise ValueError(f"the stream ran out after {read - remaining} batches, short of the "
                                      f"{read} a resume reads again") from None
-                # A digest Dew saved between a token layout's move and row 17340 among those its batch is.
+                # A digest Dew saved naming its token layout at dew.layout, between the layout's move and row
+                # 17340, one its batch is too (`content_fingerprints`).
                 from dew.data.sources.codec import content_fingerprints
 
                 digest, *earlier = (held.hex() for held in content_fingerprints(batch, opaque=True))
@@ -2086,7 +2087,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2381,11 +2382,7 @@ class StepPhases(Forwarding):
         from dew.data.plan import PLAN_VERSIONS, described_under
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            if list(saved[:phase]) == [self._identity(index) for index in range(phase)]:
-                return True
-            # Or as Dew wrote them between a token layout's move and row 17340 (`dew._records.spelled`).
-            with spelled(now=True):
-                return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
+            return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
@@ -2397,7 +2394,7 @@ class StepPhases(Forwarding):
         restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
         from dew.data.plan import rule_in_force
 
-        key = (phase, rule_in_force(), spelled_now())
+        key = (phase, rule_in_force())
         if key not in self._stated:
             self._stated[key] = self._statements[phase]()
         return self._stated[key]
