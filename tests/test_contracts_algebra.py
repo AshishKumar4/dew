@@ -292,7 +292,10 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
                     plain_fn=launched)
 
 
-@pytest.mark.parametrize("called", ["traced", "differentiated forward", "differentiated reverse", "by name"])
+CALLED = ("traced", "differentiated forward", "differentiated reverse", "by name")
+
+
+@pytest.mark.parametrize("called", CALLED)
 def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(called):
     """A launch bound through the binder (`bind`: its custom rule, its marked span, each traced on fresh
     tracers) reads the operand an engine states settled where its step is traced (`templates.bodies.settled`,
@@ -324,7 +327,9 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
              "differentiated forward": lambda x, w: jax.jvp(product, (x, w), (x, w))[1],
              "differentiated reverse": lambda x, w: jax.vjp(product, x, w)[1](x),
              "by name": lambda x, w: named(x=x, w=w)}
-    operands = (jnp.ones(4, jnp.float32), jnp.full(4, 2.0, jnp.float32))
+    # Each case's own program (its operands' length), none taking another's held spans.
+    length = 4 + CALLED.index(called)
+    operands = (jnp.ones(length, jnp.float32), jnp.full(length, 2.0, jnp.float32))
 
     def stepped(settled: int) -> set:
         """What the launch saw of its operands where a step traced afresh states the one at `settled`."""
@@ -340,8 +345,11 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
     assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
 
 
-@pytest.mark.parametrize("placed", ["called in a block", "in none", "pulled back in a block",
-                                    "a global setting changed before the pullback"])
+PLACED = ("called in a block", "in none", "pulled back in a block",
+          "a global setting changed before the pullback")
+
+
+@pytest.mark.parametrize("placed", PLACED)
 def test_a_reverse_traced_at_transposition_reads_the_trace_context_its_call_stood_in(placed):
     """Differentiated around the block that calls them (`generation.chosen`: a module's named implementation),
     a declared reverse's backward (`declared_derivative`) and a linear map's pullback
@@ -379,16 +387,18 @@ def test_a_reverse_traced_at_transposition_reads_the_trace_context_its_call_stoo
             scaled = generation.linear_map(lambda scale, moving: moving * scale, pullback, jnp.float32(3), x)
             return jnp.sum(square(x) + scaled)
 
-    x = jnp.arange(4.0, dtype=jnp.float32)
-    precision = jax.config.jax_default_matmul_precision
+    # Each case's own program (its operand's length), none taking another's held spans, whose traces these
+    # notes are.
+    x = jnp.arange(4.0 + PLACED.index(placed), dtype=jnp.float32)
+    precision = before = jax.config.jax_default_matmul_precision
     if placed == "a global setting changed before the pullback":
-        # Eager: the pullback's backward traced where it is called, after the setting moved.
-        precision = "highest"
+        # Eager: the pullback's backward traced where it is called, after the setting moved back.
+        precision = "bfloat16" if before != "bfloat16" else "float32"
         jax.config.update("jax_default_matmul_precision", precision)
         try:
             value, pull = jax.vjp(loss, x)
         finally:
-            jax.config.update("jax_default_matmul_precision", None)
+            jax.config.update("jax_default_matmul_precision", before)
         (gradient,) = pull(jnp.ones_like(value))
     else:
         def stepped(x):
@@ -397,7 +407,7 @@ def test_a_reverse_traced_at_transposition_reads_the_trace_context_its_call_stoo
                 return pull(jnp.ones_like(value))[0]
 
         gradient = jax.jit(stepped)(x)
-    np.testing.assert_array_equal(gradient, 2 * np.arange(4.0, dtype=np.float32) + 3)
+    np.testing.assert_array_equal(gradient, 2 * np.asarray(x) + 3)
     assert seen == {(where, called, precision) for where in ("forward", "backward", "pullback")}, seen
 
 

@@ -44,6 +44,7 @@ from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
+from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
@@ -915,8 +916,9 @@ def settled_places(leaves: Sequence) -> tuple[int, ...]:
         # A transformation's tracer of a settled value (`jax.jvp`'s, `jax.linearize`'s) carries it as its
         # primal: the value its launch reads is that one.
         while not bodies.is_settled(leaf):
-            if not isinstance(leaf, Tracer) or (leaf := getattr(leaf, "primal", None)) is None:
+            if not isinstance(leaf, (ad.JVPTracer, ad.LinearizeTracer)):
                 return False
+            leaf = leaf.primal
         return True
 
     return tuple(place for place, leaf in enumerate(leaves) if settled(leaf))
@@ -941,7 +943,7 @@ settled (`settled_places`): the rule's leading static argument (`_Provenanced`),
 JAX traces reads to state its own arguments' leaves there settled again."""
 
 
-def _leaves(argument) -> list:
+def _argument_leaves(argument) -> list:
     """`argument`'s leaves, a forward's `CustomVJPPrimal` read as its value."""
     return [leaf.value if isinstance(leaf, CustomVJPPrimal) else leaf
             for leaf in jax.tree.leaves(argument, is_leaf=lambda leaf: isinstance(leaf, CustomVJPPrimal))]
@@ -953,7 +955,7 @@ def _marked_settled(arguments: Sequence, marks: Sequence[tuple[int, ...]]) -> It
     with contextlib.ExitStack() as stack:
         for argument, places in zip(arguments, marks, strict=True):
             if places:
-                stack.enter_context(settled_again(_leaves(argument), places))
+                stack.enter_context(settled_again(_argument_leaves(argument), places))
         yield
 
 
@@ -976,7 +978,7 @@ class _Provenanced:
         if kwargs:
             bound = inspect.signature(self.primal).bind(*args, **kwargs)
             args, kwargs = bound.args, bound.kwargs
-        marks = tuple(settled_places(_leaves(argument)) for argument in args)
+        marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
         return self.rule(marks, *args, **kwargs)
 
 

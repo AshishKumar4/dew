@@ -854,7 +854,10 @@ def _named_state(name: str) -> _TraceState:
 
     if name.startswith(CONTEXT_LABEL):
         return _CONTEXTS[int(name.removeprefix(CONTEXT_LABEL))]
-    return config.config._value_holders[name]
+    state = config.config._value_holders[name]
+    if not isinstance(state, config.State):
+        raise KeyError(f"{name} names no setting of JAX's a trace reads")
+    return state
 
 
 @dataclasses.dataclass(frozen=True)
