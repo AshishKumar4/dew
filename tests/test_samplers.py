@@ -791,14 +791,15 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
 def test_a_solved_steps_sums_round_as_the_references_float32_walks_do_under_the_fast_forms(forms):
-    """A solved step's sums by the run's forms (BIBLE 6): under the fast forms (the default) a tabled step's
-    weighted sum (`common._weighted`), its pullback and a near Euler step's value (`sigma._flowed_value`)
-    round as the references' float32 walks do, each sum as formed: 1 + 2^-24 + 2^-24 sums to 1; a weight of
-    1 + 2^-24 (its two parts) pulls the cotangents 1 and 2^-24 of the operand it broadcast back to 1; and
-    1 + (2 + 2^-23) times -1/2, its difference rounded to 2, steps to 0. Under the accurate forms, exactly:
-    1 + 2^-23, 1 + 2^-23 and -2^-24, the pullback in the form its step was traced in, applied past the
-    forms' scope (row 17519: every step of a default run paid the compensated sums, and a pullback read the
-    forms where it was applied)."""
+    """A solved step's sums by the run's forms (BIBLE 6): a tabled step's weighted sum (`common._weighted`)
+    rounds once in either, 1 + 2^-24 + 2^-24 to 1 + 2^-23 (the fast forms' fused Dot2, on par with the
+    references' walks, where a plain sum read 1). Under the fast forms (the default) its pullback and a near
+    Euler step's value (`sigma._flowed_value`) round as the references' float32 walks do: a weight of
+    1 + 2^-24 (its two parts) pulls the cotangents 1 and 2^-24 of the operand it broadcast back to 1, and
+    1 + (2 + 2^-23) times -1/2, its difference rounded to 2, steps to 0; under the accurate forms exactly,
+    1 + 2^-23 and -2^-24, the pullback in the form its step was traced in, applied past the forms' scope
+    (row 17519: every step of a default run paid the range-safe aligned sums, and a pullback read the forms
+    where it was applied)."""
     from dew.nn.kernels.generation import run_precision
     from dew.nn.numerics import ACCURATE, Numerics
     from dew.sampling.solvers.common import _weighted
@@ -820,5 +821,6 @@ def test_a_solved_steps_sums_round_as_the_references_float32_walks_do_under_the_
         _, pullback = jax.vjp(lambda x: _weighted(row, [x, jnp.zeros((2,), jnp.float32)]),
                               jnp.ones((1,), jnp.float32))
     (pulled,) = pullback(jnp.asarray([1.0, 2.0 ** -24], jnp.float32))
-    expected = {"fast": (1.0, 1.0, 0.0), "accurate": (1 + 2.0 ** -23, 1 + 2.0 ** -23, -(2.0 ** -24))}[forms]
+    once = 1 + 2.0 ** -23
+    expected = {"fast": (once, 1.0, 0.0), "accurate": (once, once, -(2.0 ** -24))}[forms]
     assert (float(summed[0]), float(pulled[0]), float(stepped[0])) == expected
