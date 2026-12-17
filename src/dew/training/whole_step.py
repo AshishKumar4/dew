@@ -10,10 +10,10 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
+from dew.batch import TOKENS, TRAINING_FLOPS
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.objectives.base import RECORD, Objective, Pooled
 from dew.training.interval import latest
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS
 
 
 def whole_step_program[L, E](objective: Objective[L, E], parted_work: bool = False) -> OuterProgram:

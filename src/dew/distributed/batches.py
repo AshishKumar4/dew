@@ -138,6 +138,9 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
             return NamedSharding(mesh, P(rows, sequence))
         return NamedSharding(mesh, P(rows))
 
+    if sequence is None:
+        # Nothing splits but rows: no leaf's field read.
+        return jax.tree.map(lambda leaf: leaf_sharding((), leaf), batch)
     return jax.tree_util.tree_map_with_path(leaf_sharding, batch)
 
 
