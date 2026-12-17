@@ -171,6 +171,7 @@ from dew.data.pipeline import (
 from dew.data.plan import (
     ASKED,
     BALANCE_SHARES,
+    RAMP_STEPS,
     DataResume,
     Plan,
     StepIdentity,
@@ -1872,9 +1873,9 @@ def _training_plan(
 ) -> Plan:
     """The plan a training read of `partition` names (`Identified.identity`), refused as that read would be
     where its share cannot read it: the order's, read in a global order; else with its build's rules and
-    its share's topology, which its positions name. A balanced read a batch ramp steps names the steps its
-    balance deals (`derived.balance_steps`, `dew.data.balance.Dealing`): a position saved by a read that
-    dealt others is refused, its rows dealt into other steps. Read as its reader is made (`_training_reader`)
+    its share's topology, which its positions name. A read a batch ramp steps names its steps (a balance's
+    `derived.balance_steps`, `dew.data.balance.Dealing`, else `RAMP_STEPS`): a position saved by a read that
+    stepped or dealt others is refused, its rows read into other steps. Read as its reader is made (`_training_reader`)
     and before, where no reader is made (`_training_stated`)."""
     partition.rows(build.batch)
     if plan.volatile and partition.readers > 1:
@@ -1902,16 +1903,15 @@ def _training_plan(
         # A balance dealing among microbatches deals by the read's shares (`WorkBalance.split`): a position
         # resumed over another count of them would read other rows.
         plan = dataclasses.replace(plan, derived={**plan.derived, BALANCE_SHARES: str(partition.count)})
-    if "balance" in plan.rules and partition.ramp:
+    if partition.ramp:
         from dew.data.balance import DELIVERED, delivers
-
-        # The steps a ramp takes, which its balance deals (`DataPartition.ramp`): each its batch from a
-        # record; and where a stage after its batch moves the batches, the order it deals them in, whose
-        # positions a read dealing them otherwise holds no place in (`dew.data.balance.delivered`).
+        # The steps a ramp takes (`DataPartition.ramp`), each its batch from a record: a balance's dealt by its
+        # rule (`balance_steps`; where a stage after its batch moves them, in their delivery order,
+        # `dew.data.balance.delivered`), any other read's stated since (`RAMP_STEPS`, row 17581).
         dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
-        derived = {**plan.derived, "balance_steps": dealt}
-        plan = dataclasses.replace(plan, derived=derived | ({"balance_order": DELIVERED} if delivers(pipeline)
-                                                            else {}))
+        derived = ({"balance_steps": dealt} | ({"balance_order": DELIVERED} if delivers(pipeline) else {})
+                   if "balance" in plan.rules else {RAMP_STEPS: dealt})
+        plan = dataclasses.replace(plan, derived={**plan.derived, **derived})
     if build.global_order:
         return plan
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position

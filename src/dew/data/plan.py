@@ -557,6 +557,12 @@ was read over by, as its order deals a step's rows by share (`dew.data.compile._
 a plan states it since; a position a Dew saved before states it where the checkpoint holding it does
 (`dew.data.balance.shares_held`) or a share's topology, and is refused where nothing does (`Plan.check`)."""
 
+RAMP_STEPS = "ramp_steps"
+"""The derived fact a batch ramp's read whose balance deals by no rule states its steps by, each its batch
+from a record (`dew.data.compile._training_plan`; row 17581): a plan states it since, and a position a Dew
+saved before, which states none, is no evidence of another ramp, so it is compared only where the saved
+plan states one (`Plan.check`)."""
+
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
 its structure; a behaviour change of it is a new value (docs/design/data.md, the rules)."""
@@ -1491,6 +1497,10 @@ class Plan:
                         "among microbatches over (WorkBalance.split), and nothing it was read from states "
                         "one: resume it from the checkpoint holding it, or relaxed, which starts the data "
                         "again"))
+            elif name == RAMP_STEPS and name not in previous:
+                # Saved before it was stated: nothing to hold this read's to, which it resumes as.
+                _log.warning("the saved data position states no ramp's steps (one saved before they were "
+                             "stated); it resumes as this read steps, %s", self.derived.get(name))
             elif previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":
