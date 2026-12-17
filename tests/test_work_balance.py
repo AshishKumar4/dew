@@ -744,12 +744,12 @@ def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_train
 
 
 def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows():
-    """A read of one corpus of 18 rows read twice, in two phases, batched by 8 under a two-step balance and a
-    shuffle of its batches, its short batches filled out with repeats of their own rows (`Filled`), ramped
-    from 4 records a step, its first phase one step long: the second phase continues past the real rows the
-    first trained alone, so the two train each row twice, a repeat training no place (`_drawn_order`, row
-    17316: its twin of draws counted a repeat's place trained, and the second phase skipped rows no phase
-    had trained)."""
+    """A read of one corpus of 6 rows read once, in two phases, batched by 8 under a two-step balance and a
+    shuffle, its one batch short and filled out with repeats of its own rows (`Filled`), ramped from 4
+    records a step, its first phase one step long, so the boundary falls inside the filled batch the balance
+    deals over two steps: the second phase continues past the real rows the first trained alone, so the two
+    train each row once, a repeat training no place (`_drawn_order`, row 17316: its twin of draws counted a
+    repeat's place trained, and the second phase skipped rows no phase had trained)."""
     from collections import Counter
 
     from dew.data.dataset import Ramp
@@ -761,16 +761,16 @@ def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows
         return [index for index, kept in zip(np.asarray(batch["index"]).tolist(), valid.tolist(), strict=True)
                 if kept]
 
-    lengths = np.random.default_rng(13).integers(1, 9, 18)
-    twice = Pipeline(Memory(rows(18, lengths)), name="docs").repeat(2)
-    for seed in range(6):
-        written = Pipeline(Phases((twice, twice), (1, None))).batch(8, drop_remainder=False,
-                                                                 balance=WorkBalance(steps=2))
+    lengths = np.random.default_rng(13).integers(1, 9, 6)
+    once = Pipeline(Memory(rows(6, lengths)), name="docs").repeat(1)
+    for seed in range(12):
+        written = Pipeline(Phases((once, once), (1, None))).batch(8, drop_remainder=False,
+                                                                balance=WorkBalance(steps=2))
         data = compile(written.shuffle(seed, window=2), read="indexed", seed=0, loading=READ)
         train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
         with contextlib.closing(train(DataPartition())) as stream:
-            trained = Counter(index for batch in itertools.islice(stream, 64) for index in real(batch))
-        assert trained == dict.fromkeys(range(18), 2), (seed, trained)
+            trained = Counter(index for batch in itertools.islice(stream, 32) for index in real(batch))
+        assert trained == dict.fromkeys(range(6), 1), (seed, trained)
 
 
 def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole():
