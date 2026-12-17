@@ -1576,7 +1576,9 @@ class CausalSelfAttention(nn.Module):
                 return None if x is None else x.reshape(B * S, 1, *x.shape[2:])
 
             keys, values = (x.reshape(B * S, *x.shape[2:]) for x in (key, value))
-            attention = self._decode_attention(apart(query), keys, values, reads.reshape(-1), None, sinks,
+            # A query's own sinks (`projected_sinks`, `[B, S, heads]`) its row's; a head's every row's.
+            sunk = sinks if sinks is None or sinks.ndim < 3 else apart(sinks)
+            attention = self._decode_attention(apart(query), keys, values, reads.reshape(-1), None, sunk,
                                                gate=apart(gate))
             return attention.reshape(B, S, *attention.shape[2:])
         B, S = query.shape[:2]
