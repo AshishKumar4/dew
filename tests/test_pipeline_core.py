@@ -541,4 +541,12 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
     assert isinstance(restored, Coordinates) and isinstance(restored.forks, Forks)
     np.testing.assert_array_equal(np.asarray(restored.segments), np.asarray(laid.segments))
     np.testing.assert_array_equal(np.asarray(restored.forks.parents), np.asarray(parents))
+    # A class that moved before stored artifacts named it where it is now keeps that name, and its earlier
+    # one still reads.
+    from dew.interop.source_options import SourceOptions
+
+    options = codec.encode(SourceOptions())
+    assert b"dew.interop.source_options" in options and b"dew.config.trainer" not in options
+    earlier = codec.decode(options.replace(b"dew.interop.source_options", b"dew.config.trainer"))
+    assert isinstance(earlier, SourceOptions)
 

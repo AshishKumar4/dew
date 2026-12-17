@@ -22,7 +22,7 @@ import jax
 import numpy as np
 import numpy.lib.format as npy_format
 
-from dew._records import JSON, MOVED_CLASSES, integer, text
+from dew._records import JSON, MOVED_CLASSES, STORED_EARLIER, integer, text
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -419,12 +419,14 @@ def _mapping_decoded(tag: str, payload: JSON, node: Mapping[str, JSON],
 
 _MOVED: Mapping[tuple[str, str], tuple[str, str]] = {
     (earlier, name): (now, name) for (earlier, now), names in MOVED_CLASSES.items() for name in names}
-"""Each moved dataclass (`dew._records.MOVED_CLASSES`) by the module and name an artifact stored it under, its
-place now: read from there, and written under the name stored artifacts hold, so an artifact written before
-the move reads, and a content's fingerprint is the one its earlier write made (`content_fingerprint`), as a
-data plan's digests spell it (`dew._records.earlier_spelling`)."""
+"""Each moved dataclass (`dew._records.MOVED_CLASSES`) by the module and name an artifact stored it under
+before it moved, its place now: an artifact written before the move reads from there."""
 
-_EARLIER = {now: earlier for earlier, now in _MOVED.items()}
+_EARLIER = {(now, name): (earlier, name) for (earlier, now), names in MOVED_CLASSES.items()
+            if (earlier, now) in STORED_EARLIER for name in names}
+"""The moved dataclasses an artifact is written naming by their earlier module (`STORED_EARLIER`), so a
+content's fingerprint is the one its earlier write made (`content_fingerprint`); every other one is written
+naming its module now, as artifacts have named it since it moved."""
 
 
 def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool) -> dict[str, JSON]:

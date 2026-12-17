@@ -404,6 +404,12 @@ which a run's record named under dew.config.trainer; a batch's token layout, dew
 batch contract, which a stored artifact (`dew.data.sources.codec`) and a data plan's step configuration
 named under dew.batch. Carried to 1.0 with the other `earlier_*` readers."""
 
+STORED_EARLIER: frozenset[tuple[str, str]] = frozenset({("dew.batch", "dew.layout")})
+"""The moves (`MOVED_CLASSES`' keys) whose classes a stored artifact still names by their earlier module
+(`dew.data.sources.codec`): a token layout's, which packed exports stored under dew.batch before it moved, so
+an artifact's content fingerprint stays the one its earlier write made. An artifact names every other moved
+class where it is now, as it has since that class moved; any earlier name reads."""
+
 MOVED_PATHS: Mapping[str, str] = {
     f"{earlier}{separator}{name}": f"{now}{separator}{name}"
     for (earlier, now), names in MOVED_CLASSES.items() for name in names for separator in ":."
