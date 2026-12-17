@@ -20,7 +20,7 @@ const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
 /// in IEEE arithmetic beside it (`non_finite`, `0.0` until one arrives), and once there is one it is
 /// the result: `+inf` and `-inf` make NaN, and NaN stays. The order of the summands never changes
 /// the result, and for non-negative summands a subset never sums to more. Allocation-free.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExactSum {
     limbs: [u64; SUM_LIMBS],
     non_finite: f64,
@@ -32,22 +32,6 @@ impl Default for ExactSum {
             limbs: [0; SUM_LIMBS],
             non_finite: 0.0,
         }
-    }
-}
-
-/// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
-/// counts the summands and `limbs[1..]` keep their bits in order, so a harness compares the
-/// summands two accumulators were fed without the model checker reasoning about the sum.
-#[cfg(kani)]
-impl ExactSum {
-    pub fn kani_record(&mut self, x: f64) {
-        let n = self.limbs[0] as usize;
-        self.limbs[1 + n] = x.to_bits();
-        self.limbs[0] += 1;
-    }
-
-    pub fn kani_unfinished(&self) -> f64 {
-        0.0
     }
 }
 
@@ -221,6 +205,27 @@ fn any_below(limbs: &[u64; SUM_LIMBS], at: usize) -> bool {
         i += 1;
     }
     i < limb || !limbs[limb].is_multiple_of(1u64 << (at % 64))
+}
+
+/// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
+/// counts the summands and `limbs[1..]` keep their bits in order, so a harness reads the summands
+/// an accumulator was fed without the model checker reasoning about the sum.
+#[cfg(kani)]
+impl ExactSum {
+    pub fn kani_record(&mut self, x: f64) {
+        let n = self.limbs[0] as usize;
+        self.limbs[1 + n] = x.to_bits();
+        self.limbs[0] += 1;
+    }
+
+    pub fn kani_unfinished(&self) -> f64 {
+        0.0
+    }
+
+    /// The recorder's count (`0`), then each summand's bits in order (`1..`).
+    pub fn kani_recorded(&self, i: usize) -> u64 {
+        self.limbs[i]
+    }
 }
 
 #[cfg(test)]

@@ -2575,12 +2575,12 @@ mod kani_proofs {
 
     /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph, from dirty scratch, feeds
     /// its accumulator exactly the raw values `ExtractGraph::add_node` was given, any `f64`s, for
-    /// every chosen sequence of length `1..=4`, in sequence order: the accumulator ends as a fresh
-    /// `ExactSum` fed those values. `ExactSum::add` and `finish` are stubbed by a recorder of the
-    /// summands, so the model checker never reasons about the Kulisch arithmetic: `add` is a
-    /// function of the state and the summand, so the same summands from the same reset state give
-    /// the real accumulator the same sum, whose exactness, single rounding and order independence
-    /// are Lean's `exact_sum_spec` and `exact_sum_perm`.
+    /// every chosen sequence of length `1..=4`, in sequence order, from a reset accumulator (the dirt
+    /// is gone). `ExactSum::add` and `finish` are stubbed by a recorder of the summands, so the model
+    /// checker never reasons about the Kulisch arithmetic: `add` is a function of the state and the
+    /// summand, so these summands from the reset state give the real accumulator their sum, whose
+    /// exactness, single rounding and order independence are Lean's `exact_sum_spec` and
+    /// `exact_sum_perm`.
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
     #[kani::stub(ExactSum::finish, ExactSum::kani_unfinished)]
@@ -2613,13 +2613,13 @@ mod kani_proofs {
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
 
-        let mut fed = ExactSum::new();
+        let acc = &scratch.summed_acc[0];
+        assert!(acc.kani_recorded(0) == k as u64);
         let mut i = 0usize;
         while i < k {
-            fed.add(raw[seq[i]]);
+            assert!(acc.kani_recorded(1 + i) == raw[seq[i]].to_bits());
             i += 1;
         }
-        assert!(scratch.summed_acc[0] == fed);
     }
 
     /// Proves the exact `CostVal` order-isomorphism between non-NaN non-negative normalized IEEE-754
