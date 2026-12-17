@@ -569,7 +569,7 @@ def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
     for asked in (2, [3, 1]):
         with pytest.raises(ValueError):
             generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling, loop_passes=asked)
-    server = Server.from_task(TextGeneration(model, params, sampling=sampling), slots=2, capacity=32)
+    server = Server.from_task(TextGeneration(model, params, sampling=sampling), slots=2, capacity=16)
     tickets = [server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=asked) for asked in (None, 3)]
     server.run()
     whole, every = (ticket.result().host().tokens for ticket in tickets)
