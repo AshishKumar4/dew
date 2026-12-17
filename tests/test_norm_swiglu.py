@@ -55,10 +55,10 @@ def injected_seam(epsilon: float, dtype):
 
 
 def fused_injected(epsilon: float, dtype, *, axes=None):
-    """The injected grouped seam fused (`norm_swiglu.injected_stream_rms_norm`), as `fused_seam` is."""
-    return lambda x, branch, inject, scale: norm_swiglu.injected_stream_rms_norm(
-        x, branch, inject, scale, epsilon, dtype, offset=True, after_cast=False,
-        portable=injected_seam(epsilon, dtype), axes=axes)
+    """The injected grouped seam fused (`norm_swiglu.stream_rms_norm`'s `inject`), as `fused_seam` is."""
+    return lambda x, branch, inject, scale: norm_swiglu.stream_rms_norm(
+        x, branch, scale, epsilon, dtype, offset=True, after_cast=False,
+        portable=injected_seam(epsilon, dtype), inject=inject, axes=axes)
 
 
 def injected_operands(shape, dtype, draw: int = 0):
@@ -490,7 +490,7 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused
-    (`norm_swiglu.injected_stream_rms_norm`): the branch a token's row and the injection a stream's value,
+    (`norm_swiglu.stream_rms_norm`'s `inject`): the branch a token's row and the injection a stream's value,
     each read where its stream's row is: the streams, their norms and every operand's gradient on par with
     XLA's write then grouped norm (check 1), over a masked row and a row of several tiles."""
     dtype = jnp.bfloat16

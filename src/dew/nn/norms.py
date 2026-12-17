@@ -231,7 +231,7 @@ def injected_rms_normalized(x, branch: Injected, scale, epsilon: float, dtype, s
                             axes=None, activation=None):
     """A grouped pre-norm seam a hyper-connection's write joins: `(stream, normed)` for the streams `x`
     `[..., groups, features]` plus the write `branch` (`Injected`) and each group's `rms_normalized` under
-    `scale`, a weight row a group. The fused launch (`norm_swiglu.injected_stream_rms_norm`) reads each
+    `scale`, a weight row a group. The fused launch (`norm_swiglu.stream_rms_norm`'s `inject`) reads each
     stream, the output and the injections once and writes the streams beside their norm, the write never
     formed whole; XLA's write and norm are the portable path and the oracle (`stream_rms_normalized`'s)."""
     from .kernels import norm_swiglu
@@ -247,9 +247,9 @@ def injected_rms_normalized(x, branch: Injected, scale, epsilon: float, dtype, s
                                            fp32_statistics, activation, weight_first)
 
     if chosen == 'pallas':
-        return norm_swiglu.injected_stream_rms_norm(x, branch.output, branch.injection, scale, epsilon, dtype,
-                                                    scale_offset, scale_after_cast, portable, axes=axes,
-                                                    epilogue=activation)
+        return norm_swiglu.stream_rms_norm(x, branch.output, scale, epsilon, dtype, scale_offset,
+                                           scale_after_cast, portable, inject=branch.injection, axes=axes,
+                                           epilogue=activation)
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(x, branch.output, branch.injection, scale)
 

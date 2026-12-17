@@ -675,7 +675,7 @@ def _forward_rows(x, branch, scale, gate, inject=None, collapse=None, *, row_blo
     squares of the rows it normalizes, then the normed rows, the stream `x + branch` where a branch joins, and
     each row's mean square with epsilon, whose inverse root the norm multiplies by. A branch of fewer rows
     joins each of its rows to the next rows in turn, times `inject`, one value a row (`[rows]`) rounded to the
-    stream's dtype before it adds: a hyper-connection's write into its streams (`injected_stream_rms_norm`).
+    stream's dtype before it adds: a hyper-connection's write into its streams (`stream_rms_norm`'s `inject`).
     With `collapse` (`[rows, parts]`), `x` a row's `parts` streams side by side (`[rows, parts * width]`) the
     norm reads as one, their sum at `collapse`'s weights in fp32 rounded to the streams' dtype (`_collapsed`),
     the stream its output. Lowered once a configuration (`tuning.lowered_once`), so a model's same-shape
@@ -1432,7 +1432,7 @@ def norm_stage(equation, shape: tuple[int, ...]) -> NormStage | None:
 
 
 def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *,
-                    axes=None, weight_first: bool = False, epilogue=None):
+                    inject=None, axes=None, weight_first: bool = False, epilogue=None):
     """The pre-norm seam fused: `(stream, y)`, the stream `x + branch` and its RMSNorm, `portable(x, branch,
     scale)` its arithmetic in XLA. The forward reads both addends once and writes the sum beside the norm;
     the reverse takes the stream's own cotangent into the norm's pass, so the sum of the two gradients is
@@ -1443,72 +1443,54 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
     lowers for the assumed GPU within `generation.assumed`, as the GDN kernels decide. Every order of
     derivative goes through `portable` and each level's value through the kernels
     (`derivatives.bind`, `_realized`). `weight_first` folds the weight into the inverse before the rows
-    (`_Norm.weight_first`); `epilogue`, an `elementwise` activation after the norm (`_Norm.epilogue`)."""
+    (`_Norm.weight_first`); `epilogue`, an `elementwise` activation after the norm (`_Norm.epilogue`).
+
+    With `inject`, a grouped seam a hyper-connection's write joins: the streams `x` `[..., groups,
+    features]`, the stream `x + inject[..., None] * branch[..., None, :]` (the branch `[..., features]` a row
+    of each token's groups, the injection `[..., groups]` a value a group, their product rounded to the
+    stream's dtype before it adds, as the write's own product rounds) and each group's RMSNorm under `scale`,
+    a weight's row a group (`[groups, features]`) or one row for all; `portable(x, branch, inject, scale)`.
+    The forward writes the streams beside their norm (`rows.reduce_rows`' spread operands), the injected
+    branch never formed whole; the reverse sums the branch's and the injection's cotangents from the
+    streams' in fp32 (over the groups, over the features)."""
     if branch is None:
         return x, rms_norm(x, scale, epsilon, dtype, offset, after_cast,
                            lambda x, scale: portable(x, None, scale)[1], axes=axes, weight_first=weight_first,
                            epilogue=epilogue)
     norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
                                                                      epilogue=epilogue)
+    operands = (x, branch, scale) if inject is None else (x, branch, inject, scale)
 
-    def forward(x, branch, scale):
-        outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm)
+    def forward(x, branch, *rest):
+        *injected, scale = rest
+        outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm,
+                                                     inject=injected[0] if injected else None)
         return outputs, (outputs[0], mean_square)
 
     def backward(saved, operands, cotangents, **hooked):
         stream, mean_square = saved
+        _, branch, *injected, scale = operands
         ds, dy = map(_cotangent, cotangents)
-        dstream, _, dscale, _, fused = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
-                                                          norm, **hooked)
-        # The sum's two addends share its cotangent: one buffer, read by both, a narrower branch's in its
-        # own dtype.
-        gradients = (dstream, dstream.astype(operands[1].dtype), dscale)
-        return (gradients, fused) if hooked else gradients
-
-    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_Stored(portable, norm, 2)),
-                 _realized(forward, _typed(backward, parameters=1), hooking=True))
-    return _per_shard(local, axes, (x, branch, scale), (False, False, True), _norm_whole(x, scale, None))
-
-
-def injected_stream_rms_norm(x, branch, inject, scale, epsilon: float, dtype, offset: bool, after_cast: bool,
-                             portable, *, axes=None, weight_first: bool = False, epilogue=None):
-    """A grouped pre-norm seam a hyper-connection's write joins, fused: `(stream, y)` for the streams `x`
-    `[..., groups, features]`, the stream `x + inject[..., None] * branch[..., None, :]` (the branch
-    `[..., features]` a row of each token's groups, the injection `[..., groups]` a value a group, their
-    product rounded to the stream's dtype before it adds, as the write's own product rounds) and each group's
-    RMSNorm under `scale`, a weight's row a group (`[groups, features]`) or one row for all; `portable(x,
-    branch, inject, scale)` its arithmetic in XLA. The forward reads each stream, the branch and the injection
-    once and writes the streams beside their norm (`rows.reduce_rows`' spread operands), the injected branch
-    never formed whole; the reverse takes the streams' own cotangent into the norm's pass, as
-    `stream_rms_norm`'s, and sums the branch's and the injection's cotangents from it in fp32 (over the
-    groups, over the features). Every order of derivative goes through `portable`, as `stream_rms_norm`'s."""
-    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
-                                                                     epilogue=epilogue)
-
-    def forward(x, branch, inject, scale):
-        outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm, inject=inject)
-        return outputs, (outputs[0], mean_square)
-
-    def backward(saved, operands, cotangents, **hooked):
-        stream, mean_square = saved
-        _, branch, inject, scale = operands
-        ds, dy = map(_cotangent, cotangents)
+        dstream, _, dscale, dinject, fused = _rms_backward_call(
+            stream, scale, None, mean_square, dy, ds, norm, branch=branch if injected else None, **hooked)
+        if not injected:
+            # The sum's two addends share its cotangent: one buffer, read by both, a narrower branch's in
+            # its own dtype.
+            gradients = (dstream, dstream.astype(branch.dtype), dscale)
+            return (gradients, fused) if hooked else gradients
         # The write's rounding passes its cotangent on unchanged: the injection's is the streams' times the
         # branch summed over the features, in the norm's reverse launch as it forms the streams' (`branch`),
         # never read back; the branch's the streams' times each group's injection summed over the groups, in
         # fp32 from the streams' cotangent. Each rounded to its operand's dtype once any shards' partials are
         # summed (`_typed`).
-        dstream, _, dscale, dinject, fused = _rms_backward_call(stream, scale, None, mean_square, dy, ds,
-                                                                norm, branch=branch, **hooked)
-        dbranch = jnp.sum(dstream.astype(jnp.float32) * inject.astype(jnp.float32)[..., None], axis=-2)
+        dbranch = jnp.sum(dstream.astype(jnp.float32) * injected[0].astype(jnp.float32)[..., None], axis=-2)
         gradients = (dstream, dbranch, dinject, dscale)
         return (gradients, fused) if hooked else gradients
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_Stored(portable, norm, 3)),
+                           meaning=_Stored(portable, norm, len(operands) - 1)),
                  _realized(forward, _typed(backward, parameters=1), hooking=True))
-    return _per_shard(local, axes, (x, branch, inject, scale), (False, False, False, True),
+    return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
                       _norm_whole(x, scale, inject))
 
 
