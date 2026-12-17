@@ -478,18 +478,23 @@ def student_gradient(objective, params, batch):
         {**params, "params": trainable}, batch, step_at())[0])(params["params"])
 
 
-def test_a_tiled_distillation_trains_on_a_mesh_whose_every_axis_is_explicit():
-    """A trainer of a tiled distillation at its scalar temperature on devices whose every axis is Explicit
-    (`MeshSpec(explicit=MESH_AXES)`), its rows split over the data axis: it takes its step (row 17396: the
-    temperature spread over the tokens entered the head's map replicated where its spec split it, which a
-    map whose every axis is Explicit refuses)."""
-    from dew.mesh import MESH_AXES
+@pytest.mark.mesh(devices=2)
+def test_a_tiled_distillation_scores_on_a_mesh_whose_every_axis_is_explicit():
+    """A tiled distillation at its scalar temperature, its rows split over two devices of a mesh whose every
+    axis is Explicit (`jax.make_mesh`'s data axis alone, which the head's map makes manual whole, where a
+    `MeshSpec`'s size-one axes stay Auto), its parameters replicated: its loss and gradient finite (row
+    17396: the temperature spread over the tokens entered the head's map replicated where its spec split it,
+    which a map whose every axis is Explicit refuses)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
-    objective, _, _ = mesh_distillation(tied=False)
-    tokens = jax.random.randint(jax.random.key(1), (2 * jax.device_count(), 9), 1, 64, jnp.int32)
-    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(explicit=MESH_AXES))
-    state = trainer.fit(fixed({TEXT_KEY: tokens}), steps=1, log_every=100)
-    assert int(state.step) == 1
+    objective, params, batch = mesh_distillation(tied=False)
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        params = jax.device_put(params, NamedSharding(mesh, P()))
+        batch = jax.device_put(batch, NamedSharding(mesh, P("data")))
+        loss, gradient = jax.jit(jax.value_and_grad(lambda trainable: objective.scalar_loss(
+            {**params, "params": trainable}, batch, step_at())[0]))(params["params"])
+    assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves((loss, gradient)))
 
 
 @pytest.mark.mesh(devices=2)
