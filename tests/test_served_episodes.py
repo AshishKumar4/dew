@@ -245,7 +245,7 @@ def test_a_scheduled_cohort_served_over_pages_records_its_samplers_heads_as_draw
     records each action's head as the policy drawing every turn whole records it (row 17547: the served
     turns' generation dropped the heads, and the objective refused the cohort)."""
     from dew.objectives.rl import GRPOObjective
-    from dew.objectives.rl.scheduler import RolloutScheduler
+    from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous
 
     model = attention_model().with_kv_cache(KVCache(page_size=PAGE))
     sampling = replace(GREEDY, eos_token_ids=tuple(range(1, VOCAB)), head=4)
@@ -255,7 +255,9 @@ def test_a_scheduled_cohort_served_over_pages_records_its_samplers_heads_as_draw
         policy, conversations, lambda episode: 1.0,
         objective=GRPOObjective(model, seq_len=PROMPT + RESPONSE, score_centering=True),
         max_prompt_tokens=PROMPT, max_new_tokens=RESPONSE, max_turns=TURNS, sampling=sampling).acquisition
-    assert acquisition.collector.cache is not None, "the cohort served over its model's pages"
+    assert isinstance(acquisition, Synchronous)
+    drawing = acquisition.collector
+    assert isinstance(drawing, EpisodeCollector) and drawing.cache is not None, "served over its pages"
 
     def heads(drawing: EpisodeCollector) -> list:
         snapshot = Snapshot(variables, 0, 0, jax.random.key(23))
@@ -263,7 +265,7 @@ def test_a_scheduled_cohort_served_over_pages_records_its_samplers_heads_as_draw
                 for episode in drawing.episodes(snapshot, [Task("31")], GROUPS)
                 for transition in episode.transitions]
 
-    served = heads(acquisition.collector)
+    served = heads(drawing)
     whole = heads(EpisodeCollector(policy, conversations, lambda episode: 1.0, PROMPT, RESPONSE, TURNS,
                                    sampling=sampling))
     assert served and all(ids is not None for _, ids, _ in served), served
