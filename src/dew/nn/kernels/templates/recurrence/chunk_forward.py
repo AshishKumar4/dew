@@ -110,12 +110,10 @@ def _aligned_runs(starts, bound: int, chunk: int) -> jax.Array:
     tail = jnp.take_along_axis(split, after, axis=1)
     last = jnp.where(after < per_row, after - 1 + tail, per_row - 1)
     index = jnp.arange(count)[None, :]
-    return walks_table(Walked._make([
-        *(x.reshape(-1) for x in (
-            jnp.where(live, rows * per_row + first, 0), jnp.where(live, last - first + 1, 0),
-            jnp.broadcast_to(rows, first.shape), live & (index == 0), live & (after >= per_row),
-            live & (index > 0) & jnp.take_along_axis(split, jnp.minimum(first, per_row), axis=1),
-            live & tail)), jnp.zeros(batch * count, jnp.int32)]))
+    return walks_table(*(x.reshape(-1) for x in (
+        jnp.where(live, rows * per_row + first, 0), jnp.where(live, last - first + 1, 0),
+        jnp.broadcast_to(rows, first.shape), live & (index == 0), live & (after >= per_row),
+        live & (index > 0) & jnp.take_along_axis(split, jnp.minimum(first, per_row), axis=1), live & tail)))
 
 
 def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=None, *, chunk: int,
@@ -151,19 +149,18 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
     span = tables.unpacked(chunked_launch.Span, lambda i: jnp.asarray(spans.spans)[:, i])
     chunks, taken = table.taken.shape[0], table.taken
     sizes = -(-span.tokens // chunk)
-    live = span.tokens > 0
-    none = jnp.zeros_like(sizes)
-    sequences = walks_table(Walked(jnp.cumsum(sizes) - sizes, sizes, span.memory,
-                                   live & (span.takes == 1), live & (span.gives == 1), none, none, none))
+    live, firsts = span.tokens > 0, jnp.cumsum(sizes) - sizes
     if forked:
         # A row's documents' chunks follow one another (`cu_seqlens`' order): its walk their first's on.
         row = jnp.clip(span.memory, 0, batch - 1)
-        opening = jax.ops.segment_min(jnp.where(live, jnp.cumsum(sizes) - sizes, chunks), row,
-                                      num_segments=batch)
+        opening = jax.ops.segment_min(jnp.where(live, firsts, chunks), row, num_segments=batch)
         walked = jax.ops.segment_sum(jnp.where(live, sizes, 0), row, num_segments=batch)
-        sequences = walks_table(Walked(opening, walked, jnp.arange(batch), jnp.ones(batch, jnp.int32),
-                                       jnp.ones(batch, jnp.int32), jnp.zeros(batch, jnp.int32),
-                                       jnp.zeros(batch, jnp.int32), jnp.zeros(batch, jnp.int32)))
+        ones, zeros = jnp.ones(batch, jnp.int32), jnp.zeros(batch, jnp.int32)
+        sequences = walks_table(opening, walked, jnp.arange(batch), ones, ones, zeros, zeros)
+    else:
+        none = jnp.zeros_like(sizes)
+        sequences = walks_table(firsts, sizes, span.memory, live & (span.takes == 1),
+                                live & (span.gives == 1), none, none)
     place = jnp.arange(chunk)
     real = (place[None, :] < taken[:, None]).reshape(-1)
     index = jnp.where(real, (table.start[:, None] + place[None, :]).reshape(-1), tokens)

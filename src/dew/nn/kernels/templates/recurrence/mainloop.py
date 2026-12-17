@@ -1340,8 +1340,9 @@ def walk_stores(family: mosaic.Family, stores: int):
     """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
     `before()` ahead of each waits until at most `stores - 1` of the thread's stores still read their tiles,
     the oldest of them the same tile's in the step before, so a step's stores overlap the next step's work
-    (waited out each, the states walk stalled on them). `sequence_walk` waits them out after its last
-    step."""
+    (waited out each, the states walk stalled on them). `stores` are those every step of the program makes:
+    counted a store it never makes, its own tile's last copy stays in flight past the wait, its next write
+    racing it. `sequence_walk` waits them out after its last step."""
     return lambda: family.store_wait(stores - 1)
 
 
@@ -2101,16 +2102,17 @@ class Walked[C: tables.Column](NamedTuple):
         return (n == self.first) & (self.quiet_first > 0)
 
 
-def walks_table(walked: Walked) -> jax.Array:
-    """The walks' table `[N, 8]` int32 of `walked`'s sequences (its `live` column unread): those of chunks
-    past zero first, the longest first, then the rest, each row's `live` their count. A table sized by its
-    documents' bound holds mostly empty sequences (at a 32k-token row without one, 512 a row, its documents a
-    few dozen), which its walks walk none of (`lane_walks`, `sequence_live`); a lane taking every lanes-th
-    of them, longest first, walks at most the longest one's chunks past their mean a lane."""
-    chunks = jnp.asarray(walked.chunks)
-    order = jnp.argsort(-chunks, stable=True)
-    count = jnp.broadcast_to(jnp.sum(chunks > 0, dtype=jnp.int32), chunks.shape)
-    return tables.packed(Walked._make([*(jnp.asarray(column)[order] for column in walked[:-1]), count]))
+def walks_table(first, chunks, row, takes, gives, quiet_first, quiet_last) -> jax.Array:
+    """The walks' table `[N, 8]` int32 of the sequences of these columns (`Walked`'s, `live` its own): those
+    of chunks past zero first, the longest first, then the rest, each row's `live` their count. A table
+    sized by its documents' bound holds mostly empty sequences (at a 32k-token row without one, 512 a row,
+    its documents a few dozen), which its walks walk none of (`lane_walks`, `sequence_live`); a lane taking
+    every lanes-th of them, longest first, walks at most the longest one's chunks past their mean a lane."""
+    columns = [jnp.asarray(column)
+               for column in (first, chunks, row, takes, gives, quiet_first, quiet_last)]
+    order = jnp.argsort(-columns[1], stable=True)
+    count = jnp.broadcast_to(jnp.sum(columns[1] > 0, dtype=jnp.int32), columns[1].shape)
+    return tables.packed(Walked._make([*(column[order] for column in columns), count]))
 
 
 def walked_live(table: int, looping: bool) -> Callable:

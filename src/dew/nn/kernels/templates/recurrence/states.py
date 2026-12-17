@@ -335,8 +335,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     slices, walkers, walked_width = key_width // call.block, tiles.walkers, bv * tiles.walkers
     batch, initial = h0.shape[0] // (call.heads * width), Operand(h0.shape[0], 1, jnp.dtype(jnp.float32))
     # Where the keys take the write gate, the corrected values are the values as given: none stored.
-    stores_corrected = not (call.gated_keys or plain)
-    bound = sequences.shape[0]
+    stores_corrected, bound = not (call.gated_keys or plain), sequences.shape[0]
 
     def program(lanes, at, k_ref, w_ref, u_ref, *refs, streams, staging, landing):
         prefix_refs, (beta_ref, h0_ref, seq_ref, taken_ref, *refs) = refs[:len(prefix)], refs[len(prefix):]
@@ -357,8 +356,10 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         prefetch = (functools.partial(_prefetched_ends, call, prefix_refs, h) if call.per_key
                     else functools.partial(_prefetched, walk_call, prefix_refs,
                                            None if delta or plain else beta_ref, h))
-        # Each key slice's part of the memory and, where stored, the corrected values, a store each in flight.
-        before_store = walk_stores(family, memory_stores(walk_call) + int(stores_corrected))
+        # The memory's parts, and the corrected values where every program stores them (a split key head's
+        # first key block alone does: its stores the others'), a store each in flight (`walk_stores`).
+        unsplit = stores_corrected and key_width == width
+        before_store = walk_stores(family, memory_stores(walk_call) + unsplit)
 
         def step(role, sequence):
             (staged, scratch), lands = roled(role)
