@@ -878,16 +878,8 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         scratch = halves if _fits(family, target, halves) else ()
     paired = bool(scratch) and not staging
     if direct:
-        # Its programs those the multiprocessors hold at once (a pair's two CTAs one program), a reverse's
-        # at most as asked: one wave, each program reading its weight row once and walking its residue's
-        # rows (`_Reduction.run`), at most as many as they are.
-        # The device's CTA slots, then a pair's two CTAs a program each (a pair staging half of a 65536-wide
-        # row's 128 KiB holds one CTA a multiprocessor: half its multiprocessors' programs), a residue's
-        # share of them.
-        slots = (target.multiprocessors or 1) * max(1, held_programs(target, columns, live, scratch=scratch))
-        most = max(1, slots // (2 if paired else 1) // period)
-        groups = whole_programs(target, size, width, period, min(groups, most) if reverse else most,
-                                mosaic=mosaic) or groups
+        groups = _wave(target, size, width, period, columns, live, scratch, paired=paired,
+                       asked=groups if reverse else None, mosaic=mosaic)
     count = groups * period
     # A warpgroup's programs each walk their residue's rows in turn, the first ones a row more where they
     # take them unevenly (`_Reduction.uneven`): one wave whatever the rows' count.
@@ -913,6 +905,21 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
                           interpret=interpret, scratch=scratch, cluster=2 if paired else 1)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+def _wave(target, size: int, width: int, period: int, columns: int, live: int, scratch: tuple, *,
+          paired: bool, asked: int | None, mosaic: bool) -> int:
+    """A warpgroup row walk's programs a residue of `period`: those its device holds at once, one wave, each
+    reading its weight row once and walking its residue's rows (`_Reduction.run`), at most as many as they
+    are and, a reverse's, as it `asked`: the device's CTA slots (`held_programs`), then a pair's two CTAs a
+    program each (a pair staging half of a 65536-wide row's 128 KiB holds one CTA a multiprocessor: half its
+    multiprocessors' programs), a residue's share of them."""
+    slots = (target.multiprocessors or 1) * max(1, held_programs(target, columns, live, scratch=scratch))
+    most = max(1, slots // (2 if paired else 1) // period)
+    found = whole_programs(target, size, width, period, most if asked is None else min(asked, most),
+                           mosaic=mosaic)
+    assert found is not None  # a warpgroup walk's (`reduce_rows`' `warpgroup`)
+    return found
 
 
 PAIRED_TILE = (64, 8)
@@ -1076,6 +1083,26 @@ class _Reduction:
                                    mask=True if mask is None else mask)
         return self.summed(values, mask), carry, start, at, mask
 
+    def held_weights(self, scale, saved, residue, steps: int):
+        """A forward's weight row where its row is one tile, read once a program, its every row its own;
+        None elsewhere (a reverse's registers hold its gradient's partial row beside it instead: held across
+        its rows, the weight spilled a 2048-wide gated norm's reverse at its 128)."""
+        if scale is None or steps != 1 or saved is not None:
+            return None
+        return self.span(0).load(scale, None if len(scale.shape) == 1 else residue).astype(jnp.float32)
+
+    def wrote_along(self, alongs, sums, row) -> None:
+        """The map's sums along a row (`along`) written at it: each rounded once to its output's dtype, at
+        its row (and its place among the row's)."""
+        sums = iter(sums)
+        for out, each in zip(alongs, self.along, strict=True):
+            for place in ((row,) if each.count is None else ((row, k) for k in range(each.count))):
+                value = next(sums).astype(out.dtype)
+                if self.direct:
+                    out[place] = value[0]
+                else:
+                    triton.store(out.at[place], value, mask=row < self.size)
+
     def walks(self, group):
         """The trips a program of `group` walks: its residue's rows' share of the programs', the first
         `rest` a row more on an uneven walk (a bound uniform across the program and its pair)."""
@@ -1102,12 +1129,7 @@ class _Reduction:
         lo, hi = (rank * (steps // 2), (rank + 1) * (steps // 2)) if self.paired else (0, steps)
         held_from = lo * self.columns
 
-        # A forward's row of one tile reads its weight's once, its program's every row its own (a reverse's
-        # registers hold its gradient's partial row beside it instead: held across its rows, the weight
-        # spilled a 2048-wide gated norm's reverse at its 128).
-        weights = None
-        if scale is not None and steps == 1 and saved is None:
-            weights = self.span(0).load(scale, None if len(scale.shape) == 1 else residue).astype(jnp.float32)
+        weights = self.held_weights(scale, saved, residue, steps)
 
         def step(i, accumulated):
             first = (i * self.groups + group) * self.height * self.period + residue
@@ -1167,15 +1189,7 @@ class _Reduction:
             summands = sum(each.summands for each in self.along)
             started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in range(summands)))
             held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
-            sums = iter(sums)
-            for out, each in zip(alongs, self.along, strict=True):
-                # Each sum rounded once to its output's dtype, at its row (and its place among the row's).
-                for place in ((row,) if each.count is None else ((row, k) for k in range(each.count))):
-                    value = next(sums).astype(out.dtype)
-                    if self.direct:
-                        out[place] = value[0]
-                    else:
-                        triton.store(out.at[place], value, mask=row < self.size)
+            self.wrote_along(alongs, sums, row)
             return held
 
         if partial and steps > 1:

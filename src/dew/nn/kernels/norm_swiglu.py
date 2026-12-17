@@ -51,7 +51,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Hashable
-from typing import ClassVar, NamedTuple, Protocol
+from typing import Any, ClassVar, NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -419,6 +419,14 @@ def whole_rows(first, axes, whole: int) -> tuple:
               for dim in range(lead)]
     entries = tuple(None if not named else named[0] if len(named) == 1 else named for named in joined)
     return first, entries, placed
+
+
+@overload
+def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | None = None) -> Any: ...
+
+
+@overload
+def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, ...]) -> tuple: ...
 
 
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
