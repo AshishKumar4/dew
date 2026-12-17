@@ -6,7 +6,7 @@ residual after a rejection and the bonus together, held to the target's own
 chances by the sampling gate (tests/sampling_gate.py). The cache is checked
 against greedy sampling on real models: with a zero temperature the target's
 point mass wins every rejection, so a block has to emit exactly the greedy
-walk, which it can only do if the state it replays after a rejection is the
+walk, which it can only do if the state it keeps after a rejection is the
 state the accepted prefix would have left.
 """
 
@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import checkify
 from model_support import attending, decoder
 
 from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, generate
@@ -115,8 +116,8 @@ with its budget."""
 def test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind, case):
     """A LongRoPE crossing rebuilds every cache the decode keeps (`decode_ops`), a prediction depth's or
     a block drafter's with the trunk's, so speculating across it at zero temperature emits the greedy
-    walk (`greedy_walk`). A row whose candidates would cross keeps none and walks its block's one token
-    (`strategies.block_step`), crossing in the replay of what the block emits; a prompt that starts so
+    walk (`greedy_walk`). A row whose candidates would cross feeds its block's first token alone and walks
+    the one after it (`strategies.block_step`), crossing in the block's one verify; a prompt that starts so
     walks a token a block and still fills its budget. Each case a test of its own, its programs its own
     (ledger 3892: DSpark's two took 168 s in one test)."""
     model, params = longrope_speculator(kind)
@@ -127,6 +128,91 @@ def test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind, 
     np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
                                   greedy_walk(model, params, prompts, steps))
     np.testing.assert_array_equal(np.asarray(speculated.lengths), steps)
+
+
+def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
+    """`ops` whose prediction depth drafts the target's greedy walk `walk` `[rows, places]` after a prompt
+    of `prompt` tokens, but a token off it at each response place a row's `wrong` `[rows, places]` marks,
+    which the target refuses, so each row keeps its own count of each block: each draft's logits all -inf
+    but its candidate's, its states and caches its own."""
+    propose = ops.propose
+
+    def controlled(state, hidden, tokens, embeds, valid, positions, depth, phase):
+        state, logits, states = propose(state, hidden, tokens, embeds, valid, positions, depth, phase)
+        if phase != "draft":
+            return state, logits, states
+        # The candidate after the token fed at `positions` sits at the response place past it.
+        place = jnp.clip(positions + 1 - prompt, 0, walk.shape[1] - 1)
+        rows = jnp.arange(walk.shape[0])[:, None]
+        token = jnp.where(wrong[rows, place], (walk[rows, place] + 1) % logits.shape[-1], walk[rows, place])
+        picked = jnp.arange(logits.shape[-1]) == token[..., None]
+        return state, jnp.where(picked, 0.0, -jnp.inf).astype(logits.dtype), states
+
+    return dataclasses.replace(ops, propose=controlled)
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel"])
+def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind):
+    """A block feeds each row's pending token and its candidates to the target once (`block_step`) and
+    keeps the states after the tokens it accepts (`DecodeOps.commit`): at zero temperature, its prediction
+    depth drafting the greedy walk but where a row's pattern puts a token off it (no candidate, every third
+    place, every candidate), so the rows keep their own counts of each block, every row emits the greedy
+    walk (`greedy_walk`), a gated delta net's state and convolution window, and a Mamba-2 branch's beside
+    attention, each as its accepted tokens left it; and a block runs the target once (row 17289)."""
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState
+    from dew.sampling.strategies import block_step
+    from dew.sampling.text import decode_ops, prefill_state
+
+    model = predictor(kind)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
+    (rows, prompt), steps, block = prompts.shape, 8, 3
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    walk = greedy_walk(model, params, prompts, steps + block)
+    places = np.arange(walk.shape[1])
+    wrong = np.stack([np.zeros(places.shape, bool), places % 3 == 1, np.ones(places.shape, bool)])
+    plan = Speculative(block=block)
+    transforms, finishing, _ = Sampling(temperature=0.0, strategy=plan).components()
+    chain, finish = decoding.chain(transforms), decoding.finish(finishing)
+    verified = []
+
+    def ops_of():
+        ops = controlled_depths(decode_ops(model, params, 0, 1), jnp.asarray(walk), prompt,
+                                jnp.asarray(wrong))
+
+        def counted(*args, **options):
+            verified.append(options)
+            return ops.verify(*args, **options)
+
+        return dataclasses.replace(ops, verify=counted)
+
+    def opened(prompts):
+        ops = ops_of()
+        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+        start = StepState(tokens=jnp.concatenate([prompts, jnp.zeros((rows, steps), jnp.int32)], axis=1),
+                          valid=jnp.concatenate([jnp.ones(prompts.shape, bool),
+                                                 jnp.zeros((rows, steps), bool)], axis=1),
+                          step=jnp.zeros(rows, jnp.int32), active=real,
+                          keys=jax.random.split(jax.random.key(0), rows), prompt_width=prompt)
+        return ops, state, start
+
+    def speculated(prompts):
+        ops, state, start = opened(prompts)
+        return plan(state, start, ops, chain, finish, steps, 1).tokens
+
+    error, tokens = jax.jit(checkify.checkify(speculated, errors=checkify.user_checks))(prompts)
+    error.throw()
+    np.testing.assert_array_equal(np.asarray(tokens), walk[:, :steps])
+    verified.clear()
+
+    def one_block(prompts):
+        ops, state, start = opened(prompts)
+        return block_step(state, start, jnp.zeros(rows, bool), plan, ops, chain, finish, steps).tokens
+
+    jax.eval_shape(checkify.checkify(one_block, errors=checkify.user_checks), prompts)
+    assert [options.get("staging") for options in verified] == [True]
 
 
 def longrope_speculator(kind: str):
@@ -247,3 +333,110 @@ def pair_law(model):
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
         second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
+
+
+def test_a_row_holding_its_pending_token_draws_no_opening_token():
+    """A row whose last block left its token pending (`DecoderState.pending`) feeds it as its block's first
+    candidate and draws none at the block's opening: under a chain no draw of which repeats a token
+    (`NoRepeatNGram(1)` after `TopK(1)`), the opening draw from the logits before the pending token, over a
+    history already holding it, was left nothing to draw and refused, though its draw was discarded (row
+    17289's review). A decoder whose every layer is silent, its stream the token's embedding, and whose
+    head reads each token as the next, walks without a repeat, and its speculative walk draws its tokens."""
+    from flax import linen as nn
+
+    from dew.sampling.decoding import NoRepeatNGram, TopK
+
+    model = predictor("attention", tie_embeddings=False)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    drawn_params = nn.unbox(jax.jit(model.init)(jax.random.key(0), prompts))["params"]
+    # Every layer and depth silent but its norms, its stream the token's embedding, a row a token.
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: leaf if "scale" in jax.tree_util.keystr(path) else jnp.zeros_like(leaf),
+        drawn_params)
+    tokens = jnp.eye(model.vocab_size, model.emb_features)
+    params["embed_tokens"]["embedding"] = tokens
+    params["lm_head"]["kernel"] = jnp.roll(tokens, 1, axis=0).T
+    sampling = Sampling(logits=(TopK(1), NoRepeatNGram(1)))
+    walked = generate(model, {"params": params}, prompts, 6, key=jax.random.key(1), sampling=sampling)
+    # Each token's successor, its row's history holding none of them.
+    np.testing.assert_array_equal(np.asarray(walked.tokens)[:, 3:], prompts[:, -1:] + np.arange(1, 7))
+    speculated = generate(model, {"params": params}, prompts, 6, key=jax.random.key(1),
+                          sampling=dataclasses.replace(sampling, strategy=Speculative(block=2)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
+
+
+def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
+    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
+    token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
+    operands, `decode_kernel`): lowered for an sm103, the verify makes every custom call one decode token
+    makes, each of its shapes (row 17289's review: its tokens ran the portable recurrence or the stepped rule
+    alone, the decode token's fused kernel switched off by the staging)."""
+    import collections
+
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.sampling.text import decode_ops, prefill_state
+
+    # A gated delta net at a head's widths its fused decode kernel takes.
+    mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+                               linear_value_head_dim=128)
+    model = decoder().clone(mixer=mixer, max_seq_len=16)
+    rows, block = 4, 3
+    ids = jnp.ones((rows, 8), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
+                                                        decode_ops(model, params, 0, None))[0], params)
+
+    def decoded(params, state, token):
+        return decode_ops(model, params, 0, None).advance(state, token, jnp.ones(rows, bool)).logits
+
+    def verified(params, state, tokens):
+        return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
+                                                         rebuilds=False, staging=True)[1]
+
+    calls = []
+    with generation.assumed("sm103"):
+        for step, width in ((decoded, ()), (verified, (block,))):
+            given = jnp.zeros((rows, *width), jnp.int32)
+            lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
+            # Each launch by its kernel and the shapes it reads and writes: the fused token's apart from the
+            # stepped rule's alone.
+            calls.append(collections.Counter((call.target, call.operands, call.results)
+                                             for call in custom_calls(lowered)))
+    token, staged = calls
+    assert token and staged >= token, (token, staged)
+
+def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
+    """Under a staged call (a speculative block's one verify, `kv_cache.staged`), a cache leaf written after
+    the call's last token alone is refused, since a commit keeping fewer of its tokens would keep the
+    rejected ones' write in it: a leaf kept after each token (a leading axis of them, in `STAGED`) and one
+    written at its tokens' places behind the row's cursor (`positioned`) are taken (row 17289's review: a
+    mixer's rolling state written so was committed as the call left it)."""
+    from flax import linen as nn
+
+    from dew.nn.kv_cache import STAGED, Opened, cache_variables, is_staged, kept, staged
+
+    class Rolling(nn.Module):
+        written: str
+
+        @nn.compact
+        def __call__(self, x):
+            held = cache_variables(self, {"state": Opened((x.shape[0],), jnp.float32)})["state"]
+            steps = held.value + jnp.cumsum(x, axis=1).T
+            every = self.written == "every token" and is_staged()
+            kept(held, steps if every else steps[-1], "state", positioned=self.written == "positioned")
+            return x
+
+    x = jnp.ones((2, 3), jnp.float32)
+    for written in ("every token", "positioned", "after the call"):
+        module = Rolling(written)
+        cache = module.apply({}, x, mutable=["cache"])[1]
+        with staged():
+            if written == "after the call":
+                with pytest.raises(ValueError):
+                    module.apply(cache, x, mutable=["cache", STAGED])
+                continue
+            _, held = module.apply(cache, x, mutable=["cache", STAGED])
+        assert (STAGED in held) == (written == "every token"), (written, held)

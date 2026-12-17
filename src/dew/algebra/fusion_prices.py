@@ -19,7 +19,7 @@ from jax._src import config as jax_config
 from dew import _cache, _code, _facts
 from dew.algebra import terms
 from dew.nn.kernels import generation, targets, tuning, verdict_store
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 
 _log = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
 
     try:
         # This is evaluated lazily by the store only when the installation is sealed.
-        return report._sealed_key(stated)
+        return verdict_store.sealed_key(stated)
     except _Unstated as rejected:
         _log.debug("fusion price not keyed: %s", rejected)
         return None
@@ -198,7 +198,7 @@ def _reader(name: str, args: tuple) -> Callable | None:
     from dew.nn import precision
     from dew.nn.kernels.templates import base
 
-    for reader, kinds in ((report.refusals_of, (str,)), (generation.kernel_named, (str,)),
+    for reader, kinds in ((refusals.refusals_of, (str,)), (generation.kernel_named, (str,)),
                           (precision.wide_cpu_arithmetic, ()), (generation.cutlass_architecture, (int, int)),
                           (generation.gpu_placed, ()), *((setting, ()) for setting in base.SETTINGS)):
         typed = len(args) == len(kinds) and all(map(isinstance, args, kinds))

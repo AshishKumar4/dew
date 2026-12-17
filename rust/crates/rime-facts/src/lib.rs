@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod exact;
 pub mod nvgpu_lean;
 pub mod op_work;
 pub mod work;

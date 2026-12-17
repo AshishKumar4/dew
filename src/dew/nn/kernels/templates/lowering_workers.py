@@ -561,9 +561,9 @@ def _pickled(value, named: tuple) -> bytes:
 
 @dataclasses.dataclass(frozen=True)
 class _Placed:
-    """A device a launch's state holds (the device it certifies on, `report.certifying`) as its recipe carries
-    it, which no pickle does: by its id among its placement's devices, its worker's compile-only device of
-    that id in its place (`_unplaced`)."""
+    """A device a launch's state holds (the device it certifies on, `refusals.certifying`) as its recipe
+    carries it, which no pickle does: by its id among its placement's devices, its worker's compile-only
+    device of that id in its place (`_unplaced`)."""
 
     id: int
 
@@ -627,7 +627,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     import tokamax
     from flax import linen as nn
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names, report
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
@@ -635,7 +635,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
                                                               jax.sharding.AxisType.Manual))
     arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
         lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf, recipe.arguments))
-    provider = _Making(recipe.directory, report.kernel_identity)
+    provider = _Making(recipe.directory, launch_names.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}
 

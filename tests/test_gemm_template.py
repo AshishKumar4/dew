@@ -439,8 +439,9 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
 
     shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
               jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16))
-    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
-        jax.eval_shape(summed, *shapes)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launched:
+            jax.eval_shape(summed, *shapes)
         capable = gemm.epilogue_capable(*shapes, out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
                                         group_sizes=sizes)
     [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]

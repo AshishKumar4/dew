@@ -18,6 +18,10 @@
 --start-from=rime_facts::work::Chain::outlasts
 --start-from=rime_facts::work::kept_chains
 --start-from=rime_facts::work::chain_room
+--start-from=rime_facts::exact::ExactSum::new
+--start-from=rime_facts::exact::ExactSum::reset
+--start-from=rime_facts::exact::ExactSum::add
+--start-from=rime_facts::exact::ExactSum::finish
 --start-from=rime_facts::work::parallel_chains
 --start-from=rime_facts::work::followed_chains
 --start-from=rime_facts::work::by_buffer_add

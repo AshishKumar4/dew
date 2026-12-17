@@ -787,7 +787,7 @@ def route_marks() -> tuple[tuple[_Routes, int], ...]:
 
 def withdrawn(marks: tuple[tuple[_Routes, int], ...]) -> None:
     """The routes each collection of `marks` (`route_marks`) recorded since, dropped: an abandoned trace's,
-    whose program none runs (a trace a settle refused, `report.settled_trace`)."""
+    whose program none runs (a trace a settle refused, `refusals.settled_trace`)."""
     for collected, held in marks:
         del collected.found[held:]
 

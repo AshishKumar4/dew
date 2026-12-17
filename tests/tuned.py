@@ -7,7 +7,7 @@ from collections.abc import Collection
 
 import jax
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, tuning_run
 
 
 def _traced(function, *args) -> tuning.Seen:
@@ -36,9 +36,9 @@ def each_config(kernel, function, *args) -> list:
     """Each pin of `kernel` the gate holds `function(*args)`'s launches of it at, as they trace (no lowering,
     which an interpreter's ordered callbacks refuse): `(pin, config)`, the pin a launch's key
     (`tuning.pinned`'s `(op, key)`, as the store keys the launch), the config each its launches there take or
-    a tuning run times of their variants there (`tuning._candidates`), which each of them may be pinned to
-    and timed at (`tuning._timeable`): every launch's configs at its own key, a config one launch refuses no
-    bar to another's (a forward's tile its transposed gradient spills, a scaled attention forward's its
+    a tuning run times of their variants there (`tuning_run._candidates`), which each of them may be pinned to
+    and timed at (`tuning_run._timeable`): every launch's configs at its own key, a config one launch refuses
+    no bar to another's (a forward's tile its transposed gradient spills, a scaled attention forward's its
     common one's at the same key); in key, op and field order (`configs_by_kernel`'s)."""
     return configs_by_kernel(function, *args, kernels=(kernel,)).get(kernel, [])
 
@@ -55,9 +55,10 @@ def configs_by_kernel(function, *args, kernels: Collection[type] | None = None) 
     pins: dict = {}
     for pin, launches in by_launch.items():
         offered = {observed.config for observed in launches}.union(
-            *(tuning._candidates(observed.op, observed.keyed) for observed in launches)) - {None}
+            *(tuning_run._candidates(observed.op, observed.keyed) for observed in launches)) - {None}
         held = [config for config in offered
-                if all(tuning._timeable(observed.op, observed.arguments, config) for observed in launches)]
+                if all(tuning_run._timeable(observed.op, observed.arguments, config)
+                       for observed in launches)]
         pins.setdefault(type(pin[0]), []).extend((pin, config) for config in held)
     return {kernel: sorted(found, key=lambda each: (repr(each[0][1]), repr(each[0][0]),
                                                     dataclasses.astuple(each[1])))
@@ -72,7 +73,7 @@ def recorded(function, *args) -> list:
 
 def timed(ba) -> tuple:
     """The launch `ba` run on the arrays the tuner times it on, filled into its arguments as the tuner
-    fills them (`tuning.materialized`)."""
-    arrays, fill = tuning.materialized(ba.op, ba)
+    fills them (`tuning_run.materialized`)."""
+    arrays, fill = tuning_run.materialized(ba.op, ba)
     args, kwargs = fill(arrays)
     return ba.op(*args, **kwargs)

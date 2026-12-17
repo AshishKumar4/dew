@@ -458,7 +458,7 @@ def _held_row(block_m: int, block_n: int, *, steps: list[int], shaped: Callable,
         layout, planned = found
         tile = dataclasses.replace(shaped(layout, block_m, block_n, step), stages=planned[0].stages)
         if not candidate(tile):
-            # A tile a compile of this process found spilling (`report.refused`) gives way to the next.
+            # A tile a compile of this process found spilling (`refusals.refused`) gives way to the next.
             continue
         if outputs and ((tile.stages < busy and hooked and layout.stores_chunks)
                         or (tile.stages == busy and layout.feeds_itself and not layout.in_flight)):
