@@ -190,10 +190,22 @@ def replicated(position: bytes) -> Mapping[str, object] | None:
 
 
 def share_parts(held: Mapping[str, object]) -> tuple[Mapping[str, object], Mapping[str, object]]:
-    """A per-share or elastic read's saved position's data plan record (`PLAN`) and Grain iterator, each
-    refused where it is no record: the one parse its reader restores by (`dew.data.readers`), by which an
-    elastic read's position is told whole from a damaged one (`elastic_read`)."""
-    return record(held.get(PLAN), "saved data plan"), record(held.get("iterator"), "saved Grain iterator")
+    """A per-share or elastic read's saved position's data plan record (`PLAN`) and Grain iterator, the
+    fields Dew writes there checked as written: the plan a record of an integer version (one this Dew reads
+    none of is the plan's change, `dew.data.plan.Plan.check`), its counters' format an integer where held,
+    and the iterator a record holding its read's frame, never empty (row 17475: an empty one was taken for
+    another lowering's position). The one parse its reader restores by (`dew.data.readers`), by which an
+    elastic read's position is told whole from a damaged one (`elastic_read`); the iterator's values are
+    its read's own, which only a read of its lowering restores."""
+    plan = record(held.get(PLAN), "saved data plan")
+    integer(plan.get("version"), "saved data plan version")
+    if "counters" in held:
+        integer(held["counters"], "saved counters' format")
+    iterator = record(held.get("iterator"), "saved Grain iterator")
+    if not iterator:
+        raise ValueError("the saved position's Grain iterator holds nothing, where its read writes its "
+                         "frame: it is damaged; resume the run that wrote it with the dataset that wrote it")
+    return plan, iterator
 
 
 def elastic_read(position: bytes) -> Mapping[str, object] | None:
