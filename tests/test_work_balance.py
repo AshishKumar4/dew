@@ -757,6 +757,26 @@ def test_the_delivered_batches_resume_a_position_whose_batches_gained_a_field_as
     assert next(again) == next(read)
 
 
+def test_the_delivered_batches_resume_a_published_envelope_whose_batches_gained_a_field_as_they_read():
+    """The position a read that gave the delivered batches' rows on and batched them again published (Grain's
+    flat map's, untagged: where the batches stood before the one it handed last, that batch handed whole),
+    over batches whose own position gained a field once they had read one: restored on a fresh read, the read
+    goes on with the batch after the one handed (`dew.data.balance._WholeBatches`, row 17497: the envelope
+    was told from the batches' own by the fields the fresh batches' position held, and taken for theirs)."""
+    from dew.data.balance import _WholeBatches
+
+    delivered = _WholeBatches(Growing(pygrain.MapDataset.source(
+        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2)
+    read = delivered.__iter__()
+    next(read)
+    # Where the batches stood before the one handed last, once they had read one, and that one handed whole.
+    stood = read.get_state()["parent"]
+    next(read)
+    again = delivered.__iter__()
+    again.set_state({"parent": stood, "next_index_in_buffer": 2})
+    assert next(again) == next(read)
+
+
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
 def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and

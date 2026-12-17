@@ -383,8 +383,8 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
     an earlier Dew published there untagged, its batches' own as it stands, or that of a read that gave their
     rows on and batched them again at that size (Grain's flat map of the batches under a batch of its rows,
     `LEGACY`: where the batches stood before the one it handed last and that batch's rows it handed, all or
-    none), told apart by the live batches' iterators' own fields down their flat maps' parents (`_legacy`),
-    never a key's name alone, which the batches' may hold too (row 17393: that position was refused)."""
+    none), told apart by how many flat maps' positions the live batches' own nests (`_legacy`), never a key's
+    name alone, which the batches' may hold too (row 17393: that position was refused)."""
 
     def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int):
         super().__init__(parent)
@@ -402,31 +402,21 @@ LEGACY = frozenset({"parent", "next_index_in_buffer"})
 map's), untagged."""
 
 
-def _fields(state: Mapping[str, object], depth: int) -> list[frozenset[str]]:
-    """The fields of a Grain iterator's position and, down its `parent` (Grain's field for the iterator it
-    reads), of each under it, `depth` of them at most (one at least)."""
+def _flat_maps(state: Mapping[str, object]) -> int:
+    """How many flat maps' positions (`LEGACY`'s fields, which Grain's flat map writes and no other) nest one
+    in another from `state` down: a count of the iterators a read's structure stacks, whatever fields the
+    stage under them writes as it reads."""
     parent = state.get("parent")
-    deeper = _fields(parent, depth - 1) if depth > 1 and isinstance(parent, Mapping) else []
-    return [frozenset(state), *deeper]
-
-
-def _spine(state: Mapping[str, object]) -> list[frozenset[str]]:
-    """The fields of a Grain iterator's position and, down its `parent`, of each under a flat map's
-    (`LEGACY`), through the first that is no flat map's, never past it."""
-    parent = state.get("parent")
-    if frozenset(state) == LEGACY and isinstance(parent, Mapping):
-        return [LEGACY, *_spine(parent)]
-    return [frozenset(state)]
+    return 1 + _flat_maps(parent) if frozenset(state) == LEGACY and isinstance(parent, Mapping) else 0
 
 
 def _legacy(state: Mapping[str, object], live: Mapping[str, object]) -> bool:
     """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
-    batches' own, `live` their position as the live read opened them: its fields `LEGACY`'s, then, down its
-    parent, the batches' own iterators' as `live`'s through the first that is no flat map's (`_spine`: a
-    batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there), never deeper,
-    where a stage's fields may grow as it reads."""
-    spine = _spine(live)
-    return _fields(state, len(spine) + 1) == [LEGACY, *spine]
+    batches' own, `live` their position as the live read opened them: one flat map more than the batches'
+    own position nests (`_flat_maps`), told apart by the read's structure alone, never by the fields of the
+    stage under its flat maps, which may grow as it reads (row 17497: a stage's field added after its first
+    read had a published envelope taken for the batches' own position)."""
+    return _flat_maps(state) == _flat_maps(live) + 1
 
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
