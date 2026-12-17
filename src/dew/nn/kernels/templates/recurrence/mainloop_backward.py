@@ -1470,14 +1470,18 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     it held three, its residency's ladder past its foot (row 6718's)."""
     family, splits = call.family, call.value_width // vq
     tiles, once = walked_once(call, _query_key_streams(call, vq), _query_key_shared(call))
-    grid = (call.width // call.block, call.chunks, call.heads // call.group)
-    # A program walks every split (`_walks_splits`) or takes one, the value splits a grid axis.
-    axes = ("blocks", "chunks", "heads") if _walks_splits(call) or splits == 1 else ("values", "blocks",
-                                                                                     "chunks", "heads")
+    # A chunk and key head's programs adjacent in the launch's order (its last axes the fastest), its key
+    # blocks last: each reads the chunk's values, output gradient, corrected values' gradient and scores'
+    # gradient whole, the block after its first while L2 holds them (key blocks the slowest axis, 8192
+    # tiles apart at a 32k-token Qwen3-Next layer, a B300's query_key read 4.0 GB of DRAM, 12 GB of L2).
+    # A program walks every split (`_walks_splits`) or takes one, the value splits an axis beside them.
+    named = {"chunks": call.chunks, "heads": call.heads // call.group,
+             **({} if _walks_splits(call) or splits == 1 else {"values": splits}),
+             "blocks": call.width // call.block}
 
     def launch(*, holds: bool) -> QueryKeyLaunch:
         return QueryKeyLaunch(holds, {"stages": (1, min(2, _query_key_steps(call, vq))),
-                "grid": grid if len(axes) == 3 else (splits, *grid), "grid_names": axes,
+                "grid": tuple(named.values()), "grid_names": tuple(named),
                 "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
                 "swizzles": _query_key_swizzles(call, vq, vb),
                 "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),
