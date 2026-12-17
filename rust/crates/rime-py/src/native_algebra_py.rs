@@ -20,7 +20,7 @@ use rime_algebra::engine::{DEFAULT_SATURATION, Saturation};
 use rime_algebra::milp::{
     DiskVerdictCache, MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
 };
-use rime_algebra::pricing::ChunkPriceSpec;
+use rime_algebra::pricing::{ChunkPriceSpec, RootContractSpec};
 use rime_algebra::scan_rules::ChunkSpec;
 use rime_algebra::schema::{ALL_CTORS, ALL_FUNCS, ALL_RELS, CtorId};
 use rime_algebra::validate::{CheckedDag, CheckedOp};
@@ -138,7 +138,9 @@ fn parse_typed_nodes(py_nodes: &Bound<'_, PyList>) -> PyResult<Vec<TypedNodeDef>
                 TypedNodeDef::Ctor { ctor, children }
             }
             other => {
-                return Err(val_err(format!("unknown typed node tag {other} at node {idx}")));
+                return Err(val_err(format!(
+                    "unknown typed node tag {other} at node {idx}"
+                )));
             }
         };
         out.push(def);
@@ -182,14 +184,18 @@ fn parse_typed_seeds(py_seeds: &Bound<'_, PyList>) -> PyResult<Vec<TypedSeed>> {
             }
             2 => {
                 if tup.len() != 3 {
-                    return Err(val_err(format!("typed Union seed {idx} expects 3 elements")));
+                    return Err(val_err(format!(
+                        "typed Union seed {idx} expects 3 elements"
+                    )));
                 }
                 let lhs: usize = tup.get_item(1)?.extract()?;
                 let rhs: usize = tup.get_item(2)?.extract()?;
                 TypedSeed::Union { lhs, rhs }
             }
             other => {
-                return Err(val_err(format!("unknown typed seed tag {other} at seed {idx}")));
+                return Err(val_err(format!(
+                    "unknown typed seed tag {other} at seed {idx}"
+                )));
             }
         };
         out.push(seed);
@@ -331,7 +337,12 @@ fn native_extracted_to_py<'py>(
         None => d.set_item("before_work", py.None())?,
     }
     d.set_item("total_cost", cost_to_py(py, &res.total_cost)?)?;
-    d.set_item("total_work", PyWork { inner: res.total_work })?;
+    d.set_item(
+        "total_work",
+        PyWork {
+            inner: res.total_work,
+        },
+    )?;
     d.set_item(
         "total_seq_work",
         PyWork {
@@ -342,7 +353,10 @@ fn native_extracted_to_py<'py>(
     d.set_item("dag", checked_dag_to_py(py, &res.dag)?)?;
     match res.stable_dag {
         Some((ref sdag, ref scost)) => {
-            d.set_item("stable", (checked_dag_to_py(py, sdag)?, cost_to_py(py, scost)?))?;
+            d.set_item(
+                "stable",
+                (checked_dag_to_py(py, sdag)?, cost_to_py(py, scost)?),
+            )?;
         }
         None => d.set_item("stable", py.None())?,
     }
@@ -466,8 +480,7 @@ impl PyRimeNativeSession {
         extra_rulesets=None,
     ))]
     fn saturate_term<'py>(
-        &mut self,
-        py: Python<'py>,
+        mut slf: PyRefMut<'py, Self>,
         admitted_rulesets: Vec<String>,
         equations: usize,
         depth: usize,
@@ -477,13 +490,15 @@ impl PyRimeNativeSession {
     ) -> PyResult<Bound<'py, PyDict>> {
         let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
         let parsed_extras = parse_extra_rulesets(extra_rulesets)?;
+        let py = slf.py();
+        let inner = &mut slf.inner;
         let rep = py
             .allow_threads(|| {
                 let extra_refs: Vec<(&str, &CompiledRuleset)> = parsed_extras
                     .iter()
                     .map(|(n, rs)| (n.as_str(), rs.as_ref()))
                     .collect();
-                self.inner.saturate_term_region(
+                inner.saturate_term_region(
                     &admitted_rulesets,
                     &extra_refs,
                     equations,
@@ -558,7 +573,7 @@ impl PyRimeNativeSession {
         checked: bool,
         exact_step_budget: usize,
         literals: Option<Vec<(Vec<usize>, String)>>,
-        expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
+        expected_roots: Option<Vec<RootContractSpec>>,
         states: Option<Vec<(Vec<usize>, String)>>,
         rescaled_ops: Option<Vec<String>>,
         oracle_options: Option<&Bound<'_, PyList>>,
@@ -711,7 +726,7 @@ fn native_algebra_saturate_and_extract<'py>(
     also_extract_stable: bool,
     per_root_variants: usize,
     literals: Option<Vec<(Vec<usize>, String)>>,
-    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
+    expected_roots: Option<Vec<RootContractSpec>>,
     oracle_options: Option<&Bound<'_, PyList>>,
     verdict_writable_dir: Option<String>,
     verdict_fallback_dirs: Vec<String>,
@@ -870,11 +885,10 @@ fn native_algebra_saturate_and_extract_multi<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => 50_000,
         };
-        let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
-            match d.get_item("expected_roots")? {
-                Some(v) if !v.is_none() => Some(v.extract()?),
-                _ => None,
-            };
+        let expected_roots: Option<Vec<RootContractSpec>> = match d.get_item("expected_roots")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
         let mut price_spec = shared_spec.clone();
         price_spec.schedule = parse_schedule(&schedule)?;
         price_spec.stable = stable;
@@ -951,7 +965,7 @@ fn native_algebra_price_traced_region<'py>(
     forbid_derivation_markers: bool,
     forms_kind: Option<&str>,
     literals: Option<Vec<(Vec<usize>, String)>>,
-    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
+    expected_roots: Option<Vec<RootContractSpec>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let job = TypedRegionJob {
         nodes: parse_typed_nodes(nodes)?,

@@ -18,7 +18,7 @@ use rime_algebra::extract::MultiLevelCost;
 use rime_algebra::lag::{self, LagGraph, LagLiteralInfo, LagNode};
 use rime_algebra::pricing::{
     LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductDims, ProductParamInfo, RegionPriceSpec,
-    ShapedParamKind, plan_contraction_sums, product_work,
+    RootContractSpec, ShapedParamKind, plan_contraction_sums, product_work,
 };
 use rime_algebra::rules;
 use rime_algebra::scan_rules::{self, ChunkSpec};
@@ -956,7 +956,7 @@ pub(crate) fn build_price_spec(
     leaves: &Bound<'_, PyDict>,
     params: &Bound<'_, PyList>,
     literals: Option<Vec<(Vec<usize>, String)>>,
-    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
+    expected_roots: Option<Vec<RootContractSpec>>,
 ) -> PyResult<RegionPriceSpec> {
     let handle = extract_target(target)?;
     Ok(RegionPriceSpec {
