@@ -820,7 +820,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
-        _refuse_count(model, decode=decode)
+        _refuse_count(model, passes, decode=decode)
     if loop.blocks is not None and (decode or driven is not None):
         raise ValueError("a loop over several blocks runs uncached and its blocks' own passes: a decode "
                          "cache keeps one block's passes (`pass_entries`), and a caller drives one block's")
@@ -975,20 +975,29 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     return x
 
 
-def _refuse_count(model, *, decode: bool) -> None:
+def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass the
-    loop allows cannot run them (`_Passes.counted_step`)."""
+    loop allows cannot run them (`_Passes.counted_step`), or a cached call's, which runs the first passes
+    of a count it knows as it traces (a speculative draft's, `Speculative.draft_passes`), where they cannot:
+    a traced count, one past the loop's passes, or a loop whose passes a threshold stops."""
     loop = model.loop
     if loop.euler:
         raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
                          "which fewer passes given per call would leave short of the block's output")
+    known = decode and type(passes) is int
+    if known and not 1 <= passes <= loop.steps:
+        raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
     # A shared cache is a cached call's: an uncached call's passes keep none.
-    if decode or loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a loop runs a count of passes given per call uncached, over one block: not in "
+    if (decode and not known) or loop.exit_threshold is not None or loop.blocks is not None:
+        raise ValueError("a loop runs a count of passes given per call uncached, or cached as a count it "
+                         "knows as it traces (a speculative draft's), over one block: not a traced count in "
                          "decode, under an exit threshold or several blocks")
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
+    if known:
+        # Its first passes run as every pass of the loop does (`_Passes.fixed`), no scan of them all.
+        return
     if captures_any_method(model):
         raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
                          "method's non-array return: capture the modules' calls (capture_intermediates=True)")
@@ -1659,8 +1668,9 @@ class _Passes:
                 self.mid_step = jnp.where(passes > 1, jnp.maximum(1, (passes - 1) // 2), 0)
         if reads is not None and not loop.walk.latest:
             x, bank = self.sampled(module, x, bank)
-        elif passes is None:
-            x, bank = self.fixed(x, bank)
+        elif passes is None or self.decode:
+            # A cached call's count is one it knows as it traces (`_refuse_count`): its first passes alone.
+            x, bank = self.fixed(x, bank, passes)
         else:
             # A count given per call runs every later pass the loop's `steps` allow under one scan, each where
             # its step is below the count (`counted_step`): one program for every count, a scan a run of
@@ -1879,9 +1889,11 @@ class _Passes:
                 runs.append((range(step, step + 1), exits))
         return runs
 
-    def fixed(self, x, bank):
+    def fixed(self, x, bank, count: int | None = None):
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
-        when it owns the shared cache or publishes values to the coda."""
+        when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
+        speculative draft's) runs the first passes alone, the last of them as the loop's last; every other
+        pass's cache entry, which it neither reads nor writes, stays as it stands."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
@@ -1893,8 +1905,9 @@ class _Passes:
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
         loop, last_apart = self.loop, self.last_apart
+        steps = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
-        scanned = range(1, loop.steps - last_apart)
+        scanned = range(1, steps - last_apart)
         segments = ((scanned,) if cut is None or cut not in scanned else
                     (range(scanned.start, cut), range(cut, cut + 1), range(cut + 1, scanned.stop)))
         for steps, exits in (run for segment in segments for run in self.exit_runs(segment)):
@@ -1910,9 +1923,9 @@ class _Passes:
             else:
                 x, bank = self.scanned(x, bank, steps, exit_stop=exit_stop, enter_stop=enter_stop,
                                        exits=exits)
-        if last_apart and loop.steps > 1:
+        if last_apart and steps > 1:
             # The last pass apart, cut as its segment of the scan would be.
-            last = loop.steps - 1
+            last = steps - 1
             x, bank = self.unrolled(x, bank, last, self.own_view(last),
                                     exit_stop=cut is not None and last <= cut, enter_stop=last == cut)
         return x, bank
