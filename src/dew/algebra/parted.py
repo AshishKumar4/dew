@@ -68,11 +68,19 @@ def roles(shape: Sequence[int], rows: int, parts: int, columns: int) -> tuple[st
 def unrolls(equations: Sequence[jcore.JaxprEqn], rows: int, parts: int, columns: int) -> bool:
     """Whether `prologue` binds each of `equations` over its values' parts: an entrywise one, or a layout, a
     contraction over a row's parts (never its columns) of whole products (`precision.exact_products`) or a
-    sum of its rows' own parts, every value it reads and makes led by the `rows` and holding past them parts,
-    columns or units alone."""
+    sum of its rows' own parts, every value it reads and makes an array led by the `rows` and holding past
+    them parts, columns or units alone, all on one mesh (`forms.one_mesh`: a reshard between an Auto mesh
+    and an Explicit one is a boundary no region holds) and a placement among them moving none (its value's
+    sharding and manual axes as its operand's: a tile is placed already, so the launch forming it would
+    make the operand's placement, not the one the program states)."""
     for equation in equations:
-        if equation.effects or not (entrywise(equation.primitive) or equation.primitive in _LAYOUTS):
+        if (equation.effects or not (entrywise(equation.primitive) or equation.primitive in _LAYOUTS)
+                or not forms.of_arrays(equation) or not forms.one_mesh(equation)):
             return False
+        if equation.primitive in PLACEMENTS:
+            given, placed = forms.aval(equation.invars[0]), forms.aval(equation.outvars[0])
+            if given.sharding != placed.sharding or given.mat != placed.mat:
+                return False
         for var in (*equation.invars, *equation.outvars):
             if isinstance(var, jcore.Literal) or not shape_of(var):
                 continue

@@ -67,6 +67,9 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     flattened = _producer(index, value)
     if flattened is None or jaxpr.eqns[flattened].primitive is not jax.lax.reshape_p:
         flattened = None
+    elif jaxpr.eqns[flattened].params.get("dimensions") is not None:
+        # A reshape transposing first (`dimensions`) lays another row's values in each row's place.
+        return None
     else:
         value = jaxpr.eqns[flattened].invars[0]
     shape, wide = shape_of(value), shape_of(summed.invars[0])
