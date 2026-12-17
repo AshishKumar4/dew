@@ -774,25 +774,25 @@ def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows
 
 
 def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole():
-    """A ramped balanced read of 20 rows read once, restarted at the run's step 1 (`RampedStream.restarted`):
-    its read reopens at its first row, so the run delivers every one of its 20 rows once past the 4 records
-    it stood at, in whole steps, and ends there (`RampedStream.order_end`, row 17318: the order's 20 were
-    counted from the run's record 0, its last step dropped short and 8 of its rows never delivered)."""
+    """A ramped balanced read of 24 rows read once, restarted at the run's step 2 (`RampedStream.restarted`),
+    8 records in: its read reopens at its first row, so the run delivers every one of its 24 rows once past
+    the records it stood at, in whole steps, and ends there (`RampedStream.order_end`, row 17318: the order's
+    24 were counted from the run's record 0, and its last 8 rows never delivered)."""
     from dew.data.dataset import Ramp
     from dew.data.ramp import ramped
 
-    lengths = np.random.default_rng(5).integers(1, 9, 20)
-    data = compile(Memory(rows(20, lengths)).repeat(1).batch(8, balance=WorkBalance(steps=1)),
+    lengths = np.random.default_rng(5).integers(1, 9, 24)
+    data = compile(Memory(rows(24, lengths)).repeat(1).batch(8, balance=WorkBalance(steps=1)),
                    read="indexed", loading=READ)
     train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
     with contextlib.closing(train(DataPartition())) as stream:
-        stream.set_state(stream.restarted(1))
+        stream.set_state(stream.restarted(2))
         batches = list(stream)
     delivered = [index for batch in batches
                  for index, real in zip(np.asarray(batch["index"]).tolist(), np.broadcast_to(
                      np.asarray(batch.get(VALID_ROWS, True)), np.shape(batch["index"])).tolist(), strict=True)
                  if real]
-    assert sorted(delivered) == list(range(20)), delivered
+    assert sorted(delivered) == list(range(24)), delivered
 
 
 @pytest.mark.parametrize("phased", [False, True], ids=["one order", "phases"])
