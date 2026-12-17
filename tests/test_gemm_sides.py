@@ -204,8 +204,8 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
     shape = (2, depth, width) if grouped else (depth, width)
     operands = (jax.random.normal(keys[0], (rows, depth), bf16),
                 (jax.random.normal(keys[1], shape) / depth ** 0.5).astype(bf16),
-                jax.random.normal(keys[2], (rows, width), bf16), jax.random.normal(keys[3], (rows, depth), bf16),
-                jax.random.normal(keys[4], (rows,), f32))
+                jax.random.normal(keys[2], (rows, width), bf16),
+                jax.random.normal(keys[3], (rows, depth), bf16), jax.random.normal(keys[4], (rows,), f32))
 
     def step(x, w, dy, other, scale):
         _, pull = jax.vjp(lambda x: gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True), x)
