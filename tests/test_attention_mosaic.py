@@ -1267,30 +1267,31 @@ def test_a_call_stating_the_accurate_form_rescues_its_16_bit_forward_under_a_fas
             assert rescued == {accurate}, (accurate, rescued)
 
 
-@COMPILES_ON_CPU
 @pytest.mark.parametrize(("dtype", "target"), [(jnp.bfloat16, "sm90"), (jnp.float32, "sm100")])
-def test_a_mosaic_forwards_rescale_is_compensated_only_where_its_call_states_the_accurate_form(
-        monkeypatch, dtype, target):
-    """A Mosaic forward's natural rescale (`attention_algebra.carried`) compensated (`natural_carried`)
-    where its call states the accurate form and plain (`natural_exp`) where it states the fast one, under
-    the run's fast forms, as its launch lowers it: a 16-bit call on an H100, and an fp32 one on a B200,
-    which rescues its walks and stages its operands as bf16 parts, where its walk took its accuracy from
-    its rescue on 16-bit staged parts and compensated a fast call's every rescale."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.templates import attention_algebra
+def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_states_the_accurate_form(
+        dtype, target):
+    """A natural-form forward's launch, traced for an H100 (bf16) and a B200 (fp32, which rescues its walks
+    and stages its operands as bf16 parts), under the run's fast forms: its kernel's arithmetic fewer where
+    its call states the fast form than where it states the accurate one, whose rescales alone are compensated
+    (`natural_carried`'s TwoSum and TwoProduct), where both took the compensated rescale (the derived forms'
+    natural declaration, and an fp32 walk's accuracy read off its staged bf16 parts)."""
+    from dew.nn import programs
 
     q = jax.ShapeDtypeStruct((1, 512, 2, 64), dtype)
     spans = template.spans(512, 512, 1, causal=True)
-    compensated = []
-    original = attention_algebra.natural_carried
-    monkeypatch.setattr(attention_algebra, "natural_carried",
-                        lambda *args, **kwargs: compensated.append(True) or original(*args, **kwargs))
-    for accurate in (False, True):
-        compensated.clear()
-        lowered_for(jax.jit(lambda q_, form=accurate: attention_route.attend(
-            q_, q_, q_, spans, natural=True, accurate=form)), (q,), target)
-        assert bool(compensated) == accurate, (accurate, len(compensated))
+
+    def arithmetic(accurate: bool) -> int:
+        with generation.assumed(target):
+            traced = jax.make_jaxpr(lambda q_: attention_route.attend(q_, q_, q_, spans, natural=True,
+                                                                      accurate=accurate))(q)
+        bodies = [eq.params["jaxpr"] for eq in programs.equations(traced.jaxpr)
+                  if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("jaxpr") is not None]
+        assert bodies, "the call launches a kernel"
+        return sum(inner.primitive.name in ("add", "sub", "mul") for body in bodies
+                   for inner in programs.equations(getattr(body, "jaxpr", body)))
+
+    fast, accurate = arithmetic(False), arithmetic(True)
+    assert fast < accurate, (fast, accurate)
 
 
 @INTERPRETS

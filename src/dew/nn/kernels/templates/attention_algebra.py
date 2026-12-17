@@ -1797,9 +1797,11 @@ def softmax_of(logits: jax.Array, values: jax.Array, *, base2: bool, keys_first:
 
 
 def declaration(*, base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
-                raw: float | None = None, guarded: bool = True, lag: float | None = None):
+                raw: float | None = None, guarded: bool = True, lag: float | None = None,
+                accurate: bool = False):
     """Build `derive.Reduction` for `softmax_of` (`derived_forms`), its walked maximum lagging by `lag` (in
-    its exponential's units) where given (`Forward.lag`)."""
+    its exponential's units) where given (`Forward.lag`); a natural rescale compensated in an accurate call
+    alone (`carried`'s)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
 
     def walked(logits, values):
@@ -1808,9 +1810,10 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
                           raw=raw, guarded=guarded)
 
     if natural:
+        scale = 1.0 if raw is None else raw
         stated = {"exponential": natural_exp,
-                  "rescale": functools.partial(natural_carried, raw=raw is not None,
-                                               scale=1.0 if raw is None else raw)}
+                  "rescale": (functools.partial(natural_carried, raw=raw is not None, scale=scale) if accurate
+                              else lambda m, safe: natural_exp(m - safe, scale=scale))}
     else:
         # A raw fold's weights are its products' difference times `raw`, which its exponential and rescale
         # carry (`fold_exp`).
@@ -1822,13 +1825,14 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
 
 @functools.cache
 def derived_forms(base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
-                  raw: float | None = None, guarded: bool = True, lag: float | None = None) -> Derived:
+                  raw: float | None = None, guarded: bool = True, lag: float | None = None,
+                  accurate: bool = False) -> Derived:
     """The forward's derived forms (`declaration`'s), which `plain_step`, `merge` and `finish` compute by; a
     step over raw products, their `factor` (`declaration`). The fast form's are the fast class's; the
     accurate form's (`natural`) the accurate class's, which admits no reordering past the error-free rules."""
     from dew.algebra import SATURATION
     declared = declaration(base2=base2, keys_first=keys_first, factor=factor, natural=natural, raw=raw,
-                           guarded=guarded, lag=lag)
+                           guarded=guarded, lag=lag, accurate=accurate)
     return walks.derive(declared, accurate=natural, saturation=SATURATION)
 
 
@@ -1839,8 +1843,8 @@ def _form_key(spec: Forward) -> tuple:
     state from an initial one), whose finish holds its total from 0, as the hand finish's (`finish`)."""
     guarded = spec.guarded or spec.initial
     if spec.natural:
-        return (True, spec.scale if spec.raw else None, guarded, spec.lag)
-    return (False, float(np.float32(spec.scale * LOG2E)) if spec.raw else None, guarded, spec.lag)
+        return (True, spec.scale if spec.raw else None, guarded, spec.lag, spec.accurate)
+    return (False, float(np.float32(spec.scale * LOG2E)) if spec.raw else None, guarded, spec.lag, False)
 
 
 def _slotted(key: tuple, shapes: Mapping) -> tuple[str, ...]:
