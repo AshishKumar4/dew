@@ -24,6 +24,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - Attention tests to the testing spec's rules and native qualification. [5250, 17449]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
+- Derived resources: tiles, registers, residency and issued work. [17520]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
