@@ -15,6 +15,7 @@ enters a collective.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -53,7 +54,9 @@ from dew.layout import (
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (
+    STAGED,
     RegroupedCall,
+    committed,
     deferred_runs,
     gather_cache_rows,
     offloaded,
@@ -61,6 +64,7 @@ from dew.nn.kv_cache import (
     refuse_unassigned,
     regrouped_layout,
     row_axis,
+    staged,
     with_rounding_keys,
     with_rounding_keys_of,
     write_cache,
@@ -475,8 +479,11 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     drawn = logits if selective else logits[rows, slot]
     rotary = flat_field(inputs.token_fields, "rotary_positions")
     logical = jnp.asarray(rotary) if rotary is not None else token_positions(inputs.token_fields)
+    # A drafting decode's rows hold no token they emitted unfed (`DecoderState.pending`), from the start, so
+    # every block's carry holds one structure.
+    pending = jnp.full((batch,), -1, jnp.int32) if ops.depths or ops.record is not None else None
     state = DecoderState(updated["cache"], drawn, next_position(inputs.token_fields, real),
-                         None if states is None else states[rows, slot], adapters=adapters)
+                         None if states is None else states[rows, slot], adapters=adapters, pending=pending)
     if rebuild_position(model) is not None:
         # A rebuild replays a row's ids alone (`_rebuilt`), so a prompt's blocks would not reach it.
         if (cache is not None or logical is not None or inputs.conditioning
@@ -656,18 +663,19 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     capacity = model.max_seq_len if isinstance(model, Bounded) else None
 
     def run(state: DecoderState, tokens: jax.Array, valid: jax.Array, *, rebuilds: bool = True,
-            tree: TreeBlock | None = None) -> tuple[DecoderState, jax.Array, jax.Array | None]:
+            tree: TreeBlock | None = None, staging: bool = False
+            ) -> tuple[DecoderState, jax.Array, jax.Array | None]:
         width = tokens.shape[1]
         layout = _step_layout(state, width, tree)
 
         def append(valid):
-            # The step's tokens laid out once (`Coordinates`): the real ones, at their places.
-            laid = layout(valid)
-            return model.apply(
-                {**params, "cache": state.cache}, jnp.where(valid, tokens, pad_id),
-                decode=True, coordinates=laid, mutable=["cache", *recorded], rngs=None,
-                method="states_and_logits" if exposed else None, capture_intermediates=False, **at,
-                **adapter_field(state.adapters))
+            # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).
+            with staged() if staging else contextlib.nullcontext():
+                return model.apply(
+                    {**params, "cache": state.cache}, jnp.where(valid, tokens, pad_id), decode=True,
+                    coordinates=layout(valid), mutable=["cache", *recorded, *([STAGED] if staging else [])],
+                    rngs=None, method="states_and_logits" if exposed else None, capture_intermediates=False,
+                    **at, **adapter_field(state.adapters))
 
         history, lengths, drafts, rebuilt = state.tokens, state.lengths, state.drafts, None
         if original is not None and history is not None and lengths is not None:
@@ -711,7 +719,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
                  state.positions + jnp.sum(valid, axis=1, dtype=state.positions.dtype))
         return (dataclasses.replace(state, cache=cache, logits=logits[:, -1], positions=moved,
                                     tokens=history, lengths=lengths, drafts=drafts, rebuilt=rebuilt,
-                                    hidden=None if states is None else states[:, -1]),
+                                    hidden=None if states is None else states[:, -1],
+                                    staged=updated.get(STAGED, {}) if staging else None),
                 logits, states)
 
     def advance(state: DecoderState, token: jax.Array, active: jax.Array) -> DecoderState:
@@ -725,16 +734,27 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
+    ops = functools.partial(DecodeOps, advance, reindex, run, crosses=crossed, capacity=capacity,
+                            regrouped=regrouped, commit=_commit)
     if blocks is not None:
-        made = DecodeOps(advance, reindex, run, record=blocks[0], draft=blocks[1], crosses=crossed,
-                         capacity=capacity, regrouped=regrouped)
+        made = ops(record=blocks[0], draft=blocks[1])
     elif not depths or not exposed:
-        made = DecodeOps(advance, reindex, run, crosses=crossed, capacity=capacity, regrouped=regrouped)
+        made = ops()
     else:
-        made = DecodeOps(advance, reindex, run, *_drafting(model, params, pad_id), depths, crosses=crossed,
-                         capacity=capacity, regrouped=regrouped)
+        made = ops(*_drafting(model, params, pad_id), depths)
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
+
+
+def _commit(before: DecoderState, after: DecoderState, kept: jax.Array) -> DecoderState:
+    """`DecodeOps.commit`: the staged call's cache where each row keeps its first `kept` tokens
+    (`kv_cache.committed`), a row that rebuilt its caches (one token, which it keeps) the rebuilt ones whole,
+    and its coordinates moved by the kept tokens."""
+    assert after.staged is not None, "a commit keeps a staged call's tokens (`verify(staging=True)`)"
+    cache = committed(before.cache, after.cache, after.staged, kept, whole=after.rebuilt)
+    moved = None if before.positions is None else before.positions + kept.astype(before.positions.dtype)
+    lengths = None if before.lengths is None else before.lengths + kept.astype(before.lengths.dtype)
+    return dataclasses.replace(after, cache=cache, positions=moved, lengths=lengths, staged=None)
 
 
 def _reindexed(state: DecoderState, rows: jax.Array,

@@ -67,6 +67,13 @@ class DecoderState:
     """Each row's adapter of an adapter set's model (`dew.lora.AdapterSet`), its place in the set's names,
     -1 for the base model alone, which every forward of the row names as its call's `adapters` field
     (`text.prefill_state`); None for a model of no set."""
+    pending: jax.Array | None = None
+    """Each row's token a speculative block emitted last and has not fed, -1 for none: the next block feeds
+    it first, beside its candidates, in its one verify (`block_step`), and `logits` and `hidden` are the
+    target's before it. None for a decode that drafts nothing (`text.prefill_state`)."""
+    staged: Variables | None = None
+    """The cache leaves a staged verify kept after every token it fed (`dew.nn.kv_cache.STAGED`), until the
+    block keeps its accepted tokens (`DecodeOps.commit`); None otherwise."""
 
 
 @struct.dataclass
@@ -91,6 +98,7 @@ class Draws:
 
 
 Advance = Callable[[DecoderState, jax.Array, jax.Array], DecoderState]
+Commit = Callable[[DecoderState, DecoderState, jax.Array], DecoderState]
 Reindex = Callable[[DecoderState, jax.Array], DecoderState]
 Regrouped = Callable[[DecoderState, jax.Array, jax.Array, jax.Array], DecoderState]
 
@@ -100,10 +108,12 @@ class Verify(Protocol):
     state, every position's logits and hidden states it leaves. A row whose tokens cross the model's
     cache rebuild (`DecodeOps.crosses`) rebuilds its caches; without `rebuilds`, a call no row crosses,
     the program carries no rebuild. A `tree` block's tokens are a tree's root and nodes, each reading
-    the row's prefix and its ancestors (`dew.sampling.trees.TreeBlock`)."""
+    the row's prefix and its ancestors (`dew.sampling.trees.TreeBlock`). A `staging` call keeps every
+    state it overwrites after each token it feeds (`dew.nn.kv_cache.staged`), so `DecodeOps.commit` keeps
+    any prefix of its tokens."""
 
     def __call__(self, state: DecoderState, tokens: jax.Array, valid: jax.Array, /, *,
-                 rebuilds: bool = True, tree: TreeBlock | None = None
+                 rebuilds: bool = True, tree: TreeBlock | None = None, staging: bool = False
                  ) -> tuple[DecoderState, jax.Array, jax.Array | None]: ...
 
 
@@ -141,6 +151,10 @@ class DecodeOps:
     logits theirs exactly, a scanned run's bank gathered a layer at a time as
     the layer steps rather than whole beforehand (row 14271); None where the
     ops compose the two (`regrouped_advance`).
+    `commit(before, after, kept)` is the state a staging `verify` from `before` to `after` leaves where
+    each row keeps its first `kept` `[rows]` tokens: its caches as they were after them, its coordinates
+    moved by them (`dew.nn.kv_cache.committed`); `logits`, `hidden` and the drafting states the
+    caller's to set.
     """
 
     advance: Advance
@@ -155,6 +169,7 @@ class DecodeOps:
     crosses: Callable[[jax.Array, jax.Array], jax.Array] | None = None
     capacity: int | None = None
     regrouped: Regrouped | None = None
+    commit: Commit | None = None
 
 
 def regrouped_advance(ops: DecodeOps, state: DecoderState, rows: jax.Array, token: jax.Array,
@@ -728,15 +743,18 @@ class Speculative(_Speculating):
     the acceptance probability and the residual are never recorded, because
     none of them is the distribution the emitted token came from.
 
-    Each iteration proposes `block` candidates (at least 2), so every
-    collective keeps the same size. The target cache is saved before the
-    block and the accepted prefix is replayed into it, because a recurrent
-    mixer's state is a running summary that no cursor can rewind. The
-    prediction cache is rebuilt the same way. A block that continues emits
-    two or more tokens unless the budget ends first, or one where a row walks
-    across a cache rebuild (`block_step`), in at most `block` blocks, so
-    `ceil(budget / 2)` iterations bound the loop, `ceil((budget + block) / 2)`
-    where the model's caches rebuild.
+    Each iteration feeds `block` tokens (at least 2), so every collective
+    keeps the same size: the token the row emitted last and has not fed (its
+    last block's replacement or bonus, `DecoderState.pending`), or a row's
+    first block its target draw, then the drafted candidates after it, in one
+    verify of the target. The verify keeps every recurrent state after each
+    token it feeds (`dew.nn.kv_cache.staged`), a running summary no cursor can
+    rewind, and the block keeps them after its accepted tokens and sets its
+    cursors back (`DecodeOps.commit`), its emitted last token the next block's
+    first; the prediction depths' caches are reseeded over the accepted
+    tokens from the verify's states. A row's first block emits two tokens or
+    more and every later one one or more, unless the budget or a criterion
+    ends the row, so `budget - 1` iterations bound the loop.
 
     `confidence` stops the draft after the first candidate to which the
     draft itself gives a probability below `confidence`, as the reference's
@@ -764,10 +782,11 @@ class Speculative(_Speculating):
         """The most tokens a block emits a row: its candidates and the one after them."""
         return self.block + 1
 
-    def walks(self, ops: DecodeOps, budget: int) -> int:
-        """The most blocks a row walks a token in: across the model's cache rebuild, until its candidates
-        are past it."""
-        return 0 if ops.crosses is None else min(self.block, budget)
+    def blocks(self, ops: DecodeOps, budget: int) -> int:
+        """The most blocks a row draws `budget` tokens in: its first emits two, every later one one at least,
+        a block it walks across the model's cache rebuild in (`block_step`) among them."""
+        del ops
+        return max(budget - 1, 1)
 
     def stepped(self, state: DecoderState, step: StepState, terminated: jax.Array, ops: DecodeOps,
                 transform, stopping, budget: int | jax.Array) -> Block:
@@ -785,13 +804,17 @@ def refuse_undrafted(ops: DecodeOps) -> None:
                          "with MTP or DSpark weights or choose another strategy")
 
 
-def _coordinates(state: DecoderState, step: StepState, slots: jax.Array) -> jax.Array:
-    """The logical coordinate of each slot a block may emit.
+def _coordinates(state: DecoderState, step: StepState, slots: jax.Array, held: jax.Array | None = None
+                 ) -> jax.Array:
+    """The logical coordinate of each slot a block may feed, its first the row's pending token where it
+    holds one (`held`, `DecoderState.pending`), which its history counts and its cache does not.
 
     Without supplied coordinates the count of real tokens is what the cache
     assigns; a drawn token sits at the same coordinate on every axis.
     """
     base = step.total() if state.positions is None else state.positions
+    if state.positions is None and held is not None:
+        base = base - held.astype(base.dtype)
     return base[:, None] + slots
 
 
@@ -801,10 +824,11 @@ class _Drafted(NamedTuple):
     `candidates` is the block's proposed tokens, `scores` the distribution
     each was drawn from, and `steps` the `StepState` at each slot. `offered`
     marks the candidates the confidence criterion still let the draft make,
-    and `ending` whether a stopping criterion fired on each of them.
+    and `ending` whether a stopping criterion fired on each of them. The
+    drafter's own writes stay its pass's: the block verifies and reseeds from
+    the state before it (`block_step`).
     """
 
-    state: DecoderState
     candidates: list[jax.Array]
     scores: list[jax.Array]
     steps: list[StepState]
@@ -814,21 +838,26 @@ class _Drafted(NamedTuple):
 
 def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepState,
              keys: jax.Array, base: jax.Array, active: jax.Array, budget: int | jax.Array,
-             transform, stopping) -> _Drafted:
-    """One block's candidates: an ordinary target draw, then the draft's,
-    chained through the prediction depths or drawn as a block drafter's pass
-    reaches each position."""
+             transform, stopping, pending: jax.Array) -> _Drafted:
+    """One block's candidates: the row's pending token (`DecoderState.pending`, -1 for none), which its
+    history holds, or an ordinary target draw, then the draft's, chained through the prediction depths or
+    drawn as a block drafter's pass reaches each position."""
     block_size, rows = plan.block, step.rows
+    held = pending >= 0
+    origin = step.step - held.astype(jnp.int32)
 
     def asked(at):
         """Rows genuinely drawing at slot `at`, not walking past the budget."""
-        return active & (step.step + at < budget)
+        return active & (origin + at < budget)
 
     opening = dataclasses.replace(step, active=asked(0))
     scores = [transform(opening, state.logits.astype(jnp.float32))]
-    candidates = [select(keys[:, 0], scores[0], opening.active)]
+    # A row holding its pending token draws none at the opening: its logits are those before the token, which
+    # its history already holds (row 17289's review); it drafts on from it.
+    candidates = [jnp.where(held, pending, select(keys[:, 0], scores[0], opening.active & ~held))]
     offered = [jnp.ones(rows, bool)]
-    states = [opening, opening.commit(candidates[0], active)]
+    # A pending token's history already holds it: the criteria that saw it last block see it again.
+    states = [opening, opening.commit(candidates[0], active & ~held)]
     live, sure, ending = [opening.active], [jnp.ones(rows, bool)], []
 
     def reached(depth: int) -> jax.Array:
@@ -839,13 +868,16 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         return live[-1]
 
     def drawn_at(depth: int, logits: jax.Array) -> jax.Array:
-        """Candidate `depth`, drawn from the draft's logits for it."""
+        """Candidate `depth`, drawn from the draft's logits for it; a row the chain leaves no draft token to
+        draw (a ban of every token the draft offers) offers none from here."""
         drawn = transform(states[depth], logits.astype(jnp.float32))
-        token = select(keys[:, depth], drawn, live[-1])
+        drafting = live[-1] & wellformed(drawn)
+        token = select(keys[:, depth], drawn, drafting)
         scores.append(drawn)
         candidates.append(token)
-        offered.append(sure[-1])
-        sure.append(sure[-1] & (jnp.exp(categorical.token_log_probs(drawn, token)) >= plan.confidence))
+        offered.append(sure[-1] & drafting)
+        sure.append(sure[-1] & drafting
+                    & (jnp.exp(categorical.token_log_probs(drawn, token)) >= plan.confidence))
         states.append(states[depth].commit(token, active))
         return token
 
@@ -872,7 +904,7 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
     # Every candidate gets the real criterion, the last one included: a
     # block accepted whole must not draw its bonus behind a stop.
     ending.append(stopping(states[block_size], candidates[block_size - 1]).done)
-    return _Drafted(drafting, candidates, scores, states, offered, ending)
+    return _Drafted(candidates, scores, states, offered, ending)
 
 
 def _proposed(ops: DecodeOps, drafting: DecoderState, hidden: jax.Array, token: jax.Array, live: jax.Array,
@@ -974,15 +1006,16 @@ def _positive_part(p: jax.Array, q: jax.Array) -> jax.Array:
 
 
 def _accepted(block_size: int, keys: jax.Array, targets: list[jax.Array], drafted: _Drafted,
-              step: StepState, active: jax.Array, budget: int | jax.Array, walking: jax.Array
+              origin: jax.Array, active: jax.Array, budget: int | jax.Array, walking: jax.Array
               ) -> tuple[jax.Array, jax.Array]:
-    """How many candidates the block keeps, and the token it ends on.
+    """How many candidates the block keeps, and the token it ends on, its first slot at response place
+    `origin`.
 
     A candidate the draft never offered was not rejected, so the block ends
     on an ordinary target draw there; only a rejected offer draws from the
     positive part of `p - q`, the distinction algorithm 1 rests on. A
-    `walking` row keeps none, offered none, and ends on the target's own
-    draw at its first slot, the walk's token (`block_step`).
+    `walking` row keeps its first slot alone, offered none, and ends on the
+    target's own draw after it, the walk's token (`block_step`).
     """
     candidates, drafts, offered, ending = (drafted.candidates, drafted.scores,
                                            drafted.offered, drafted.ending)
@@ -992,7 +1025,7 @@ def _accepted(block_size: int, keys: jax.Array, targets: list[jax.Array], drafte
                  - categorical.token_log_probs(drafts[at], candidates[at]))
         accepted.append(_taken(keys[:, block_size + at], ratio) & offered[at])
     available = 1 + sum(offered_flag.astype(jnp.int32) for offered_flag in offered[1:])
-    matched = jnp.where(walking, 0, 1 + jnp.sum(jnp.cumprod(jnp.stack(accepted, axis=1), axis=1),
+    matched = jnp.where(walking, 1, 1 + jnp.sum(jnp.cumprod(jnp.stack(accepted, axis=1), axis=1),
                                                 axis=1)).astype(jnp.int32)
     turned_down = (matched < available) & ~walking
     target = jnp.take_along_axis(jnp.stack(targets, axis=1), matched[:, None, None], axis=1)[:, 0]
@@ -1002,7 +1035,7 @@ def _accepted(block_size: int, keys: jax.Array, targets: list[jax.Array], drafte
     stopped = jnp.any(jnp.stack(ending, axis=1)
                       & (jnp.arange(block_size)[None, :] < matched[:, None]), axis=1)
     replacement = select(keys[:, 2 * block_size], jnp.where(turned_down[:, None], rest, target),
-                         active & ~stopped & (step.step + matched < budget))
+                         active & ~stopped & (origin + matched < budget))
     return matched, replacement
 
 
@@ -1022,22 +1055,23 @@ def _emission(block_size: int, slots: jax.Array, matched: jax.Array, replacement
 
 
 def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated: jax.Array,
-               budget: int | jax.Array, stopping, matched: jax.Array
+               budget: int | jax.Array, stopping, matched: jax.Array, held: jax.Array
                ) -> tuple[StepState, jax.Array, jax.Array, jax.Array]:
     """The `StepState` the block's kept slots leave, how many each row keeps,
     which rows ended, and which a criterion finished in this block.
 
     A row keeps its accepted prefix and the token after it, within its
-    budget. The slots are committed one at a time, so every criterion sees
-    the history it would have seen in an ordinary loop, and the row stops at
-    the first slot one fires on. A row that ended or ran out of budget stops
-    being active.
+    budget, but the first slot of a row whose pending token it holds (`held`),
+    which the row emitted and committed last block. The slots are committed
+    one at a time, so every criterion sees the history it would have seen in
+    an ordinary loop, and the row stops at the first slot one fires on. A row
+    that ended or ran out of budget stops being active.
     """
     active = step.active
-    limit = jnp.where(active, jnp.minimum(matched + 1, budget - step.step), 0)
+    limit = jnp.where(active, jnp.minimum(matched + 1, budget - step.step + held.astype(jnp.int32)), 0)
     walked, live, ended = step, active, terminated
     for at in range(block_size + 1):
-        kept = live & (at < limit)
+        kept = live & (at < limit) & ((at > 0) | ~held)
         walked = walked.commit(emitted[:, at], kept)
         fired = stopping(walked, emitted[:, at])
         ended, live = ended | (fired.ended & kept), live & ~(fired.done & kept)
@@ -1046,11 +1080,11 @@ def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated:
 
 
 def _written(out: Draws, emitted: jax.Array, behavior: jax.Array, original: jax.Array, keep: jax.Array,
-             step: StepState, slots: jax.Array, index: jax.Array, terminated: jax.Array) -> Draws:
-    """`out` with each kept slot at its own response position, so a block
-    that emitted two tokens writes two columns and the rest of the block
-    writes none, and the rows that ended so far."""
-    landing = jnp.where(keep, step.step[:, None] + slots, DROPPED)
+             step: StepState, index: jax.Array, terminated: jax.Array) -> Draws:
+    """`out` with each kept slot at its own response position, the row's next ones in order, so a block
+    that emitted two tokens writes two columns and the rest of the block writes none, and the rows that
+    ended so far."""
+    landing = jnp.where(keep, step.step[:, None] + jnp.cumsum(keep, axis=1) - 1, DROPPED)
     return Draws(out.tokens.at[index, landing].set(emitted, mode="drop"),
                  out.valid.at[index, landing].set(True, mode="drop"),
                  out.behavior_log_probs.at[index, landing].set(behavior, mode="drop"),
@@ -1082,68 +1116,135 @@ class Block(NamedTuple):
 
 
 def _block(carry: _SpeculativeCarry, plan: Speculative | TreeSpeculative, ops: DecodeOps, transform, stopping,
-           budget: int, slots: jax.Array, index: jax.Array):
+           budget: int, index: jax.Array):
     """A plan's block (`Speculative.stepped`, `TreeSpeculative.stepped`) over `_speculate`'s carry, its kept
     slots written at their response positions."""
     block = plan.stepped(carry.state, carry.step, carry.out.terminated, ops, transform, stopping, budget)
-    out = _written(carry.out, block.tokens, block.behavior, block.raw, block.kept, carry.step, slots, index,
+    out = _written(carry.out, block.tokens, block.behavior, block.raw, block.kept, carry.step, index,
                    block.terminated)
     return _SpeculativeCarry(block.state, block.step, out), None
 
 
 def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan: Speculative,
                ops: DecodeOps, transform, stopping, budget: int | jax.Array) -> Block:
-    """One speculative block: draft `plan.block` candidates, verify them,
-    accept the longest prefix the test allows, and emit what follows it,
-    replaying the accepted prefix into the cache saved before the block: the
-    step both speculative loops take, `Speculative`'s scan and the server's
-    (`dew.inference.serving_kernel`). `budget` caps each row's draws, one
-    for every row or a row's own (`[rows]`). A decode with nothing to draft
-    with is refused (`refuse_undrafted`).
+    """One speculative block: feed each row's pending token (`DecoderState.pending`), or else an ordinary
+    target draw, and `plan.block - 1` candidates drafted after it in one staged verify, accept the longest
+    prefix the test allows, emit what follows it, and keep the verify's caches after the accepted tokens
+    (`DecodeOps.commit`), the token that follows them the row's next pending one: the step both speculative
+    loops take, `Speculative`'s scan and the server's (`dew.inference.serving_kernel`). `budget` caps each
+    row's draws, one for every row or a row's own (`[rows]`). A decode with nothing to draft with is
+    refused (`refuse_undrafted`).
 
-    A row whose candidates would cross the model's cache rebuild
-    (`DecodeOps.crosses`) keeps none and draws its one token as the walk does,
-    so the candidates' verify crosses nothing and carries no rebuild, the
-    replay's being the block's one (ledger 3703: two rebuilds a block, each a
-    whole prefill, compiled 27 s of DSpark's program): the row walks a token a
-    block until its candidates are past it."""
+    A row whose candidates would cross the model's cache rebuild (`DecodeOps.crosses`) feeds its first
+    token alone, which it keeps, and draws the one after it as the walk does, so the verify's rebuild is
+    the block's one (ledger 3703: two rebuilds a block, each a whole prefill, compiled 27 s of DSpark's
+    program): the row walks a token a block until its candidates are past it."""
     refuse_undrafted(ops)
     verify, block_size = ops.verify, plan.block
     assert verify is not None
     slots = jnp.arange(block_size + 1)[None, :]
     active, rows = step.active, step.rows
-    base = _coordinates(state, step, slots)
+    pending = jnp.full((rows,), -1, jnp.int32) if state.pending is None else state.pending
+    held = pending >= 0
+    # The response place of the block's first slot: a pending token's, the row's last emitted.
+    origin = step.step - held.astype(jnp.int32)
+    base = _coordinates(state, step, slots, held)
     keys = jax.vmap(lambda key, count: jax.random.split(
         jax.random.fold_in(key, count), 2 * block_size + 1))(step.keys, step.step)
-    # The candidates take a row to `lengths + block_size` tokens at most.
+    # The block takes a row to `lengths + block_size` tokens at most.
     walking = (jnp.zeros(rows, bool) if ops.crosses is None or state.lengths is None else
                ops.crosses(state.lengths, state.lengths + block_size))
 
-    drafted = _drafted(plan, ops, state, step, keys, base, active, budget,
-                       transform, stopping)
+    drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending)
     states, candidates = drafted.steps, drafted.candidates
     proposed = jnp.stack(candidates, axis=1)
-    _, verified, _ = verify(
-        drafted.state, proposed,
-        jnp.stack([active & ~walking & (step.step + at < budget) for at in range(block_size)], axis=1),
-        rebuilds=False)
+    fed = jnp.stack([active & (origin + at < budget) & ((at == 0) | ~walking) for at in range(block_size)],
+                    axis=1)
+    after, verified, seen = verify(state, proposed, fed, staging=True)
     raw = [state.logits.astype(jnp.float32)] + [verified[:, at].astype(jnp.float32)
                                                 for at in range(block_size)]
     targets = [drafted.scores[0]] + [transform(states[at], raw[at])
                                      for at in range(1, block_size + 1)]
 
-    matched, replacement = _accepted(block_size, keys, targets, drafted, step, active, budget, walking)
-    return _settled(state, step, terminated, ops, stopping, budget, matched, replacement, proposed, targets,
-                    raw)
+    matched, replacement = _accepted(block_size, keys, targets, drafted, origin, active, budget, walking)
+    emitted, behavior, original = _emission(block_size, slots, matched, replacement, proposed,
+                                            targets, raw, rows)
+    walked, count, terminated, stopped = _committed(block_size, step, emitted, terminated, budget,
+                                                    stopping, matched, held)
+    first = held.astype(jnp.int32)[:, None]
+    keep = (slots >= first) & (slots < first + count[:, None])
+    checkify.check(jnp.all(jnp.stack([wellformed(raw[at]) | ~keep[:, at] for at in range(block_size + 1)])),
+                   "the model produced an emitted position without a distribution to score")
+    # The fed tokens each row keeps: its first and the candidates accepted after it, as many as it fed.
+    kept = jnp.where(active, jnp.minimum(matched, jnp.sum(fed, axis=1, dtype=jnp.int32)), 0)
+    following = _drafting_after(ops, state, _committed_state(ops, state, after, kept), proposed, verified,
+                                seen, kept, base[:, :block_size], prior=step.total() - first[:, 0])
+    # The block's last emitted token, the replacement or bonus after the kept ones, is the next block's first.
+    emitted_last = count + first[:, 0] > matched
+    following = dataclasses.replace(following, pending=jnp.where(emitted_last, replacement, -1))
+    return Block(following, walked, emitted, behavior, original, keep, terminated, stopped)
+
+
+def _committed_state(ops: DecodeOps, state: DecoderState, after: DecoderState,
+                     kept: jax.Array) -> DecoderState:
+    """The state a staged verify from `state` to `after` leaves where each row keeps its first `kept`
+    tokens (`DecodeOps.commit`)."""
+    assert ops.commit is not None, "a speculative block keeps its accepted tokens of its one verify"
+    return ops.commit(state, after, kept)
+
+
+def _drafting_after(ops: DecodeOps, state: DecoderState, following: DecoderState, fed: jax.Array,
+                    logits: jax.Array, seen: jax.Array | None, kept: jax.Array, positions: jax.Array, *,
+                    prior: jax.Array) -> DecoderState:
+    """`following`, a forward from `state` over the tokens `fed` `[rows, width]` at `positions`, of which
+    each row keeps its first `kept`, scoring its next as the forward's `logits` `[rows, width, V]` there, with
+    the drafter's state after the kept ones: a block drafter's windows record the forward's states `seen`
+    over them, the prediction depths' caches are reseeded over them (`reseed`, `prior` the real tokens
+    before), and the target's last state (`hidden`) is the forward's at the last kept. A row that keeps none
+    keeps what it had; a row whose forward rebuilt its caches across a positional table change was reseeded
+    over its whole history, the kept tokens among it (`DecoderState.rebuilt`): its stretch is not written
+    again, and its predecessors are the rebuilt ones."""
+    width = fed.shape[1]
+    last = jnp.maximum(kept - 1, 0)
+    rebuilt = jnp.zeros(kept.shape[0], bool) if following.rebuilt is None else following.rebuilt
+    stretch = (jnp.arange(width)[None, :] < kept[:, None]) & ~rebuilt[:, None]
+    if ops.record is not None:
+        assert seen is not None, "a block drafter records the states the forward returns"
+        following = ops.record(following, seen, stretch)
+    elif ops.embed is not None:
+        assert seen is not None, "prediction depths reseed from the states the forward returns"
+        # The tails reseed hands back are every depth's predecessor at the
+        # last kept slot, the target's own state first; a row that kept
+        # nothing keeps what it had.
+        replayed, carried = reseed(ops, following, (state.hidden, *state.drafts), seen,
+                                   ops.embed(fed, following.adapters), stretch, positions, last,
+                                   prior_tokens=prior)
+
+        def held(fresh, before):
+            return jnp.where(rebuilt.reshape(-1, *(1,) * (fresh.ndim - 1)), before, fresh)
+
+        drafts = tuple(held(fresh, before)
+                       for fresh, before in zip(carried[1:], following.drafts, strict=True))
+        following = dataclasses.replace(replayed, hidden=held(carried[0], following.hidden), drafts=drafts)
+    elif seen is not None:
+        # The target's own state at each row's last kept token; a row that kept nothing keeps what it had, a
+        # forward that returns states holding one (`run`).
+        assert state.hidden is not None, "a model that returns its states holds its last one"
+        at_last = jnp.take_along_axis(seen, last[:, None, None], axis=1)[:, 0]
+        following = dataclasses.replace(following,
+                                        hidden=jnp.where((kept > 0)[:, None], at_last, state.hidden))
+    scored = jnp.take_along_axis(logits, last[:, None, None], axis=1)[:, 0]
+    return dataclasses.replace(following, logits=jnp.where((kept > 0)[:, None], scored, state.logits))
 
 
 def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: DecodeOps, stopping,
              budget: int | jax.Array, matched: jax.Array, replacement: jax.Array, proposed: jax.Array,
              targets: list[jax.Array], raw: list[jax.Array]) -> Block:
-    """A verified block's end, a chain's (`block_step`) or a tree's (`tree_step`): its `matched` kept
-    candidates of `proposed` `[rows, width]` (the first the target's own draw) and the `replacement` after
-    them emitted, with the distributions each slot was drawn from (`targets`, `raw`: `width + 1` of them),
-    committed under the criteria, and replayed into the cache saved before the block, `state`'s."""
+    """A verified tree block's end (`tree_step`): its `matched` kept candidates of `proposed`
+    `[rows, width]` (the first the target's own draw) and the `replacement` after them emitted, with the
+    distributions each slot was drawn from (`targets`, `raw`: `width + 1` of them), committed under the
+    criteria, and replayed into the cache saved before the block, `state`'s: a tree's verify reads each
+    node after its ancestors alone, so no state it leaves is a path's (`dew.nn.linear.forked_scan`)."""
     verify, block_size, rows = ops.verify, proposed.shape[1], step.rows
     assert verify is not None
     slots = jnp.arange(block_size + 1)[None, :]
@@ -1151,47 +1252,14 @@ def _settled(state: DecoderState, step: StepState, terminated: jax.Array, ops: D
     emitted, behavior, original = _emission(block_size, slots, matched, replacement, proposed,
                                             targets, raw, rows)
     committed, count, terminated, stopped = _committed(block_size, step, emitted, terminated, budget,
-                                                       stopping, matched)
+                                                       stopping, matched, jnp.zeros(rows, bool))
     checkify.check(
         jnp.all(jnp.stack([wellformed(raw[at]) | ~(at < count) for at in range(block_size + 1)])),
         "the model produced an emitted position without a distribution to score")
     keep = slots < count[:, None]
-
     following, again, seen = verify(state, emitted, keep)
-    last = jnp.maximum(count - 1, 0)
-    # A row whose replay rebuilt its caches across a positional table change was reseeded over its
-    # whole history, the emitted tokens among it (`DecoderState.rebuilt`): its stretch is not written
-    # again, and its predecessors are the rebuilt ones.
-    rebuilt = (jnp.zeros(keep.shape[0], bool) if following.rebuilt is None else following.rebuilt)
-    stretch = keep & ~rebuilt[:, None]
-    if ops.record is not None:
-        assert seen is not None, "a block drafter records the states the replay returns"
-        following = ops.record(following, seen, stretch)
-    elif ops.embed is not None:
-        assert seen is not None, "prediction depths reseed from the states the replay returns"
-        # The tails reseed hands back are every depth's predecessor at the
-        # last emitted slot, the target's own state first; a row that
-        # emitted nothing keeps what it had.
-        replayed, carried = reseed(
-            ops, following, (state.hidden, *state.drafts), seen, ops.embed(emitted, following.adapters),
-            stretch, base, last, prior_tokens=step.total())
-
-        def kept(fresh, held):
-            return jnp.where(rebuilt.reshape(-1, *(1,) * (fresh.ndim - 1)), held, fresh)
-
-        drafts = tuple(kept(fresh, held) for fresh, held in zip(carried[1:], following.drafts, strict=True))
-        following = dataclasses.replace(replayed, hidden=kept(carried[0], following.hidden), drafts=drafts)
-    elif seen is not None:
-        # The target's own state at each row's last emitted token, its last slot's past a short block; a
-        # row that emitted nothing keeps what it had, a replay that returns states holding one (`run`).
-        assert state.hidden is not None, "a model that returns its states holds its last one"
-        at_last = jnp.take_along_axis(seen, last[:, None, None], axis=1)[:, 0]
-        hidden = jnp.where((count > 0)[:, None], at_last, state.hidden)
-        following = dataclasses.replace(following, hidden=hidden)
-    following = dataclasses.replace(
-        following, logits=jnp.where((count > 0)[:, None],
-                                    jnp.take_along_axis(again, last[:, None, None], axis=1)[:, 0],
-                                    state.logits))
+    following = _drafting_after(ops, state, following, emitted, again, seen, count, base,
+                                prior=step.total())
     return Block(following, committed, emitted, behavior, original, keep, terminated, stopped)
 
 
@@ -1225,14 +1293,15 @@ class TreeSpeculative(_Speculating):
         """The most tokens a block emits a row: the root, a path to the deepest node and the one after it."""
         return int(self.shape.depths.max()) + 2
 
-    def walks(self, ops: DecodeOps, budget: int) -> int:
-        """The most blocks a row walks a token in (`tree_step`): across the model's cache rebuild until
-        its tree is past it, a block for each of the tree's fed tokens, and through the last slots of
-        its cache, where the whole tree has no room, a block for each of the tree's nodes; no further, as
-        a prompt and its draws fit a row's cache (`text.check_inputs`)."""
+    def blocks(self, ops: DecodeOps, budget: int) -> int:
+        """The most blocks a row draws `budget` tokens in: two a block, but one in a block it walks
+        (`tree_step`): across the model's cache rebuild until its tree is past it, a block for each of the
+        tree's fed tokens, and through the last slots of its cache, where the whole tree has no room, a
+        block for each of the tree's nodes; no further, as a prompt and its draws fit a row's cache
+        (`text.check_inputs`)."""
         crossing = 0 if ops.crosses is None else self.shape.nodes + 1
         filling = 0 if ops.capacity is None else self.shape.nodes
-        return min(crossing + filling, budget)
+        return -(-(budget + min(crossing + filling, budget)) // 2)
 
     def stepped(self, state: DecoderState, step: StepState, terminated: jax.Array, ops: DecodeOps,
                 transform, stopping, budget: int | jax.Array) -> Block:
@@ -1342,7 +1411,6 @@ def _speculate(state: DecoderState, start: StepState, ops: DecodeOps,
     The carry is the model state, the `StepState` the accepted tokens leave behind, and the rows emitted
     so far, which rows ended included."""
     rows = start.rows
-    slots = jnp.arange(plan.emits)[None, :]
     index = jnp.arange(rows)[:, None]
 
     def outer(carry: _SpeculativeCarry, _):
@@ -1350,16 +1418,16 @@ def _speculate(state: DecoderState, start: StepState, ops: DecodeOps,
         # blocks. A skipped block runs no model call at all, which is where
         # the saved target forwards come from.
         return lax.cond(jnp.any(carry.step.active),
-                        lambda held: _block(held, plan, ops, transform, stopping, budget,
-                                            slots, index),
+                        lambda held: _block(held, plan, ops, transform, stopping, budget, index),
                         lambda held: (held, None), carry)
 
     empty = Draws(jnp.zeros((rows, budget), jnp.int32), jnp.zeros((rows, budget), bool),
                   jnp.zeros((rows, budget), jnp.float32), jnp.zeros((rows, budget), jnp.float32),
                   jnp.zeros(rows, bool))
-    # Each block emits two tokens a row at least, but a row's walk, one a block (`Speculative.walks`).
-    walks = plan.walks(ops, budget)
-    blocks = -(-(budget + walks) // 2)
-    out = lax.scan(outer, _SpeculativeCarry(state, start, empty), None, length=blocks)[0].out
+    if state.pending is None:
+        # No row holds a token unfed at first, and every block's carry holds one structure.
+        state = dataclasses.replace(state, pending=jnp.full((rows,), -1, jnp.int32))
+    carry = _SpeculativeCarry(state, start, empty)
+    out = lax.scan(outer, carry, None, length=plan.blocks(ops, budget))[0].out
     return dataclasses.replace(out, behavior_log_probs=jnp.where(out.valid, out.behavior_log_probs, 0.0),
                                raw_log_probs=jnp.where(out.valid, out.raw_log_probs, 0.0))

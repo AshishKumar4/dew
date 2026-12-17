@@ -88,9 +88,10 @@ class Slots:
     capacity]`: a row's prompt sits right-aligned in the first half and its
     draws start at `capacity`, so `prompt_width` is the capacity for every
     row whatever its prompt length. A server drawing speculative blocks
-    (`Dense.plan`) keeps every emitted token in a row's cache, its logits
-    scoring the next, as `Speculative` does, and its drafting state beside
-    them (`DecoderState.hidden`, `drafts`). `step` counts a row's draws, `budget`
+    (`Dense.plan`) keeps every emitted token in a row's cache but its last,
+    which its next block feeds first (`DecoderState.pending`), as
+    `Speculative` does, and its drafting state beside them
+    (`DecoderState.hidden`, `drafts`). `step` counts a row's draws, `budget`
     caps them, `active` marks the rows still drawing, and `keys` holds each
     row's PRNG key data. `automaton` is each row's grammar state under a
     guided policy, zero (the start) on admission, and unread otherwise.
@@ -242,7 +243,10 @@ def opened(model: nn.Module, params: Variables, pad_id: int, slots: int, capacit
     adapters = _base_rows(model, slots)
     cache = empty_cache(model, params, slots, ops.depths, ops.record is not None, adapters)
     keys = jax.random.key_data(jax.random.key(0, impl=impl))
-    return Slots(dataclasses.replace(types.zeros(slots), cache=cache, adapters=adapters),
+    free = types.zeros(slots)
+    # A free slot holds no token unfed (`DecoderState.pending`), where its rows draw speculative blocks.
+    pending = None if free.pending is None else jnp.full((slots,), -1, jnp.int32)
+    return Slots(dataclasses.replace(free, cache=cache, adapters=adapters, pending=pending),
                  jnp.zeros((slots, 2 * capacity), jnp.int32),
                  jnp.zeros((slots, 2 * capacity), bool),
                  jnp.zeros((slots,), jnp.int32), jnp.zeros((slots,), jnp.int32),
@@ -501,9 +505,9 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                 stopping: decoding.Finishing, progress: Progress = END) -> tuple[Slots, Draws]:
     """One iteration of a server whose rows draw speculative blocks (`Dense.plan`): admit, then every
     active row drafts, verifies and emits a block (`block_step`) within its own budget, every forward at
-    the run's `progress`. A row's cache holds every token it emitted and its logits score its next, so a
-    row seated this step drafts from the logits its prompt left, as one that drew last step does from its
-    block's."""
+    the run's `progress`. A row's cache holds every token it emitted but its last, which its block feeds
+    before its candidates (`DecoderState.pending`); a row seated this step holds none and draws its first
+    from the logits its prompt left."""
     if admission is not None:
         state = _seated(state, *placement.prefilled(model, params, pad_id, state, admission, progress),
                         admission, placement.groups)

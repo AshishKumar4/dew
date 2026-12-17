@@ -1363,9 +1363,10 @@ class CausalSelfAttention(nn.Module):
             axes = held[INDEX_PLACES].value.shape[2:]
             placed = jnp.broadcast_to(rotary[..., None] if rotary.ndim == 2 and axes else rotary,
                                       (B, S, *axes))
-            kept(held[INDEX_KEYS], held[INDEX_KEYS].value.at[rows, slots].set(raw, mode='drop'), INDEX_KEYS)
+            kept(held[INDEX_KEYS], held[INDEX_KEYS].value.at[rows, slots].set(raw, mode='drop'), INDEX_KEYS,
+                 positioned=True)
             kept(held[INDEX_PLACES], held[INDEX_PLACES].value.at[rows, slots].set(placed, mode='drop'),
-                 INDEX_PLACES)
+                 INDEX_PLACES, positioned=True)
             keys, key_places = held[INDEX_KEYS].value, held[INDEX_PLACES].value
         # Every complete block consumes a disjoint set of slots, and QSA always
         # keeps the tail. A decode query sees the cache's extent, not its own.
