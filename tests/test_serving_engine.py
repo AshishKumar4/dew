@@ -96,9 +96,12 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
     class Watched(ScoringServer):
         @property
         def busy(self) -> bool:
+            # This look's arm read before the look is told seen: a look that began before the close was armed
+            # stays unhooked.
+            hooked = armed.is_set()
             busy = super().busy
             seen.set()
-            if armed.is_set() and not busy and not looked.is_set():
+            if hooked and not busy and not looked.is_set():
                 # The closing turn's look found nothing waiting: let the submitter in, and give its request
                 # a second to queue before the turn reads its look.
                 looked.set()
@@ -127,9 +130,11 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
     # wakes, after the close marked the engine closed.
     assert seen.wait(timeout=30)
     armed.set()
-    engine.close()
-    submitter.join(timeout=60)
-    assert not submitter.is_alive()
+    closer = threading.Thread(target=engine.close)
+    closer.start()
+    for thread in (closer, submitter):
+        thread.join(timeout=60)
+        assert not thread.is_alive()
     assert outcome.get("refused") or outcome["answer"].result(timeout=10) == ("a", "a", "x", 1.0), outcome
 
 
