@@ -95,7 +95,7 @@ class _Read:
     interpret: object = None
     shifted: bool = False
     """Whether the read hands on its last source's (a `Partial`'s) state shifted by the departure."""
-    dtype: object = jnp.float32
+    dtype: jnp.dtype = jnp.dtype(jnp.float32)
     """Its outputs' dtype: the partial source's state's where it hands on the stream or the adapters read
     its stream, else float32."""
 
@@ -164,7 +164,7 @@ def _per_shard(read, operands, axes, outputs: int) -> tuple:
     first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
     place = jax.sharding.PartitionSpec
     weighed = place() if at.ndim == 1 else place(*(
-        entry if extent == first.shape[axis] else None
+        entry if extent == placed.shape[axis] else None
         for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
     rowed = place(*lead, None)
     mapped = manual_map(read, (rowed, weighed, *(place(),) * 5), (rowed,) * outputs)(
@@ -186,7 +186,7 @@ def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: f
     wide = jnp.promote_types(leaf.dtype, jnp.float32)
     weights, per = _row_weights(at.astype(wide), lead, queries.shape[0])
     partial = values[-1] if isinstance(values[-1], Partial) else None
-    dtype = partial.state.dtype if partial is not None and (shifted or stream) else wide
+    dtype = jnp.dtype(partial.state.dtype if partial is not None and (shifted or stream) else wide)
     read = _Read(kind, n, queries.shape[0], width, per, eps, scaled, stream, interpret, shifted, dtype)
     # Every table in the sources' float32 or wider dtype (a float64 truth's own).
     operands = _Operands(sources, weights, queries.astype(wide), starts.astype(wide).reshape(1, n),
@@ -428,13 +428,13 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
         last = k == len(tiles) - 1
         streams = read.stream and tile.first
         state_read = read.shifted and last and tile.sources.stop < read.n
+        prior, prior_stream = mixed is not None, streams and streamed is not None
         chained = (*((mixed,) if mixed is not None else ()),
                    *((streamed,) if streams and streamed is not None else ()),
                    *((partial.state,) if state_read and partial is not None else ()))
 
         def body(parts_read, scalars, table_tiles, tile=tile, last=last, streams=streams,
-                 state_read=state_read, prior=mixed is not None,
-                 prior_stream=streams and streamed is not None):
+                 state_read=state_read, prior=prior, prior_stream=prior_stream):
             count = len(tile.sources)
             values, rest, state = _taken(sources[tile.span], parts_read)
             rest = [operand[0] for operand in rest]
@@ -453,6 +453,7 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
                         shares_row[j] - omega[j])
                 out = out + share * v
             if last and read.shifted:
+                assert state is not None  # a shifted read's last tile reads its partial's state
                 out = out + state
             if not streams:
                 return ((out,),), (), ()
@@ -644,11 +645,11 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, bars, sh
             # A partial source's cotangent its state's and, negated, its anchor's: its state's also the
             # shifted stream's, once (its first tile's).
             made = []
-            for source, bar in zip(sources[tile.span], bars, strict=True):
+            for source, cotangent in zip(sources[tile.span], bars, strict=True):
                 if isinstance(source, Partial):
-                    made += [bar + out_bar if read.shifted and tile.first else bar, -bar]
+                    made += [cotangent + out_bar if read.shifted and tile.first else cotangent, -cotangent]
                 else:
-                    made.append(bar)
+                    made.append(cotangent)
             return tuple((bar,) for bar in made), (), contributions()
 
         row = jnp.concatenate([shares[:, tile.span], dot_bar[:, tile.span], rooted[:, tile.span]], axis=-1)
@@ -669,11 +670,11 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, bars, sh
             summed = jnp.sum(partials[1], axis=0).reshape(len(tile.rows), len(tile.sources), read.width)
             bias_bars.setdefault(tile.rows.start, []).append(summed)
     # Each source's cotangent its tiles' sum, rounded once to its dtype; each table row's gradient its own.
-    def summed(s: int, part: int) -> jax.Array:
+    def total_of(s: int, part: int) -> jax.Array:
         return functools.reduce(jnp.add, found[s, part]).astype(_leaves(sources[s])[part].dtype)
 
-    source_bars = tuple(Partial(summed(s, 0), summed(s, 1)) if isinstance(sources[s], Partial)
-                        else summed(s, 0) for s in range(read.n))
+    source_bars = tuple(Partial(total_of(s, 0), total_of(s, 1)) if isinstance(sources[s], Partial)
+                        else total_of(s, 0) for s in range(read.n))
     queries_grad = jnp.concatenate([functools.reduce(jnp.add, each) for _, each in queries_bar], axis=0)
     bias_bar = (jnp.concatenate([jnp.concatenate(each, axis=1) for _, each in sorted(bias_bars.items())],
                                 axis=0) if read.anchored else None)
