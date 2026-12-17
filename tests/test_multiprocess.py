@@ -182,7 +182,8 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
 
 @pytest.mark.parametrize("mode, stop", [("interrupted_validation", "KeyboardInterrupt"),
                                         ("interrupted_early_validation", "KeyboardInterrupt"),
-                                        ("unrestored_validation", "RuntimeError")])
+                                        ("unrestored_validation", "RuntimeError"),
+                                        ("halted_close_run", "KeyboardInterrupt")])
 def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survive(tmp_path, mode, stop):
     """A two-process fit whose first evaluation is interrupted on rank 1 alone, past the evaluation's last
     collective or before its first, its peer inside the evaluation's first agreement: an interrupt is
@@ -202,6 +203,10 @@ def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survi
     if mode == "interrupted_validation":
         # The rollback's injected failure rides the interrupt, the failure the run ends with, on every rank.
         assert all(report["noted"] for report in reports), reports
+    if mode == "halted_close_run":
+        # A direct scoring, which no trainer's outcome follows: rank 0 hears of rank 1's fatal close itself
+        # (row 17357), not only of the read every rank went past.
+        assert reports[0]["phase"] == "iterator cleanup", reports
 
 
 def test_a_real_token_budget_agrees_across_processes_after_logging_ticks(tmp_path):

@@ -40,7 +40,7 @@ from tyro.conf._confstruct import _SubcommandConfig
 
 import dew.io
 from dew import _records, registry, training
-from dew._cleanup import attempted
+from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
@@ -1615,9 +1615,10 @@ class RunConfig:
             raise self.compiled_ahead(objective, dataset, steps, rollout, name, lowering, fitted)
         lower_for = lowering.generation if isinstance(lowering, LowerFor) else None
         tracker = None
-        # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds.
-        failed: BaseException | None = None
-        try:
+        # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
+        # (`dew._cleanup.exited`).
+        closeable = rollout if isinstance(rollout, Closeable) else None
+        with exited(lambda failed: _closed(tracker, failed, closeable)):
             wandb_tracker = None
             if trainer.wandb is not None and lower_for is None:
                 # Shown under its own name where one is given, kept under the run's either way.
@@ -1664,12 +1665,6 @@ class RunConfig:
 
             agreed("checkpoint publishing", publish_checkpoint)
             return state
-
-        except BaseException as raised:
-            failed = raised
-            raise
-        finally:
-            _closed(tracker, failed, rollout if isinstance(rollout, Closeable) else None)
 
     @contextlib.contextmanager
     def traced(self) -> Iterator[None]:

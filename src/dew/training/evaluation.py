@@ -22,6 +22,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeIs
 
+from dew._cleanup import exited
 from dew._coordination import (
     agree_process_phase,
     agreed,
@@ -558,7 +559,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     seen: set = set()
     compiled: set = set()
     first = None
-    with _closing(lambda: iterator if iterator is not None else source):
+    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
         def open_source() -> None:
             # Each name is bound as it is built, so a failure part way
             # through still leaves the cleanup below what to close.
@@ -714,7 +715,7 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
         return shapes
     source = iterator = None
-    with _closing(lambda: iterator if iterator is not None else source):
+    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
         def opened() -> None:
             nonlocal source, iterator
             source = batches(DataPartition.of(mesh))
@@ -767,7 +768,7 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         return
     partition = DataPartition.of(mesh)
     iterator = _Microbatches(iter(batches(partition)), _local_rows(microbatch, partition))
-    with _closing(lambda: iterator):
+    with exited(lambda failed: _close_source(iterator, failed)):
         prefix = itertools.islice(iterator, WARM_BATCHES)
         prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
 
@@ -1090,20 +1091,6 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
     return scores
 
 
-@contextlib.contextmanager
-def _closing[Held](held: Callable[[], Held]) -> Iterator[None]:
-    """The block's validation source (`held()`, as the block leaves it) closed as the block ends, the
-    block's own failure handed to its cleanup (`_close_source`), never one an enclosing handler holds."""
-    failed: BaseException | None = None
-    try:
-        yield
-    except BaseException as raised:
-        failed = raised
-        raise
-    finally:
-        _close_source(held(), failed)
-
-
 def _close_source(held, primary: BaseException | None) -> None:
     """Close the validation iterator, agreeing a failure the pass itself had not.
 
@@ -1112,22 +1099,29 @@ def _close_source(held, primary: BaseException | None) -> None:
     handler holds) becomes a note on that failure: the pass's own error is
     the one worth raising, and the peers are already unwinding with it. A
     fatal cleanup failure (an interrupt) on top of a recoverable one is the
-    one raised instead, the pass's noted on it, so the evaluation's agreed
-    outcome is fatal (`Evaluator.survived`) and no run trains past it.
+    one raised instead, the pass's noted on it: a recoverable failure of the
+    pass is every rank's, agreed as it was met (`_next_batch`, `agreed`), so
+    each rank's close is agreed after it (`agreed_outcome`) and a fatal one on
+    any rank ends the pass on every rank, a peer's as a `PeerFailure` naming
+    it, never the recoverable failure a caller goes on past (`Evaluation.run`,
+    `Evaluator.survived`; row 17357: the peers went on).
     """
     error = None
     try:
         closed(held)
     except BaseException as failure:
-        if primary is None:
-            error = failure
-        elif isinstance(failure, Exception) or not isinstance(primary, Exception):
-            primary.add_note(f"Validation iterator cleanup failed: {failure!r}")
-        else:
-            failure.add_note(f"Closing the validation iterator after the pass failed: {primary!r}")
-            raise
+        error = failure
     if primary is None:
         agree_process_phase(error, phase="iterator cleanup")
+        return
+    if error is not None and (isinstance(error, Exception) or not isinstance(primary, Exception)):
+        primary.add_note(f"Validation iterator cleanup failed: {error!r}")
+        error = None
+    if not isinstance(primary, Exception):
+        return
+    if error is not None:
+        error.add_note(f"Closing the validation iterator after the pass failed: {primary!r}")
+    agreed_outcome(error, phase="iterator cleanup", survives=False)
 
 
 class MetricScores[Statistics, Additions](Mapping):
@@ -1270,18 +1264,17 @@ class Evaluator[L, E]:
         `charged`, the whole span, the
         weights' moves with the scoring, is the run's outside its steps (`FitRun.other`, row 17013; a cooldown
         branch charges its own)."""
-        began, hosted, failed = time.perf_counter(), [], None
-        try:
-            evaluated = self.survived(run, int(state.step), phase,
-                                      lambda: score(self.evicted(state, shardings, hosted)))
-        except BaseException as raised:
-            failed = raised
-            raise
-        finally:
-            back = self.rejoined(phase, state, shardings, hosted, failed)
+        began, hosted, back = time.perf_counter(), [], []
+
+        def rejoin(failed: BaseException | None) -> None:
+            back.append(self.rejoined(phase, state, shardings, hosted, failed))
             if charged:
                 run.other += time.perf_counter() - began
-        return evaluated, back
+
+        with exited(rejoin):
+            evaluated = self.survived(run, int(state.step), phase,
+                                      lambda: score(self.evicted(state, shardings, hosted)))
+        return evaluated, back[0]
 
     def rejoined(self, phase: Phase, state: TrainState, shardings: Placement[TrainState],
                  hosted: list[Variables], primary: BaseException | None) -> TrainState:
