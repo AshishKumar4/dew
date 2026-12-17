@@ -168,8 +168,9 @@ class Kind(Protocol):
 class Engine:
     """Serves `kinds` from one thread of its own between `start` and `close`: each turn, every busy
     kind takes one step, so a kind's long queue never starves another's; with none busy the thread
-    waits for a submission. A step that fails stops every kind, each request settled with the
-    failure, as one device's failure is every kind's.
+    waits for a submission; a close with none serving starts one to answer what was queued before it. A
+    step that fails stops every kind, each request settled with the failure, as one device's failure is
+    every kind's.
 
     A request's callback runs on the serving thread, inside its kind's step, and may `reload` or
     `close` from there. A program that ends without `close` stops the thread after the step in
@@ -209,24 +210,36 @@ class Engine:
             if self._thread is not None:
                 raise RuntimeError("the engine is serving already")
             with self._admission:
-                self._closed = self._stopped = False
-            thread = threading.Thread(target=self._serve, name=self.name, daemon=True)
-            # A step under way at exit runs to its end inside jaxlib, so exit waits for the thread rather
-            # than finalizing under it; the hook is in place before the thread runs a callback that
-            # could end it.
-            self._withdraw = stop_at_exit(thread, self._halt, timeout=None)
-            self._thread = thread
-            thread.start()
+                self._closed = False
+            self._serving()
 
     def close(self) -> None:
         """Stop serving once what waits is answered, admitting no request after (`_admitting`): the thread
         serving as it closes, which a start after it leaves serving on its own (row 17494: a start between
-        the close's mark and its read of the thread had it wait for the new one, which served on)."""
+        the close's mark and its read of the thread had it wait for the new one, which served on). With none
+        serving, one is started, closed from its first turn, to answer what was queued before the close
+        (row 17508: a request submitted before the engine's first start, which a close won, was left
+        unanswered as the close ended no thread)."""
         with self._lifecycle:
             with self._admission:
                 self._closed = True
+                waiting = any(kind.busy for kind in self.kinds)
+            if self._thread is None and waiting:
+                self._serving()
             thread = self._thread
         self._ended(thread)
+
+    def _serving(self) -> None:
+        """Start the serving thread, under `_lifecycle` with none serving: a stop before it halts none of
+        its turns."""
+        self._stopped = False
+        thread = threading.Thread(target=self._serve, name=self.name, daemon=True)
+        # A step under way at exit runs to its end inside jaxlib, so exit waits for the thread rather
+        # than finalizing under it; the hook is in place before the thread runs a callback that
+        # could end it.
+        self._withdraw = stop_at_exit(thread, self._halt, timeout=None)
+        self._thread = thread
+        thread.start()
 
     @contextlib.contextmanager
     def _admitting(self) -> Iterator[None]:

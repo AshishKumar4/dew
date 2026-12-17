@@ -178,6 +178,26 @@ def test_a_close_racing_a_start_ends_the_thread_it_closed_and_the_start_serves_o
     assert _on_a_thread(engine.close).result(timeout=60) is None
 
 
+def test_a_request_queued_before_its_engines_first_start_is_answered_by_a_close_won_instead():
+    """A request submitted to a kind before its engine's first start (`Engine.start`), which a close wins
+    instead (`Engine.close`), is answered as the close returns, the close serving what was queued before it;
+    one submitted after the close is refused, and the engine starts again to serve on (row 17508: the close,
+    with no thread serving, ended none and left the request unanswered, its caller waiting past the
+    shutdown)."""
+    server = ScoringServer.from_task(Named("a"), weights(1.0))
+    engine = Engine(server)
+    queued = server.submit("x")
+    assert _on_a_thread(engine.close).result(timeout=60) is None
+    assert queued.done() and queued.result() == ("a", "a", "x", 1.0)
+    with pytest.raises(RuntimeError, match="admits no request"):
+        server.submit("y")
+    engine.start()
+    try:
+        assert server.submit("z").result(timeout=30) == ("a", "a", "z", 1.0)
+    finally:
+        engine.close()
+
+
 @dataclass(frozen=True)
 class Formed(Named):
     """`Named` over a packed matrix: each row answered with the form its served matrix states, the encoder
