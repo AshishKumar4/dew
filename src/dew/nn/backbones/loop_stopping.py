@@ -431,7 +431,7 @@ def call_units(inputs: Mapping) -> tuple[jax.Array | None, jax.Array | None, int
     its first slot where it packs documents into its rows, the documents a row holds at most
     (`document_units`; None and one where each row is its one) and, where it pads its rows on the right
     (`Coordinates.right_padded`), its valid tokens, each document's first (`trimmed`, `_runs_begun`): what a
-    row's exit gate pools over (`looping.gate_logit`) and a stop compacts by (`Stopping`), derived once a
+    row's exit gate pools over (`gate_logit`) and a stop compacts by (`Stopping`), derived once a
     call (`_Passes.units`). A call whose attention is given its visibility (`CROSSING`) keeps each row one
     unit: its documents may read one another, as moved apart they could not (row 17536's review)."""
     metadata = inputs.get('attention_metadata')
@@ -472,13 +472,35 @@ def document_any(values: jax.Array, heads: jax.Array | None) -> jax.Array:
 def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.Array:
     """Each slot's document's mean `[..., B, S, D]` of `values` `[..., B, S, D]` over its real tokens (`real`
     `[B, S]`), each document's slots by their first (`heads`): a row's exit gate pooling each of its
-    documents (`looping.gate_logit`). Selected, not weighed: a padding token's state is unspecified, a NaN
+    documents (`gate_logit`). Selected, not weighed: a padding token's state is unspecified, a NaN
     among them."""
     rows = jnp.arange(real.shape[0])[:, None]
     held = jnp.where(real[..., None], values, 0)
     sums = jnp.zeros_like(held).at[..., rows, heads, :].add(held)
     counts = jnp.zeros(real.shape, values.dtype).at[rows, heads].add(real.astype(values.dtype))
     return sums[..., rows, heads, :] / jnp.maximum(counts[rows, heads], 1)[..., None]
+
+
+def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> jax.Array:
+    """The exit gate's logit `[..., B, S, 1]` of a pass's normed exit states `output` `[..., B, S, D]`:
+    each token's (`Loop.exit_by='token'`), or one a document, the gate of the document's mean over its real
+    tokens (`valid`, every token where None) broadcast over the document (`'row'`): a row's, or each of a
+    packed row's documents' by its first slot (`heads`, `document_units`): the hazard the exit
+    objective trains and a threshold reads, alike."""
+    if model.loop.exit_by == "token":
+        return model.early_exit_gate(output)
+    # Over the tokens' axis, a scan's passes stacked before it alike.
+    wide = at_least_fp32(output.dtype)
+    if heads is not None:
+        real = jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool)
+        pooled = document_mean(output.astype(wide), real, heads)
+        return model.early_exit_gate(pooled.astype(output.dtype))
+    # Selected, not weighed: a padding token's state is unspecified (`AttentionMetadata.valid`), a NaN among
+    # them, whose product with zero is NaN.
+    real = (jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool))[..., None]
+    pooled = jnp.sum(jnp.where(real, output.astype(wide), 0), axis=-2, keepdims=True) / jnp.maximum(
+        jnp.sum(real, axis=-2, keepdims=True).astype(wide), 1)
+    return jnp.broadcast_to(model.early_exit_gate(pooled.astype(output.dtype)), (*output.shape[:-1], 1))
 
 
 def group_axes(batch: int) -> tuple[str, ...]:

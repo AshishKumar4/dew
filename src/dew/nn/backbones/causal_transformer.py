@@ -51,7 +51,7 @@ from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
-from ..block_draft import BlockDrafter, MarkovBlockDraft
+from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -1341,6 +1341,15 @@ class CausalTransformer(LinearProducts):
         """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
         return self.dspark is not None or self.block_draft is not None
 
+    @property
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its block drafter's taps name
+        (`block_draft.fewest_passes`), one where it loops none or drafts by no visits (`BlockDrafting`)."""
+        if self.block_draft is None or self.loop is None:
+            return 1
+        loop, layers = self.loop, self.num_layers
+        return fewest_passes(self.block_draft, self.visits(), lambda layer: loop.repeats(layer, layers))
+
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:
         """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), the
@@ -1478,8 +1487,10 @@ class CausalTransformer(LinearProducts):
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
           microbatch. A cached call's is a Python int, the loop's first passes
-          a speculative draft runs (`Speculative.draft_passes`), every other
-          pass's cache as it stands. None runs every pass.
+          a speculative draft runs (`Speculative.draft_passes`), or traced,
+          each later pass switched on it, one program for every count
+          (`generate`'s); a pass past it leaves its cache as it stands. None
+          runs every pass.
         - `loop_refining`, a time a token `[B, S]` (a row's `[B]` or one scalar)
           for a loop of residual reads by time, asks the forward the refined
           query at it after its walk, under the block's copy its passes read,
