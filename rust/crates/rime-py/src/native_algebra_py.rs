@@ -483,14 +483,24 @@ impl PyRimeNativeSession {
                     .iter()
                     .map(|(n, rs)| (n.as_str(), rs.as_ref()))
                     .collect();
-                self.inner
-                    .saturate_term_region(&admitted_rulesets, &extra_refs, equations, depth, sat)
+                self.inner.saturate_term_region(
+                    &admitted_rulesets,
+                    &extra_refs,
+                    equations,
+                    depth,
+                    sat,
+                )
             })
             .map_err(alg_err)?;
         report_to_py(py, &rep)
     }
 
-    fn run_walking_closure(&mut self, py: Python<'_>, scaled: bool, moments: bool) -> (bool, usize) {
+    fn run_walking_closure(
+        &mut self,
+        py: Python<'_>,
+        scaled: bool,
+        moments: bool,
+    ) -> (bool, usize) {
         py.allow_threads(|| self.inner.run_walking_closure(scaled, moments))
     }
 
@@ -819,15 +829,7 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     let cache = build_verdict_cache(verdict_writable_dir, verdict_fallback_dirs);
     // Parse shared target, leaves, params, and literals tables ONCE across all root extractions.
     let shared_spec = build_price_spec(
-        target,
-        "fused",
-        false,
-        false,
-        None,
-        leaves,
-        params,
-        literals,
-        None,
+        target, "fused", false, false, None, leaves, params, literals, None,
     )?;
     let mut parsed_ext = Vec::with_capacity(extractions.len());
     for item in extractions.iter() {
@@ -976,7 +978,12 @@ fn native_algebra_price_traced_region<'py>(
         .map_err(alg_err)?;
     let d = PyDict::new(py);
     d.set_item("cost", cost_to_py(py, &res.total_cost)?)?;
-    d.set_item("work", PyWork { inner: res.total_work })?;
+    d.set_item(
+        "work",
+        PyWork {
+            inner: res.total_work,
+        },
+    )?;
     d.set_item("dag", checked_dag_to_py(py, &res.dag)?)?;
     Ok(d)
 }
