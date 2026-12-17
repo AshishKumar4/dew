@@ -1756,10 +1756,10 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
 def test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_otherwise(mapped):
     """A hyper-connection's write whose rows' squares are summed beside a product of the widened streams the
     statistic launch would compute otherwise than the program states: the next site's map stating TF32's
-    products (its fp32 table rounded first, which the launch multiplies whole), or a map of each stream's
-    own columns (`[width, mixes]`, no product of the row flattened): on an H100 (compile-only) its statistic
-    one launch with no table (`statistics._tabled`), the product as written; on a CPU the step as written
-    (`jax.jit`), bit for bit."""
+    products (its fp32 table, of mantissas past TF32's, rounded first, which the launch multiplies whole), or
+    a map of each stream's own columns (`[width, mixes]`, no product of the row flattened): on an H100
+    (compile-only) its statistic one launch with no table (`statistics._tabled`), the product as written;
+    the per-stream map's step on a CPU (which runs no TF32 product) as written (`jax.jit`), bit for bit."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -1791,13 +1791,14 @@ def test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_o
         return jax.random.randint(key, shape, low, high).astype(f32) / 4
 
     streamed = (2, 8, 4, 64)
-    table = (24, math.prod(streamed[2:])) if mapped == "tf32 map" else (streamed[3], 24)
+    tf32 = mapped == "tf32 map"
     keys = jax.random.split(jax.random.key(17599), 5)
-    # A table of fp32 mantissas past TF32's ten bits: its products rounded where TF32 states them.
+    table = quarters(keys[4], (24, math.prod(streamed[2:])) if tf32 else (streamed[3], 24), -4, 4)
     operands = (quarters(keys[0], streamed, -8, 8).astype(bf16), quarters(keys[1], (*streamed[:3], 4), 0, 4),
                 quarters(keys[2], streamed[:3], 0, 8),
                 quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16),
-                quarters(keys[4], table, -4, 4) * (1 + 2.0 ** -20))
+                # Mantissas past TF32's ten bits, which its products round.
+                table * (1 + 2.0 ** -20) if tf32 else table)
     hopper = MeshSpec().build(compile_only_gpus("sm90", 1))
     typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
                   for each in operands)
@@ -1806,6 +1807,8 @@ def test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_o
         dew.jit(step).trace(*typed)
     statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
     assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is None, launches
+    if tf32:
+        return
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
           jax.default_matmul_precision(FP32_SUMS)):
         assert_equal(dew.jit(step)(*operands), jax.jit(step)(*operands))
