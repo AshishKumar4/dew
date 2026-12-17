@@ -439,7 +439,7 @@ def _whole_shares(rows: int, columns: int, extent: int, first, stored) -> None:
     call states its last share whole, the tensor's bound clipping); or one column a chunk whose last share
     passes the rows' end, one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped at the
     whole tensor's end, not its row's (`into_next_column`)."""
-    if not (_static(first, 0) and _static(stored, rows)):
+    if not stored_whole(first, stored, rows):
         raise ValueError(f"a transposed output stores its share's {rows} rows whole, from its first: a "
                          f"share of rows {first} to {first} + {stored} (a grouped tile's, or one ending "
                          "mid-tensor) takes none; a dense call's last share states them all, the tensor's "
@@ -449,9 +449,10 @@ def _whole_shares(rows: int, columns: int, extent: int, first, stored) -> None:
                          "runs its last share into its next column")
 
 
-def _static(value, expected: int) -> bool:
-    """Whether `value` is the Python int `expected`, known as it traces (a place's first row, its rows)."""
-    return isinstance(value, int) and value == expected
+def stored_whole(first, stored, rows: int) -> bool:
+    """Whether a store from row `first` of `stored` rows writes its `rows`-row window whole, both known as it
+    traces: the Python ints 0 and `rows`."""
+    return isinstance(first, int) and first == 0 and isinstance(stored, int) and stored == rows
 
 
 def rungs(most: int, least: int = 1) -> list[int]:
