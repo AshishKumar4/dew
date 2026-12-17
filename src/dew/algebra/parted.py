@@ -173,8 +173,8 @@ def forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts: 
     them a row's parts, a pair of them, its columns or nothing (`ROLES`), none of `pulled`; None where no
     such region is."""
     jaxpr, shape = index.jaxpr, shape_of(read)
-    if read not in index.producer or not written and (
-            read in index.escaping or not index.readers.get(read, set()) <= readers):
+    if read not in index.producer or (not written and (
+            read in index.escaping or not index.readers.get(read, set()) <= readers)):
         return None
 
     def bound(at: int) -> bool:

@@ -343,11 +343,11 @@ def _operand(index: Index, place: int, pullback: _Reached, held: set[int]) -> pa
     """The region making the first operand (`[*rows, parts, columns]`) of the pullback at `place` its launch
     forms in its pass (`_Reached.formed`, `parted.forming`: read by the pullback alone), None where it forms
     none."""
-    shape = () if pullback.formed is None else shape_of(pullback.formed)
-    if len(shape) < 3:
+    formed = pullback.formed
+    if formed is None or len(shape := shape_of(formed)) < 3:
         return None
     parts, columns = shape[-2:]
-    return parted.forming(index, pullback.formed, {place}, len(shape) - 2, parts, columns, held)
+    return parted.forming(index, formed, {place}, len(shape) - 2, parts, columns, held)
 
 
 def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[int, tuple[_Side, ...]]],
