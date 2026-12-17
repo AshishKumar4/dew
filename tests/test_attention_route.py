@@ -1095,3 +1095,33 @@ def a_long_sequence_is_on_par_with_the_reference_path(length, dtype):
     assert_as_exact(jax.jit(pulled("template", case)), jax.jit(pulled("reference", case)), draw,
                     f"template route causal {length} {jnp.dtype(dtype).name}", seeds=SEEDS,
                     truth_fn=_causal_truth(length), terms=_causal_terms(length))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_decoder_trains_to_one_loss_on_a_mesh_of_auto_or_explicit_axes():
+    """A causal decoder's first training step on two devices under a mesh whose every axis is Explicit
+    (`MeshSpec(explicit=MESH_AXES)`: its rows typed on the data axis, its tokens on the sequence axis): its
+    attention reads each query's keys whole along the sequence, so the step's loss is the loss of the mesh of
+    Auto axes, where its reference product of queries and keys each typed on the sequence axis placed its
+    scores there twice and the step refused to trace."""
+    import optax
+    from recording import RecordingTracker
+    from test_causal_transformer import VOCAB, tiny
+
+    from dew.data.dataset import Loader
+    from dew.mesh import MESH_AXES, MeshSpec
+    from dew.objectives.lm import LMObjective
+    from dew.training import Trainer
+
+    rows = 2 * jax.device_count()
+    text = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (rows, 9)), jnp.int32)
+
+    def first_loss(mesh: MeshSpec) -> list[float]:
+        trainer = Trainer(LMObjective(tiny(), 8), optax.sgd(0.1), key=jax.random.key(0), mesh=mesh)
+        tracker = trainer.tracker = RecordingTracker()
+        trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
+                           batch=rows), steps=1, log_every=1)
+        return [entry["train/loss"] for _, entry in tracker.scalars if "train/loss" in entry]
+
+    explicit, auto = first_loss(MeshSpec(explicit=MESH_AXES)), first_loss(MeshSpec())
+    assert explicit and np.allclose(explicit, auto, rtol=1e-6), (explicit, auto)

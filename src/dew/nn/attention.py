@@ -26,6 +26,7 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache, _facts
+from dew.mesh import mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -1192,6 +1193,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
             key_value_seq_lengths=key_value_seq_lengths,
             dropout_rate=rate, dropout_seed=words, visibility=visibility), output_hook)
     else:
+        key, value = _keys_whole_beside(query, key, value)
         out = kernel(query, key, value, causal=causal, sliding_window=sliding_window,
                      mask=mask, bias=bias, sinks=sinks, segment_ids=segment_ids,
                      key_value_seq_lengths=key_value_seq_lengths,
@@ -1223,6 +1225,33 @@ def dispatched_route(query, key, value, **call) -> Route:
     if not decided or any(each != decided[0] for each in decided):
         raise ValueError(f"an attention call decides one route, not {decided}")
     return decided[0]
+
+
+def _keys_whole_beside(query: jax.Array, key: jax.Array, value: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`key` and `value` with no Explicit mesh axis splitting their sequence that splits `query`'s, as their
+    types place them: every query reads every key, and a product of operands split over one axis on both its
+    free dims would place its scores on that axis twice, which no sharding holds (a step under
+    `MeshSpec(explicit=MESH_AXES)` typing every token on the sequence axis). A call no sequence exchange
+    splits (`sequence_shards`, one) holds such an axis of one device, so the reshard moves nothing; each is as
+    it lies where the queries' sequence is split over no Explicit axis."""
+    def spec_of(x: jax.Array) -> tuple:
+        spec = tuple(jax.typeof(x).sharding.spec)
+        return spec + (None,) * (x.ndim - len(spec))
+
+    sharding = jax.typeof(query).sharding
+    if sharding.mesh.empty:
+        return key, value
+    splitting = set(mesh_axes(spec_of(query)[-3])) & set(sharding.mesh.explicit_axes)
+
+    def whole(x: jax.Array) -> jax.Array:
+        spec = spec_of(x)
+        held = mesh_axes(spec[-3])
+        if not splitting & set(held):
+            return x
+        kept = tuple(name for name in held if name not in splitting)
+        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*spec[:-3], kept or None, *spec[-2:]))
+
+    return (whole(key), whole(value)) if splitting else (key, value)
 
 
 def _value_of(key: jax.Array, value) -> tuple[jax.Array, bool]:
