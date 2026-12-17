@@ -548,7 +548,7 @@ def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
             return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, narrowed=True)
         write = paired if form.packed else summed_blocks if form.summed else reduced
         return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, write=write,
-                             transposed=form.transposed)
+                             transposed=form.transposed, reduces=not form.packed)
 
     return tuple(output(dtype, form) for dtype, form in zip(dtypes, _formed(forms), strict=True))
 
@@ -562,13 +562,6 @@ def declared(dtype, form: Form | tuple, rows: int, columns: int) -> jax.ShapeDty
     stored_columns = columns // form.divisor
     return jax.ShapeDtypeStruct((stored_columns, rows) if form.transposed else (rows, stored_columns),
                                 jnp.dtype(dtype))
-
-
-def reduces(out_forms: tuple | None) -> bool:
-    """Whether a call's stores reduce in its kernel: an output in a form whose write takes each block's row
-    reduction (`reduced`'s maxima, `summed_blocks`' sums: `_blocks_reduced`), neither packed nor narrowed,
-    for which Mosaic GPU's lowering reserves its kernel's reduction scratch (`Family.reduction_scratch`)."""
-    return any(form is not None and not form.packed and not form.narrowed for form in _formed(out_forms))
 
 
 def _chunk_unit(out_forms: tuple | None) -> int | None:

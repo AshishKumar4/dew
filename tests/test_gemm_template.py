@@ -444,9 +444,7 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     (`quantized.formed`, whole slices of its accumulator: `Issuer.sliced_columns`) each written in its form
     and copied out through its registers (`stores.Registers`), where it staged each tile whole and the call
     fell to XLA's f32 product of every column; its kernel compiles within the A100's resources, its sizes
-    stated to the compiled program as to the call (a pinned launch's abstract operands state none), at the
-    shared memory its planner sized, the reduction scratch its sums' writes reserve among it
-    (`quantized.reduces`: a B200's three-head indexer on mma.sync asked 2048 bytes past its plan)."""
+    stated to the compiled program as to the call (a pinned launch's abstract operands state none)."""
     import kernel_compile as kc
     from fla_gdn_support import KernelCase
 
@@ -462,6 +460,45 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     assert capable and isinstance(tile, tiling.Tiles) and tile.staging is not None, (capable, tile)
     case = KernelCase("indexer-shaped row sums", lambda: (summed, shapes))
     found = kc.compile_mosaic_kernels([case], "sm80")
+    assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
+    assert not (failed := kc.mosaic_failures(found)), failed
+
+
+def _three_heads_agreements(acc):
+    """An indexer's agreements of a tile: each relu at the heads' scale (`sparse_selection`'s)."""
+    return (jnp.maximum(acc, 0) * 128 ** -0.5,)
+
+
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_three_head_indexer_scores_compile_within_the_shared_memory_their_launch_plans():
+    """Row 17199 review: a B200's indexer scores of three query heads, two batches' 1024 windows of 128-deep
+    keys by 64 queries' heads (`np` sizes of whole tiles), each row's relus summed over its query's three
+    adjacent columns and stored transposed (`quantized.Form(3, summed)`): tcgen05's 64-column read-out holds
+    no whole group of three, so mma.sync's launch takes the form, its chunks' block sums reducing in its
+    kernel (`stores.Output.reduces`). Its kernel, as a call's certification settles it, compiles at the
+    shared memory its launch planned, the reduction scratch Mosaic GPU reserves for those sums among it (it
+    asked 2048 bytes past its plan, past the budget at a deeper ring), and spills nothing."""
+    import kernel_compile as kc
+    from fla_gdn_support import KernelCase
+
+    sizes = np.full((2,), 1024, np.int32)
+    epilogue = Hook(hooks.StatedEpilogue(_three_heads_agreements, (), out_forms=(
+        quantized.Form(3, transposed=True, summed=True),)))
+
+    def scores(keys, queries):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(keys, queries, sizes, epilogue=epilogue, out_dtype=jnp.float32,
+                             out_dtypes=(jnp.float32,))
+
+    shapes = (jax.ShapeDtypeStruct((2048, 128), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2, 128, 192), jnp.bfloat16))
+    with generation.assumed("sm100"), tuning.seen() as launched:
+        jax.eval_shape(scores, *shapes)
+    [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert "mma.sync" in launch.config.family and launch.config.staging is not None, launch.config
+    found = kc.compile_mosaic_kernels([KernelCase("three-head indexer scores", lambda: (scores, shapes))],
+                                      "sm100")
     assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
     assert not (failed := kc.mosaic_failures(found, traced_models=True)), failed
 
