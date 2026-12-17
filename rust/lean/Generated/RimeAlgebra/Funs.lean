@@ -2808,21 +2808,29 @@ def validate.kernel.vec_of
     | validate.kernel.NodeType.Chunk =>
       ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
+/-- [rime_algebra::validate::kernel::names_str]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1291:0-1293:1 -/
+def validate.kernel.names_str
+  (str_indptr : Slice Std.Usize) (s : Std.U32) : Result Bool := do
+  let i ← lift (UScalar.cast .Usize s)
+  let i1 := Slice.len str_indptr
+  let i2 ← i1 - 1#usize
+  ok (i < i2)
+
 /-- [rime_algebra::validate::kernel::str_atom]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1291:0-1297:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1296:0-1302:1 -/
 def validate.kernel.str_atom
   (dag : validate.kernel.CheckedDag) (s : Std.U32) :
   Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
   := do
-  let i ← lift (UScalar.cast .Usize s)
-  let i1 := alloc.vec.Vec.len dag.str_indptr
-  let i2 ← i1 - 1#usize
-  if i < i2
+  let s1 := alloc.vec.Vec.deref dag.str_indptr
+  let b ← validate.kernel.names_str s1 s
+  if b
   then ok (core.result.Result.Ok validate.kernel.NodeType.Str)
   else ok (core.result.Result.Err validate.kernel.Fault.Str)
 
 /-- [rime_algebra::validate::kernel::term_node]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1300:0-1489:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1305:0-1494:1 -/
 def validate.kernel.term_node
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract)
   (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
@@ -3820,7 +3828,7 @@ def validate.kernel.term_node
     ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop_body]
 def validate.kernel.roots_match_loop0.body
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3841,7 +3849,7 @@ def validate.kernel.roots_match_loop0.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop]
 def validate.kernel.roots_match_loop0
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3853,7 +3861,7 @@ def validate.kernel.roots_match_loop0
     i
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop_body]
 def validate.kernel.roots_match_loop1.body
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3874,7 +3882,7 @@ def validate.kernel.roots_match_loop1.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1499:4-1501:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:4-1506:5 -/
 @[rust_loop]
 def validate.kernel.roots_match_loop1
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3886,7 +3894,7 @@ def validate.kernel.roots_match_loop1
     i
 
 /-- [rime_algebra::validate::kernel::roots_match]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1493:0-1503:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1498:0-1508:1 -/
 def validate.kernel.roots_match
   (c : validate.kernel.TermContract) (got : Slice validate.kernel.Aval) :
   Result Bool
@@ -3909,7 +3917,7 @@ def validate.kernel.roots_match
         ok (i2 = n)
 
 /-- [rime_algebra::validate::kernel::root_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1507:0-1516:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1512:0-1521:1 -/
 def validate.kernel.root_ok
   (c : validate.kernel.TermContract) (root : validate.kernel.NodeType) :
   Result Bool
@@ -3953,7 +3961,7 @@ def validate.kernel.root_ok
   | validate.kernel.NodeType.Chunk => ok false
 
 /-- [rime_algebra::validate::kernel::type_nodes]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1525:4-1534:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1530:4-1539:5 -/
 @[rust_loop_body]
 def validate.kernel.type_nodes_loop.body
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4004,7 +4012,7 @@ def validate.kernel.type_nodes_loop.body
   else ok (done (types, fault, i1))
 
 /-- [rime_algebra::validate::kernel::type_nodes]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1525:4-1534:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1530:4-1539:5 -/
 @[rust_loop]
 def validate.kernel.type_nodes_loop
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4022,7 +4030,7 @@ def validate.kernel.type_nodes_loop
     (types, fault, i1)
 
 /-- [rime_algebra::validate::kernel::type_nodes]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1519:0-1548:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1524:0-1553:1 -/
 def validate.kernel.type_nodes
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
   Result (core.result.Result (alloc.vec.Vec validate.kernel.NodeType)
@@ -4055,7 +4063,7 @@ def validate.kernel.type_nodes
       validate.kernel.Rejected) residual
 
 /-- [rime_algebra::validate::kernel::own_sides]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1551:0-1563:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1556:0-1568:1 -/
 def validate.kernel.own_sides
   (dag : validate.kernel.CheckedDag) (op : validate.kernel.CheckedOp)
   (ch : Slice Std.Usize) :
@@ -4299,7 +4307,7 @@ def validate.kernel.own_sides
   ok { first := (side = 0#i64), second := (side = 1#i64) }
 
 /-- [rime_algebra::validate::kernel::joined]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1566:0-1571:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1571:0-1576:1 -/
 def validate.kernel.joined
   (a : validate.kernel.Sides) (b : validate.kernel.Sides) :
   Result validate.kernel.Sides
@@ -4312,7 +4320,7 @@ def validate.kernel.joined
   else ok { b1 with first := b2 }
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1582:8-1585:9 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1587:8-1590:9 -/
 @[rust_loop_body]
 def validate.kernel.node_sides_loop0_loop0.body
   (reads : alloc.vec.Vec validate.kernel.Sides) (ch : Slice Std.Usize)
@@ -4333,7 +4341,7 @@ def validate.kernel.node_sides_loop0_loop0.body
   else ok (done r)
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1582:8-1585:9 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1587:8-1590:9 -/
 @[rust_loop]
 def validate.kernel.node_sides_loop0_loop0
   (reads : alloc.vec.Vec validate.kernel.Sides) (ch : Slice Std.Usize)
@@ -4346,7 +4354,7 @@ def validate.kernel.node_sides_loop0_loop0
     (r, k)
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1578:4-1588:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1583:4-1593:5 -/
 @[rust_loop_body]
 def validate.kernel.node_sides_loop0.body
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4388,7 +4396,7 @@ def validate.kernel.node_sides_loop0.body
   else ok (done reads)
 
 /-- [rime_algebra::validate::kernel::node_sides]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1578:4-1588:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1583:4-1593:5 -/
 @[rust_loop]
 def validate.kernel.node_sides_loop0
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -4403,7 +4411,7 @@ def validate.kernel.node_sides_loop0
     (reads, i1)
 
 /-- [rime_algebra::validate::kernel::node_sides]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1574:0-1590:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1579:0-1595:1 -/
 def validate.kernel.node_sides
   (dag : validate.kernel.CheckedDag) :
   Result (alloc.vec.Vec validate.kernel.Sides)
@@ -4414,7 +4422,7 @@ def validate.kernel.node_sides
     validate.kernel.Sides) 0#usize
 
 /-- [rime_algebra::validate::kernel::within]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1593:0-1595:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1598:0-1600:1 -/
 def validate.kernel.within
   (got : validate.kernel.Sides) (allowed : validate.kernel.Sides) :
   Result Bool
@@ -4431,7 +4439,7 @@ def validate.kernel.within
        else ok true
 
 /-- [rime_algebra::validate::kernel::within_each]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1603:4-1605:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1608:4-1610:5 -/
 @[rust_loop_body]
 def validate.kernel.within_each_loop.body
   (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
@@ -4452,7 +4460,7 @@ def validate.kernel.within_each_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::kernel::within_each]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1603:4-1605:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1608:4-1610:5 -/
 @[rust_loop]
 def validate.kernel.within_each_loop
   (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
@@ -4464,7 +4472,7 @@ def validate.kernel.within_each_loop
     j
 
 /-- [rime_algebra::validate::kernel::within_each]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1598:0-1607:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1603:0-1612:1 -/
 def validate.kernel.within_each
   (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
   (allowed : Slice validate.kernel.Sides) :
@@ -4480,7 +4488,7 @@ def validate.kernel.within_each
     ok (j = i2)
 
 /-- [rime_algebra::validate::kernel::phases_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1611:0-1627:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1616:0-1632:1 -/
 def validate.kernel.phases_ok
   (dag : validate.kernel.CheckedDag) (allowed : Slice validate.kernel.Sides) :
   Result Bool
@@ -5220,7 +5228,7 @@ def validate.kernel.phases_ok
     else ok false
 
 /-- [rime_algebra::validate::kernel::type_term_dag]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1632:0-1647:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1637:0-1652:1
     Visibility: public -/
 def validate.kernel.type_term_dag
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
@@ -5247,7 +5255,7 @@ def validate.kernel.type_term_dag
       validate.kernel.Rejected) residual
 
 /-- [rime_algebra::validate::kernel::wanted]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1659:0-1668:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1664:0-1673:1 -/
 def validate.kernel.wanted
   (want : validate.kernel.Want) (t : validate.kernel.NodeType) :
   Result Bool
@@ -5320,7 +5328,7 @@ def validate.kernel.wanted
     | validate.kernel.NodeType.Chunk => ok true
 
 /-- [rime_algebra::validate::kernel::sorts]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1676:4-1678:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1681:4-1683:5 -/
 @[rust_loop_body]
 def validate.kernel.sorts_loop.body
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -5341,7 +5349,7 @@ def validate.kernel.sorts_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::sorts]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1676:4-1678:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1681:4-1683:5 -/
 @[rust_loop]
 def validate.kernel.sorts_loop
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -5353,7 +5361,7 @@ def validate.kernel.sorts_loop
     i
 
 /-- [rime_algebra::validate::kernel::sorts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1671:0-1684:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1676:0-1689:1 -/
 def validate.kernel.sorts
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
   (wants : Slice validate.kernel.Want) :
@@ -5371,43 +5379,43 @@ def validate.kernel.sorts
     else ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::NONE]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1686:0-1686:27 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1691:0-1691:27 -/
 @[global_simps, irreducible]
 def validate.kernel.NONE : Array validate.kernel.Want 0#usize :=
   Std.Array.empty validate.kernel.Want
 
 /-- [rime_algebra::validate::kernel::INT]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1687:0-1687:35 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1692:35 -/
 @[global_simps, irreducible]
 def validate.kernel.INT : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Int ]
 
 /-- [rime_algebra::validate::kernel::FLOAT]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1688:0-1688:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1693:0-1693:39 -/
 @[global_simps, irreducible]
 def validate.kernel.FLOAT : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Float ]
 
 /-- [rime_algebra::validate::kernel::STR]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1689:0-1689:35 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1694:0-1694:35 -/
 @[global_simps, irreducible]
 def validate.kernel.STR : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Str ]
 
 /-- [rime_algebra::validate::kernel::TOKEN]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1690:0-1690:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1695:0-1695:39 -/
 @[global_simps, irreducible]
 def validate.kernel.TOKEN : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Token ]
 
 /-- [rime_algebra::validate::kernel::TOKEN2]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1691:0-1691:53 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1696:0-1696:53 -/
 @[global_simps, irreducible]
 def validate.kernel.TOKEN2 : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Token, validate.kernel.Want.Token ]
 
 /-- [rime_algebra::validate::kernel::DECAYED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1692:89 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1697:0-1697:89 -/
 @[global_simps, irreducible]
 def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
   Array.make 5#usize [
@@ -5417,7 +5425,7 @@ def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CORRECTED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1693:0-1700:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1698:0-1705:2 -/
 @[global_simps, irreducible]
 def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
   Array.make 6#usize [
@@ -5427,7 +5435,7 @@ def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::ERASED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1701:0-1709:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1706:0-1714:2 -/
 @[global_simps, irreducible]
 def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
   Array.make 7#usize [
@@ -5438,7 +5446,7 @@ def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::COUPLED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1710:0-1718:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1715:0-1723:2 -/
 @[global_simps, irreducible]
 def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
   Array.make 7#usize [
@@ -5449,19 +5457,19 @@ def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CHUNK]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1719:0-1719:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1724:0-1724:39 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::CHUNK2]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1720:0-1720:53 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1725:0-1725:53 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK2 : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Chunk, validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::CHUNK3]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1721:0-1721:66 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1726:0-1726:66 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
   Array.make 3#usize [
@@ -5470,7 +5478,7 @@ def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CHUNK4]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1722:0-1722:79 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1727:0-1727:79 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
   Array.make 4#usize [
@@ -5479,13 +5487,13 @@ def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::NAMED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1723:0-1723:50 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1728:0-1728:50 -/
 @[global_simps, irreducible]
 def validate.kernel.NAMED : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Str, validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::GRAM]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1724:0-1724:75 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1729:0-1729:75 -/
 @[global_simps, irreducible]
 def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
   Array.make 4#usize [
@@ -5494,7 +5502,7 @@ def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::sort_node]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1736:0-1875:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1741:0-1880:1 -/
 def validate.kernel.sort_node
   (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language)
   (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
@@ -6391,7 +6399,7 @@ def validate.kernel.sort_node
           validate.kernel.Fault) residual
 
 /-- [rime_algebra::validate::kernel::root_sorted]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1878:0-1883:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1883:0-1888:1 -/
 def validate.kernel.root_sorted
   (lang : validate.kernel.Language) (root : validate.kernel.NodeType) :
   Result Bool
@@ -6425,7 +6433,7 @@ def validate.kernel.root_sorted
     | validate.kernel.NodeType.Chunk => ok true
 
 /-- [rime_algebra::validate::kernel::sort_dag]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1893:4-1902:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1898:4-1907:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.sort_dag_loop.body
@@ -6477,7 +6485,7 @@ def validate.kernel.sort_dag_loop.body
   else ok (done (types, fault, i1))
 
 /-- [rime_algebra::validate::kernel::sort_dag]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1893:4-1902:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1898:4-1907:5
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.sort_dag_loop
@@ -6496,7 +6504,7 @@ def validate.kernel.sort_dag_loop
     (types, fault, i1)
 
 /-- [rime_algebra::validate::kernel::sort_dag]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1887:0-1916:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1892:0-1921:1
     Visibility: public -/
 def validate.kernel.sort_dag
   (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language) :
@@ -6528,5 +6536,5246 @@ def validate.kernel.sort_dag
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       (alloc.vec.Vec validate.kernel.NodeType) (core.convert.FromSame
       validate.kernel.Rejected) residual
+
+/-- [rime_algebra::validate::replay::rank]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 27:0-35:1 -/
+def validate.replay.rank (l : validate.replay.Level) : Result Std.U8 := do
+  match l with
+  | validate.replay.Level.Exact => ok 0#u8
+  | validate.replay.Level.Reorders => ok 1#u8
+  | validate.replay.Level.Bounded => ok 2#u8
+  | validate.replay.Level.TokenSymbolic => ok 3#u8
+  | validate.replay.Level.ChunkAlgebraic => ok 4#u8
+
+/-- [rime_algebra::validate::replay::join]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 38:0-40:1 -/
+def validate.replay.join
+  (a : validate.replay.Level) (b : validate.replay.Level) :
+  Result validate.replay.Level
+  := do
+  let i ← validate.replay.rank a
+  let i1 ← validate.replay.rank b
+  if i < i1
+  then ok b
+  else ok a
+
+/-- [rime_algebra::validate::replay::children]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 231:0-233:1 -/
+def validate.replay.children
+  (dag : validate.kernel.CheckedDag) (n : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  let i ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      dag.child_indptr n
+  let i1 ← n + 1#usize
+  let i2 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      dag.child_indptr i1
+  alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize)
+    dag.child_indices { start := i, «end» := i2 }
+
+/-- [rime_algebra::validate::replay::same]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 241:4-243:5 -/
+@[rust_loop_body]
+def validate.replay.same_loop.body
+  (a : Slice Std.Usize) (b : Slice Std.Usize) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len a
+  if j < i
+  then
+    let i1 ← Slice.index_usize a j
+    let i2 ← Slice.index_usize b j
+    if i1 = i2
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::replay::same]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 241:4-243:5 -/
+@[rust_loop]
+def validate.replay.same_loop
+  (a : Slice Std.Usize) (b : Slice Std.Usize) (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.replay.same_loop.body a b j1)
+    j
+
+/-- [rime_algebra::validate::replay::same]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 236:0-245:1 -/
+def validate.replay.same
+  (a : Slice Std.Usize) (b : Slice Std.Usize) : Result Bool := do
+  let i := Slice.len a
+  let i1 := Slice.len b
+  if i != i1
+  then ok false
+  else
+    let j ← validate.replay.same_loop a b 0#usize
+    let i2 := Slice.len a
+    ok (j = i2)
+
+/-- [rime_algebra::validate::replay::step_args]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 248:0-250:1 -/
+def validate.replay.step_args
+  (cert : validate.replay.EquationalCert) (i : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  let i1 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      cert.step_indptr i
+  let i2 ← i + 1#usize
+  let i3 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      cert.step_indptr i2
+  alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize)
+    cert.step_args { start := i1, «end» := i3 }
+
+/-- [rime_algebra::validate::replay::agreement]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 253:0-261:1 -/
+def validate.replay.agreement
+  (replay : validate.replay.Replay) (i : Std.Usize) (s : Std.Usize) :
+  Result (core.result.Result (Std.Usize × Std.Usize × validate.replay.Level)
+    validate.replay.CertFault)
+  := do
+  if s >= i
+  then ok (core.result.Result.Err validate.replay.CertFault.Index)
+  else
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.replay.Concl) replay.concls s
+    match c with
+    | validate.replay.Concl.Eq a b l => ok (core.result.Result.Ok (a, b, l))
+    | validate.replay.Concl.Holds _ _ _ =>
+      ok (core.result.Result.Err validate.replay.CertFault.Premise)
+
+/-- [rime_algebra::validate::replay::respects_reals]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 269:0-310:1 -/
+def validate.replay.respects_reals
+  (op : validate.kernel.CheckedOp) (j : Std.Usize) : Result Bool := do
+  match op with
+  | validate.kernel.CheckedOp.IntLit _ => ok false
+  | validate.kernel.CheckedOp.FloatLit _ => ok false
+  | validate.kernel.CheckedOp.StrLit _ => ok false
+  | validate.kernel.CheckedOp.VecEmpty => ok false
+  | validate.kernel.CheckedOp.VecOf => ok false
+  | validate.kernel.CheckedOp.TermLeaf => ok false
+  | validate.kernel.CheckedOp.TermLiteral => ok false
+  | validate.kernel.CheckedOp.TermBinary p =>
+    match p with
+    | validate.kernel.BinaryPrim.Add => ok true
+    | validate.kernel.BinaryPrim.Sub => ok true
+    | validate.kernel.BinaryPrim.Mul => ok true
+    | validate.kernel.BinaryPrim.Div => ok (j != 1#usize)
+    | validate.kernel.BinaryPrim.Max => ok true
+    | validate.kernel.BinaryPrim.Min => ok true
+    | validate.kernel.BinaryPrim.Atan2 => ok false
+    | validate.kernel.BinaryPrim.Rem => ok false
+    | validate.kernel.BinaryPrim.Nextafter => ok false
+    | validate.kernel.BinaryPrim.Pow => ok false
+    | validate.kernel.BinaryPrim.And => ok false
+    | validate.kernel.BinaryPrim.Or => ok false
+    | validate.kernel.BinaryPrim.Xor => ok false
+    | validate.kernel.BinaryPrim.Fadd => ok false
+    | validate.kernel.BinaryPrim.Fsub => ok false
+    | validate.kernel.BinaryPrim.Fmul => ok false
+    | validate.kernel.BinaryPrim.Rescale => ok false
+  | validate.kernel.CheckedOp.TermCompare _ => ok true
+  | validate.kernel.CheckedOp.TermUnary p =>
+    match p with
+    | validate.kernel.UnaryPrim.Sign => ok true
+    | validate.kernel.UnaryPrim.IntegerPow => ok false
+    | validate.kernel.UnaryPrim.Square => ok true
+    | validate.kernel.UnaryPrim.ErfInv => ok true
+    | validate.kernel.UnaryPrim.IsFinite => ok true
+    | validate.kernel.UnaryPrim.OptimizationBarrier => ok true
+    | validate.kernel.UnaryPrim.BitcastConvertType => ok false
+    | validate.kernel.UnaryPrim.Neg => ok true
+    | validate.kernel.UnaryPrim.Abs => ok true
+    | validate.kernel.UnaryPrim.Exp => ok true
+    | validate.kernel.UnaryPrim.Exp2 => ok true
+    | validate.kernel.UnaryPrim.Log => ok false
+    | validate.kernel.UnaryPrim.Log2 => ok false
+    | validate.kernel.UnaryPrim.Log1p => ok false
+    | validate.kernel.UnaryPrim.Expm1 => ok true
+    | validate.kernel.UnaryPrim.Sqrt => ok false
+    | validate.kernel.UnaryPrim.Rsqrt => ok false
+    | validate.kernel.UnaryPrim.Tanh => ok true
+    | validate.kernel.UnaryPrim.Logistic => ok true
+    | validate.kernel.UnaryPrim.Sin => ok true
+    | validate.kernel.UnaryPrim.Cos => ok true
+    | validate.kernel.UnaryPrim.Erf => ok true
+    | validate.kernel.UnaryPrim.Floor => ok true
+    | validate.kernel.UnaryPrim.Ceil => ok true
+    | validate.kernel.UnaryPrim.Round => ok true
+    | validate.kernel.UnaryPrim.Not => ok false
+  | validate.kernel.CheckedOp.TermSelect => ok true
+  | validate.kernel.CheckedOp.TermClamp => ok true
+  | validate.kernel.CheckedOp.TermConvert => ok true
+  | validate.kernel.CheckedOp.TermShaped _ => ok true
+  | validate.kernel.CheckedOp.TermReduce _ => ok true
+  | validate.kernel.CheckedOp.TermDot => ok true
+  | validate.kernel.CheckedOp.TermState => ok false
+  | validate.kernel.CheckedOp.TermHeld => ok false
+  | validate.kernel.CheckedOp.TermStepped => ok false
+  | validate.kernel.CheckedOp.TermMerged => ok false
+  | validate.kernel.CheckedOp.TermFinished => ok false
+  | validate.kernel.CheckedOp.TermBundle => ok false
+  | validate.kernel.CheckedOp.TokenState => ok false
+  | validate.kernel.CheckedOp.TokenSecond => ok false
+  | validate.kernel.CheckedOp.TokenPair => ok false
+  | validate.kernel.CheckedOp.TokenValue => ok false
+  | validate.kernel.CheckedOp.TokenLiteral => ok false
+  | validate.kernel.CheckedOp.TokenZero => ok false
+  | validate.kernel.CheckedOp.TokenScalar => ok false
+  | validate.kernel.CheckedOp.TokenColumn => ok false
+  | validate.kernel.CheckedOp.TokenRow => ok false
+  | validate.kernel.CheckedOp.TokenTimes => ok false
+  | validate.kernel.CheckedOp.TokenPlus => ok false
+  | validate.kernel.CheckedOp.TokenRead => ok false
+  | validate.kernel.CheckedOp.TokenApplied => ok false
+  | validate.kernel.CheckedOp.TokenExp => ok false
+  | validate.kernel.CheckedOp.TokenExp2 => ok false
+  | validate.kernel.CheckedOp.AffineDecayed => ok false
+  | validate.kernel.CheckedOp.AffineDecayedAcross => ok false
+  | validate.kernel.CheckedOp.AffineCorrected => ok false
+  | validate.kernel.CheckedOp.AffineErasedBefore => ok false
+  | validate.kernel.CheckedOp.AffineCorrectedBefore => ok false
+  | validate.kernel.CheckedOp.AffineCoupled => ok false
+  | validate.kernel.CheckedOp.AffineReadout => ok false
+  | validate.kernel.CheckedOp.AffineApplied => ok false
+  | validate.kernel.CheckedOp.ChunkToken => ok false
+  | validate.kernel.CheckedOp.ChunkEntering => ok false
+  | validate.kernel.CheckedOp.ChunkPrefix => ok false
+  | validate.kernel.CheckedOp.ChunkDecay => ok false
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok false
+  | validate.kernel.CheckedOp.ChunkAcross => ok false
+  | validate.kernel.CheckedOp.ChunkLoop => ok false
+  | validate.kernel.CheckedOp.ChunkPlain => ok false
+  | validate.kernel.CheckedOp.ChunkPair => ok false
+  | validate.kernel.CheckedOp.ChunkOutputs => ok false
+  | validate.kernel.CheckedOp.ChunkState => ok false
+  | validate.kernel.CheckedOp.ChunkGram => ok false
+  | validate.kernel.CheckedOp.ChunkRows => ok false
+  | validate.kernel.CheckedOp.ChunkTimes => ok false
+  | validate.kernel.CheckedOp.ChunkMatmul => ok false
+  | validate.kernel.CheckedOp.ChunkPlus => ok false
+  | validate.kernel.CheckedOp.ChunkMinus => ok false
+  | validate.kernel.CheckedOp.ChunkSpread => ok false
+  | validate.kernel.CheckedOp.ChunkWeighed => ok false
+  | validate.kernel.CheckedOp.ChunkColumns => ok false
+  | validate.kernel.CheckedOp.ChunkApplied => ok false
+  | validate.kernel.CheckedOp.ChunkDecayed => ok false
+  | validate.kernel.CheckedOp.ChunkWritten => ok false
+  | validate.kernel.CheckedOp.ChunkSolve => ok false
+  | validate.kernel.CheckedOp.ChunkDoubled => ok false
+  | validate.kernel.CheckedOp.ChunkSubstituted => ok false
+
+/-- [rime_algebra::validate::replay::cong_level]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 326:4-340:5 -/
+@[rust_loop_body]
+def validate.replay.cong_level_loop.body
+  (replay : validate.replay.Replay) (i : Std.Usize)
+  (op : validate.kernel.CheckedOp) (left : Slice Std.Usize)
+  (right : Slice Std.Usize) (args : Slice Std.Usize)
+  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
+  (j : Std.Usize) :
+  Result (ControlFlow (validate.replay.Level × (Option
+    validate.replay.CertFault) × Std.Usize) (validate.replay.Level × (Option
+    validate.replay.CertFault)))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    let i1 := Slice.len args
+    if j < i1
+    then
+      let i2 ← Slice.index_usize args j
+      let r ← validate.replay.agreement replay i i2
+      match r with
+      | core.result.Result.Ok t =>
+        let (x, y, l) := t
+        let i3 ← Slice.index_usize left j
+        if x != i3
+        then ok (cont (level, some validate.replay.CertFault.Premise, j))
+        else
+          let i4 ← Slice.index_usize right j
+          if y != i4
+          then ok (cont (level, some validate.replay.CertFault.Premise, j))
+          else
+            let b1 ←
+              match l with
+              | validate.replay.Level.Exact => ok false
+              | validate.replay.Level.Reorders => ok true
+              | validate.replay.Level.Bounded => ok false
+              | validate.replay.Level.TokenSymbolic => ok false
+              | validate.replay.Level.ChunkAlgebraic => ok false
+            if b1
+            then
+              let b2 ← validate.replay.respects_reals op j
+              if b2
+              then
+                let level1 ← validate.replay.join level l
+                let j1 ← j + 1#usize
+                ok (cont (level1, fault, j1))
+              else ok (cont (level, some validate.replay.CertFault.Level, j))
+            else
+              let level1 ← validate.replay.join level l
+              let j1 ← j + 1#usize
+              ok (cont (level1, fault, j1))
+      | core.result.Result.Err f => ok (cont (level, some f, j))
+    else ok (done (level, fault))
+  else ok (done (level, fault))
+
+/-- [rime_algebra::validate::replay::cong_level]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 326:4-340:5 -/
+@[rust_loop]
+def validate.replay.cong_level_loop
+  (replay : validate.replay.Replay) (i : Std.Usize)
+  (op : validate.kernel.CheckedOp) (left : Slice Std.Usize)
+  (right : Slice Std.Usize) (args : Slice Std.Usize)
+  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
+  (j : Std.Usize) :
+  Result (validate.replay.Level × (Option validate.replay.CertFault))
+  := do
+  loop
+    (fun (level1, fault1, j1) => validate.replay.cong_level_loop.body replay i
+      op left right args level1 fault1 j1)
+    (level, fault, j)
+
+/-- [rime_algebra::validate::replay::cong_level]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 315:0-345:1 -/
+def validate.replay.cong_level
+  (replay : validate.replay.Replay) (i : Std.Usize)
+  (op : validate.kernel.CheckedOp) (left : Slice Std.Usize)
+  (right : Slice Std.Usize) (args : Slice Std.Usize) :
+  Result (core.result.Result validate.replay.Level validate.replay.CertFault)
+  := do
+  let (level, fault) ←
+    validate.replay.cong_level_loop replay i op left right args
+      validate.replay.Level.Exact none 0#usize
+  match fault with
+  | none => ok (core.result.Result.Ok level)
+  | some f => ok (core.result.Result.Err f)
+
+/-- [rime_algebra::validate::replay::op_prim]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 492:0-501:1 -/
+def validate.replay.op_prim
+  (op : validate.kernel.CheckedOp) : Result Std.U8 := do
+  match op with
+  | validate.kernel.CheckedOp.IntLit _ => ok 0#u8
+  | validate.kernel.CheckedOp.FloatLit _ => ok 0#u8
+  | validate.kernel.CheckedOp.StrLit _ => ok 0#u8
+  | validate.kernel.CheckedOp.VecEmpty => ok 0#u8
+  | validate.kernel.CheckedOp.VecOf => ok 0#u8
+  | validate.kernel.CheckedOp.TermLeaf => ok 0#u8
+  | validate.kernel.CheckedOp.TermLiteral => ok 0#u8
+  | validate.kernel.CheckedOp.TermBinary p => validate.kernel.binary_code p
+  | validate.kernel.CheckedOp.TermCompare p => validate.kernel.compare_code p
+  | validate.kernel.CheckedOp.TermUnary p => validate.kernel.unary_code p
+  | validate.kernel.CheckedOp.TermSelect => ok 0#u8
+  | validate.kernel.CheckedOp.TermClamp => ok 0#u8
+  | validate.kernel.CheckedOp.TermConvert => ok 0#u8
+  | validate.kernel.CheckedOp.TermShaped p => validate.kernel.shaped_code p
+  | validate.kernel.CheckedOp.TermReduce p => validate.kernel.reduce_code p
+  | validate.kernel.CheckedOp.TermDot => ok 0#u8
+  | validate.kernel.CheckedOp.TermState => ok 0#u8
+  | validate.kernel.CheckedOp.TermHeld => ok 0#u8
+  | validate.kernel.CheckedOp.TermStepped => ok 0#u8
+  | validate.kernel.CheckedOp.TermMerged => ok 0#u8
+  | validate.kernel.CheckedOp.TermFinished => ok 0#u8
+  | validate.kernel.CheckedOp.TermBundle => ok 0#u8
+  | validate.kernel.CheckedOp.TokenState => ok 0#u8
+  | validate.kernel.CheckedOp.TokenSecond => ok 0#u8
+  | validate.kernel.CheckedOp.TokenPair => ok 0#u8
+  | validate.kernel.CheckedOp.TokenValue => ok 0#u8
+  | validate.kernel.CheckedOp.TokenLiteral => ok 0#u8
+  | validate.kernel.CheckedOp.TokenZero => ok 0#u8
+  | validate.kernel.CheckedOp.TokenScalar => ok 0#u8
+  | validate.kernel.CheckedOp.TokenColumn => ok 0#u8
+  | validate.kernel.CheckedOp.TokenRow => ok 0#u8
+  | validate.kernel.CheckedOp.TokenTimes => ok 0#u8
+  | validate.kernel.CheckedOp.TokenPlus => ok 0#u8
+  | validate.kernel.CheckedOp.TokenRead => ok 0#u8
+  | validate.kernel.CheckedOp.TokenApplied => ok 0#u8
+  | validate.kernel.CheckedOp.TokenExp => ok 0#u8
+  | validate.kernel.CheckedOp.TokenExp2 => ok 0#u8
+  | validate.kernel.CheckedOp.AffineDecayed => ok 0#u8
+  | validate.kernel.CheckedOp.AffineDecayedAcross => ok 0#u8
+  | validate.kernel.CheckedOp.AffineCorrected => ok 0#u8
+  | validate.kernel.CheckedOp.AffineErasedBefore => ok 0#u8
+  | validate.kernel.CheckedOp.AffineCorrectedBefore => ok 0#u8
+  | validate.kernel.CheckedOp.AffineCoupled => ok 0#u8
+  | validate.kernel.CheckedOp.AffineReadout => ok 0#u8
+  | validate.kernel.CheckedOp.AffineApplied => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkToken => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkEntering => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkPrefix => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkDecay => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkAcross => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkLoop => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkPlain => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkPair => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkOutputs => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkState => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkGram => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkRows => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkTimes => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkMatmul => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkPlus => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkMinus => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkSpread => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkWeighed => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkColumns => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkApplied => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkDecayed => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkWritten => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkSolve => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkDoubled => ok 0#u8
+  | validate.kernel.CheckedOp.ChunkSubstituted => ok 0#u8
+
+/-- [rime_algebra::validate::replay::op_code]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 415:0-489:1 -/
+def validate.replay.op_code
+  (op : validate.kernel.CheckedOp) : Result Std.U8 := do
+  match op with
+  | validate.kernel.CheckedOp.IntLit _ => ok 0#u8
+  | validate.kernel.CheckedOp.FloatLit _ => ok 1#u8
+  | validate.kernel.CheckedOp.StrLit _ => ok 2#u8
+  | validate.kernel.CheckedOp.VecEmpty => ok 3#u8
+  | validate.kernel.CheckedOp.VecOf => ok 4#u8
+  | validate.kernel.CheckedOp.TermLeaf => ok 5#u8
+  | validate.kernel.CheckedOp.TermLiteral => ok 6#u8
+  | validate.kernel.CheckedOp.TermBinary _ => ok 7#u8
+  | validate.kernel.CheckedOp.TermCompare _ => ok 8#u8
+  | validate.kernel.CheckedOp.TermUnary _ => ok 9#u8
+  | validate.kernel.CheckedOp.TermSelect => ok 10#u8
+  | validate.kernel.CheckedOp.TermClamp => ok 11#u8
+  | validate.kernel.CheckedOp.TermConvert => ok 12#u8
+  | validate.kernel.CheckedOp.TermShaped _ => ok 13#u8
+  | validate.kernel.CheckedOp.TermReduce _ => ok 14#u8
+  | validate.kernel.CheckedOp.TermDot => ok 15#u8
+  | validate.kernel.CheckedOp.TermState => ok 16#u8
+  | validate.kernel.CheckedOp.TermHeld => ok 17#u8
+  | validate.kernel.CheckedOp.TermStepped => ok 18#u8
+  | validate.kernel.CheckedOp.TermMerged => ok 19#u8
+  | validate.kernel.CheckedOp.TermFinished => ok 20#u8
+  | validate.kernel.CheckedOp.TermBundle => ok 21#u8
+  | validate.kernel.CheckedOp.TokenState => ok 22#u8
+  | validate.kernel.CheckedOp.TokenSecond => ok 23#u8
+  | validate.kernel.CheckedOp.TokenPair => ok 24#u8
+  | validate.kernel.CheckedOp.TokenValue => ok 25#u8
+  | validate.kernel.CheckedOp.TokenLiteral => ok 26#u8
+  | validate.kernel.CheckedOp.TokenZero => ok 27#u8
+  | validate.kernel.CheckedOp.TokenScalar => ok 28#u8
+  | validate.kernel.CheckedOp.TokenColumn => ok 29#u8
+  | validate.kernel.CheckedOp.TokenRow => ok 30#u8
+  | validate.kernel.CheckedOp.TokenTimes => ok 31#u8
+  | validate.kernel.CheckedOp.TokenPlus => ok 32#u8
+  | validate.kernel.CheckedOp.TokenRead => ok 33#u8
+  | validate.kernel.CheckedOp.TokenApplied => ok 34#u8
+  | validate.kernel.CheckedOp.TokenExp => ok 35#u8
+  | validate.kernel.CheckedOp.TokenExp2 => ok 36#u8
+  | validate.kernel.CheckedOp.AffineDecayed => ok 37#u8
+  | validate.kernel.CheckedOp.AffineDecayedAcross => ok 38#u8
+  | validate.kernel.CheckedOp.AffineCorrected => ok 39#u8
+  | validate.kernel.CheckedOp.AffineErasedBefore => ok 40#u8
+  | validate.kernel.CheckedOp.AffineCorrectedBefore => ok 41#u8
+  | validate.kernel.CheckedOp.AffineCoupled => ok 42#u8
+  | validate.kernel.CheckedOp.AffineReadout => ok 43#u8
+  | validate.kernel.CheckedOp.AffineApplied => ok 44#u8
+  | validate.kernel.CheckedOp.ChunkToken => ok 45#u8
+  | validate.kernel.CheckedOp.ChunkEntering => ok 46#u8
+  | validate.kernel.CheckedOp.ChunkPrefix => ok 47#u8
+  | validate.kernel.CheckedOp.ChunkDecay => ok 48#u8
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok 49#u8
+  | validate.kernel.CheckedOp.ChunkAcross => ok 50#u8
+  | validate.kernel.CheckedOp.ChunkLoop => ok 51#u8
+  | validate.kernel.CheckedOp.ChunkPlain => ok 52#u8
+  | validate.kernel.CheckedOp.ChunkPair => ok 53#u8
+  | validate.kernel.CheckedOp.ChunkOutputs => ok 54#u8
+  | validate.kernel.CheckedOp.ChunkState => ok 55#u8
+  | validate.kernel.CheckedOp.ChunkGram => ok 56#u8
+  | validate.kernel.CheckedOp.ChunkRows => ok 57#u8
+  | validate.kernel.CheckedOp.ChunkTimes => ok 58#u8
+  | validate.kernel.CheckedOp.ChunkMatmul => ok 59#u8
+  | validate.kernel.CheckedOp.ChunkPlus => ok 60#u8
+  | validate.kernel.CheckedOp.ChunkMinus => ok 61#u8
+  | validate.kernel.CheckedOp.ChunkSpread => ok 62#u8
+  | validate.kernel.CheckedOp.ChunkWeighed => ok 63#u8
+  | validate.kernel.CheckedOp.ChunkColumns => ok 64#u8
+  | validate.kernel.CheckedOp.ChunkApplied => ok 65#u8
+  | validate.kernel.CheckedOp.ChunkDecayed => ok 66#u8
+  | validate.kernel.CheckedOp.ChunkWritten => ok 67#u8
+  | validate.kernel.CheckedOp.ChunkSolve => ok 68#u8
+  | validate.kernel.CheckedOp.ChunkDoubled => ok 69#u8
+  | validate.kernel.CheckedOp.ChunkSubstituted => ok 70#u8
+
+/-- [rime_algebra::validate::replay::same_ops]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 505:0-512:1 -/
+def validate.replay.same_ops
+  (a : validate.kernel.CheckedOp) (b : validate.kernel.CheckedOp) :
+  Result Bool
+  := do
+  match a with
+  | validate.kernel.CheckedOp.IntLit x =>
+    match b with
+    | validate.kernel.CheckedOp.IntLit y => ok (x = y)
+    | validate.kernel.CheckedOp.FloatLit _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.StrLit _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.VecEmpty =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.VecOf =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermLeaf =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermLiteral =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermBinary _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermCompare _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermUnary _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermSelect =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermClamp =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermConvert =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermShaped _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermReduce _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermDot =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermHeld =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermStepped =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermMerged =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermFinished =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermBundle =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenSecond =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenPair =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenValue =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenLiteral =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenZero =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenScalar =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenColumn =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenRow =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenTimes =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenPlus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenRead =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenExp =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenExp2 =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineDecayed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineDecayedAcross =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCorrected =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineErasedBefore =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCoupled =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineReadout =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkToken =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkEntering =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPrefix =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDecay =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkAcross =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkLoop =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPlain =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPair =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkOutputs =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkGram =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkRows =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkTimes =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkMatmul =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPlus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkMinus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSpread =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkWeighed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkColumns =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDecayed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkWritten =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSolve =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDoubled =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSubstituted =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+  | validate.kernel.CheckedOp.FloatLit x =>
+    match b with
+    | validate.kernel.CheckedOp.IntLit _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.FloatLit y => ok (x = y)
+    | validate.kernel.CheckedOp.StrLit _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.VecEmpty =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.VecOf =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermLeaf =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermLiteral =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermBinary _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermCompare _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermUnary _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermSelect =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermClamp =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermConvert =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermShaped _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermReduce _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermDot =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermHeld =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermStepped =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermMerged =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermFinished =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermBundle =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenSecond =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenPair =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenValue =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenLiteral =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenZero =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenScalar =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenColumn =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenRow =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenTimes =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenPlus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenRead =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenExp =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenExp2 =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineDecayed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineDecayedAcross =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCorrected =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineErasedBefore =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCoupled =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineReadout =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkToken =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkEntering =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPrefix =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDecay =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkAcross =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkLoop =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPlain =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPair =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkOutputs =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkGram =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkRows =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkTimes =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkMatmul =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPlus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkMinus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSpread =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkWeighed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkColumns =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDecayed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkWritten =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSolve =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDoubled =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSubstituted =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+  | validate.kernel.CheckedOp.StrLit x =>
+    match b with
+    | validate.kernel.CheckedOp.IntLit _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.FloatLit _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.StrLit y => ok (x = y)
+    | validate.kernel.CheckedOp.VecEmpty =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.VecOf =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermLeaf =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermLiteral =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermBinary _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermCompare _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermUnary _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermSelect =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermClamp =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermConvert =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermShaped _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermReduce _ =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermDot =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermHeld =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermStepped =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermMerged =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermFinished =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TermBundle =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenSecond =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenPair =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenValue =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenLiteral =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenZero =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenScalar =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenColumn =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenRow =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenTimes =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenPlus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenRead =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenExp =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.TokenExp2 =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineDecayed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineDecayedAcross =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCorrected =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineErasedBefore =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineCoupled =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineReadout =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.AffineApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkToken =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkEntering =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPrefix =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDecay =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkAcross =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkLoop =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPlain =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPair =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkOutputs =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkState =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkGram =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkRows =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkTimes =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkMatmul =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkPlus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkMinus =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSpread =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkWeighed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkColumns =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkApplied =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDecayed =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkWritten =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSolve =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkDoubled =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+    | validate.kernel.CheckedOp.ChunkSubstituted =>
+      let i ← validate.replay.op_code a
+      let i1 ← validate.replay.op_code b
+      if i = i1
+      then
+        let i2 ← validate.replay.op_prim a
+        let i3 ← validate.replay.op_prim b
+        ok (i2 = i3)
+      else ok false
+  | validate.kernel.CheckedOp.VecEmpty =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.VecOf =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermLeaf =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermLiteral =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermBinary _ =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermCompare _ =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermUnary _ =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermSelect =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermClamp =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermConvert =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermShaped _ =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermReduce _ =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermDot =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermState =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermHeld =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermStepped =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermMerged =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermFinished =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TermBundle =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenState =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenSecond =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenPair =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenValue =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenLiteral =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenZero =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenScalar =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenColumn =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenRow =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenTimes =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenPlus =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenRead =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenApplied =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenExp =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.TokenExp2 =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineDecayed =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineDecayedAcross =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineCorrected =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineErasedBefore =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineCoupled =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineReadout =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.AffineApplied =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkToken =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkEntering =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPrefix =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkDecay =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkAcross =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkLoop =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPlain =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPair =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkOutputs =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkState =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkGram =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkRows =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkTimes =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkMatmul =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPlus =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkMinus =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkSpread =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkWeighed =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkColumns =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkApplied =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkDecayed =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkWritten =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkSolve =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkDoubled =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+  | validate.kernel.CheckedOp.ChunkSubstituted =>
+    let i ← validate.replay.op_code a
+    let i1 ← validate.replay.op_code b
+    if i = i1
+    then
+      let i2 ← validate.replay.op_prim a
+      let i3 ← validate.replay.op_prim b
+      ok (i2 = i3)
+    else ok false
+
+/-- [rime_algebra::validate::replay::cong]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 348:0-371:1 -/
+def validate.replay.cong
+  (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
+  (replay : validate.replay.Replay) (i : Std.Usize) (a : Std.Usize)
+  (b : Std.Usize) :
+  Result (core.result.Result validate.replay.Concl validate.replay.CertFault)
+  := do
+  let n := alloc.vec.Vec.len stmt.terms.ops
+  if a >= n
+  then ok (core.result.Result.Err validate.replay.CertFault.Index)
+  else
+    if b >= n
+    then ok (core.result.Result.Err validate.replay.CertFault.Index)
+    else
+      let left ← validate.replay.children stmt.terms a
+      let right ← validate.replay.children stmt.terms b
+      let args ← validate.replay.step_args cert i
+      let co ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.CheckedOp) stmt.terms.ops a
+      let co1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.CheckedOp) stmt.terms.ops b
+      let b1 ← validate.replay.same_ops co co1
+      if b1
+      then
+        let i1 := Slice.len left
+        let i2 := Slice.len right
+        if i1 != i2
+        then ok (core.result.Result.Err validate.replay.CertFault.Cong)
+        else
+          let i3 := Slice.len args
+          let i4 := Slice.len left
+          if i3 != i4
+          then ok (core.result.Result.Err validate.replay.CertFault.Cong)
+          else
+            let r ← validate.replay.cong_level replay i co left right args
+            let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              ok (core.result.Result.Ok (validate.replay.Concl.Eq a b val))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.replay.Concl (core.convert.FromSame
+                validate.replay.CertFault) residual
+      else ok (core.result.Result.Err validate.replay.CertFault.Cong)
+
+/-- [rime_algebra::validate::replay::same_bytes]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 522:4-524:5 -/
+@[rust_loop_body]
+def validate.replay.same_bytes_loop.body
+  (x : Slice Std.U8) (y : Slice Std.U8) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len x
+  if j < i
+  then
+    let i1 := Slice.len y
+    if j < i1
+    then
+      let i2 ← Slice.index_usize x j
+      let i3 ← Slice.index_usize y j
+      if i2 = i3
+      then let j1 ← j + 1#usize
+           ok (cont j1)
+      else ok (done j)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::replay::same_bytes]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 522:4-524:5 -/
+@[rust_loop]
+def validate.replay.same_bytes_loop
+  (x : Slice Std.U8) (y : Slice Std.U8) (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.replay.same_bytes_loop.body x y j1)
+    j
+
+/-- [rime_algebra::validate::replay::same_bytes]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 520:0-526:1 -/
+def validate.replay.same_bytes
+  (x : Slice Std.U8) (y : Slice Std.U8) : Result Bool := do
+  let j ← validate.replay.same_bytes_loop x y 0#usize
+  let i := Slice.len x
+  if j = i
+  then let i1 := Slice.len y
+       ok (j = i1)
+  else ok false
+
+/-- [rime_algebra::validate::replay::str_at]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 515:0-517:1 -/
+def validate.replay.str_at
+  (bytes : Slice Std.U8) (indptr : Slice Std.Usize) (s : Std.U32) :
+  Result (Slice Std.U8)
+  := do
+  let i ← lift (UScalar.cast .Usize s)
+  let i1 ← Slice.index_usize indptr i
+  let i2 ← lift (UScalar.cast .Usize s)
+  let i3 ← i2 + 1#usize
+  let i4 ← Slice.index_usize indptr i3
+  core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
+    Std.U8) bytes { start := i1, «end» := i4 }
+
+/-- [rime_algebra::validate::replay::same_op]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 530:0-541:1 -/
+def validate.replay.same_op
+  (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
+  (got : validate.kernel.CheckedOp) (want : validate.kernel.CheckedOp) :
+  Result Bool
+  := do
+  match got with
+  | validate.kernel.CheckedOp.IntLit _ => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.FloatLit _ => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.StrLit a =>
+    match want with
+    | validate.kernel.CheckedOp.IntLit _ => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.FloatLit _ => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.StrLit b =>
+      let s := alloc.vec.Vec.deref dag.str_indptr
+      let b1 ← validate.kernel.names_str s a
+      if b1
+      then
+        let s1 := alloc.vec.Vec.deref dag.str_bytes
+        let s2 := alloc.vec.Vec.deref dag.str_indptr
+        let s3 ← validate.replay.str_at s1 s2 a
+        let s4 := alloc.vec.Vec.deref table.str_bytes
+        let s5 := alloc.vec.Vec.deref table.str_indptr
+        let s6 ← validate.replay.str_at s4 s5 b
+        validate.replay.same_bytes s3 s6
+      else ok false
+    | validate.kernel.CheckedOp.VecEmpty => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.VecOf => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermLeaf => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermLiteral =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermBinary _ =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermCompare _ =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermUnary _ =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermSelect => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermClamp => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermConvert =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermShaped _ =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermReduce _ =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermDot => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermState => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermHeld => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermStepped =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermMerged => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermFinished =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TermBundle => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenState => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenSecond =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenPair => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenValue => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenLiteral =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenZero => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenScalar =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenColumn =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenRow => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenTimes => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenPlus => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenRead => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenApplied =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenExp => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.TokenExp2 => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineDecayed =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineDecayedAcross =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineCorrected =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineErasedBefore =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineCoupled =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineReadout =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.AffineApplied =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkToken => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkEntering =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkPrefix =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkDecay => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkAcross =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkLoop => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkPlain => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkPair => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkOutputs =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkState => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkGram => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkRows => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkTimes => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkMatmul =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkPlus => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkMinus => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkSpread =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkWeighed =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkColumns =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkApplied =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkDecayed =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkWritten =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkSolve => validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkDoubled =>
+      validate.replay.same_ops got want
+    | validate.kernel.CheckedOp.ChunkSubstituted =>
+      validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.VecEmpty => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.VecOf => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermLeaf => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermLiteral => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermBinary _ => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermCompare _ =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermUnary _ => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermSelect => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermClamp => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermConvert => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermShaped _ => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermReduce _ => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermDot => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermState => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermHeld => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermStepped => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermMerged => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermFinished => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TermBundle => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenState => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenSecond => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenPair => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenValue => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenLiteral => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenZero => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenScalar => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenColumn => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenRow => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenTimes => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenPlus => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenRead => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenApplied => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenExp => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.TokenExp2 => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineDecayed =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineDecayedAcross =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineCorrected =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineErasedBefore =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineCoupled =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineReadout =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.AffineApplied =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkToken => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkEntering =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkPrefix => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkDecay => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+    validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkAcross => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkLoop => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkPlain => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkPair => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkOutputs => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkState => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkGram => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkRows => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkTimes => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkMatmul => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkPlus => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkMinus => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkSpread => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkWeighed => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkColumns => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkApplied => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkDecayed => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkWritten => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkSolve => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkDoubled => validate.replay.same_ops got want
+  | validate.kernel.CheckedOp.ChunkSubstituted =>
+    validate.replay.same_ops got want
+
+/-- [rime_algebra::validate::replay::pattern_node_binds]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 406:12-408:13 -/
+@[rust_loop_body]
+def validate.replay.pattern_node_binds_loop.body
+  (bound : Slice Std.Usize) (kids : Slice Std.Usize) (pats : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len kids
+  if j < i
+  then
+    let i1 ← Slice.index_usize pats j
+    let i2 := Slice.len bound
+    if i1 < i2
+    then
+      let i3 ← Slice.index_usize kids j
+      let i4 ← Slice.index_usize bound i1
+      if i3 = i4
+      then let j1 ← j + 1#usize
+           ok (cont j1)
+      else ok (done j)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::replay::pattern_node_binds]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 406:12-408:13 -/
+@[rust_loop]
+def validate.replay.pattern_node_binds_loop
+  (bound : Slice Std.Usize) (kids : Slice Std.Usize) (pats : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.replay.pattern_node_binds_loop.body bound kids pats j1)
+    j
+
+/-- [rime_algebra::validate::replay::pattern_node_binds]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 388:0-412:1 -/
+def validate.replay.pattern_node_binds
+  (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
+  (base : Std.Usize) (p : Std.Usize) (bound : Slice Std.Usize) :
+  Result Bool
+  := do
+  let g ← base + p
+  let p1 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      validate.replay.Pat) table.pats g
+  match p1 with
+  | validate.replay.Pat.Var => ok true
+  | validate.replay.Pat.Op op =>
+    let m ← Slice.index_usize bound p
+    let kids ← validate.replay.children dag m
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        table.pat_indptr g
+    let i1 ← g + 1#usize
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        table.pat_indptr i1
+    let pats ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.Usize) table.pat_children { start := i, «end» := i2 }
+    let co ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.CheckedOp) dag.ops m
+    let b ← validate.replay.same_op dag table co op
+    if b
+    then
+      let i3 := Slice.len kids
+      let i4 := Slice.len pats
+      if i3 != i4
+      then ok false
+      else
+        let j ←
+          validate.replay.pattern_node_binds_loop bound kids pats 0#usize
+        let i5 := Slice.len kids
+        ok (j = i5)
+    else ok false
+
+/-- [rime_algebra::validate::replay::binds]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 379:4-382:5 -/
+@[rust_loop_body]
+def validate.replay.binds_loop.body
+  (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
+  (base : Std.Usize) (bound : Slice Std.Usize) (ok1 : Bool) (p : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i := Slice.len bound
+    if p < i
+    then
+      let i1 ← Slice.index_usize bound p
+      let i2 := alloc.vec.Vec.len dag.ops
+      let ok2 ←
+        if i1 < i2
+        then validate.replay.pattern_node_binds dag table base p bound
+        else ok false
+      let p1 ← p + 1#usize
+      ok (cont (ok2, p1))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::replay::binds]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 379:4-382:5 -/
+@[rust_loop]
+def validate.replay.binds_loop
+  (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
+  (base : Std.Usize) (bound : Slice Std.Usize) (ok1 : Bool) (p : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, p1) => validate.replay.binds_loop.body dag table base bound ok2
+      p1)
+    (ok1, p)
+
+/-- [rime_algebra::validate::replay::binds]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 376:0-384:1 -/
+@[reducible]
+def validate.replay.binds
+  (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
+  (base : Std.Usize) (bound : Slice Std.Usize) :
+  Result Bool
+  := do
+  validate.replay.binds_loop dag table base bound true 0#usize
+
+/-- [rime_algebra::validate::replay::int_of]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 544:0-549:1 -/
+def validate.replay.int_of
+  (dag : validate.kernel.CheckedDag) (m : Std.Usize) :
+  Result (Option Std.I64)
+  := do
+  let co ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      validate.kernel.CheckedOp) dag.ops m
+  match co with
+  | validate.kernel.CheckedOp.IntLit v => ok (some v)
+  | validate.kernel.CheckedOp.FloatLit _ => ok none
+  | validate.kernel.CheckedOp.StrLit _ => ok none
+  | validate.kernel.CheckedOp.VecEmpty => ok none
+  | validate.kernel.CheckedOp.VecOf => ok none
+  | validate.kernel.CheckedOp.TermLeaf => ok none
+  | validate.kernel.CheckedOp.TermLiteral => ok none
+  | validate.kernel.CheckedOp.TermBinary _ => ok none
+  | validate.kernel.CheckedOp.TermCompare _ => ok none
+  | validate.kernel.CheckedOp.TermUnary _ => ok none
+  | validate.kernel.CheckedOp.TermSelect => ok none
+  | validate.kernel.CheckedOp.TermClamp => ok none
+  | validate.kernel.CheckedOp.TermConvert => ok none
+  | validate.kernel.CheckedOp.TermShaped _ => ok none
+  | validate.kernel.CheckedOp.TermReduce _ => ok none
+  | validate.kernel.CheckedOp.TermDot => ok none
+  | validate.kernel.CheckedOp.TermState => ok none
+  | validate.kernel.CheckedOp.TermHeld => ok none
+  | validate.kernel.CheckedOp.TermStepped => ok none
+  | validate.kernel.CheckedOp.TermMerged => ok none
+  | validate.kernel.CheckedOp.TermFinished => ok none
+  | validate.kernel.CheckedOp.TermBundle => ok none
+  | validate.kernel.CheckedOp.TokenState => ok none
+  | validate.kernel.CheckedOp.TokenSecond => ok none
+  | validate.kernel.CheckedOp.TokenPair => ok none
+  | validate.kernel.CheckedOp.TokenValue => ok none
+  | validate.kernel.CheckedOp.TokenLiteral => ok none
+  | validate.kernel.CheckedOp.TokenZero => ok none
+  | validate.kernel.CheckedOp.TokenScalar => ok none
+  | validate.kernel.CheckedOp.TokenColumn => ok none
+  | validate.kernel.CheckedOp.TokenRow => ok none
+  | validate.kernel.CheckedOp.TokenTimes => ok none
+  | validate.kernel.CheckedOp.TokenPlus => ok none
+  | validate.kernel.CheckedOp.TokenRead => ok none
+  | validate.kernel.CheckedOp.TokenApplied => ok none
+  | validate.kernel.CheckedOp.TokenExp => ok none
+  | validate.kernel.CheckedOp.TokenExp2 => ok none
+  | validate.kernel.CheckedOp.AffineDecayed => ok none
+  | validate.kernel.CheckedOp.AffineDecayedAcross => ok none
+  | validate.kernel.CheckedOp.AffineCorrected => ok none
+  | validate.kernel.CheckedOp.AffineErasedBefore => ok none
+  | validate.kernel.CheckedOp.AffineCorrectedBefore => ok none
+  | validate.kernel.CheckedOp.AffineCoupled => ok none
+  | validate.kernel.CheckedOp.AffineReadout => ok none
+  | validate.kernel.CheckedOp.AffineApplied => ok none
+  | validate.kernel.CheckedOp.ChunkToken => ok none
+  | validate.kernel.CheckedOp.ChunkEntering => ok none
+  | validate.kernel.CheckedOp.ChunkPrefix => ok none
+  | validate.kernel.CheckedOp.ChunkDecay => ok none
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok none
+  | validate.kernel.CheckedOp.ChunkAcross => ok none
+  | validate.kernel.CheckedOp.ChunkLoop => ok none
+  | validate.kernel.CheckedOp.ChunkPlain => ok none
+  | validate.kernel.CheckedOp.ChunkPair => ok none
+  | validate.kernel.CheckedOp.ChunkOutputs => ok none
+  | validate.kernel.CheckedOp.ChunkState => ok none
+  | validate.kernel.CheckedOp.ChunkGram => ok none
+  | validate.kernel.CheckedOp.ChunkRows => ok none
+  | validate.kernel.CheckedOp.ChunkTimes => ok none
+  | validate.kernel.CheckedOp.ChunkMatmul => ok none
+  | validate.kernel.CheckedOp.ChunkPlus => ok none
+  | validate.kernel.CheckedOp.ChunkMinus => ok none
+  | validate.kernel.CheckedOp.ChunkSpread => ok none
+  | validate.kernel.CheckedOp.ChunkWeighed => ok none
+  | validate.kernel.CheckedOp.ChunkColumns => ok none
+  | validate.kernel.CheckedOp.ChunkApplied => ok none
+  | validate.kernel.CheckedOp.ChunkDecayed => ok none
+  | validate.kernel.CheckedOp.ChunkWritten => ok none
+  | validate.kernel.CheckedOp.ChunkSolve => ok none
+  | validate.kernel.CheckedOp.ChunkDoubled => ok none
+  | validate.kernel.CheckedOp.ChunkSubstituted => ok none
+
+/-- [rime_algebra::validate::replay::ints_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 560:12-568:13 -/
+@[rust_loop_body]
+def validate.replay.ints_of_loop.body
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize) (kids : Slice Std.Usize)
+  (out : alloc.vec.Vec Std.I64) (ok1 : Bool) (j : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.I64) × Bool × Std.Usize)
+    ((alloc.vec.Vec Std.I64) × Bool))
+  := do
+  if ok1
+  then
+    let i1 := Slice.len kids
+    if j < i1
+    then
+      let i2 ← Slice.index_usize kids j
+      let o ←
+        validate.replay.int_of
+          {
+            ops := v,
+            child_indptr := v1,
+            child_indices := v2,
+            str_bytes := v3,
+            str_indptr := v4,
+            root := i
+          } i2
+      match o with
+      | none => ok (cont (out, false, j))
+      | some v5 =>
+        let out1 ← alloc.vec.Vec.push out v5
+        let j1 ← j + 1#usize
+        ok (cont (out1, ok1, j1))
+    else ok (done (out, ok1))
+  else ok (done (out, ok1))
+
+/-- [rime_algebra::validate::replay::ints_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 560:12-568:13 -/
+@[rust_loop]
+def validate.replay.ints_of_loop
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize) (kids : Slice Std.Usize)
+  (out : alloc.vec.Vec Std.I64) (ok1 : Bool) (j : Std.Usize) :
+  Result ((alloc.vec.Vec Std.I64) × Bool)
+  := do
+  loop
+    (fun (out1, ok2, j1) => validate.replay.ints_of_loop.body v v1 v2 v3 v4 i
+      kids out1 ok2 j1)
+    (out, ok1, j)
+
+/-- [rime_algebra::validate::replay::ints_of]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 552:0-573:1 -/
+def validate.replay.ints_of
+  (dag : validate.kernel.CheckedDag) (m : Std.Usize) :
+  Result (Option (alloc.vec.Vec Std.I64))
+  := do
+  let co ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      validate.kernel.CheckedOp) dag.ops m
+  match co with
+  | validate.kernel.CheckedOp.IntLit _ => ok none
+  | validate.kernel.CheckedOp.FloatLit _ => ok none
+  | validate.kernel.CheckedOp.StrLit _ => ok none
+  | validate.kernel.CheckedOp.VecEmpty => ok (some (alloc.vec.Vec.new Std.I64))
+  | validate.kernel.CheckedOp.VecOf =>
+    let kids ← validate.replay.children dag m
+    let (out, ok1) ←
+      validate.replay.ints_of_loop dag.ops dag.child_indptr dag.child_indices
+        dag.str_bytes dag.str_indptr dag.root kids (alloc.vec.Vec.new Std.I64)
+        true 0#usize
+    if ok1
+    then ok (some out)
+    else ok none
+  | validate.kernel.CheckedOp.TermLeaf => ok none
+  | validate.kernel.CheckedOp.TermLiteral => ok none
+  | validate.kernel.CheckedOp.TermBinary _ => ok none
+  | validate.kernel.CheckedOp.TermCompare _ => ok none
+  | validate.kernel.CheckedOp.TermUnary _ => ok none
+  | validate.kernel.CheckedOp.TermSelect => ok none
+  | validate.kernel.CheckedOp.TermClamp => ok none
+  | validate.kernel.CheckedOp.TermConvert => ok none
+  | validate.kernel.CheckedOp.TermShaped _ => ok none
+  | validate.kernel.CheckedOp.TermReduce _ => ok none
+  | validate.kernel.CheckedOp.TermDot => ok none
+  | validate.kernel.CheckedOp.TermState => ok none
+  | validate.kernel.CheckedOp.TermHeld => ok none
+  | validate.kernel.CheckedOp.TermStepped => ok none
+  | validate.kernel.CheckedOp.TermMerged => ok none
+  | validate.kernel.CheckedOp.TermFinished => ok none
+  | validate.kernel.CheckedOp.TermBundle => ok none
+  | validate.kernel.CheckedOp.TokenState => ok none
+  | validate.kernel.CheckedOp.TokenSecond => ok none
+  | validate.kernel.CheckedOp.TokenPair => ok none
+  | validate.kernel.CheckedOp.TokenValue => ok none
+  | validate.kernel.CheckedOp.TokenLiteral => ok none
+  | validate.kernel.CheckedOp.TokenZero => ok none
+  | validate.kernel.CheckedOp.TokenScalar => ok none
+  | validate.kernel.CheckedOp.TokenColumn => ok none
+  | validate.kernel.CheckedOp.TokenRow => ok none
+  | validate.kernel.CheckedOp.TokenTimes => ok none
+  | validate.kernel.CheckedOp.TokenPlus => ok none
+  | validate.kernel.CheckedOp.TokenRead => ok none
+  | validate.kernel.CheckedOp.TokenApplied => ok none
+  | validate.kernel.CheckedOp.TokenExp => ok none
+  | validate.kernel.CheckedOp.TokenExp2 => ok none
+  | validate.kernel.CheckedOp.AffineDecayed => ok none
+  | validate.kernel.CheckedOp.AffineDecayedAcross => ok none
+  | validate.kernel.CheckedOp.AffineCorrected => ok none
+  | validate.kernel.CheckedOp.AffineErasedBefore => ok none
+  | validate.kernel.CheckedOp.AffineCorrectedBefore => ok none
+  | validate.kernel.CheckedOp.AffineCoupled => ok none
+  | validate.kernel.CheckedOp.AffineReadout => ok none
+  | validate.kernel.CheckedOp.AffineApplied => ok none
+  | validate.kernel.CheckedOp.ChunkToken => ok none
+  | validate.kernel.CheckedOp.ChunkEntering => ok none
+  | validate.kernel.CheckedOp.ChunkPrefix => ok none
+  | validate.kernel.CheckedOp.ChunkDecay => ok none
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok none
+  | validate.kernel.CheckedOp.ChunkAcross => ok none
+  | validate.kernel.CheckedOp.ChunkLoop => ok none
+  | validate.kernel.CheckedOp.ChunkPlain => ok none
+  | validate.kernel.CheckedOp.ChunkPair => ok none
+  | validate.kernel.CheckedOp.ChunkOutputs => ok none
+  | validate.kernel.CheckedOp.ChunkState => ok none
+  | validate.kernel.CheckedOp.ChunkGram => ok none
+  | validate.kernel.CheckedOp.ChunkRows => ok none
+  | validate.kernel.CheckedOp.ChunkTimes => ok none
+  | validate.kernel.CheckedOp.ChunkMatmul => ok none
+  | validate.kernel.CheckedOp.ChunkPlus => ok none
+  | validate.kernel.CheckedOp.ChunkMinus => ok none
+  | validate.kernel.CheckedOp.ChunkSpread => ok none
+  | validate.kernel.CheckedOp.ChunkWeighed => ok none
+  | validate.kernel.CheckedOp.ChunkColumns => ok none
+  | validate.kernel.CheckedOp.ChunkApplied => ok none
+  | validate.kernel.CheckedOp.ChunkDecayed => ok none
+  | validate.kernel.CheckedOp.ChunkWritten => ok none
+  | validate.kernel.CheckedOp.ChunkSolve => ok none
+  | validate.kernel.CheckedOp.ChunkDoubled => ok none
+  | validate.kernel.CheckedOp.ChunkSubstituted => ok none
+
+/-- [rime_algebra::validate::replay::removed]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 582:4-584:5 -/
+@[rust_loop_body]
+def validate.replay.removed_loop.body
+  (v : Slice Std.I64) (out : Slice Std.I64) («at» : Std.Usize)
+  (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len out
+  if j < i
+  then
+    let i1 ← Slice.index_usize out j
+    let j1 ← if j < «at»
+               then ok j
+               else j + 1#usize
+    let i2 ← Slice.index_usize v j1
+    if i1 = i2
+    then let j2 ← j + 1#usize
+         ok (cont j2)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::replay::removed]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 582:4-584:5 -/
+@[rust_loop]
+def validate.replay.removed_loop
+  (v : Slice Std.I64) (out : Slice Std.I64) («at» : Std.Usize)
+  (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.replay.removed_loop.body v out «at» j1)
+    j
+
+/-- [rime_algebra::validate::replay::removed]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 576:0-586:1 -/
+def validate.replay.removed
+  (v : Slice Std.I64) (i : Std.I64) (out : Slice Std.I64) : Result Bool := do
+  if i < 0#i64
+  then ok false
+  else
+    let i1 ← lift (IScalar.hcast .U64 i)
+    let i2 := Slice.len v
+    let i3 ← lift (UScalar.cast .U64 i2)
+    if i1 >= i3
+    then ok false
+    else
+      let i4 := Slice.len out
+      let i5 := Slice.len v
+      let i6 ← i5 - 1#usize
+      if i4 != i6
+      then ok false
+      else
+        let «at» ← lift (IScalar.hcast .Usize i)
+        let j ← validate.replay.removed_loop v out «at» 0#usize
+        let i7 := Slice.len out
+        ok (j = i7)
+
+/-- [rime_algebra::validate::replay::got]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 589:0-591:1 -/
+def validate.replay.got
+  (v : Slice Std.I64) (i : Std.I64) (out : Std.I64) : Result Bool := do
+  if i >= 0#i64
+  then
+    let i1 ← lift (IScalar.hcast .U64 i)
+    let i2 := Slice.len v
+    let i3 ← lift (UScalar.cast .U64 i2)
+    if i1 < i3
+    then
+      let i4 ← lift (IScalar.hcast .U64 i)
+      let i5 ← lift (UScalar.cast .Usize i4)
+      let i6 ← Slice.index_usize v i5
+      ok (i6 = out)
+    else ok false
+  else ok false
+
+/-- [rime_algebra::validate::replay::arith]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 651:0-657:1 -/
+def validate.replay.arith
+  (prim : validate.replay.PrimId) (a : Std.I64) (b : Std.I64) :
+  Result (Option Std.I64)
+  := do
+  match prim with
+  | validate.replay.PrimId.Add => ok (I64.checked_add a b)
+  | validate.replay.PrimId.Sub => ok (I64.checked_sub a b)
+  | validate.replay.PrimId.Max => if a < b
+                                  then ok (some b)
+                                  else ok (some a)
+  | validate.replay.PrimId.Le => if a < b
+                                 then ok (some b)
+                                 else ok (some a)
+  | validate.replay.PrimId.VecLength =>
+    if a < b
+    then ok (some b)
+    else ok (some a)
+  | validate.replay.PrimId.VecRemove =>
+    if a < b
+    then ok (some b)
+    else ok (some a)
+  | validate.replay.PrimId.VecGet => if a < b
+                                     then ok (some b)
+                                     else ok (some a)
+
+/-- [rime_algebra::validate::replay::prim_holds]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 594:0-647:1 -/
+def validate.replay.prim_holds
+  (dag : validate.kernel.CheckedDag) (prim : validate.replay.PrimId)
+  (args : Slice Std.Usize) :
+  Result Bool
+  := do
+  match prim with
+  | validate.replay.PrimId.Add =>
+    let i := Slice.len args
+    if i = 3#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.int_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      let i3 ← Slice.index_usize args 2#usize
+      let o2 ← validate.replay.int_of dag i3
+      match o with
+      | none => ok false
+      | some a =>
+        match o1 with
+        | none => ok false
+        | some b =>
+          match o2 with
+          | none => ok false
+          | some c =>
+            let o3 ← validate.replay.arith validate.replay.PrimId.Add a b
+            match o3 with
+            | none => ok false
+            | some v => ok (v = c)
+    else ok false
+  | validate.replay.PrimId.Sub =>
+    let i := Slice.len args
+    if i = 3#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.int_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      let i3 ← Slice.index_usize args 2#usize
+      let o2 ← validate.replay.int_of dag i3
+      match o with
+      | none => ok false
+      | some a =>
+        match o1 with
+        | none => ok false
+        | some b =>
+          match o2 with
+          | none => ok false
+          | some c =>
+            let o3 ← validate.replay.arith validate.replay.PrimId.Sub a b
+            match o3 with
+            | none => ok false
+            | some v => ok (v = c)
+    else ok false
+  | validate.replay.PrimId.Max =>
+    let i := Slice.len args
+    if i = 3#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.int_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      let i3 ← Slice.index_usize args 2#usize
+      let o2 ← validate.replay.int_of dag i3
+      match o with
+      | none => ok false
+      | some a =>
+        match o1 with
+        | none => ok false
+        | some b =>
+          match o2 with
+          | none => ok false
+          | some c =>
+            let o3 ← validate.replay.arith validate.replay.PrimId.Max a b
+            match o3 with
+            | none => ok false
+            | some v => ok (v = c)
+    else ok false
+  | validate.replay.PrimId.Le =>
+    let i := Slice.len args
+    if i = 2#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.int_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      match o with
+      | none => ok false
+      | some a => match o1 with
+                  | none => ok false
+                  | some b => ok (a <= b)
+    else ok false
+  | validate.replay.PrimId.VecLength =>
+    let i := Slice.len args
+    if i = 2#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.ints_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      match o with
+      | none => ok false
+      | some v =>
+        match o1 with
+        | none => ok false
+        | some n =>
+          if n >= 0#i64
+          then
+            let i3 ← lift (IScalar.hcast .U64 n)
+            let i4 := alloc.vec.Vec.len v
+            let i5 ← lift (UScalar.cast .U64 i4)
+            ok (i3 = i5)
+          else ok false
+    else ok false
+  | validate.replay.PrimId.VecRemove =>
+    let i := Slice.len args
+    if i = 3#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.ints_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      let i3 ← Slice.index_usize args 2#usize
+      let o2 ← validate.replay.ints_of dag i3
+      match o with
+      | none => ok false
+      | some v =>
+        match o1 with
+        | none => ok false
+        | some i4 =>
+          match o2 with
+          | none => ok false
+          | some out =>
+            let s := alloc.vec.Vec.deref v
+            let s1 := alloc.vec.Vec.deref out
+            validate.replay.removed s i4 s1
+    else ok false
+  | validate.replay.PrimId.VecGet =>
+    let i := Slice.len args
+    if i = 3#usize
+    then
+      let i1 ← Slice.index_usize args 0#usize
+      let o ← validate.replay.ints_of dag i1
+      let i2 ← Slice.index_usize args 1#usize
+      let o1 ← validate.replay.int_of dag i2
+      let i3 ← Slice.index_usize args 2#usize
+      let o2 ← validate.replay.int_of dag i3
+      match o with
+      | none => ok false
+      | some v =>
+        match o1 with
+        | none => ok false
+        | some i4 =>
+          match o2 with
+          | none => ok false
+          | some out =>
+            let s := alloc.vec.Vec.deref v
+            validate.replay.got s i4 out
+    else ok false
+
+/-- [rime_algebra::validate::replay::fact_premise]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 660:0-680:1 -/
+def validate.replay.fact_premise
+  (replay : validate.replay.Replay) (i : Std.Usize) (s : Std.Usize)
+  (kind : Std.U16) (want : Slice Std.Usize) :
+  Result (core.result.Result validate.replay.Level validate.replay.CertFault)
+  := do
+  if s >= i
+  then ok (core.result.Result.Err validate.replay.CertFault.Index)
+  else
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.replay.Concl) replay.concls s
+    match c with
+    | validate.replay.Concl.Eq _ _ _ =>
+      ok (core.result.Result.Err validate.replay.CertFault.Premise)
+    | validate.replay.Concl.Holds k start «end» =>
+      if k = kind
+      then
+        let s1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+            Std.Usize) replay.concl_args { start, «end» }
+        let b ← validate.replay.same s1 want
+        if b
+        then ok (core.result.Result.Ok validate.replay.Level.Exact)
+        else ok (core.result.Result.Err validate.replay.CertFault.Premise)
+      else ok (core.result.Result.Err validate.replay.CertFault.Premise)
+
+/-- [rime_algebra::validate::replay::cites]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 683:0-685:1 -/
+def validate.replay.cites (guard : validate.replay.Guard) : Result Bool := do
+  let b ←
+    match guard with
+    | validate.replay.Guard.Eq => ok false
+    | validate.replay.Guard.Fact _ => ok false
+    | validate.replay.Guard.Prim _ => ok true
+  ok (¬ b)
+
+/-- [rime_algebra::validate::replay::guard_nodes]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 691:4-694:5 -/
+@[rust_loop_body]
+def validate.replay.guard_nodes_loop.body
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (g : Std.Usize)
+  (bound : Slice Std.Usize) (want : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i ← g + 1#usize
+  let i1 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+  if k < i1
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v1
+        k
+    let i3 ← Slice.index_usize bound i2
+    let want1 ← alloc.vec.Vec.push want i3
+    let k1 ← k + 1#usize
+    ok (cont (want1, k1))
+  else ok (done want)
+
+/-- [rime_algebra::validate::replay::guard_nodes]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 691:4-694:5 -/
+@[rust_loop]
+def validate.replay.guard_nodes_loop
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (g : Std.Usize)
+  (bound : Slice Std.Usize) (want : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (want1, k1) => validate.replay.guard_nodes_loop.body v v1 g bound
+      want1 k1)
+    (want, k)
+
+/-- [rime_algebra::validate::replay::guard_nodes]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 688:0-696:1 -/
+def validate.replay.guard_nodes
+  (table : validate.replay.RuleTable) (g : Std.Usize) (bound : Slice Std.Usize)
+  :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  let k ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      table.guard_indptr g
+  validate.replay.guard_nodes_loop table.guard_indptr table.guard_args g bound
+    (alloc.vec.Vec.new Std.Usize) k
+
+/-- [rime_algebra::validate::replay::guard_level]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 700:0-727:1 -/
+def validate.replay.guard_level
+  (dag : validate.kernel.CheckedDag) (replay : validate.replay.Replay)
+  (i : Std.Usize) (guard : validate.replay.Guard) (want : Slice Std.Usize)
+  (premises : Slice Std.Usize) (next : Std.Usize) :
+  Result (core.result.Result validate.replay.Level validate.replay.CertFault)
+  := do
+  match guard with
+  | validate.replay.Guard.Eq =>
+    let i1 ← Slice.index_usize premises next
+    let r ← validate.replay.agreement replay i i1
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (x, y, l) := val
+      let i2 := Slice.len want
+      if i2 = 2#usize
+      then
+        let i3 ← Slice.index_usize want 0#usize
+        if x = i3
+        then
+          let i4 ← Slice.index_usize want 1#usize
+          if y = i4
+          then ok (core.result.Result.Ok l)
+          else ok (core.result.Result.Err validate.replay.CertFault.Premise)
+        else ok (core.result.Result.Err validate.replay.CertFault.Premise)
+      else ok (core.result.Result.Err validate.replay.CertFault.Premise)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        validate.replay.Level (core.convert.FromSame validate.replay.CertFault)
+        residual
+  | validate.replay.Guard.Fact kind =>
+    let i1 ← Slice.index_usize premises next
+    validate.replay.fact_premise replay i i1 kind want
+  | validate.replay.Guard.Prim prim =>
+    let b ← validate.replay.prim_holds dag prim want
+    if b
+    then ok (core.result.Result.Ok validate.replay.Level.Exact)
+    else ok (core.result.Result.Err validate.replay.CertFault.Prim)
+
+/-- [rime_algebra::validate::replay::guards_level]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 744:4-757:5 -/
+@[rust_loop_body]
+def validate.replay.guards_level_loop.body
+  (dag : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Level)
+  (v1 : alloc.vec.Vec validate.replay.Head) (v2 : alloc.vec.Vec Std.Usize)
+  (v3 : alloc.vec.Vec Std.Usize) (v4 : alloc.vec.Vec Std.Usize)
+  (v5 : alloc.vec.Vec validate.replay.Pat) (v6 : alloc.vec.Vec Std.Usize)
+  (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
+  (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
+  (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
+  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
+  (replay : validate.replay.Replay) (i : Std.Usize) (r : Std.Usize)
+  (bound : Slice Std.Usize) (premises : Slice Std.Usize)
+  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
+  (next : Std.Usize) (g : Std.Usize) :
+  Result (ControlFlow (validate.replay.Level × (Option
+    validate.replay.CertFault) × Std.Usize × Std.Usize)
+    (validate.replay.Level × (Option validate.replay.CertFault)))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    let i1 ← r + 1#usize
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v8
+        i1
+    if g < i2
+    then
+      let want ←
+        validate.replay.guard_nodes
+          {
+            levels := v,
+            heads := v1,
+            head_indptr := v2,
+            head_args := v3,
+            pat_rows := v4,
+            pats := v5,
+            pat_indptr := v6,
+            pat_children := v7,
+            guard_rows := v8,
+            guards := v9,
+            guard_indptr := v10,
+            guard_args := v11,
+            facts := v12,
+            str_bytes := v13,
+            str_indptr := v14
+          } g bound
+      let g1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.replay.Guard) v9 g
+      let s := alloc.vec.Vec.deref want
+      let got ← validate.replay.guard_level dag replay i g1 s premises next
+      match got with
+      | core.result.Result.Ok l =>
+        let level1 ← validate.replay.join level l
+        let b1 ← validate.replay.cites g1
+        let next1 ← if b1
+                      then next + 1#usize
+                      else ok next
+        let g2 ← g + 1#usize
+        ok (cont (level1, fault, next1, g2))
+      | core.result.Result.Err f => ok (cont (level, some f, next, g))
+    else ok (done (level, fault))
+  else ok (done (level, fault))
+
+/-- [rime_algebra::validate::replay::guards_level]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 744:4-757:5 -/
+@[rust_loop]
+def validate.replay.guards_level_loop
+  (dag : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Level)
+  (v1 : alloc.vec.Vec validate.replay.Head) (v2 : alloc.vec.Vec Std.Usize)
+  (v3 : alloc.vec.Vec Std.Usize) (v4 : alloc.vec.Vec Std.Usize)
+  (v5 : alloc.vec.Vec validate.replay.Pat) (v6 : alloc.vec.Vec Std.Usize)
+  (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
+  (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
+  (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
+  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
+  (replay : validate.replay.Replay) (i : Std.Usize) (r : Std.Usize)
+  (bound : Slice Std.Usize) (premises : Slice Std.Usize)
+  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
+  (next : Std.Usize) (g : Std.Usize) :
+  Result (validate.replay.Level × (Option validate.replay.CertFault))
+  := do
+  loop
+    (fun (level1, fault1, next1, g1) => validate.replay.guards_level_loop.body
+      dag v v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 replay i r bound
+      premises level1 fault1 next1 g1)
+    (level, fault, next, g)
+
+/-- [rime_algebra::validate::replay::guards_level]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 731:0-762:1 -/
+def validate.replay.guards_level
+  (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
+  (replay : validate.replay.Replay) (i : Std.Usize) (r : Std.Usize)
+  (bound : Slice Std.Usize) (premises : Slice Std.Usize) :
+  Result (core.result.Result validate.replay.Level validate.replay.CertFault)
+  := do
+  let g ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      table.guard_rows r
+  let (level, fault) ←
+    validate.replay.guards_level_loop dag table.levels table.heads
+      table.head_indptr table.head_args table.pat_rows table.pats
+      table.pat_indptr table.pat_children table.guard_rows table.guards
+      table.guard_indptr table.guard_args table.facts table.str_bytes
+      table.str_indptr replay i r bound premises validate.replay.Level.Exact
+      none 0#usize g
+  match fault with
+  | none => ok (core.result.Result.Ok level)
+  | some f => ok (core.result.Result.Err f)
+
+/-- [rime_algebra::validate::replay::premise_count]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 768:4-773:5 -/
+@[rust_loop_body]
+def validate.replay.premise_count_loop.body
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec validate.replay.Guard)
+  (r : Std.Usize) (count : Std.Usize) (g : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i ← r + 1#usize
+  let i1 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+  if g < i1
+  then
+    let g1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.replay.Guard) v1 g
+    let b ← validate.replay.cites g1
+    let count1 ← if b
+                   then count + 1#usize
+                   else ok count
+    let g2 ← g + 1#usize
+    ok (cont (count1, g2))
+  else ok (done count)
+
+/-- [rime_algebra::validate::replay::premise_count]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 768:4-773:5 -/
+@[rust_loop]
+def validate.replay.premise_count_loop
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec validate.replay.Guard)
+  (r : Std.Usize) (count : Std.Usize) (g : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (count1, g1) => validate.replay.premise_count_loop.body v v1 r count1
+      g1)
+    (count, g)
+
+/-- [rime_algebra::validate::replay::premise_count]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 765:0-775:1 -/
+def validate.replay.premise_count
+  (table : validate.replay.RuleTable) (r : Std.Usize) : Result Std.Usize := do
+  let g ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      table.guard_rows r
+  validate.replay.premise_count_loop table.guard_rows table.guards r 0#usize g
+
+/-- [rime_algebra::validate::replay::backward]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 778:0-780:1 -/
+def validate.replay.backward (dir : validate.replay.Dir) : Result Bool := do
+  match dir with
+  | validate.replay.Dir.Fwd => ok false
+  | validate.replay.Dir.Bwd => ok true
+
+/-- [rime_algebra::validate::replay::survives]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 783:0-786:1 -/
+def validate.replay.survives
+  (table : validate.replay.RuleTable) (kind : Std.U16)
+  (level : validate.replay.Level) :
+  Result Bool
+  := do
+  let k ← lift (UScalar.cast .Usize kind)
+  let i := alloc.vec.Vec.len table.facts
+  if k < i
+  then
+    let i1 ← validate.replay.rank level
+    let l ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.replay.Level) table.facts k
+    let i2 ← validate.replay.rank l
+    ok (i1 <= i2)
+  else ok false
+
+/-- [rime_algebra::validate::replay::rule]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 843:12-846:13 -/
+@[rust_loop_body]
+def validate.replay.rule_loop.body
+  (bound : Slice Std.Usize) (heads : Slice Std.Usize)
+  (v : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i := Slice.len heads
+  if k < i
+  then
+    let i1 ← Slice.index_usize heads k
+    let i2 ← Slice.index_usize bound i1
+    let v1 ← alloc.vec.Vec.push v i2
+    let k1 ← k + 1#usize
+    ok (cont (v1, k1))
+  else ok (done v)
+
+/-- [rime_algebra::validate::replay::rule]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 843:12-846:13 -/
+@[rust_loop]
+def validate.replay.rule_loop
+  (v : alloc.vec.Vec Std.Usize) (bound : Slice Std.Usize)
+  (heads : Slice Std.Usize) (k : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (v1, k1) => validate.replay.rule_loop.body bound heads v1 k1)
+    (v, k)
+
+/-- [rime_algebra::validate::replay::rule]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 789:0-850:1 -/
+def validate.replay.rule
+  (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
+  (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
+  (i : Std.Usize) (r : Std.Usize) (dir : validate.replay.Dir) :
+  Result ((core.result.Result validate.replay.Concl validate.replay.CertFault)
+    × validate.replay.Replay)
+  := do
+  let i1 := alloc.vec.Vec.len table.levels
+  if r >= i1
+  then
+    ok (core.result.Result.Err validate.replay.CertFault.Uncertified, replay)
+  else
+    let args ← validate.replay.step_args cert i
+    let base ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        table.pat_rows r
+    let i2 ← r + 1#usize
+    let i3 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        table.pat_rows i2
+    let np ← i3 - base
+    let i4 := Slice.len args
+    if i4 < np
+    then ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
+    else
+      let i5 := Slice.len args
+      let i6 ← i5 - np
+      let i7 ← validate.replay.premise_count table r
+      if i6 != i7
+      then
+        ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
+      else
+        let bound ←
+          core.slice.index.Slice.index
+            (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize) args
+            { start := 0#usize, «end» := np }
+        let b ← validate.replay.binds stmt.terms table base bound
+        if b
+        then
+          let i8 := Slice.len args
+          let s ←
+            core.slice.index.Slice.index
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize) args
+              { start := np, «end» := i8 }
+          let r1 ←
+            validate.replay.guards_level stmt.terms table replay i r bound s
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let i9 ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                Std.Usize) table.head_indptr r
+            let i10 ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                Std.Usize) table.head_indptr i2
+            let heads ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+                Std.Usize) table.head_args { start := i9, «end» := i10 }
+            let h ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                validate.replay.Head) table.heads r
+            match h with
+            | validate.replay.Head.Union =>
+              let i11 := Slice.len heads
+              if i11 != 2#usize
+              then
+                ok (core.result.Result.Err validate.replay.CertFault.Binding,
+                  replay)
+              else
+                let i12 ← Slice.index_usize heads 0#usize
+                let lhs ← Slice.index_usize bound i12
+                let i13 ← Slice.index_usize heads 1#usize
+                let rhs ← Slice.index_usize bound i13
+                let l ←
+                  alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                    validate.replay.Level) table.levels r
+                let level ← validate.replay.join l val
+                match dir with
+                | validate.replay.Dir.Fwd =>
+                  ok (core.result.Result.Ok (validate.replay.Concl.Eq lhs rhs
+                    level), replay)
+                | validate.replay.Dir.Bwd =>
+                  ok (core.result.Result.Ok (validate.replay.Concl.Eq rhs lhs
+                    level), replay)
+            | validate.replay.Head.Fact kind =>
+              let b1 ← validate.replay.backward dir
+              if b1
+              then
+                ok (core.result.Result.Err validate.replay.CertFault.Binding,
+                  replay)
+              else
+                let b2 ← validate.replay.survives table kind val
+                if b2
+                then
+                  let start := alloc.vec.Vec.len replay.concl_args
+                  let v ←
+                    validate.replay.rule_loop replay.concl_args bound heads
+                      0#usize
+                  let i11 := alloc.vec.Vec.len v
+                  ok (core.result.Result.Ok (validate.replay.Concl.Holds kind
+                    start i11), { replay with concl_args := v })
+                else
+                  ok (core.result.Result.Err validate.replay.CertFault.Level,
+                    replay)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.replay.Concl (core.convert.FromSame
+                validate.replay.CertFault) residual
+            ok (r2, replay)
+        else
+          ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
+
+/-- [rime_algebra::validate::replay::seed]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 860:4-862:5 -/
+@[rust_loop_body]
+def validate.replay.seed_loop0.body
+  (args : Slice Std.Usize) (n : Std.Usize) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len args
+  if j < i
+  then
+    let i1 ← Slice.index_usize args j
+    if i1 < n
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::replay::seed]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 860:4-862:5 -/
+@[rust_loop]
+def validate.replay.seed_loop0
+  (args : Slice Std.Usize) (n : Std.Usize) (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.replay.seed_loop0.body args n j1)
+    j
+
+/-- [rime_algebra::validate::replay::seed]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 877:12-880:13 -/
+@[rust_loop_body]
+def validate.replay.seed_loop1.body
+  (args : Slice Std.Usize) (v : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i := Slice.len args
+  if k < i
+  then
+    let i1 ← Slice.index_usize args k
+    let v1 ← alloc.vec.Vec.push v i1
+    let k1 ← k + 1#usize
+    ok (cont (v1, k1))
+  else ok (done v)
+
+/-- [rime_algebra::validate::replay::seed]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 877:12-880:13 -/
+@[rust_loop]
+def validate.replay.seed_loop1
+  (v : alloc.vec.Vec Std.Usize) (args : Slice Std.Usize) (k : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (v1, k1) => validate.replay.seed_loop1.body args v1 k1)
+    (v, k)
+
+/-- [rime_algebra::validate::replay::seed]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 853:0-884:1 -/
+def validate.replay.seed
+  (stmt : validate.replay.Statement) (replay : validate.replay.Replay)
+  (f : Std.Usize) :
+  Result ((core.result.Result validate.replay.Concl validate.replay.CertFault)
+    × validate.replay.Replay)
+  := do
+  let i := alloc.vec.Vec.len stmt.seeds
+  if f >= i
+  then ok (core.result.Result.Err validate.replay.CertFault.Index, replay)
+  else
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        stmt.seed_indptr f
+    let i2 ← f + 1#usize
+    let i3 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        stmt.seed_indptr i2
+    let args ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.Usize) stmt.seed_args { start := i1, «end» := i3 }
+    let n := alloc.vec.Vec.len stmt.terms.ops
+    let j ← validate.replay.seed_loop0 args n 0#usize
+    let i4 := Slice.len args
+    if j < i4
+    then ok (core.result.Result.Err validate.replay.CertFault.Index, replay)
+    else
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.replay.Seed) stmt.seeds f
+      match s with
+      | validate.replay.Seed.Fact kind =>
+        let start := alloc.vec.Vec.len replay.concl_args
+        let v ← validate.replay.seed_loop1 replay.concl_args args 0#usize
+        let i5 := alloc.vec.Vec.len v
+        ok (core.result.Result.Ok (validate.replay.Concl.Holds kind start i5),
+          { replay with concl_args := v })
+      | validate.replay.Seed.Union level =>
+        let i5 := Slice.len args
+        if i5 = 2#usize
+        then
+          let i6 ← Slice.index_usize args 0#usize
+          let i7 ← Slice.index_usize args 1#usize
+          ok (core.result.Result.Ok (validate.replay.Concl.Eq i6 i7 level),
+            replay)
+        else
+          ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
+
+/-- [rime_algebra::validate::replay::fact_cong]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 909:4-922:5 -/
+@[rust_loop_body]
+def validate.replay.fact_cong_loop.body
+  (v : alloc.vec.Vec validate.replay.Concl) (i : Std.Usize) (start : Std.Usize)
+  (args : Slice Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
+  (j : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × validate.replay.Level ×
+    (Option validate.replay.CertFault) × Std.Usize) ((alloc.vec.Vec Std.Usize)
+    × validate.replay.Level × (Option validate.replay.CertFault)))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    let i1 := Slice.len args
+    if j < i1
+    then
+      let i2 ← Slice.index_usize args j
+      let r ←
+        validate.replay.agreement { concls := v, concl_args := v1 } i i2
+      match r with
+      | core.result.Result.Ok t =>
+        let (x, y, l) := t
+        let i3 ← start + j
+        let i4 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            v1 i3
+        if x = i4
+        then
+          let v2 ← alloc.vec.Vec.push v1 y
+          let level1 ← validate.replay.join level l
+          let j1 ← j + 1#usize
+          ok (cont (v2, level1, fault, j1))
+        else ok (cont (v1, level, some validate.replay.CertFault.Premise, j))
+      | core.result.Result.Err f => ok (cont (v1, level, some f, j))
+    else ok (done (v1, level, fault))
+  else ok (done (v1, level, fault))
+
+/-- [rime_algebra::validate::replay::fact_cong]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 909:4-922:5 -/
+@[rust_loop]
+def validate.replay.fact_cong_loop
+  (v : alloc.vec.Vec validate.replay.Concl) (v1 : alloc.vec.Vec Std.Usize)
+  (i : Std.Usize) (start : Std.Usize) (args : Slice Std.Usize)
+  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
+  (j : Std.Usize) :
+  Result ((alloc.vec.Vec Std.Usize) × validate.replay.Level × (Option
+    validate.replay.CertFault))
+  := do
+  loop
+    (fun (v2, level1, fault1, j1) => validate.replay.fact_cong_loop.body v i
+      start args v2 level1 fault1 j1)
+    (v1, level, fault, j)
+
+/-- [rime_algebra::validate::replay::fact_cong]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 887:0-933:1 -/
+def validate.replay.fact_cong
+  (cert : validate.replay.EquationalCert) (table : validate.replay.RuleTable)
+  (replay : validate.replay.Replay) (i : Std.Usize) (s : Std.Usize) :
+  Result ((core.result.Result validate.replay.Concl validate.replay.CertFault)
+    × validate.replay.Replay)
+  := do
+  if s >= i
+  then ok (core.result.Result.Err validate.replay.CertFault.Index, replay)
+  else
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.replay.Concl) replay.concls s
+    match c with
+    | validate.replay.Concl.Eq _ _ _ =>
+      ok (core.result.Result.Err validate.replay.CertFault.Premise, replay)
+    | validate.replay.Concl.Holds k a b =>
+      let args ← validate.replay.step_args cert i
+      let i1 := Slice.len args
+      let i2 ← b - a
+      if i1 != i2
+      then
+        ok (core.result.Result.Err validate.replay.CertFault.Premise, replay)
+      else
+        let out := alloc.vec.Vec.len replay.concl_args
+        let (v, level, fault) ←
+          validate.replay.fact_cong_loop replay.concls replay.concl_args i a
+            args validate.replay.Level.Exact none 0#usize
+        match fault with
+        | none =>
+          let b1 ← validate.replay.survives table k level
+          if b1
+          then
+            let i3 := alloc.vec.Vec.len v
+            ok (core.result.Result.Ok (validate.replay.Concl.Holds k out i3),
+              { replay with concl_args := v })
+          else
+            ok (core.result.Result.Err validate.replay.CertFault.Level,
+              { replay with concl_args := v })
+        | some f =>
+          ok (core.result.Result.Err f, { replay with concl_args := v })
+
+/-- [rime_algebra::validate::replay::step]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 936:0-969:1 -/
+def validate.replay.step
+  (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
+  (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
+  (i : Std.Usize) :
+  Result ((core.result.Result validate.replay.Concl validate.replay.CertFault)
+    × validate.replay.Replay)
+  := do
+  let cs ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      validate.replay.CertStep) cert.steps i
+  match cs with
+  | validate.replay.CertStep.Refl a =>
+    let i1 := alloc.vec.Vec.len stmt.terms.ops
+    if a < i1
+    then
+      ok (core.result.Result.Ok (validate.replay.Concl.Eq a a
+        validate.replay.Level.Exact), replay)
+    else ok (core.result.Result.Err validate.replay.CertFault.Index, replay)
+  | validate.replay.CertStep.Symm s =>
+    let r ← validate.replay.agreement replay i s
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (a, b, l) := val
+      ok (core.result.Result.Ok (validate.replay.Concl.Eq b a l), replay)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.replay.Concl (core.convert.FromSame
+          validate.replay.CertFault) residual
+      ok (r1, replay)
+  | validate.replay.CertStep.Trans s t =>
+    let r ← validate.replay.agreement replay i s
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (a, b, l) := val
+      let r1 ← validate.replay.agreement replay i t
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (c, d, m) := val1
+        if b = c
+        then
+          let l1 ← validate.replay.join l m
+          ok (core.result.Result.Ok (validate.replay.Concl.Eq a d l1), replay)
+        else
+          ok (core.result.Result.Err validate.replay.CertFault.Premise, replay)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.replay.Concl (core.convert.FromSame
+            validate.replay.CertFault) residual
+        ok (r2, replay)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          validate.replay.Concl (core.convert.FromSame
+          validate.replay.CertFault) residual
+      ok (r1, replay)
+  | validate.replay.CertStep.Cong a b =>
+    let r ← validate.replay.cong stmt cert replay i a b
+    ok (r, replay)
+  | validate.replay.CertStep.Rule r dir =>
+    validate.replay.rule stmt cert table replay i r dir
+  | validate.replay.CertStep.Seed f => validate.replay.seed stmt replay f
+  | validate.replay.CertStep.FactCong s =>
+    validate.replay.fact_cong cert table replay i s
+
+/-- [rime_algebra::validate::replay::all_below]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
+@[rust_loop_body]
+def validate.replay.all_below_loop.body
+  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len xs
+  if k < i
+  then
+    let i1 ← Slice.index_usize xs k
+    if i1 < n
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::replay::all_below]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
+@[rust_loop]
+def validate.replay.all_below_loop
+  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.replay.all_below_loop.body xs n k1)
+    k
+
+/-- [rime_algebra::validate::replay::all_below]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 972:0-978:1 -/
+def validate.replay.all_below
+  (xs : Slice Std.Usize) (n : Std.Usize) : Result Bool := do
+  let k ← validate.replay.all_below_loop xs n 0#usize
+  let i := Slice.len xs
+  ok (k = i)
+
+/-- [rime_algebra::validate::replay::pat_strs_named]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 984:4-989:5 -/
+@[rust_loop_body]
+def validate.replay.pat_strs_named_loop.body
+  (t : validate.replay.RuleTable) (ok1 : Bool) (g : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i := alloc.vec.Vec.len t.pats
+    if g < i
+    then
+      let p ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.replay.Pat) t.pats g
+      let ok2 ←
+        match p with
+        | validate.replay.Pat.Var => ok ok1
+        | validate.replay.Pat.Op co =>
+          match co with
+          | validate.kernel.CheckedOp.IntLit _ => ok ok1
+          | validate.kernel.CheckedOp.FloatLit _ => ok ok1
+          | validate.kernel.CheckedOp.StrLit b =>
+            let s := alloc.vec.Vec.deref t.str_indptr
+            validate.kernel.names_str s b
+          | validate.kernel.CheckedOp.VecEmpty => ok ok1
+          | validate.kernel.CheckedOp.VecOf => ok ok1
+          | validate.kernel.CheckedOp.TermLeaf => ok ok1
+          | validate.kernel.CheckedOp.TermLiteral => ok ok1
+          | validate.kernel.CheckedOp.TermBinary _ => ok ok1
+          | validate.kernel.CheckedOp.TermCompare _ => ok ok1
+          | validate.kernel.CheckedOp.TermUnary _ => ok ok1
+          | validate.kernel.CheckedOp.TermSelect => ok ok1
+          | validate.kernel.CheckedOp.TermClamp => ok ok1
+          | validate.kernel.CheckedOp.TermConvert => ok ok1
+          | validate.kernel.CheckedOp.TermShaped _ => ok ok1
+          | validate.kernel.CheckedOp.TermReduce _ => ok ok1
+          | validate.kernel.CheckedOp.TermDot => ok ok1
+          | validate.kernel.CheckedOp.TermState => ok ok1
+          | validate.kernel.CheckedOp.TermHeld => ok ok1
+          | validate.kernel.CheckedOp.TermStepped => ok ok1
+          | validate.kernel.CheckedOp.TermMerged => ok ok1
+          | validate.kernel.CheckedOp.TermFinished => ok ok1
+          | validate.kernel.CheckedOp.TermBundle => ok ok1
+          | validate.kernel.CheckedOp.TokenState => ok ok1
+          | validate.kernel.CheckedOp.TokenSecond => ok ok1
+          | validate.kernel.CheckedOp.TokenPair => ok ok1
+          | validate.kernel.CheckedOp.TokenValue => ok ok1
+          | validate.kernel.CheckedOp.TokenLiteral => ok ok1
+          | validate.kernel.CheckedOp.TokenZero => ok ok1
+          | validate.kernel.CheckedOp.TokenScalar => ok ok1
+          | validate.kernel.CheckedOp.TokenColumn => ok ok1
+          | validate.kernel.CheckedOp.TokenRow => ok ok1
+          | validate.kernel.CheckedOp.TokenTimes => ok ok1
+          | validate.kernel.CheckedOp.TokenPlus => ok ok1
+          | validate.kernel.CheckedOp.TokenRead => ok ok1
+          | validate.kernel.CheckedOp.TokenApplied => ok ok1
+          | validate.kernel.CheckedOp.TokenExp => ok ok1
+          | validate.kernel.CheckedOp.TokenExp2 => ok ok1
+          | validate.kernel.CheckedOp.AffineDecayed => ok ok1
+          | validate.kernel.CheckedOp.AffineDecayedAcross => ok ok1
+          | validate.kernel.CheckedOp.AffineCorrected => ok ok1
+          | validate.kernel.CheckedOp.AffineErasedBefore => ok ok1
+          | validate.kernel.CheckedOp.AffineCorrectedBefore => ok ok1
+          | validate.kernel.CheckedOp.AffineCoupled => ok ok1
+          | validate.kernel.CheckedOp.AffineReadout => ok ok1
+          | validate.kernel.CheckedOp.AffineApplied => ok ok1
+          | validate.kernel.CheckedOp.ChunkToken => ok ok1
+          | validate.kernel.CheckedOp.ChunkEntering => ok ok1
+          | validate.kernel.CheckedOp.ChunkPrefix => ok ok1
+          | validate.kernel.CheckedOp.ChunkDecay => ok ok1
+          | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok ok1
+          | validate.kernel.CheckedOp.ChunkAcross => ok ok1
+          | validate.kernel.CheckedOp.ChunkLoop => ok ok1
+          | validate.kernel.CheckedOp.ChunkPlain => ok ok1
+          | validate.kernel.CheckedOp.ChunkPair => ok ok1
+          | validate.kernel.CheckedOp.ChunkOutputs => ok ok1
+          | validate.kernel.CheckedOp.ChunkState => ok ok1
+          | validate.kernel.CheckedOp.ChunkGram => ok ok1
+          | validate.kernel.CheckedOp.ChunkRows => ok ok1
+          | validate.kernel.CheckedOp.ChunkTimes => ok ok1
+          | validate.kernel.CheckedOp.ChunkMatmul => ok ok1
+          | validate.kernel.CheckedOp.ChunkPlus => ok ok1
+          | validate.kernel.CheckedOp.ChunkMinus => ok ok1
+          | validate.kernel.CheckedOp.ChunkSpread => ok ok1
+          | validate.kernel.CheckedOp.ChunkWeighed => ok ok1
+          | validate.kernel.CheckedOp.ChunkColumns => ok ok1
+          | validate.kernel.CheckedOp.ChunkApplied => ok ok1
+          | validate.kernel.CheckedOp.ChunkDecayed => ok ok1
+          | validate.kernel.CheckedOp.ChunkWritten => ok ok1
+          | validate.kernel.CheckedOp.ChunkSolve => ok ok1
+          | validate.kernel.CheckedOp.ChunkDoubled => ok ok1
+          | validate.kernel.CheckedOp.ChunkSubstituted => ok ok1
+      let g1 ← g + 1#usize
+      ok (cont (ok2, g1))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::replay::pat_strs_named]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 984:4-989:5 -/
+@[rust_loop]
+def validate.replay.pat_strs_named_loop
+  (t : validate.replay.RuleTable) (ok1 : Bool) (g : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, g1) => validate.replay.pat_strs_named_loop.body t ok2 g1)
+    (ok1, g)
+
+/-- [rime_algebra::validate::replay::pat_strs_named]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 981:0-991:1 -/
+@[reducible]
+def validate.replay.pat_strs_named
+  (t : validate.replay.RuleTable) : Result Bool := do
+  validate.replay.pat_strs_named_loop t true 0#usize
+
+/-- [rime_algebra::validate::replay::row_args_closed]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 998:4-1001:5 -/
+@[rust_loop_body]
+def validate.replay.row_args_closed_loop.body
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (r : Std.Usize) (np : Std.Usize) (ok1 : Bool)
+  (g : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i ← r + 1#usize
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+    if g < i1
+    then
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 g
+      let i3 ← g + 1#usize
+      let i4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 i3
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+          Std.Usize) v2 { start := i2, «end» := i4 }
+      let ok2 ← validate.replay.all_below s np
+      ok (cont (ok2, i3))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::replay::row_args_closed]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 998:4-1001:5 -/
+@[rust_loop]
+def validate.replay.row_args_closed_loop
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (r : Std.Usize) (np : Std.Usize) (ok1 : Bool)
+  (g : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, g1) => validate.replay.row_args_closed_loop.body v v1 v2 r np
+      ok2 g1)
+    (ok1, g)
+
+/-- [rime_algebra::validate::replay::row_args_closed]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 994:0-1003:1 -/
+def validate.replay.row_args_closed
+  (t : validate.replay.RuleTable) (r : Std.Usize) : Result Bool := do
+  let i ← r + 1#usize
+  let i1 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      t.pat_rows i
+  let i2 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      t.pat_rows r
+  let np ← i1 - i2
+  let g ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      t.guard_rows r
+  let ok1 ←
+    validate.replay.row_args_closed_loop t.guard_rows t.guard_indptr
+      t.guard_args r np true g
+  if ok1
+  then
+    let i3 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        t.head_indptr r
+    let i4 ← r + 1#usize
+    let i5 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        t.head_indptr i4
+    let s ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.Usize) t.head_args { start := i3, «end» := i5 }
+    validate.replay.all_below s np
+  else ok false
+
+/-- [rime_algebra::validate::replay::table_laid]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1024:4-1027:5 -/
+@[rust_loop_body]
+def validate.replay.table_laid_loop.body
+  (v : alloc.vec.Vec validate.replay.Level)
+  (v1 : alloc.vec.Vec validate.replay.Head) (v2 : alloc.vec.Vec Std.Usize)
+  (v3 : alloc.vec.Vec Std.Usize) (v4 : alloc.vec.Vec Std.Usize)
+  (v5 : alloc.vec.Vec validate.replay.Pat) (v6 : alloc.vec.Vec Std.Usize)
+  (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
+  (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
+  (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
+  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
+  (rows : Std.Usize) (ok1 : Bool) (r : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    if r < rows
+    then
+      let ok2 ←
+        validate.replay.row_args_closed
+          {
+            levels := v,
+            heads := v1,
+            head_indptr := v2,
+            head_args := v3,
+            pat_rows := v4,
+            pats := v5,
+            pat_indptr := v6,
+            pat_children := v7,
+            guard_rows := v8,
+            guards := v9,
+            guard_indptr := v10,
+            guard_args := v11,
+            facts := v12,
+            str_bytes := v13,
+            str_indptr := v14
+          } r
+      let r1 ← r + 1#usize
+      ok (cont (ok2, r1))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::replay::table_laid]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1024:4-1027:5 -/
+@[rust_loop]
+def validate.replay.table_laid_loop
+  (v : alloc.vec.Vec validate.replay.Level)
+  (v1 : alloc.vec.Vec validate.replay.Head) (v2 : alloc.vec.Vec Std.Usize)
+  (v3 : alloc.vec.Vec Std.Usize) (v4 : alloc.vec.Vec Std.Usize)
+  (v5 : alloc.vec.Vec validate.replay.Pat) (v6 : alloc.vec.Vec Std.Usize)
+  (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
+  (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
+  (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
+  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
+  (rows : Std.Usize) (ok1 : Bool) (r : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, r1) => validate.replay.table_laid_loop.body v v1 v2 v3 v4 v5 v6
+      v7 v8 v9 v10 v11 v12 v13 v14 rows ok2 r1)
+    (ok1, r)
+
+/-- [rime_algebra::validate::replay::table_laid]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1008:0-1029:1 -/
+def validate.replay.table_laid
+  (t : validate.replay.RuleTable) : Result Bool := do
+  let rows := alloc.vec.Vec.len t.levels
+  let s := alloc.vec.Vec.deref t.pat_rows
+  let i := alloc.vec.Vec.len t.pats
+  let b ← validate.kernel.spans_ok s i
+  let ok1 ←
+    if b
+    then
+      do
+      let i1 := alloc.vec.Vec.len t.pat_rows
+      let i2 ← i1 - 1#usize
+      if i2 = rows
+      then
+        let s1 := alloc.vec.Vec.deref t.pat_indptr
+        let i3 := alloc.vec.Vec.len t.pat_children
+        let b1 ← validate.kernel.spans_ok s1 i3
+        if b1
+        then
+          let i4 := alloc.vec.Vec.len t.pat_indptr
+          let i5 ← i4 - 1#usize
+          let i6 := alloc.vec.Vec.len t.pats
+          if i5 = i6
+          then
+            let s2 := alloc.vec.Vec.deref t.str_indptr
+            let i7 := alloc.vec.Vec.len t.str_bytes
+            let b2 ← validate.kernel.spans_ok s2 i7
+            if b2
+            then
+              let s3 := alloc.vec.Vec.deref t.guard_rows
+              let i8 := alloc.vec.Vec.len t.guards
+              let b3 ← validate.kernel.spans_ok s3 i8
+              if b3
+              then
+                let i9 := alloc.vec.Vec.len t.guard_rows
+                let i10 ← i9 - 1#usize
+                if i10 = rows
+                then
+                  let s4 := alloc.vec.Vec.deref t.guard_indptr
+                  let i11 := alloc.vec.Vec.len t.guard_args
+                  let b4 ← validate.kernel.spans_ok s4 i11
+                  if b4
+                  then
+                    let i12 := alloc.vec.Vec.len t.guard_indptr
+                    let i13 ← i12 - 1#usize
+                    let i14 := alloc.vec.Vec.len t.guards
+                    if i13 = i14
+                    then
+                      let i15 := alloc.vec.Vec.len t.heads
+                      if i15 = rows
+                      then
+                        let s5 := alloc.vec.Vec.deref t.head_indptr
+                        let i16 := alloc.vec.Vec.len t.head_args
+                        let b5 ← validate.kernel.spans_ok s5 i16
+                        if b5
+                        then
+                          let i17 := alloc.vec.Vec.len t.head_indptr
+                          let i18 ← i17 - 1#usize
+                          if i18 = rows
+                          then validate.replay.pat_strs_named t
+                          else ok false
+                        else ok false
+                      else ok false
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  validate.replay.table_laid_loop t.levels t.heads t.head_indptr t.head_args
+    t.pat_rows t.pats t.pat_indptr t.pat_children t.guard_rows t.guards
+    t.guard_indptr t.guard_args t.facts t.str_bytes t.str_indptr rows ok1
+    0#usize
+
+/-- [rime_algebra::validate::replay::claim_level]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1106:0-1120:1 -/
+def validate.replay.claim_level
+  (replay : validate.replay.Replay) (claim : validate.replay.Claim)
+  (proof : Std.Usize) :
+  Result (Option validate.replay.Level)
+  := do
+  let i := alloc.vec.Vec.len replay.concls
+  if proof >= i
+  then ok none
+  else
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.replay.Concl) replay.concls proof
+    match c with
+    | validate.replay.Concl.Eq a b l =>
+      if a = claim.source
+      then if b = claim.extracted
+           then ok (some l)
+           else ok none
+      else ok none
+    | validate.replay.Concl.Holds _ _ _ => ok none
+
+/-- [rime_algebra::validate::replay::claims]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1086:4-1094:5 -/
+@[rust_loop_body]
+def validate.replay.claims_loop.body
+  (v : alloc.vec.Vec validate.replay.Claim) (v1 : alloc.vec.Vec Std.Usize)
+  (replay : validate.replay.Replay)
+  (levels : alloc.vec.Vec validate.replay.Level) (ok1 : Bool) (c : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec validate.replay.Level) × Bool ×
+    Std.Usize) ((alloc.vec.Vec validate.replay.Level) × Bool))
+  := do
+  if ok1
+  then
+    let i := alloc.vec.Vec.len v
+    if c < i
+    then
+      let c1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.replay.Claim) v c
+      let i1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 c
+      let o ← validate.replay.claim_level replay c1 i1
+      match o with
+      | none => ok (cont (levels, false, c))
+      | some l =>
+        let levels1 ← alloc.vec.Vec.push levels l
+        let c2 ← c + 1#usize
+        ok (cont (levels1, ok1, c2))
+    else ok (done (levels, ok1))
+  else ok (done (levels, ok1))
+
+/-- [rime_algebra::validate::replay::claims]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1086:4-1094:5 -/
+@[rust_loop]
+def validate.replay.claims_loop
+  (v : alloc.vec.Vec validate.replay.Claim) (v1 : alloc.vec.Vec Std.Usize)
+  (replay : validate.replay.Replay)
+  (levels : alloc.vec.Vec validate.replay.Level) (ok1 : Bool) (c : Std.Usize) :
+  Result ((alloc.vec.Vec validate.replay.Level) × Bool)
+  := do
+  loop
+    (fun (levels1, ok2, c1) => validate.replay.claims_loop.body v v1 replay
+      levels1 ok2 c1)
+    (levels, ok1, c)
+
+/-- [rime_algebra::validate::replay::claims]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1078:0-1103:1 -/
+def validate.replay.claims
+  (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
+  (replay : validate.replay.Replay) :
+  Result (core.result.Result (alloc.vec.Vec validate.replay.Level)
+    validate.replay.CertRejected)
+  := do
+  let i := alloc.vec.Vec.len cert.proofs
+  let i1 := alloc.vec.Vec.len stmt.claims
+  let (levels, ok1) ←
+    validate.replay.claims_loop stmt.claims cert.proofs replay
+      (alloc.vec.Vec.new validate.replay.Level) (i = i1) 0#usize
+  if ok1
+  then ok (core.result.Result.Ok levels)
+  else
+    let i2 := alloc.vec.Vec.len cert.steps
+    ok (core.result.Result.Err
+      { step := i2, fault := validate.replay.CertFault.Claim })
+
+/-- [rime_algebra::validate::replay::check_cert]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1062:4-1070:5
+    Visibility: public -/
+@[rust_loop_body]
+def validate.replay.check_cert_loop.body
+  (cd : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Seed)
+  (v1 : alloc.vec.Vec Std.Usize) (v2 : alloc.vec.Vec Std.Usize)
+  (v3 : alloc.vec.Vec validate.replay.Claim)
+  (cert : validate.replay.EquationalCert) (table : validate.replay.RuleTable)
+  (replay : validate.replay.Replay) (fault : Option validate.replay.CertFault)
+  (i : Std.Usize) :
+  Result (ControlFlow (validate.replay.Replay × (Option
+    validate.replay.CertFault) × Std.Usize) (validate.replay.EquationalCert ×
+    validate.replay.Replay × (Option validate.replay.CertFault) × Std.Usize))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    let i1 := alloc.vec.Vec.len cert.steps
+    if i < i1
+    then
+      let (r, replay1) ←
+        validate.replay.step
+          {
+            terms := cd,
+            seeds := v,
+            seed_indptr := v1,
+            seed_args := v2,
+            claims := v3
+          } cert table replay i
+      match r with
+      | core.result.Result.Ok c =>
+        let v4 ← alloc.vec.Vec.push replay1.concls c
+        let i2 ← i + 1#usize
+        ok (cont ({ replay1 with concls := v4 }, fault, i2))
+      | core.result.Result.Err f => ok (cont (replay1, some f, i))
+    else ok (done (cert, replay, fault, i))
+  else ok (done (cert, replay, fault, i))
+
+/-- [rime_algebra::validate::replay::check_cert]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1062:4-1070:5
+    Visibility: public -/
+@[rust_loop]
+def validate.replay.check_cert_loop
+  (cd : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Seed)
+  (v1 : alloc.vec.Vec Std.Usize) (v2 : alloc.vec.Vec Std.Usize)
+  (v3 : alloc.vec.Vec validate.replay.Claim)
+  (cert : validate.replay.EquationalCert) (table : validate.replay.RuleTable)
+  (replay : validate.replay.Replay) (fault : Option validate.replay.CertFault)
+  (i : Std.Usize) :
+  Result (validate.replay.EquationalCert × validate.replay.Replay × (Option
+    validate.replay.CertFault) × Std.Usize)
+  := do
+  loop
+    (fun (replay1, fault1, i1) => validate.replay.check_cert_loop.body cd v v1
+      v2 v3 cert table replay1 fault1 i1)
+    (replay, fault, i)
+
+/-- [rime_algebra::validate::replay::check_cert]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1034:0-1075:1
+    Visibility: public -/
+def validate.replay.check_cert
+  (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
+  (table : validate.replay.RuleTable) :
+  Result (core.result.Result (alloc.vec.Vec validate.replay.Level)
+    validate.replay.CertRejected)
+  := do
+  let b ← validate.replay.table_laid table
+  if b
+  then
+    let r ← validate.kernel.check_layout stmt.terms
+    let b1 ← core.result.Result.is_ok r
+    let (cert1, laid_out) ←
+      if b1
+      then
+        do
+        let s := alloc.vec.Vec.deref cert.step_indptr
+        let i := alloc.vec.Vec.len cert.step_args
+        let b2 ← validate.kernel.spans_ok s i
+        let b3 ←
+          if b2
+          then
+            do
+            let i1 := alloc.vec.Vec.len cert.step_indptr
+            let i2 ← i1 - 1#usize
+            let i3 := alloc.vec.Vec.len cert.steps
+            if i2 = i3
+            then
+              let s1 := alloc.vec.Vec.deref stmt.seed_indptr
+              let i4 := alloc.vec.Vec.len stmt.seed_args
+              let b4 ← validate.kernel.spans_ok s1 i4
+              if b4
+              then
+                let i5 := alloc.vec.Vec.len stmt.seed_indptr
+                let i6 ← i5 - 1#usize
+                let i7 := alloc.vec.Vec.len stmt.seeds
+                ok (i6 = i7)
+              else ok false
+            else ok false
+          else ok false
+        ok (cert, b3)
+      else ok (cert, false)
+    if laid_out
+    then
+      let (cert2, replay, fault, i) ←
+        validate.replay.check_cert_loop stmt.terms stmt.seeds stmt.seed_indptr
+          stmt.seed_args stmt.claims cert1 table
+          {
+            concls := (alloc.vec.Vec.new validate.replay.Concl),
+            concl_args := (alloc.vec.Vec.new Std.Usize)
+          } none 0#usize
+      match fault with
+      | none => validate.replay.claims stmt cert2 replay
+      | some f => ok (core.result.Result.Err { step := i, fault := f })
+    else
+      ok (core.result.Result.Err
+        { step := 0#usize, fault := validate.replay.CertFault.Layout })
+  else
+    ok (core.result.Result.Err
+      { step := 0#usize, fault := validate.replay.CertFault.Table })
 
 end rime_algebra

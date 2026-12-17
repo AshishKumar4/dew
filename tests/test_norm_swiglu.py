@@ -55,10 +55,10 @@ def injected_seam(epsilon: float, dtype):
 
 
 def fused_injected(epsilon: float, dtype, *, axes=None):
-    """The injected grouped seam fused (`norm_swiglu.injected_stream_rms_norm`), as `fused_seam` is."""
-    return lambda x, branch, inject, scale: norm_swiglu.injected_stream_rms_norm(
-        x, branch, inject, scale, epsilon, dtype, offset=True, after_cast=False,
-        portable=injected_seam(epsilon, dtype), axes=axes)
+    """The injected grouped seam fused (`norm_swiglu.stream_rms_norm`'s `inject`), as `fused_seam` is."""
+    return lambda x, branch, inject, scale: norm_swiglu.stream_rms_norm(
+        x, branch, scale, epsilon, dtype, offset=True, after_cast=False,
+        portable=injected_seam(epsilon, dtype), inject=inject, axes=axes)
 
 
 def injected_operands(shape, dtype, draw: int = 0):
@@ -490,7 +490,7 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused
-    (`norm_swiglu.injected_stream_rms_norm`): the branch a token's row and the injection a stream's value,
+    (`norm_swiglu.stream_rms_norm`'s `inject`): the branch a token's row and the injection a stream's value,
     each read where its stream's row is: the streams, their norms and every operand's gradient on par with
     XLA's write then grouped norm (check 1), over a masked row and a row of several tiles."""
     dtype = jnp.bfloat16
@@ -756,21 +756,24 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
 
 class _RowCase(typing.NamedTuple):
     """A row kernel split across two devices (`_row_kernels`): its function, its operands, the dimension of
-    each the mesh splits (None: whole on every device) and the "auto" selector's verdict on them as placed
-    (None where a case asks none); an Auto axis beside the Explicit one is a 2 x 2 mesh's
+    each the mesh splits (None: whole on every device), the "auto" selector's verdict on them as placed (None
+    where a case asks none), and whether its mesh holds an Auto axis beside the Explicit one it splits
+    (`data`, which the read's logical axes name, `RESIDUAL`); both axes active are a 2 x 2 mesh's
     (`test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard`)."""
     fn: typing.Callable
     operands: tuple
     splits: tuple
     select: typing.Callable | None = None
+    mixed: bool = False
 
 
 def _row_kernels() -> dict:
     """Each row kernel a mesh may split along the dimensions it holds whole, with operands of 8 tokens of
     2 x 4 rows (`_RowCase`): a row's features (a norm's, its seam's and gate's alike, a hyper-connection's
-    injected and collapsed streams'), a hyper-connection's streams, or its tokens, a matrix's (Sinkhorn's),
-    a memory's features (its lanes' and total's); each selector the eval-shape matrix asked (rows 822,
-    17034) asked again on the placed operands (row 17176)."""
+    injected and collapsed streams'), a hyper-connection's streams, or its tokens, beside an Auto axis too
+    (the collapsed read's features), a matrix's (Sinkhorn's), a memory's features (its lanes' and total's);
+    each selector the eval-shape matrix asked (rows 822, 17034) asked again on the placed operands (row
+    17176)."""
     from dew.nn.sharding import RESIDUAL
 
     keys = iter(jax.random.split(jax.random.key(17025), 32))
@@ -811,6 +814,8 @@ def _row_kernels() -> dict:
         "collapsed": _RowCase(read, collapsed, (3, None, None), collapsed_select),
         "collapsed-streams": _RowCase(read, collapsed, (2, None, None), collapsed_select),
         "collapsed-tokens": _RowCase(read, collapsed, (1, None, None), collapsed_select),
+        "collapsed-mixed": _RowCase(joined(fused_collapsed(1e-6, bf16, axes=RESIDUAL)), collapsed,
+                                    (3, None, None), collapsed_select, mixed=True),
         "sinkhorn": _RowCase(fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,),
                              lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10)),
         "blend": _RowCase(fused_blend(), (normal((4, 2, 4, 256)),
@@ -830,7 +835,7 @@ def plain_portable(x, scale):
 
 
 ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated", "collapsed", "collapsed-streams",
-             "collapsed-tokens", "sinkhorn", "blend")
+             "collapsed-tokens", "collapsed-mixed", "sinkhorn", "blend")
 
 
 @pytest.mark.mesh(devices=2)
@@ -838,14 +843,14 @@ ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated", "collapsed
 def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(case):
     """Each row kernel, its value and every gradient, on two devices whose Explicit mesh splits a dimension
     it holds whole (a row's features, a hyper-connection's streams or tokens, a matrix's, a memory's; rows
-    822, 17034): each shard runs whole rows, the split moved
-    onto the tokens, and every output placed back as given; bitwise what one device computes, but a weight's
-    gradient, whose rows' terms the two devices sum in another order (within the fp32 reduction bound). The
-    "auto" selector takes the kernel on those operands as placed, where the case asks it (`_RowCase.select`,
-    a GPU's: an H100's), each had left them to XLA."""
+    822, 17034), beside an Auto axis too (the collapsed read's features, row 17496): each shard runs whole
+    rows, the split moved onto the tokens, and every output placed back as given; bitwise what one device
+    computes, but a weight's gradient, whose rows' terms the two devices sum in another order (within the
+    fp32 reduction bound). The "auto" selector takes the kernel on those operands as placed, where the case
+    asks it (`_RowCase.select`, a GPU's: an H100's), each had left them to XLA."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    fn, operands, splits, select = _row_kernels()[case]
+    fn, operands, splits, select, mixed = _row_kernels()[case]
     kernel = case.partition("-")[0]
     out = jax.eval_shape(fn, *operands)
     seed = jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out)
@@ -855,7 +860,10 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
         return value, pull(seed)
 
     alone = jax.jit(step)(*operands)
-    mesh, axis = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,)), "tp"
+    devices = np.asarray(jax.devices()[:2])
+    mesh, axis = ((Mesh(devices.reshape(1, 2), ("data", "tensor"),
+                        axis_types=(AxisType.Auto, AxisType.Explicit)), "tensor") if mixed
+                  else (Mesh(devices, ("tp",), axis_types=(AxisType.Explicit,)), "tp"))
 
     def spec(operand, split):
         return PartitionSpec() if split is None else PartitionSpec(*(
@@ -990,7 +998,7 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
 @pytest.mark.parametrize("name", ["sm90", "sm103"])
 def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
     """A pre-norm seam over bf16 rows and a hyper-connection's injected seam, each as a block calls it
-    (`norms.stream_rms_normalized`, `norms.injected_rms_normalized`, no kernel named), take the fused norm on
+    (`norms.stream_rms_normalized`, its `Injected` branch too, no kernel named), take the fused norm on
     an H100 and a B300, as a plain norm's rows do (`NormCase.received`): an H100's stream rows trained in
     0.74x QuACK's time, where its composed step ran every hyper-connection seam in XLA's (row 16793)."""
     from kernel_matrix import traced_routes
@@ -1003,8 +1011,8 @@ def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
                                            scale_after_cast=False, fp32_statistics=True)
 
     def injected(x, branch, injection, scale):
-        return norms.injected_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
-                                             scale_offset=True, scale_after_cast=False, fp32_statistics=True)
+        return norms.stream_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
+                                           scale_offset=True, scale_after_cast=False, fp32_statistics=True)
 
     routes = [*traced_routes(name, seam, rows, rows, jax.ShapeDtypeStruct((2048,), bf16)),
               *traced_routes(name, injected, streams, rows, jax.ShapeDtypeStruct((2, 64, 4), bf16),

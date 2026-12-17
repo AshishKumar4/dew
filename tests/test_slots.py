@@ -1,14 +1,18 @@
 """The chunked op's compositions with an auxiliary scan (`dew.nn.kernels.slots`): LightNet's and gated slot
-attention's (GSA's, and ABC's where the slots' decay is their own running normalizer), each on par from
-float64 with its recurrence a token at a time at the call's dtype (check 1), as fla's naive references
-write them (fla/ops/gsa/naive.py, fla/ops/abc/naive.py and fla/ops/lightnet at 413ad2c)."""
+attention's (GSA's, and ABC's where the slots' decay is their own running normalizer, the additive gate's),
+forward and backward on par from float64 with fla-core's recorded at each site (check 1), the truth their
+recurrences a token at a time as fla's naive references write them (fla/ops/gsa/naive.py,
+fla/ops/abc/naive.py and fla/ops/lightnet at 413ad2c)."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+import slots_sites
+from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
+from slots_sites import KEYS
 
-ROWS, LENGTH, HEADS, KEYS, SLOTS, VALUES = 2, 80, 2, 32, 16, 16
-"""A chunk of the op's 64 tokens and a part one, over two rows and two heads."""
+from dew.nn.kernels import slots
 
 
 def _logcumsumexp(x, entering):
@@ -69,56 +73,34 @@ def slots_by_token(q, k, v, s, keys_memory, values_memory, g=None, rounded=None)
     return out, (keys_final, values_final)
 
 
-def differentiated(fn, count: int):
-    """`fn` as `run(*operands, cotangents)`: its outputs and the gradients of its first `count` operands."""
-    def run(*given):
-        *operands, cotangents = given
-        found, pull = jax.vjp(lambda *diff: fn(*diff, *operands[count:]), *operands[:count])
-        return found, *pull(cotangents)
+@pytest.mark.parametrize('site', sorted(slots_sites.sites()))
+def test_the_slots_are_as_exact_as_fla(site):
+    """LightNet's, GSA's and ABC's forms (`slots.lightnet`, `slots.slot_attention`): their outputs, final
+    memories and every operand's gradient under the drawn cotangents on par from float64 with fla-core 0.6.0's
+    `chunk_lightnet` and `chunk_gsa` recorded at the site's declared seeds (tests/fixtures/fla/
+    slots_seeded.npz, row 6127), the truth their recurrences a token at a time in float64, which the recorder
+    held to fla's own references at every seed (tools/fla_slots_reference.py)."""
+    form = slots_sites.sites()[site].form
+    rule = slots.lightnet if form == "lightnet" else slots.slot_attention
+    seeds = declared_seeds(slots_sites.RECORDED)[site]
+    draw, reference, truth = indexed_recording(
+        recording(slots_sites.RECORDED), site, seeds, inputs_of=slots_sites.sites()[site].arrays,
+        leaves=slots_sites.LEAVES[form],
+        truth_fn=jax.jit(lambda arrays: slots_sites.ruled(slots_sites.by_token(form), form, arrays)))
 
-    return run
+    def run(index, arrays):
+        del index
+        return slots_sites.ruled(rule, form, arrays)
 
-
-def _draws(dtype, *, form: str):
-    """A seed's operands (unit-scale queries, keys and values in `dtype`; slots' writes normal and their log
-    decays `log sigmoid(n + 2)` in fp32, GSA's; memories entering) and its outputs' cotangents last."""
-    def draw(seed):
-        rng = np.random.default_rng([6127, seed, len(form)])
-
-        def normal(*shape, scale=1.0):
-            return rng.standard_normal(shape) * scale
-
-        q, k = (normal(ROWS, LENGTH, HEADS, KEYS, scale=KEYS ** -0.5) for _ in range(2))
-        v = normal(ROWS, LENGTH, HEADS, VALUES)
-        cast = (q.astype(dtype), k.astype(dtype), v.astype(dtype))
-        if form == 'lightnet':
-            state = normal(ROWS, HEADS, KEYS, VALUES).astype(np.float32)
-            return (*cast, state, (normal(*v.shape).astype(dtype), normal(*state.shape).astype(np.float32)))
-        s = normal(ROWS, LENGTH, HEADS, SLOTS).astype(dtype)
-        g = (-np.logaddexp(0.0, -(normal(ROWS, LENGTH, HEADS, SLOTS) + 2.0))).astype(np.float32)
-        memories = (normal(ROWS, HEADS, KEYS, SLOTS).astype(np.float32),
-                    normal(ROWS, HEADS, SLOTS, VALUES).astype(np.float32))
-        cotangents = (normal(*v.shape).astype(dtype),
-                      tuple(normal(*m.shape).astype(np.float32) for m in memories))
-        return (*cast, s, *memories, *((g,) if form == 'gsa' else ()), cotangents)
-    return draw
+    assert_as_exact(run, as_given(reference), draw, f"{site} against fla", seeds=seeds,
+                    truth_fn=as_given(truth))
 
 
-def _equal(found, expected) -> bool:
-    """Whether two trees' leaves are equal bit for bit (a normalizer's pair among them)."""
-    pairs = zip(jax.tree.leaves(found), jax.tree.leaves(expected), strict=True)
-    return all(np.array_equal(np.asarray(a), np.asarray(b)) for a, b in pairs)
-
-
-NONE = (-jnp.inf, 0.0)
-"""A normalizer of no writes (`additive_gate`'s pair)."""
-
-
-def _split(rule, operands: tuple, at: int):
-    """`rule`'s reads of `operands` (time on axis 1) in two calls, split at token `at`, the second entering
-    the state the first returns."""
-    first, state = rule(*(x[:, :at] for x in operands))
-    second, _ = rule(*(x[:, at:] for x in operands), state=state)
-    return jnp.concatenate([first, second], axis=1)
-
-
+def test_the_additive_gate_carries_a_nan_write_on():
+    """Unseeded writes `[NaN, 0]`: the NaN is no absent write (only `-inf` is), so the second token's weight
+    and the normalizer returned are NaN, not a fresh start's one and a finite carry (its combine took a NaN
+    largest for an empty prefix)."""
+    x = jnp.asarray([[[np.nan], [0.0]]], jnp.float32)
+    weights, _, (largest, mass) = slots.additive_gate(x)
+    assert np.isnan(np.asarray(weights)[0, 1, 0])
+    assert np.isnan(np.asarray(largest)[0, 0]) or np.isnan(np.asarray(mass)[0, 0])
