@@ -187,7 +187,7 @@ def test_a_fused_top_k_and_top_p_keeps_coalesced_ties_and_unordered_rows_as_the_
     keeps it for a later transform to repair (`RemoveInvalidValues`) (row 17288's review: the fused filter
     left out the coalesced entries by top-k's order, and filtered the NaN, which the repair then read as the
     float floor rather than zero)."""
-    with jax.enable_x64(True):
+    with jax.enable_x64():
         logits = jnp.asarray([[1.0, 1.0, 1.00000001]], jnp.float64)
         chained = decoding.chain((decoding.TopK(2), decoding.as_pytree(decoding.TopP(0.25))))
         np.testing.assert_array_equal(np.asarray(jax.jit(chained)(None, logits)),
