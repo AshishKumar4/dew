@@ -976,7 +976,10 @@ class _Provenanced:
 
     def __call__(self, *args, **kwargs):
         if kwargs:
+            # Every argument at its place, a default the call omits before one it names among them, as JAX
+            # binds a custom rule's call (`resolve_kwargs`), so each of its entries takes them by place.
             bound = inspect.signature(self.primal).bind(*args, **kwargs)
+            bound.apply_defaults()
             args, kwargs = bound.args, bound.kwargs
         marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
         return self.rule(marks, *args, **kwargs)

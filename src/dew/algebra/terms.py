@@ -553,21 +553,17 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     return _parameter_key_other(value, kind, set() if seen is None else seen)
 
 
-def _closed_function_key(value: types.FunctionType, seen: set[int]) -> Hashable:
-    """A function a primitive object holds by what it computes (`_parameter_key_other`'s hijax primitive):
-    its name, its code's bytes and constants, its defaults and each value it closes over, each keyed as a
-    parameter is (a value no process states keeps the key local)."""
-    return ("closed function", value.__module__, value.__qualname__, _code_key(value.__code__, seen),
-            _parameter_key(value.__defaults__, seen),
-            _parameter_key(tuple(cell.cell_contents for cell in value.__closure__ or ()), seen))
+def _stated_function(value: types.FunctionType, at: str) -> Hashable:
+    """A function a primitive object holds by every binding of it (`dew._stated.stated`: its code, the
+    globals it reads and its closure by value, its defaults and keyword defaults), equal in every process
+    that holds one computing alike; by its identity where no statement holds it (a value of a trace it
+    closes over), which keeps a key holding it this process's own."""
+    from dew._stated import Unestablished, stated
 
-
-def _code_key(code: types.CodeType, seen: set[int]) -> Hashable:
-    """A function's code by its bytes, the names it reads and its constants, a nested function's code
-    among them by its own."""
-    return ("code", hashlib.sha256(code.co_code).hexdigest(), code.co_names, tuple(
-        _code_key(const, seen) if isinstance(const, types.CodeType) else _parameter_key(const, seen)
-        for const in code.co_consts))
+    try:
+        return "stated function", stated(value, at)
+    except Unestablished:
+        return "object", _named(type(value)), _Identity(value)
 
 
 def _array_key(value, kind: type) -> Hashable:
@@ -628,9 +624,9 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
     if isinstance(value, HiPrim):
         # A JAX primitive object of its class's (a linear map's, `generation.linear_map`): its class, the
         # types it reads and makes and its parameters, all its program reads; each function among them by
-        # what it computes (`_closed_function_key`), which its lowering traces.
-        params = {name: _closed_function_key(part, seen) if isinstance(part, types.FunctionType) else part
-                  for name, part in value.params.items()}
+        # every binding of it (`_stated_function`), which its lowering and transposition trace.
+        params = {name: _stated_function(part, f"a {_named(kind)}'s {name}")
+                  if isinstance(part, types.FunctionType) else part for name, part in value.params.items()}
         return "hi primitive", _named(kind), _parameter_key((value.in_avals, value.out_aval, params), seen)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_param_key(value, kind, seen, lambda part: _parameter_key(part, seen))

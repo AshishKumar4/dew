@@ -292,7 +292,8 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
                     plain_fn=launched)
 
 
-CALLED = ("traced", "differentiated forward", "differentiated reverse", "by name")
+CALLED = ("traced", "differentiated forward", "differentiated reverse", "by name",
+          "by name past a default", "differentiated by name past a default")
 
 
 @pytest.mark.parametrize("called", CALLED)
@@ -301,8 +302,9 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
     tracers) reads the operand an engine states settled where its step is traced (`templates.bodies.settled`,
     a server's weights) as settled within its launch, which reads it ahead of its wait, and the operand it
     states nothing of as not: called plainly, differentiated forward (`jax.jvp`: the rule's tangent) or in
-    reverse (`jax.vjp`), and a declared reverse's (`declared_derivative`) called with its operands by name;
-    its span held by that pattern, a step stating the other operand settled tracing it again."""
+    reverse (`jax.vjp`), and a declared reverse's (`declared_derivative`) called with its operands by name,
+    or with a keyword past a default it omits, plainly and in reverse; its span held by that pattern, a step
+    stating the other operand settled tracing it again."""
     from dew.nn import derivative_kinds
     from dew.nn.derivatives import Realization, Statement, bind, declared_derivative
     from dew.nn.kernels.templates import bodies
@@ -323,10 +325,26 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
         return cotangent * w, cotangent * x
 
     named = declared_derivative(derivative_kinds.Protected(), launched, forward, backward)
+
+    def offset(x, w, scale=1.0, bias=0.0):
+        return launched(x, w) * scale + bias
+
+    def offset_forward(x, w, scale=1.0, bias=0.0):
+        return offset(x, w, scale, bias), (x, w, scale)
+
+    def offset_backward(saved, cotangent):
+        x, w, scale = saved
+        return cotangent * w * scale, cotangent * x * scale, jnp.sum(cotangent * x * w), jnp.sum(cotangent)
+
+    defaulted = declared_derivative(derivative_kinds.Protected(), offset, offset_forward, offset_backward)
+    bias = jnp.float32(0.5)
     calls = {"traced": lambda x, w: product(x, w),
              "differentiated forward": lambda x, w: jax.jvp(product, (x, w), (x, w))[1],
              "differentiated reverse": lambda x, w: jax.vjp(product, x, w)[1](x),
-             "by name": lambda x, w: named(x=x, w=w)}
+             "by name": lambda x, w: named(x=x, w=w),
+             "by name past a default": lambda x, w: defaulted(x, w=w, bias=bias),
+             "differentiated by name past a default": lambda x, w: jax.vjp(
+                 lambda x, w: defaulted(x, w=w, bias=bias), x, w)[1](x)}
     # Each case's own program (its operands' length), none taking another's held spans.
     length = 4 + CALLED.index(called)
     operands = (jnp.ones(length, jnp.float32), jnp.full(length, 2.0, jnp.float32))
