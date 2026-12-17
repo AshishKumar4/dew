@@ -132,7 +132,8 @@ _LIMITS = {"int8": 127.0, "float8_e4m3fn": E4M3_MAX}
 
 
 def _typed(leaf) -> None:
-    """A frozen leaf spec's `shape` as a tuple of ints and its `dtype` a NumPy dtype (`Opened`, `SlotLeaf`)."""
+    """A frozen leaf spec's `shape` as a tuple of ints and its `dtype` a NumPy dtype (`Opened`,
+    `SlotLeaf`)."""
     object.__setattr__(leaf, "shape", tuple(int(size) for size in leaf.shape))
     object.__setattr__(leaf, "dtype", jnp.dtype(leaf.dtype))
 

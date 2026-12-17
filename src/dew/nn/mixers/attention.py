@@ -1575,7 +1575,8 @@ class CausalSelfAttention(nn.Module):
         # A padding query (its slot -1) keeps nothing past its slot 0, and reads it, so its (unused) output
         # stays finite.
         start = jnp.where(place >= 0, start, 0)
-        slots, count = decode_slots(self.qsa, query, *windows, start, place, self.indexer)
+        blocks, firsts = windows
+        slots, count = decode_slots(self.qsa, query, blocks, firsts, start, place, self.indexer)
         batch, queries, kept = slots.shape
         key, value = (read.reshape(batch, queries, kept, *read.shape[2:])
                       for read in store.gather(slots.reshape(batch, queries * kept)))
@@ -1807,9 +1808,9 @@ class CausalSelfAttention(nn.Module):
         decoded = self._decode_attention(query[0, :rows, None], key[:, 0], value[:, 0], reads[:, 0], None,
                                          self.sinks)
         real = filled_slots(held[owners], capacity)
-        bits = piece_bits(self.qsa, indexed[rows:].reshape(pieces, width, *indexed.shape[1:]),
-                          *self._windows_read(store, owned, traced, owners), prompt,
-                          store.entries(INDEX_STARTS, rows=owners), real, self.indexer)
+        blocks, firsts = self._windows_read(store, owned, traced, owners)
+        bits = piece_bits(self.qsa, indexed[rows:].reshape(pieces, width, *indexed.shape[1:]), blocks, firsts,
+                          prompt, store.entries(INDEX_STARTS, rows=owners), real, self.indexer)
         keys, values = store.read_rows(owners)
         prefilled = scaled_dot_product_attention(
             query[0, rows:].reshape(pieces, width, *query.shape[2:]), keys, values, dtype=self.ctx.dtype,
