@@ -9,6 +9,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.generation import INHERENT
@@ -77,8 +78,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     # A grouped call's unrouted rows zeros by its row mask, a value a row (`rows.Scalars`, spread along its
     # row by the launch): its type alone for the route and its program (its program's output's, placed and
     # varying as its sizes are), its value made only where the launch runs.
-    mask = functools.partial(_row_mask, rows=lhs.shape[0])
-    masks = (jax.make_jaxpr(mask)(group_sizes).out_avals[0],) if grouped else ()
+    masks = (_row_mask_type(group_sizes, lhs.shape[0]),) if grouped else ()
     # The fused epilogue's arithmetic as one program of the whole operands, traced on their own abstract
     # values (their placements, the axes a map's body varies them over, their weak types: `forms.typed`, as
     # the algebra binds a region's inputs), so its branches read them as its caller's do; each tile its
@@ -92,7 +92,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
                       frozenset(jnp.dtype(each.dtype) for each in floating), program)
     if select(PULLED, case).kernel != 'pallas':
         return None
-    active = (mask(group_sizes),) if grouped else ()
+    active = (_row_mask(group_sizes, lhs.shape[0]),) if grouped else ()
 
     def launch(*operands):
         return _pulled(*operands, transform=program,
@@ -125,6 +125,14 @@ def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple,
 def _row_mask(group_sizes, rows: int) -> jax.Array:
     """A grouped call's row mask, a value a row: 1 where a row is routed (`routed_rows`), else 0."""
     return routed_rows(group_sizes, rows).astype(jnp.int32)[:, None]
+
+
+def _row_mask_type(group_sizes, rows: int) -> ShapedArray:
+    """`_row_mask`'s type, of its program traced alone (placed and varying as `group_sizes` are), its value
+    made by none."""
+    [typed] = jax.make_jaxpr(functools.partial(_row_mask, rows=rows))(group_sizes).out_avals
+    assert isinstance(typed, ShapedArray), typed
+    return typed
 
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
