@@ -4,6 +4,7 @@ Held to float64 (check 1), not bitwise to XLA: bf16 VJPs keep wider intermediate
 
 import dataclasses
 import functools
+import typing
 
 import jax
 import jax.numpy as jnp
@@ -726,96 +727,74 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
     assert {"stream", "tensor"} <= rows, mapped.params["in_specs"]
 
 
-def test_the_row_kernels_selectors_take_every_split_their_maps_run_on_whole_rows():
-    """Each row kernel's selector takes its kernel wherever its map runs whole rows (`_whole_rows`, rows 822
-    and 17034): the collapsed norm's (`collapsed_rms_kernel`) a split of the streams' features, of the
-    streams or of the tokens on an Explicit mesh, and the features' beside an Auto axis the read's logical
-    axes name; a plain norm's and an injected seam's (`rms_kernel`) a split of the features or the groups,
-    Sinkhorn's (`sinkhorn_kernel`) a matrix's, a memory blend's (`blend_kernel`) its features'. Each had left
-    them to XLA."""
-    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.sharding import RESIDUAL
-
-    def chosen(mesh, select, *operands):
-        found = []
-
-        def selecting(*operands):
-            found.append(select(*operands))
-            return operands[0]
-
-        typed = [jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
-                 for shape, dtype, spec in operands]
-        with jax.sharding.use_abstract_mesh(mesh), generation.assumed("sm90"):
-            jax.eval_shape(selecting, *typed)
-        return found[0]
-
-    def collapsed(streams, pre, scale):
-        return norm_swiglu.collapsed_rms_kernel("auto", streams, pre, scale, jnp.bfloat16,
-                                                fp32_statistics=True, axes=RESIDUAL)
-
-    def injected(x, branch, inject, scale):
-        return norm_swiglu.rms_kernel("auto", x, scale, jnp.bfloat16, fp32_statistics=True, branch=branch,
-                                      inject=inject)
-
-    def plain(x, scale):
-        return norm_swiglu.rms_kernel("auto", x, scale, jnp.bfloat16, fp32_statistics=True)
-
-    bf16, f32, whole = jnp.bfloat16, jnp.float32, PartitionSpec()
-    explicit = AbstractMesh((2,), ("tensor",), axis_types=(AxisType.Explicit,))
-    mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
-    for mesh, spec in ((explicit, PartitionSpec(None, None, None, "tensor")),
-                       (explicit, PartitionSpec(None, None, "tensor", None)),
-                       (explicit, PartitionSpec(None, "tensor", None, None)),
-                       (mixed, PartitionSpec(None, None, None, "tensor"))):
-        assert chosen(mesh, collapsed, ((8, 16, 4, 256), bf16, spec), ((8, 16, 4), f32, whole),
-                      ((256,), f32, whole)) == "pallas", (mesh, spec)
-    tensor = PartitionSpec(None, None, "tensor")
-    assert chosen(explicit, plain, ((8, 16, 256), bf16, tensor), ((256,), f32, whole)) == "pallas"
-    for spec in (PartitionSpec(None, None, None, "tensor"), PartitionSpec(None, None, "tensor", None)):
-        assert chosen(explicit, injected, ((8, 16, 4, 256), bf16, spec), ((8, 16, 256), bf16, whole),
-                      ((8, 16, 4), bf16, whole), ((4, 256), f32, whole)) == "pallas", spec
-    assert chosen(explicit, lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10),
-                  ((8, 16, 4, 4), f32, PartitionSpec(None, None, None, "tensor"))) == "pallas"
-    lanes = ((4, 8, 16, 256), bf16, PartitionSpec(None, None, None, "tensor"))
-    assert chosen(explicit, lambda lanes, mixing, rate, total: norm_swiglu.blend_kernel(
-        "auto", lanes, mixing, rate, total), lanes, ((8, 16, 4, 4), f32, whole), ((8, 16, 4), f32, whole),
-        ((8, 16, 256), bf16, tensor)) == "pallas"
+class _RowCase(typing.NamedTuple):
+    """A row kernel split across two devices (`_row_kernels`): its function, its operands, the dimension of
+    each the mesh splits (None: whole on every device), the "auto" selector's verdict on them as placed (None
+    where a case asks none), and whether its mesh holds an Auto axis beside the Explicit one it splits
+    (`data`, which the read's logical axes name, `RESIDUAL`)."""
+    fn: typing.Callable
+    operands: tuple
+    splits: tuple
+    select: typing.Callable | None = None
+    mixed: bool = False
 
 
 def _row_kernels() -> dict:
     """Each row kernel a mesh may split along the dimensions it holds whole, with operands of 8 tokens of
-    2 x 4 rows and the dimension of each operand the split takes (None: whole on every device): a row's
-    features (a norm's, its seam's and gate's alike, a hyper-connection's injected and collapsed streams'),
-    a matrix's (Sinkhorn's), a memory's features (its lanes' and total's)."""
-    keys = iter(jax.random.split(jax.random.key(17025), 32))
+    2 x 4 rows (`_RowCase`): a row's features (a norm's, its seam's and gate's alike, a hyper-connection's
+    injected and collapsed streams'), a hyper-connection's streams, or its tokens, beside an Auto axis too
+    (the collapsed read's), a matrix's (Sinkhorn's), a memory's features (its lanes' and total's); each
+    selector the eval-shape matrix asked (rows 822, 17034) asked again on the placed operands (row 17176)."""
+    from dew.nn.sharding import RESIDUAL
 
-    def normal(shape, dtype=jnp.bfloat16):
+    keys = iter(jax.random.split(jax.random.key(17025), 32))
+    bf16 = jnp.bfloat16
+
+    def normal(shape, dtype=bf16):
         return jax.random.normal(next(keys), shape).astype(dtype)
 
     def weight(*shape):
         return 1 + 0.1 * normal(shape, jnp.float32)
 
     def norm(x, scale):
-        return norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
+        return norm_swiglu.rms_norm(x, scale, 1e-6, bf16, offset=False, after_cast=False,
                                     portable=plain_portable)
 
+    def collapsed_select(streams, pre, scale):
+        return norm_swiglu.collapsed_rms_kernel("auto", streams, pre, scale, bf16, fp32_statistics=True,
+                                                axes=RESIDUAL)
+
+    def injected_select(x, branch, inject, scale):
+        return norm_swiglu.rms_kernel("auto", x, scale, bf16, fp32_statistics=True, branch=branch,
+                                      inject=inject)
+
     rows, streams = normal((2, 4, 256)), normal((2, 4, 4, 256))
+    injected = (joined(fused_injected(1e-6, bf16)),
+                (streams, normal((2, 4, 256)), normal((2, 4, 4)), weight(4, 256)))
+    collapsed = (streams, jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), weight(256))
+    read = joined(fused_collapsed(1e-6, bf16))
     return {
-        "norm": (norm, (rows, weight(256)), (2, None)),
-        "seam": (joined(fused_seam(1e-6, jnp.bfloat16, offset=False, after_cast=False)),
-                 (rows, normal((2, 4, 256)), weight(256)), (2, 2, None)),
-        "injected": (joined(fused_injected(1e-6, jnp.bfloat16)),
-                     (streams, normal((2, 4, 256)), normal((2, 4, 4)), weight(4, 256)), (3, 2, None, None)),
-        "gated": (fused_gated(1e-6, jnp.bfloat16, "silu"), (rows, normal((2, 4, 256)), weight(256)),
-                  (2, 2, None)),
-        "collapsed": (joined(fused_collapsed(1e-6, jnp.bfloat16)),
-                      (streams, jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), weight(256)),
-                      (3, None, None)),
-        "sinkhorn": (fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,)),
-        "blend": (fused_blend(), (normal((4, 2, 4, 256)), jax.nn.softmax(normal((2, 4, 4, 4), jnp.float32)),
-                                  jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), normal((2, 4, 256))),
-                  (3, None, None, 2)),
+        "norm": _RowCase(norm, (rows, weight(256)), (2, None), lambda x, scale: norm_swiglu.rms_kernel(
+            "auto", x, scale, bf16, fp32_statistics=True)),
+        "seam": _RowCase(joined(fused_seam(1e-6, bf16, offset=False, after_cast=False)),
+                         (rows, normal((2, 4, 256)), weight(256)), (2, 2, None)),
+        "injected": _RowCase(*injected, (3, 2, None, None), injected_select),
+        "injected-streams": _RowCase(*injected, (2, None, None, None), injected_select),
+        "gated": _RowCase(fused_gated(1e-6, bf16, "silu"), (rows, normal((2, 4, 256)), weight(256)),
+                          (2, 2, None)),
+        "collapsed": _RowCase(read, collapsed, (3, None, None), collapsed_select),
+        "collapsed-streams": _RowCase(read, collapsed, (2, None, None), collapsed_select),
+        "collapsed-tokens": _RowCase(read, collapsed, (1, None, None), collapsed_select),
+        "collapsed-mixed": _RowCase(joined(fused_collapsed(1e-6, bf16, axes=RESIDUAL)), collapsed,
+                                    (3, None, None), collapsed_select, mixed=True),
+        "sinkhorn": _RowCase(fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,),
+                             lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10)),
+        "blend": _RowCase(fused_blend(), (normal((4, 2, 4, 256)),
+                                          jax.nn.softmax(normal((2, 4, 4, 4), jnp.float32)),
+                                          jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)),
+                                          normal((2, 4, 256))),
+                          (3, None, None, 2), lambda lanes, mixing, rate, total: norm_swiglu.blend_kernel(
+                              "auto", lanes, mixing, rate, total)),
     }
 
 
@@ -826,17 +805,24 @@ def plain_portable(x, scale):
                           fp32_statistics=True, implementation="xla")
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("kernel", ["norm", "seam", "injected", "gated", "collapsed", "sinkhorn", "blend"])
-def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(kernel):
-    """Each row kernel, its value and every gradient, on two devices whose Explicit mesh splits the dimension
-    it holds whole (a row's features, a matrix's, a memory's; row 822): each shard runs whole rows, the split
-    moved onto the tokens, and every output placed back as given; bitwise what one device computes, but a
-    weight's gradient, whose rows' terms the two devices sum in another order (within the fp32 reduction
-    bound)."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated", "collapsed", "collapsed-streams",
+             "collapsed-tokens", "collapsed-mixed", "sinkhorn", "blend")
 
-    fn, operands, splits = _row_kernels()[kernel]
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("case", ROW_CASES)
+def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(case):
+    """Each row kernel, its value and every gradient, on two devices whose Explicit mesh splits a dimension
+    it holds whole (a row's features, a hyper-connection's streams or tokens, a matrix's, a memory's; rows
+    822, 17034), beside an Auto axis too (the collapsed read's): each shard runs whole rows, the split moved
+    onto the tokens, and every output placed back as given; bitwise what one device computes, but a weight's
+    gradient, whose rows' terms the two devices sum in another order (within the fp32 reduction bound). The
+    "auto" selector takes the kernel on those operands as placed, where the case asks it (`_RowCase.select`,
+    a GPU's: an H100's), each had left them to XLA."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    fn, operands, splits, select, mixed = _row_kernels()[case]
+    kernel = case.partition("-")[0]
     out = jax.eval_shape(fn, *operands)
     seed = jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out)
 
@@ -845,15 +831,29 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
         return value, pull(seed)
 
     alone = jax.jit(step)(*operands)
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,))
+    devices = np.asarray(jax.devices()[:2])
+    mesh, axis = ((Mesh(devices.reshape(1, 2), ("data", "tensor"),
+                        axis_types=(AxisType.Auto, AxisType.Explicit)), "tensor") if mixed
+                  else (Mesh(devices, ("tp",), axis_types=(AxisType.Explicit,)), "tp"))
 
     def spec(operand, split):
         return PartitionSpec() if split is None else PartitionSpec(*(
-            "tp" if dim == split else None for dim in range(operand.ndim)))
+            axis if dim == split else None for dim in range(operand.ndim)))
 
     with jax.set_mesh(mesh):
-        together = jax.jit(step)(*(jax.device_put(operand, NamedSharding(mesh, spec(operand, split)))
-                                   for operand, split in zip(operands, splits, strict=True)))
+        placed = [jax.device_put(operand, NamedSharding(mesh, spec(operand, split)))
+                  for operand, split in zip(operands, splits, strict=True)]
+        if select is not None:
+            chosen = []
+
+            def selecting(*operands):
+                chosen.append(select(*operands))
+                return operands[0]
+
+            with generation.assumed("sm90"):
+                jax.eval_shape(selecting, *placed)
+            assert chosen == ["pallas"], (case, chosen)
+        together = jax.jit(step)(*placed)
     (value, gradients), (value_alone, gradients_alone) = together, alone
     for got, want in zip(jax.tree.leaves(value), jax.tree.leaves(value_alone), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
