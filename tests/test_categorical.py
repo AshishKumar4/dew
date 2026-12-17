@@ -273,3 +273,27 @@ def test_a_softmax_tangents_direction_is_typed_and_placed_as_its_probabilities_v
     for got, want in zip(found, whole, strict=True):
         assert placed is None or got.sharding.is_equivalent_to(placed, 2), got.sharding
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_a_softmaxs_pullback_takes_the_forms_its_primal_ran_under_wherever_it_is_applied():
+    """A softmax's pullback (`categorical.probabilities`' reverse, a router's among them) takes the forms its
+    primal ran under, wherever it is applied: made under the default forms, PyTorch's softmax backward,
+    `p (g - sum p g)`, whose tied class beside a pivot of one rounds `1 - 1.03e-9` to one and takes no share
+    (as PyTorch's does), even applied under the accurate forms; made under the accurate forms, its pivoted
+    form, the tied class's share kept, even applied after them (row 16500: every router's backward took the
+    exact form; its review: the pullback read the forms where it was applied)."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
+    accurate = Numerics(forms="accurate")
+    logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
+    cotangent = jnp.asarray([1.0, 1.0, 0.0], jnp.float32)
+    probability = np.asarray(categorical.probabilities(logits), np.float64)
+    share = np.float32(probability[1] * probability[2] / probability.sum())
+    _, plain = jax.vjp(categorical.probabilities, logits)
+    with run_precision(accurate):
+        _, pivoted = jax.vjp(categorical.probabilities, logits)
+        (plain_pulled,) = plain(cotangent)
+    (pivoted_pulled,) = pivoted(cotangent)
+    assert np.asarray(plain_pulled)[1] == 0 and np.asarray(pivoted_pulled)[1] == share, (plain_pulled,
+                                                                                          pivoted_pulled)
