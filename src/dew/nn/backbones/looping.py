@@ -135,7 +135,7 @@ from .loop_stopping import (
     stopped_on,
     traced_once,
 )
-from .loop_window import counted_branch, cut_window, window_taken
+from .loop_window import counted_branch, counted_passes, cut_window, window_taken
 from .spanned import recomputed_pass
 
 
@@ -996,7 +996,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     if captures_any_method(model):
         raise ValueError("a count of passes given per call switches each pass on it, which returns no "
                          "method's non-array: capture the modules' calls (capture_intermediates=True)")
-    # A cached call carries the publications of the last pass the count reaches (`_Passes.counted_passes`).
+    # A cached call carries the publications of the last pass the count reaches (`counted_passes`).
     if not decode and _coda_reads_block(model):
         raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
                          "publication of its last pass for the layers after the block, which read one")
@@ -1901,7 +1901,7 @@ class _Passes:
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
         when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
         speculative draft's) runs the first passes alone, every other pass's cache as it stands; a traced one
-        each pass it may reach under a switch on it (`counted_passes`)."""
+        each pass it may reach under a switch on it (`loop_window.counted_passes`)."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
@@ -1913,7 +1913,7 @@ class _Passes:
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
         if count is not None and not isinstance(count, int):
-            return self.counted_passes(x, bank, count)
+            return counted_passes(self, x, bank, count)
         loop, last_apart = self.loop, self.last_apart
         total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
@@ -1938,23 +1938,6 @@ class _Passes:
             last = total - 1
             x, bank = self.unrolled(x, bank, last, self.own_view(last),
                                     exit_stop=cut is not None and last <= cut, enter_stop=last == cut)
-        return x, bank
-
-    def counted_passes(self, x, bank, passes):
-        """Every later pass a cached call's traced count (`run_loop`'s `passes`) may reach, each traced alone
-        over its own collections and run where its step is below the count, skipped past it (`sown_switch`):
-        the state, bank and publications of the last pass the count reaches, every entry of a pass it skips
-        as it stands (a shared cache's the last run pass's writes); one program for every count."""
-        def skip(module, carry):
-            return carry
-        carry = (x, bank, self.left)
-        for step in range(1, self.loop.steps):
-            def run(module, carry, step=step):
-                (x, bank), _, left = self.stepped(module, carry[:2], step=step, view=self.own_view(step),
-                                                  exits=False)
-                return x, bank, left
-            carry = sown_switch(counted_branch(step, passes, None), (skip, run), self.model, carry)
-        x, bank, self.left = carry
         return x, bank
 
     def form(self, steps: range) -> Literal["unrolled", "once", "scanned"]:

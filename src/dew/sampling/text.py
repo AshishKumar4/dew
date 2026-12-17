@@ -434,8 +434,8 @@ def adapter_field(adapters: jax.Array | None) -> AdapterField:
 
 def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops: DecodeOps,
                   cache: Variables | None = None, rounding: jax.Array | None = None,
-                  progress: Progress = END, adapters: jax.Array | None = None
-                  ) -> tuple[DecoderState, jax.Array]:
+                  progress: Progress = END, adapters: jax.Array | None = None,
+                  passes: int | jax.Array | None = None) -> tuple[DecoderState, jax.Array]:
     """The state after the prompt, and which rows hold a real token.
 
     A `Selective` decoder skips the prompt-wide head, the largest array a
@@ -447,10 +447,12 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     row's stochastic-rounding key data (`rounding_keys`), which the cache then holds for every later
     call (`dew.nn.kv_cache.with_rounding_keys`); None leaves the cache's. `adapters` is each row's adapter
     of an adapter set's model, held as int32, which every forward of the row names
-    (`DecoderState.adapters`).
+    (`DecoderState.adapters`); `passes` the count of a looped model's passes the prompt and every later call
+    of the row run, one for every row or a row's own (`DecoderState.passes`).
     """
     adapters = None if adapters is None else jnp.asarray(adapters, jnp.int32)
     batch, width = inputs.tokens.shape
+    passes = None if passes is None else jnp.broadcast_to(jnp.asarray(passes, jnp.int32), (batch,))
     held = (offloaded_like(model, empty_cache(model, params, batch, ops.depths, ops.record is not None,
                                               adapters)) if cache is None else cache)
     if rounding is not None:
@@ -471,7 +473,7 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
         capture_intermediates=False,
         **inputs.kwargs(),
         **progressed(model, progress),
-        **counted(ops.loop_passes),
+        **counted(passes),
         **adapter_field(adapters),
     )
     states, logits = answer if exposed or selective else (None, answer)
@@ -484,7 +486,8 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     # every block's carry holds one structure.
     pending = jnp.full((batch,), -1, jnp.int32) if ops.depths or ops.record is not None else None
     state = DecoderState(updated["cache"], drawn, next_position(inputs.token_fields, real),
-                         None if states is None else states[rows, slot], adapters=adapters, pending=pending)
+                         None if states is None else states[rows, slot], adapters=adapters, passes=passes,
+                         pending=pending)
     if rebuild_position(model) is not None:
         # A rebuild replays a row's ids alone (`_rebuilt`), so a prompt's blocks would not reach it.
         if (cache is not None or logical is not None or inputs.conditioning
@@ -646,8 +649,9 @@ def _step_layout(state: DecoderState, width: int,
 
 
 def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | None,
-               progress: Progress = END, loop_passes: jax.Array | None = None) -> DecodeOps:
-    """The model operations a strategy may run, bound to these weights, a looped model's `loop_passes` each.
+               progress: Progress = END) -> DecodeOps:
+    """The model operations a strategy may run, bound to these weights, a looped model's each at its rows'
+    counts of its passes (`DecoderState.passes`).
 
     `depths` is the prediction depths a drafting strategy runs, beside the
     model's block drafter where it has one; None, for a strategy that does
@@ -684,8 +688,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
             ) -> tuple[DecoderState, jax.Array, jax.Array | None]:
         width = tokens.shape[1]
         layout = _step_layout(state, width, tree)
-        # `DecodeOps.shallow`'s first passes, else the decode's own count.
-        count = counted(loop_passes if passes is None else passes)
+        # `DecodeOps.shallow`'s first passes, else each row's own count.
+        count = counted(state.passes if passes is None else passes)
 
         def append(valid):
             # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).
@@ -753,7 +757,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
     ops = functools.partial(DecodeOps, advance, _reindexed, run, crosses=crossed, capacity=capacity,
-                            regrouped=regrouped, commit=_commit, loop_passes=loop_passes,
+                            regrouped=regrouped, commit=_commit,
                             shallow=None if loop is None else functools.partial(_shallow, run, loop.steps))
     if blocks is not None:
         made = ops(record=blocks[0], draft=blocks[1])
@@ -854,7 +858,7 @@ def _rebuilt(model: nn.Module, params: Variables, ops: DecodeOps, state: Decoder
         mutable=['cache', *(['embeddings'] if ops.depths else []),
                  *(['prediction_inputs'] if drafter else [])],
         method='states_and_logits' if exposed else None, **progressed(model, progress),
-        **adapter_field(state.adapters))
+        **counted(state.passes), **adapter_field(state.adapters))
     states = answer[0] if exposed else None
     reseeded = dataclasses.replace(state, cache=updated['cache'])
     context = None
@@ -946,8 +950,9 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
         empty = jnp.zeros((batch * n, 0), jnp.float32)
         return Generation(prompt, jnp.zeros(batch * n, jnp.int32),
                           jnp.zeros(batch * n, bool), empty, empty)
-    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress, loop_passes)
-    state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress)
+    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress)
+    state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress,
+                                passes=loop_passes)
     start = StepState(
         tokens=jnp.concatenate([inputs.tokens, jnp.zeros((batch, trips), jnp.int32)], axis=1),
         valid=jnp.concatenate([real_slots(inputs.token_fields, (batch, width)),
@@ -1197,9 +1202,10 @@ def generate(model: nn.Module, params: Variables,
     from its policy at the updates it committed; ``END``, a finished run's.
 
     ``loop_passes`` is the count of a looped model's passes its prefill and
-    every step run (a run's sampled count, a server's depth), an input of the
-    compiled loop like the progress, so every count shares one program; a
-    pass past it leaves its cache as it stands. None runs every pass.
+    every step run, one for every prompt or a prompt's own (a run's sampled
+    count, a request's depth), an input of the compiled loop like the
+    progress, so every count shares one program; a pass past a row's count
+    leaves its cache as it stands. None runs every pass.
 
     ``prefix`` serves a prefix run (``LMObjective``'s): each prompt that
     carries no blocks of its own reads its first ``prefix`` real tokens, or
@@ -1239,8 +1245,9 @@ def generate(model: nn.Module, params: Variables,
     storage, packing = decoding_storage(model, params), pending(model, params)
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
-        # A count of a looped model's passes a traced scalar, one program for every count.
-        passes = None if loop_passes is None else jnp.asarray(loop_passes, jnp.int32)
+        # A count of a looped model's passes a row's own, traced: one program for every count.
+        passes = (None if loop_passes is None
+                  else jnp.broadcast_to(jnp.asarray(loop_passes, jnp.int32), rows.tokens.shape[:1]))
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
                                    progress, passes, packing)
     # The error's flags are the one read a request waits on.

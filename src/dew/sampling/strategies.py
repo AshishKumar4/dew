@@ -67,6 +67,10 @@ class DecoderState:
     """Each row's adapter of an adapter set's model (`dew.lora.AdapterSet`), its place in the set's names,
     -1 for the base model alone, which every forward of the row names as its call's `adapters` field
     (`text.prefill_state`); None for a model of no set."""
+    passes: jax.Array | None = None
+    """Each row's count of a looped model's passes every call of it runs (`text.prefill_state`'s, a request's
+    or a server's at the row's admission), each pass past it leaving the row's cache as it stands; None runs
+    every pass."""
     pending: jax.Array | None = None
     """Each row's token a speculative block emitted last and has not fed, -1 for none: the next block feeds
     it first, beside its candidates, in its one verify (`block_step`), and `logits` and `hidden` are the
@@ -160,8 +164,7 @@ class DecodeOps:
     `shallow(state, token, active, passes)` is `advance` through a looped model's first `passes` passes
     of its loop, then the layers after it, and its logits `[rows, V]`: a speculative draft of the loop's
     own (`Speculative.draft_passes`), which reads and writes the caches of those passes and the layers
-    outside the loop alone; None where the model loops none of its layers. `loop_passes` is the count of
-    a looped model's passes every other call runs (`generate`'s), None every pass.
+    outside the loop alone; None where the model loops none of its layers.
     """
 
     advance: Advance
@@ -178,7 +181,6 @@ class DecodeOps:
     regrouped: Regrouped | None = None
     commit: Commit | None = None
     shallow: Shallow | None = None
-    loop_passes: jax.Array | None = None
 
 
 def regrouped_advance(ops: DecodeOps, state: DecoderState, rows: jax.Array, token: jax.Array,

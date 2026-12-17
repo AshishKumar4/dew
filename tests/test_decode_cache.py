@@ -122,9 +122,10 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(l
     """A looped decoder generating at a count of its loop's passes given per call (`generate`'s
     `loop_passes`, a traced count its prefill and every step run, each later pass switched on it and one
     past it leaving its cache as it stands, `looping._Passes.counted_passes`) draws at each count the
-    greedy walk of its uncached forward at that count, every count on the one compiled program: a block of
-    two layers before a coda, the coda reading the state of the last pass the count reaches, and a block
-    whose passes share one cache, its entries those the last pass the count reaches wrote (row 17291)."""
+    greedy walk of its uncached forward at that count, every count on the one compiled program, a count a
+    prompt's own among them: a block of two layers before a coda, the coda reading the state of the last
+    pass the count reaches, and a block whose passes share one cache, its entries those the last pass the
+    count reaches wrote (row 17291)."""
     from steady_state import steady_state
 
     from dew.nn.backbones.decoder_stack import Loop
@@ -145,12 +146,13 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(l
             tokens = jnp.concatenate([tokens, jnp.argmax(logits[:, -1], axis=-1)[:, None]], axis=1)
         return np.asarray(tokens)
 
-    def drawn(count: int) -> np.ndarray:
+    def drawn(count) -> np.ndarray:
         return np.asarray(generate(model, params, prompts, 4, key=jax.random.key(0),
                                    sampling=Sampling(temperature=0), loop_passes=count).tokens)
 
     np.testing.assert_array_equal(drawn(3), walk(3))
     with steady_state(allow=("host_to_device",)):
-        later = [drawn(count) for count in (1, 2)]
+        later = [drawn(count) for count in (1, 2, [1, 3])]
     for count, tokens in zip((1, 2), later, strict=True):
         np.testing.assert_array_equal(tokens, walk(count))
+    np.testing.assert_array_equal(later[-1], np.stack([walk(1)[0], walk(3)[1]]))

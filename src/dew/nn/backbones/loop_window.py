@@ -11,10 +11,14 @@ loss differentiates through the window's passes alone. Its exit, read from its s
 the coda, the norm and the gate: the held passes' entering states are kept, and their exits run after the
 held scan under one scan of their own, outside it. Each scan's sows are stitched into one row a later pass,
 in pass order, as one scan of every pass sows them (`_published`).
+
+A cached call's traced count runs each later pass it may reach under a switch on it (`counted_passes`), a
+row's own count holding its token out of the passes past it.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 
 import jax
@@ -23,8 +27,10 @@ from flax import linen as nn
 
 from dew import _cache
 from dew.batch import sows_appended
+from dew.layout import coordinates as build_coordinates
 
 from ..dropout import adapter_dropout
+from ..inputs import AttentionMetadata
 from ..pass_rules import exit_buffers, exits_filled, gradient_taps, taps_read, taps_relayed, taps_stopped
 from ..protocols import fixed_remat
 from ..sharding import explicit_placement
@@ -40,6 +46,54 @@ def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
     if backprop_steps is None:
         return (step < passes).astype(jnp.int32)
     return jnp.where(step >= passes, 0, jnp.where(step < passes - backprop_steps, 1, 2)).astype(jnp.int32)
+
+
+def counted_passes(looped, x, bank, passes):
+    """Every later pass of `looped` (`looping._Passes`) a cached call's traced count `passes` may reach, one
+    for every row or a row's own `[B]` (`DecoderState.passes`), each traced alone over its own collections
+    and run where a row's count reaches it, skipped past every row's (`sown_switch`): the state, bank and
+    publications of the last pass each row's count reaches, every entry of a pass it does not as it stands,
+    a row past its own count taking no token of the pass (a shared cache's entries the last run pass's
+    writes); one program for every count."""
+    rows = jnp.ndim(passes) == 1
+
+    def skip(module, carry):
+        return carry
+    carry = (x, bank, looped.left)
+    for step in range(1, looped.loop.steps):
+        def run(module, carry, step=step):
+            reached = step < passes if rows else None
+            given = None if reached is None else (_tokens_held(looped.inputs, reached, carry[0].shape[:2]),
+                                                  looped.prelude, looped.injected)
+            (x, bank), _, left = looped.stepped(module, carry[:2], step=step, view=looped.own_view(step),
+                                                operands=given, exits=False)
+            return (x, bank, left) if reached is None else _rows_kept(reached, (x, bank, left), carry)
+        carry = sown_switch(counted_branch(step, jnp.max(passes), None), (skip, run), looped.model, carry)
+    x, bank, looped.left = carry
+    return x, bank
+
+
+def _tokens_held(inputs: Mapping, reached: jax.Array, tokens: tuple[int, int]) -> dict:
+    """A pass's call's `inputs` with each row whose count does not reach the pass (`reached` `[B]`) holding
+    no token of it, its `tokens` `[B, S]` invalid in the attention's metadata: the pass writes none of the
+    row's cache entries."""
+    metadata = inputs.get("attention_metadata") or AttentionMetadata()
+    held = metadata.coordinates
+    valid = jnp.ones(tokens, bool) if held is None or held.valid is None else held.valid
+    valid = valid & reached[:, None]
+    coordinates = (build_coordinates(tokens, valid=valid) if held is None
+                   else dataclasses.replace(held, valid=valid))
+    return {**inputs, "attention_metadata": dataclasses.replace(metadata, coordinates=coordinates)}
+
+
+def _rows_kept(reached: jax.Array, ran, before):
+    """`ran` where a row's count reaches the pass (`reached` `[B]`), `before` elsewhere, each leaf over its
+    rows (its first axis); a leaf of no rows `ran`."""
+    def kept(new, old):
+        if jnp.ndim(new) == 0 or new.shape[0] != reached.shape[0]:
+            return new
+        return jnp.where(reached.reshape(-1, *(1,) * (new.ndim - 1)), new, old)
+    return jax.tree.map(kept, ran, before)
 
 
 def window_taken(looped, runs: list[tuple[range, bool]]) -> bool:
