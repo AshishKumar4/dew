@@ -381,9 +381,9 @@ def _dense_terms(model, params, batch, temperature: float):
     return logits, mask, targets, ascent
 
 
-CENTERED_SEEDS = 16
+CENTERED_SEEDS = 64
 """Check 1's declared seeds for a GRPO step centering its scores against its policy term plus the correction's
-dense formula."""
+dense formula: its loss a scalar a draw, one error each, which sixteen left inconclusive."""
 
 
 def _centered_dense(logits, heads, sampler, targets, ascent):

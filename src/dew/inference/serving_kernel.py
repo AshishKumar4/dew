@@ -992,11 +992,12 @@ def dispatched(program: OuterProgram) -> Step:
     executables: dict[Hashable, jax.stages.Compiled] = {}
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress):
+             grammar, progress, head=0):
         size = None if admission is None else tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(admission))
-        key = (size, jax_config.trace_context())
+        # A server's head (`Sampling.head`) is one for its life, and static: a program a head.
+        key = (size, jax_config.trace_context(), head)
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress)
+                     stopping, grammar, progress, head)
         executable = executables.get(key)
         if executable is None:
             executable = executables[key] = program.executable(*arguments)
