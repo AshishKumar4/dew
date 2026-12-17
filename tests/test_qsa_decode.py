@@ -1,16 +1,21 @@
 """A QSA layer's decode over the windows its cache keeps (`dew.nn.qsa.cached_windows`, row 17287): each step
 keeps the keys a selection over its whole cache keeps, and a decoder and a server draw through it on par with
 their full forwards."""
+import contextlib
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from serving_support import Served, assert_served_as_exact
 from test_causal_transformer import decoded_against_full, tiny as decoder
 
+from dew.batch import Forks, coordinates
 from dew.inference import TextGeneration
 from dew.nn import programs
 from dew.nn.qsa import QSA, QSAIndexer, cached_windows, call_starts, decode_slots, qsa_selection
@@ -60,14 +65,14 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
         at = call_starts(documents, slots, starts)
         starts = starts.at[jnp.arange(rows)[:, None], jnp.where(slots >= 0, slots, capacity)].set(
             at, mode='drop')
-        return *cached_windows(spec, blocks, firsts, keys, slots, at, turn, module), starts, at
+        return *cached_windows(spec, blocks, firsts, keys, slots, at), starts, at
 
     def stepped(module, blocks, firsts, keys, documents, place, start, query):
         start = jnp.where(place >= 0, start, 0)
-        kept, count = decode_slots(spec, query, blocks, firsts, start, place, module)
+        kept, count = decode_slots(spec, query, blocks, firsts, start, place, turn, module)
         own = jnp.take_along_axis(documents, jnp.maximum(place, 0)[:, None], axis=1)
         visible = (jnp.arange(capacity)[None] <= place[:, None]) & (documents == own)
-        return kept, count, qsa_selection(spec, query, keys, visible[:, None], turn, module)[0][:, 0]
+        return kept, count, qsa_selection(spec, query, keys, visible[:, None], turn, module)[:, 0]
 
     variables = indexer.init(jax.random.key(0), jnp.zeros((rows, 1, 8), jnp.float32),
                              method=lambda module, x: module.pooled(module(x)[1]))
@@ -133,9 +138,9 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     """A QSA decoder's cached step over 96 slots (48 windows, of which a query keeps two and its prefix), the
     work its outputs read (dead code dropped): its indexer scores the cache's windows and its attention the
     five keys it keeps, so no product reads the cache's 96 keys (where its selection scored every slot and
-    its attention read them all), and its documents' first slots are carried by the slots it writes, so no
-    running scan, sort, top-k or arg-reduction reads them (where each step ran a running maximum over the
-    cache's documents)."""
+    its attention read them all), and its documents' first slots are carried by the slots it writes and
+    its document continues the slot's before it, so no running scan, sort, top-k or reduction reads them
+    (where each step ran a running maximum over the cache's documents, and a maximum over its row's)."""
     from jax._src.interpreters import partial_eval
 
     capacity = 96
@@ -159,42 +164,93 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     assert not scans, scans
 
 
-SCANS = {"cumsum", "cummax", "cummin", "cumprod", "cumlogsumexp", "sort", "top_k", "argmax", "argmin"}
+SCANS = {"cumsum", "cummax", "cummin", "cumprod", "cumlogsumexp", "sort", "top_k", "argmax", "argmin",
+         "reduce_max", "reduce_min", "reduce_sum", "reduce_or", "reduce_and"}
 """The passes a selection over a cache's capacity ran beside its products: running scans, sorts, top-k and
-arg-reductions."""
+reductions."""
 
 
-def test_an_observed_qsa_decode_step_normalizes_its_windows_once_and_keeps_them():
-    """A QSA decoder's cached steps whose caller captures its indexer's norm (`capture_intermediates`): each
-    call normalizes the windows of the selection over the whole cache (`[2, 32, 16]`, its observer's call as
-    before the cache kept windows) and no window its key closes (`[2, 1, 16]`), and the cache it leaves
-    holds the selection's windows, so a step after it, no longer observed, computes what a step of a run
-    never observed does, bit for bit."""
+def _tripled(next_fun, args, kwargs, context):
+    """An interceptor (`nn.intercept_methods`) tripling what the indexer's key norm returns."""
+    out = next_fun(*args, **kwargs)
+    return out * 3 if context.module.name == "k_layernorm" and context.method_name == "__call__" else out
+
+
+@pytest.mark.parametrize("caller", ["observed", "intercepted"])
+def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_cache_as_a_plain_step(caller):
+    """A QSA decoder's cached steps whose caller captures its indexer's norm (`capture_intermediates`) or
+    replaces what it returns (`nn.intercept_methods`, tripled): an observed step normalizes the cache's
+    windows once, their means as the cache keeps them (`[2, 16, 16]`), and no window its key closes
+    (`[2, 1, 16]`); a replaced one ranks them by the replaced norm alone. Either way the cache keeps the
+    windows' means, which no norm reads, so a step after them, no longer observed or replaced, computes what
+    a step of a run never observed or replaced does, bit for bit."""
     capacity = 32
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32")
     tokens = jnp.asarray(np.random.default_rng(17287).integers(0, 37, (2, 14)), jnp.int32)
     params = model.init(jax.random.key(0), tokens[:, :8])
 
-    def run(observed: bool):
+    def run(watched: bool):
         cache = allocated_cache(model, params, 2)
-        captured = []
+        captured, outputs = [], []
         for begin, end in ((0, 9), (9, 10), (10, 11), (11, 12)):
-            watched = observed and begin > 0
-            _, held = model.apply({**params, "cache": cache}, tokens[:, begin:end], decode=True,
-                                  mutable=["cache", "intermediates"] if watched else ["cache"],
-                                  capture_intermediates=watched and (
-                                      lambda module, _: module.name == "k_layernorm"))
+            observed = watched and begin > 0 and caller == "observed"
+            replaced = watched and begin > 0 and caller == "intercepted"
+            with nn.intercept_methods(_tripled) if replaced else contextlib.nullcontext():
+                out, held = model.apply({**params, "cache": cache}, tokens[:, begin:end], decode=True,
+                                        mutable=["cache", "intermediates"] if observed else ["cache"],
+                                        capture_intermediates=observed and (
+                                            lambda module, _: module.name == "k_layernorm"))
             cache = held["cache"]
             captured.append(jax.tree.leaves(held.get("intermediates", {})))
+            outputs.append(out)
         last, _ = model.apply({**params, "cache": cache}, tokens[:, 12:13], decode=True, mutable=["cache"])
-        return captured, last
+        return captured, outputs, last
 
-    captured, last = run(observed=True)
-    plain = run(observed=False)[1]
-    # Each observed step's normed windows the whole cache's, none of a window its key closes.
-    windows = [{leaf.shape for leaf in leaves if leaf.ndim == 3} for leaves in captured[1:]]
-    assert windows == [{(2, capacity, 16)}] * 3, windows
+    captured, outputs, last = run(watched=True)
+    _, plain_outputs, plain = run(watched=False)
+    if caller == "observed":
+        # Each observed step's normed windows the cache's, none of a window its key closes.
+        windows = [{leaf.shape for leaf in leaves if leaf.ndim == 3} for leaves in captured[1:]]
+        assert windows == [{(2, capacity // QSA_FIELDS["indexer_compress_ratio"], 16)}] * 3, windows
+    else:
+        # The replaced norm ranks a replaced step's windows: some step reads other keys than a plain one.
+        assert any(np.any(np.asarray(ours) != np.asarray(theirs))
+                   for ours, theirs in zip(outputs[1:], plain_outputs[1:], strict=True))
     np.testing.assert_array_equal(last, plain)
+
+
+def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close():
+    """A QSA decoder keeping one window of four, prefilled with two tokens, then a cached call over forks
+    (`dew.batch.Forks`): a root token at slot 2 continuing the row's document and a child of four tokens over
+    it at slots 3 to 6, whose queries see the prefix and the root; its caller capturing the indexer's norm
+    or not. The cache keeps the window the child's keys close (slots 3 to 6, its own document's), whatever
+    the call's selection pooled over what its queries see, so the plain step at slot 7 after it computes the
+    same bits either way."""
+    capacity = 32
+    fields = {**QSA_FIELDS, "indexer_compress_ratio": 4}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=capacity, dtype="float32")
+    tokens = jnp.asarray(np.random.default_rng(17287).integers(0, 37, (1, 8)), jnp.int32)
+    params = model.init(jax.random.key(0), tokens)
+    segments = jnp.asarray([[1, 2, 2, 2, 2]], jnp.int32)
+    parents = np.asarray([[0, 1]], np.int32)
+    forks = Forks(jnp.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    valid = segments > 0
+    laid = dataclasses.replace(coordinates(
+        segments=segments, valid=valid, max_segments=2,
+        positions=forks.positions(segments, jnp.asarray([2], jnp.int32), valid)), forks=forks)
+
+    def run(observed: bool):
+        cache = allocated_cache(model, params, 1)
+        _, held = model.apply({**params, "cache": cache}, tokens[:, :2], decode=True, mutable=["cache"])
+        _, held = model.apply({**params, "cache": held["cache"]}, tokens[:, 2:7], decode=True, coordinates=laid,
+                              mutable=["cache", "intermediates"] if observed else ["cache"],
+                              capture_intermediates=observed and (
+                                  lambda module, _: module.name == "k_layernorm"))
+        step, _ = model.apply({**params, "cache": held["cache"]}, tokens[:, 7:8], decode=True,
+                              mutable=["cache"])
+        return step
+
+    np.testing.assert_array_equal(run(observed=True), run(observed=False))
 
 
 @COMPILES_ON_CPU
@@ -235,7 +291,6 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
     Explicit fsdp axis splits beside two Auto data replicas, lowered for B300s: each of their maps over rows
     (`rows_mapped`, the top-k mask's own) places its rows on both axes, each device's one row its own, so
     no device computes a row its data replica holds as well."""
-    from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -251,8 +306,8 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
 
     def step(module, blocks, firsts, starts, keys, documents, slots, query):
         at = call_starts(documents, slots, starts)
-        blocks, firsts = cached_windows(spec, blocks, firsts, keys, slots, at, turn, module)
-        return decode_slots(spec, query, blocks, firsts, at[:, 0], slots[:, 0], module)
+        blocks, firsts = cached_windows(spec, blocks, firsts, keys, slots, at)
+        return decode_slots(spec, query, blocks, firsts, at[:, 0], slots[:, 0], turn, module)
 
     variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
                                                     method=lambda module, x: module.pooled(module(x)[1])))

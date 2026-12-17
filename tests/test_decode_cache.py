@@ -52,6 +52,29 @@ def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
         assert ours.tobytes() == theirs.tobytes()
 
 
+def test_an_unnamed_cached_continuation_takes_a_named_flash_route_on_a_hopper():
+    """A bf16 decoder's two-token cached call naming no documents (a prompt's continuation, a speculative
+    replay's), FlashAttention named (`generation.chosen`) on a Hopper: the call's row holds its one document
+    and its earlier ones as one more (`cached_documents`, `cached_segments`), a bound Flash's packed
+    sequences read, so its attention is Flash's launch, where a row's documents left unbounded refused it
+    (`document_bound`)."""
+    from dew.nn.kernels import generation
+
+    decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **TINY_DECODER, num_kv_heads=2, dtype="bfloat16")
+    params = jax.eval_shape(decoder.init, jax.random.key(0), jnp.zeros((1, 7), jnp.int32))
+    cache = jax.eval_shape(lambda params: decoder.apply(params, 1, method=CausalTransformer.init_cache,
+                                                        mutable=["cache"])[1]["cache"], params)
+
+    def continued(params, cache, ids):
+        return decoder.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    with generation.assumed("sm90"), generation.chosen(attention="flash"):
+        traced = jax.make_jaxpr(continued)(params, cache, jnp.zeros((1, 2), jnp.int32))
+    launches = [eq for eq in programs.equations(traced.jaxpr)
+                if eq.primitive.name == "ffi_call" and "flash" in str(eq.params.get("target_name"))]
+    assert len(launches) == TINY_DECODER["num_layers"], launches
+
+
 def _kernels_branched(jaxpr) -> tuple[int, int]:
     """How many native Pallas kernels (`programs.NATIVE_KERNELS`) `jaxpr` stages, at any depth outside the
     kernels' own bodies (`programs.bodies`), and how many of those sit in the branches of a `cond` the
