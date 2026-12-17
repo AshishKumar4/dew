@@ -2275,8 +2275,9 @@ class StepPhases(Forwarding):
     def set_state(self, state: bytes) -> None:
         from dew.data.plan import saved_identity, saved_version
 
-        place = _position.phased(record(record(json.loads(state), "saved phases' position").get(
-            _position.STEP_PHASES), "saved phases' position"))
+        saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
+                       "saved phases' position")
+        place = _position.phased(saved)
         phase, ends, steps, tokens = place.phase, list(place.ends), place.steps, list(place.tokens)
         own = place.position
         identities = [saved_identity(held) for held in place.identities]
