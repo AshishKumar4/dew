@@ -3,6 +3,9 @@
 import dataclasses
 import functools
 import math
+import re
+import zlib
+from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +23,7 @@ from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
+from dew.nn.cross_pass import CrossPass
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
     MemoryBank,
@@ -181,22 +185,24 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
 
     with jax.enable_x64(new_val=True):
         initial, middle, four, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 4, 5))
-    np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
+    jax.tree.map(np.testing.assert_array_equal, initial["first"][0], initial["last"][0])
     # The midpoint's time is where the walk stands with it (row 16703): of a spread walk's times 0, 1/3, 2/3
     # and 1, at four passes the time the pass after it reads it at, never the first's 0; and a three-pass
     # Heun walk's midpoint, after its first stage, which moves no state, the state's own 0, never the 1
     # its trial point is read at.
     assert (four["mid_time"][0], end["mid_time"][0]) == (np.float32(1 / 3), np.float32(2 / 3))
-    assert not {"estimates", "lanes_history"} & end.keys()
+    assert "estimates" not in end
     three = looped.with_passes(3)
     heun = three.clone(loop=dataclasses.replace(three.loop, sampler="heun", horizon=None))
     stepped = heun.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
     assert (stepped["mid_step"][0], stepped["mid_time"][0]) == (1, np.float32(0))
     fixed = many.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
-    np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
-    np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
-    np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
-    start = MemoryBank(end["mid"][0], end["lanes_mid"][0], end["pending_mid"][0])
+    # Each point whole: its offsets, its memory's lanes and the total they move toward.
+    jax.tree.map(lambda mid, history: np.testing.assert_array_equal(mid, history[1]), fixed["mid"][0],
+                 fixed["estimates"][0])
+    jax.tree.map(np.testing.assert_array_equal, end["mid"][0], middle["last"][0])
+    start = end["mid"][0]
+    assert isinstance(start, MemoryBank)
 
     def query(step):
         updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
@@ -234,7 +240,8 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     anchor = jnp.asarray(walk["anchor"][0])
     assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
     assert jnp.shape(logits) == (*tokens.shape, VOCAB) and np.isfinite(np.asarray(logits)).all()
-    start = MemoryBank(walk["last"][0], walk["lanes_last"][0], walk["pending_last"][0])
+    start = walk["last"][0]
+    assert isinstance(start, MemoryBank)
 
     def query(tau) -> MemoryBank:
         updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
@@ -394,24 +401,168 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     assert not wide, wide
 
 
-@pytest.mark.parametrize("steps", [2, 3], ids=["one later pass alone", "later passes one scan"])
-def test_a_watched_read_site_reports_its_read(steps):
+WATCHED_READS = {"one later pass alone": (2, False, None), "later passes one scan": (3, False, None),
+                 "a feed-forward's read, one later pass": (2, True, None),
+                 "a feed-forward's read under its layers' checkpoint": (3, True, "full")}
+
+
+@pytest.mark.parametrize("case", list(WATCHED_READS))
+def test_a_watched_read_site_reports_its_read(case):
     """A residual-read loop's read sites watched by name (`inspection.watching`, a trainer's
     `Inspection(modules=("loop_read_*",))`): its later passes, traced alone (`_Passes.form`'s `unrolled`,
     as a loop's one later pass is) or under one scan of them, which carries the watch's reports as it
     carries captured intermediates (`_Passes.pass_stack`; row 17096: Flax refused a sow into the collection
     it broadcast), report each read through the site's own call, which a watch intercepts, though its shift
-    is otherwise one launch with the read (`DepthAttention.shifted`)."""
+    is otherwise one launch with the read (`DepthAttention.shifted`); and where its sublayers read apart
+    (`ResidualReads.sublayers`), each feed-forward's read too, which its layer takes past its mixer
+    (`PassRead.departure`), under its layers' checkpoint (`RematPolicy`) or not (row 17114)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.inspection import INSPECTED, watching
 
-    looped = decoder(Loop(steps, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    steps, sublayers, rung = WATCHED_READS[case]
+    rule = ResidualReads(1, TimeReads(3), sublayers=sublayers)
+    looped = decoder(Loop(steps, step_norm=False, rule=rule))
+    looped = looped if rung is None else looped.clone(remat=REMAT_POLICIES[rung])
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
     with watching(("loop_read_*",)):
         _, sown = looped.apply(variables, tokens, mutable=[INSPECTED])
     watched = jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED))
     reported = [jax.tree_util.keystr(path) for path, _ in watched]
-    assert any("loop_read_0" in path for path in reported), reported
+    sites = ("loop_read_0", "loop_read_mlp_0") if sublayers else ("loop_read_0",)
+    assert all(any(f"'{site}'" in path for path in reported) for site in sites), reported
+
+
+@pytest.mark.parametrize("window", [None, 2], ids=["every pass one scan", "a training window"])
+def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
+    """A residual-read loop of four passes run at a count of two given per call (a batch's `LOOP_PASSES`),
+    its read sites watched (`inspection.watching`): its later passes one scan, or its training window's
+    (`Loop.backprop_steps`), each pass past the count skipped, sowing zeros. A site reports the last pass
+    that ran, which the skipped passes' zeros, appended after it, stood in for (row 17129)."""
+    from dew.nn.inspection import INSPECTED, watching
+
+    looped = decoder(Loop(4, step_norm=False, backprop_steps=window, rule=ResidualReads(1, TimeReads(3))))
+    tokens = ids()
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 3)
+
+    @jax.jit
+    def reported(variables, count):
+        return looped.apply(variables, tokens, train=window is not None, loop_passes=count,
+                            mutable=[INSPECTED])[1][INSPECTED]
+
+    with watching(("loop_read_*",)):
+        sown = reported(variables, jnp.int32(2))
+    maxima = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(sown)
+              if all(name in jax.tree_util.keystr(path) for name in ("'loop_read_0'", "'abs_max'"))]
+    assert maxima and all(float(leaf) > 0 for leaf in maxima), maxima
+
+
+MEMORIES = {"pass reads": lambda: Loop(3, step_norm=False,
+                                       rule=ResidualReads(1, PassReads(3), memory_lanes=2)),
+            "messages, two later passes": lambda: Loop(3, step_norm=False,
+                                                       messages=CrossPass(block_size=1, memory_lanes=2)),
+            "messages at a clock": lambda: Loop(4, step_norm=False, messages=CrossPass(
+                block_size=1, memory_lanes=2, read_at=TimeReads(3)))}
+"""Loops a memory updates lanes the first pass leaves at zero in, by pass reads or passing messages."""
+
+
+@pytest.mark.parametrize("case", list(MEMORIES))
+def test_a_loop_memorys_every_table_trains(case):
+    """A loop memory (`pass_rules.CrossPassMemory`) of residual reads by pass or of passed messages, plain or
+    at a clock of knots: its first later pass's update moves the lanes the first pass leaves at zero, whose
+    mixing moves nothing, so the memory holds no mixing row no later update of a loop of any count reads, and
+    in a loop whose later passes reach every row it holds, every table takes a gradient (row 17116, a
+    messaged loop's among them)."""
+    looped = decoder(MEMORIES[case]())
+    tokens = ids()
+    variables = looped.init(jax.random.key(0), tokens)
+    # Every loop-owned table drawn away from its start, a message merge's zero up projection among them, which
+    # holds a messaged memory apart from the loss at initialization.
+    def drawn(path, leaf):
+        where = jax.tree_util.keystr(path)
+        if not any(name in where for name in ("loop_", "cross_pass_")):
+            return leaf
+        return 0.5 * jax.random.normal(jax.random.key(zlib.crc32(where.encode())), leaf.shape, leaf.dtype)
+
+    variables = {**variables, "params": jax.tree_util.tree_map_with_path(drawn, variables["params"])}
+
+    def loss(params):
+        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
+
+    grads = jax.grad(loss)(variables["params"])["loop_memory"]
+    still = [jax.tree_util.keystr(path) for path, leaf in jax.tree_util.tree_leaves_with_path(grads)
+             if not np.any(np.asarray(leaf))]
+    assert not still, still
+
+
+@pytest.mark.parametrize("held", ["a mapping", "a train state"])
+@pytest.mark.parametrize("written", ["as a run writes it", "before the rename"])
+def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written, held):
+    """A loop memory's tables (`pass_rules.CrossPassMemory`) and an optimizer's moments of them, saved as a
+    run writes them (`update_rate_<k>`, `update_mix_<k>_<lane>`) or as a Dew wrote them while the update took
+    the writing pass's row (`beta_bias_<row>`, `mix_bias_<row>_<lane>`: a shortcut's knot `k` at its iterative
+    row `2k`, its jump row beside it), restore through the run's template, each table and each moment of it
+    the one the checkpoint holds for its knot (row 17119: a resume refused the earlier layout's tables, which
+    the template no longer named). A train state's average of them too, which a save writes as byte planes of
+    its difference from the weights, read and decoded under the names the step holds them by."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.state import TrainState
+
+    rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
+    looped = decoder(Loop(3, step_norm=False, rule=rule))
+    # Unboxed, as a run's state holds its weights (their axes recorded apart).
+    params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
+    optimizer = optax.adam(1e-3)
+    grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
+    _, moments = optimizer.update(grads, optimizer.init(params), params)
+    state = {"params": params, "opt_state": moments}
+    if held == "a train state":
+        zero = jnp.zeros((), jnp.int32)
+        average = {"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)}
+        # At the step it is saved as.
+        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero,
+                           variables={"params": params}, opt_state=moments, ema=average,
+                           key=jax.random.key(0), scale=None, window_size=jnp.ones((), jnp.int32))
+
+    def earlier(node):
+        # As the earlier Dew named the tables: a knot's at its iterative row, its jump row beside it.
+        if isinstance(node, Mapping):
+            held = {}
+            for key, value in node.items():
+                found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
+                if found is None:
+                    held[key] = earlier(value)
+                    continue
+                kind, row, lane = found.groups()
+                name = "beta_bias" if kind == "rate" else "mix_bias"
+                held[f"{name}_{2 * int(row)}{lane or ''}"] = value
+                held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
+            return held
+        if isinstance(node, tuple):
+            children = [earlier(child) for child in node]
+            return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
+        if isinstance(node, TrainState):
+            return dataclasses.replace(node, variables=earlier(node.variables),
+                                       opt_state=earlier(node.opt_state), ema=earlier(node.ema))
+        return node
+
+    def trees(state):
+        # What a resume reads of the tables: the weights and the moments, and a train state's average.
+        if isinstance(state, Mapping):
+            return state
+        return {"variables": state.variables, "opt_state": state.opt_state, "ema": state.ema}
+
+    template = (jax.tree.map(jnp.zeros_like, state) if held == "a mapping" else jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state))
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, state if written == "as a run writes it" else earlier(state))
+        checkpoints.wait()
+        restored, _ = checkpoints.restore(template)
+    for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
+                                 jax.tree.leaves(trees(restored)), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
 
 
 def test_a_one_lane_memory_is_a_gated_running_mean():
@@ -443,12 +594,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     variables = looped.init(jax.random.key(0), tokens)
     variables = moved_reads(variables, 2) if moved else variables
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    anchor, first, last, before, estimates = (jnp.asarray(state[REFINEMENT][name][0])
-                                              for name in ("anchor", "first", "last", "before", "estimates"))
+    anchor, first, last, estimates = (jnp.asarray(state[REFINEMENT][name][0])
+                                      for name in ("anchor", "first", "last", "estimates"))
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
     # The passes it ran, which an objective's continuation reads beside its ends however the walk ran.
     assert int(state[REFINEMENT]["total_passes"][0]) == 2
-    np.testing.assert_array_equal(before, first)
     np.testing.assert_array_equal(estimates, last[None])
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
     if not moved:

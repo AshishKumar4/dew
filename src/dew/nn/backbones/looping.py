@@ -85,6 +85,7 @@ from ..pass_rules import (
     over_streams,
     plan_steps,
     refuse_refined,
+    relay,
     scan_left,
     state_times,
     taps_read,
@@ -248,6 +249,8 @@ class PassStack:
     appended: frozenset[str] = frozenset()
     stacked: bool = True
     held: dict = dataclasses.field(default_factory=dict)
+    ran: jax.Array | None = None
+    """Whether each pass ran under a count given per call (`sows_appended`'s `ran`); None, every pass did."""
 
     def _per_pass(self, collection: str) -> bool:
         """Whether `collection` keeps each pass's layer entries apart, under the pass's own names: none of
@@ -283,7 +286,7 @@ class PassStack:
                 for name in separate:
                     kept[view.stored(name)] = entries.pop(name)
                 if entries:
-                    kept = sows_appended(kept, entries)
+                    kept = sows_appended(kept, entries, None if self.ran is None else self.ran[index])
             out[collection] = kept
         return out
 
@@ -585,6 +588,7 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     """What `layer` reads of its read beside its shifted input (`PassRead`): the shift `applied`, its
     feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's partial offset
     from the stream it opened at, under its row weights, as a read bank's layers take theirs (`ReadBank`),
+    through its site's own call where a watch, a provider or a quantization takes it (`watched_or_owned`),
     and whether its mixer differences against the stream before it (`differential_attention`); None where
     it reads none of it."""
     if not (reads.sublayers or reads.differential_attention):
@@ -596,7 +600,8 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
     bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled)
-    return PassRead(applied, bank, tables, reads.differential_attention)
+    return PassRead(applied, bank, tables, reads.differential_attention,
+                    site if watched_or_owned(site) else None)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
@@ -793,13 +798,12 @@ def _part(model, x, *, decode: bool, **stack):
 
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven | None = None,
              refining=None, piece: LoopPiece | None = None, **inputs):
-    """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass
-    count selects iterations of one program, shared by all devices. Inference may
-    instead run one piece at a time so the caller can stop individual rows.
-
-    The walk publishes intermediate exits when requested. A refinement time
-    known in advance asks the last pass to publish its field estimate too.
-    Queries that depend on the scored exits read the same matrices later. Each part runs as `_part`."""
+    """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass count selects iterations of
+    one program, shared by all devices. Inference may instead run one piece at a time so the caller can stop
+    individual rows. The walk publishes intermediate exits when requested. A refinement time known in
+    advance asks the last pass to publish its field estimate too. Queries that depend on the scored exits
+    read the same matrices later. Each part runs as `_part`; a counted first exit's taps (`_first_exit`)
+    relayed to the caller that opened `relaying` over `model`."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -830,7 +834,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
     # its part's and every part after it.
-    left, end = {} if model.provides else None, 0
+    left, end, taps = {} if model.provides else None, 0, None
     exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
@@ -851,8 +855,8 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         if first_exit is not None:
             # The first pass's exit, outside the passes and their region (`first_exit_apart`).
             state, published = first_exit
-            _first_exit(model, state, left if published is None else published, passes=passes, train=train,
-                        **inputs)
+            taps = _first_exit(model, state, left if published is None else published, passes=passes,
+                               train=train, **inputs)
         left = left if held is None else dict(held)
         if loop.reinject and driven is None:
             x = model.norm(x)
@@ -876,13 +880,14 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if handing and at_block:
         x = handed_on(x)
     if end < layers:
+        # The coda reads its own parameters directly: through the exit's taps, the step's temporaries grew by
+        # far more than the zero gradient of its layers the exit's skipped branch writes.
         x = _part(model, x, span=(end, layers), train=train, decode=decode,
                   kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
         _final_gate(model, model.exit_states(x), valid)
-    if not handing or at_block:
-        return x
-    return handed_on(x)
+    relay(model, taps)
+    return handed_on(x) if handing and not at_block else x
 
 
 class PassCarry(NamedTuple):
@@ -1043,12 +1048,13 @@ def _exits_inside(loop: Loop) -> bool:
     return loop.exiting and not first_exit_apart(loop)
 
 
-def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
+def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> dict | None:
     """The first pass's exit run once after the passes (`first_exit_apart`) from its state `x` over the
     publications `store`, its coda in its own collections, sown as `_Passes.sown` sows an exit: stopped where
     the cut stops it (`counted_branch`). Under a count given per call (`passes`) it runs where a later pass
     ran (`ran`, sown beside it), switched as a counted pass is (`_Passes.counted_step`): a skipped branch
-    hands its carry on, its state and sows zero, the exit's parameters read through taps (`gradient_taps`)."""
+    hands its carry on, its state and sows zero, the exit's parameters read through taps (`gradient_taps`),
+    which it returns for what reads them after it (`run_loop`); None without a count."""
     loop, layers = model.loop, model.num_layers
     ran, count = (None, loop.steps) if passes is None else (passes > 1, passes)
     x = _stopped(x, loop.backprop_steps is not None and count > loop.backprop_steps)
@@ -1057,7 +1063,7 @@ def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
         return module.exit_states(_exit_state(module, x, 0, train=train, decode=False, store=store, **inputs))
 
     if ran is None:
-        output = exited(model, x)
+        output, taps = exited(model, x), None
     else:
         end = loop.span(layers)[1]
         taps = gradient_taps(model, (PassView(exit_offset(loop, layers, 0), end, layers - end),))
@@ -1071,11 +1077,12 @@ def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
             return sown_switch(jnp.asarray(ran, jnp.int32), (lambda module, carry: (carry[0], None, carry[1]),
                                                              run), module, carry)
 
-        output = taps_stopped(switched, taps)(model, (x, taps))[1]
+        _, output, taps = taps_stopped(switched, taps)(model, (x, taps))
     if not model.is_initializing():
         model.sow(EXITS, 'states', model.head_states(output))
         if ran is not None:
             model.sow(EXITS, 'ran', ran)
+    return taps
 
 
 def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
@@ -1676,37 +1683,27 @@ class _Passes:
         return x
 
     def sow_walk(self, module, bank, passes):
-        """Publish detached offsets. Counted walks keep at most one intermediate bank."""
+        """Publish the walk's endpoints, each whole and detached: a `FieldPoint`, its offsets, under memory
+        lanes a `MemoryBank` of them with its lanes and the total pending beside them (the first pass's, the
+        last's, each exit's stacked, the midpoint's), which an objective reads as it is
+        (`dew.objectives.refinement.walks`). Counted walks keep at most one intermediate bank."""
         def keep(name, value):
             if value is not None:
-                module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
+                module.sow(REFINEMENT, name, jax.tree.map(jax.lax.stop_gradient, value))
 
-        def kept(name, held):
-            # A memory's lanes and the total its next evaluation moves them toward, beside its point.
-            if isinstance(held, MemoryBank):
-                keep(f"lanes_{name}", held.lanes)
-                keep(f"pending_{name}", held.pending)
-
-        first = bank_point(self.first_offsets)
         keep("anchor", self.injected)
-        keep("first", first)
-        keep("last", bank_point(bank))
-        kept("last", bank)
+        keep("first", self.first_offsets)
+        keep("last", bank)
         keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
         if self.estimates:
-            history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
-            estimates = bank_point(history)
-            keep("before", first if len(estimates) == 1 else estimates[-2])
-            keep("estimates", estimates)
-            kept("history", history)
+            keep("estimates", jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates))
         if self.mid is not None:
             # The midpoint's time is where the walk stands with it (`state_times`), from which a shortcut's
             # second half steps (`objectives.refinement._shortcut`): read as the time of the evaluation that
             # made it, both halves of a four-pass spread walk took time 0.
             plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
             times = jnp.asarray(state_times(plan), jnp.float32)
-            keep("mid", bank_point(self.mid))
-            kept("mid", self.mid)
+            keep("mid", self.mid)
             keep("mid_time", times[self.mid_step])
             keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
 
@@ -2171,13 +2168,13 @@ class _Passes:
             out, bank, left = run(module, entered, bank, store=store, **inputs)
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
-    def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False
-                   ) -> tuple[PassStack, tuple[str, ...]]:
+    def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False,
+                   ran: jax.Array | None = None) -> tuple[PassStack, tuple[str, ...]]:
         """What the passes `steps` write, as `PassStack` maps it, and the collections it maps: stacked for a
         scan of them (`scanned`), or unstacked, one pass's alone, for a call of the passes' program
         (`once`). Each pass's collections are its view's (`PassView`), under its coda's where the pass before
         it exits (`ExitingPass`, `exits_before`), or with `exits_after`, a stop's, the coda's its own exit
-        runs after it."""
+        runs after it; `ran`, whether each ran under a count given per call (`PassStack.ran`)."""
         model, loop = self.model, self.loop
         layers = model.num_layers
         first, end = self.span
@@ -2196,7 +2193,7 @@ class _Passes:
         # residual read's site, row 17096).
         appended = frozenset(collection for collection in (*model.variables, 'intermediates', INSPECTED)
                              if model.is_mutable_collection(collection)) - {*WRITTEN, 'params', 'constants'}
-        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked)
+        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked, ran=ran)
         return stack, (*WRITTEN, *sorted(appended))
 
     def once(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, exits: bool = True):
@@ -2270,6 +2267,7 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
+        ran = None if passes is None or walk is not None else xs[1] < passes
         carry = (x, bank) if passes is None or walk is not None else (x, bank, exit_buffers(
             model, x, len(steps), *(exits and kept for kept in (self.exit_states, self.exit_outputs,
                                                                  self.gates_block))),
@@ -2285,11 +2283,11 @@ class _Passes:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
                 return (ran, mid), (exited, current if self.estimates is not None else None)
-            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs)
+            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs, ran=ran)
             if self.estimates is not None:
                 self.estimates.append(estimates)
         else:
-            state, exited = self.scan(later, steps, carry, xs)
+            state, exited = self.scan(later, steps, carry, xs, ran=ran)
         return self.left_exits(state, exited, steps, passes, exits)
 
     def left_exits(self, state, exited, steps: range, passes, exits: bool):
@@ -2302,13 +2300,14 @@ class _Passes:
             self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
         return x, bank
 
-    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None):
+    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None, ran=None):
         """`later(module, carry, x)` over the later passes `steps` under one scan of their collections
         (`pass_stack`, stacked; the coda each exit runs after it with `exits_after`), each pass's `x` its row
         of `xs`, a shared cache carried from pass to pass: the scan every scanning driver runs (`scanned`,
         `stop_scanned`). The carry the last pass left, and the passes' outputs stacked; with `kept(view,
-        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`)."""
-        view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after)
+        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`,
+        each pass's where it `ran`, under a count given per call)."""
+        view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after, ran=ran)
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
         scan = nn.scan(later, variable_axes={stacked: 0}, variable_carry='cache' if shared else False,

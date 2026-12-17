@@ -2,6 +2,7 @@
 a pin, a stored pick or a heuristic, stored and read back in a fresh process, and measured on a GPU a
 process has to itself."""
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -19,6 +20,7 @@ from process_support import READ_ONLY, fresh, keeping_picks
 from reference_error import equations
 from tuned import recorded
 
+from dew.nn import sharding
 from dew.nn.activations import gated_product
 from dew.nn.kernels import generation, norm_swiglu, options, tuning, verdict_store
 from dew.nn.kernels.templates import assembled, report
@@ -498,7 +500,7 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
 @pytest.mark.parametrize("first", ["inside a program", "outside any"])
 def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(first):
     """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced inside a program or
-    outside any: the program making it traces it inside one wherever it is asked (`options.program_context`).
+    outside any: the program making it traces it inside one wherever it is asked (`options.launch_context`).
     A compile gate's certification lowers each launch in a program of its own and the gate traces the call
     in a plain jit; each launch was traced for both (row 17083: 86 traces of a GEMM gate's 45 cases)."""
     traced = []
@@ -515,6 +517,26 @@ def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(fi
     inside, outside = (lambda: options.owned_program(call).trace(x)), (lambda: jax.jit(call).trace(x))
     for trace in (inside, outside) if first == "inside a program" else (outside, inside):
         assert jnp.array_equal(trace().lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
+    assert traced == [2.0]
+
+
+def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
+    """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
+    run (`sharding.scanned_run`, which places its layers' parameters) or outside it: no launch's trace reads
+    where parameters are stored (`sharding.STORING`, which `options.launch_context` leaves out). A frontier
+    step's launches were each traced outside its scanned run and again in it."""
+    traced = []
+
+    @tuning.lowered_once(("scale",))
+    def launch(x, *, scale):
+        traced.append(scale)
+        return x * scale
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    for scanned in (False, True):
+        with sharding.scanned_run(("layers",), 0, 1) if scanned else contextlib.nullcontext():
+            jitted = jax.jit(lambda x: launch(x, scale=2.0))
+            assert jnp.array_equal(jitted.trace(x).lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
     assert traced == [2.0]
 
 

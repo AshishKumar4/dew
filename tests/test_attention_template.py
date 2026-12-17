@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.attention_masks import alibi_slopes
 from dew.nn.documents import CrossDocuments
 from dew.nn.inputs import counted_places

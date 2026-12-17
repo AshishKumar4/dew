@@ -90,7 +90,7 @@ import numpy as np
 from flax import linen as nn, traverse_util
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import Coordinates, prefix_sum, valid_order
+from dew.layout import Coordinates, prefix_sum, valid_order
 from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
 from dew.nn import linear
 from dew.nn.activations import logistic

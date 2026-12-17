@@ -83,7 +83,7 @@ class LightningAttention(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`), each from the memory its parent leaves (`dew.nn.linear.forked_scan`); none of the
+    (`dew.layout.Forks`), each from the memory its parent leaves (`dew.nn.linear.forked_scan`); none of the
     others: a recurrence reads every earlier token of its document, with no mask or bias to narrow it."""
 
     emb_features: int

@@ -1,13 +1,14 @@
 #!/bin/bash
 # CMD... on emulated GPUs (nvgpu-lean, the bundle tools/nvgpu_lean.json pins), the lifted kernels run on this
 # machine's own GPU (its accelerated mode): the main tier's "emulated" kind runs its tier runner so.
-#   NVGPU_LEAN_CACHE  the emulator's kept cache (the pinned bundle, modules, lifted and compiled kernels)
+#   NVGPU_LEAN_CACHE  the emulator's kept cache (the pinned bundle, modules, lifted and compiled kernels, and
+#                     the cuDNN it installs or found whole): all a launch writes, the tools aside
 #   NVGPU_LEAN_TOOLS  the CUDA compiler tools the bundle's cuda-install.sh puts there (at first use; the
 #                     user's own cache, this machine's alone, unless set)
 #   NVGPU_LEAN_HOME   an unpacked bundle's nvgpu-lean/ (the pinned one, unpacked into the cache, unless set)
 #   NVGPU_LEAN_GPU    the emulated parts (h100x2 unless set)
 set -euo pipefail
-: "${NVGPU_LEAN_CACHE:?}"
+export NVGPU_LEAN_CACHE=${NVGPU_LEAN_CACHE:?}
 NVGPU_LEAN_TOOLS=${NVGPU_LEAN_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu-lean-tools}
 mkdir -p "$NVGPU_LEAN_CACHE"
 if [ -z "${NVGPU_LEAN_HOME:-}" ]; then
@@ -30,56 +31,41 @@ fi
 # This GPU's accelerated mode first: accel.sh asks the host's nvidia-smi, which env.sh then shadows.
 . "$NVGPU_LEAN_HOME/accel.sh" "$NVGPU_LEAN_TOOLS"
 . "$NVGPU_LEAN_HOME/env.sh"
-# cuDNN, which a GPU's convolutions run as, the one of the environment's CUDA plugin (nvidia-cudnn-cu<major>).
-# A GPU lock's environment (cuda12, cuda13) installs it with its plugin, and another put first on the library
-# path would shadow it (row 17097: a cuda13 environment's libcudnn_graph loaded the cuda12 wheel's engines,
-# and XLA's compile aborted). The CPU lock's, which a train's emulated rows run in, installs none for its
-# plugin, and XLA compiling a convolution at the highest precision dereferences the missing library (a
-# segfault): it is given that distribution's pinned wheel from its plugin's CUDA lock, installed once a
-# machine into the user's cache, keyed by its lock entry, the directory its files record first on the path.
-probe=$(python3 - <<'PY'
-import importlib.metadata
-
-
-def installed(name):
-    try:
-        importlib.metadata.distribution(name)
-    except importlib.metadata.PackageNotFoundError:
-        return False
-    return True
-
-
-major = 13 if installed("jax-cuda13-plugin") else 12
-print(int(installed(f"nvidia-cudnn-cu{major}")), major)
-PY
-)
-read -r carried major <<< "$probe"
-if [ "$carried" = 0 ]; then
+# cuDNN, which a GPU's convolutions run as, the environment's CUDA plugin's own, from one directory both where
+# the plugin preloads its core and where the core and XLA find the rest of it on the library path, which comes
+# before the core's own directory (tools/nvgpu_lean_cudnn.py; rows 17097, 17157: a cuDNN of another CUDA
+# either way mixed its core and engines across CUDA majors, and XLA's compile aborted). Where the environment
+# carries it whole there, that directory goes first on the library path. Else (the CPU lock's environment,
+# which a train's emulated rows run in, installs none for its plugin, and XLA compiling a convolution at the
+# highest precision dereferences the missing library, a segfault) the runner installs the distribution's
+# pinned wheel from its plugin's CUDA lock, once a machine into the emulator's cache (and none into uv's: row
+# 17205, a host's read-only user cache failed a launch whose own caches were writable), keyed by its lock
+# entry and the package shim below, and puts it first on Python's path, where its `nvidia` shim (pkgutil's
+# extend_path: a host's regular `nvidia` package cannot shadow it, and its other packages stay importable)
+# makes it nvidia.cudnn's first path, and first on the library path.
+tools=$(dirname "$(readlink -f "$0")")
+read -r major library < <(python3 "$tools/nvgpu_lean_cudnn.py" carried)
+if [ "$library" = - ]; then
   entry=$(awk -v name="nvidia-cudnn-cu$major==" \
     'index($0, name) == 1 { held = 1 } held { print; if (!/\\$/) exit }' \
-    "$(dirname "$(readlink -f "$0")")/../locks/cuda$major.txt")
-  key=$(printf '%s %s' "$entry" "$(uname -m)" | sha256sum | cut -c1-16)
-  cudnn=${XDG_CACHE_HOME:-$HOME/.cache}/dew/cudnn-$key
+    "$tools/../locks/cuda$major.txt")
+  shim='__path__ = __import__("pkgutil").extend_path(__path__, __name__)'
+  key=$(printf '%s %s %s' "$entry" "$(uname -m)" "$shim" | sha256sum | cut -c1-16)
+  cudnn=$NVGPU_LEAN_CACHE/cudnn-$key
   if [ ! -d "$cudnn" ]; then
-    mkdir -p "$(dirname "$cudnn")"
     tmp=$(mktemp -d "$cudnn.XXXXXX")
     printf '%s\n' "$entry" > "$tmp.txt"
-    uv pip install -q --no-deps --require-hashes --target "$tmp" --python python3 -r "$tmp.txt"
+    uv pip install -q --no-cache --no-deps --require-hashes --target "$tmp" --python python3 -r "$tmp.txt"
     rm "$tmp.txt"
+    printf '%s\n' "$shim" > "$tmp/nvidia/__init__.py"
     # A task on this machine that installed it first installed it whole: it is kept.
     mv -T "$tmp" "$cudnn" 2>/dev/null || rm -rf "$tmp"
   fi
-  library=$(python3 - "$cudnn" "nvidia-cudnn-cu$major" <<'PY'
-import importlib.metadata, sys
-target, name = sys.argv[1:]
-dist, = (each for each in importlib.metadata.distributions(path=[target])
-         if each.metadata["Name"].lower().replace("_", "-") == name)
-print(next(dist.locate_file(file).parent for file in dist.files if file.name == "libcudnn.so.9"))
-PY
-)
-  export LD_LIBRARY_PATH=$library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  library=$(python3 "$tools/nvgpu_lean_cudnn.py" library "$cudnn" "nvidia-cudnn-cu$major")
+  export PYTHONPATH=$cudnn${PYTHONPATH:+:$PYTHONPATH}
 fi
-export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu NVGPU_LEAN_CACHE
+export LD_LIBRARY_PATH=$library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu
 # A lifted kernel that does not finish fails its launch, naming it, rather than holding the part.
 export NVGPU_LEAN_ACCEL_TIMEOUT=${NVGPU_LEAN_ACCEL_TIMEOUT:-300}
 exec "$@"

@@ -38,7 +38,7 @@ import numpy as np
 
 from dew._records import integer, record, strings
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, Batch, Draws
-from dew.data import shards as passes
+from dew.data import balance as balancing, shards as passes
 from dew.data.analysis import (
     _LOCAL,
     _VIEWS,
@@ -59,9 +59,22 @@ from dew.data.analysis import (
     groups_held,
     indexable,
     position_span,
+    reach as order_reach,
 )
 from dew.data.cache import _Mapped
-from dew.data.completion import Completed, Numbered, cuts, reach, released
+from dew.data.completion import (
+    BATCHES,
+    HOLDING,
+    ROWS,
+    Completed,
+    Held,
+    Numbered,
+    earlier,
+    evenly,
+    held,
+    released,
+    released_in_place,
+)
 from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
 from dew.data.dataset import (
     SHARED_BYTES,
@@ -69,6 +82,7 @@ from dew.data.dataset import (
     FilledBatch,
     IndexedRows,
     Loading,
+    Lowered,
     Ranges,
     Records,
     record_batch,
@@ -103,7 +117,7 @@ from dew.data.mixing import (
     TokenDeficit,
     mixed_indexed,
 )
-from dew.data.ordering import Places, Skipping
+from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
 from dew.data.passes import Passes, barren_bound, varies
 from dew.data.pipeline import (
     ACCOUNTS,
@@ -453,32 +467,6 @@ def _consumes(pipeline: Pipeline) -> bool:
     as it held its rows (`_written`), so every row after it holds a count. A phase whose mix other phases
     read on counts its draws too (`_Build.counting`)."""
     return examples_bound(_written(pipeline.source, pipeline.stages)) is not None
-
-
-def _completes(pipeline: Pipeline, at: int, counting: bool) -> bool:
-    """Whether a shuffle at `at` in `pipeline` draws windows holding pieces of the examples a run bounded in
-    examples counts (`_consumes`): a layout before it lays them across windows (`cuts`), among its
-    stages or those a memory read ran as it held its rows (`_written`), so each count waits for its
-    example's every window (`dew.data.completion`)."""
-    return counting and cuts(_written(pipeline.source, pipeline.stages[:at]))
-
-
-def _reach(pipeline: Pipeline, at: int) -> int | None:
-    """How far back from a count a shuffle at `at` in `pipeline` finds its example's first window
-    (`completion.reach`): from the last layout that cut its examples across windows, where the shuffle draws
-    them in that layout's order; None where a shuffle before it drew them, or a step after the layout may
-    make several rows of a window, so a count waits for every window before its own."""
-    stages = pipeline.stages[:at]
-    laid = max((index for index, stage in enumerate(stages) if cuts((stage,))), default=None)
-    if laid is None:
-        return None
-    layout = stages[laid]
-    after = stages[laid + 1:]
-    if any(isinstance(stage, Shuffle) for stage in after) or not isinstance(layout, (Pack, Windows)):
-        return None
-    reaching = reach(layout)
-    expands = any(isinstance(stage, (FlatMap, MapBatch, Native)) for stage in after)
-    return None if reaching and expands else reaching
 
 
 def _bound(pipeline: Pipeline, at: int) -> int:
@@ -1116,19 +1104,21 @@ def _for_read(pipeline: Pipeline, read: Read) -> Pipeline:
 
 
 def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
-    """An order stage over an indexed dataset."""
+    """An order stage over an indexed dataset, a window shuffle's windows each pass's own (`PassWindows`,
+    Grain's alike where they divide it or it never ends)."""
     if isinstance(stage, Shuffle):
         if stage.window is None:
             return rows.shuffle(stage.seed)
-        return gx.WindowShuffleMapDataset(rows, window_size=stage.window, seed=stage.seed)
+        return PassWindows(rows, stage.window, stage.seed)
     if isinstance(stage, Slice):
         return rows.slice(stage.selection)
     return rows[: min(stage.count, len(rows))]
 
 
-_UNPLACED = (Prefetch, Workers, MapBatch)
-"""The stages after a batch that hold no place in a global order: they buffer, move or host its
-batches, so a resume cuts the batches before them (`_Build.batched`)."""
+_MOVES, _UNPLACED = (Shuffle, Slice, Limit, Repeat), (Prefetch, Workers, MapBatch)
+"""The stages after a batch that move its batches in a global order (the others that hold a place make each
+batch's payload), and those that hold no place in it: they buffer, move or host its batches, so a resume cuts
+the batches before them (`_Build.batched`)."""
 
 
 def _member_key(key: str) -> int:
@@ -1186,6 +1176,9 @@ class _Build:
     spans: dict[tuple[tuple[int, ...], int, TokenSplit, int], list[tuple[int, int, int]]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
+    noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
+    """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
+    reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1200,9 +1193,9 @@ class _Build:
         (`dew.data.elastic_order.DEALING`), how a phase continues a corpus an earlier phase read out of
         order (`DRAWN`), how a batched step's empty groups are refused
         (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
-        (`dew.data.handoff.EXPANDED_DRAWS`) and how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`); only those the read uses. A plan records them
-        (`dew.data.plan.Plan.rules`) and a resume compares them."""
+        (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
+        (`dew.data.pipeline.WorkBalance.DEALING`); only those the read uses, and none its lowering takes
+        (`noted`). A plan records them (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1236,6 +1229,27 @@ class _Build:
         examples marks them (`_consumes`), and a phase's mix whose members other phases read on marks each
         of its draws (`stamped`, `dew.data.mixing.Stamping`)."""
         return _consumes(pipeline) or bool(self.stamped)
+
+    def reordered(self, stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
+        """`rows` through an order stage (`_reordered`), noted where its windows are not Grain's."""
+        length = len(rows)
+        if isinstance(stage, Shuffle) and stage.window and length != sys.maxsize and length % stage.window:
+            self.noted["windows"] = PassWindows.WINDOWS
+        return _reordered(stage, rows)
+
+    def holding(self, pipeline: Pipeline, at: int, hold: Held, *, apart: bool) -> Held:
+        """`hold` at `at`, noted (`HOLDING`) where it holds otherwise than before (`completion.earlier`)."""
+        written = _written(pipeline.source, pipeline.stages[:at])
+        if apart or at > pipeline.batch_at or hold != earlier(pipeline.stages[:at], written,
+                                                             counting=self.counting(pipeline)):
+            self.noted["completion"] = HOLDING
+        return hold
+
+    def held(self, pipeline: Pipeline, at: int) -> Held | None:
+        """How a reorder at `at` holds its units' counts (`completion.held`) over the stages written before
+        it (`_written`): counted past the bound's marks there, or from a root whose mix stamps its draws."""
+        written = _written(pipeline.source, pipeline.stages[:at])
+        return held(written, counting=examples_bound(written) is not None or bool(self.stamped))
 
     @property
     def global_order(self) -> bool:
@@ -1835,7 +1849,11 @@ class _Build:
             rows = self.handed_on(rows, pipeline, partition, pool, carried, spread,
                                   streak=self.barren_bound(pipeline, passes, carried, partition))
         streak = self.token_streak(pipeline, partition, passes) if token_bound else None
-        rows = self.balanced(rows, pipeline, partition, over)
+        batching = pipeline.batching
+        if (self.training and isinstance(batching, BatchStage) and batching.balance is not None
+                and not (isinstance(rows, pygrain.MapDataset) and self.global_order)):
+            # A global order's indexed rows are balanced whole by block as they are batched (`batch_order`).
+            rows = balancing.streamed(self, _as_iter(rows, self.loading), pipeline, partition, over)
         return self.delivered(rows, pipeline, counting=counting, examples=examples), streak
 
     def skipping(self, rows: pygrain.MapDataset, pipeline: Pipeline, at: int) -> pygrain.MapDataset:
@@ -1957,10 +1975,12 @@ class _Build:
         """The rejection bound for this stage and the share its root deals."""
         return barren_bound(pipeline.stages, passes, ran, self.cut_after(partition))
 
-    def stage(self, rows: Rows, stage: Stage, pipeline: Pipeline, partition: DataPartition, at: int) -> Rows:
+    def stage(self, rows: Rows, stage: Stage, pipeline: Pipeline, partition: DataPartition, at: int, *,
+              counted: bool = True) -> Rows:
         """`rows` through `stage`, written at `at` in `pipeline`, a shuffle as this build orders it
         (`ordered`): a shuffle of every record (`Shuffle.streamed`) within its streamed window where `rows`
-        stream (`Shuffle.streaming`), whole where they are indexed."""
+        stream (`Shuffle.streaming`), whole where they are indexed, holding the counts of the examples its
+        units carry where `held` says (an order of what the units are, `counted` False, holds none)."""
         if isinstance(stage, Shuffle):
             stage = self.ordered(stage if isinstance(rows, pygrain.MapDataset) else stage.streaming())
         if record_stage_of(stage):
@@ -1976,18 +1996,25 @@ class _Build:
             varying = () if certain else moving
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
             return _repeated(rows, stage.epochs, share, self.loading, certain=certain, varying=varying)
-        from dew.data.ordering import WindowShuffle
-
-        if isinstance(stage, Shuffle) and _completes(pipeline, at, self.counting(pipeline)):
-            # Each example's count waits for every window holding a piece of it (`dew.data.completion`).
-            units = Numbered(_as_iter(rows, self.loading), reach=_reach(pipeline, at))
-            if self.read == "memory":
-                return released(units, stage.window, stage.seed)
-            if stage.window is not None:
-                drawn = WindowShuffle(units, window=stage.window, seed=stage.seed)
-                return Completed(drawn)
+        if isinstance(stage, Shuffle) and counted and (hold := self.held(pipeline, at)) is not None:
+            # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
+            # before the batch, a batch after it; an indexed order's in place, a window's table at a time.
+            units = BATCHES if at > pipeline.batch_at else ROWS
+            if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
+                order = functools.partial(self.reordered, stage)
+                hold = self.holding(pipeline, at, hold, apart=True)
+                held_rows = released_in_place(rows, order, hold, units, blocks=evenly(stage.window))
+                return self.skipping(held_rows, pipeline, at)
+            hold = self.holding(pipeline, at, hold, apart=False)
+            numbered = Numbered(_as_iter(rows, self.loading), reach=hold.reach, units=units)
+            ends = not order_reach(pipeline.stages[:at], self.lowering.parts_unending)[0]
+            if self.read == "memory" and ends:  # Its stream read through once, as before, placing each count.
+                return released(numbered, stage.window, stage.seed, units)
+            if stage.window is not None:  # Released as each is drawn, however far the stream reads.
+                return Completed(WindowShuffle(numbered, window=stage.window, seed=stage.seed), units)
+            raise ValueError(f"the shuffle of every row in {_name(pipeline)} never ends: shuffle in a window")
         if isinstance(stage, (Shuffle, Slice, Limit)) and isinstance(rows, pygrain.MapDataset):
-            return self.skipping(_reordered(stage, rows), pipeline, at)
+            return self.skipping(self.reordered(stage, rows), pipeline, at)
         if isinstance(stage, Shuffle) and stage.window is not None:
             rows = WindowShuffle(_as_iter(rows, self.loading), window=stage.window, seed=stage.seed)
         elif isinstance(stage, (Shuffle, Slice)):
@@ -2156,12 +2183,17 @@ class _Build:
                             members=self.counted_members(pipeline))
         return rows
 
-    def batches(
-        self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
-    ) -> pygrain.DatasetIterator[Batch]:
+    def batches(self, pipeline: Pipeline, partition: DataPartition, *, fill: bool = True
+                ) -> pygrain.DatasetIterator[Batch]:
         """This share's batches, through the stages after the batch."""
-        stream, after = self.batched(pipeline, partition, offset, fill=fill)
-        return iter(self.after_batch(stream, after, pipeline, partition))
+        return iter(self.made(pipeline, partition, fill=fill).read)
+
+    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
+             ) -> Lowered:
+        """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
+        making = dataclasses.replace(self, noted={})
+        stream, after = making.batched(pipeline, partition, offset, fill=fill)
+        return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 
     def tuned(self, pipeline: Pipeline, *, batches: int | None = None) -> _Build:
         """This build with automatic loading resolved on the whole order from the host's CPUs and
@@ -2250,14 +2282,9 @@ class _Build:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
         elif self.training and not (self.lowering.records_unending or self.lowering.rooted) and drop:
             rows = rows[: len(rows) // batch_stage.size * batch_stage.size]
-        if self.training and (balance := batch_stage.balance) is not None:
-            # The whole order balanced by block before it is cut into shares, each share's rows dealt among
-            # its row shards as it cuts them (`WorkBalancedRows`): each step one set of rows at any count of
-            # readers, and a resume seeks into its batches as the run read them.
-            from dew.data.balance import WorkBalancedRows, work_field
-
-            rows = WorkBalancedRows(rows, rows, balance, batch_stage.size, work_field(balance, pipeline),
-                                    shares=partition.count, shards=partition.row_multiple)
+        if self.training and batch_stage.balance is not None:
+            rows, after = balancing.delivered(self, rows, pipeline, partition, batch_stage.size)
+            rows = balancing.ordered(self, rows, pipeline, partition)
         whole = rows
         # The records after a resume's count go to the shares in turn from the first of them on
         # (`GlobalStream`), so a count that ends inside a batch hands this share the rows the share
@@ -2294,51 +2321,31 @@ class _Build:
         batch_stage, batched_at = pipeline.fixed_batch, pipeline.batch_at
         # A balanced read's maps run before its rows' work is read, which they may make (a text field).
         cut = batched_at if batch_stage.balance is not None else _elastic_cut(pipeline.stages[:batched_at])
-        # Its batch kept, so the whole order is balanced as it is read, each share's rows as it cuts them.
-        rows = self.records(dataclasses.replace(pipeline, stages=(*pipeline.stages[:cut], batch_stage)),
-                            DataPartition(), over=partition)
+        # Its batch and, under a ramp, the stages moving its batches kept: balanced in their delivery order.
+        moves, drop = partition.ramp and balancing.delivers(pipeline), batch_stage.drop_remainder
+        placing = tuple(at for at in pipeline.after_batch
+                        if moves and isinstance(pipeline.stages[at], _MOVES))
+        kept = (*pipeline.stages[:cut], batch_stage, *(pipeline.stages[at] for at in placing))
+        rows = self.records(dataclasses.replace(pipeline, stages=kept), DataPartition(), over=partition)
         maps = tuple(stage for stage in pipeline.stages[cut:batched_at] if isinstance(stage, Map))
-        drop = batch_stage.drop_remainder
         stream = _ElasticBatches(_as_iter(rows, self.loading), maps, partition, batch_stage.size, drop=drop,
                                  fill=fill and not drop, batch_fn=_Batched(batch_stage.batch_fn),
                                  threads=self.loading.threads)
-        return stream, pipeline.after_batch
-
-    def balanced(self, rows: Rows, pipeline: Pipeline, partition: DataPartition, over: DataPartition | None
-                 ) -> Rows:
-        """A training stream's `rows`, dealt among each step's row shards by their work where its batch says
-        how (`BatchStage.balance`, `dew.data.balance`), before they are counted as delivered: its share's
-        batch of them a step (`partition`'s) over its row shards, or an elastic read's whole order's over the
-        shares and row shards of its readers' partition (`over`). A run bounded in examples whose layout lays
-        them across rows releases each example's count once its every row is given
-        (`dew.data.completion`), as a shuffle after the layout does. A global order's indexed rows are
-        balanced whole by block as they are batched (`batch_order`); an elastic read's are read as a stream
-        here."""
-        batching = pipeline.batching
-        if (not isinstance(batching, BatchStage) or (balance := batching.balance) is None or not self.training
-                or (isinstance(rows, pygrain.MapDataset) and self.global_order)):
-            return rows
-        from dew.data.balance import WorkBalanced, work_field
-
-        batch, field = partition.rows(batching.size), work_field(balance, pipeline)
-        shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
-        stream = _as_iter(rows, self.loading)
-        if not _completes(pipeline, pipeline.batch_at, self.counting(pipeline)):
-            return WorkBalanced(stream, balance, batch, field, shares=shares, shards=shards)
-        units = Numbered(stream, reach=_reach(pipeline, pipeline.batch_at))
-        return Completed(WorkBalanced(units, balance, batch, field, shares=shares, shards=shards))
+        return stream, tuple(at for at in pipeline.after_batch if at not in placing)
 
     def placed[Item](self, batches: pygrain.MapDataset[Item], pipeline: Pipeline, partition: DataPartition,
-                     after: tuple[int, ...]) -> pygrain.MapDataset[Item]:
+                     after: tuple[int, ...], *, counted: bool = True) -> pygrain.MapDataset[Item]:
         """A global order's `batches` through the stages after its batch at `after` that hold a
         place in it (all but `_UNPLACED`), by index: a repeat replaying its first pass, a slice, a
-        limit, a window shuffle. A run's batches and their sizes (`_order_records`) go through it."""
+        limit, a window shuffle. A run's batches and their sizes (`_order_records`) go through it, the
+        sizes, or any order of what the batches are (`counted` False), holding no count (`stage`), no map."""
         for at in after:
             stage = pipeline.stages[at]
-            if isinstance(stage, _UNPLACED):
+            if isinstance(stage, _UNPLACED) or not (counted or isinstance(stage, _MOVES)):
                 continue
             ordered = (_repeated(batches, stage.epochs, _name(pipeline), self.loading, reseed=False)
-                       if isinstance(stage, Repeat) else self.stage(batches, stage, pipeline, partition, at))
+                       if isinstance(stage, Repeat)
+                       else self.stage(batches, stage, pipeline, partition, at, counted=counted))
             if not isinstance(ordered, pygrain.MapDataset):
                 raise ValueError(f"{type(stage).__name__} after the batch of {_name(pipeline)} has no "
                                  "place in a global order")

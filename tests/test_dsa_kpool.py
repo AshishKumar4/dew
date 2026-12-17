@@ -33,7 +33,7 @@ from selection_margins import indexer_margins
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.dsa_kpool import KPoolSparseAttention, KPoolSparseAttentionMixer
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.mixers import MixerContext

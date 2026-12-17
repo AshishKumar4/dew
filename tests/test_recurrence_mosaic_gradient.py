@@ -252,7 +252,7 @@ def test_each_launch_issued_by_mma_sync_trains_as_on_wgmma_throughout_interprete
     assert tiles is not None
     own = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers())
     synchronous = bundles.groups('sm90', dtype, scoped=True)[1][0].name
-    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous))
+    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous, walks=synchronous))
 
     def on(at):
         common = {'tiles': at, 'family': bundles.of('sm90', dtype), 'interpret': True, 'delta': hooks.delta,

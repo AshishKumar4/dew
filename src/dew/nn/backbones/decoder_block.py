@@ -372,7 +372,7 @@ class Mixture:
 
     def fork_refusal(self) -> str | None:
         """Why the layers this mixture builds would not compute a document over its ancestors
-        (`dew.batch.Forks`) as its own row does, or None. Two of its settings read tokens beyond the one
+        (`dew.layout.Forks`) as its own row does, or None. Two of its settings read tokens beyond the one
         routed, in the row's order: block routing chooses a block's experts from every token in it, and a
         fork puts a block's earlier tokens in the prefix and its later ones in each branch; a capacity
         bounds each expert's slots by the tokens of the row routed before (`moe.capacity_positions`), and a
@@ -576,8 +576,9 @@ class RematPolicy:
     """Whether a spanned run's reverse (`spanned.spanned_run`), which recomputes each sub-block from its kept
     endpoint and differentiates it at once, runs the sub-block's layers outside this checkpoint
     (`local_period_remat`): its forward once there, not once and again in its pullback, every residual of
-    one sub-block's layers held while its pullback runs. A save list's alone: `full` keeps nothing,
-    `recompute` and `offload` keep by rules of their own. Off the ladder (`decoder_recompute.standing`)."""
+    one sub-block's layers held while its pullback runs. A save list's, the full rung's empty one among
+    them, whose checkpoint the reverse skips alike (row 17128); `recompute` and `offload` keep by rules of
+    their own. Off the ladder (`decoder_recompute.standing`)."""
 
     def __post_init__(self):
         object.__setattr__(self, 'save', tuple(self.save))
@@ -585,9 +586,9 @@ class RematPolicy:
         object.__setattr__(self, 'recompute', tuple(self.recompute))
         if not isinstance(self.spanned_local, bool):
             raise TypeError(f"spanned_local is a bool, got {self.spanned_local!r}")
-        if self.spanned_local and (not self.save or self.recompute or self.offload):
-            raise ValueError("spanned_local takes a save list alone: full keeps nothing to skip, and a "
-                             "recompute or offload list keeps by rules of its own")
+        if self.spanned_local and (self.recompute or self.offload):
+            raise ValueError("spanned_local takes a save list alone: a recompute or offload list keeps by "
+                             "rules of its own")
         if self.recompute and (self.save or self.offload):
             raise ValueError("a remat policy recomputes named residuals and keeps the rest, or keeps "
                              "named residuals and recomputes the rest, not both")

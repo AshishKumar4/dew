@@ -49,7 +49,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.batch import prefix_sum, real_places, valid_order
+from dew.layout import prefix_sum, real_places, valid_order
 from dew.mesh import LogicalAxes
 from dew.nn.attention import reference_attention
 from dew.nn.attention_masks import causal_attention_mask, visibility_mask

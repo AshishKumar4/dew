@@ -12,33 +12,49 @@ carrying its count, so a unit's count is released once every unit of that span i
 or a step after the layout that may make several rows of a window, leaves no such order, so a count waits
 for every unit before its own (`reach` None). A stream's units are numbered before the shuffle and released
 after it (`Numbered`, `Completed`), holding no more than the shuffle's window of them; a memory read's,
-which it can read twice, by a table of the place its shuffle draws each unit (`released`)."""
+which it can read twice, by a table of the place its shuffle draws each unit (`released`), and an indexed
+order's by the same table over its places, which keeps it indexed (`released_in_place`).
+
+One decision says where counts are held (`held`): a read counting its examples (a bound's marks, or a mix
+stamping its draws) whose reorder (`reorders`: a shuffle, a balanced batch) follows a layout cutting its
+examples (`cuts`) or a step making several rows of one (`splits`). The plan's rule (`HOLDING`), a run's count
+of its passes (`dew.data.bounds`) and the lowering's reorders all read it. A reorder after the batch draws
+batches, whose counts are their column of examples consumed (`BATCHES`); one before it, rows (`ROWS`)."""
 
 from __future__ import annotations
 
 import collections
 import dataclasses
 import heapq
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
 
 import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
 from dew._records import integer, integers, json_value, listed, record
-from dew.batch import Batch
+from dew.batch import DRAWS, EXAMPLES_CONSUMED, VALID_ROWS, Batch, Draws
+from dew.data.dataset import IndexedRows
 from dew.data.pipeline import (
     CONSUMED,
     DRAWN,
     MEMBERS,
     REFUSED,
+    Batched,
+    BatchStage,
     Drawn,
+    FlatMap,
+    MapBatch,
     Members,
+    Native,
     Pack,
+    Shuffle,
     Stage,
     Windows,
     accounts,
     drawn_of,
+    examples_bound,
     joined,
     members_of,
 )
@@ -59,6 +75,21 @@ def cuts(stages: Sequence[Stage]) -> bool:
                for stage in stages)
 
 
+def splits(stages: Sequence[Stage]) -> bool:
+    """Whether `stages` may make several rows of one, its count carried to the last of them (`CONSUMED`): an
+    expansion (`FlatMap`), a batched step whose rows replace its records' (`Batched.same_rows` False), a host
+    batch step (`MapBatch`) or a Grain step Dew does not name (`Native`)."""
+    return any(isinstance(stage, (FlatMap, MapBatch, Native))
+               or (isinstance(stage, Batched) and not stage.same_rows) for stage in stages)
+
+
+def reorders(stages: Sequence[Stage]) -> bool:
+    """Whether `stages` give their rows out of the order they read them in: a shuffle, or a batch its balance
+    deals by the rows' work (`BatchStage.balance`, `dew.data.balance`)."""
+    return any(isinstance(stage, Shuffle) or (isinstance(stage, BatchStage) and stage.balance is not None)
+               for stage in stages)
+
+
 def reach(layout: Pack | Windows) -> int:
     """How many units before the last one holding a count of its own the next example's pieces can start
     in: none for a pack, whose windows share no token; for windows `stride` apart, each holding
@@ -69,30 +100,153 @@ def reach(layout: Pack | Windows) -> int:
     return max(0, -(-(layout.seq_len + 1) // stride) - 1)
 
 
-class Numbered(pygrain.IterDataset):
-    """A share's windows, each with its place among them (`UNIT`) and the first unit its examples' pieces
-    can lie in (`SINCE`): `reach` units before the last one that held a count, or the stream's first unit
-    where the windows reach the shuffle out of their layout's order (`reach` None)."""
+HOLDING = "boundary-held"
+"""How a read's reorder holds the counts of its examples (`held`, docs/design/data.md, the rules): past a
+layout cutting them or a step making several rows of one, each count waits for its example's every unit, a
+unit being a row before the batch and a batch after it, an indexed order's held in place. Recorded in the plan
+of a read whose reorder holds any, so a position another rule saved is refused, not restored into units it
+numbered otherwise."""
 
-    def __init__(self, parent: pygrain.IterDataset, *, reach: int | None):
+
+@dataclasses.dataclass(frozen=True)
+class Held:
+    """How a reorder holds the counts its units carry (`held`): back to `reach` units before the last unit
+    that carried a count of its own, where its example's first piece can lie (`reach`), or to the first unit
+    (None) where its units reach it out of any layout's order."""
+
+    reach: int | None
+
+
+def held(stages: Sequence[Stage], *, counting: bool) -> Held | None:
+    """Whether a reorder after `stages` (as written, a memory read's held ones first) holds the counts its
+    units carry, and how far back: where they count examples (`counting`: a bound's marks, or a mix stamping
+    its draws) and a layout cuts an example across windows (`cuts`) or a step past where the counts start
+    (the bound's marks, or the root) makes several rows of one (`splits`), the count on the last. A layout's
+    reach (`reach`) holds where its windows reach the reorder in their own order, nothing after it reordering
+    or splitting them; else every unit before a count's own (None). None where no unit holds a piece of
+    another's example."""
+    if not counting:
+        return None
+    bound = examples_bound(stages)
+    laid = max((at for at, stage in enumerate(stages) if cuts((stage,))), default=None)
+    if laid is None:
+        return Held(None) if splits(stages[bound or 0:]) else None
+    layout, after = stages[laid], stages[laid + 1:]
+    if not isinstance(layout, (Pack, Windows)) or reorders(after) or splits(after):
+        return Held(None)
+    return Held(reach(layout))
+
+
+def earlier(stages: Sequence[Stage], written: Sequence[Stage], *, counting: bool) -> Held | None:
+    """The hold a Dew before `HOLDING` took at a reorder after `stages` (`written`, a memory read's held
+    ones first), whose run counts (`counting`, the whole chain's): where a layout before it cut its examples,
+    back to that layout's reach, unless a shuffle came after it, or a step after it made several rows of a
+    window of some reach; none past a split alone. A reorder holding so holds as it did (`HOLDING` is named
+    where one holds otherwise)."""
+    if not (counting and cuts(written)):
+        return None
+    laid = max((at for at, stage in enumerate(stages) if cuts((stage,))), default=None)
+    if laid is None:
+        return Held(None)
+    layout, after = stages[laid], stages[laid + 1:]
+    if any(isinstance(stage, Shuffle) for stage in after) or not isinstance(layout, (Pack, Windows)):
+        return Held(None)
+    reaching = reach(layout)
+    splitting = any(isinstance(stage, (FlatMap, MapBatch, Native)) for stage in after)
+    return Held(None if reaching and splitting else reaching)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Units:
+    """What a reorder's units carry of the examples they count, and how a unit takes the counts its draw
+    releases in place of its own (`Completed`, `released`): a row's private counts before the batch (`ROWS`),
+    a batch's column of examples consumed and its draws after it (`BATCHES`)."""
+
+    batches: bool
+
+    def counts(self, unit: Batch) -> tuple[int, int, Members, Drawn]:
+        """`unit`'s examples consumed, those of them refused, a mixture's by member, and its draws."""
+        if not self.batches:
+            consumed, refused = accounts(unit)
+            return consumed, refused, members_of(unit), drawn_of(unit)
+        consumed = int(np.sum(unit[EXAMPLES_CONSUMED])) if EXAMPLES_CONSUMED in unit else 0
+        drawn = unit[DRAWS].draws if isinstance(unit.get(DRAWS), Draws) else ()
+        return consumed, 0, {}, drawn
+
+    def on(self, unit: Batch, consumed: int, refused: int, members: Members, drawn: Drawn, *,
+           counted: bool, drawing: bool) -> Batch:
+        """`unit` with these counts in place of its own: a row's private fields, a mixture's by member where
+        its read counts them (`counted`) and its draws where it draws any (`drawing`); a batch's column, the
+        count on its first row, and its draws."""
+        if not self.batches:
+            released = {**unit, CONSUMED: consumed, REFUSED: refused}
+            if counted or MEMBERS in unit or members:
+                released[MEMBERS] = dict(members)
+            if drawing or DRAWN in unit or drawn:
+                released[DRAWN] = drawn
+            return released
+        released = dict(unit)
+        if EXAMPLES_CONSUMED in unit:
+            # On the batch's last real row, which a step that cuts the batch (a ramp's) delivers last.
+            column = np.zeros_like(np.asarray(unit[EXAMPLES_CONSUMED]))
+            real = np.flatnonzero(np.asarray(unit.get(VALID_ROWS, np.ones(len(column), bool)), bool))
+            column[real[-1] if len(real) else len(column) - 1] = consumed
+            released[EXAMPLES_CONSUMED] = column
+        if DRAWS in unit or drawn:
+            released[DRAWS] = Draws(tuple(drawn))
+        return released
+
+    def facts(self, unit: Batch) -> _Facts:
+        """What a table of releases keeps of `unit` (`_tabled`): its counts and whether it counts members or
+        draws, none of its payload."""
+        consumed, refused, members, drawn = self.counts(unit)
+        return _Facts(consumed, refused, dict(members), tuple(drawn), MEMBERS in unit,
+                      DRAWN in unit or DRAWS in unit)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Facts:
+    """A unit's counts as a table of releases keeps them (`_Units.facts`): consumed, refused, a mixture's by
+    member, its draws, and whether it counts members (`counted`) or draws (`drawing`)."""
+
+    consumed: int
+    refused: int
+    members: Members
+    drawn: Drawn
+    counted: bool
+    drawing: bool
+
+
+ROWS, BATCHES = _Units(batches=False), _Units(batches=True)
+"""The units of a reorder before the batch, and after it."""
+
+
+class Numbered(pygrain.IterDataset):
+    """A share's units (`units`: rows, or batches after the batch), each with its place among them (`UNIT`)
+    and the first unit its examples' pieces can lie in (`SINCE`): `reach` units before the last one that
+    held a count, or the stream's first unit where the units reach the reorder out of their layout's order
+    (`reach` None)."""
+
+    def __init__(self, parent: pygrain.IterDataset, *, reach: int | None, units: _Units = ROWS):
         super().__init__(parent)
-        self._rows, self._reach = parent, reach
+        self._rows, self._reach, self._units = parent, reach, units
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        return _NumberedIterator(self._rows.__iter__(), reach=self._reach)
+        return _NumberedIterator(self._rows.__iter__(), reach=self._reach, units=self._units)
 
 
 class _NumberedIterator(pygrain.DatasetIterator):
-    def __init__(self, parent: pygrain.DatasetIterator, *, reach: int | None):
+    def __init__(self, parent: pygrain.DatasetIterator, *, reach: int | None, units: _Units):
         super().__init__(parent)
-        self._rows, self._next, self._since, self._reach = parent, 0, 0, reach
+        self._rows, self._next, self._since, self._reach, self._units = parent, 0, 0, reach, units
 
     def __next__(self) -> Batch:
-        row = record(next(self._rows), "a laid-out window")
+        row = record(next(self._rows), "a laid-out unit")
         unit, since = self._next, self._next
         self._next += 1
-        if any(accounts(row)):
-            since = 0 if self._reach is None else max(0, self._since - self._reach)
+        consumed, refused, *_ = self._units.counts(row)
+        if consumed or refused:
+            since = _since(self._since, self._reach)
             self._since = unit
         return {**row, UNIT: unit, SINCE: since}
 
@@ -108,17 +262,23 @@ class _NumberedIterator(pygrain.DatasetIterator):
         self._rows.close()
 
 
-class Completed(pygrain.IterDataset):
-    """Numbered windows (`Numbered`) as a shuffle draws them, each with the counts of the examples whose
-    every unit is drawn by it: its own where its span is, else held until the span's last unit is drawn,
-    whose window takes them."""
+def _since(counted: int, reach: int | None) -> int:
+    """The first unit a counting unit's example can lie in: `reach` units before `counted`, the last unit
+    that held a count, or the first (`reach` None)."""
+    return 0 if reach is None else max(0, counted - reach)
 
-    def __init__(self, parent: pygrain.IterDataset):
+
+class Completed(pygrain.IterDataset):
+    """Numbered units (`Numbered`) as a reorder draws them, each with the counts of the examples whose
+    every unit is drawn by it: its own where its span is, else held until the span's last unit is drawn,
+    whose unit takes them (`units`, rows or batches)."""
+
+    def __init__(self, parent: pygrain.IterDataset, units: _Units = ROWS):
         super().__init__(parent)
-        self._rows = parent
+        self._rows, self._units = parent, units
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        return _CompletedIterator(self._rows.__iter__())
+        return _CompletedIterator(self._rows.__iter__(), self._units)
 
 
 @dataclasses.dataclass
@@ -150,9 +310,9 @@ class _CompletedIterator(pygrain.DatasetIterator):
     """Below `floor` every unit is drawn, and of the units past it, those in `drawn`: as a window shuffle
     draws them, no more of either than its window holds, nor of the counts held (`held`)."""
 
-    def __init__(self, parent: pygrain.DatasetIterator):
+    def __init__(self, parent: pygrain.DatasetIterator, units: _Units):
         super().__init__(parent)
-        self._rows, self._floor, self._drawn = parent, 0, set[int]()
+        self._rows, self._units, self._floor, self._drawn = parent, units, 0, set[int]()
         self._held: dict[int, _Held] = {}
         # The units each held count waits for, by the unit it waits for; a count whose span starts at or
         # below the floor waits for the floor to pass it (`_floored`), the units below it all drawn.
@@ -175,12 +335,13 @@ class _CompletedIterator(pygrain.DatasetIterator):
             held.missing -= 1
             if not held.missing:
                 self._release(waiting, released)
-        consumed, refused = accounts(window)
+        consumed, refused, members, drawn = self._units.counts(window)
         if consumed or refused:
-            self._held[unit] = _Held(since, consumed, refused, dict(members_of(window)), drawn_of(window))
+            self._held[unit] = _Held(since, consumed, refused, dict(members), drawn)
             if self._wait(unit):
                 self._release(unit, released)
-        return released.on(window)
+        return self._units.on(window, released.consumed, released.refused, released.members, released.drawn,
+                              counted=False, drawing=False)
 
     def _wait(self, unit: int) -> bool:
         """Hold `unit`'s counts until the units of its span not yet drawn are; whether none is left."""
@@ -230,46 +391,161 @@ class _CompletedIterator(pygrain.DatasetIterator):
         self._rows.close()
 
 
-def released(units: Numbered, window: int | None, seed: int) -> pygrain.IterDataset:
-    """`units`, a memory read's numbered windows (`Numbered`), shuffled `window` at a time with `seed` (all
-    of them, `window` None), each with the counts released where it is drawn. The read can draw its units
-    twice, so a first pass reads each unit's counts and span (`SINCE`), and the shuffle's draws of as many
-    numbers, which depend on its seed and how many it draws and not on what they are, place each unit: a
-    unit's counts are released with the unit drawn where its span's last unit is. No position holds more
+def released(numbered: Numbered, window: int | None, seed: int, units: _Units = ROWS) -> pygrain.IterDataset:
+    """`numbered`, a memory read's numbered units (`Numbered`), shuffled `window` at a time with `seed` (all
+    of them, `window` None), each with the counts released where it is drawn (`Released`)."""
+    return Released(numbered, window, seed, units)
+
+
+class Released(pygrain.IterDataset):
+    """`numbered` shuffled `window` at a time with `seed` (all of them, `window` None), each unit with the
+    counts released where it is drawn. The read can draw its units twice, so as it is read a first pass reads
+    each unit's counts and span (`SINCE`), and the shuffle's draws of as many numbers, which depend on its
+    seed and how many it draws and not on what they are, place each unit: a unit's counts are released with
+    the unit drawn where its span's last unit is (`_tabled`). Made, it reads nothing; no position holds more
     than the shuffle's own."""
-    rows = (record(row, "a numbered window") for row in units)
-    held = [(integer(row[UNIT], "a window's unit"), integer(row[SINCE], "a window's first unit"),
-             *accounts(row), members_of(row), drawn_of(row), MEMBERS in row, DRAWN in row) for row in rows]
-    units_count = len(held)
-    size = window or max(units_count, 1)
-    drawn = np.fromiter(gx.WindowShuffleIterDataset(pygrain.MapDataset.range(units_count).to_iter_dataset(),
-                                                    window_size=size, seed=seed), np.int64, units_count)
-    place_of = np.empty(units_count, np.int64)
-    place_of[drawn] = np.arange(units_count)
-    table = np.zeros((units_count, 2), np.int64)
-    # A mixture's examples by member, sparse: of the units whose draws release any; and the draws of a
-    # phase's shared corpora they release.
+
+    def __init__(self, numbered: Numbered, window: int | None, seed: int, units: _Units):
+        super().__init__(numbered)
+        self._numbered, self._window, self._seed, self._units = numbered, window, seed, units
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        rows = (record(held, "a numbered unit") for held in self._numbered)
+        spans = [(integer(row[UNIT], "a unit's place"), integer(row[SINCE], "a unit's first unit"),
+                  self._units.facts(row)) for row in rows]
+        count = len(spans)
+        size = self._window or max(count, 1)
+        drawn = np.fromiter(gx.WindowShuffleIterDataset(pygrain.MapDataset.range(count).to_iter_dataset(),
+                                                        window_size=size, seed=self._seed), np.int64, count)
+        shuffled = gx.WindowShuffleIterDataset(self._numbered, window_size=size, seed=self._seed)
+        return shuffled.map(_Release(_tabled(spans, drawn), self._units)).__iter__()
+
+
+type Blocks = Callable[[int], tuple[int, int]]
+"""Where the block of an indexed order's places holding a place starts, and the places it holds: a block's
+places draw the units of its own (`HeldInPlace`)."""
+
+
+def evenly(block: int | None) -> Blocks | None:
+    """Blocks of `block` places each from an order's first (a window shuffle's, `PassWindows`); None, the
+    whole order one, where it is None."""
+    if block is None:
+        return None
+    return lambda place: (place // block * block, block)
+
+
+def released_in_place(rows: pygrain.MapDataset, order: Callable[[pygrain.MapDataset], pygrain.MapDataset],
+                      hold: Held, units: _Units = ROWS, *, blocks: Blocks | None = None
+                      ) -> pygrain.MapDataset:
+    """`rows`, an indexed order of units (rows or batches, `units`), reordered by `order` (a shuffle by index,
+    a balance's windows: a permutation that reads its rows' contents alone, each of its `blocks` of places
+    drawing the units of its own, the whole order one where None), each place with the counts released where
+    it is drawn, by index: the order stays indexed, so a share cuts it and a resume's offset seeks into it as
+    into any (`HeldInPlace`)."""
+    size = len(rows)
+    return HeldInPlace(rows, order(pygrain.MapDataset.range(size)), hold, units,
+                       blocks or (lambda _: (0, size)))
+
+
+class HeldInPlace(IndexedRows[Batch]):
+    """`rows` at the places `drawn` (the unit each place draws, each of its `blocks` drawing its own), each
+    with the counts its draw releases (`_tabled`): a unit's span (`Numbered`, by `hold`) runs back within its
+    block alone, the units of every block before it drawn first. A block's table is made as a place of it is
+    first asked and kept while its places are, so an endless order holds one block's."""
+
+    def __init__(self, rows: pygrain.MapDataset, drawn: pygrain.MapDataset, hold: Held, units: _Units,
+                 blocks: Blocks):
+        super().__init__([rows, drawn])
+        self._rows, self._drawn, self._hold, self._units, self._blocks = rows, drawn, hold, units, blocks
+        self._table: tuple[int, np.ndarray, _Table] | None = None
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def record(self, index: int) -> Batch | None:
+        # A raw index may hold an epoch past a finite order's length (`IndexedRows`), which its parents read
+        # as theirs: the epoch's blocks are its own, from its first place.
+        size = len(self._rows)
+        epoch, local = divmod(index, size) if size != sys.maxsize else (0, index)
+        first, places = self._blocks(local)
+        start = epoch * size + first
+        # One snapshot of a block's table: loading threads ask places of other blocks at once.
+        held = self._table
+        if held is None or held[0] != start:
+            count = places if size == sys.maxsize else min(places, size - first)
+            held = start, *self._tabled(start, first, count)
+            self._table = held
+        _, drawn, table = held
+        unit = int(drawn[local - first])
+        return table.on(unit, record(self._rows[start + unit], "a unit of an indexed order"), self._units)
+
+    def _tabled(self, start: int, first: int, count: int) -> tuple[np.ndarray, _Table]:
+        """The draws of the block of `count` places from raw index `start`, `first` within its epoch (each
+        place's unit, from the block's first; a drawn index read within its epoch, as a parent that wraps
+        epochs states it) and its table: each counting unit's span from `hold`'s reach back to the last
+        counting unit, or the block's first unit."""
+        size = len(self._rows)
+        drawn = np.fromiter((self._drawn[start + at] for at in range(count)), np.int64, count)
+        drawn = (drawn if size == sys.maxsize else drawn % size) - first
+        spans, counted = [], None
+        for unit in range(count):
+            facts = self._units.facts(record(self._rows[start + unit], "a unit of an indexed order"))
+            since = unit
+            if facts.consumed or facts.refused:
+                since = 0 if counted is None else _since(counted, self._hold.reach)
+                counted = unit
+            spans.append((unit, since, facts))
+        return drawn, _tabled(spans, drawn)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Table:
+    """The counts each unit's draw releases (`_tabled`): consumed and refused by unit, a mixture's examples
+    by member and the draws of a phase's shared corpora (sparse, of the units that release any), and
+    whether any unit counted members (`counted`) or held draws (`drawing`)."""
+
+    counts: np.ndarray
+    members: Mapping[int, Mapping[str, int]]
+    draws: Mapping[int, Drawn]
+    counted: bool
+    drawing: bool
+
+    def on(self, unit: int, row: Batch, units: _Units) -> Batch:
+        """`row`, unit `unit`, with the counts its draw releases in place of its own."""
+        consumed, refused = self.counts[unit]
+        return units.on(row, int(consumed), int(refused), self.members.get(unit, {}),
+                        self.draws.get(unit, ()), counted=self.counted, drawing=self.drawing)
+
+
+def _tabled(spans: Sequence[tuple[int, int, _Facts]], drawn: np.ndarray) -> _Table:
+    """The counts each unit's draw releases, `spans` each unit's place, the first unit of its span and its
+    counts (`_Units.facts`, none of its payload), in their order, and `drawn` the unit each place draws: a
+    unit's counts released with the unit drawn latest of its span. The spans' first units never fall back
+    (`Numbered`), so the units still in the latest span are kept by falling place."""
+    count = len(spans)
+    place_of = np.empty(count, np.int64)
+    place_of[drawn] = np.arange(count)
+    table = np.zeros((count, 2), np.int64)
     split: dict[int, dict[str, int]] = {}
     draws: dict[int, Drawn] = {}
-    # The latest place among each span's units, the spans' first units never falling back (`Numbered`):
-    # the units still in the latest span, by falling place.
+    counted = drawing = False
     latest: collections.deque[int] = collections.deque()
-    for unit, since, consumed, refused, members, unit_draws, *_ in held:
+    for unit, since, facts in spans:
+        consumed, refused, members, unit_draws = facts.consumed, facts.refused, facts.members, facts.drawn
+        counted, drawing = counted or facts.counted, drawing or facts.drawing
         while latest and place_of[latest[-1]] <= place_of[unit]:
             latest.pop()
         latest.append(unit)
         if consumed or refused:
             while latest[0] < since:
                 latest.popleft()
-            at = int(drawn[place_of[latest[0]]])
+            at = latest[0]
             table[at] += (consumed, refused)
             if members:
                 split[at] = joined(split.get(at, {}), members)
             if unit_draws:
                 draws[at] = (*draws.get(at, ()), *unit_draws)
-    shuffled = gx.WindowShuffleIterDataset(units, window_size=size, seed=seed)
-    return shuffled.map(_Release(table, split, any(counted for *_, counted, _ in held), draws,
-                                 any(drawing for *_, drawing in held)))
+    return _Table(table, split, draws, counted, drawing)
 
 
 @dataclasses.dataclass
@@ -287,37 +563,17 @@ class _Released:
         self.members = joined(self.members, members)
         self.drawn = (*self.drawn, *drawn)
 
-    def on(self, window: Batch) -> Batch:
-        """`window` with these counts in place of its own, a mixture's by member where it counts them or
-        any are released on it, and the draws released on it where the read draws any."""
-        counted = {**window, CONSUMED: self.consumed, REFUSED: self.refused}
-        if MEMBERS in window or self.members:
-            counted[MEMBERS] = dict(self.members)
-        if DRAWN in window or self.drawn:
-            counted[DRAWN] = self.drawn
-        return counted
 
 
 @dataclasses.dataclass(frozen=True)
 class _Release:
-    """A drawn unit with the counts its draw releases (`released`), in place of its own: its aggregate
-    counts, and a mixture's examples by member (`members`, of the units that release any) where its
-    windows count them (`counted`)."""
+    """A drawn unit (`UNIT`, `SINCE`) with the counts its draw releases (`released`), in place of its own."""
 
-    table: np.ndarray
-    members: Mapping[int, Mapping[str, int]]
-    counted: bool
-    draws: Mapping[int, Drawn] = dataclasses.field(default_factory=dict)
-    drawing: bool = False
+    table: _Table
+    units: _Units
 
     def __call__(self, row: Batch) -> Batch:
-        window = dict(row)
-        unit = integer(window.pop(UNIT), "a window's unit")
-        window.pop(SINCE)
-        consumed, refused = self.table[unit]
-        released = {**window, CONSUMED: int(consumed), REFUSED: int(refused)}
-        if self.counted or MEMBERS in window:
-            released[MEMBERS] = dict(self.members.get(unit, {}))
-        if self.drawing or DRAWN in window:
-            released[DRAWN] = self.draws.get(unit, ())
-        return released
+        unit = dict(row)
+        place = integer(unit.pop(UNIT), "a unit's place")
+        unit.pop(SINCE)
+        return self.table.on(place, unit, self.units)

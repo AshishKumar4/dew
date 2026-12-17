@@ -23,9 +23,10 @@ from model_support import TINY_DECODER, attending, model_draw
 from reference_error import as_given, assert_as_exact
 from serving_support import Served, assert_served_as_exact
 
-from dew.batch import BLOCKS_FIELD, TEXT_KEY, coordinates, prefix_blocks
+from dew.batch import BLOCKS_FIELD, TEXT_KEY
 from dew.inference.serving import PagedKV, Server
 from dew.inference.tasks import TextGeneration
+from dew.layout import coordinates, prefix_blocks
 from dew.nn.inputs import ModelInputs
 from dew.nn.mixers import AttentionMixer
 from dew.nn.visibility import served_blocks
