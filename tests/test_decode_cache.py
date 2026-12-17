@@ -182,6 +182,46 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(l
         np.testing.assert_array_equal(tokens, expected, err_msg=f"loop_passes={count}")
 
 
+def test_a_row_held_out_of_a_cached_call_runs_no_pass_its_count_alone_reaches(monkeypatch):
+    """A looped decoder's cached call at a count of its passes given per row (`DecoderState.passes`, a
+    serving step's slots), one row held out of it (`coordinates`' `valid`: a finished slot, its count the
+    last request's): no later pass the held row's count alone reaches runs, each switched off
+    (`loop_window.counted_passes`), and the drawing row's logits are those its count gives every row (row
+    17544: a finished slot's count of three ran every later request's step through three passes)."""
+    from dew.nn.backbones import loop_window
+
+    branches = []
+    counted_branch = loop_window.counted_branch
+
+    def recorded(step, passes, backprop_steps):
+        # Each later pass's branch as the call runs it: 0 where it skips the pass for every row.
+        index = counted_branch(step, passes, backprop_steps)
+        jax.debug.callback(lambda taken, step=step: branches.append((step, int(taken))), index)
+        return index
+
+    monkeypatch.setattr(loop_window, "counted_branch", recorded)
+    layers, loop, _ = COUNTED_LOOPS["its own caches"]
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": layers},
+                              dtype="float32", loop=loop)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = model.init(jax.random.key(0), prompts)
+
+    def stepped(passes) -> np.ndarray:
+        cache = allocated_cache(model, params, 2)
+        _, held = model.apply({**params, "cache": cache}, prompts, decode=True, mutable=["cache"],
+                              loop_passes=jnp.asarray(passes, jnp.int32))
+        branches.clear()
+        logits, _ = model.apply({**params, "cache": held["cache"]}, jnp.asarray([[7], [8]]), decode=True,
+                                mutable=["cache"], loop_passes=jnp.asarray(passes, jnp.int32),
+                                coordinates=coordinates(valid=jnp.asarray([[True], [False]])))
+        jax.effects_barrier()
+        return np.asarray(logits[0])
+
+    held_out = stepped([1, loop.steps])
+    assert branches and all(taken == 0 for _, taken in branches), branches
+    np.testing.assert_array_equal(held_out, stepped([1, 1]))
+
+
 def _cached_walk(model, params, prompts, count: int, steps: int = 4) -> np.ndarray:
     """`prompts` and `model`'s greedy continuation of `steps` tokens through its decode cache, every call at a
     count of its loop's passes it knows as it traces (`run_loop`'s int `passes`, a draft's)."""
