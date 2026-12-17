@@ -48,8 +48,10 @@ def settled(*values) -> Iterator[None]:
     read them before its wait (`dependent`'s `roles`). An engine states its own weight allocations alone,
     unchanged and ready: a reload's upload finished before it states the new ones, none donated, written in
     place or aliased by an output. A value derived in the program (a cast, a reshape, a dequantization, a
-    shard_map's local view) is another object, never settled. A frozen page is not settled for being an
-    entry operand."""
+    shard_map's local view) is another object, never settled, but for a launch's reading of a settled matrix
+    as it lies, its same bytes (`settled_view`: a dense matrix as its one group, which
+    `compiling.settled_reads` holds to the entry parameter, a copy refused), and a retrace's fresh tracers of
+    settled values (`settled_through`). A frozen page is not settled for being an entry operand."""
     with scoped(_SETTLED, (*_SETTLED.get(), *values)):
         yield
 
