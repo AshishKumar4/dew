@@ -9,12 +9,18 @@ mixes before the inverse, both the caller's (a token's few values), so
 
     dstreams = scaled @ table + coeff * streams,    dtable = scaled.T @ streams,
 
-one column walk of the streams (`rows.column_walk`): a token's tiles and its scalars, the table's rows a
-column tile read once a program and its gradient's rows summed in its registers across the program's tokens;
-the streams' parts a program's share at a time where a part's table rows and gradient rows past them fill a
-thread's registers (`ColumnWalk.groups`: each part's terms its own)."""
+column walks of the streams (`rows.column_walk`, `_plan`): a token's tiles and its scalars, the table's rows
+a column tile read once a program and its gradient's rows summed in its registers across the program's
+tokens. One walk makes both where a share of the parts holds its table and gradient rows in a thread's
+registers (four streams' 24 mixes); else the cotangent and the gradient walk apart, each over its mixes a
+share at a time as `mixed_sources` walks its table rows: the cotangent's shares in turn, each adding its
+mixes' terms to the fp32 sum of the shares before it (the first the coefficient's term, the last rounding
+once), and the gradient's, each its own mixes' rows. The streams' parts are a program's share at a time
+within a walk (`ColumnWalk.groups`: each part's terms its own)."""
 
+import dataclasses
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -33,26 +39,17 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, inter
     mesh's shards' too).
 
     `streams` `[..., parts, width]`; `scaled` `[..., mixes]` and `coeff` `[...]` a token's (the module
-    docstring's); `table` `[mixes, parts * width]`. On a GPU one launch (`rows.column_walk`) where its walk
-    fits (`fits`), elsewhere XLA's arithmetic of the same. `axes`, the streams' logical axes, which place
+    docstring's); `table` `[mixes, parts * width]`. On a GPU its walks (`_plan`), elsewhere XLA's arithmetic
+    of the same. `axes`, the streams' logical axes, which place
     each shard's whole rows where a mesh splits them (`norm_swiglu.whole_rows`)."""
     parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
     walked = interpret is not None or generation.backend() == "gpu"
-    if walked and not fits(parts, table.shape[0]):
-        raise ValueError(f"a map's reverse of {table.shape[0]} mixes holds more tiles than a thread's "
-                         "registers a part at a time (`fits`)")
     reverse = functools.partial(_reverse, parts=parts, width=width, out=out, walked=walked,
                                 interpret=interpret)
     if not walked or not automatic_axes():
         return reverse(streams, scaled, coeff, table)
     return _per_shard(reverse, (streams, scaled, coeff, table), axes)
-
-
-def fits(parts: int, mixes: int) -> bool:
-    """Whether a map's reverse of `parts` streams and `mixes` mixes walks on a GPU: some share of its parts
-    holds its tiles in a thread's registers (`_groups`)."""
-    return _groups(parts, mixes) is not None
 
 
 def _per_shard(reverse, operands, axes) -> tuple[jax.Array, jax.Array]:
@@ -98,44 +95,109 @@ def _reverse(streams, scaled, coeff, table, *, parts: int, width: int, out, walk
 
 
 def _walked(flat, scaled, coeff, table, *, parts: int, width: int, out, interpret):
-    """The reverse's column walk: a token's streams read a part's tile each, the table's rows `[parts * mixes,
-    width]` part-major (a part's rows a program's share's), the streams' cotangent written and the table's
-    gradient summed a program each, its parts a share at a time where they fill a thread's registers."""
+    """The reverse's column walks in turn (`_plan`), each its mixes' table rows `[parts * mixes, width]`
+    part-major (a part's rows a program's share's): a cotangent pass adds its mixes' terms to the shares'
+    fp32 sum before it (`chained`), the first the coefficient's term, the last rounding to `out`; a gradient
+    pass sums its mixes' rows of the map's gradient."""
     mixes = table.shape[0]
-    # Row `p * mixes + k` the map's row `k` at part `p`'s columns: a part's rows one share's.
-    laid = table.reshape(mixes, parts, width).transpose(1, 0, 2).reshape(parts * mixes, width)
-    groups = _groups(parts, mixes)
-    assert groups is not None  # `mixes_reverse` asked `fits` first
-    walk = _walk(parts, mixes, groups, out)
+    cotangent, gradients = None, {}
+    for walk in _plan(parts, mixes, out):
+        count, taken = len(walk.mixes), slice(walk.mixes.start, walk.mixes.stop)
+        # Row `p * count + k` the pass's `k`th mix's at part `p`'s columns: a part's rows one share's.
+        laid = table[taken].reshape(count, parts, width).transpose(1, 0, 2).reshape(parts * count, width)
 
-    def body(parts_read, values, table_tiles):
-        (streams,), (scaled_row, (coeff_row,)) = parts_read, values
-        outs = tuple(functools.reduce(jnp.add, (scaled_row[k] * table_tiles[0][j * mixes + k]
-                                                for k in range(mixes))) + coeff_row * stream
-                     for j, stream in enumerate(streams))
+        def body(parts_read, values, table_tiles, walk=walk, count=count):
+            streams, *prior = parts_read
+            scaled_row, *coeff_row = values
+            made = ()
+            if walk.cotangent:
+                made = (tuple(functools.reduce(jnp.add, [
+                    *(scaled_row[k] * table_tiles[0][j * count + k] for k in range(count)),
+                    *((coeff_row[0][0] * stream,) if walk.first else ()),
+                    *((prior[0][j],) if walk.chained else ())]) for j, stream in enumerate(streams)),)
 
-        def contributions():
-            # Each made as the walk adds it to its accumulator: none held beside the others.
-            for stream in streams:
-                yield from (scaled_row[k] * stream for k in range(mixes))
+            def contributions():
+                # Each made as the walk adds it to its accumulator: none held beside the others.
+                for stream in streams:
+                    yield from (scaled_row[k] * stream for k in range(count))
 
-        return (outs,), (), contributions()
+            return made, (), contributions() if walk.gradient else ()
 
-    (dstreams,), _, (partials,) = rows.column_walk((flat,), (scaled, coeff), (laid,), body, walk, width=width,
-                                                   name="stream_map_reverse", interpret=interpret)
-    dtable = jnp.sum(partials, axis=0).reshape(parts, mixes, width).transpose(1, 0, 2)
-    return dstreams, dtable.reshape(mixes, parts * width)
+        made, _, summed = rows.column_walk(
+            (flat, *((cotangent,) if walk.chained else ())),
+            (scaled[:, taken], *((coeff,) if walk.cotangent and walk.first else ())),
+            (laid,) if walk.cotangent else (), body, walk.columns(parts, out), width=width,
+            name="stream_map_reverse" if walk.cotangent else "stream_map_gradient", interpret=interpret)
+        cotangent = made[0] if walk.cotangent else cotangent
+        if walk.gradient:
+            rows_of = jnp.sum(summed[0], axis=0).reshape(parts, count, width).transpose(1, 0, 2)
+            gradients[walk.mixes.start] = rows_of.reshape(count, parts * width)
+    dtable = jnp.concatenate([gradients[start] for start in sorted(gradients)], axis=0)
+    return cotangent, dtable
 
 
-def _walk(parts: int, mixes: int, groups: int, out=jnp.float32) -> rows.ColumnWalk:
-    """The reverse's walk of `parts` streams and `mixes` mixes, its parts `groups` shares."""
-    return rows.ColumnWalk(rowed=(parts,), scalars=(mixes, 1), tables=(parts * mixes,),
-                           outputs=((parts, out),), sums=0, accumulated=(parts * mixes,), groups=groups)
+@dataclasses.dataclass(frozen=True)
+class _Pass:
+    """One walk of a map's reverse (`_plan`): its `mixes`, whether it writes the streams' cotangent of them
+    (`cotangent`: their table rows held, its `first` pass adding the coefficient's term, its `last` rounding
+    to the cotangent's dtype, every other pass's fp32) and sums their rows of the map's gradient
+    (`gradient`), its parts in `groups` shares."""
+
+    mixes: range
+    cotangent: bool
+    gradient: bool
+    first: bool = True
+    last: bool = True
+    groups: int = 1
+
+    @property
+    def chained(self) -> bool:
+        """Whether the pass adds the fp32 sum of the cotangent's passes before it."""
+        return self.cotangent and not self.first
+
+    def columns(self, parts: int, out) -> rows.ColumnWalk:
+        count = len(self.mixes)
+        return rows.ColumnWalk(
+            rowed=(parts, parts) if self.chained else (parts,),
+            scalars=(count, 1) if self.cotangent and self.first else (count,),
+            tables=(parts * count,) if self.cotangent else (),
+            outputs=((parts, out if self.last else jnp.float32),) if self.cotangent else (), sums=0,
+            accumulated=(parts * count,) if self.gradient else (), groups=self.groups)
 
 
-def _groups(parts: int, mixes: int) -> int | None:
-    """The fewest shares of the parts (a divisor of them) whose walk (`_walk`) holds its tiles in a thread's
-    registers at its narrowest tile (`rows.column_tiles`); None where not even a part's does."""
+def _plan(parts: int, mixes: int, out=jnp.float32) -> tuple[_Pass, ...]:
+    """The reverse's passes, each at the fewest shares of the parts (a divisor of them) whose tiles a
+    thread's registers hold at its narrowest tile (`rows.column_tiles`): one pass making both where its
+    every mix fits (four streams' 24 mixes); else the cotangent's passes and the gradient's, each over the
+    most mixes a pass of one part holds (eight streams' 80 mixes a pass each), split evenly where they are
+    fewer than the mixes (`HyperConnections(hc_mult=10)`'s 120, two passes each)."""
     budget = rows.column_tiles()
-    return next((groups for groups in range(1, parts + 1)
-                 if parts % groups == 0 and _walk(parts, mixes, groups).live <= budget), None)
+
+    def fewest(walk: _Pass) -> _Pass | None:
+        return next((shared for groups in range(1, parts + 1) if parts % groups == 0
+                     for shared in (dataclasses.replace(walk, groups=groups),)
+                     if shared.columns(parts, out).live <= budget), None)
+
+    if (both := fewest(_Pass(range(mixes), cotangent=True, gradient=True))) is not None:
+        return (both,)
+
+    def passes(cotangent: bool) -> list[_Pass]:
+        def one_part(count: int) -> bool:
+            # A first and a chained pass of one part each: the coefficient's register or the sum's tile.
+            alike = (_Pass(range(count), cotangent, not cotangent, first=first, groups=parts)
+                     for first in (True, False))
+            return all(walk.columns(parts, out).live <= budget for walk in alike)
+
+        most = next(count for count in range(mixes, 0, -1) if one_part(count))
+        shares = math.ceil(mixes / most)
+        size = math.ceil(mixes / shares)
+        starts = range(0, mixes, size)
+        found = []
+        for start in starts:
+            walk = fewest(_Pass(range(start, min(start + size, mixes)), cotangent, not cotangent,
+                                first=start == 0, last=start == starts[-1]))
+            assert walk is not None  # it holds one part's at least (`one_part`)
+            found.append(walk)
+        return found
+
+    return (*passes(cotangent=True), *passes(cotangent=False))
