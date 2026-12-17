@@ -481,17 +481,17 @@ fn broadcast_two_shapes(lhs: &[usize], rhs: &[usize]) -> Option<Vec<usize>> {
     };
     let lhs_off = max_rank - lhs.len();
     let rhs_off = max_rank - rhs.len();
-    let mut out = Vec::with_capacity(max_rank);
+    let mut out = vec![0usize; max_rank];
     let mut i = 0usize;
     while i < max_rank {
         let ld = if i >= lhs_off { lhs[i - lhs_off] } else { 1 };
         let rd = if i >= rhs_off { rhs[i - rhs_off] } else { 1 };
         if ld == rd {
-            out.push(ld);
+            out[i] = ld;
         } else if ld == 1 {
-            out.push(rd);
+            out[i] = rd;
         } else if rd == 1 {
-            out.push(ld);
+            out[i] = ld;
         } else {
             return None;
         }
@@ -661,23 +661,29 @@ fn validate_dot_shapes(
                 }
                 ci += 1;
             }
-            let mut out = Vec::with_capacity(ls.len() + rs.len());
+            let lhs_free = ls.len() - dot.lhs_batch.len() - dot.lhs_contracted.len();
+            let rhs_free = rs.len() - dot.rhs_batch.len() - dot.rhs_contracted.len();
+            let mut out = vec![0usize; dot.lhs_batch.len() + lhs_free + rhs_free];
+            let mut pos = 0usize;
             let mut k = 0usize;
             while k < dot.lhs_batch.len() {
-                out.push(ls[dot.lhs_batch[k]]);
+                out[pos] = ls[dot.lhs_batch[k]];
+                pos += 1;
                 k += 1;
             }
             let mut la = 0usize;
             while la < ls.len() {
                 if !lu[la] {
-                    out.push(ls[la]);
+                    out[pos] = ls[la];
+                    pos += 1;
                 }
                 la += 1;
             }
             let mut ra = 0usize;
             while ra < rs.len() {
                 if !ru[ra] {
-                    out.push(rs[ra]);
+                    out[pos] = rs[ra];
+                    pos += 1;
                 }
                 ra += 1;
             }
@@ -737,11 +743,13 @@ fn validate_reduce_shape(
         reduced[ax] = true;
         i += 1;
     }
-    let mut out = Vec::with_capacity(rank - axes.len());
+    let mut out = vec![0usize; rank - axes.len()];
+    let mut pos = 0usize;
     let mut a = 0usize;
     while a < rank {
         if !reduced[a] {
-            out.push(xs[a]);
+            out[pos] = xs[a];
+            pos += 1;
         }
         a += 1;
     }
@@ -792,10 +800,10 @@ fn validate_shaped_op(
                     kind: "transpose",
                 });
             }
-            let mut out = Vec::with_capacity(xs.len());
+            let mut out = vec![0usize; xs.len()];
             let mut i = 0usize;
             while i < perm.len() {
-                out.push(xs[perm[i]]);
+                out[i] = xs[perm[i]];
                 i += 1;
             }
             Ok(Some(out))
@@ -833,11 +841,13 @@ fn validate_shaped_op(
                 dropped[ax] = true;
                 i += 1;
             }
-            let mut out = Vec::with_capacity(xs.len() - dims.len());
+            let mut out = vec![0usize; xs.len() - dims.len()];
+            let mut pos = 0usize;
             let mut a = 0usize;
             while a < xs.len() {
                 if !dropped[a] {
-                    out.push(xs[a]);
+                    out[pos] = xs[a];
+                    pos += 1;
                 }
                 a += 1;
             }
@@ -2518,28 +2528,30 @@ mod kani_proofs {
         kani::assume(n <= 3);
         let m: usize = kani::any();
         kani::assume(m <= 4);
-        let mut ops = Vec::with_capacity(n);
-        let mut indptr = Vec::with_capacity(n + 1);
-        let mut indices = Vec::with_capacity(m);
-        let mut i = 0usize;
-        while i < n {
-            ops.push(CheckedOp::IntLit(0));
-            i += 1;
-        }
-        let mut j = 0usize;
-        while j <= n {
-            let p: usize = kani::any();
-            kani::assume(p <= 5);
-            indptr.push(p);
-            j += 1;
-        }
-        let mut k = 0usize;
-        while k < m {
-            let ch: usize = kani::any();
-            kani::assume(ch <= 4);
-            indices.push(ch);
-            k += 1;
-        }
+        let ops = vec![CheckedOp::IntLit(0); n];
+        let p0: usize = kani::any();
+        let p1: usize = kani::any();
+        let p2: usize = kani::any();
+        let p3: usize = kani::any();
+        kani::assume(p0 <= 5 && p1 <= 5 && p2 <= 5 && p3 <= 5);
+        let indptr = match n {
+            0 => vec![p0],
+            1 => vec![p0, p1],
+            2 => vec![p0, p1, p2],
+            _ => vec![p0, p1, p2, p3],
+        };
+        let c0: usize = kani::any();
+        let c1: usize = kani::any();
+        let c2: usize = kani::any();
+        let c3: usize = kani::any();
+        kani::assume(c0 <= 4 && c1 <= 4 && c2 <= 4 && c3 <= 4);
+        let indices = match m {
+            0 => vec![],
+            1 => vec![c0],
+            2 => vec![c0, c1],
+            3 => vec![c0, c1, c2],
+            _ => vec![c0, c1, c2, c3],
+        };
         let root: usize = kani::any();
         kani::assume(root <= 4);
         let dag = CheckedDag {
@@ -2573,23 +2585,19 @@ mod kani_proofs {
         let lr: usize = kani::any();
         let rr: usize = kani::any();
         kani::assume(lr <= 3 && rr <= 3);
-        let mut lhs = Vec::with_capacity(lr);
-        let mut rhs = Vec::with_capacity(rr);
-        let mut i = 0usize;
-        while i < lr {
-            let d: usize = kani::any();
-            kani::assume(d <= 8);
-            lhs.push(d);
-            i += 1;
-        }
-        let mut j = 0usize;
-        while j < rr {
-            let d: usize = kani::any();
-            kani::assume(d <= 8);
-            rhs.push(d);
-            j += 1;
-        }
-        if let Some(out) = broadcast_two_shapes(&lhs, &rhs) {
+        let l0: usize = kani::any();
+        let l1: usize = kani::any();
+        let l2: usize = kani::any();
+        kani::assume(l0 <= 8 && l1 <= 8 && l2 <= 8);
+        let r0: usize = kani::any();
+        let r1: usize = kani::any();
+        let r2: usize = kani::any();
+        kani::assume(r0 <= 8 && r1 <= 8 && r2 <= 8);
+        let lhs_arr = [l0, l1, l2];
+        let rhs_arr = [r0, r1, r2];
+        let lhs = &lhs_arr[..lr];
+        let rhs = &rhs_arr[..rr];
+        if let Some(out) = broadcast_two_shapes(lhs, rhs) {
             assert!(lhs.is_empty() || rhs.is_empty() || lhs.len() == rhs.len());
             let expected_rank = if lr >= rr { lr } else { rr };
             assert!(out.len() == expected_rank);
@@ -2613,22 +2621,26 @@ mod kani_proofs {
         let lr: usize = kani::any();
         let rr: usize = kani::any();
         kani::assume(lr <= 3 && rr <= 3);
-        let mut ls = Vec::with_capacity(lr);
-        let mut rs = Vec::with_capacity(rr);
-        let mut i = 0usize;
-        while i < lr {
-            let d: usize = kani::any();
-            kani::assume(d <= 8);
-            ls.push(d);
-            i += 1;
-        }
-        let mut j = 0usize;
-        while j < rr {
-            let d: usize = kani::any();
-            kani::assume(d <= 8);
-            rs.push(d);
-            j += 1;
-        }
+        let l0: usize = kani::any();
+        let l1: usize = kani::any();
+        let l2: usize = kani::any();
+        kani::assume(l0 <= 8 && l1 <= 8 && l2 <= 8);
+        let r0: usize = kani::any();
+        let r1: usize = kani::any();
+        let r2: usize = kani::any();
+        kani::assume(r0 <= 8 && r1 <= 8 && r2 <= 8);
+        let ls = match lr {
+            0 => vec![],
+            1 => vec![l0],
+            2 => vec![l0, l1],
+            _ => vec![l0, l1, l2],
+        };
+        let rs = match rr {
+            0 => vec![],
+            1 => vec![r0],
+            2 => vec![r0, r1],
+            _ => vec![r0, r1, r2],
+        };
         let lc: usize = kani::any();
         let rc: usize = kani::any();
         let lb: usize = kani::any();
@@ -2644,8 +2656,10 @@ mod kani_proofs {
             rhs_dtype_id: Some(1),
             made_dtype_id: Some(1),
         };
-        let res = validate_dot_shapes(0, &dot, &Some(ls.clone()), &Some(rs.clone()));
-        if let Ok(Some(out)) = res {
+        let lhs_opt = Some(ls);
+        let rhs_opt = Some(rs);
+        let res = validate_dot_shapes(0, &dot, &lhs_opt, &rhs_opt);
+        if let (Ok(Some(out)), Some(ls), Some(rs)) = (res, &lhs_opt, &rhs_opt) {
             assert!(lc < lr && rc < rr);
             assert!(ls[lc] == rs[rc]);
             if has_b {
@@ -2664,20 +2678,19 @@ mod kani_proofs {
     fn kani_validate_reduce_shape_sound_and_panic_free() {
         let rank: usize = kani::any();
         kani::assume(rank <= 3);
-        let mut xs = Vec::with_capacity(rank);
-        let mut i = 0usize;
-        while i < rank {
-            let d: usize = kani::any();
-            kani::assume(d <= 8);
-            xs.push(d);
-            i += 1;
-        }
+        let d0: usize = kani::any();
+        let d1: usize = kani::any();
+        let d2: usize = kani::any();
+        kani::assume(d0 <= 8 && d1 <= 8 && d2 <= 8);
+        let xs_arr = [d0, d1, d2];
+        let xs = &xs_arr[..rank];
         let ax0: i64 = kani::any();
         let ax1: i64 = kani::any();
         kani::assume((-1..=4).contains(&ax0) && (-1..=4).contains(&ax1));
         let two: bool = kani::any();
-        let axes = if two { vec![ax0, ax1] } else { vec![ax0] };
-        if let Ok(out) = validate_reduce_shape(0, &xs, &axes) {
+        let axes_arr = [ax0, ax1];
+        let axes = if two { &axes_arr[..2] } else { &axes_arr[..1] };
+        if let Ok(out) = validate_reduce_shape(0, xs, axes) {
             assert!(out.len() == rank - axes.len());
             assert!(ax0 >= 0 && (ax0 as usize) < rank);
             if two {
@@ -2691,14 +2704,11 @@ mod kani_proofs {
     fn kani_validate_shaped_op_sound_and_panic_free() {
         let rank: usize = kani::any();
         kani::assume(rank <= 2);
-        let mut xs = Vec::with_capacity(rank);
-        let mut i = 0usize;
-        while i < rank {
-            let d: usize = kani::any();
-            kani::assume(d <= 4);
-            xs.push(d);
-            i += 1;
-        }
+        let x0: usize = kani::any();
+        let x1: usize = kani::any();
+        kani::assume(x0 <= 4 && x1 <= 4);
+        let xs_arr = [x0, x1];
+        let xs = &xs_arr[..rank];
         let kind_tag: u8 = kani::any();
         kani::assume(kind_tag <= 4);
         let shaped_kind = match kind_tag {
@@ -2734,22 +2744,22 @@ mod kani_proofs {
             is_bool_unary: false,
             is_abs_unary: false,
             shaped_kind,
-            shaped_dims: shaped_dims.clone(),
+            shaped_dims,
             shaped_axes,
         };
-        let res = validate_shaped_op(0, &param, &xs);
+        let res = validate_shaped_op(0, &param, xs);
         if shaped_kind == ShapedOpKind::Other {
             assert!(res.is_err());
         } else if let Ok(Some(out)) = res
             && shaped_kind == ShapedOpKind::Reshape
         {
-            assert!(out.len() == shaped_dims.len());
+            assert!(out.len() == param.shaped_dims.len());
             let mut k = 0usize;
             while k < out.len() {
-                assert!(out[k] == shaped_dims[k]);
+                assert!(out[k] == param.shaped_dims[k]);
                 k += 1;
             }
-            match (checked_shape_product(0, &xs), checked_shape_product(0, &out)) {
+            match (checked_shape_product(0, xs), checked_shape_product(0, &out)) {
                 (Ok(a), Ok(b)) => assert!(a == b),
                 _ => unreachable!("small reshape dimensions cannot overflow u64"),
             }
