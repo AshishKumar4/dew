@@ -124,13 +124,13 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
         except RuntimeError:
             outcome["refused"] = True
 
-    submitter = threading.Thread(target=submitted)
+    submitter = threading.Thread(target=submitted, daemon=True)
     submitter.start()
     # Armed once the serving thread's first turn looked and found nothing: its next look is the one the close
     # wakes, after the close marked the engine closed.
     assert seen.wait(timeout=30)
     armed.set()
-    closer = threading.Thread(target=engine.close)
+    closer = threading.Thread(target=engine.close, daemon=True)
     closer.start()
     for thread in (closer, submitter):
         thread.join(timeout=60)
