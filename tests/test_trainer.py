@@ -290,8 +290,7 @@ class FailingWarm(Regression):
 def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluations():
     """A run whose validation warm beside training fails (`Evaluator.warmed`) ends no run: the failure is
     said where the run next waits for its evaluations, counted once to the tracker (`evaluation/failures`),
-    and every evaluation then compiles its programs itself and scores; with `evaluation_faults="raise"` the
-    warm's failure ends the run."""
+    and every evaluation then compiles its programs itself and scores."""
     tracker = RecordingTracker()
     state = make_trainer(objective=FailingWarm(), tracker=tracker).fit(
         dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
@@ -300,10 +299,18 @@ def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluatio
                 if "evaluation/failures" in scalars]
     scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
     assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
+
+
+def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_first(tmp_path):
+    """A run whose validation warm beside training fails, the failure ending it (`evaluation_faults="raise"`)
+    where it next waits for its evaluations, at a step whose checkpoint falls due there: the step's checkpoint
+    lands before the failure ends the run, which loses none of its training (row 17617: the wait for the warm
+    raised before the step's save)."""
     raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
     with pytest.raises(RuntimeError):
-        make_trainer(objective=FailingWarm(), advanced=raising).fit(dataset(val=val_batches(3)), steps=6,
-                                                                    log_every=1, eval_every=2)
+        make_trainer(tmp_path, objective=FailingWarm(), advanced=raising).fit(
+            dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2, checkpoint_every=2)
+    assert list(Checkpoints(str(tmp_path / "run")).committed()) == [2]
 
 
 def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):

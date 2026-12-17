@@ -2102,14 +2102,22 @@ class Trainer(Generic[Loss, Effects]):
         B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and landed
         first, else not run."""
         checkpoints, current = self.checkpoints, run.current
-        run.wait_for_evaluation(interval)
         ranked = plan.saved_suites(paused=paused) if scored else ()
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
+        if checkpoints is not None and saving:
+            # A save due here lands before anything that may fail, the wait for a warm beside training
+            # raising its failure among them (`evaluation_faults="raise"`, row 17617): whole where its
+            # scoring may yet compile on the live path, a warm in flight having compiled none yet.
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False,
+                        full=paused or not run.scores_compiled(rung, suites))
+            checkpoints.wait()
+        run.wait_for_evaluation(interval)
         live = not run.scores_compiled(rung, suites)
-        if checkpoints is not None and (saving or live):
-            # Its save landed before the evaluation scoring it, which then loses no training if it fails.
-            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused or live)
+        if checkpoints is not None and live:
+            # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
+            # due save above where it was one.
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
             checkpoints.wait()
             if live and (interval.resumable != current or checkpoints.lost(current)):
                 # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
