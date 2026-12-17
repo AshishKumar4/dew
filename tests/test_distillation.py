@@ -377,16 +377,19 @@ def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another
     assert training_differs(earlier, record) and not training_differs(record, record)
 
 
-def vocabulary_products(jaxpr, vocab: int) -> int:
-    """The products of `jaxpr`, at any depth, that make a row of logits over the `vocab` (a head's), as a
-    call runs them: a branch of a `cond` alone, the one that runs the most."""
+def traced_head_products(jaxpr) -> int:
+    """The head products of `jaxpr`, at any depth, as a call runs them (a branch of a `cond` alone, the one
+    that runs the most): each `[tokens, features] @ [columns, features].T` (`chunked._tile_logits`), its
+    states against a tile of a head's table, contracted on both operands' last axis."""
     count = 0
     for equation in jaxpr.eqns:
-        if equation.primitive.name == "dot_general" and equation.outvars[0].aval.shape[-1:] == (vocab,):
+        shapes = [variable.aval.shape for variable in equation.invars]
+        if (equation.primitive.name == "dot_general" and [len(shape) for shape in shapes] == [2, 2]
+                and equation.params["dimension_numbers"] == (((1,), (1,)), ((), ()))):
             count += 1
         inner = [getattr(held, "jaxpr", held) for param in equation.params.values()
                  for held in (param if isinstance(param, (tuple, list)) else (param,))]
-        counts = [vocabulary_products(held, vocab) for held in inner if hasattr(held, "eqns")]
+        counts = [traced_head_products(held) for held in inner if hasattr(held, "eqns")]
         if counts:
             count += max(counts) if equation.primitive.name == "cond" else sum(counts)
     return count
@@ -394,10 +397,11 @@ def vocabulary_products(jaxpr, vocab: int) -> int:
 
 def test_a_tiled_distillation_reads_each_head_once_and_leaves_out_what_its_whole_logits_do():
     """A tiled distillation scores the student's loss (its z-loss among it), the teacher's and the full KL in
-    one pass over the two heads, each head's product traced once (row 17327: four, the student's loss, the
-    teacher's and the KL's two), over a prompt every row starts with, whose slice of positions weighs
-    nothing and is skipped, and positions where the teacher's states are not finite (a token it embeds as
-    NaN): it leaves out the positions the whole logits leave out, and the student's gradient is finite. Its
+    one pass over the two heads, each head's product traced once (row 17327: the student's loss, the
+    teacher's and the KL each traced their own), over a prompt every row starts with, whose slice of
+    positions weighs nothing and is skipped, and positions where the teacher's states are not finite (a token
+    it embeds as NaN): it leaves out the positions the whole logits leave out, and the student's gradient is
+    finite. Its
     terms and gradient are the whole logits' as check 1 holds them against the reference
     (`test_the_loss_and_its_terms_match_the_maxtext_reference`, `..._gradient_...`, tiled)."""
     arrays = fixture()
@@ -418,8 +422,8 @@ def test_a_tiled_distillation_reads_each_head_once_and_leaves_out_what_its_whole
 
     whole = float(jax.jit(nonfinite)(params))
     assert objective.tile_head(TILE) is not None
-    assert vocabulary_products(jax.make_jaxpr(lambda params: objective.scalar_loss(
-        params, batch, step_at())[0])(params).jaxpr, VOCAB) == 2
+    assert traced_head_products(jax.make_jaxpr(lambda params: objective.scalar_loss(
+        params, batch, step_at())[0])(params).jaxpr) == 2
     gradient = jax.jit(jax.grad(lambda trainable: objective.scalar_loss(
         {**params, "params": trainable}, batch, step_at())[0]))(params["params"])
     assert whole > 0 and float(jax.jit(nonfinite)(params)) == whole
