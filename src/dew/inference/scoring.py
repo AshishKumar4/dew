@@ -164,13 +164,6 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     Build one with `from_task`.
     """
 
-    arrived: Callable[[], None]
-    """Called after each submission: an `Engine` serving this kind wakes to it."""
-    admitting: Callable[[], contextlib.AbstractContextManager[None]]
-    """What a submission queues its request under (`dew.inference.engine.Kind.admitting`): an engine's fence
-    where one serves the server, none otherwise; each an instance's own, set as it is made, as a class's
-    callable would be bound as a method."""
-
     def __init__(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
                  rows: int | None = None) -> None:
         if rows is not None and rows < 1:
@@ -186,7 +179,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         self._waiting: Waiting[_Request[Row, Payload, Output, Answer]] = Waiting(
             "the server stopped after a step failed")
         """The requests waiting for a pass, or for the rest of their rows."""
-        self.arrived, self.admitting = _nothing, contextlib.nullcontext
+        self.arrived: Callable[[], None] = _nothing
+        self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self.pooled = self.mesh is not None and not jax.sharding.NamedSharding(
             self.mesh, jax.sharding.PartitionSpec()).is_fully_addressable
         """Whether its weights' mesh spans several processes (`Kind.pooled`), which an `Engine`, stepping a
