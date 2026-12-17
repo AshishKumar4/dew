@@ -292,10 +292,7 @@ class MosaicStepScaledGmm(_ScaledGmm):
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         within = SCALE_DEPTH % config.block_n == 0
-        # An epilogue that scales its windows loads its own CTA's scales (`step_scales.persisted`): no pair.
-        alone = config.cluster == 1 or not self._windowed(ba, config, target)
-        return (config.splits == 1 and not config.swapped and within and alone
-                and super().candidate(ba, config, target))
+        return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
 
     def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
         # An epilogue that scales its windows walks each tile's steps from its first: no tail parts them.
