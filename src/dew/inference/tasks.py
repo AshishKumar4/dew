@@ -1210,16 +1210,16 @@ _RESIDUAL_READS = "dew.nn.pass_rules:ResidualReads"
 """A residual-read rule's import path, as a loop's record names it (`Loop.rule`, a union's member)."""
 
 
-def _untimed_memory(held: Mapping[str, object]) -> Mapping[str, object] | None:
+def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
     """The fields of the residual-read rule `held` records (`dew.nn.pass_rules.ResidualReads`), by its class
     record or by its fields alone (every record of one holds its block size, its reads and the previous
     estimate's weight, which no messaged loop's `CrossPass` holds), where its memory lanes
     (`memory_lanes` past zero) state no `memory_timing`; None for any other mapping."""
     from dew.registry import class_record
 
-    named = class_record(held)
+    named, inner = class_record(held), held.get("fields")
     if named is not None:
-        fields = named[1] if named[0] == _RESIDUAL_READS else None
+        fields = inner if named[0] == _RESIDUAL_READS and isinstance(inner, dict) else None
     else:
         fields = held if {"block_size", "read_at", "previous_weight"} <= held.keys() else None
     if fields is None:
@@ -1230,27 +1230,27 @@ def _untimed_memory(held: Mapping[str, object]) -> Mapping[str, object] | None:
     return fields
 
 
-def _memory_timed(value: object, timing: str | None) -> tuple[object, int]:
+def _memory_timed(value: JSON, timing: str | None) -> tuple[JSON, int]:
     """`value` (a saved record's JSON) with each residual-read rule of memory lanes stating no timing in it,
     at any depth (`_untimed_memory`), stating `timing`, and how many it held; unchanged where `timing` is
     None."""
-    if isinstance(value, list | tuple):
+    if isinstance(value, list):
         walked = [_memory_timed(entry, timing) for entry in value]
-        return type(value)(entry for entry, _ in walked), sum(count for _, count in walked)
-    if not isinstance(value, Mapping):
+        return [entry for entry, _ in walked], sum(count for _, count in walked)
+    if not isinstance(value, dict):
         return value, 0
     walked = {key: _memory_timed(entry, timing) for key, entry in value.items()}
-    held = {key: entry for key, (entry, _) in walked.items()}
+    held: dict[str, JSON] = {key: entry for key, (entry, _) in walked.items()}
     count = sum(found for _, found in walked.values())
     if (fields := _untimed_memory(held)) is None:
         return held, count
     if timing is None:
         return held, count + 1
-    timed = {**fields, "memory_timing": timing}
+    timed: dict[str, JSON] = {**fields, "memory_timing": timing}
     return ({**held, "fields": timed} if fields is not held else timed), count + 1
 
 
-def record_needs_memory_timing(value: object) -> bool:
+def record_needs_memory_timing(value: JSON) -> bool:
     """Whether `value`, a saved record's JSON (a run's, a model's, a loop's, a rule's), holds a residual-read
     rule of memory lanes stating no `memory_timing` (`dew.nn.pass_rules.ResidualReads`, whose field a record
     before row 17554's predates): one its checkpoint says the timing of (its memory's tables' names,
@@ -1258,7 +1258,7 @@ def record_needs_memory_timing(value: object) -> bool:
     return _memory_timed(value, None)[1] > 0
 
 
-def with_record_memory_timing(value: object, timing: str) -> object:
+def with_record_memory_timing(value: JSON, timing: str) -> JSON:
     """`value`, a saved record's JSON, with each residual-read rule of memory lanes in it that states no
     `memory_timing` (`record_needs_memory_timing`) stating `timing` ('reader' or 'writer'), by its class
     record or by its fields alone; a rule stating one, and anything else, as it is."""

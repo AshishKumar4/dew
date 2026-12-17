@@ -22,6 +22,7 @@ from model_support import (
 )
 from reference_error import as_given, assert_as_exact, dew_path
 
+from dew._records import JSON
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -687,6 +688,7 @@ def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
     variables = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
     first, estimates = (state[REFINEMENT][name][0] for name in ("first", "estimates"))
+    assert isinstance(first, MemoryBank) and isinstance(estimates, MemoryBank)
     memory = CrossPassMemory(reads.read_at.rows, reads.memory_rows, reads.memory_lanes, looped.emb_features,
                              looped.norm_eps, mixed=reads.memory_mixed)
 
@@ -767,24 +769,36 @@ def test_a_memorys_timing_is_recorded_and_stated_where_a_saved_rule_states_none(
             ResidualReads(1, PassReads(3), **refused)
     loop = Loop(3, step_norm=False,
                 rule=ResidualReads(1, PassReads(3), memory_lanes=2, memory_timing="writer"))
-    record = to_record(loop, Loop)
-    assert from_record(Loop, record) == loop
+    assert from_record(Loop, to_record(loop, Loop)) == loop
 
-    def untimed(loop):
-        held = to_record(loop, Loop)
-        rule = held["rule"]["fields"]
-        return {**held, "rule": {**held["rule"], "fields": {key: value for key, value in rule.items()
-                                                            if key != "memory_timing"}}}
+    def entry(value: JSON, *path: str | int) -> JSON:
+        for key in path:
+            if isinstance(key, int) and isinstance(value, list):
+                value = value[key]
+            elif isinstance(key, str) and isinstance(value, dict):
+                value = value[key]
+            else:
+                raise AssertionError(f"{value!r} holds no {key!r}")
+        return value
+
+    def untimed(loop) -> dict[str, JSON]:
+        record = to_record(loop, Loop)
+        held, rule, fields = (entry(record, *path) for path in ((), ("rule",), ("rule", "fields")))
+        assert isinstance(held, dict) and isinstance(rule, dict) and isinstance(fields, dict)
+        kept = {key: value for key, value in fields.items() if key != "memory_timing"}
+        return {**held, "rule": {**rule, "fields": kept}}
 
     saved = untimed(loop)
-    assert from_record(Loop, saved).rule.memory_timing == "reader"
-    bare = saved["rule"]["fields"]
-    nested = {"model": {"fields": {"loop": saved, "rules": [bare]}}}
+    read = from_record(Loop, saved).rule
+    assert isinstance(read, ResidualReads) and read.memory_timing == "reader"
+    bare = entry(saved, "rule", "fields")
+    assert isinstance(bare, dict)
+    nested: JSON = {"model": {"fields": {"loop": saved, "rules": [bare]}}}
     assert record_needs_memory_timing(nested)
     stated = with_record_memory_timing(nested, "writer")
     assert not record_needs_memory_timing(stated)
-    assert from_record(Loop, stated["model"]["fields"]["loop"]) == loop
-    assert stated["model"]["fields"]["rules"][0] == {**bare, "memory_timing": "writer"}
+    assert from_record(Loop, entry(stated, "model", "fields", "loop")) == loop
+    assert entry(stated, "model", "fields", "rules", 0) == {**bare, "memory_timing": "writer"}
     kept = [to_record(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)), Loop),
             untimed(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3)))),
             to_record(Loop(3, step_norm=False, messages=CrossPass(block_size=1, memory_lanes=2)), Loop)]
