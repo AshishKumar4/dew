@@ -748,6 +748,21 @@ fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
             .get_item("prim_name")?
             .ok_or_else(|| val_err("param entry missing 'prim_name'"))?
             .extract()?;
+        let (registered_op, op_checked) = match d.get_item("prim_kind")? {
+            Some(kind_obj) => {
+                if kind_obj.is_none() {
+                    (None, true)
+                } else {
+                    let kind: String = kind_obj.extract()?;
+                    let sym: Option<String> = match d.get_item("prim_symbol")? {
+                        Some(v) if !v.is_none() => Some(v.extract()?),
+                        _ => None,
+                    };
+                    (sym.map(|s| (kind, s)), true)
+                }
+            }
+            None => (None, false),
+        };
         let reduce_axes: Vec<usize> = match d.get_item("reduce_axes")? {
             Some(v) if !v.is_none() => v.extract()?,
             _ => Vec::new(),
@@ -849,6 +864,8 @@ fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
         };
         out.push(ParamPriceInfo {
             prim_name,
+            registered_op,
+            op_checked,
             reduce_axes,
             convert_new_dtype,
             reduce_precision_bits,
@@ -1228,6 +1245,9 @@ fn build_price_spec(
         params: parse_params(params)?,
         literals,
         expected_roots,
+        states: Vec::new(),
+        allowed_state_sides: None,
+        rescaled_ops: Vec::new(),
     })
 }
 
@@ -2034,6 +2054,8 @@ impl PyRimeEGraph {
         checked=false,
         exact_step_budget=50_000,
         literals=None,
+        states=None,
+        rescaled_ops=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_derivation_plan<'py>(
@@ -2058,9 +2080,11 @@ impl PyRimeEGraph {
         checked: bool,
         exact_step_budget: usize,
         literals: Option<Vec<(Vec<usize>, String)>>,
+        states: Option<Vec<(Vec<usize>, String)>>,
+        rescaled_ops: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
-        let spec = build_price_spec(
+        let mut spec = build_price_spec(
             target,
             "walk",
             false,
@@ -2071,6 +2095,12 @@ impl PyRimeEGraph {
             literals,
             None,
         )?;
+        if let Some(st) = states {
+            spec.states = st;
+        }
+        if let Some(ro) = rescaled_ops {
+            spec.rescaled_ops = ro;
+        }
         let DerivationPlanResult {
             sat_report,
             accumulating,

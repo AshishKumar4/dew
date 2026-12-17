@@ -1335,6 +1335,12 @@ pub enum ShapedParamKind {
 #[derive(Debug, Clone)]
 pub struct ParamPriceInfo {
     pub prim_name: String,
+    /// When `op_checked` is true, holds the `(kind, symbol_or_monoid)` frozen by Python object
+    /// identity from `terms.OPERATIONS` (`None` = unregistered foreign primitive, rejected).
+    /// When `op_checked` is false (synthetic Rust/test payloads), `validate` resolves `prim_name`
+    /// strictly against the closed JAX primitive table.
+    pub registered_op: Option<(String, String)>,
+    pub op_checked: bool,
     pub reduce_axes: Vec<usize>,
     pub convert_new_dtype: Option<String>,
     pub reduce_precision_bits: Option<(u32, u32)>,
@@ -1364,6 +1370,15 @@ pub struct RegionPriceSpec {
     /// Optional frozen ordered `(shape, dtype)` contract for the region's output root(s), captured
     /// from `Region` BEFORE `egglog` runs (never derived from `egglog`'s own fact tables).
     pub expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
+    /// Frozen `(shape, dtype)` table for `TermState(slot, side)` entries (empty outside derivation
+    /// mode, so any `TermState` in an ordinary region is rejected).
+    pub states: Vec<(Vec<usize>, String)>,
+    /// Optional per-root allowed state-side bitmasks (`0b01` = side 0, `0b11` = sides 0 & 1) for
+    /// derivation bundles matching `derive._assembled` phase policies.
+    pub allowed_state_sides: Option<Vec<u8>>,
+    /// Exponential symbols (`"exp"`, `"exp2"`) permitted to back `TermBinary(..., "rescale", ...)`
+    /// in derivation mode when `declaration.rescale` is set (empty everywhere else).
+    pub rescaled_ops: Vec<String>,
 }
 
 impl RegionPriceSpec {
@@ -1534,7 +1549,7 @@ fn parse_f64_op(op: &str) -> Option<f64> {
     t.parse::<f64>().ok()
 }
 
-fn parse_string_op(op: &str) -> Option<String> {
+pub(crate) fn parse_string_op(op: &str) -> Option<String> {
     let trimmed = op.trim();
     if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
         return None;
@@ -3280,6 +3295,8 @@ mod tests {
         let params = vec![
             ParamPriceInfo {
                 prim_name: "mul".to_string(),
+                registered_op: Some(("binary".to_string(), "mul".to_string())),
+                op_checked: true,
                 reduce_axes: Vec::new(),
                 convert_new_dtype: None,
                 reduce_precision_bits: None,
@@ -3291,6 +3308,8 @@ mod tests {
             },
             ParamPriceInfo {
                 prim_name: "add".to_string(),
+                registered_op: Some(("binary".to_string(), "add".to_string())),
+                op_checked: true,
                 reduce_axes: Vec::new(),
                 convert_new_dtype: None,
                 reduce_precision_bits: None,
@@ -3312,6 +3331,9 @@ mod tests {
             params,
             literals: None,
             expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
 
         let region_program = r#"
@@ -3398,6 +3420,9 @@ mod tests {
                 params: Vec::new(),
                 literals: None,
                 expected_roots: None,
+                states: Vec::new(),
+                allowed_state_sides: None,
+                rescaled_ops: Vec::new(),
             };
             let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
             assert!(eval.can_prune());
@@ -3498,6 +3523,9 @@ mod tests {
                 params: Vec::new(),
                 literals: None,
                 expected_roots: None,
+                states: Vec::new(),
+                allowed_state_sides: None,
+                rescaled_ops: Vec::new(),
             };
             let canon = spec.sum_nodes_to_cost(&works, &[0, 1]).unwrap();
             for depth in 0..spec.num_levels() {
