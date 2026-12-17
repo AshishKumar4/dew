@@ -75,11 +75,19 @@ pub struct NonSmtAuditEntry {
     pub detail: String,
 }
 
-/// Audit of a set of rulesets: one disposition, an obligation or a classification, per
-/// `Action::Union`, each naming its ruleset, family, rule and action.
+/// One audited ruleset: the label its dispositions carry, its name, and how many rules it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditedRuleset {
+    pub label: String,
+    pub name: String,
+    pub rules: usize,
+}
+
+/// Audit of a set of rulesets: each ruleset audited, and one disposition, an obligation or a
+/// classification, per `Action::Union`, each naming its ruleset, family, rule and action.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmtAuditReport {
-    pub rulesets_audited: Vec<String>,
+    pub rulesets_audited: Vec<AuditedRuleset>,
     pub obligations: Vec<SmtObligation>,
     pub classified_non_smt: Vec<NonSmtAuditEntry>,
 }
@@ -116,7 +124,11 @@ impl SmtAuditReport {
 
     /// Disposes of every `Action::Union` of `rs`, audited under `label`.
     fn audit_ruleset(&mut self, label: &str, rs: &RulesetSpec) {
-        self.rulesets_audited.push(label.to_string());
+        self.rulesets_audited.push(AuditedRuleset {
+            label: label.to_string(),
+            name: rs.name.to_string(),
+            rules: rs.families.iter().map(|fam| fam.rules.len()).sum(),
+        });
         for fam in &rs.families {
             self.audit_family(label, fam.name, &fam.rules);
         }
@@ -710,7 +722,11 @@ pub fn check_runtime_ruleset(
     families: &[(String, Vec<RuleSpec>)],
 ) -> SmtAuditReport {
     let mut report = SmtAuditReport {
-        rulesets_audited: vec![ruleset_name.to_string()],
+        rulesets_audited: vec![AuditedRuleset {
+            label: ruleset_name.to_string(),
+            name: ruleset_name.to_string(),
+            rules: families.iter().map(|(_, rules)| rules.len()).sum(),
+        }],
         ..SmtAuditReport::default()
     };
     for (family, rules) in families {
@@ -853,6 +869,18 @@ mod tests {
         }
         built.sort();
         let report = audit_all_compiler_rulesets().unwrap();
+        let mut sets: Vec<_> = compiler_rulesets()
+            .iter()
+            .map(|rs| (rs.name.to_string(), rs.families.iter().map(|f| f.rules.len()).sum()))
+            .collect();
+        sets.sort();
+        let mut audited: Vec<_> = report
+            .rulesets_audited
+            .iter()
+            .map(|rs| (rs.name.clone(), rs.rules))
+            .collect();
+        audited.sort();
+        assert_eq!(audited, sets);
         let mut disposed: Vec<_> = report
             .obligations
             .iter()

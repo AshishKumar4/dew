@@ -897,8 +897,13 @@ class SmtNonSmtDict(TypedDict):
     reason: str
     detail: str
 
+class SmtAuditedRulesetDict(TypedDict):
+    label: str
+    name: str
+    rules: int
+
 class SmtAuditDict(TypedDict):
-    rulesets_audited: list[str]
+    rulesets_audited: list[SmtAuditedRulesetDict]
     obligations: list[SmtObligationDict]
     classified_non_smt: list[SmtNonSmtDict]
 
