@@ -130,6 +130,12 @@ it from the request's key (`with_rounding_keys`), zeros where none does."""
 _LIMITS = {"int8": 127.0, "float8_e4m3fn": E4M3_MAX}
 
 
+def _typed(leaf) -> None:
+    """A frozen leaf spec's `shape` as a tuple of ints and its `dtype` a NumPy dtype (`Opened`, `SlotLeaf`)."""
+    object.__setattr__(leaf, "shape", tuple(int(size) for size in leaf.shape))
+    object.__setattr__(leaf, "dtype", jnp.dtype(leaf.dtype))
+
+
 @dataclasses.dataclass(frozen=True)
 class Opened:
     """One decode-cache leaf as its holder opens it: its shape, its dtype, and what it holds before any
@@ -144,8 +150,7 @@ class Opened:
     fill: float | int | bool | Callable[[], jax.Array] = 0
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "shape", tuple(int(size) for size in self.shape))
-        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+        _typed(self)
 
     def __call__(self) -> jax.Array:
         if callable(self.fill):
@@ -498,7 +503,8 @@ def scale_shape(shape: tuple[int, ...], layout: KVCache) -> tuple[int, ...]:
 
 
 def _row_index(at: jax.Array, rows: jax.Array | None) -> jax.Array:
-    """The row of each of `at`'s `[R, K]` entries `[R, 1]`: `rows`' `[R]` where given, else row `r` its own."""
+    """The row of each of `at`'s `[R, K]` entries `[R, 1]`: `rows`' `[R]` where given, else row `r` its
+    own."""
     return (jnp.arange(at.shape[0]) if rows is None else rows)[:, None]
 
 
@@ -834,8 +840,7 @@ class SlotLeaf:
     per: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "shape", tuple(int(size) for size in self.shape))
-        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+        _typed(self)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1129,10 +1134,10 @@ class KVStore:
             return
         ids = jnp.arange(entries.shape[0]) if rows is None else rows
         ids = jnp.broadcast_to(ids[:, None], entries.shape)
-        per = dict(self.slot_leaves)[name].per
+        page = self.layout.page_size // dict(self.slot_leaves)[name].per
         groups = self.layout.groups if rows is None else 1
-        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, entries,
-                                                         self.layout.page_size // per, groups, layer))
+        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, entries, page, groups,
+                                                         layer))
 
     def entries(self, name: str, at: jax.Array | None = None, rows: jax.Array | None = None
                 ) -> jax.Array:
