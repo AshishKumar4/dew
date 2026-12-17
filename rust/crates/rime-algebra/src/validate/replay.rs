@@ -261,15 +261,19 @@ fn agreement(replay: &Replay, i: usize, s: usize) -> Result<(usize, usize, Level
 }
 
 /// Whether operator `op`'s result keeps the real value it has when operand `j` changes for one
-/// equal to it in the reals: only where `op` is known to read no more of that operand than its real
-/// value. A divisor's, `pow`'s base's, `atan2`'s, `rsqrt`'s and `integer_pow`'s zero sign, and a
-/// bitcast's or a bitwise operator's bits, are read; so is anything not listed.
+/// equal to it in the reals, for every dtype the kernel admits: only where `op` is known to read no
+/// more of that operand than its real value. A divisor's, `pow`'s base's, `atan2`'s and
+/// `integer_pow`'s zero sign, the side of a complex branch cut `log`, `log2`, `log1p`, `sqrt` and
+/// `rsqrt` take (−1+0i against −1−0i), and a bitcast's or a bitwise operator's bits, are read; so is
+/// anything not listed.
 fn respects_reals(op: CheckedOp, j: usize) -> bool {
     match op {
         CheckedOp::TermBinary(p) => match p {
-            BinaryPrim::Add | BinaryPrim::Sub | BinaryPrim::Mul | BinaryPrim::Max | BinaryPrim::Min => {
-                true
-            }
+            BinaryPrim::Add
+            | BinaryPrim::Sub
+            | BinaryPrim::Mul
+            | BinaryPrim::Max
+            | BinaryPrim::Min => true,
             BinaryPrim::Div => j != 1,
             _ => false,
         },
@@ -284,11 +288,7 @@ fn respects_reals(op: CheckedOp, j: usize) -> bool {
                 | UnaryPrim::Abs
                 | UnaryPrim::Exp
                 | UnaryPrim::Exp2
-                | UnaryPrim::Log
-                | UnaryPrim::Log2
-                | UnaryPrim::Log1p
                 | UnaryPrim::Expm1
-                | UnaryPrim::Sqrt
                 | UnaryPrim::Tanh
                 | UnaryPrim::Logistic
                 | UnaryPrim::Sin
@@ -1160,7 +1160,8 @@ mod tests {
 
     /// Terms: 0 `0`, 1 `x = leaf(0)`, 2 `1`, 3 `z = literal(1)`, 4 param `0`, 5 `x + z`, 6 `z + x`,
     /// 7 `sign(x + z)`, 8 `sign(x)`, 9 `2`, 10 `p = literal(2)`, 11 `3`, 12 `n = literal(3)`,
-    /// 13 `x / p`, 14 `x / n`, 15 `p / x`, 16 `n / x`.
+    /// 13 `x / p`, 14 `x / n`, 15 `p / x`, 16 `n / x`, 17 `4`, 18 `q = literal(4)`, 19 `5`,
+    /// 20 `r = literal(5)`, 21 `q' = literal(4)`, 22 `log(q)`, 23 `log(r)`, 24 `log(q')`.
     fn terms() -> CheckedDag {
         let ops = vec![
             CheckedOp::IntLit(0),
@@ -1180,8 +1181,16 @@ mod tests {
             CheckedOp::TermBinary(BinaryPrim::Div),
             CheckedOp::TermBinary(BinaryPrim::Div),
             CheckedOp::TermBinary(BinaryPrim::Div),
+            CheckedOp::IntLit(4),
+            CheckedOp::TermLiteral,
+            CheckedOp::IntLit(5),
+            CheckedOp::TermLiteral,
+            CheckedOp::TermLiteral,
+            CheckedOp::TermUnary(UnaryPrim::Log),
+            CheckedOp::TermUnary(UnaryPrim::Log),
+            CheckedOp::TermUnary(UnaryPrim::Log),
         ];
-        let kids: [&[usize]; 17] = [
+        let kids: [&[usize]; 25] = [
             &[],
             &[0],
             &[],
@@ -1199,6 +1208,14 @@ mod tests {
             &[1, 12, 4],
             &[10, 1, 4],
             &[12, 1, 4],
+            &[],
+            &[17],
+            &[],
+            &[19],
+            &[17],
+            &[18, 4],
+            &[20, 4],
+            &[21, 4],
         ];
         let mut child_indptr = vec![0];
         let mut child_indices = Vec::new();
@@ -1231,7 +1248,8 @@ mod tests {
             step_indptr.push(step_args.len());
         }
         // Seeds: 0 `z` is zero, 1 `x + z` has a shape, 2 `x + z` is zero, 3 `z + x` and `x + z`
-        // equal in the reals, 4 `p` (+0) and `n` (−0) equal in the reals.
+        // equal in the reals, 4 `p` (+0) and `n` (−0) equal in the reals, 5 `q` (−1+0i) and `r`
+        // (−1−0i) equal in the reals, 6 `q` and `q'` bit for bit (the same literal).
         let statement = Statement {
             terms: terms(),
             seeds: vec![
@@ -1240,9 +1258,11 @@ mod tests {
                 Seed::Fact(IS_ZERO),
                 Seed::Union(Level::Reorders),
                 Seed::Union(Level::Reorders),
+                Seed::Union(Level::Reorders),
+                Seed::Union(Level::Exact),
             ],
-            seed_indptr: vec![0, 1, 2, 3, 5, 7],
-            seed_args: vec![3, 5, 5, 6, 5, 10, 12],
+            seed_indptr: vec![0, 1, 2, 3, 5, 7, 9, 11],
+            seed_args: vec![3, 5, 5, 6, 5, 10, 12, 18, 20, 18, 21],
             claims: claims
                 .iter()
                 .map(|&(source, extracted, _)| Claim { source, extracted })
@@ -1286,10 +1306,7 @@ mod tests {
                 (CertStep::Refl(4), vec![]),
                 (CertStep::Cong(7, 8), vec![1, 4]),
             ],
-            vec![
-                (7, 8, 5),
-                (6, 1, 3),
-            ],
+            vec![(7, 8, 5), (6, 1, 3)],
         );
         // Step 3 chains `z + x = x + z` backwards: rejected, step 2's ends do not meet step 1's.
         assert_eq!(
@@ -1308,10 +1325,7 @@ mod tests {
                 (CertStep::Refl(4), vec![]),
                 (CertStep::Cong(7, 8), vec![1, 4]),
             ],
-            vec![
-                (7, 8, 5),
-                (6, 1, 3),
-            ],
+            vec![(7, 8, 5), (6, 1, 3)],
         );
         assert_eq!(check(&c), Ok(vec![Level::Exact, Level::Reorders]));
     }
@@ -1321,10 +1335,7 @@ mod tests {
         // Seed 3: `z + x` and `x + z` declared equal in the reals only.
         let c = case(
             vec![(CertStep::Seed(3), vec![]), (CertStep::Symm(0), vec![])],
-            vec![
-                (6, 5, 0),
-                (5, 6, 1),
-            ],
+            vec![(6, 5, 0), (5, 6, 1)],
         );
         assert_eq!(check(&c), Ok(vec![Level::Reorders, Level::Reorders]));
     }
@@ -1360,6 +1371,33 @@ mod tests {
             vec![(15, 16, 3)],
         );
         assert_eq!(check(&dividend), Ok(vec![Level::Reorders]));
+        // `log(q)` and `log(r)`: the logarithm takes −1+0i and −1−0i to opposite sides of its
+        // branch cut (+πi against −πi), so an operand agreeing only in the reals lifts to nothing.
+        let branch = case(
+            vec![
+                (CertStep::Seed(5), vec![]),
+                (CertStep::Refl(4), vec![]),
+                (CertStep::Cong(22, 23), vec![0, 1]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            check(&branch),
+            Err(CertRejected {
+                step: 2,
+                fault: CertFault::Level
+            })
+        );
+        // `log(q)` and `log(q')`: operands agreeing bit for bit lift.
+        let same = case(
+            vec![
+                (CertStep::Seed(6), vec![]),
+                (CertStep::Refl(4), vec![]),
+                (CertStep::Cong(22, 24), vec![0, 1]),
+            ],
+            vec![(22, 24, 2)],
+        );
+        assert_eq!(check(&same), Ok(vec![Level::Exact]));
     }
 
     #[test]
@@ -1374,7 +1412,12 @@ mod tests {
         unheld_string.pats[0] = Pat::Op(CheckedOp::StrLit(0));
         let mut row_without_head = table();
         row_without_head.heads.pop();
-        for t in [head_past_row, guard_past_row, unheld_string, row_without_head] {
+        for t in [
+            head_past_row,
+            guard_past_row,
+            unheld_string,
+            row_without_head,
+        ] {
             assert_eq!(
                 check_cert(&c.0, &c.1, &t),
                 Err(CertRejected {

@@ -6652,7 +6652,7 @@ def validate.replay.agreement
       ok (core.result.Result.Err validate.replay.CertFault.Premise)
 
 /-- [rime_algebra::validate::replay::respects_reals]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 267:0-310:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 269:0-310:1 -/
 def validate.replay.respects_reals
   (op : validate.kernel.CheckedOp) (j : Std.Usize) : Result Bool := do
   match op with
@@ -6696,11 +6696,11 @@ def validate.replay.respects_reals
     | validate.kernel.UnaryPrim.Abs => ok true
     | validate.kernel.UnaryPrim.Exp => ok true
     | validate.kernel.UnaryPrim.Exp2 => ok true
-    | validate.kernel.UnaryPrim.Log => ok true
-    | validate.kernel.UnaryPrim.Log2 => ok true
-    | validate.kernel.UnaryPrim.Log1p => ok true
+    | validate.kernel.UnaryPrim.Log => ok false
+    | validate.kernel.UnaryPrim.Log2 => ok false
+    | validate.kernel.UnaryPrim.Log1p => ok false
     | validate.kernel.UnaryPrim.Expm1 => ok true
-    | validate.kernel.UnaryPrim.Sqrt => ok true
+    | validate.kernel.UnaryPrim.Sqrt => ok false
     | validate.kernel.UnaryPrim.Rsqrt => ok false
     | validate.kernel.UnaryPrim.Tanh => ok true
     | validate.kernel.UnaryPrim.Logistic => ok true

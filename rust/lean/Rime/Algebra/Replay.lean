@@ -126,8 +126,8 @@ theorem getElem!_map_val {l : List Std.Usize} {n : ℕ} (h : n < l.length) :
 /-! ## Models -/
 
 /-- Whether operator `op`'s result keeps its real value when operand `j` changes for one equal to it
-in the reals: only where `op` reads no more of that operand than its real value
-(`respects_reals`). -/
+in the reals, for every dtype the kernel admits: only where `op` reads no more of that operand than
+its real value, so not a zero's sign nor the side of a complex branch cut (`respects_reals`). -/
 def respectsReals : CheckedOp → ℕ → Bool
   | .TermBinary p, j => match p with
     | .Add | .Sub | .Mul | .Max | .Min => true
@@ -135,8 +135,7 @@ def respectsReals : CheckedOp → ℕ → Bool
     | _ => false
   | .TermUnary p, _ => match p with
     | .Sign | .Square | .ErfInv | .IsFinite | .OptimizationBarrier | .Neg | .Abs | .Exp | .Exp2
-    | .Log | .Log2 | .Log1p | .Expm1 | .Sqrt | .Tanh | .Logistic | .Sin | .Cos | .Erf | .Floor
-    | .Ceil | .Round => true
+    | .Expm1 | .Tanh | .Logistic | .Sin | .Cos | .Erf | .Floor | .Ceil | .Round => true
     | _ => false
   | .TermCompare _, _ | .TermSelect, _ | .TermClamp, _ | .TermConvert, _ | .TermShaped _, _
   | .TermReduce _, _ | .TermDot, _ => true
