@@ -1169,6 +1169,75 @@ class Walk:
                 + sum(parts for parts, _ in self.outputs) + 2)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Columns:
+    """A column walk's program's own column tile (`column_walk`): from `start`, `columns` wide, each of its
+    rows' tiles read and written there; on Mosaic GPU's warpgroups (`direct`) a row's `[columns]` and a value
+    a scalar, on the masked launch a block of rows' `[rows, columns]` and `[rows, 1]`, masked past the rows'
+    `size` and the `width`."""
+
+    direct: bool
+    size: int
+    width: int
+    columns: int
+    start: jax.Array
+
+    @property
+    def cols(self) -> jax.Array:
+        return self.start + jnp.arange(self.columns)
+
+    def _mask(self, row):
+        return (row < self.size)[:, None] & (self.cols < self.width)[None, :]
+
+    def row(self, ref, row, shift: int) -> jax.Array:
+        if self.direct:
+            return gpu.load(ref.at[row, pl.ds(shift + self.start, self.columns)],
+                            layout=scan.blocked(self.columns), optimized=False).astype(jnp.float32)
+        place = row[:, None], (shift + self.cols)[None, :]
+        return triton.load(ref.at[place], mask=self._mask(row), other=0).astype(jnp.float32)
+
+    def table(self, ref, t: int) -> jax.Array:
+        if self.direct:
+            return gpu.load(ref.at[t, pl.ds(self.start, self.columns)], layout=scan.blocked(self.columns),
+                            optimized=False).astype(jnp.float32)
+        return triton.load(ref.at[t, self.cols], mask=self.cols < self.width, other=0).astype(
+            jnp.float32)[None, :]
+
+    def scalar(self, ref, place, k: int):
+        if self.direct:
+            return ref[place, k].astype(jnp.float32)
+        return triton.load(ref.at[place, k], mask=place < self.size, other=0).astype(jnp.float32)[:, None]
+
+    def store(self, ref, row, shift: int, value) -> None:
+        if self.direct:
+            gpu.store(ref.at[row, pl.ds(shift + self.start, self.columns)], value.astype(ref.dtype),
+                      optimized=False)
+        else:
+            place = row[:, None], (shift + self.cols)[None, :]
+            triton.store(ref.at[place], value.astype(ref.dtype), mask=self._mask(row))
+
+    def total(self, ref, row, tile, k: int, summand) -> None:
+        """A row's summand summed along the tile, written at its tile's sum `k`."""
+        if self.direct:
+            ref[row, tile, k] = jnp.sum(summand)
+        else:
+            summed = jnp.sum(jnp.where((self.cols < self.width)[None, :], summand, 0), axis=1)
+            triton.store(ref.at[row, tile, k], summed, mask=row < self.size)
+
+    def down(self, row, contribution) -> jax.Array:
+        """A step's contribution to an accumulated tile: its rows' sum along them, none past the rows'
+        size."""
+        if self.direct:
+            return contribution
+        return jnp.sum(jnp.where((row < self.size)[:, None], contribution, 0), axis=0)
+
+    def partial(self, ref, program, t: int, value) -> None:
+        if self.direct:
+            gpu.store(ref.at[program, t, pl.ds(self.start, self.columns)], value, optimized=False)
+        else:
+            triton.store(ref.at[program, t, self.cols], value, mask=self.cols < self.width)
+
+
 def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, walk: Walk, *, width: int,
                 name: str, interpret, mosaic: bool = True):
     """A row pass whose programs each own one column tile of a row's `width` and walk their share of the
@@ -1219,61 +1288,25 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         accumulators = refs[summing + bool(walk.sums):]
         program = lax.axis_index("rows") if direct else pl.program_id(0)
         tile = lax.axis_index("columns") if direct else pl.program_id(1)
-        start = tile * columns
-        cols = start + jnp.arange(columns)
-        inside = cols < width
-
-        def load_row(ref, row, column):
-            if direct:
-                return gpu.load(ref.at[row, pl.ds(column, columns)], layout=scan.blocked(columns),
-                                optimized=False).astype(jnp.float32)
-            place = row[:, None], (column - start + cols)[None, :]
-            return triton.load(ref.at[place], mask=(row < size)[:, None] & inside[None, :],
-                               other=0).astype(jnp.float32)
-
-        def load_table(ref, t):
-            if direct:
-                return gpu.load(ref.at[t, pl.ds(start, columns)], layout=scan.blocked(columns),
-                                optimized=False).astype(jnp.float32)
-            return triton.load(ref.at[t, cols], mask=inside, other=0).astype(jnp.float32)[None, :]
-
-        def load_scalar(ref, per, row, k):
-            if direct:
-                return ref[row // per, k].astype(jnp.float32)
-            return triton.load(ref.at[row // per, k], mask=row < size, other=0).astype(jnp.float32)[:, None]
-
-        table_tiles = tuple(tuple(load_table(ref, t) for t in range(rows))
+        at = _Columns(direct, size, width, columns, tile * columns)
+        table_tiles = tuple(tuple(at.table(ref, t) for t in range(rows))
                             for ref, rows in zip(read, walk.tables, strict=True))
 
         def step(i, accumulated):
             block = i * programs + program
             row = block if direct else block * height + jnp.arange(height)
-            parts_read = tuple(tuple(load_row(ref, row, part * width + start) for part in range(parts))
+            parts_read = tuple(tuple(at.row(ref, row, part * width) for part in range(parts))
                                for ref, parts in zip(sources, walk.rowed, strict=True))
-            values = tuple(tuple(load_scalar(ref, per, row, k) for k in range(count))
+            values = tuple(tuple(at.scalar(ref, row // per, k) for k in range(count))
                            for ref, per, count in zip(held, pers, walk.scalars, strict=True))
             outs, summands, contributions = body(parts_read, values, table_tiles)
             for ref, (parts, _), tiles_out in zip(written, walk.outputs, outs, strict=True):
                 for part, value in zip(range(parts), tiles_out, strict=True):
-                    if direct:
-                        gpu.store(ref.at[row, pl.ds(part * width + start, columns)], value.astype(ref.dtype),
-                                  optimized=False)
-                    else:
-                        place = row[:, None], (part * width + cols)[None, :]
-                        triton.store(ref.at[place], value.astype(ref.dtype),
-                                     mask=(row < size)[:, None] & inside[None, :])
+                    at.store(ref, row, part * width, value)
             for k, summand in enumerate(summands):
-                if direct:
-                    sums_ref[row, tile, k] = jnp.sum(summand)
-                else:
-                    total = jnp.sum(jnp.where(inside[None, :], summand, 0), axis=1)
-                    triton.store(sums_ref.at[row, tile, k], total, mask=row < size)
+                at.total(sums_ref, row, tile, k, summand)
             flat = [each for group in contributions for each in group]
-            if direct:
-                return tuple(a + c for a, c in zip(accumulated, flat, strict=True))
-            within = (row < size)[:, None]
-            return tuple(a + jnp.sum(jnp.where(within, c, 0), axis=0)
-                         for a, c in zip(accumulated, flat, strict=True))
+            return tuple(a + at.down(row, c) for a, c in zip(accumulated, flat, strict=True))
 
         zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
                 else jnp.zeros((columns,), jnp.float32))
@@ -1288,10 +1321,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         flat_refs = [(ref, t) for ref, rows in zip(accumulators, walk.accumulated, strict=True)
                      for t in range(rows)]
         for (ref, t), value in zip(flat_refs, final, strict=True):
-            if direct:
-                gpu.store(ref.at[program, t, pl.ds(start, columns)], value, optimized=False)
-            else:
-                triton.store(ref.at[program, t, cols], value, mask=inside)
+            at.partial(ref, program, t, value)
 
     operands = (*rowed, *scalars, *tables)
     grid = (programs, tiles)

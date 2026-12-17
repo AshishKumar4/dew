@@ -5,9 +5,9 @@ term (a LoopRes read's 46 kernels, its traffic ten times the sources', row 17566
 
 A read's `kind`:
 
-- `anchored`: the departure `Σ_s ((ω_s + β_s) α_s - ω_s) v_s` from the stream that gives each source the
-  weight `starts` (`ω`), `α = n softmax_s(score_s)` over the sources it reads, `β` its bias, a row a source a
-  table row (`attention_residuals.anchored_departure`);
+- `anchored`: the departure `Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s` from the stream that gives each source
+  the weight `starts` (`ω`), `alpha = n softmax_s(score_s)` over the sources it reads, `β` its bias, a row a
+  source a table row (`attention_residuals.anchored_departure`);
 - `mixture`: the softmax mixture replacing that stream, `Σ_s (softmax_s(score_s) - ω_s) v_s`;
 - `softmax`: the softmax mixture `Σ_s softmax_s(score_s) u_s` (`attention_residuals.depth_attended`);
 - `rectified`: `Σ_s relu(score_s + b_s) u_s`, `b` a bias a feature a source (`depth_rectified`);
@@ -108,11 +108,9 @@ def mixed_sources(values, at, queries, *, kind: str, starts=None, bias=None, kno
                          None if known is None else _wide(known),
                          None if valid is None else _wide(jnp.asarray(valid)))
     walked = interpret is not None or generation.backend() == "gpu"
-    out = (_walked(read, *operands) if walked else _reference(read, *operands))
-    if stream:
-        mixed, flowing = out
-        return mixed.reshape(*lead, width), flowing.reshape(*lead, width)
-    return out[0].reshape(*lead, width)
+    out = _walked(read, *operands) if walked else _reference(read, *operands)
+    shaped = tuple(each.reshape(*lead, width) for each in out)
+    return shaped if stream else shaped[0]
 
 
 def _wide(x) -> jax.Array:
@@ -216,14 +214,22 @@ def _flat(parts_read) -> list:
     return [tile for operand in parts_read for tile in operand]
 
 
+def _weighed(weights_row, tiles) -> jax.Array:
+    """A row's weights' sum of `tiles`, a tile a weight."""
+    total = weights_row[0] * tiles[0]
+    for weight, tile in zip(weights_row[1:], tiles[1:], strict=True):
+        total = total + weight * tile
+    return total
+
+
 def _query(weights_row, tables) -> jax.Array:
     """A row's query tile: its weights' sum of the query rows' tiles."""
-    return sum(weight * tile for weight, tile in zip(weights_row, tables, strict=True))
+    return _weighed(weights_row, tables)
 
 
 def _beta(read: _Read, weights_row, bias_tiles, s: int) -> jax.Array:
     """A row's bias tile of source `s`: its weights' sum of the bias rows' tiles."""
-    return sum(weights_row[i] * bias_tiles[i * read.n + s] for i in range(read.r))
+    return _weighed(weights_row, [bias_tiles[i * read.n + s] for i in range(read.r)])
 
 
 def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tables: tuple, count: int,
@@ -244,6 +250,7 @@ def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tabl
                      tables=(read.r, *(t.shape[0] for t in tables)), outputs=(), sums=count, accumulated=())
     _, sums, _ = rows.column_walk((*sources, *rest), (weights, *held), (queries, *tables), body, walk,
                                   width=read.width, name=f"mixed_{read.kind}_sums", interpret=read.interpret)
+    assert sums is not None  # a walk of `count` sums
     return jnp.sum(sums, axis=1)
 
 
@@ -267,7 +274,7 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
     def body(parts_read, scalars, table_tiles):
         values = _flat(parts_read)
         weights_row, per_row = scalars[0], scalars[1]
-        omega = scalars[2] if starts is not None else None
+        omega = scalars[2] if starts is not None else (0.0,) * read.n
         out = 0.0
         for s, v in enumerate(values):
             if read.kind == "rectified":
@@ -411,7 +418,7 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
         out_bar = parts_read[len(sources)][0]
         stream_bar = parts_read[len(sources) + 1][0] if stream else None
         weights_row, per_row = scalars[0], scalars[1]
-        omega = scalars[2] if starts is not None else None
+        omega = scalars[2] if starts is not None else (0.0,) * read.n
         query = _query(weights_row, table_tiles[0])
         bars, query_bar, bias_contributions = [], 0.0, []
         for s, v in enumerate(values):
