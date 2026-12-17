@@ -150,11 +150,11 @@ def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_
         assert tuning._pick(ba.op, ba).fastest_config == derived
 
 
-def test_a_launch_of_numpy_descriptors_keys_and_round_trips_as_jaxs():
-    """The gated delta rule unpacked passes its chunk and span descriptors as NumPy arrays; each launch,
-    recorded as the tuner records it while the rule traces (`tuning.seen`), keys them as shapes and
-    dtypes (`KernelOp.keyed`), as it does JAX's arrays, so its launches round-trip through Dew's JSON
-    as every other's."""
+def test_a_launch_of_numpy_descriptors_keys_and_round_trips_by_their_values():
+    """The gated delta rule unpacked passes its chunk and span descriptors as NumPy arrays, host constants
+    its launches read as they trace; each launch, recorded as the tuner records it while the rule traces
+    (`tuning.seen`), keys them by their shapes, dtypes and values (`KernelOp.keyed`, `tuning.Stated`), and
+    its launches round-trip through Dew's JSON (`host`) as every other's."""
     import jax.numpy as jnp
 
     from dew.nn.kernels import fla_gdn
@@ -168,7 +168,7 @@ def test_a_launch_of_numpy_descriptors_keys_and_round_trips_as_jaxs():
         jax.make_jaxpr(lambda *args: fla_gdn.chunk_gated_delta_rule(*args, None, 0.125, 64,
                                                                     interpret=True))(q, q, v, g, beta, h0)
     # The rule's launches as `KernelOp.keyed` gives them from the NumPy descriptors (`fla_gdn.sequences`),
-    # which JSON has no form for unless they key as shapes.
+    # held as themselves.
     keyed = [observed.keyed for observed in found]
     assert keyed
     again = stored(keyed)
