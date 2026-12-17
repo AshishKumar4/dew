@@ -378,7 +378,7 @@ pub fn count() -> usize {
 mod tests {
     use super::*;
     #[cfg(not(miri))]
-    use crate::bundle::tests::minimal_elf_cubin;
+    use crate::bundle::tests::minimal_elf_cubin_for_symbol;
     #[cfg(not(miri))]
     use rime_facts::TargetSm;
     #[cfg(not(miri))]
@@ -413,7 +413,7 @@ mod tests {
         std::fs::write(&file_as_dir, b"occupied").unwrap();
         set_persistent_cache_dir(Some(file_as_dir.clone()));
 
-        let cubin = minimal_elf_cubin();
+        let cubin = minimal_elf_cubin_for_symbol("rime_test_entry");
         let entry = ImageEntry {
             image_digest: *blake3::hash(&cubin).as_bytes(),
             recipe_key: [0xaa; 32],
@@ -449,7 +449,7 @@ mod tests {
 
         clear();
         set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
-        let cubin = minimal_elf_cubin();
+        let cubin = minimal_elf_cubin_for_symbol("rime_switch_test");
         let entry = ImageEntry {
             image_digest: *blake3::hash(&cubin).as_bytes(),
             recipe_key: [0xbb; 32],
@@ -517,7 +517,7 @@ mod tests {
         symlink(&real_root, &linked_root).unwrap();
         symlink(&real_sub, root_with_linked_sub.join("rime_images")).unwrap();
 
-        let cubin = minimal_elf_cubin();
+        let cubin = minimal_elf_cubin_for_symbol("rime_symlink_test");
         let make_entry = || ImageEntry {
             image_digest: *blake3::hash(&cubin).as_bytes(),
             recipe_key: [0xcc; 32],

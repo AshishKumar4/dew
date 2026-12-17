@@ -201,7 +201,8 @@ impl ImageEntry {
         Ok(ImageEntryFrame::decode_from(cur)?.into_owned())
     }
 
-    /// Verifies that `self.cubin` hashes to `self.image_digest` and is a valid ELF64 CUBIN.
+    /// Verifies that `self.cubin` hashes to `self.image_digest` and is a valid ELF64 CUBIN
+    /// containing an executable `.text.<entry_symbol>` section.
     pub fn verify(&self) -> Result<(), FfiError> {
         let computed = *blake3::hash(&self.cubin).as_bytes();
         if computed != self.image_digest {
@@ -210,13 +211,17 @@ impl ImageEntry {
                 computed: to_hex(&computed),
             });
         }
-        // Verify ELF64 magic, structure, and (for real CUBINs carrying kernel sections) that the
-        // claimed entry symbol is actually defined inside the binary so an older ABI CUBIN cannot
-        // masquerade under a newer entry symbol.
+        // Require positive evidence of a non-empty executable `.text.<entry_symbol>` section in the
+        // parsed ELF64 CUBIN (rejecting sectionless ELFs, metadata-only `.nv.info` stubs, and
+        // legacy-symbol binaries before install or launch).
         let info = rime_ptx::cubin::inspect_cubin(&self.cubin)?;
-        if !info.kernels.is_empty() && !info.kernels.iter().any(|k| k.name == self.entry_symbol) {
+        if !info
+            .kernels
+            .iter()
+            .any(|k| k.name == self.entry_symbol && k.has_text)
+        {
             return Err(FfiError::InvalidBundle(Cow::Owned(format!(
-                "CUBIN does not define claimed entry symbol {:?}",
+                "CUBIN does not define executable entry symbol {:?}",
                 self.entry_symbol
             ))));
         }
@@ -572,8 +577,73 @@ impl LaunchDescriptor {
         Self::decode_body(&bytes[..body_len])
     }
 
+    /// Validates grid/block/cluster launch geometry against CUDA architectural limits, signed
+    /// `i32` XLA FFI bounds, and leaf-specific dimensionality (the 2D grid-stride BF16 GEMM leaf
+    /// indexes only `ctaid.x`/`ctaid.y` so `grid.z` must be 1 to prevent duplicate-tile races).
+    pub fn validate_geometry(&self) -> Result<(), FfiError> {
+        use rime_ptx::leaf::{
+            CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, GEMM_BF16_LEAF_SYMBOL,
+        };
+        let [gx, gy, gz] = self.grid;
+        if gx == 0 || gx > CUDA_MAX_GRID_X {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                "launch grid.x={gx} outside legal CUDA range 1..={CUDA_MAX_GRID_X}"
+            ))));
+        }
+        if gy == 0 || gy > CUDA_MAX_GRID_Y {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                "launch grid.y={gy} outside legal CUDA range 1..={CUDA_MAX_GRID_Y}"
+            ))));
+        }
+        if gz == 0 || gz > CUDA_MAX_GRID_Z {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                "launch grid.z={gz} outside legal CUDA range 1..={CUDA_MAX_GRID_Z}"
+            ))));
+        }
+        if self.entry_symbol == GEMM_BF16_LEAF_SYMBOL && gz != 1 {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                "2D leaf {GEMM_BF16_LEAF_SYMBOL} requires grid.z == 1, got {gz}"
+            ))));
+        }
+        let [bx, by, bz] = self.block;
+        if bx == 0 || by == 0 || bz == 0 || bx > 1024 || by > 1024 || bz > 64 {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                "launch block {:?} outside legal CUDA block limits",
+                self.block
+            ))));
+        }
+        if bx.saturating_mul(by).saturating_mul(bz) > 1024 {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                "launch block {:?} exceeds 1024 threads per block",
+                self.block
+            ))));
+        }
+        let [cx, cy, cz] = self.cluster;
+        let cluster_zero = cx == 0 && cy == 0 && cz == 0;
+        if !cluster_zero {
+            if cx == 0 || cy == 0 || cz == 0 {
+                return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "invalid partial-zero cluster dims {:?}",
+                    self.cluster
+                ))));
+            }
+            if i32::try_from(cx).is_err()
+                || i32::try_from(cy).is_err()
+                || i32::try_from(cz).is_err()
+            {
+                return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "launch cluster {:?} exceeds i32::MAX",
+                    self.cluster
+                ))));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn decode_body(body: &[u8]) -> Result<Self, FfiError> {
-        Ok(LaunchDescriptorRef::decode_from(body)?.into_owned())
+        let desc = LaunchDescriptorRef::decode_from(body)?.into_owned();
+        desc.validate_geometry()?;
+        Ok(desc)
     }
 }
 
@@ -658,6 +728,7 @@ impl<'a> Cursor<'a> {
 pub(crate) mod tests {
     use super::*;
 
+    /// Sectionless `SHT_NULL`-only ELF64 `EM_CUDA` binary (valid ELF wire parse, no executable kernel).
     pub(crate) fn minimal_elf_cubin() -> Vec<u8> {
         let mut elf = vec![0u8; 128];
         elf[0..4].copy_from_slice(b"\x7fELF");
@@ -670,6 +741,127 @@ pub(crate) mod tests {
         elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
         elf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum (SHT_NULL)
         elf[62..64].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+        elf
+    }
+
+    /// Minimal ELF64 `EM_CUDA` CUBIN containing a non-empty executable `.text.<sym>` section
+    /// (`SHT_PROGBITS | SHF_EXECINSTR`).
+    pub(crate) fn minimal_elf_cubin_for_symbol(sym: &str) -> Vec<u8> {
+        let text_sec_name = format!(".text.{sym}");
+        let mut shstr = Vec::new();
+        shstr.push(0);
+        let shstr_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab\0");
+        let text_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(text_sec_name.as_bytes());
+        shstr.push(0);
+
+        let text_bytes = [0u8; 16];
+        let shstr_off = 64u64;
+        let text_off = shstr_off + shstr.len() as u64;
+        let shoff = text_off + text_bytes.len() as u64;
+
+        let mut elf = Vec::with_capacity(shoff as usize + 3 * 64);
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        elf.extend_from_slice(&[0u8; 9]);
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&190u16.to_le_bytes()); // EM_CUDA
+        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+        elf.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        elf.extend_from_slice(&shstr);
+        elf.extend_from_slice(&text_bytes);
+
+        let push_shdr = |buf: &mut Vec<u8>, name: u32, ty: u32, flags: u64, off: u64, sz: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+            buf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
+            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
+        };
+        push_shdr(&mut elf, 0, 0, 0, 0, 0); // SHT_NULL
+        push_shdr(&mut elf, shstr_name_off, 3, 0, shstr_off, shstr.len() as u64); // SHT_STRTAB
+        push_shdr(
+            &mut elf,
+            text_name_off,
+            1,   // SHT_PROGBITS
+            0x6, // SHF_ALLOC | SHF_EXECINSTR
+            text_off,
+            text_bytes.len() as u64,
+        );
+        elf
+    }
+
+    /// Minimal ELF64 `EM_CUDA` binary containing ONLY `.nv.info.<sym>` resource metadata (no
+    /// executable `.text.<sym>` section), used to prove `ImageEntry::verify` rejects metadata-only
+    /// stubs.
+    fn minimal_metadata_only_cubin(sym: &str) -> Vec<u8> {
+        let info_sec_name = format!(".nv.info.{sym}");
+        let mut shstr = Vec::new();
+        shstr.push(0);
+        let shstr_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab\0");
+        let info_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(info_sec_name.as_bytes());
+        shstr.push(0);
+
+        let mut info = Vec::new();
+        info.extend_from_slice(&[0x04, 0x2f]); // EIFMT_SVAL, EIATTR_REGCOUNT
+        info.extend_from_slice(&8u16.to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
+        info.extend_from_slice(&32u32.to_le_bytes());
+
+        let shstr_off = 64u64;
+        let info_off = shstr_off + shstr.len() as u64;
+        let shoff = info_off + info.len() as u64;
+
+        let mut elf = Vec::with_capacity(shoff as usize + 3 * 64);
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        elf.extend_from_slice(&[0u8; 9]);
+        elf.extend_from_slice(&2u16.to_le_bytes());
+        elf.extend_from_slice(&190u16.to_le_bytes());
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&shoff.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&3u16.to_le_bytes());
+        elf.extend_from_slice(&1u16.to_le_bytes());
+        elf.extend_from_slice(&shstr);
+        elf.extend_from_slice(&info);
+
+        let push_shdr = |buf: &mut Vec<u8>, name: u32, ty: u32, off: u64, sz: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        };
+        push_shdr(&mut elf, 0, 0, 0, 0);
+        push_shdr(&mut elf, shstr_name_off, 3, shstr_off, shstr.len() as u64);
+        push_shdr(&mut elf, info_name_off, 0x7000_0000, info_off, info.len() as u64);
         elf
     }
 
@@ -711,6 +903,20 @@ pub(crate) mod tests {
             Err(FfiError::UnsupportedLaunchAbi { got: 1, expected: LAUNCH_ABI_VERSION })
         ));
 
+        // 2D BF16 GEMM leaf must reject grid.z > 1 at the shared descriptor validation boundary.
+        let bad_z = LaunchDescriptor {
+            grid: [1, 1, 2],
+            ..desc.clone()
+        };
+        assert!(matches!(
+            bad_z.validate_geometry(),
+            Err(FfiError::InvalidLaunchDescriptor(_))
+        ));
+        assert!(matches!(
+            LaunchDescriptor::decode_bytes(&bad_z.encode_bytes()),
+            Err(FfiError::InvalidLaunchDescriptor(_))
+        ));
+
         // Legacy v1 KernelBundle (schema_version == 1) must be rejected on restore.
         let mut legacy_bundle = KernelBundle::new();
         legacy_bundle.schema_version = 1;
@@ -723,10 +929,10 @@ pub(crate) mod tests {
     #[test]
     fn ptx_isa_44_percent_and_long_entry_symbols_roundtrip_in_bundle_and_launch() {
         let long_sym = format!("rime_{}", "a".repeat(1500));
-        let fake_cubin = minimal_elf_cubin();
-        let digest = *blake3::hash(&fake_cubin).as_bytes();
 
         for sym in ["%entry", "_z0$1", "$kern", long_sym.as_str()] {
+            let fake_cubin = minimal_elf_cubin_for_symbol(sym);
+            let digest = *blake3::hash(&fake_cubin).as_bytes();
             let desc = LaunchDescriptor {
                 abi_version: LAUNCH_ABI_VERSION,
                 image_digest: digest,
@@ -756,13 +962,38 @@ pub(crate) mod tests {
                     required_features: 0,
                     reg_count: 32,
                     frame_bytes: 0,
-                    cubin: fake_cubin.clone(),
+                    cubin: fake_cubin,
                 })
                 .expect(sym);
             let dec_bundle = KernelBundle::decode_and_verify(&bundle.encode()).expect(sym);
             assert_eq!(
                 dec_bundle.entries.get(&digest).expect("entry").entry_symbol,
                 sym
+            );
+        }
+
+        // Sectionless SHT_NULL ELF, metadata-only `.nv.info.<sym>` ELF, and wrong-symbol executable
+        // ELF must all be rejected by `ImageEntry::verify`.
+        for (label, bad_cubin) in [
+            ("sectionless_sht_null", minimal_elf_cubin()),
+            ("metadata_only_nv_info", minimal_metadata_only_cubin("rime_expected")),
+            ("wrong_symbol_exec", minimal_elf_cubin_for_symbol("rime_other")),
+        ] {
+            let entry = ImageEntry {
+                image_digest: *blake3::hash(&bad_cubin).as_bytes(),
+                recipe_key: [0x33; 32],
+                target_sm: TargetSm::Sm90a,
+                entry_symbol: "rime_expected".into(),
+                smem_bytes: 0,
+                uses_pdl: false,
+                required_features: 0,
+                reg_count: 32,
+                frame_bytes: 0,
+                cubin: bad_cubin,
+            };
+            assert!(
+                matches!(entry.verify(), Err(FfiError::InvalidBundle(_))),
+                "ImageEntry::verify must reject {label}"
             );
         }
 

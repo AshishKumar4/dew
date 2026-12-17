@@ -618,6 +618,7 @@ fn encode_launch_descriptor(
         expected_rets,
         entry_symbol,
     };
+    desc.validate_geometry().map_err(val_err)?;
     Ok(desc.encode_hex())
 }
 

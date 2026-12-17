@@ -1277,6 +1277,22 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     with pytest.raises(ValueError):
         _rime.decode_launch_descriptor(bytes(corrupt_desc))
 
+    # 2D BF16 GEMM leaf must reject grid.z > 1 before launch (avoids duplicate-tile races).
+    with pytest.raises(ValueError):
+        _rime.encode_launch_descriptor(
+            img_a.image_digest,
+            img_a.recipe_key,
+            "sm_90a",
+            _rime.GEMM_BF16_LEAF_SYMBOL,
+            (1, 1, 2),
+            (16, 16, 1),
+            (0, 0, 0),
+            _rime.GEMM_LEAF_SMEM_BYTES,
+            0,
+            2,
+            1,
+        )
+
     # PTX ISA §4.4 permits leading `%` and places no upper limit on entry symbol length.
     for ptx_sym in ("%entry", f"rime_{'k' * 1500}"):
         sym_hex = _rime.encode_launch_descriptor(

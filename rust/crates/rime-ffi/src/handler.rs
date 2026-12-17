@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rime_ptx::leaf::{
-    CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A,
-    FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL, GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
+    FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
+    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
 };
 
 use crate::bundle::{ImageEntry, LaunchDescriptor};
@@ -91,44 +91,19 @@ struct SiteState {
     xla_kernel: AtomicPtr<XLA_FFI_Kernel>,
 }
 
-/// Validates a `LaunchDescriptor`'s grid/block/cluster geometry against CUDA architectural limits
-/// (`grid.x <= 2^31 - 1`, `grid.y <= 65_535`, `grid.z <= 65_535`, `threads_per_block <= 1024`) and
-/// `XLA_FFI_Dim3` `i32` representability, collapsing trivial `1x1x1` clusters to `(0, 0, 0)`.
+/// Validates a `LaunchDescriptor` via the single shared [`LaunchDescriptor::validate_geometry`]
+/// boundary and packs it into `XLA_FFI_LaunchDims`, collapsing trivial `1x1x1` clusters to
+/// `(0, 0, 0)`.
 fn validate_launch_dims(desc: &LaunchDescriptor) -> Result<XLA_FFI_LaunchDims, String> {
+    desc.validate_geometry().map_err(|e| e.to_string())?;
     let [gx, gy, gz] = desc.grid;
-    if gx == 0 || gx > CUDA_MAX_GRID_X {
-        return Err(format!(
-            "launch grid.x={gx} outside legal CUDA range 1..={CUDA_MAX_GRID_X}"
-        ));
-    }
-    if gy == 0 || gy > CUDA_MAX_GRID_Y {
-        return Err(format!(
-            "launch grid.y={gy} outside legal CUDA range 1..={CUDA_MAX_GRID_Y}"
-        ));
-    }
-    if gz == 0 || gz > CUDA_MAX_GRID_Z {
-        return Err(format!(
-            "launch grid.z={gz} outside legal CUDA range 1..={CUDA_MAX_GRID_Z}"
-        ));
-    }
     let [bx, by, bz] = desc.block;
-    if bx == 0 || by == 0 || bz == 0 || bx > 1024 || by > 1024 || bz > 64 {
-        return Err(format!("launch block {:?} outside legal CUDA block limits", desc.block));
-    }
-    if bx.saturating_mul(by).saturating_mul(bz) > 1024 {
-        return Err(format!(
-            "launch block {:?} exceeds 1024 threads per block",
-            desc.block
-        ));
-    }
+    let [cx, cy, cz] = desc.cluster;
     let to_i32 = |v: u32, label: &str| -> Result<i32, String> {
         i32::try_from(v).map_err(|_| format!("launch dimension {label}={v} exceeds i32::MAX"))
     };
-    let [cx, cy, cz] = desc.cluster;
     let cluster = if (cx == 0 && cy == 0 && cz == 0) || (cx == 1 && cy == 1 && cz == 1) {
         XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
-    } else if cx == 0 || cy == 0 || cz == 0 {
-        return Err(format!("invalid partial-zero cluster dims {:?}", desc.cluster));
     } else {
         XLA_FFI_Dim3 {
             x: to_i32(cx, "cluster.x")?,
@@ -1051,11 +1026,12 @@ fn f32_to_bf16_rn(val: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::tests::minimal_elf_cubin;
+    use crate::bundle::tests::minimal_elf_cubin_for_symbol;
     use rime_facts::TargetSm;
+    use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
-        let cubin = minimal_elf_cubin();
+        let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
         let digest = *blake3::hash(&cubin).as_bytes();
         let image = Arc::new(ImageEntry {
             image_digest: digest,
@@ -1276,11 +1252,12 @@ mod tests {
         assert_eq!(meta.m, 1_048_561);
         assert_eq!(meta.n, 1);
 
-        // Exceeding CUDA limits or signed i32 grid.x MUST be rejected at the FFI boundary.
+        // Exceeding CUDA limits, signed i32 grid.x, or grid.z > 1 on the 2D leaf MUST be rejected.
         for bad_grid in [
             [0, 1, 1],
             [1, 0, 1],
             [1, 1, 0],
+            [1, 1, 2],
             [CUDA_MAX_GRID_X + 1, 1, 1],
             [1, CUDA_MAX_GRID_Y + 1, 1],
             [1, 1, CUDA_MAX_GRID_Z + 1],

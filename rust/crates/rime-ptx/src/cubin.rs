@@ -28,6 +28,9 @@ const EIATTR_REGCOUNT: u8 = 0x2f;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelCubinInfo {
     pub name: String,
+    /// True iff the CUBIN contains a non-empty executable `SHT_PROGBITS | SHF_EXECINSTR`
+    /// `.text.<name>` section (not merely `.nv.info` resource metadata).
+    pub has_text: bool,
     pub registers: u32,
     pub has_regcount: bool,
     pub frame_bytes: u32,
@@ -99,6 +102,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     struct Section {
         name_off: usize,
         sh_type: u32,
+        sh_flags: u64,
         offset: usize,
         size: usize,
         sh_link: u32,
@@ -112,6 +116,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
         sections.push(Section {
             name_off: read_u32(bytes, base)? as usize,
             sh_type: read_u32(bytes, base + 4)?,
+            sh_flags: read_u64(bytes, base + 8)?,
             offset: read_u64(bytes, base + 24)? as usize,
             size: read_u64(bytes, base + 32)? as usize,
             sh_link: read_u32(bytes, base + 40)?,
@@ -158,15 +163,26 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     let mut kernels: std::collections::BTreeMap<String, KernelCubinInfo> =
         std::collections::BTreeMap::new();
 
+    const SHT_PROGBITS: u32 = 1;
+    const SHF_EXECINSTR: u64 = 0x4;
+
     for sec in &sections {
         let name = section_name(sec.name_off);
         if let Some(kname) = name.strip_prefix(".nv.shared.") {
             static_smem.insert(kname.to_string(), sec.size as u32);
         } else if let Some(kname) = name.strip_prefix(".text.") {
+            let is_exec_progbits = sec.sh_type == SHT_PROGBITS
+                && (sec.sh_flags & SHF_EXECINSTR) != 0
+                && sec.size > 0;
+            if is_exec_progbits {
+                // Verify the executable text payload lies within the CUBIN buffer.
+                let _ = slice_checked(bytes, sec.offset, sec.size)?;
+            }
             let regs = sec.sh_info >> 24;
             text_regs.insert(kname.to_string(), regs);
-            kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
+            let entry = kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
                 name: kname.to_string(),
+                has_text: false,
                 registers: regs,
                 has_regcount: false,
                 frame_bytes: 0,
@@ -174,6 +190,9 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                 static_smem_bytes: 0,
                 max_threads: None,
             });
+            if is_exec_progbits {
+                entry.has_text = true;
+            }
         }
     }
 
@@ -233,6 +252,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                     };
                     let entry = kernels.entry(kname.clone()).or_insert_with(|| KernelCubinInfo {
                         name: kname.clone(),
+                        has_text: false,
                         registers: text_regs.get(&kname).copied().unwrap_or(0),
                         has_regcount: false,
                         frame_bytes: 0,

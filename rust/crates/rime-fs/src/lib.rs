@@ -393,7 +393,7 @@ const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
 const SE_DACL_PRESENT: u16 = 0x0004;
 #[cfg(any(windows, test))]
 const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
-#[cfg(any(windows, test))]
+#[cfg(test)]
 const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
 #[cfg(any(windows, test))]
 const SE_DACL_PROTECTED: u16 = 0x1000;
@@ -402,14 +402,16 @@ const SE_SELF_RELATIVE: u16 = 0x8000;
 #[cfg(any(windows, test))]
 const ACE_FLAG_INHERITED_ACE: u8 = 0x10;
 
-/// Marks a Windows self-relative `SECURITY_DESCRIPTOR` as `SE_DACL_PROTECTED` and converts any
-/// `INHERITED_ACE` entries in its DACL into explicit ACEs so passing the descriptor to
-/// `NtCreateFile` blocks merging broader inheritable parent ACEs onto the temp or published file.
-///
-/// Compiled on Windows and in tests so Miri and unit tests verify the exact wire transformation on
-/// Linux as well as Windows.
 #[cfg(any(windows, test))]
-fn protect_self_relative_dacl_bytes(bytes: &mut [u8]) -> Result<(), FsError> {
+struct ParsedSelfRelativeDacl<'a> {
+    control: u16,
+    acl_revision: u8,
+    aces: Option<Vec<&'a [u8]>>,
+}
+
+/// Validates and parses a Windows self-relative `SECURITY_DESCRIPTOR` carrying a DACL.
+#[cfg(any(windows, test))]
+fn parse_self_relative_dacl(bytes: &[u8]) -> Result<ParsedSelfRelativeDacl<'_>, FsError> {
     if bytes.len() < 20 {
         return Err(FsError::Io(
             "destination security descriptor shorter than self-relative header".into(),
@@ -428,44 +430,187 @@ fn protect_self_relative_dacl_bytes(bytes: &mut [u8]) -> Result<(), FsError> {
         ));
     }
     let dacl_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    if dacl_off != 0 {
-        let Some(hdr_end) = dacl_off.checked_add(8) else {
-            return Err(FsError::Io("destination DACL header offset overflow".into()));
+    if dacl_off == 0 {
+        return Ok(ParsedSelfRelativeDacl {
+            control,
+            acl_revision: 0,
+            aces: None,
+        });
+    }
+    let Some(hdr_end) = dacl_off.checked_add(8) else {
+        return Err(FsError::Io("destination DACL header offset overflow".into()));
+    };
+    if dacl_off < 20 || hdr_end > bytes.len() {
+        return Err(FsError::Io("destination DACL header out of bounds".into()));
+    }
+    let acl_revision = bytes[dacl_off];
+    let acl_size = u16::from_le_bytes([bytes[dacl_off + 2], bytes[dacl_off + 3]]) as usize;
+    let ace_count = u16::from_le_bytes([bytes[dacl_off + 4], bytes[dacl_off + 5]]) as usize;
+    let Some(acl_end) = dacl_off.checked_add(acl_size) else {
+        return Err(FsError::Io("destination DACL size overflow".into()));
+    };
+    if acl_size < 8 || acl_end > bytes.len() {
+        return Err(FsError::Io("destination DACL out of bounds".into()));
+    }
+    let mut aces = Vec::with_capacity(ace_count);
+    let mut pos = hdr_end;
+    for _ in 0..ace_count {
+        let Some(ace_hdr_end) = pos.checked_add(4) else {
+            return Err(FsError::Io("destination DACL ACE header overflow".into()));
         };
-        if dacl_off < 20 || hdr_end > bytes.len() {
-            return Err(FsError::Io("destination DACL header out of bounds".into()));
+        if ace_hdr_end > acl_end {
+            return Err(FsError::Io("destination DACL ACE header out of bounds".into()));
         }
-        let acl_size = u16::from_le_bytes([bytes[dacl_off + 2], bytes[dacl_off + 3]]) as usize;
-        let ace_count = u16::from_le_bytes([bytes[dacl_off + 4], bytes[dacl_off + 5]]) as usize;
-        let Some(acl_end) = dacl_off.checked_add(acl_size) else {
-            return Err(FsError::Io("destination DACL size overflow".into()));
+        let ace_size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let Some(next_pos) = pos.checked_add(ace_size) else {
+            return Err(FsError::Io("destination DACL ACE size overflow".into()));
         };
-        if acl_size < 8 || acl_end > bytes.len() {
-            return Err(FsError::Io("destination DACL out of bounds".into()));
+        if ace_size < 4 || next_pos > acl_end {
+            return Err(FsError::Io("destination DACL ACE out of bounds".into()));
         }
-        let mut pos = hdr_end;
-        for _ in 0..ace_count {
-            let Some(ace_hdr_end) = pos.checked_add(4) else {
-                return Err(FsError::Io("destination DACL ACE header overflow".into()));
-            };
-            if ace_hdr_end > acl_end {
-                return Err(FsError::Io("destination DACL ACE header out of bounds".into()));
+        aces.push(&bytes[pos..next_pos]);
+        pos = next_pos;
+    }
+    Ok(ParsedSelfRelativeDacl {
+        control,
+        acl_revision,
+        aces: Some(aces),
+    })
+}
+
+/// Strategy for initializing a Windows temporary replacement file's DACL at `NtCreateFile` time so
+/// both effective access AND parent inheritance/protection semantics match the destination file.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum CreationDaclPlan {
+    /// Destination inherits purely from its parent (`SE_DACL_PROTECTED == 0`, zero explicit ACEs):
+    /// create with `NULL` SD so NTFS inherits live parent ACEs (`ACE_FLAG_INHERITED_ACE` intact)
+    /// and then verify exact DACL match before writing any payload.
+    InheritParent,
+    /// Pass a `usize`-aligned self-relative `SECURITY_DESCRIPTOR` carrying either:
+    /// - a protected DACL (`SE_DACL_PROTECTED`, when the destination itself is protected), or
+    /// - only the destination's explicit ACEs with `SE_DACL_AUTO_INHERIT_REQ` (when the
+    ///   destination is inheriting with additional explicit ACEs), or
+    /// - a NULL DACL (when the destination has a NULL DACL).
+    ExplicitSd(Vec<usize>),
+}
+
+/// Packs a `usize`-aligned self-relative `SECURITY_DESCRIPTOR` containing only a DACL (no owner/
+/// group/SACL) with the given `control` word and optional `(acl_revision, aces)` list.
+#[cfg(any(windows, test))]
+fn build_self_relative_dacl_words(
+    control: u16,
+    acl_revision: u8,
+    aces: Option<&[&[u8]]>,
+) -> Result<Vec<usize>, FsError> {
+    let total_bytes = match aces {
+        None => 20usize,
+        Some(list) => {
+            if list.len() > usize::from(u16::MAX) {
+                return Err(FsError::Io(
+                    "destination DACL ACE count exceeds u16::MAX".into(),
+                ));
             }
-            let ace_size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-            let Some(next_pos) = pos.checked_add(ace_size) else {
-                return Err(FsError::Io("destination DACL ACE size overflow".into()));
-            };
-            if ace_size < 4 || next_pos > acl_end {
-                return Err(FsError::Io("destination DACL ACE out of bounds".into()));
+            let mut acl_bytes = 8usize;
+            for ace in list {
+                acl_bytes = acl_bytes
+                    .checked_add(ace.len())
+                    .ok_or_else(|| FsError::Io("destination DACL size overflow".into()))?;
             }
-            bytes[pos + 1] &= !ACE_FLAG_INHERITED_ACE;
-            pos = next_pos;
+            if acl_bytes > usize::from(u16::MAX) {
+                return Err(FsError::Io("destination DACL exceeds u16::MAX bytes".into()));
+            }
+            20usize
+                .checked_add(acl_bytes)
+                .ok_or_else(|| FsError::Io("destination SD size overflow".into()))?
+        }
+    };
+    let word_len = total_bytes.div_ceil(std::mem::size_of::<usize>());
+    let mut words = vec![0usize; word_len];
+    // SAFETY: `words` is zero-initialized for `word_len * size_of::<usize>() >= total_bytes`.
+    let out =
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), total_bytes) };
+    out[0] = SECURITY_DESCRIPTOR_REVISION;
+    out[1] = 0;
+    out[2..4].copy_from_slice(&control.to_le_bytes());
+    if let Some(list) = aces {
+        let dacl_off: u32 = 20;
+        let acl_size = (total_bytes - 20) as u16;
+        let ace_count = list.len() as u16;
+        out[16..20].copy_from_slice(&dacl_off.to_le_bytes());
+        out[20] = acl_revision;
+        out[21] = 0;
+        out[22..24].copy_from_slice(&acl_size.to_le_bytes());
+        out[24..26].copy_from_slice(&ace_count.to_le_bytes());
+        out[26..28].copy_from_slice(&0u16.to_le_bytes());
+        let mut pos = 28usize;
+        for ace in list {
+            out[pos..pos + ace.len()].copy_from_slice(ace);
+            pos += ace.len();
         }
     }
-    let protected =
-        (control & !(SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED)) | SE_DACL_PROTECTED;
-    bytes[2..4].copy_from_slice(&protected.to_le_bytes());
-    Ok(())
+    Ok(words)
+}
+
+/// Computes the birth-time creation DACL plan for a Windows replacement file from the destination
+/// file's queried self-relative DACL WITHOUT converting an inheriting destination into a
+/// `SE_DACL_PROTECTED` file (which would break future parent ACL revocation/propagation).
+///
+/// Compiled on Windows and in tests so Miri and unit tests verify every wire branch on Linux too.
+#[cfg(any(windows, test))]
+fn prepare_creation_dacl_sd(dest_sd_bytes: &[u8]) -> Result<CreationDaclPlan, FsError> {
+    let parsed = parse_self_relative_dacl(dest_sd_bytes)?;
+    let is_protected = (parsed.control & SE_DACL_PROTECTED) != 0;
+    let Some(aces) = parsed.aces else {
+        let ctrl = SE_SELF_RELATIVE
+            | SE_DACL_PRESENT
+            | if is_protected { SE_DACL_PROTECTED } else { 0 };
+        return Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
+            ctrl, 0, None,
+        )?));
+    };
+    if is_protected {
+        // Destination deliberately blocks inheritance: pass its protected DACL explicitly at birth.
+        let ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED;
+        return Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
+            ctrl,
+            parsed.acl_revision,
+            Some(&aces),
+        )?));
+    }
+    // Destination inherits from parent (`SE_DACL_PROTECTED == 0`). Partition explicit vs inherited
+    // ACEs so NTFS preserves live `ACE_FLAG_INHERITED_ACE` propagation from the parent directory.
+    let explicit_aces: Vec<&[u8]> = aces
+        .iter()
+        .copied()
+        .filter(|ace| (ace[1] & ACE_FLAG_INHERITED_ACE) == 0)
+        .collect();
+    if explicit_aces.is_empty() {
+        return Ok(CreationDaclPlan::InheritParent);
+    }
+    let ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERIT_REQ;
+    Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
+        ctrl,
+        parsed.acl_revision,
+        Some(&explicit_aces),
+    )?))
+}
+
+/// Verifies that a newly created 0-byte replacement file's actual NTFS DACL matches the
+/// destination file's DACL in BOTH effective access (every ACE type/flags/mask/SID in order,
+/// including `ACE_FLAG_INHERITED_ACE`) AND protection/auto-inheritance control flags.
+///
+/// Called BEFORE any payload byte is written to the replacement file so any mismatch (such as a
+/// destination carrying stale inherited ACEs from a different directory) fails closed with zero
+/// data exposure and leaves the destination untouched.
+#[cfg(any(windows, test))]
+fn dacl_policy_matches(expected_sd: &[u8], actual_sd: &[u8]) -> Result<bool, FsError> {
+    let exp = parse_self_relative_dacl(expected_sd)?;
+    let act = parse_self_relative_dacl(actual_sd)?;
+    if (exp.control & SE_DACL_PROTECTED) != (act.control & SE_DACL_PROTECTED) {
+        return Ok(false);
+    }
+    Ok(exp.aces == act.aces)
 }
 
 #[cfg(unix)]
@@ -789,7 +934,10 @@ mod platform {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use super::{FsError, pack_rename_info_buffer, protect_self_relative_dacl_bytes};
+    use super::{
+        CreationDaclPlan, FsError, dacl_policy_matches, pack_rename_info_buffer,
+        prepare_creation_dacl_sd,
+    };
 
     const FILE_ADD_FILE: u32 = 0x0000_0002;
     const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
@@ -910,9 +1058,11 @@ mod platform {
     }
 
     pub struct PreservedMeta {
-        /// Self-relative Windows `SECURITY_DESCRIPTOR` carrying the destination's DACL (including
-        /// `SE_DACL_PROTECTED` control flags), stored in `usize`-aligned words.
-        sd_words: Vec<usize>,
+        /// Raw queried self-relative DACL bytes of the existing destination file (preserving
+        /// original `SE_DACL_PROTECTED`, `SE_DACL_AUTO_INHERITED`, and `ACE_FLAG_INHERITED_ACE`).
+        raw_sd: Vec<u8>,
+        /// Birth-time creation plan for `NtCreateFile` (`InheritParent` or explicit SD).
+        creation_plan: CreationDaclPlan,
     }
 
     pub struct TempFile {
@@ -1075,7 +1225,7 @@ mod platform {
         Ok(unsafe { std::fs::File::from_raw_handle(handle) })
     }
 
-    fn nt_query_dacl_sd(file: &std::fs::File) -> Result<Vec<usize>, FsError> {
+    pub(super) fn nt_query_raw_dacl_sd(file: &std::fs::File) -> Result<Vec<u8>, FsError> {
         let mut needed: u32 = 0;
         // SAFETY: Querying required length with null buffer and 0 length is documented by MS-FSA.
         let status = unsafe {
@@ -1089,7 +1239,7 @@ mod platform {
         };
         if status != STATUS_BUFFER_TOO_SMALL || needed == 0 {
             return Err(FsError::Io(format!(
-                "failed to query destination DACL size: {}",
+                "failed to query file DACL size: {}",
                 nt_status_message(status)
             )));
         }
@@ -1108,21 +1258,20 @@ mod platform {
         };
         if status < 0 {
             return Err(FsError::Io(format!(
-                "failed to read destination DACL: {}",
+                "failed to read file DACL: {}",
                 nt_status_message(status)
             )));
         }
         let byte_len = actual as usize;
         if byte_len > words.len() * std::mem::size_of::<usize>() {
             return Err(FsError::Io(
-                "queried destination DACL length exceeds allocated buffer".into(),
+                "queried file DACL length exceeds allocated buffer".into(),
             ));
         }
         // SAFETY: `words` is initialized for `words.len() * size_of::<usize>() >= byte_len` bytes.
         let sd_bytes =
-            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), byte_len) };
-        protect_self_relative_dacl_bytes(sd_bytes)?;
-        Ok(words)
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) };
+        Ok(sd_bytes.to_vec())
     }
 
     fn nt_mark_delete_on_close(file: &std::fs::File) {
@@ -1367,8 +1516,12 @@ mod platform {
                     "entry destination is not a regular file".into(),
                 ));
             }
-            let sd_words = nt_query_dacl_sd(&existing)?;
-            Ok(Some(PreservedMeta { sd_words }))
+            let raw_sd = nt_query_raw_dacl_sd(&existing)?;
+            let creation_plan = prepare_creation_dacl_sd(&raw_sd)?;
+            Ok(Some(PreservedMeta {
+                raw_sd,
+                creation_plan,
+            }))
         }
 
         pub fn create_exclusive_temp(
@@ -1377,29 +1530,61 @@ mod platform {
             preserved: Option<&PreservedMeta>,
         ) -> Result<Option<TempFile>, FsError> {
             let mut name_utf16 = encode_single_utf16_component(name)?;
-            // Apply the destination's queried self-relative DACL atomically at creation time via
-            // `OBJECT_ATTRIBUTES.SecurityDescriptor` so the temp file never briefly carries a wider
-            // inherited parent DACL and needs no extra `WRITE_DAC` permission.
-            let sd_ptr = preserved
-                .map(|meta| meta.sd_words.as_ptr().cast_mut().cast::<c_void>())
-                .unwrap_or(null_mut());
-            match nt_open_relative(
+            // Create the 0-byte temp file with the destination's exact inheritance/protection plan
+            // (`InheritParent` for purely inherited destinations, `SE_DACL_AUTO_INHERIT_REQ` with
+            // explicit ACEs for mixed destinations, or `SE_DACL_PROTECTED` for protected ones),
+            // then immediately verify the actual NTFS DACL on the 0-byte handle BEFORE writing any
+            // payload byte.
+            let sd_ptr = match preserved.map(|meta| &meta.creation_plan) {
+                Some(CreationDaclPlan::ExplicitSd(words)) => {
+                    words.as_ptr().cast_mut().cast::<c_void>()
+                }
+                Some(CreationDaclPlan::InheritParent) | None => null_mut(),
+            };
+            let file = match nt_open_relative(
                 &self.file,
                 &mut name_utf16,
-                FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+                FILE_GENERIC_WRITE | READ_CONTROL | DELETE | SYNCHRONIZE,
                 FILE_ATTRIBUTE_NORMAL,
                 0,
                 FILE_CREATE,
                 FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
                 sd_ptr,
             ) {
-                Ok(file) => Ok(Some(TempFile { file })),
-                Err(STATUS_OBJECT_NAME_COLLISION) => Ok(None),
-                Err(STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK) => Err(
-                    FsError::Refused("entry parent directory became a reparse point".into()),
-                ),
-                Err(status) => Err(FsError::Io(nt_status_message(status))),
+                Ok(file) => file,
+                Err(STATUS_OBJECT_NAME_COLLISION) => return Ok(None),
+                Err(STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK) => {
+                    return Err(FsError::Refused(
+                        "entry parent directory became a reparse point".into(),
+                    ));
+                }
+                Err(status) => return Err(FsError::Io(nt_status_message(status))),
+            };
+            let tmp = TempFile { file };
+            if let Some(meta) = preserved {
+                let actual_sd = match nt_query_raw_dacl_sd(&tmp.file) {
+                    Ok(sd) => sd,
+                    Err(err) => {
+                        self.cleanup_temp(tmp);
+                        return Err(err);
+                    }
+                };
+                match dacl_policy_matches(&meta.raw_sd, &actual_sd) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.cleanup_temp(tmp);
+                        return Err(FsError::Refused(
+                            "cannot preserve both destination effective access and inheritance policy"
+                                .into(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.cleanup_temp(tmp);
+                        return Err(err);
+                    }
+                }
             }
+            Ok(Some(tmp))
         }
 
         pub fn cleanup_temp(&self, tmp: TempFile) {
@@ -1480,49 +1665,137 @@ mod tests {
         assert_eq!(normalize_root_anchor(Path::new("")), PathBuf::from("."));
     }
 
+    fn make_test_sd(control: u16, aces: &[&[u8]]) -> Vec<u8> {
+        let words = build_self_relative_dacl_words(control, 2, Some(aces)).unwrap();
+        let total = 20 + 8 + aces.iter().map(|a| a.len()).sum::<usize>();
+        // SAFETY: `words` is initialized for at least `total` bytes.
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), total) }.to_vec()
+    }
+
     #[test]
-    fn windows_dacl_protection_sets_protected_clears_inherited_flags_and_rejects_malformed() {
-        // Synthetic self-relative SECURITY_DESCRIPTOR: 20-byte header + 8-byte ACL + 2 ACEs (12 B each).
-        let mut sd = vec![0u8; 20 + 8 + 24];
-        sd[0] = SECURITY_DESCRIPTOR_REVISION;
-        let orig_ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
-        sd[2..4].copy_from_slice(&orig_ctrl.to_le_bytes());
-        sd[16..20].copy_from_slice(&20u32.to_le_bytes()); // dacl offset = 20
-        // ACL header at [20..28]
-        sd[20] = 2; // ACL_REVISION
-        sd[22..24].copy_from_slice(&32u16.to_le_bytes()); // AclSize = 8 + 24
-        sd[24..26].copy_from_slice(&2u16.to_le_bytes()); // AceCount = 2
-        // ACE 0 at [28..40] with INHERITED_ACE | OBJECT_INHERIT_ACE (0x11)
-        sd[28] = 0; // ACCESS_ALLOWED_ACE_TYPE
-        sd[29] = ACE_FLAG_INHERITED_ACE | 0x01;
-        sd[30..32].copy_from_slice(&12u16.to_le_bytes());
-        sd[32..40].copy_from_slice(&[0xaa; 8]);
-        // ACE 1 at [40..52] with INHERITED_ACE only (0x10)
-        sd[40] = 1; // ACCESS_DENIED_ACE_TYPE
-        sd[41] = ACE_FLAG_INHERITED_ACE;
-        sd[42..44].copy_from_slice(&12u16.to_le_bytes());
-        sd[44..52].copy_from_slice(&[0xbb; 8]);
+    fn windows_dacl_plan_preserves_inheritance_and_protection_without_converting_policy() {
+        let mut explicit_ace = [0u8; 12];
+        explicit_ace[0] = 0; // ACCESS_ALLOWED_ACE_TYPE
+        explicit_ace[1] = 0x01; // non-inherited
+        explicit_ace[2..4].copy_from_slice(&12u16.to_le_bytes());
+        explicit_ace[4..12].copy_from_slice(&[0xaa; 8]);
 
-        protect_self_relative_dacl_bytes(&mut sd).unwrap();
-        let new_ctrl = u16::from_le_bytes([sd[2], sd[3]]);
-        assert_ne!(new_ctrl & SE_DACL_PROTECTED, 0);
-        assert_ne!(new_ctrl & SE_DACL_PRESENT, 0);
-        assert_ne!(new_ctrl & SE_SELF_RELATIVE, 0);
-        assert_eq!(new_ctrl & (SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED), 0);
-        assert_eq!(sd[29], 0x01, "INHERITED_ACE must be cleared while preserving other flags");
-        assert_eq!(sd[41], 0x00, "INHERITED_ACE must be cleared on second ACE");
-        assert_eq!(&sd[32..40], &[0xaa; 8]);
-        assert_eq!(&sd[44..52], &[0xbb; 8]);
+        let mut inherited_ace = [0u8; 12];
+        inherited_ace[0] = 0;
+        inherited_ace[1] = ACE_FLAG_INHERITED_ACE;
+        inherited_ace[2..4].copy_from_slice(&12u16.to_le_bytes());
+        inherited_ace[4..12].copy_from_slice(&[0xbb; 8]);
 
-        // Truncated, non-self-relative, missing-DACL, and out-of-bounds ACL descriptors fail closed.
-        assert!(protect_self_relative_dacl_bytes(&mut [0u8; 19]).is_err());
+        // 1. Purely inherited file (`SE_DACL_PROTECTED == 0`, only `INHERITED_ACE` entries):
+        //    must use `InheritParent` (NOT convert to `SE_DACL_PROTECTED`!).
+        let pure_inherited = make_test_sd(
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED,
+            &[&inherited_ace],
+        );
+        assert_eq!(
+            prepare_creation_dacl_sd(&pure_inherited).unwrap(),
+            CreationDaclPlan::InheritParent
+        );
+        assert!(dacl_policy_matches(&pure_inherited, &pure_inherited).unwrap());
+        // Converting an inheriting file to protected MUST fail policy match.
+        let wrongly_protected = make_test_sd(
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED,
+            &[&explicit_ace],
+        );
+        assert!(!dacl_policy_matches(&pure_inherited, &wrongly_protected).unwrap());
+        // Different inherited grant from parent (stale moved file) MUST fail policy match.
+        let mut wider_inherited = inherited_ace;
+        wider_inherited[4] = 0xcc;
+        let wider_sd = make_test_sd(
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED,
+            &[&wider_inherited],
+        );
+        assert!(!dacl_policy_matches(&pure_inherited, &wider_sd).unwrap());
+
+        // 2. Mixed explicit + inherited file (`SE_DACL_PROTECTED == 0`):
+        //    creation SD carries ONLY the explicit ACE + `SE_DACL_AUTO_INHERIT_REQ` (not protected)
+        //    so NTFS merges live parent inheritable ACEs alongside the explicit ACE.
+        let mixed = make_test_sd(
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED,
+            &[&explicit_ace, &inherited_ace],
+        );
+        let CreationDaclPlan::ExplicitSd(mixed_words) = prepare_creation_dacl_sd(&mixed).unwrap()
+        else {
+            panic!("expected ExplicitSd with explicit ACEs + SE_DACL_AUTO_INHERIT_REQ");
+        };
+        // SAFETY: `mixed_words` is initialized for `mixed_words.len() * size_of::<usize>()` bytes.
+        let mixed_bytes = unsafe {
+            std::slice::from_raw_parts(
+                mixed_words.as_ptr().cast::<u8>(),
+                mixed_words.len() * std::mem::size_of::<usize>(),
+            )
+        };
+        let parsed_mixed = parse_self_relative_dacl(mixed_bytes).unwrap();
+        assert_eq!(parsed_mixed.control & SE_DACL_PROTECTED, 0);
+        assert_ne!(parsed_mixed.control & SE_DACL_AUTO_INHERIT_REQ, 0);
+        assert_eq!(parsed_mixed.aces.unwrap(), vec![explicit_ace.as_slice()]);
+        assert!(dacl_policy_matches(&mixed, &mixed).unwrap());
+
+        // 3. Protected file (`SE_DACL_PROTECTED != 0`): keeps `SE_DACL_PROTECTED` + exact ACEs.
+        let protected = make_test_sd(
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED,
+            &[&explicit_ace],
+        );
+        let CreationDaclPlan::ExplicitSd(prot_words) =
+            prepare_creation_dacl_sd(&protected).unwrap()
+        else {
+            panic!("expected ExplicitSd for protected destination");
+        };
+        // SAFETY: `prot_words` is initialized for `prot_words.len() * size_of::<usize>()` bytes.
+        let prot_bytes = unsafe {
+            std::slice::from_raw_parts(
+                prot_words.as_ptr().cast::<u8>(),
+                prot_words.len() * std::mem::size_of::<usize>(),
+            )
+        };
+        let parsed_prot = parse_self_relative_dacl(prot_bytes).unwrap();
+        assert_ne!(parsed_prot.control & SE_DACL_PROTECTED, 0);
+        assert_eq!(parsed_prot.aces.unwrap(), vec![explicit_ace.as_slice()]);
+        assert!(dacl_policy_matches(&protected, &protected).unwrap());
+        assert!(!dacl_policy_matches(&protected, &mixed).unwrap());
+
+        // 4. Truncated, non-self-relative, missing-DACL, and out-of-bounds ACLs fail closed.
+        assert!(prepare_creation_dacl_sd(&[0u8; 19]).is_err());
         let mut no_dacl = vec![0u8; 20];
         no_dacl[0] = SECURITY_DESCRIPTOR_REVISION;
         no_dacl[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
-        assert!(protect_self_relative_dacl_bytes(&mut no_dacl).is_err());
-        let mut bad_acl = sd.clone();
+        assert!(prepare_creation_dacl_sd(&no_dacl).is_err());
+        let mut bad_acl = protected.clone();
         bad_acl[22..24].copy_from_slice(&400u16.to_le_bytes());
-        assert!(protect_self_relative_dacl_bytes(&mut bad_acl).is_err());
+        assert!(prepare_creation_dacl_sd(&bad_acl).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_overwrite_preserves_inheriting_dacl_flags() {
+        let root = test_root("win_dacl_inherit");
+        let rel = Path::new("verdicts/inherit.bin");
+        write_atomic_under(&root, rel, b"first").unwrap();
+        let target = root.join(rel);
+        let before_file = std::fs::File::open(&target).unwrap();
+        let before_sd = platform::nt_query_raw_dacl_sd(&before_file).unwrap();
+        let before_parsed = parse_self_relative_dacl(&before_sd).unwrap();
+        drop(before_file);
+
+        write_atomic_under(&root, rel, b"second").unwrap();
+        let after_file = std::fs::File::open(&target).unwrap();
+        let after_sd = platform::nt_query_raw_dacl_sd(&after_file).unwrap();
+        let after_parsed = parse_self_relative_dacl(&after_sd).unwrap();
+        drop(after_file);
+
+        assert_eq!(
+            after_parsed.control & SE_DACL_PROTECTED,
+            before_parsed.control & SE_DACL_PROTECTED,
+            "overwrite must not flip SE_DACL_PROTECTED on an inheriting file"
+        );
+        assert!(dacl_policy_matches(&before_sd, &after_sd).unwrap());
+        assert_eq!(read_regular_under(&root, rel, None).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
