@@ -21,6 +21,7 @@
 //! verification.
 
 pub mod kernel;
+pub mod replay;
 
 use thiserror::Error;
 
