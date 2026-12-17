@@ -1650,9 +1650,9 @@ def _query_key_sliced(call: Call, vq: int) -> dict:
 
 def _query_key_swizzles(call: Call, vq: int, vb: int) -> dict[str, int]:
     """`_query_key`'s value-sliced streams' parts (`_query_key_sliced`), each staged at the widest swizzle a
-    value block `vb` wide fills, as `_weighted_swizzles` stages a block's, so a block is whole swizzle rows:
-    a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) leaves each block
-    half a swizzle row, which an sm80's register products load whole."""
+    value block `vb` wide fills, as `weighted._weighted_swizzles` stages a block's, so a block is whole
+    swizzle rows: a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) leaves
+    each block half a swizzle row, which an sm80's register products load whole."""
     return {part: resources.widest_swizzle(dtype, vb)
             for part, (_, dtype) in stream_blocks(**_query_key_sliced(call, vq)).items()}
 

@@ -35,17 +35,16 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     _parts,
     _solved,
     _solves_apart,
-    _weighted,
     family_of,
     issuing,
     multiplies,
     padded_widths,
     per_key_refusal,
-    weighted_kernel,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.states import _states
 from dew.nn.kernels.templates.recurrence.table import Table, turning_rows
+from dew.nn.kernels.templates.recurrence.weighted import _weighted, weighted_kernel
 
 _OBSERVED: contextvars.ContextVar[list[Call] | None] = contextvars.ContextVar(
     "recurrence_observed_calls", default=None)
