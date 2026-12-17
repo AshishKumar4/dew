@@ -680,9 +680,9 @@ def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, no
     read, one pass over the sources on a GPU)."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    return mixed_sources(values, jnp.ones((1,), wide), query[None], kind="softmax", norm_eps=norm_eps,
-                         scaled=scaled, normalize_values=normalize_values,
-                         axes=residual_axes(values)).astype(values.dtype)
+    (mixed,) = mixed_sources(values, jnp.ones((1,), wide), query[None], kind="softmax", norm_eps=norm_eps,
+                             scaled=scaled, normalize_values=normalize_values, axes=residual_axes(values))
+    return mixed.astype(values.dtype)
 
 
 def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias: jax.Array, *,
@@ -695,9 +695,10 @@ def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias
     zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    return mixed_sources(values, jnp.ones((1,), wide), query[None], kind="rectified", bias=bias,
-                         norm_eps=norm_eps, scaled=scaled, normalize_values=normalize_values,
-                         axes=residual_axes(values)).astype(values.dtype)
+    (mixed,) = mixed_sources(values, jnp.ones((1,), wide), query[None], kind="rectified", bias=bias,
+                             norm_eps=norm_eps, scaled=scaled, normalize_values=normalize_values,
+                             axes=residual_axes(values))
+    return mixed.astype(values.dtype)
 
 
 def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
@@ -770,14 +771,16 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     values = tuple(values)
     wide = at_least_fp32(values[0].dtype)
     # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
-    known = None if tables.identities is None else jnp.einsum(
-        'rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+    known = None
+    if tables.identities is not None:
+        assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
+        known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     read = mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
                          starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
                          scaled=scaled, stream=adapted, axes=residual_axes(values[0]))
     if not adapted:
-        return read
+        return read[0]
     # The stream the starts weigh, which the adapters read, summed in the read's pass over the sources.
     departed, stream = read
     # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce

@@ -47,10 +47,9 @@ def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, stacked: bool = 
 def _read(kind, sources, at, operands, *, stream: bool, normalize: bool, interpret):
     def read(sources, queries, starts, bias, known):
         given = dict(operands, queries=queries, starts=starts, bias=bias, known=known)
-        out = mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True,
-                                          normalize_values=normalize, stream=stream, interpret=interpret,
-                                          **given)
-        return out if stream else (out,)
+        return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True,
+                                           normalize_values=normalize, stream=stream, interpret=interpret,
+                                           **given)
     return read
 
 
@@ -83,15 +82,16 @@ def _held_to_truth(kind, *, stream=False, normalize=False, valid=False, stacked=
     sources, at, operands = _operands(kind, lead, width, stacked=stacked, valid=valid, shared=shared)
     settings = {"stream": stream, "normalize": normalize, "weighed": weighed}
 
-    def placed(x, split: bool):
+    def placed(x, *, split: bool):
         if mesh is None:
             return jnp.asarray(x)
         return jax.device_put(x, NamedSharding(mesh, PartitionSpec("data" if split else None)))
 
     with generation.assumed("sm90", interpreted=True), (
             contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
-        got = _pulled(kind, jax.tree.map(lambda x: placed(x, True), sources), placed(at, not shared),
-                      jax.tree.map(lambda x: None if x is None else placed(x, False), operands),
+        got = _pulled(kind, jax.tree.map(lambda x: placed(x, split=True), sources),
+                      placed(at, split=not shared),
+                      jax.tree.map(lambda x: None if x is None else placed(x, split=False), operands),
                       interpret=True, **settings)
     with jax.enable_x64(new_val=True):
         wide = functools.partial(np.asarray, dtype=np.float64)

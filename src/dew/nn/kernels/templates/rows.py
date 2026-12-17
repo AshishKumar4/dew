@@ -1249,8 +1249,10 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     `body(rows, scalars, tables)` takes a row's tiles (a tuple of its parts' tiles an operand), its scalars'
     values (a tuple of `k` values an operand, each spread along the tile) and the tables' tiles (a tuple of
     a tile a row an operand), and gives its outputs' tiles (a tuple of its parts' tiles an output), its
-    `walk.sums` summands (tiles, each summed along the program's columns to a value a row) and each
-    accumulated table's contributions (a tuple of a tile a row), all in fp32. On Mosaic GPU's warpgroups
+    `walk.sums` summands (tiles, each summed along the program's columns to a value a row) and the
+    accumulated tables' contributions (a tile a row of each in turn), all in fp32; the summands and the
+    contributions each an iterable the walk takes a tile at a time, summing or adding each as it is made, so
+    a body giving them lazily (a generator) holds none of them beside the others. On Mosaic GPU's warpgroups
     a step is a row, a tile `[columns]` and a value a scalar; on the masked launch, a block of rows,
     `[rows, columns]` and `[rows, 1]`.
 
@@ -1305,8 +1307,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
                     at.store(ref, row, part * width, value)
             for k, summand in enumerate(summands):
                 at.total(sums_ref, row, tile, k, summand)
-            flat = [each for group in contributions for each in group]
-            return tuple(a + at.down(row, c) for a, c in zip(accumulated, flat, strict=True))
+            return tuple(a + at.down(row, c) for a, c in zip(accumulated, contributions, strict=True))
 
         zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
                 else jnp.zeros((columns,), jnp.float32))
