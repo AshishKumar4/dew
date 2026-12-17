@@ -205,9 +205,10 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 
 
 def _recipe_axis(rows: jax.Array):
-    """A recipe follows its matrix's Explicit row partition or the automatic batch split."""
-    if (placed := explicit_spec(rows)) is not None:
-        return placed.spec[0]
+    """The axes a recipe's map runs its rows' shards along: their split (`rows_split`), Explicit and Auto
+    together, so no active axis replicates a device's rows (row 17368: rows typed `P("fsdp")` beside an Auto
+    data axis ran each data shard's rows twice), the first row dimension's, in the order its shards' rows
+    lie (`_local_sizes`)."""
     split = rows_split(rows)
     return None if split is None else split[0]
 
@@ -1553,10 +1554,14 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     if layout is None or (split := rows_split(lhs)) is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
-    if axes := frozenset(stacked_axes(mesh, mesh.explicit_axes)):
+    axes = frozenset(stacked_axes(mesh, mesh.explicit_axes))
+    weights = [explicit_placement(jax.typeof(matrix)) for matrix in matrices]
+    # A gathered loop's matrices are reduced over its Explicit axes; an ordinary weight beside an Explicit
+    # axis is placed as the layout places it, replicated over that axis (row 17369).
+    if axes and any(weight is not None and matrix.ndim == 2 and weight.spec.reduced
+                    for matrix, weight in zip(matrices, weights, strict=True)):
         gathered = {}
-        for index, matrix in enumerate(matrices, start=1):
-            weight = explicit_placement(jax.typeof(matrix))
+        for index, (matrix, weight) in enumerate(zip(matrices, weights, strict=True), start=1):
             held = axes if matrix.ndim == 2 else frozenset()
             if (weight is None or matrix.ndim not in (1, 2) or weight.spec.reduced != held
                     or weight.spec.unreduced or any(weight.spec.partitions)):

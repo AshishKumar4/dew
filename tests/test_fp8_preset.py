@@ -561,11 +561,13 @@ def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():
                                ).lower(lowering_platforms=("cuda",))
 
 
-@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "automatic"])
+@pytest.mark.parametrize("explicit", [True, False, "mixed"], ids=["explicit", "automatic", "mixed"])
 def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(explicit):
-    """Rows 4854 and 6719: a launch reading its operands whole refused the data axis's unmapped rows;
+    """Rows 4854, 6719 and 17368: a launch reading its operands whole refused the data axis's unmapped rows;
     `recipe_general` runs each device's rows apart (`projections._projected_apart`) in whole 128-row
-    blocks of its own. Integers, so every quantization and sum is exact whatever adds them."""
+    blocks of its own, along every axis splitting them (mixed: rows typed on an Explicit fsdp axis beside an
+    Auto data one, `MeshSpec(fsdp=2, explicit=("fsdp",))`, the map along both, no data shard's rows run
+    twice). Integers, so every quantization and sum is exact whatever adds them."""
     rng = np.random.default_rng(29)
     rows = jnp.asarray(rng.integers(-3, 4, size=(8, 128, 256)), jnp.float32)
     matrix = jnp.asarray(rng.integers(-3, 4, size=(256, 256)), jnp.float32)
@@ -578,14 +580,27 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
                                   rows, matrix)
             return (value, *pull(cotangent))
 
+    from dew.mesh import DEFAULT_RULES, spec_axes
+    from dew.nn.programs import equations as program_equations
+
     alone = [jax.jit(pulled)(rows[i:i + 1], matrix, cotangent[i:i + 1]) for i in range(8)]
-    mesh = (MeshSpec(explicit=("data",)) if explicit else MeshSpec()).build(jax.devices()[:8])
-    with jax.set_mesh(mesh):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None, None))
-        value, d_rows, d_matrix = jax.jit(pulled)(jax.device_put(rows, split), matrix,
-                                                  jax.device_put(cotangent, split))
+    mixed = explicit == "mixed"
+    mesh = (MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:4]) if mixed
+            else (MeshSpec(explicit=("data",)) if explicit else MeshSpec()).build(jax.devices()[:8]))
+    axis = "fsdp" if mixed else "data"
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(axis, None, None))
+        placed = (jax.device_put(rows, split), matrix, jax.device_put(cotangent, split))
+        value, d_rows, d_matrix = jax.jit(pulled)(*placed)
         # An Explicit axis's split is the value's type; an automatic one's, the partitioner's placement.
-        assert (jax.typeof(value) if explicit else value).sharding.spec[0] == "data"
+        first = (jax.typeof(value) if explicit else value).sharding.spec[0]
+        assert axis in (first if isinstance(first, tuple) else (first,)), first
+        if mixed:
+            # Each device's rows its own: the recipe's map runs along both active axes.
+            maps = [eq for eq in program_equations(jax.make_jaxpr(pulled)(*placed).jaxpr)
+                    if eq.primitive.name == "shard_map"]
+            assert maps and all(spec_axes(eq.params["in_specs"][0]) == {"data", "fsdp"} for eq in maps), [
+                eq.params["in_specs"][0] for eq in maps]
     each = [[np.asarray(leaf) for leaf in leaves] for leaves in alone]
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in each]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in each]))

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import with_gradients
+from reference_error import equations, with_gradients
 from sharded import MOVES, collectives
 
 from dew.distributed.placement import Layout
@@ -320,11 +320,36 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     assert step.memory_analysis().temp_size_in_bytes <= partitioner
 
 
+def test_a_projection_on_an_explicit_data_axis_beside_an_auto_fsdp_one_runs_per_shard():
+    """Row 17369: an up projection on four compile-only H100s, an Explicit data axis beside an Auto fsdp one
+    (`MeshSpec(fsdp=2, explicit=("data",))`'s), its rows on both and its weight where the layout places it
+    (split over fsdp, replicated over data, no gathered loop's reduction): it runs per shard
+    (`projections.shard_placement`, the weight's placement the layout's), its trace mapping its rows' shards,
+    where any Explicit axis demanded a gathered loop's reduced weight and the product fell to the
+    partitioner."""
+    from jax.sharding import AxisType, NamedSharding
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    shapes = ((8, 4096, 2560), (2560, 9728), (9728,))
+    mesh = Mesh(np.asarray(compile_only_gpus("sm90", count=4)).reshape(2, 2), ("data", "fsdp"),
+                axis_types=(AxisType.Explicit, AxisType.Auto))
+    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          _declared()):
+        weight = _kernel("first", shapes[1], jnp.bfloat16)
+    specs = (PartitionSpec("data"), weight, PartitionSpec())
+    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
+              for shape, spec in zip(shapes, specs, strict=True)]
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          placing(LAYOUT), _declared()):
+        traced = jax.jit(_call({"axis": "data"})).trace(*placed)
+    assert any(eq.primitive.name == "shard_map" for eq in equations(traced.jaxpr.jaxpr)), weight
+
+
 def _unlaunched(*, tied=False, split=True):
     """Count maps in the differentiated program and read the transfers left by the compiler."""
     import contextlib
-
-    from reference_error import equations
 
     from dew.nn.sharding import tied_at_layer
 
