@@ -2284,13 +2284,13 @@ def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):
     (`manual_map`): rows where the rules split them, and heads with their
     groups where the head split divides the groups, the time axis whole; off a
     CUDA GPU its kernels interpret, as the CPU suite runs them."""
-    interpret = not cuda_at_least(8, 0)
+    interpret, exact = not cuda_at_least(8, 0), generation.exact_sums()
     seq = None if starts is None else jnp.cumsum(starts, axis=1, dtype=jnp.int32)
     rows, heads = grouped_heads(x.shape, B.shape[2])
     four, carried = P(rows, None, heads, None), P(rows, heads, None, None)
 
     def scan(x, dt, A, B, C, D, state, *seq):
-        return mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, *(seq or (None,)), chunk_size, interpret)
+        return mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, *(seq or (None,)), chunk_size, interpret, exact)
 
     operands = (x, dt, A, B, C, D, state, *([] if seq is None else [seq]))
     specs = (four, P(rows, None, heads), P(heads), four, four, P(heads), carried, P(rows, None))

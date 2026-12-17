@@ -31,10 +31,18 @@ from dew.nn.activations import logistic, silu
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.norms import OutputNorm, output_normed
-from dew.nn.precision import accurate_exp, at_least_fp32, fp32_sum, l2norm, softplus, stochastic_bf16
+from dew.nn.precision import (
+    accurate_exp,
+    at_least_fp32,
+    computed_einsum,
+    fp32_sum,
+    l2norm,
+    softplus,
+    stochastic_bf16,
+)
 
 from ..sharding import grouped_heads, manual_map, placed_like
-from . import short_conv
+from . import generation, short_conv
 
 if TYPE_CHECKING:
     from . import chunked_launch
@@ -775,13 +783,14 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
     delta rule of keys `v`, values `k` and a decay along its keys, the token's `log_decay` `[rows, Hv, Dv]`
     (a head's `[rows, Hv]` where scalar), read along the transposed state's values, `S'^T q`.
     `(output, state')`. The gated correction `beta k - beta (v^T D S^T)`, `S D` read once as the token reads
-    it, is one exact sum of its exact terms (`aligned.aligned_sum`), rounded once: corrected ungated, `k -
-    v^T D S^T` passed fp32's largest at a memory of -2^127 and a key of 2^127 under a gate of 1/4, whose
-    memory and output stay -2^126; gated before its sum, `beta v` lost a value of 2^-60 under a gate of
-    2^-100 to underflow, its read of a memory of 2^120 a normal -2^-40; gated after it, four values of 1/2
-    read a memory of 2^127 as 2^128, where the gated read of 1/4 is 2^126. The gate's gradient sums its
-    write's and its erase's exactly: apart, each rounded, a key of 2^30 and a read of 2^30 + 1 cancelled to
-    zero where it is -1/2."""
+    it: under the fast forms the gate times one difference, its read at the run's precision summed in fp32
+    (`precision.computed_einsum`); under the accurate forms
+    (`generation.exact_sums`) one exact sum of its exact terms (`aligned.aligned_sum`), rounded once:
+    corrected ungated, `k - v^T D S^T` passed fp32's largest at a memory of -2^127 and a key of 2^127 under a
+    gate of 1/4, whose memory and output stay -2^126; gated before its sum, `beta v` lost a value of 2^-60
+    under a gate of 2^-100 to underflow; gated after it, four values of 1/2 read a memory of 2^127 as 2^128,
+    where the gated read of 1/4 is 2^126. There the gate's gradient sums its write's and its erase's exactly:
+    apart, each rounded, a key of 2^30 and a read of 2^30 + 1 cancelled to zero where it is -1/2."""
     if hooks.decay == 'none':
         decay = jnp.ones(value.shape, work)
     else:
@@ -789,9 +798,13 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
         decay = jnp.broadcast_to(decay[..., None] if hooks.decay == 'scalar' else decay, value.shape)
     decayed = decay[..., :, None] * jnp.swapaxes(state, -1, -2)
     gate = given['beta'].astype(work)[..., None, None]
-    # The gate one factor of both terms, so its gradient is one aligned sum of theirs.
-    terms = [(gate, key[..., None, :]), (gate, -value[..., :, None], decayed)]
-    corrected = aligned_sum(terms, axis=-2)[..., 0, :]
+    if generation.exact_sums():
+        # The gate one factor of both terms, so its gradient is one aligned sum of theirs.
+        terms = [(gate, key[..., None, :]), (gate, -value[..., :, None], decayed)]
+        corrected = aligned_sum(terms, axis=-2)[..., 0, :]
+    else:
+        read = computed_einsum('...v,...vk->...k', value, decayed, dtype=work)
+        corrected = gate[..., 0] * (key - read)
     transposed = decayed + value[..., :, None] * corrected[..., None, :]
     return jnp.sum(transposed * query[..., None, :], axis=-1), jnp.swapaxes(transposed, -1, -2)
 

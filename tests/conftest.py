@@ -343,6 +343,18 @@ def scanned_stacks():
 
 
 @pytest.fixture
+def accurate_forms():
+    """The run's accurate forms (`numerics.Numerics.forms`) for the whole test: its sums exact
+    (`generation.exact_sums`), kept past float32's range as the token walk keeps them, where the fast forms
+    take their references' fp32 sums and overflow there as fla's and mamba_ssm's do."""
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import Numerics
+
+    with generation.run_precision(Numerics(forms="accurate")):
+        yield
+
+
+@pytest.fixture
 def stack_scan(request):
     """How the test's decoders compile their stacks (`generation.Choice.LAYER_SCAN`), its parameter:
     "scanned" or "plain", in effect for the whole test."""
