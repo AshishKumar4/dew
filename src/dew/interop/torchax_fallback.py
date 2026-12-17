@@ -1902,8 +1902,10 @@ class TorchCausalLM(nn.Module):
             self.put_variable("cache", f"layer_{layer}", zeros())
         put_opened(self, cursor(batch_size))
 
-    def with_cache_capacity(self, capacity: int) -> Self:
-        """The model with a decode cache of `capacity` slots a row (`CacheCapacity`)."""
+    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
+        """The model with a decode cache of `capacity` slots a row (`CacheCapacity`): its keys and values
+        alone, the same leaves at every capacity, whether its rows merge into another cache or not."""
+        del merging
         return self.clone(max_seq_len=capacity)
 
     def _cached(self, rows: int) -> dict[int, Variable]:

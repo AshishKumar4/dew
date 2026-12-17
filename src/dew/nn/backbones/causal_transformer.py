@@ -203,9 +203,10 @@ class CausalTransformer(LinearProducts):
     `GatedMLP.gate_multiplier` and `down_multiplier`); None for neither. The shared and routed experts
     take none."""
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
-    resident_seq_len: int | None = None
-    """The capacity of the cache a narrower clone's cache merges into (`MixerContext.resident_seq_len`):
-    None by default, set by `with_cache_capacity` alone and by no config."""
+    resident_seq_len: int | None = dataclasses.field(default=None, metadata={"record": False})
+    """The capacity of the cache a narrower clone's cache merges into (`MixerContext.resident_seq_len`): an
+    admission's alone (`with_cache_capacity(..., merging=True)`, a server's prompt prefilled at its width
+    into its resident rows), no record's; None where the clone's cache is its own."""
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
     None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is the decode cache it
@@ -1893,12 +1894,13 @@ class CausalTransformer(LinearProducts):
         return self.clone(kv_cache=layout)
 
     @nn.nowrap
-    def with_cache_capacity(self, capacity: int) -> Self:
+    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
         """`max_seq_len` is the cache size its layers read (`open_kv_cache`);
-        a learned position table it sized keeps its rows."""
-        # A narrower clone keeps the widest cache its state merges into (`resident_seq_len`).
-        widest = max(capacity, self.resident_seq_len or self.max_seq_len)
-        resident = None if widest == capacity else widest
+        a learned position table it sized keeps its rows. `merging`: the clone's cache merges into this
+        model's own (a server's prompt prefilled at its width into its resident rows), whose geometry its
+        capacity-dependent leaves follow (`resident_seq_len`); otherwise its cache is its own."""
+        own = self.resident_seq_len or self.max_seq_len
+        resident = own if merging and own > capacity else None
         if self.position_embedding == 'learned' and self.position_embedding_size is None:
             return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len,
                               resident_seq_len=resident)

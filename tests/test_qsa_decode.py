@@ -279,13 +279,17 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
                            **{"budget": 8, **given})
 
 
-def test_a_qsa_cache_keeps_window_state_where_its_resident_cache_discards_windows():
+def test_a_qsa_cache_keeps_window_state_only_where_its_rows_merge_into_a_cache_discarding_windows():
     """A QSA decoder whose budget covers its cache (64 slots, windows of four, a budget of 64: every query
     sees every window) keeps its indexer's keys and places alone, no window keys, first slots or document
-    starts its steps would write and never read; the same decoder over 1024 slots narrowed to 64
-    (`with_cache_capacity`, a server's prompt bucket) keeps its resident cache's window state, which its
-    prompt's rows merge into."""
+    starts its steps would write and never read; so does the same decoder over 1024 slots sized to 64 for a
+    request of its own (`cache_sized`, a generation's bucket), which no other cache's rows take; narrowed
+    to 64 for rows merging into its 1024-slot cache (`cache_sized(..., merging=True)`, a server's prompt
+    bucket) it keeps that cache's window state, which its rows carry there; and no record of the narrowed
+    decoder names the cache it merges into."""
+    from dew.inference.tasks import cache_sized
     from dew.nn.kv_cache import INDEX_FIRSTS, INDEX_STARTS, INDEX_WINDOWS
+    from dew.registry import ModelConfig
 
     fields = {**QSA_FIELDS, "indexer_budget": 64, "indexer_compress_ratio": 4}
 
@@ -296,20 +300,24 @@ def test_a_qsa_cache_keeps_window_state_where_its_resident_cache_discards_window
 
     windowed = {INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS}
     covered = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=64)
-    narrowed = decoder(mixer=mixers.build("qsa_attention", **fields),
-                       max_seq_len=1024).with_cache_capacity(64)
+    wide = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1024)
     assert not windowed & kept(covered), kept(covered)
-    assert windowed <= kept(narrowed), kept(narrowed)
+    own = cache_sized(wide, 64)
+    assert not windowed & kept(own), kept(own)
+    merging = cache_sized(wide, 64, merging=True)
+    assert windowed <= kept(merging), kept(merging)
+    assert ModelConfig.from_model(merging) == ModelConfig.from_model(own)
 
 
 def test_a_narrow_qsa_cache_holding_no_window_steps_alike_observed_or_not():
     """A QSA decoder over 1024 slots, windows of 128 and a budget of 512 (its cache discards windows),
-    narrowed to 64 slots (`with_cache_capacity`: a prompt bucket holding no whole window, its window state
-    its resident cache's): a cached step reads its keys densely, its caller capturing the indexer's norm or
-    not, the same bits either way, where the observed step scored its cache's windows, none, and refused to
-    trace."""
+    narrowed to 64 slots for rows merging into its cache (`with_cache_capacity(..., merging=True)`: a
+    prompt bucket holding no whole window, its window state its resident cache's): a cached step reads its
+    keys densely, its caller capturing the indexer's norm or not, the same bits either way, where the
+    observed step scored its cache's windows, none, and refused to trace."""
     fields = {**QSA_FIELDS, "indexer_budget": 512, "indexer_compress_ratio": 128}
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1024).with_cache_capacity(64)
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1024).with_cache_capacity(
+        64, merging=True)
     tokens = jnp.asarray(np.random.default_rng(17522).integers(0, 37, (1, 4)), jnp.int32)
     params = model.init(jax.random.key(0), tokens[:, :1])
 
