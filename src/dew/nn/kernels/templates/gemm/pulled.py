@@ -17,7 +17,7 @@ from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole, routed_rows
 from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.sharding import automatic_axes, explicit_spec, on_shards
+from dew.nn.sharding import explicit_spec, manual_map, rows_on_mesh
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,9 +102,11 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
 
     if spec is None:
         return launch(*floating, *active)
-    # Each shard its own rows' elements, the row mask split with them (`sharding.on_shards`), each
-    # cotangent placed as its operand is.
-    return on_shards(launch, spec, (*floating, *active))
+    # Each shard its own rows' elements, the row mask split along their rows alone, each cotangent placed
+    # as its operand is.
+    rows_only = jax.sharding.PartitionSpec(spec[0], None)
+    return manual_map(launch, (spec,) * len(floating) + (rows_only,) * len(active),
+                      (spec,) * (1 + len(sides)))(*floating, *active)
 
 
 @tuning.lowered_once(('transform', 'parts', 'output_parts', 'dtypes', 'interpret'))
@@ -136,13 +138,16 @@ def _row_mask_type(group_sizes, rows: int) -> ShapedArray:
 
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
-    """The one Explicit placement the pullback's `[rows, depth]` operands share (`sharding.explicit_spec`),
-    which an entrywise map's shards each take of every operand alike, replicated over every axis it leaves
-    unnamed (`sharding.manual_map`, an Auto axis beside it among them); None where they lie apart (one
-    split, another whole or split otherwise), or where it splits nothing while an Auto axis may split them,
-    the partitioner's placement, which no type states."""
-    placed = {explicit_spec(each) for each in operands}
-    (only,) = placed if len(placed) == 1 else (None,)
-    if only is None or (only.is_fully_replicated and automatic_axes()):
-        return None
-    return only.spec
+    """The one placement the pullback's `[rows, depth]` operands share, which an entrywise map's shards each
+    take of every operand alike (`sharding.manual_map`, replicated over every axis it leaves unnamed): their
+    rows on the axes a call's rows lie on (`sharding.rows_on_mesh`: their type's Explicit axes and the Auto
+    ones the residual stream's layout lays rows by, a run's Auto data axis among them), their depth as their
+    type splits it (`sharding.explicit_spec`); None where they lie apart, or where no axis splits them."""
+    def placed(operand) -> jax.sharding.PartitionSpec:
+        explicit = explicit_spec(operand)
+        depth = None if explicit is None else explicit.spec[1]
+        return jax.sharding.PartitionSpec(*rows_on_mesh(operand), depth)
+
+    specs = {placed(each) for each in operands}
+    (only,) = specs if len(specs) == 1 else (None,)
+    return None if only is None or all(entry is None for entry in only) else only
