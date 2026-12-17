@@ -1608,9 +1608,8 @@ class GatedDeltaNet(nn.Module):
             # exp(0)=1 and beta=0 preserve recurrent memory for invalid input.
             beta = jnp.where(valid[:, :, None], beta, 0.0)
             g = jnp.where(valid[:, :, None], g, 0.0)
-        # The conv rounds once, to the dtype the rule takes: the projections'
-        # where the port runs it (`chunk_gated_delta_rule`), the wide one for
-        # the math.
+        # The conv rounds once, to the dtype the rule takes: the projections' where the port runs it
+        # (`chunk_gated_delta_rule`), the wide one for the math.
         widths = (self.head_k_dim, self.head_k_dim, self.head_v_dim)
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces); a
         # DeltaProduct's tokens on the chunked op alone.
@@ -1618,7 +1617,6 @@ class GatedDeltaNet(nn.Module):
         if self.householders == 1:
             rows, keys, values = (self._split_heads(part, width) for part, width in
                                   zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
-            # A tokenwise call's conv rounds as a decode token's.
             ported = S > 1 and not tokenwise and kernel_routed(rows, keys, values, g, beta, **self.declared)
             if admitted is not None:
                 # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
