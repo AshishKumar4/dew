@@ -528,8 +528,8 @@ def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pa
     token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
 
     def written(after) -> int:
-        return sum(int(np.sum(np.asarray(new) != np.asarray(old)))
-                   for new, old in zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True))
+        pairs = zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True)
+        return sum(int(np.sum(np.asarray(new) != np.asarray(old))) for new, old in pairs)
 
     drafts = [ops.shallow(state, token, active, passes) for passes in (1, 2, 3)]
     full = ops.advance(state, token, active)
