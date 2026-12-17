@@ -291,7 +291,8 @@ def _dtype(name: str) -> np.dtype:
 
 def _key(value: Rebuilt) -> Hashable:
     """A tuple or frozen config can contain a field that no longer hashes."""
-    if isinstance(value, (list, dict)):
+    if isinstance(value, (list, dict, np.ndarray)):
+        # A key holds a host constant as `Stated`, never its array.
         raise Unreadable(f"expected a hashable value in a kernel's picks: {value!r}")
     try:
         hash(value)
