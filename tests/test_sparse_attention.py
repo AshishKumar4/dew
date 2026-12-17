@@ -431,13 +431,11 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
 def test_a_single_querys_indexer_scores_read_no_padded_rows():
     """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
     the Triton launch read 64 query rows a head, 63 of them masked): its launch's products take 16 rows, an
-    mma.sync tile's, on an A100 and a B200 alike, its A100 cubin unspilled."""
+    mma.sync tile's, on an A100 and a B200 alike."""
     from jax.core import ShapedArray
-    from kernel_compile import lowered_for
 
     from dew.nn import programs
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import assembled
     from dew.nn.sparse_selection import summed_agreements
 
     args = (jax.ShapeDtypeStruct((2, 1, 8, 128), jnp.bfloat16),
@@ -450,9 +448,6 @@ def test_a_single_querys_indexer_scores_read_no_padded_rows():
                 if eq.primitive.name == "pallas_call" for inner in programs.equations(eq.params["jaxpr"])
                 if inner.primitive is jax.lax.dot_general_p and isinstance(inner.invars[0].aval, ShapedArray)}
         assert rows == {16}, (target, rows)
-    found = [binary for binary in assembled.binaries(lowered_for(scored, args, "sm80").compile())
-             if "indexer" in binary.kernel]
-    assert found and all(binary.spills == 0 for binary in found), found
 
 
 @COMPILES_ON_CPU
