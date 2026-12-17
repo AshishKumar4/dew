@@ -88,7 +88,7 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     squared = jaxpr.eqns[square].outvars[0]
     alone = squared not in index.escaping and index.readers.get(squared, set()) == {place}
     tabled = _tabled(index, widened, square, held)
-    product, table = (None, None) if tabled is None else tabled
+    product, table, major = (None, None, False) if tabled is None else tabled
     places = tuple(sorted({*formed.places, place, *((square,) if alone else ()),
                            *(() if product is None else (product,))}))
     outputs = (value, summed.outvars[0], *(() if product is None else jaxpr.eqns[product].outvars))
@@ -97,7 +97,7 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     if any(reader < at for var in outputs for reader in index.readers.get(var, ()) if reader not in places):
         return None
     call = functools.partial(_call, formed, forms.aval(value).dtype, split,
-                             None if product is None else jaxpr.eqns[product])
+                             None if product is None else jaxpr.eqns[product], major)
     # Its identity: the forming region and the statistic's whole chain over the region's sides, the value's
     # widening (and its flattening) kept as written where another reads it.
     chain = {*formed.places,
@@ -106,11 +106,13 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
                    ("statistics", index.structure(inputs, tuple(sorted(chain)), outputs)))
 
 
-def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[int, jcore.Var] | None:
+def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[int, jcore.Var, bool] | None:
     """The product of the widened row (`widened`'s, `[*rows, parts * columns]`) with a table (`stream_mixes`'
     learned map, `[parts * columns, mixes]` as the product reads it) the launch runs beside the squares: a
     float32 product over the row's whole width of no batch, its row read by it and the square alone; its
-    place and its table. None where the row has no such reader."""
+    place, its table and whether that is laid `[mixes, parts * columns]` as the launch takes it: the map
+    itself where the product reads its transpose (`stream_mixes`' `fn.T`, traced after the row's statistic,
+    which the launch then waits for no transpose to precede). None where the row has no such reader."""
     jaxpr = index.jaxpr
     row = jaxpr.eqns[widened].outvars[0]
     readers = index.readers.get(row, set()) - {square}
@@ -127,7 +129,12 @@ def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[in
             or not isinstance(table, jcore.Var) or forms.aval(equation.outvars[0]).dtype != jnp.float32
             or forms.aval(table).dtype != jnp.float32):
         return None
-    return at, table
+    laid = _producer(index, table)
+    if (laid is not None and jaxpr.eqns[laid].primitive is jax.lax.transpose_p
+            and tuple(jaxpr.eqns[laid].params["permutation"]) == (1, 0)
+            and isinstance(mapped := jaxpr.eqns[laid].invars[0], jcore.Var)):
+        return at, mapped, True
+    return at, table, False
 
 
 def _producer(index: Index, atom) -> int | None:
@@ -153,8 +160,9 @@ def _narrower(value: jcore.Var, widened) -> bool:
 
 
 def _call(formed: parted.Forming, dtype, split: jax.sharding.PartitionSpec,
-          product: jcore.JaxprEqn | None, *values):
-    """The launch over the region's sides (`values`, the table its `product` reads last where it runs one),
+          product: jcore.JaxprEqn | None, major: bool, *values):
+    """The launch over the region's sides (`values`, the table its `product` reads last where it runs one,
+    laid `[mixes, parts * columns]` where `major`, else as the product reads it),
     on each device's own rows where `split` splits them (`shards.value_split`, `sharding.on_shards`), the
     table whole on each, else over them whole, each side read by the axes it follows
     (`parted.Forming.laid`): the value and its rows' sums of squares, then the product's sums, its table
@@ -168,7 +176,7 @@ def _call(formed: parted.Forming, dtype, split: jax.sharding.PartitionSpec,
         hook = Hook(formed.program, formed.laid(own[:len(sides)]))
         if product is None:
             return norm_swiglu.formed_statistics(hook, dtype=dtype)
-        return norm_swiglu.formed_statistics(hook, dtype=dtype, table=own[-1].T)
+        return norm_swiglu.formed_statistics(hook, dtype=dtype, table=own[-1] if major else own[-1].T)
 
     if not split:
         return launched(*values)
