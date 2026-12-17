@@ -289,7 +289,8 @@ def _framed(held: traceback.TracebackException, error: BaseException, seen: set[
                                line="")
         for frame, line in traceback.walk_tb(error.__traceback__)])
     pairs = [(held.__cause__, error.__cause__), (held.__context__, error.__context__),
-             *zip(held.exceptions or (), getattr(error, "exceptions", ()), strict=False)]
+             *zip(held.exceptions or (), error.exceptions if isinstance(error, BaseExceptionGroup) else (),
+                  strict=False)]
     for each, raised in pairs:
         if each is not None and raised is not None:
             _framed(each, raised, seen)
