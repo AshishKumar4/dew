@@ -604,9 +604,9 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
     32768-token call's 4-token blocks, 32768 a 131072-token one's, 16384 a 65536-token one's keeping 8192)
     compiled for a compile-only H100, B200 or B300 (`kernel_compile.lowered_for`): its one Mosaic launch
     (`top_k_mask`, a row its threads' registers hold, or a wider one's tiles walked, whatever it keeps)
-    spilling nothing, and no sort in the program. On B300s whose Auto data axis splits the rows, whose tensor axis splits a layer's
-    heads (which the scores have summed), or of an Explicit tensor axis beside Auto data replicas, the launch
-    on each device's own rows."""
+    spilling nothing, and no sort in the program. On B300s whose Auto data axis splits the rows, whose
+    tensor axis splits a layer's heads (which the scores have summed), or of an Explicit tensor axis beside
+    Auto data replicas, the launch on each device's own rows."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs
