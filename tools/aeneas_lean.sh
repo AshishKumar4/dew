@@ -36,6 +36,9 @@ lean=$root/rust/lean
 # lake-manifest.json's `aeneas` package must resolve to, from the same repository and directory (--write
 # updates the manifest). The extractor is that revision's release, each archive's SHA-256 pinned here a
 # revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
+# What the commit's own pins get wrong (a lakefile or manifest that does not parse or does not name aeneas
+# once, a manifest resolving another Aeneas, a revision with no release pinned) is refused with exit 3, the
+# commit's red; any other failure (no Python, a file that cannot be read, a download) is the machine's.
 aeneas_rev=$(python3 - "$lean" "$write" <<'EOF'
 import json
 import sys
@@ -44,24 +47,46 @@ import tomllib
 lean, write = sys.argv[1], sys.argv[2] == "true"
 
 
+def refused(why):
+    print(f"aeneas_lean.sh: {why}", file=sys.stderr)
+    sys.exit(3)
+
+
+def table(value, where):
+    if not isinstance(value, dict):
+        refused(f"{where} is not a table")
+    return value
+
+
 def aeneas(entries, where):
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        refused(f"{where} is not a list of tables")
     named = [entry for entry in entries if entry.get("name") == "aeneas"]
     if len(named) != 1:
-        sys.exit(f"aeneas_lean.sh: {where} names aeneas {len(named)} times, not once")
+        refused(f"{where} names aeneas {len(named)} times, not once")
     return named[0]
 
 
-with open(f"{lean}/lakefile.toml", "rb") as f:
-    required = aeneas(tomllib.load(f).get("require", []), "lakefile.toml's [[require]]")
-source = required.get("git", {})
+def parsed(name, parse):
+    """`name`'s document, a table: its syntax and its shape the commit's to get right, its reading not."""
+    with open(f"{lean}/{name}") as f:
+        text = f.read()
+    try:
+        return table(parse(text), name)
+    except ValueError as error:  # tomllib's and json's decode errors
+        refused(f"{name} does not parse: {error}")
+
+
+required = aeneas(parsed("lakefile.toml", tomllib.loads).get("require", []), "lakefile.toml's [[require]]")
+source = table(required.get("git", {}), "lakefile.toml's aeneas git")
 pinned = {"url": source.get("url"), "subDir": source.get("subDir"), "rev": required.get("rev")}
 if not write:
-    with open(f"{lean}/lake-manifest.json") as f:
-        locked = aeneas(json.load(f).get("packages", []), "lake-manifest.json's packages")
+    manifest = parsed("lake-manifest.json", json.loads)
+    locked = aeneas(manifest.get("packages", []), "lake-manifest.json's packages")
     resolved = {key: locked.get(key) for key in pinned}
     if resolved != pinned:
-        sys.exit(f"aeneas_lean.sh: lake-manifest.json resolves aeneas to {resolved}, not lakefile.toml's "
-                 f"{pinned} (run --write)")
+        refused(f"lake-manifest.json resolves aeneas to {resolved}, not lakefile.toml's {pinned} "
+                "(run --write)")
 print(pinned["rev"])
 EOF
 )
@@ -70,11 +95,11 @@ case $aeneas_rev in
     aeneas_tag=nightly-2026.12.15-b89ab1e
     aeneas_sha_x86_64=a1362b9955f1cd5540984419cb855776828a4ff938abc87139e9030473c2bbc2
     aeneas_sha_aarch64=a326434eb3eae1569f3a213f6d2fc1280d50d020741f149b610f5bf471ddc1c3 ;;
-  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 2 ;;
+  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 3 ;;
 esac
 case $aeneas_tag in
   *-"$(echo "$aeneas_rev" | cut -c1-7)") ;;
-  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 2 ;;
+  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 3 ;;
 esac
 case $(uname -m) in
   x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
@@ -167,9 +192,11 @@ export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust
 # then reads them with nothing more to fetch, Cargo offline.
 mkdir -p "$home/lake-packages" "$lean/.lake"
 [ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
-if $setup && ! $write; then
+# rust/'s locked dependencies are fetched whenever setup runs, a regeneration's (--write) too, whose Charon
+# builds them offline as the check's does; Mathlib's build alone waits for the check.
+if $setup; then
   sh "$tools/rust_toolchain.sh" cargo fetch --manifest-path "$root/rust/Cargo.toml" --locked
-  (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
+  $write || (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
 fi
 $check || exit 0
 export CARGO_NET_OFFLINE=true
