@@ -67,13 +67,15 @@ def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None):
     ((1031,), 4, 128, 24),  # a prime count of tokens past the programs: each program's own bound
     ((3, 5), 8, 128, 40),  # eight streams' table and gradient rows past the registers: parts in shares
     ((3, 5), 8, 128, 80),  # `HyperConnections(hc_mult=8)`'s 80 mixes: the cotangent and gradient walks apart
+    ((3, 5), 10, 128, 120),  # `hc_mult=10`'s 120 mixes: each walk two passes of 60, the cotangent's chained
 ], ids=["four streams", "a prime count of tokens", "eight streams, parts in shares",
-        "eight streams' 80 mixes"])
+        "eight streams' 80 mixes", "ten streams' 120 mixes"])
 def test_a_maps_reverse_holds_to_its_float64_truth(lead, parts, width, mixes):
     """A hyper-connection's map's reverse interpreted on Mosaic GPU's warpgroups: the streams' cotangent and
     the map's gradient within a float32 sum's rounding of their NumPy float64 truth, its parts in shares
-    where their table and gradient rows fill a thread's registers, and its cotangent and gradient two walks
-    where even a part's do."""
+    where their table and gradient rows fill a thread's registers, its cotangent and gradient walks apart
+    where even a part's do, and each walk's mixes in passes where a pass of one part cannot hold them all
+    (the cotangent's later passes adding to the fp32 sum before them, the last rounding it)."""
     _held_to_truth(lead, parts, width, mixes)
 
 
@@ -91,14 +93,16 @@ def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_trut
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
 @pytest.mark.parametrize(("streams", "mixes", "launched"), [
     (4, 24, ["stream_map_reverse"]),
-    (8, 80, ["stream_map_reverse", "stream_map_gradient"]),
-], ids=["four streams", "eight streams"])
+    (8, 80, ["stream_map_gradient", "stream_map_reverse"]),
+    (10, 120, ["stream_map_gradient"] * 2 + ["stream_map_reverse"] * 2),
+], ids=["four streams", "eight streams", "ten streams"])
 def test_a_hyper_connected_models_map_reverse_compiles_unspilled(chip, streams, mixes, launched):
     """A hyper-connected model's map's reverse at its width (32768 tokens, streams of 2048: four of them and
-    their 24 mixes, `HyperConnections`' default, or eight and their 80), bf16 streams, compiled for a
-    compile-only B200 and B300: four streams one launch reading each stream once, eight the cotangent's and
-    the gradient's walks apart, none of their binaries spilling, no product over `[tokens, parts * width]`
-    in XLA's program (the census's fp32 `[32768, 8192]` dot a site)."""
+    their 24 mixes, `HyperConnections`' default, eight and their 80, or ten and their 120), bf16 streams,
+    compiled for a compile-only B200 and B300: four streams one launch reading each stream once, eight the
+    cotangent's and the gradient's walks apart, ten each in two passes, none of their binaries spilling, no
+    product over `[tokens, parts * width]` in XLA's program (the census's fp32 `[32768, 8192]` dot a
+    site)."""
     from test_lowering import _operations
 
     specs = (jax.ShapeDtypeStruct((32768, streams, 2048), jnp.bfloat16),
@@ -114,7 +118,7 @@ def test_a_hyper_connected_models_map_reverse_compiles_unspilled(chip, streams, 
         executable = compiling.compiled(lowered, relower=lower)
         assert not refusals.misses()
         binaries = assembled.binaries(executable)
-    assert calls == launched, calls
+    assert sorted(calls) == launched, calls
     assert not [(b.kernel, b.frame) for b in binaries if b.frame], binaries
     products = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"]
     assert not products, products
