@@ -66,7 +66,7 @@ def stored_memory_timing(step_directory: str) -> str:
         return text(record(entry, name).get("key"), name)
 
     step = epath.Path(step_directory)
-    trees = [step / item / "_METADATA" for item in (MODEL, ONE_ITEM)] + [step / "_METADATA"]
+    trees = [step / payload / "_METADATA" for payload in (MODEL, ONE_ITEM)] + [step / "_METADATA"]
     trees += [step.parent / entry / "_METADATA" for entry in frozen_entries(step_directory)]
     for tree in trees:
         if not tree.exists():
