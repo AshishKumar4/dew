@@ -2148,7 +2148,7 @@ class ExpertMLP(nn.Module):
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
             sizes=sizes, combined=not self.scale_inputs, initial=joined,
-            wire=None if any(scales) else rows_wire(kernels[0], compute, x.dtype))
+            wire=None if scales else rows_wire(kernels[0], compute, x.dtype))
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]

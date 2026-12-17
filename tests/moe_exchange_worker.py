@@ -92,7 +92,7 @@ def main() -> None:
                 with jax.default_device(jax.local_devices()[0]):
                     rows = route_rows(model, parameters_, x_, ids_)
                     cotangent = np.asarray(jnp.cos(out_.astype(jnp.float32)).astype(out_.dtype), np.float64)
-                allowed = weights_rounded_bound(rows, cotangent, jnp.finfo(dtype).eps / 2)
+                allowed = weights_rounded_bound(rows, cotangent, jnp.finfo(dtype).eps / 2, partials)
             if at == len(compared) - 1 and jnp.finfo(dtype).bits < 32:
                 # The input's narrow cotangent, its routes rounded on the wire (`routes_rounded_bound`) and
                 # the exchange's rows' cotangents rounded, which the one-process dispatch never forms
@@ -100,7 +100,7 @@ def main() -> None:
                 with jax.default_device(jax.local_devices()[0]):
                     routes = route_cotangents(model, parameters_, x_, weights_, ids_, out_)
                     weighed = weighed_rounded_bound(wide, parameters_, x_, weights_, ids_, out_,
-                                                    jnp.finfo(dtype).eps / 2)
+                                                    jnp.finfo(dtype).eps / 2, partials)
                 allowed = routes_rounded_bound(routes, jnp.finfo(dtype).eps / 2) + weighed
             maxima += held_within(ours, whole, allowed)
         errors[f'{jnp.dtype(dtype).name}/{activation}/{skewed}'] = maxima
@@ -146,24 +146,29 @@ def route_rows(model, parameters, x, ids) -> np.ndarray:
                      for k in range(ids.shape[-1])])
 
 
-def weights_rounded_bound(rows: np.ndarray, cotangent: np.ndarray, unit: float) -> np.ndarray:
+def weights_rounded_bound(rows: np.ndarray, cotangent: np.ndarray, unit: float, moved: np.ndarray
+                          ) -> np.ndarray:
     """How far the exchange's routes' weights' gradient may lie from the one-process dispatch's, entry by
     entry (`[tokens, top_k]`): each a route's row against its token's output cotangent, the exchange's row
     rounded to the rows' dtype (`unit`, its unit roundoff, of each term), the one-process dispatch's formed
-    from its products unrounded, and a token's cotangent a rounding apart where the two outputs round across
-    one (`unit` again), beside fp32's sums (`rows`, `[top_k, tokens, width]`; `cotangent`,
-    `[tokens, width]`)."""
-    return 2 * unit * np.einsum("ktw,tw->tk", np.abs(rows), np.abs(cotangent)) + 3e-5
+    from its products unrounded, and a token's cotangent, the cosine of its output, apart by a rounding where
+    the two outputs round across one (`unit` again) and by as far as the outputs lie apart (`moved`, the
+    output's bound, `partials_rounded_bound`; a cosine's slope within one), beside fp32's sums (`rows`,
+    `[top_k, tokens, width]`; `cotangent` and `moved`, `[tokens, width]`)."""
+    return np.einsum("ktw,tw->tk", np.abs(rows), 2 * unit * np.abs(cotangent) + moved) + 3e-5
 
 
-def weighed_rounded_bound(wide, parameters, x, weights, ids, out, unit: float) -> np.ndarray:
+def weighed_rounded_bound(wide, parameters, x, weights, ids, out, unit: float, moved: np.ndarray
+                          ) -> np.ndarray:
     """How far the exchange's input cotangent may move from the one-process dispatch's by its rows'
     cotangents rounded, entry by entry (`[tokens, depth]`): each route's row's cotangent, its weight times
     its token's output cotangent, rounded to the rows' dtype (`unit` of each entry) where the exchange forms
     it, the one-process dispatch weighing its products unrounded (`combined.pulled`), reaching the input
     through the magnitude of the route's layer's Jacobian (the fp32 layer's, `wide`, each row its token's):
     the first-order bound, doubled as slack, not proof, for a hidden cotangent's own rounding it may move
-    across (counted explicitly, unit times the down matrix's magnitude times it, should that ever bind)."""
+    across (counted explicitly, unit times the down matrix's magnitude times it, should that ever bind); and
+    the output cotangent, the cosine of an output as far from the one-process dispatch's as `moved` bounds
+    (`partials_rounded_bound`, `[tokens, width]`), as far apart as that."""
     cotangent = np.abs(np.asarray(jnp.cos(out.astype(jnp.float32)).astype(out.dtype), np.float64))
     ones = jnp.ones((ids.shape[0], 1), jnp.float32)
     bound = np.zeros(x.shape)
@@ -171,9 +176,9 @@ def weighed_rounded_bound(wide, parameters, x, weights, ids, out, unit: float) -
         jacobian = np.abs(np.asarray(jax.jacobian(
             lambda rows, k=k: wide.apply(parameters, rows, ones, ids[:, k:k + 1]))(x.astype(jnp.float32)),
             np.float64))
-        weighed = np.abs(np.asarray(weights[:, k], np.float64))[:, None] * cotangent
+        weighed = np.abs(np.asarray(weights[:, k], np.float64))[:, None] * (2 * unit * cotangent + moved)
         bound += np.einsum("toti,to->ti", jacobian, weighed)
-    return 2 * unit * bound
+    return bound
 
 
 def partials_rounded_bound(rows: np.ndarray, weights: np.ndarray, ids: np.ndarray, per_shard: int,
