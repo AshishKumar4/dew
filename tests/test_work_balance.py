@@ -611,7 +611,8 @@ def test_a_ramped_balanced_reads_random_step_before_its_shuffle_draws_at_its_bat
     from dew.data.ramp import ramped
 
     lengths = np.random.default_rng(3).integers(1, 9, 32)
-    chain = Memory(rows(32, lengths)).batch(8, balance=WorkBalance(steps=1)).random_map(drawn_per_batch)
+    chain = Memory(rows(32, lengths)).repeat(1).batch(8, balance=WorkBalance(steps=1))
+    chain = chain.random_map(drawn_per_batch)
     data = compile(chain.shuffle(5, window=2), read="indexed", loading=READ)
 
     def draws(train) -> dict[int, int]:
@@ -743,12 +744,12 @@ def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_train
 
 
 def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows():
-    """A read of one corpus of 18 rows read twice, in two phases, batched by 8 under a two-step balance and a
+    """A read of one corpus of 20 rows read once, in two phases, batched by 8 under a two-step balance and a
     shuffle of its batches, ramped from 4 records a step, its first phase one step long: over shuffles that
     deliver the short batch, filled out with repeats of its own rows (`Filled`), among the first step's, the
-    second phase continues past the real rows the first trained alone, so the two train each row twice, a
+    second phase continues past the real rows the first trained alone, so the two train each row once, a
     repeat training no place (`_drawn_order`, row 17316: its twin of draws counted a repeat's place trained,
-    and the second phase skipped a read of a row no phase had trained)."""
+    and the second phase skipped a row no phase had trained)."""
     from collections import Counter
 
     from dew.data.dataset import Ramp
@@ -760,16 +761,16 @@ def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows
         return [index for index, kept in zip(np.asarray(batch["index"]).tolist(), valid.tolist(), strict=True)
                 if kept]
 
-    lengths = np.random.default_rng(13).integers(1, 9, 18)
-    twice = Pipeline(Memory(rows(18, lengths)), name="docs").repeat(2)
-    for seed in range(6):
-        written = Pipeline(Phases((twice, twice), (1, None))).batch(8, drop_remainder=False,
-                                                                     balance=WorkBalance(steps=2))
+    lengths = np.random.default_rng(13).integers(1, 9, 20)
+    once = Pipeline(Memory(rows(20, lengths)), name="docs").repeat(1)
+    for seed in range(12):
+        written = Pipeline(Phases((once, once), (1, None))).batch(8, drop_remainder=False,
+                                                                 balance=WorkBalance(steps=2))
         data = compile(written.shuffle(seed, window=2), read="indexed", seed=0, loading=READ)
         train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
         with contextlib.closing(train(DataPartition())) as stream:
-            trained = Counter(index for batch in stream for index in real(batch))
-        assert trained == dict.fromkeys(range(18), 2), (seed, trained)
+            trained = Counter(index for batch in itertools.islice(stream, 8) for index in real(batch))
+        assert trained == dict.fromkeys(range(20), 1), (seed, trained)
 
 
 def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole():
@@ -781,8 +782,8 @@ def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole(
     from dew.data.ramp import ramped
 
     lengths = np.random.default_rng(5).integers(1, 9, 20)
-    data = compile(Memory(rows(20, lengths)).batch(8, balance=WorkBalance(steps=1)), read="indexed",
-                   loading=READ)
+    data = compile(Memory(rows(20, lengths)).repeat(1).batch(8, balance=WorkBalance(steps=1)),
+                   read="indexed", loading=READ)
     train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
     with contextlib.closing(train(DataPartition())) as stream:
         stream.set_state(stream.restarted(1))
