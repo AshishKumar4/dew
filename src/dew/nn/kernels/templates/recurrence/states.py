@@ -372,11 +372,11 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             load_scale = turn_load_scale(family, turned_loads, n)
             state = _kept_memory(family, accumulators) if kept else state
 
-            # Stored as the call's memories lie (a limbed call's second limb a head's rows on), each slice.
+            # Stored as the call's memories lie (a limbed call's second limb a head's rows on), every slice at
+            # once.
             @stored_unless(call, lambda: sequence.quiet_at(n))
             def _():
-                for i, part in enumerate(state):
-                    memory_stored(call, h_ref, part, i, memory(n, i), column, bv, lands, before_store)
+                memory_stored(call, h_ref, state, memory(n, 0), column, bv, lands, before_store)
             decay, factors = _write_terms(walk_call, loaded, load_scale=load_scale)
             value_columns = pl.ds(role * bv, bv)
 

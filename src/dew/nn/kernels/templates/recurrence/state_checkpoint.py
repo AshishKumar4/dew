@@ -4,39 +4,47 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from jax.experimental import pallas as pl
+
+from dew.nn.kernels.templates.stores import StagedWriter
+
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.recurrence.mainloop import Call
 
 
-def memory_tiles(call: Call) -> tuple[tuple[str, ...], ...]:
-    """A walk's memory's landing tiles' names in the order its step stores them, each key slice's a part
-    each (`Call.memories`): `((memory0_0, ...), (memory1_0, ...), ...)`, which its landing allocates
-    (`memory_landing`), its stores take (`memory_stored`) and its pending stores count (`memory_stores`)."""
-    return tuple(tuple(f'memory{i}_{p}' for p in range(call.memories.parts))
-                 for i in range(call.width // call.block))
+def memory_tiles(call: Call) -> tuple[str, ...]:
+    """A walk's memory's landing tiles' names, a part each (`Call.memories`), each holding its key slices'
+    rows one after another: `(memory_0, ...)`, which its landing allocates (`memory_landing`), its stores take
+    (`memory_stored`) and its pending stores count (`memory_stores`)."""
+    return tuple(f'memory_{p}' for p in range(call.memories.parts))
 
 
 def memory_landing(call: Call, bv: int) -> dict:
-    """A walk's memory's landing tiles, `[block, bv]` each (`memory_tiles`)."""
-    return {name: call.memories.landing(call.block, bv) for names in memory_tiles(call) for name in names}
+    """A walk's memory's landing tiles, `[width, bv]` each, its key block's rows (`memory_tiles`)."""
+    return {name: call.memories.landing(call.width, bv) for name in memory_tiles(call)}
 
 
 def memory_stores(call: Call) -> int:
     """The stores a walk's step makes of its memory (`memory_stored`, `walk_stores`): a landing tile each
     (`memory_tiles`)."""
-    return sum(len(names) for names in memory_tiles(call))
+    return len(memory_tiles(call))
 
 
-def memory_stored(call: Call, ref, value, i: int, row, column, bv: int, lands: dict,
-                  before: Callable) -> None:
-    """Key slice `i` of a walk's memory, `value` `[block, bv]`, stored as the memories' parts
-    (`Call.memories`) at `row` and `column` of `ref`, each part through its own landing tile
-    (`memory_landing`) and left in flight after `before()` (`walk_stores`), a store of its own: through one
-    tile, a part's copy out waited for every store in flight before the next part was written there
-    (`stores.stored`), where the walk's stores overlap the next step's work (the states walk waiting each out
-    stalled on them on an H100)."""
-    memories = call.memories
-    views = memories.views(ref, row, call.block, column, bv)
-    for piece, view, name in zip(memories.pieces(value), views, memory_tiles(call)[i], strict=True):
+def memory_stored(call: Call, ref, state, row, column, bv: int, lands: dict, before: Callable) -> None:
+    """A walk's memory, its key slices `state` (`[block, bv]` each, its key block's, whose rows of the
+    memories follow one another from `row`, `states._memory_row`), stored as the memories' parts
+    (`Call.memories`) at `row` and `column` of `ref`: each part's slices written into their rows of its own
+    landing tile (`memory_landing`) and copied out at once, left in flight after `before()` (`walk_stores`),
+    where the walk's stores overlap the next step's work (the states walk waiting each out stalled on them on
+    an H100). A store a key slice, each its own wait, fence and copy, a B300's states walk synced its warps
+    twelve times a chunk for its three stores, of twenty."""
+    memories, block, family = call.memories, call.block, call.family
+    pieces = [memories.pieces(value) for value in state]
+    views = memories.views(ref, row, block * len(state), column, bv)
+    for p, (view, name) in enumerate(zip(views, memory_tiles(call), strict=True)):
+        def write(smem, p=p):
+            for i, sliced in enumerate(pieces):
+                family.stage_output(sliced[p], smem.at[pl.ds(i * block, block)])
+
         before()
-        call.family.stored([piece], [view], smem=lands[name], wait=False)
+        family.stored([StagedWriter(write)], [view], smem=lands[name], wait=False)

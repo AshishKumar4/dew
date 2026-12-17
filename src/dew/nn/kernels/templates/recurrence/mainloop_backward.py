@@ -1072,8 +1072,8 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                 family, table_refs[0] if table is not None and table.turning is not None else None, n)
             @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
             def _():
+                memory_stored(call, dh_ref, grad, memory(n, 0), column, bv, lands, before_store)
                 for i, part in enumerate(grad):
-                    memory_stored(call, dh_ref, part, i, memory(n, i), column, bv, lands, before_store)
                     if entered_ref is not None:
                         entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
                         decayed_mem = algebra.key_memory_decay(entered.value(), part)
