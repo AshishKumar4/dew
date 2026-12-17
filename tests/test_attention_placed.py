@@ -26,7 +26,7 @@ from test_attention_mosaic import (
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
-    assembled,
+    assembled, kernel_names,
     attention as template,
     attention_mosaic,
     corrections,
@@ -290,7 +290,7 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
         for eq in programs.equations(jaxpr):
             name = eq.params.get("name")
             if isinstance(name, str):
-                kernel, launch, _ = assembled.kernel_of(name)
+                kernel, launch, _ = kernel_names.kernel_of(name)
                 if (launch is not None and (record := refusals.traced(launch)) is not None
                         and getattr(record.config, "family", None) == "tcgen05.rows"
                         and kernel in record.kernels):
@@ -325,7 +325,7 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
                 has_tmem_copy(sub) for sub in jax.extend.core.jaxprs_in_params(eq.params))
             for eq in programs.equations(jaxpr)
             if (isinstance(name := eq.params.get("name"), str)
-                and (launch := assembled.kernel_of(name)[1]) is not None
+                and (launch := kernel_names.kernel_of(name)[1]) is not None
                 and (record := refusals.traced(launch)) is not None
                 and getattr(record.config, "family", None) == "tcgen05.rows")}
 

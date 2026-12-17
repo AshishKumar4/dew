@@ -40,7 +40,7 @@ import compile_evidence
 import jax
 import jaxlib
 
-from dew.nn.kernels.templates import assembled, compiling
+from dew.nn.kernels.templates import assembled, kernel_names, compiling
 
 SCHEMA = 3
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
@@ -49,7 +49,7 @@ PREFIX = f"{compile_evidence.records.CACHE_PREFIX}/compile-records/"
 DUMPS = "MOSAIC_GPU_DUMP_TO"
 """Where Mosaic GPU prints a module's PTX as it compiles it, which a gate reads (`kernel_compile._dumped`)."""
 PTX_ENTRY = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
-"""A PTX module's kernel function, `<kernel>_mosaic_gpu_kernel` (`assembled.KERNEL_FUNCTION`)."""
+"""A PTX module's kernel function, `<kernel>_mosaic_gpu_kernel` (`kernel_names.KERNEL_FUNCTION`)."""
 STORE: list[Callable] = []
 """A store in place of the test cache's, `[read, write]` (a witness's own); the test cache's where empty."""
 
@@ -177,12 +177,12 @@ def kept(stated_key: str, made: Callable[[], Compile], *, program=False, routed=
 
 def usable_dumps[K](dumps: Mapping[K, str]) -> dict[str, K]:
     """Each PTX dump of `dumps` (by its key: a file, a record's name of it) its reader binds, by the name and
-    launch its first entry names (`assembled.kernel_of`, any uniquification index kept): one dump a name, a
+    launch its first entry names (`kernel_names.kernel_of`, any uniquification index kept): one dump a name, a
     name two dumps share bound to neither, no name telling their modules apart. The gate's binder reads
     these (`kernel_compile._read_printed`), and a kept record holds them for each kernel it runs
     (`Compile.covered`), so no record passes whose PTX the gate cannot bind (row 15662)."""
     found: dict[str, list[K]] = {}
     for key, text in dumps.items():
         if (entry := PTX_ENTRY.search(text)) is not None:
-            found.setdefault(assembled.launch_name(*assembled.kernel_of(entry.group(1))), []).append(key)
+            found.setdefault(kernel_names.launch_name(*kernel_names.kernel_of(entry.group(1))), []).append(key)
     return {name: keys[0] for name, keys in found.items() if len(keys) == 1}

@@ -61,7 +61,7 @@ _MOVED_LOCK = threading.Lock()
 
 
 def moved_roles(kernel: str, moves: Mapping[int, Collection[str]]) -> None:
-    """Record that the kernel `kernel` (its traced name, `assembled.launch_name`'s) moves its warps' registers
+    """Record that the kernel `kernel` (its traced name, `kernel_names.launch_name`'s) moves its warps' registers
     to each count of `moves` for its roles there, as its schedule traced them (`handoffs.Schedule.run`); a
     count moved to for two roles is either's (two traces of one name joined alike)."""
     with _MOVED_LOCK:

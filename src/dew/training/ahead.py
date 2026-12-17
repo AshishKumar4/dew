@@ -97,7 +97,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
-from dew.nn.kernels.templates import assembled, compiling, refusals
+from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.sharding import Link
 from dew.telemetry.compiles import Ledger, measured
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
@@ -202,6 +202,8 @@ def topology_memory(serialized: bytes) -> int | None:
     (1), a `GpuDeviceInfoProto`, its `device_memory_size` (14, xla/stream_executor/device_description.proto),
     read through Dew's one reader of XLA's protos (`proto_fields`); jaxlib's topology hands no accessor of
     it. None where the topology states none."""
+    from dew.nn.kernels.templates import assembled
+
     message = serialized
     for field in (9, 2, 8, 1):
         found = assembled.proto_fields(message).get(field, [])

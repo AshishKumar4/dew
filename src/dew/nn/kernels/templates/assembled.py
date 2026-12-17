@@ -20,6 +20,8 @@ from jax.extend import mosaic_gpu as mosaic_gpu_records
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.refusals import Launch
 
+from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, kernel_of, launch_name
+
 from dew.nn.kernels.templates.sass import (
     moves_of,
     reconfigured,
@@ -29,33 +31,6 @@ from dew.nn.kernels.templates.sass import (
     spilled_roles,
     uses_tmem,
 )
-
-LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
-"""The suffix a kernel's name carries within the launch that traced it (`named`): the digest of its identity
-there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
-KERNEL_FUNCTION = re.compile(r"(?P<kernel>.*)_mosaic_gpu_kernel")
-"""A Mosaic GPU kernel's function in its binary: its kernel's name, the host function's `_mosaic_gpu`
-(jax/experimental/mosaic/gpu/core.py) and GPU outlining's `_kernel`."""
-
-
-def kernel_of(name: str) -> tuple[str, str | None, str | None]:
-    """`(kernel, identity, index)` of a kernel's `name` as it traced (`named`), its function in its binary
-    or its PTX entry (`KERNEL_FUNCTION`) or its call's location: its name less its suffix, the suffix's
-    digest (`LAUNCH_SUFFIX`), and any XLA uniquification index (`__<digits>`), None where absent."""
-    function = KERNEL_FUNCTION.fullmatch(name)
-    kernel = function.group("kernel") if function else name
-    if not (launch := LAUNCH_SUFFIX.search(kernel)):
-        return kernel, None, None
-    return kernel[:launch.start()], launch.group(1), launch.group(2)
-
-
-def launch_name(kernel: str, launch: str | None, index: str | None = None) -> str:
-    """`kernel`'s name carrying the digest `launch` (`LAUNCH_SUFFIX`) and optional XLA uniquification
-    `index`, as is where None, `kernel_of`'s inverse: the lossless key a kernel's evidence goes by beside its
-    launch (row 12014: written in report.py, read here)."""
-    named = kernel if launch is None else f"{kernel}__l{launch}"
-    return named if index is None else f"{named}__{index}"
-
 
 MOSAIC_TARGET = b"mosaic_gpu_v2"
 """The custom call target of a Mosaic GPU kernel, which its thunk names (`_mosaic_entries`)."""

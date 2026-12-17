@@ -23,7 +23,7 @@ from tuned import recorded
 from dew.nn import sharding
 from dew.nn.activations import gated_product
 from dew.nn.kernels import generation, norm_swiglu, options, tuning, tuning_run, verdict_store
-from dew.nn.kernels.templates import assembled, refusals
+from dew.nn.kernels.templates import assembled, kernel_names, refusals
 from dew.nn.norms import stream_rms_normalized
 
 
@@ -76,7 +76,7 @@ def launched(program) -> list[list]:
     """Each Pallas launch of the traced `program` (a closed jaxpr), its sub-programs' included, as
     `[kernel name, grid, warps]`, in the order traced."""
     # Each kernel's name less its launch's digest (`report.named`).
-    return [[assembled.kernel_of(str(eqn.params["name"]))[0], list(eqn.params["grid_mapping"].grid),
+    return [[kernel_names.kernel_of(str(eqn.params["name"]))[0], list(eqn.params["grid_mapping"].grid),
              eqn.params["compiler_params"].num_warps]
             for eqn in equations(program.jaxpr) if eqn.primitive.name == "pallas_call"]
 

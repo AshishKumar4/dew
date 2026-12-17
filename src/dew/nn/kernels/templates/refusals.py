@@ -29,7 +29,7 @@ from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import lowerings
-from dew.nn.kernels.templates.assembled import kernel_of
+from dew.nn.kernels.templates.kernel_names import kernel_of
 from dew.telemetry.instrumentation import LAUNCH
 
 if TYPE_CHECKING:

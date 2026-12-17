@@ -1080,7 +1080,7 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls, mosaic_launch
-    from dew.nn.kernels.templates import assembled, resources
+    from dew.nn.kernels.templates import kernel_names, resources
 
     length, states = 2048, 16
     operands = (jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16),) * 2 + (
@@ -1099,7 +1099,7 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
 
     lowered = lowered_for(dispatched, operands, 'sm90')
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
-    named = {assembled.launch_name(call.name, call.launch): call for call in calls}
+    named = {kernel_names.launch_name(call.name, call.launch): call for call in calls}
     (stated,) = {mosaic_launch(call.ir).scratch for name, call in named.items()
                  if name.startswith('selective_scan__') or name == 'selective_scan'}
     dtypes = (jnp.bfloat16,) * 2

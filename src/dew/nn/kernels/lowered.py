@@ -20,7 +20,7 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import assembled, compiling
+from dew.nn.kernels.templates import assembled, kernel_names, compiling
 from dew.telemetry.instrumentation import (
     BOUNDED,
     LAUNCH,
@@ -76,7 +76,7 @@ class KernelCall:
     def launched(self) -> str | None:
         """The digest of the launch that traced the call's kernel: its caller's, else its name's, which is its
         launch's where the launch states no kernel's part (`report.named`; a Triton kernel's name whole)."""
-        return self.caller or self.launch or assembled.kernel_of(self.name)[1]
+        return self.caller or self.launch or kernel_names.kernel_of(self.name)[1]
 
 
 @dataclass(frozen=True)
@@ -411,14 +411,14 @@ def _model_flops(attributes) -> float | None:
 
 
 def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:
-    """A Mosaic GPU call's kernel name and the launch it carries (`assembled.kernel_of`): its location's name
+    """A Mosaic GPU call's kernel name and the launch it carries (`kernel_names.kernel_of`): its location's name
     stack (`_named`) ends `<kernel>/mpmd_map`; None where its location carries no name."""
     named = _named(location)
     if named is None:
         return None
     stack = named.split("/")
     # Less the launch the kernel's name carries (`report.named`), so a kernel reads as itself in every call.
-    return assembled.kernel_of(stack[-2] if len(stack) > 1 and stack[-1] == "mpmd_map" else stack[-1])[:2]
+    return kernel_names.kernel_of(stack[-2] if len(stack) > 1 and stack[-1] == "mpmd_map" else stack[-1])[:2]
 
 
 def _named(location: ir.Location) -> str | None:
@@ -897,7 +897,7 @@ def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
     where Dew names it, and this refuses one that is not."""
     found: dict[str, KernelCall] = {}
     for call in calls:
-        name = assembled.launch_name(call.name, call.launch)
+        name = kernel_names.launch_name(call.name, call.launch)
         if _kernel(found.setdefault(name, call)) != _kernel(call):
             raise KernelsOfOneName(f"{name} names two kernels: its evidence would be one's")
     return found
@@ -909,7 +909,7 @@ def kernel_callers(calls: Iterable[KernelCall]) -> dict[str, dict[str, str]]:
     owners: dict[str, dict[str, str]] = {}
     for call in calls:
         if call.kind == "mosaic_gpu" and call.caller is not None:
-            name = assembled.launch_name(call.name, call.launch)
+            name = kernel_names.launch_name(call.name, call.launch)
             owners.setdefault(name, {})[call.caller] = call.config
     return owners
 

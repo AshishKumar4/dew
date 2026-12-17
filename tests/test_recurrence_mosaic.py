@@ -68,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import assembled, emission, mosaic, product, refusals, report, resources
+from dew.nn.kernels.templates import kernel_names, emission, mosaic, product, refusals, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -1842,7 +1842,7 @@ def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
         assert not launched.holds, (call.family.name, vq, vb)
     (work,) = [emission.work_of(kernel) for kernel in programs.equations(traced.jaxpr)
                if kernel.primitive in programs.NATIVE_KERNELS
-               and assembled.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
+               and kernel_names.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
     sums = 2 * length * keyed * width * 4
     adds = (steps - 1) * sums + walked * call.group * sums
     assert work is not None and work.bulk_reductions == adds, (call.family.name, vq, steps, work, adds)
@@ -2224,7 +2224,7 @@ from kernel_compile import _device, lowered_for
 
 from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, report, refusals
+from dew.nn.kernels.templates import assembled, kernel_names, report, refusals
 from dew.nn.kernels.templates.recurrence import template
 
 target = "sm90"
@@ -2250,7 +2250,7 @@ with refusals.scope(), generation.assumed(facts), refusals.certifying(device):
     first, second = (set(report.kernel_modules(kernel_calls(program, unrun=True))) for program in programs)
     def spilling(executable):
         binary = next(binary for binary in assembled.binaries(executable)
-                      if assembled.launch_name(binary.kernel, binary.launch) in first & second)
+                      if kernel_names.launch_name(binary.kernel, binary.launch) in first & second)
         return [dataclasses.replace(binary, spilled=8)]
 
     # The executable knows the body. Its lowered call identifies the rung that used it.

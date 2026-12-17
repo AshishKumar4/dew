@@ -57,7 +57,7 @@ from dew.nn.kernels.options import owned_program
 from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation, targets, tuning_evidence
-from .templates import assembled, refusals
+from .templates import kernel_names, refusals
 from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
@@ -1078,8 +1078,8 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
 
                     with report.naming() as named, report.reading_launch() as read:
                         program = owned_program(traced).trace(*leaves)
-                    strays = {assembled.kernel_of(took)[0] for *_, took in named if took is not None
-                              and builds is not None and assembled.kernel_of(took)[0] not in builds}
+                    strays = {kernel_names.kernel_of(took)[0] for *_, took in named if took is not None
+                              and builds is not None and kernel_names.kernel_of(took)[0] not in builds}
                     if strays:
                         raise ValueError(f"{launch.__qualname__} builds {sorted(strays)}, which it does not "
                                          f"say it builds ({sorted(builds or ())}): it was given none of "

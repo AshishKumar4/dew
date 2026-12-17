@@ -48,7 +48,7 @@ from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, compiling, refusals, report, resources, sass
+from dew.nn.kernels.templates import assembled, kernel_names, compiling, refusals, report, resources, sass
 
 LOSSES = assembled.SERIALIZED | {assembled.IGNORED_RAISE}
 """ptxas's notes of a performance loss the gate fails a kernel for, as assembled.py states them: its
@@ -123,8 +123,8 @@ class Report:
 
     @property
     def traced(self) -> str:
-        """The kernel's name with its launch's (`assembled.launch_name`), which keys its evidence."""
-        return assembled.launch_name(self.kernel, self.launch)
+        """The kernel's name with its launch's (`kernel_names.launch_name`), which keys its evidence."""
+        return kernel_names.launch_name(self.kernel, self.launch)
 
     def failure(self, shared_limit: int, tmem_limit: int) -> str | None:
         """Why the kernel is not within a multiprocessor's `shared_limit` bytes and `tmem_limit` tensor memory
@@ -185,7 +185,7 @@ def reports(scratch: Mapping[str, tuple[int | None, int | None]], binaries: list
             ("tensor memory columns", columns is not None), ("binary", binary),
             ("machine code", binary is None or binary.sass is not None)) if not read)
         module = None if triton else (modules or {}).get(name)
-        kernel, launch, _ = assembled.kernel_of(name)
+        kernel, launch, _ = kernel_names.kernel_of(name)
         if binary is None:
             found.append(Report(kernel, None, columns, None, None, unread, module, launch))
             continue
@@ -451,7 +451,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
                            if modules.get(name) == module}
     if directory is not None:
-        named = {assembled.launch_name(call.name, call.launch): bodies[call.ir] for call in calls}
+        named = {kernel_names.launch_name(call.name, call.launch): bodies[call.ir] for call in calls}
         record["scratch"] = {name: [launch.scratch, launch.columns] for name, launch in named.items()}
         record["allocated"] = {name: launch.allocated for name, launch in named.items()}
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
@@ -563,7 +563,7 @@ def _route(lowered, module: bytes, mesh: Mesh) -> dict:
     shards: dict[str, list] = {}
     for call in calls:
         # By its kernel's name less its launch's digest (`report.named`), as a route states it.
-        kernel = assembled.kernel_of(call.name)[0]
+        kernel = kernel_names.kernel_of(call.name)[0]
         shards.setdefault(kernel, []).append([list(shape) for shape in call.operands])
     return {"launches": sorted(shards), "shards": shards,
             "collectives": sorted([op, sorted(axes)]
@@ -761,7 +761,7 @@ def inherited(kernel: dict, compiled: dict[str, dict], generation: str) -> dict:
     dumped and the installed compiler covers all builds. Unavailable evidence stays unread.
     """
     if kernel["planned"]:
-        name = assembled.launch_name(kernel["kernel"], kernel["launch"])
+        name = kernel_names.launch_name(kernel["kernel"], kernel["launch"])
         if name in compiled:
             return {**kernel, **compiled[name]}
     if kernel["binary_registers"] is not None and (not kernel["planned"] or _assembles_for(generation)):
@@ -901,7 +901,7 @@ def _native_reports(modules: Mapping[str, str], generation: str, build: str,
         if not ptx or not re.search(rf"(?m)^\s*\.target\s+{_arch(generation)}\b", ptx):
             continue
         entries = compile_records.PTX_ENTRY.findall(ptx)
-        if len(entries) != 1 or assembled.launch_name(*assembled.kernel_of(entries[0])) != name:
+        if len(entries) != 1 or kernel_names.launch_name(*kernel_names.kernel_of(entries[0])) != name:
             continue
         found[name] = {"registers": binary.registers, "spilled": binary.spilled,
                        "losses": tuple(note.code for note in binary.notes if note.code in LOSSES),
@@ -1118,7 +1118,7 @@ def _held_printed(directory: Path, modules: Mapping[str, str]) -> None:
 
 def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     """Each PTX module Mosaic GPU dumped (`_dumped`) of `dumps` whose kernel's name and launch (its entry's,
-    `assembled.kernel_of`) `modules` names, kept by the module `modules` gives it (`PTX`): a program's
+    `kernel_names.kernel_of`) `modules` names, kept by the module `modules` gives it (`PTX`): a program's
     calls' (`report.kernel_modules`, its compile's dumps) or a certification's own kernels' (the dumps its
     own compile wrote, `_Bound.compiling`), each dump read again only once it changes (`_READ`: Mosaic
     numbers each compile's dumps afresh, so a later module may be written over an earlier one's file); two

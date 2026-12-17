@@ -19,7 +19,7 @@ from dew._facts import Held
 from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
-    assembled,
+    kernel_names,
     attention_algebra as algebra,
     axes,
     band,
@@ -326,7 +326,7 @@ def _named(kernel):
 
     name = (kernel.params["meshes"][0].kernel_name if kernel.primitive is mpmd.mpmd_map_p
             else kernel.params.get("name"))
-    return Named.read(assembled.kernel_of(name)[0]) if isinstance(name, str) else None
+    return Named.read(kernel_names.kernel_of(name)[0]) if isinstance(name, str) else None
 
 
 def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -474,7 +474,7 @@ def backward_price_work(
     def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
         if not (found := _trace_priced(hookless, ba, operands, config, target)):
             return None
-        return tuple((assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
+        return tuple((kernel_names.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
                       *_metrics(kernel, launch, target)) for kernel, launch in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)

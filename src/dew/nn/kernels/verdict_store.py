@@ -25,9 +25,9 @@ from dew._files import is_uri, written_once
 from dew._records import JSON
 
 from . import tuning
-from .templates import assembled
 
 if TYPE_CHECKING:
+    from .templates import assembled
     from .tuning import Rebuilt
 
 _log = logging.getLogger(__name__)
@@ -134,6 +134,8 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
                 continue
             if kind == outcome and raw == payload:
                 return measured
+            from .templates import assembled
+
             kernels = tuning.decoded(raw)
             if not isinstance(kernels, dict) or not all(
                     isinstance(name, str) and isinstance(pair, tuple) and len(pair) == 2
@@ -303,7 +305,9 @@ def stored_key(provenance: frozenset[str] | None, *fields) -> str | None:
     (`dew._builds.installation`), caller-specific `fields`, and the environment a kernel's lowering and
     compile read (`_keyed_environment`). None where the installation has no identity (an edited or source JAX
     install, whose code no key states): decisions are not stored."""
-    return sealed_key(lambda: (provenance_code(__name__, provenance), *fields))
+    # Rooted at certification's module as its keys always were (`report`, whose source the digest reads and
+    # never imports): every stored decision keyed as before.
+    return sealed_key(lambda: (provenance_code("dew.nn.kernels.templates.report", provenance), *fields))
 
 
 def sealed_key(stated: Callable[[], tuple | None]) -> str | None:

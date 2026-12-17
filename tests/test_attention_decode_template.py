@@ -283,13 +283,13 @@ def _hooked_step(step):
 def _zero_glue_trace_evidence(traced):
     from jax._src.pallas import mpmd
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels.templates import kernel_names
 
     eqns = list(programs.equations(traced.jaxpr.jaxpr))
     split_q_shapes = [
         tuple(eq.invars[0].aval.shape) for eq in eqns
         if eq.primitive is mpmd.mpmd_map_p
-        and assembled.kernel_of(eq.params["meshes"][0].kernel_name)[0].startswith("attention_forward")
+        and kernel_names.kernel_of(eq.params["meshes"][0].kernel_name)[0].startswith("attention_forward")
         and isinstance(eq.invars[0].aval, ShapedArray)]
     merge_s_shapes = [
         (tuple(eq.invars[0].aval.shape), tuple(eq.invars[1].aval.shape)) for eq in eqns

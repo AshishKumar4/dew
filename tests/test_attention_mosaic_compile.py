@@ -32,7 +32,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
-    assembled,
+    assembled, kernel_names,
     attention as template,
     attention_mosaic,
     attention_mosaic_program,
@@ -421,7 +421,7 @@ def _decode_rows() -> list[Row]:
             assert ks and all(k["kind"] == "triton" and not k["unread"] for k in ks), ks
             assert {"attention_forward", "attention_forward_scaled"} <= {k["kernel"] for k in ks}
             if run["build"] not in cuda_builds():
-                assert {assembled.launch_name(k["kernel"], k["launch"]) for k in ks} <= set(
+                assert {kernel_names.launch_name(k["kernel"], k["launch"]) for k in ks} <= set(
                     run["unqualified"])
 
     def _fp32_fn(sp, ops):
@@ -488,7 +488,7 @@ def _wide_rows() -> list[Row]:
             def evidence(traced):
                 return [tuple(tuple(v.aval.shape) for v in eq.invars if isinstance(v.aval, ShapedArray))
                         for eq in programs.equations(traced.jaxpr.jaxpr)
-                        if eq.primitive is mpmd.mpmd_map_p and assembled.kernel_of(
+                        if eq.primitive is mpmd.mpmd_map_p and kernel_names.kernel_of(
                             eq.params["meshes"][0].kernel_name)[0] == "attention_forward"]
 
             def judge(record: dict):

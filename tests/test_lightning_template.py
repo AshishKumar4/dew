@@ -16,7 +16,7 @@ from test_recurrence_chunk import chunk_on, draw as hooked_draw, formed, token_b
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import kernel_names
 from dew.nn.kernels.templates.recurrence import template
 from dew.nn.programs import NATIVE_KERNELS, equations
 
@@ -87,11 +87,11 @@ def test_lightning_attentions_fast_forms_are_as_exact_as_fla_interpreted():
 def _launch_outputs(fn, *operands) -> dict[str, list[int]]:
     """Each native launch's outputs in `fn`'s trace over `operands` (`programs.NATIVE_KERNELS`: a grid's
     call and a Mosaic GPU kernel's core map), its sub-programs' included (`programs.equations`), by kernel
-    name less its launch's digest (`assembled.kernel_of`): a launch's count each time it is traced."""
+    name less its launch's digest (`kernel_names.kernel_of`): a launch's count each time it is traced."""
     found: dict[str, list[int]] = {}
     for equation in equations(jax.make_jaxpr(fn)(*operands).jaxpr):
         if equation.primitive in NATIVE_KERNELS:
-            name = assembled.kernel_of(str(equation.params["name"]))[0]
+            name = kernel_names.kernel_of(str(equation.params["name"]))[0]
             found.setdefault(name, []).append(len(equation.outvars))
     return found
 

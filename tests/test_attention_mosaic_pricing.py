@@ -569,7 +569,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     from fla_gdn_support import KernelCase
 
     from dew import _devices
-    from dew.nn.kernels.templates import assembled, attention_mosaic_program, emission, sass
+    from dew.nn.kernels.templates import assembled, kernel_names, attention_mosaic_program, emission, sass
 
     native = tuple(_devices.cuda_builds())
     assert native
@@ -594,7 +594,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     emitted = [emission.launched_of(eq) for eq in programs.equations(traced.jaxpr)
                if eq.primitive in programs.NATIVE_KERNELS]
     assert len(emitted) == len(kernels) == 1
-    [stated] = record["stated_models"][assembled.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
+    [stated] = record["stated_models"][kernel_names.launch_name(kernels[0]["kernel"], kernels[0]["launch"])]
     assert stated is not None and stated["emitted"] and stated["registers"] == (
         max(emitted[0].live[:stated["consumers"]], default=0) + family.scalar_registers())
 
@@ -606,7 +606,7 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     reports = kc._compiled_reports(record["modules"], "sm90", native[0])
     assert len(reports) == len(kernels) and not sass._LISTINGS
     for k in kernels:
-        found = reports[assembled.launch_name(k["kernel"], k["launch"])]
+        found = reports[kernel_names.launch_name(k["kernel"], k["launch"])]
         assert found["registers"] == k["registers"] and found["spilled"] == k["spilled"]
 
     with generation.assumed("sm90"):

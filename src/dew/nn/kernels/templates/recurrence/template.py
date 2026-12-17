@@ -547,10 +547,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def launch_prices(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                       training: bool) -> dict[str, float] | None:
-        """`priced_seconds`' each launch's, by its kernel's name (`assembled.kernel_of`: a forward alone's
+        """`priced_seconds`' each launch's, by its kernel's name (`kernel_names.kernel_of`: a forward alone's
         apart, `mainloop.named`), a name's launches summed; None where its emission counts a launch's work in
         none."""
-        from dew.nn.kernels.templates import assembled, emission, report
+        from dew.nn.kernels.templates import kernel_names, emission, report
 
         joined = tiles.product(training)
         arrays, fill = programs.holes(dict(ba.arguments), lambda leaf: isinstance(leaf, _ARRAYS))
@@ -576,7 +576,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         prices: dict[str, float] = collections.defaultdict(float)
         for kernel, launched in counted:
             resident = emission.resident_at(kernel, emission.resident_of(kernel), target)
-            prices[assembled.kernel_of(kernel.params.get("name") or "")[0]] += cost.launch_seconds(
+            prices[kernel_names.kernel_of(kernel.params.get("name") or "")[0]] += cost.launch_seconds(
                 launched.work, emission.launch_programs(kernel), target, resident=resident,
                 warps=launched.warps)
         return dict(prices)

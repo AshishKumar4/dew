@@ -266,7 +266,7 @@ class Named:
 
     @classmethod
     def read(cls, name: str) -> Named | None:
-        """The launch a kernel `name` (its launch suffix stripped, `assembled.kernel_of`) names, or None for
+        """The launch a kernel `name` (its launch suffix stripped, `kernel_names.kernel_of`) names, or None for
         a kernel no forward launch names so."""
         rest = name.removeprefix("attention_")
         kind = next((kind for kind in ("peaks", "training", "forward") if rest.startswith(kind)), None)

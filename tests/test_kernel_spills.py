@@ -40,7 +40,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, grouped_matmul, tuning, verdict_store
 from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
-from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
+from dew.nn.kernels.templates import assembled, kernel_names, compiling, refusals, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 from dew.nn.norms import stream_rms_normalized
 from dew.nn.numerics import Numerics
@@ -1117,7 +1117,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
                 program = lowered()
         finally:
             lowering_provider.set_provider(previous)
-        names = [assembled.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
+        names = [kernel_names.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
         alone = compiled_alone(program, None, lambda call: True)
     # Certification lowers the launch in a program of its own, whose launch it names by its own placement.

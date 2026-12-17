@@ -41,9 +41,8 @@ from dew.nn.kernels.templates.assembled import (
     carried_entries,
     decoded_entries,
     executable_thunks,
-    kernel_of,
-    launch_name,
 )
+from dew.nn.kernels.templates.kernel_names import kernel_of, launch_name
 from dew.nn.kernels.templates.refusals import (
     _ASIDE,
     _BODY,

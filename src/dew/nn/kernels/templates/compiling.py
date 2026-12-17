@@ -29,6 +29,7 @@ from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 from dew.telemetry import hlo
+from dew.telemetry.instrumentation import custom_call_kind
 
 _log = logging.getLogger("dew.kernels")
 
@@ -598,6 +599,9 @@ class _Requirements:
     ieee: bool = False
     rime_digests: set[str] = dataclasses.field(default_factory=set)
     """The unique Rime custom-call image digests captured at lowering (`dew._rime`)."""
+    reads_binaries: bool = False
+    """Whether any region calls a Mosaic GPU or Pallas-Triton kernel (`reads_binaries`), a branch no run
+    takes among them: XLA compiles every region, so certification reads each."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -613,6 +617,8 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
                 found = _rime.custom_call_digest(op)
                 if found is not None:
                     needs.rime_digests.add(found[0])
+                target = ir.StringAttr(op.attributes["call_target_name"]).value
+                needs.reads_binaries |= custom_call_kind(target) in ("mosaic_gpu", "triton")
             case "stablehlo.dot_general" if not needs.ieee:
                 types = [ir.RankedTensorType(arg.type).element_type for arg in list(op.operands)[:2]]
                 needs.int8 |= any(isinstance(t, ir.IntegerType) and ir.IntegerType(t).width == 8
@@ -871,10 +877,9 @@ def _program_identity(lowered: jax.stages.Lowered) -> str:
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:
-    """Whether a compile of `lowered` reads its kernels' binaries: where it runs a Mosaic GPU or a
-    Pallas-Triton launch. A program of Pallas-Triton launches alone spills as a Mosaic one does
+    """Whether a compile of `lowered` reads its kernels' binaries: where any of its regions runs a Mosaic GPU
+    or a Pallas-Triton launch (`_requirements`' one walk of them all, a branch no run takes among them, read
+    by its custom call's target alone). A program of Pallas-Triton launches alone spills as a Mosaic one does
     (`binaries` reads a Triton launch's by its custom kernel's tag), so a launch's feedback is the same
     whatever kernels share its program."""
-    from dew.nn.kernels.lowered import kernel_calls
-
-    return any(call.kind in ("mosaic_gpu", "triton") for call in kernel_calls(lowered))
+    return _requirements(lowered).reads_binaries

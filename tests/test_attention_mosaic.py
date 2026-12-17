@@ -30,7 +30,7 @@ from test_attention_triton import (
 from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
-    assembled,
+    assembled, kernel_names,
     attention as template,
     attention_mosaic,
     attention_mosaic_program,
@@ -1062,7 +1062,7 @@ def test_a_run_refuses_a_kernel_whose_warpgroup_products_ptxas_serialized_as_a_s
     calls = [c for c in kernel_calls(first, unrun=True) if c.kind == "mosaic_gpu" and c.launched]
     assert calls
     note = (assembled.AssemblerNote("C7512", "wgmma.mma_async instructions are serialized"),)
-    noted = [assembled.Binary(assembled.kernel_of(c.name)[0], c.launch, 168, 0, kind="mosaic_gpu",
+    noted = [assembled.Binary(kernel_names.kernel_of(c.name)[0], c.launch, 168, 0, kind="mosaic_gpu",
                               caller=c.caller, notes=note) for c in calls]
     with generation.assumed("sm90"), refusals.scope():
         report.kept(first, relower=lambda: first, read=lambda executable: noted)
