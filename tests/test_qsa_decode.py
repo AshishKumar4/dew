@@ -32,6 +32,7 @@ from dew.nn.qsa import (
     window_means,
     window_slots,
 )
+from dew.nn.rope import LongRopeScaling
 from dew.registry import mixers
 
 QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4, "indexer_compress_ratio": 2}
@@ -39,8 +40,9 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 on."""
 
 SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
-         "qsa blocked decode": 16, "qsa blocked decode, gated and paged": 16, "served qsa": 16,
-         "served qsa, paged": 16, "served qsa, paged in pieces": 16}
+         "qsa cached decode, longrope past its switch": 16, "qsa blocked decode": 16,
+         "qsa blocked decode, gated and paged": 16, "served qsa": 16, "served qsa, paged": 16,
+         "served qsa, paged in pieces": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -142,16 +144,23 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
 
 @attending("reference")
 @pytest.mark.parametrize("label", ["qsa cached decode", "qsa cached decode, projected sinks",
-                                   "qsa cached decode, paged"])
+                                   "qsa cached decode, paged", "qsa cached decode, longrope past its switch"])
 def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
     thirteen more, its steps reading only the keys they keep (`_gathered`), with sinks its queries project
     or none, its cache dense or in pages of 8 (its keys, values, indexer keys and windows each in its row's
-    pages, read through their tables): on par with its full passes at each width (check 1,
-    `decoded_against_full`), each discarding a window from six keys on."""
+    pages, read through their tables), or under LongRoPE switching its factors at 16 tokens, prefilled with
+    17 (each window its prompt closes turned at the factors its prompt's keys take, the long ones, as a full
+    pass turns them, where the windows' own places took the short ones) and stepped to 24: on par with its
+    full passes at each width (check 1, `decoded_against_full`), each discarding a window from six keys on."""
+    longrope = "longrope" in label
+    scaling = (LongRopeScaling(short_factor=(1.0,) * 4, long_factor=(2.0, 3.0, 4.0, 5.0),
+                               original_max_position_embeddings=16) if longrope else None)
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS, projected_sinks="sinks" in label),
-                    max_seq_len=32, kv_cache=KVCache(page_size=8) if "paged" in label else KVCache())
-    decoded_against_full(model, 3, label, SEEDS[label], length=16, batch=4)
+                    max_seq_len=32, kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
+                    rope_scaling=scaling)
+    decoded_against_full(model, 17 if longrope else 3, label, SEEDS[label], length=24 if longrope else 16,
+                         batch=4)
 
 
 @attending("reference")
@@ -271,16 +280,23 @@ def _negated(next_fun, args, kwargs, context):
     return -out if context.module.name == "k_layernorm" and context.method_name == "__call__" else out
 
 
-@pytest.mark.parametrize("caller", ["observed", "intercepted"])
+def _negated_weight(next_fun, args, kwargs, context):
+    """An interceptor (`nn.intercept_methods`) negating the indexer's key norm's stored gain `1 + w` (its
+    `weight` method's `w`, read as `-2 - w`), which reranks the windows as `_negated` does."""
+    out = next_fun(*args, **kwargs)
+    return -2 - out if context.module.name == "k_layernorm" and context.method_name == "weight" else out
+
+
+@pytest.mark.parametrize("caller", ["observed", "intercepted", "intercepted weight"])
 def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_cache_as_a_plain_step(caller):
     """A decoder of one QSA layer (its cache what its inputs write, none of its outputs), its cached steps'
-    caller capturing its indexer's norm (`capture_intermediates`) or replacing what it returns
-    (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, from their raw
-    keys (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks them by the
-    replaced norm alone. Either way the cache keeps its windows as the norm's arithmetic forms them
-    (`QSAIndexer.canonical`), which no observed or replaced call of the norm reaches, so a step after them,
-    no longer observed or replaced, computes what a step of a run never observed or replaced does, bit for
-    bit."""
+    caller capturing its indexer's norm (`capture_intermediates`) or replacing what it returns or the weight
+    it reads (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, from
+    their raw keys (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks them
+    by the replaced norm alone. Either way the cache keeps its windows as the norm's arithmetic forms them
+    of its stored weight (`QSAIndexer.canonical`), which no observed or replaced method of the norm reaches,
+    so a step after them, no longer observed or replaced, computes what a step of a run never observed or
+    replaced does, bit for bit."""
     capacity = 32
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32",
                     num_layers=1)
@@ -292,8 +308,9 @@ def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_ca
         captured, outputs = [], []
         for begin, end in ((0, 9), (9, 10), (10, 11), (11, 12)):
             observed = watched and begin > 0 and caller == "observed"
-            replaced = watched and begin > 0 and caller == "intercepted"
-            with nn.intercept_methods(_negated) if replaced else contextlib.nullcontext():
+            replaced = watched and begin > 0 and caller.startswith("intercepted")
+            interceptor = _negated_weight if caller == "intercepted weight" else _negated
+            with nn.intercept_methods(interceptor) if replaced else contextlib.nullcontext():
                 out, held = model.apply({**params, "cache": cache}, tokens[:, begin:end], decode=True,
                                         mutable=["cache", "intermediates"] if observed else ["cache"],
                                         capture_intermediates=observed and (

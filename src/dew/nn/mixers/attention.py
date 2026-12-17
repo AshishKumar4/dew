@@ -818,8 +818,9 @@ class CausalSelfAttention(nn.Module):
                         else scale[None, :, None, None]).astype(heads.dtype)
 
     def _rotary_angles(self, rotary_positions, heads: jax.Array, tokens: Coordinates | None = None,
-                       places=None):
-        """Rotary `(cos, sin)` in `at_least_fp32(heads.dtype)`, optionally rounded to `heads.dtype`."""
+                       places=None, *, reach=None):
+        """Rotary `(cos, sin)` in `at_least_fp32(heads.dtype)`, optionally rounded to `heads.dtype`;
+        LongRoPE's factors by `reach` where given (`_phase_reach`), else by its tokens' documents or rows."""
         dtype = at_least_fp32(heads.dtype)
         if self.rotary_axes is not None:
             if rotary_positions is None or rotary_positions.ndim != 3:
@@ -842,8 +843,9 @@ class CausalSelfAttention(nn.Module):
                     raise ValueError("M-RoPE requires default partial rotary")
                 section = self.mrope_section
             longrope = isinstance(self.ctx.rope_scaling, LongRopeScaling)
-            reach = (None if not longrope or tokens is None or tokens.segments is None
-                     else document_reach(tokens.segments, tokens.valid, places))
+            if reach is None:
+                reach = (None if not longrope or tokens is None or tokens.segments is None
+                         else document_reach(tokens.segments, tokens.valid, places))
             tables = rotary_freqs(
                 rotary_positions, self.ctx.head_dim, self.ctx.rope_theta, rot_dim=rot_dim,
                 partial_rotary_type=self.ctx.partial_rotary_type, rope_scaling=self.ctx.rope_scaling,
@@ -851,6 +853,19 @@ class CausalSelfAttention(nn.Module):
         if not self.ctx.narrow_rotary_tables:
             return tables
         return rounded_to(tables[0], heads.dtype), rounded_to(tables[1], heads.dtype)
+
+    def _phase_reach(self, rotary_positions, tokens: Coordinates | None, places) -> jax.Array | None:
+        """The reach LongRoPE picks a call's factors by, as its attention picks them (`_rotary_angles`): each
+        token's document's furthest place where the call lays its documents out (`document_reach`), else its
+        row's furthest position `[B, 1]`; None where the layer takes no LongRoPE or turns M-RoPE's axes. What
+        QSA turns its indexer's queries and windows by, written or read, so a cache's windows take the
+        factors its keys took (a row's whole-prompt rebuild past the switch among them)."""
+        positions = jnp.asarray(rotary_positions, jnp.int32)
+        if not isinstance(self.ctx.rope_scaling, LongRopeScaling) or positions.ndim != 2:
+            return None
+        if tokens is not None and tokens.segments is not None:
+            return document_reach(tokens.segments, tokens.valid, places)
+        return jnp.max(positions, axis=1, keepdims=True)
 
     @nn.nowrap
     def _kv_spec(self, rows: int) -> KVSpec:
@@ -996,7 +1011,9 @@ class CausalSelfAttention(nn.Module):
                        and not (self.ctx.attention_dropout_rate and train)
                        and (attention_metadata is None or attention_metadata.position_bias is None))
             masking = self._selected(masking, x, rotary_positions, counted, append, decode,
-                                     key_input=(call.site_inputs or {}).get('k'), gathers=gathers)
+                                     key_input=(call.site_inputs or {}).get('k'), gathers=gathers,
+                                     reach=self._phase_reach(rotary_positions, None if decode else tokens,
+                                                             places))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed,
                                 paired=reference is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
@@ -1403,7 +1420,7 @@ class CausalSelfAttention(nn.Module):
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool, *,
-                  key_input: jax.Array | None = None, gathers: bool = False) -> _Masking:
+                  key_input: jax.Array | None = None, gathers: bool = False, reach=None) -> _Masking:
         """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
         A cache keeps raw keys and their rotary places beside its keys (its slot leaves, `_indexed`) and
         selects among its visible slots, and where a query may discard a window, each slot's document's first
@@ -1438,7 +1455,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         # The indexer's heads turn by the layer's own rotary (`dew.nn.qsa`), its first dims and the rest
         # passed through (`rotate`), so a layer turning more dims than an indexer head holds builds none.
-        cos, sin = self._rotary_angles(rotary_positions, query)
+        cos, sin = self._rotary_angles(rotary_positions, query, reach=reach)
         if 2 * cos.shape[-1] > query.shape[-1]:
             raise ValueError(f"QSA's indexer turns its heads by the layer's own rotary, whose "
                              f"{2 * cos.shape[-1]} dims are past its indexer_head_dim of {query.shape[-1]}: "
@@ -1453,9 +1470,9 @@ class CausalSelfAttention(nn.Module):
         query = rotate(query, cos, sin)
         if store is None:
             turn = self._window_turn(lambda first: jnp.take_along_axis(
-                key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1))
+                key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1), reach)
         else:
-            turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES))
+            turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES), reach)
 
         if store is not None and INDEX_WINDOWS in dict(store.slot_leaves):
             # The cache keeps the windows its keys' documents close, whatever this call sees or observes.
@@ -1517,8 +1534,8 @@ class CausalSelfAttention(nn.Module):
         return self._window_keys(store, firsts, turn, rows, traced=True), firsts
 
     def _window_keys(self, store: KVStore, firsts, turn, rows=None, *, traced: bool = False) -> jax.Array:
-        """The keys (`window_keys`) of the windows from slots `firsts` `[B, N]` (-1 none) over the raw keys the
-        cache keeps (of `rows` where given)."""
+        """The keys (`window_keys`) of the windows from slots `firsts` `[B, N]` (-1 none) over the raw keys
+        the cache keeps (of `rows` where given)."""
         assert self.qsa is not None
         ratio = self.qsa.indexer_compress_ratio
         raw = store.entries(INDEX_KEYS, window_slots(self.qsa, firsts), rows)
@@ -1532,11 +1549,15 @@ class CausalSelfAttention(nn.Module):
         return (observed(self.indexer.k_layernorm) or intercepting(self.indexer)
                 or intercepting(self.indexer.k_layernorm))
 
-    def _window_turn(self, places: Callable) -> Callable:
+    def _window_turn(self, places: Callable, reach=None) -> Callable:
         """`dew.nn.qsa`'s `turn`: block keys `[B, G, width]` turned by the places `places(first)` reads at
-        their first slots `first` `[B, G]` (the call's own, or those the cache keeps, `INDEX_PLACES`)."""
+        their first slots `first` `[B, G]` (the call's own, or those the cache keeps, `INDEX_PLACES`), at the
+        LongRoPE reach the call's attention reads (`_phase_reach`: its tokens' `[B, S]`, read at a window's
+        first key, or its rows' `[B, 1]`), None where the layer takes no LongRoPE."""
         def turn(blocks, first):
-            cos, sin = self._rotary_angles(places(first), blocks)
+            reached = (None if reach is None else jnp.broadcast_to(reach, first.shape) if reach.shape[1] == 1
+                       else jnp.take_along_axis(reach, jnp.clip(first, 0, reach.shape[1] - 1), axis=1))
+            cos, sin = self._rotary_angles(places(first), blocks, reach=reached)
             return rotate(blocks, cos, sin)
         return turn
 

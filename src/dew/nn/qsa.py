@@ -129,13 +129,17 @@ class QSAIndexer(nn.Module):
         return self.k_layernorm(keys, axes=(*RESIDUAL[:2], None))
 
     def canonical(self, keys):
-        """`pooled`'s norm by its arithmetic alone (`RMSNorm.rows`' `whole`, the module call's own), no call
-        of the norm a caller observes or replaces (`capture_intermediates`, `nn.intercept_methods`): what a
-        cache keeps of a window, the same bits a call never observed or replaced computes."""
+        """`pooled`'s norm by its arithmetic alone (`RMSNorm.rows`' `whole`, the module call's own) of its
+        stored weight as the variables hold it, no method of the norm called (its `__call__`, its `weight`)
+        that a caller observes or replaces (`capture_intermediates`, `nn.intercept_methods`): what a cache
+        keeps of a window, the same bits a call never observed or replaced computes. An initializing call
+        declares the weight as the norm's call declares it."""
         norm = self.k_layernorm
         rows = norm.rows(keys.dtype, axes=(*RESIDUAL[:2], None))
         assert rows is not None, "the indexer's key norm is plain RMS arithmetic (`RMSNorm.rows`)"
-        return rows.whole(keys, norm.weight(keys.shape[-1]))
+        if self.is_initializing():
+            norm.weight(keys.shape[-1])
+        return rows.whole(keys, self.variables["params"]["k_layernorm"]["scale"])
 
 
 def _block_keys(indexer, mean, first, turn):
