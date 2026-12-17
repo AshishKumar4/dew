@@ -420,6 +420,21 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generat
     assert capable == [True, False], capable
 
 
+def _indexer_row_sums(sizes: np.ndarray) -> tuple:
+    """An indexer's shape: `len(sizes)` batches' windows of 128-deep keys by 512 query columns, the batches
+    the call's groups at `sizes` (`np`, stated), its epilogue's one output its rows' 64-column partial sums
+    stored transposed (`ROW_SUMS`): the call, the template's launch named within its trace, wherever a
+    compile traces it, and its abstract operands."""
+    rows, depth, width = int(sizes.sum()), 128, 512
+
+    def summed(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMS), out_dtype=jnp.float32)
+
+    return summed, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((len(sizes), depth, width), jnp.bfloat16))
+
+
 @COMPILES_ON_CPU
 @lowers("sm80")
 def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_registers():
@@ -433,16 +448,8 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     import kernel_compile as kc
     from fla_gdn_support import KernelCase
 
-    rows, depth, width, groups = 2048, 128, 512, 2
-    sizes = np.full((groups,), rows // groups, np.int32)
-
-    def summed(x, w):
-        # The template's launch named within the traced call, wherever its compile traces it.
-        with generation.chosen(grouped_matmul="mosaic"):
-            return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMS), out_dtype=jnp.float32)
-
-    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-              jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16))
+    sizes = np.full((2,), 1024, np.int32)
+    summed, shapes = _indexer_row_sums(sizes)
     with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
         with tuning.seen() as launched:
             jax.eval_shape(summed, *shapes)
@@ -455,6 +462,36 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     found = kc.compile_mosaic_kernels([case], "sm80")
     assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
     assert not (failed := kc.mosaic_failures(found)), failed
+
+
+def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_sizes():
+    """Row 17199 review: the indexer-shaped call's launch as the tuner records, keys, stores and times it
+    (`tuning.seen`, `tuning_run`) states its groups' sizes by their values, as the call does (`tuning.shapes`:
+    a host constant as itself; its key's `tuning.Stated`): the tile it took storing whole-tile groups' forms
+    is legal on its record's replay (`tuning_run._legal`), its stored launch rebuilds those sizes and its key,
+    and its key tells it from a call of other sizes, where a record of their shape alone took no such tile
+    and keyed both alike."""
+    import json
+
+    from dew.nn.kernels import tuning_run
+
+    def observed(sizes):
+        summed, shapes = _indexer_row_sums(sizes)
+        with tuning.seen() as seen:
+            jax.eval_shape(summed, *shapes)
+        [call] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        return call
+
+    sizes = np.full((2,), 1024, np.int32)
+    with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
+        call, other = observed(sizes), observed(np.asarray([1536, 512], np.int32))
+        assert isinstance(call.config, tiling.Tiles) and call.config.staging is not None, call.config
+        assert tuning_run._legal(call, call.config), call.config
+    stored = tuning_run._launch(json.loads(json.dumps(tuning_run._launch_json(call.keyed))))
+    [held] = [value for value in stored.arguments.values() if isinstance(value, np.ndarray)]
+    np.testing.assert_array_equal(held, sizes)
+    assert stored.autotuning_cache_key == call.keyed.autotuning_cache_key
+    assert call.keyed.autotuning_cache_key != other.keyed.autotuning_cache_key
 
 
 @pytest.mark.parametrize("name", ["sm90", "sm100"])

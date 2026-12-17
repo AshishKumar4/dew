@@ -26,6 +26,7 @@ import contextvars
 import dataclasses
 import enum
 import functools
+import hashlib
 import importlib
 import inspect
 import json
@@ -206,6 +207,18 @@ def _enum_member(stored: dict) -> enum.Enum:
     return member
 
 
+def _host_array(stored: dict) -> np.ndarray:
+    """The host constant a `host` kind writes (`traced_operand`'s none: a call's stated group sizes), its
+    values from their hex, read-only; `Unreadable` where they are no hex or fill no array of its shape."""
+    written = _field(_records.text, stored.get("host"), "host")
+    shape = _field(_records.integers, stored.get("shape"), "shape")
+    try:
+        dtype = _dtype(_field(_records.text, stored.get("dtype"), "dtype"))
+        return np.frombuffer(bytes.fromhex(written), dtype).reshape(shape)
+    except ValueError as error:
+        raise Unreadable(f"stored host values fill no {shape} array: {written!r}") from error
+
+
 def _rime_value(stored: dict) -> Rebuilt:
     name = _field(_records.text, stored.get("rime"), "rime")
     cls = _rime_facts.VALUE_TYPES_BY_NAME.get(name)
@@ -341,6 +354,9 @@ _KINDS = (
          lambda stored: jax.ShapeDtypeStruct(_field(_records.integers, stored.get("shape"), "shape"),
                                              _dtype(_field(_records.text, stored.get("dtype"), "dtype"))),
          beside=lambda value: {"dtype": str(value.dtype)}),
+    # A host constant by its values (`traced_operand`'s none), which its launch reads as it traces.
+    _Kind("host", lambda value: isinstance(value, np.ndarray), lambda value: value.tobytes().hex(),
+          _host_array, beside=lambda value: {"shape": list(value.shape), "dtype": str(value.dtype)}),
     _Kind("dtype", lambda value: isinstance(value, np.dtype), str,
          lambda stored: _dtype(_field(_records.text, stored.get("dtype"), "dtype"))),
     # Built-in bytes alone (a packed matrix's form digest): a bytes-valued enum member stays an enum's.
@@ -814,9 +830,18 @@ class KernelOp(tokamax.Op):
             return _PICKS.setdefault((_identity(self), kind), _Picks())
 
     def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:
-        key = super()._get_autotuning_cache_key(ba)
+        # tokamax's key states every array by its shape; a host constant's values its launch reads too.
+        key, given = super()._get_autotuning_cache_key(ba), ba.arguments
+
+        def stated(name: str, spec):
+            held = jax.tree.leaves(given.get(name))
+            if not any(isinstance(leaf, np.ndarray) for leaf in held):
+                return spec
+            return jax.tree.map(lambda leaf, abstract: Stated.of(leaf) if isinstance(leaf, np.ndarray)
+                                else abstract, given[name], spec)
+
         return type(key)({name: rows_bucketed(spec) if name in self.ROWS and spec is not None
-                          else self.identified(name, spec) if name in self.HOOKS else spec
+                          else self.identified(name, spec) if name in self.HOOKS else stated(name, spec)
                           for name, spec in key.items()})
 
     def padded(self, ba: tokamax.BoundArguments, config) -> float | None:
@@ -1336,10 +1361,33 @@ def _bucket_failures(path: str) -> Iterator[None]:
 
 
 def shapes(value):
-    """`value`'s arrays as their shapes and dtypes, its other parts as they are: NumPy operands (an unpacked
-    delta rule's chunk and span descriptors) as JAX's, a tracer as the value it stands for."""
+    """`value`'s arrays as their shapes and dtypes (a tracer as the value it stands for), its other parts as
+    they are: a host constant (a NumPy array, `traced_operand`'s none: a call's stated group sizes, an
+    unpacked delta rule's chunk and span descriptors) as itself, which its launch reads as it traces, so a
+    record of the call (`Observed`), its key and the operands the tuner times it on state them as the call
+    did."""
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                        if isinstance(leaf, (jax.Array, np.ndarray)) else leaf, value)
+                        if isinstance(leaf, jax.Array) else leaf, value)
+
+
+@dataclasses.dataclass(frozen=True)
+class Stated:
+    """A host constant as a launch's key holds it (`KernelOp._get_autotuning_cache_key`): its shape, its dtype
+    and a digest of its values (`stated_digest`), which its launch's legality and walks read, so a pick is
+    held for the values it was measured at."""
+
+    shape: tuple[int, ...]
+    dtype: str
+    digest: str
+
+    @classmethod
+    def of(cls, array: np.ndarray) -> "Stated":
+        return cls(tuple(array.shape), str(array.dtype), stated_digest(array))
+
+
+def stated_digest(array: np.ndarray) -> str:
+    """A host constant's values as a key names them (`Stated`, a launch's identity: `refusals._identity`)."""
+    return hashlib.sha256(array.tobytes()).hexdigest()[:16]
 
 
 class Observed(NamedTuple):
