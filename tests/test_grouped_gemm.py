@@ -1077,6 +1077,35 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
         np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_whole_vjps():
+    """Row 16796: a prologue scaling its operand by its mesh's fsdp extent (`jax.sharding.get_abstract_mesh`),
+    pulled back on the rows' launch (`pulled.launched`) over two Explicit fsdp devices splitting its rows:
+    its whole program traced in its caller's mesh, the placements alone set aside for its tiles
+    (`locality.RowProgram`), so each gradient halves as the whole VJP's does, where a program traced on no
+    mesh scaled by one."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.gemm import pulled
+
+    draw = np.random.default_rng(16797)
+    x, d = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(2))
+
+    def shared(rows):
+        extent = jax.sharding.get_abstract_mesh().shape.get("fsdp", 1)
+        return (rows.astype(jnp.float32) / extent).astype(rows.dtype)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
+    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh), generation.routes() as routes:
+        rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
+        x, d = (jax.device_put(each, rows) for each in (x, d))
+        found = jax.jit(lambda d, x: pulled.launched(shared, jnp.bfloat16, d, x, (), None))(d, x)
+        (expected,) = jax.jit(lambda x, d: jax.vjp(shared, x)[1](d))(x, d)
+    taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+    assert taken == {"pallas"} and found is not None, taken
+    np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
+
+
 def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():
     """A gated experts layer's grouped launches on a B300, forward and gradient, state their hooks as values
     (`activations.gated_hook` and `rounded_gated`, `gemm._prologue_pulled`'s `PulledPrologue`,

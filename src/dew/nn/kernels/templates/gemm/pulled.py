@@ -15,7 +15,6 @@ from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole, routed_rows
 from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.programs import meshless
 from dew.nn.sharding import automatic_axes, explicit_spec, on_shards
 
 
@@ -50,7 +49,7 @@ PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
         Requirement('dtype', lambda case: case.dtypes <= PULLED_DTYPES,
                     lambda case: f"the launch reads bf16, fp16 or fp32 operands, not "
                                  f"{sorted(map(str, case.dtypes - PULLED_DTYPES))}", row=INHERENT),
-        Requirement('locality', lambda case: _restricts(case.program),
+        Requirement('locality', lambda case: case.program.cell is not None,
                     "the pullback reads other rows' or columns' entries, which a launch's tiles do not hold",
                     row=INHERENT))),
     Kernel('xla', (), generic=True)))
@@ -114,15 +113,6 @@ def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple,
 
     return rows.pointwise(operands, transform, name="prologue_pullback", parts=parts,
                           output_parts=output_parts, dtypes=dtypes, interpret=interpret, mosaic=False)
-
-
-def _restricts(program: RowProgram) -> bool:
-    """Whether the pullback's whole program restricts to an entry (`RowProgram.cell`, which the launch's
-    tiles then restrict it as), traced on no mesh (`programs.meshless`): a question of its arithmetic alone,
-    whose trace under an Explicit mesh's types interleaves reshards no block spec pulls through (a grouped
-    call's row mask broadcast across its rows)."""
-    with meshless():
-        return program.cell is not None
 
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:

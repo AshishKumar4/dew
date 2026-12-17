@@ -82,6 +82,25 @@ def restored(tile, axes: tuple, rows: int, columns: int):
     return jax.lax.broadcast_in_dim(tile, shape, tuple(i for i, a in enumerate(axes) if a is not None))
 
 
+def _unplaced(jaxpr: core.Jaxpr) -> core.Jaxpr:
+    """`jaxpr` without its placements (`programs.MOVES`: a reshard, a sharding constraint, a mesh cast, each
+    handing its operands on as they are), each read of one's results reading its operands: the program a
+    fragment restricts (`RowProgram`), its arithmetic as its caller's mesh traced it, where an Explicit
+    mesh's trace interleaves reshards no block spec pulls through (`fuser.pull_block_spec`)."""
+    renamed: dict = {}
+
+    def value(atom):
+        return renamed.get(atom, atom) if isinstance(atom, core.Var) else atom
+
+    kept = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name in programs.MOVES and len(eqn.invars) == len(eqn.outvars):
+            renamed.update(zip(eqn.outvars, map(value, eqn.invars), strict=True))
+            continue
+        kept.append(eqn.replace(invars=[value(atom) for atom in eqn.invars]))
+    return jaxpr.replace(eqns=kept, outvars=[value(atom) for atom in jaxpr.outvars])
+
+
 @dataclasses.dataclass(frozen=True)
 class RowProgram(FieldHook):
     """The logical domain belongs to the callable, including across rebinding and serialization.
@@ -99,7 +118,7 @@ class RowProgram(FieldHook):
         from dew.nn.kernels.fused_gemm import _evaluated
 
         closed, outputs = jax.make_jaxpr(self.function, return_shape=True)(*self.inputs)
-        flat = programs.flattened(closed.jaxpr)[0]
+        flat = _unplaced(programs.flattened(closed.jaxpr)[0])
         tree = jax.tree.structure(outputs)
         def inlined(*args):
             return jax.tree.unflatten(tree, _evaluated(flat, closed.consts, args))
