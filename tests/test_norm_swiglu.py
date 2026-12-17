@@ -933,7 +933,7 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
 @pytest.mark.parametrize("name", ["sm90", "sm103"])
 def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
     """A pre-norm seam over bf16 rows and a hyper-connection's injected seam, each as a block calls it
-    (`norms.stream_rms_normalized`, `norms.injected_rms_normalized`, no kernel named), take the fused norm on
+    (`norms.stream_rms_normalized`, its `Injected` branch too, no kernel named), take the fused norm on
     an H100 and a B300, as a plain norm's rows do (`NormCase.received`): an H100's stream rows trained in
     0.74x QuACK's time, where its composed step ran every hyper-connection seam in XLA's (row 16793)."""
     from kernel_matrix import traced_routes
@@ -946,8 +946,8 @@ def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
                                            scale_after_cast=False, fp32_statistics=True)
 
     def injected(x, branch, injection, scale):
-        return norms.injected_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
-                                             scale_offset=True, scale_after_cast=False, fp32_statistics=True)
+        return norms.stream_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
+                                           scale_offset=True, scale_after_cast=False, fp32_statistics=True)
 
     routes = [*traced_routes(name, seam, rows, rows, jax.ShapeDtypeStruct((2048,), bf16)),
               *traced_routes(name, injected, streams, rows, jax.ShapeDtypeStruct((2, 64, 4), bf16),
