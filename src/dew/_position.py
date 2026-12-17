@@ -328,8 +328,17 @@ def phased(held: Mapping[str, object]) -> Phased:
         raise MalformedPosition("a saved phases' position names no position of its phase's reader, none or "
                                 "one: it was written by dew and is damaged")
     position = held["position"]
-    own = None if position is None else base64.b64decode(text(position, "the saved phase's position"))
+    own = None if position is None else base64.b64decode(text(position, "the saved phase's position"),
+                                                          validate=True)
     encoded = own is not None and boolean(held.get("encoded"), "the saved position's encoding")
+    if own is not None:
+        # The phase's own reader's position read whole as that reader reads it: a Dew read's by its own
+        # decoder (`reader_position`), a stream's of its own as the JSON it wrote (row 17501: a damaged one
+        # inside a whole envelope was taken for another lowering's position).
+        if encoded:
+            reader_position(own)
+        else:
+            json.loads(own)
     steps = integer(held.get("steps"), "the saved steps")
     tokens = tuple(listed(held.get("tokens", []), "saved phase tokens", read=integer,
                           what="a list of committed tokens"))
@@ -352,6 +361,14 @@ def per_share(position: bytes) -> Mapping[str, object]:
 OTHER_READS = (ENVELOPE, RAMPED, STEP_PHASES)
 """The keys of the positions Dew writes of reads other than a per-share one: a global order's (`decode`), a
 ramp's over an elastic read (`ramped`) and phases' (`phase_position`)."""
+
+
+def reader_position(position: bytes) -> None:
+    """`position`, one a Dew read wrote, read whole by its own decoder (`per_share_read`'s for another
+    read's, `share_parts` for a share's own), a damaged one refused."""
+    held = per_share_read(position)
+    if held is not None:
+        share_parts(held[1])
 
 
 def per_share_read(position: bytes) -> tuple[bool, Mapping[str, object]] | None:
