@@ -246,8 +246,9 @@ def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():
 
     traced = jax.make_jaxpr(prefill)(params, cache, ids)
     raw = (2, capacity, QSA_FIELDS["indexer_head_dim"])
-    pooled = [eq.outvars[0].aval.shape[1] for eq in programs.equations(traced.jaxpr)
-              if eq.primitive.name == "gather" and tuple(eq.invars[0].aval.shape) == raw]
+    pooled = [out.shape[1] for eq in programs.equations(traced.jaxpr)
+              if eq.primitive.name == "gather" and isinstance(source := eq.invars[0].aval, ShapedArray)
+              and isinstance(out := eq.outvars[0].aval, ShapedArray) and tuple(source.shape) == raw]
     assert pooled and max(pooled) == length, pooled
 
 
