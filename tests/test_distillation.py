@@ -289,6 +289,14 @@ def make_trainer(arrays, tmp_path=None):
                    checkpoints=None if tmp_path is None else Checkpoints(str(tmp_path / "distill")))
 
 
+def looped(steps: int) -> CausalTransformer:
+    """A decoder looping its last two of three layers `steps` passes."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    return CausalTransformer(vocab_size=64, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
+                             max_seq_len=16, loop=Loop(steps, layers=(1, 2)))
+
+
 def test_a_looped_student_distills_from_a_teacher_of_no_loop_at_its_microbatchs_drawn_count():
     """A looped student whose microbatch draws its pass count (`LOOP_PASSES`, as a run drawing them per
     microbatch hands it) distilled from a teacher of no loop: the teacher runs its own model, never handed
@@ -316,13 +324,8 @@ def test_a_run_drawing_its_students_pass_count_leaves_a_teacher_of_another_loop_
     teacher's 5 refused the cap of 3, and at equal depths the teacher was priced at the student's count)."""
     import optax
 
-    from dew.nn.backbones.decoder_stack import Loop
     from dew.training import Trainer
     from dew.training.phase_passes import SampledPasses
-
-    def looped(steps: int) -> CausalTransformer:
-        return CausalTransformer(vocab_size=64, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
-                                 max_seq_len=16, loop=Loop(steps, layers=(1, 2)))
 
     objective = DistillationObjective(LMObjective(looped(3), 16, ema_decay=None),
                                       LMObjective(looped(5), 16, ema_decay=None))
@@ -340,11 +343,6 @@ def test_a_looped_teacher_distills_at_its_own_depth_whatever_count_its_student_d
     one beside a student built to run 1 pass, its teacher run whole, so its targets are its full depth's
     (row 17353: a teacher that loops was handed the student's count)."""
     from dew.batch import LOOP_PASSES
-    from dew.nn.backbones.decoder_stack import Loop
-
-    def looped(steps: int) -> CausalTransformer:
-        return CausalTransformer(vocab_size=64, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
-                                 max_seq_len=16, loop=Loop(steps, layers=(1, 2)))
 
     teacher = LMObjective(looped(3), 8, ema_decay=None)
     drawn = DistillationObjective(LMObjective(looped(3), 8, ema_decay=None), teacher)
@@ -366,14 +364,9 @@ def test_a_resume_of_a_run_that_ran_its_teacher_at_the_students_count_is_another
     record does not (row 17351: the two read as one)."""
     import optax
 
-    from dew.nn.backbones.decoder_stack import Loop
     from dew.training import Trainer
     from dew.training.phase_passes import SampledPasses
     from dew.training.startup import training_differs
-
-    def looped(steps: int) -> CausalTransformer:
-        return CausalTransformer(vocab_size=64, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
-                                 max_seq_len=16, loop=Loop(steps, layers=(1, 2)))
 
     objective = DistillationObjective(LMObjective(looped(3), 16, ema_decay=None),
                                       LMObjective(looped(3), 16, ema_decay=None))
