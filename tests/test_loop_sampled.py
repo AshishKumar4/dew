@@ -168,7 +168,8 @@ def test_a_saved_run_whose_discrete_law_holds_its_mean_reads_as_the_law(legacy):
             return {**held, **legacy} if record.get("law") == "discrete" else held
         return [written(value) for value in record] if isinstance(record, list) else record
 
-    run = LMRunConfig(loop=Loop(4, layers=(0, 1)), passes=DISCRETE)
+    # A run's loop and passes run a pretrained decoder's block.
+    run = LMRunConfig(pretrained="decoder", loop=Loop(4, layers=(0, 1)), passes=DISCRETE)
     saved = written(run.to_dict())
     bare = written(DISCRETE.record())
     if legacy == LEGACY["written"]:
