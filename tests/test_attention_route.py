@@ -1098,12 +1098,12 @@ def a_long_sequence_is_on_par_with_the_reference_path(length, dtype):
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_decoders_pass_on_a_mesh_of_explicit_axes_is_its_pass_alone():
+def test_a_decoders_pass_on_a_mesh_of_explicit_axes_is_its_pass_on_auto_axes():
     """A causal decoder's pass on two devices under a mesh whose every axis is Explicit
     (`MeshSpec(explicit=MESH_AXES)`), its tokens typed on the data and sequence axes as a step's batch is: its
-    attention reads each query's keys whole along the sequence, so its logits are the bits of its pass on no
-    mesh, where its reference product of queries and keys each typed on the sequence axis placed its scores
-    there twice and the pass refused to trace."""
+    attention reads each query's keys whole along the sequence, so its logits are the bits of its pass on
+    the same devices' mesh of Auto axes, where its reference product of queries and keys each typed on the
+    sequence axis placed its scores there twice and the pass refused to trace."""
     from jax.sharding import NamedSharding
     from test_causal_transformer import VOCAB, tiny
 
@@ -1113,9 +1113,11 @@ def test_a_decoders_pass_on_a_mesh_of_explicit_axes_is_its_pass_alone():
     model = tiny()
     ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (4, 8)), jnp.int32)
     params = model.init(jax.random.key(0), ids)
-    alone = model.apply(params, ids)
-    mesh = MeshSpec(explicit=MESH_AXES).build(jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        typed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data", "sequence")))
-        meshed = jax.jit(model.apply)(params, typed)
-    np.testing.assert_array_equal(np.asarray(meshed), np.asarray(alone))
+
+    def passed(spec: MeshSpec) -> np.ndarray:
+        mesh = spec.build(jax.devices()[:2])
+        with jax.set_mesh(mesh):
+            typed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data", "sequence")))
+            return np.asarray(jax.jit(model.apply)(params, typed))
+
+    np.testing.assert_array_equal(passed(MeshSpec(explicit=MESH_AXES)), passed(MeshSpec()))
