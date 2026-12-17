@@ -1267,11 +1267,11 @@ def test_a_call_stating_the_accurate_form_rescues_its_16_bit_forward_under_a_fas
             assert rescued == {accurate}, (accurate, rescued)
 
 
-@pytest.mark.parametrize(("dtype", "target"), [(jnp.bfloat16, "sm90"), (jnp.float32, "sm100")])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
 def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_states_the_accurate_form(
-        dtype, target):
-    """A natural-form forward's launch, traced for an H100 (bf16) and a B200 (fp32, which rescues its walks
-    and stages its operands as bf16 parts), under the run's fast forms: its kernel's arithmetic fewer where
+        dtype):
+    """A natural-form forward's launch, traced for a B200, bf16 and fp32 (which rescues its walks and stages
+    its operands as bf16 parts), under the run's fast forms: its kernel's arithmetic fewer where
     its call states the fast form than where it states the accurate one, whose rescales alone are compensated
     (`natural_carried`'s TwoSum and TwoProduct), where both took the compensated rescale (the derived forms'
     natural declaration, and an fp32 walk's accuracy read off its staged bf16 parts)."""
@@ -1281,7 +1281,7 @@ def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_st
     spans = template.spans(512, 512, 1, causal=True)
 
     def arithmetic(*, accurate: bool) -> int:
-        with generation.assumed(target):
+        with generation.assumed("sm100"):
             traced = jax.make_jaxpr(lambda q_: attention_route.attend(q_, q_, q_, spans, natural=True,
                                                                       accurate=accurate))(q)
         bodies = [eq.params["jaxpr"] for eq in programs.equations(traced.jaxpr)
