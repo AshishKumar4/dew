@@ -238,18 +238,17 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
     tier, a repeated prompt's indexer keys, places, starts and windows read off the pages it shares as its
     keys are (`POOLED`), each window in the page its last key closes it in, its pages spilled to the host
     by two other rows filling the pool and read back into pages of their own (`Transfers`, `pages_read`);
-    or prompts within a budget of 16
-    keys, prefilled over a cache at their own width whose queries see all its windows, which carries the
-    windows they close into the resident cache of 64 slots their rows draw past the budget in (`_indexed`):
-    every request draws what it draws alone, its likelihoods on par with a full forward (check 1,
-    `assert_served_as_exact`)."""
+    or prompts within a budget of 64 keys (16 windows of four) over a resident cache of 128 slots, prefilled
+    at their bucket's width of 64, whose queries see all its windows, their rows drawing past the budget
+    (`_indexed`): every request draws what it draws alone, its likelihoods on par with a full forward
+    (check 1, `assert_served_as_exact`)."""
     within = "within" in label
-    fields = {**QSA_FIELDS, "indexer_budget": 16} if within else QSA_FIELDS
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=64)
+    fields = {**QSA_FIELDS, "indexer_budget": 64, "indexer_compress_ratio": 4} if within else QSA_FIELDS
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=128 if within else 64)
     task = TextGeneration(model, initialized(model))
     if within:
-        assert_served_as_exact(task, (Served(12), Served(9)), label, serving={"slots": 4, "capacity": 64},
-                               seeds=(SEEDS[label],) * 2, budget=12)
+        assert_served_as_exact(task, (Served(40), Served(33)), label, serving={"slots": 4, "capacity": 128},
+                               seeds=(SEEDS[label],) * 2, budget=30)
         return
     if "spilled" in label:
         # Two rows' 16 pages the whole pool: the first prompt's shared pages leave for the host while two
