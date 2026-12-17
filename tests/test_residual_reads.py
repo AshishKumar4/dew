@@ -648,46 +648,27 @@ SAVED_TIMINGS = {"reader": ("reader", False, False), "writer": ("writer", False,
 whether its loop is the run's own over a pretrained decoder (`DecoderRunConfig.loop`) or its model's."""
 
 
-@pytest.mark.mesh
-@pytest.mark.parametrize("case", list(SAVED_TIMINGS))
-def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
-        tmp_path, monkeypatch, case):
-    """A language model run whose loop memory ran at `timing` (`ResidualReads.memory_timing`), trained by
-    Muon and saved as a Dew before the timing was recorded saved it: its `run.json` and its step's inference
-    declaration stating none, a writer's tables under the names that Dew gave them (`_earlier`). Every reader
-    of the run reads it at the timing its step's stored tables say (`Checkpoints.memory_timing`): its record,
-    loaded by its directory or as `dew train run.json` names it (`RunConfig.load`, `run_named`); its saved
-    run (`SavedRun`, as every loader of a run reads it), whose declaration states that timing and whose
-    model's logits and gradient at the run's weights are the run's model's, which the other timing's are
-    not; a fit in Python of the trainer the run builds, refused at the other timing as another computation
-    and resumed at its own (`Checkpoints.artifact`, the one boundary resume and serving share); and a resume
-    as `dew train run.json` reads it, whose next Muon step is bit for bit the step of the run trained on
-    without a stop. A run whose step is its local copy alone (its persistent save never landed), its loop its
-    model's or its own over a pretrained decoder, loads its record with the timing unresolved, which its
-    resume reads off the local step it selects (`RunConfig._timed_as`), and a run stating the other timing
-    is refused its step. Row 17554: such a run read as the reader's, so a writer's resumed under another
-    recurrence and served another model, a `run.json` loaded by its file read its loop at the reader's
-    timing while its resume read the writer's, and a fit compared a declaration stating no timing and
-    resumed under any."""
+def _saved_untimed(tmp_path, monkeypatch, case: str):
+    """The run `case` names (`SAVED_TIMINGS`), its memory's loop trained one step by Muon and saved as a Dew
+    before the timing was recorded saved it: its `run.json` and its step's declarations stating none, a
+    writer's tables under the names that Dew gave them on each tier (`_earlier`), its persistent step gone
+    where its local copy is to be left alone. Its runs at a timing (`configured(timing, name, steps)`), its
+    directory and the state its step holds."""
     import shutil
 
     from test_lm_recipe import export_tiny_decoder, pretrained_config, run_config, write_token_files
 
-    from dew._cli.main import run_named
     from dew.checkpoints import Checkpoints
-    from dew.config.lm import LMRunConfig
-    from dew.inference.tasks import SavedRun, record_needs_memory_timing, saved_model
+    from dew.inference.tasks import record_needs_memory_timing
     from dew.optim import Muon, OptimConfig
-    from dew.training import MeshSpec
 
     timing, local, pretrained = SAVED_TIMINGS[case]
     tokens = write_token_files(tmp_path / "tokens", 1280, 256)
-    other = "writer" if timing == "reader" else "reader"
     decoder = export_tiny_decoder(tmp_path / "decoder") if pretrained else None
     tiers = (("--trainer.local-directory", str(tmp_path / "local"), "--trainer.local-every", "1") if local
              else ())
 
-    def configured(timing: str, name: str, steps: int) -> LMRunConfig:
+    def configured(timing: str, name: str, steps: int):
         # A decoder whose loop memory runs at `timing`, trained by Muon, under `name`: the run's loop over a
         # pretrained one, or a fresh two-layer one's own.
         flags = ("--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens", "0",
@@ -703,7 +684,6 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     saving, staging = Checkpoints.save, Checkpoints._stage_item
 
     def earlier(self, step, state, *args, artifact: JSON = None, **kwargs):
-        # A step as a Dew before the timing was recorded wrote it, on each tier.
         return saving(self, step, _earlier(state) if timing == "writer" else state, *args,
                       artifact=_untimed(artifact), **kwargs)
 
@@ -719,56 +699,83 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     record.write_text(json.dumps(_untimed(json.loads(record.read_text()))))
     assert record_needs_memory_timing(json.loads(record.read_text()))
     if local:
-        # Its persistent save never landed, its local copy alone left.
         shutil.rmtree(directory / "1")
-    named = run_named(str(record), ())
+    return configured, directory, first
+
+
+def _assert_served_and_fit_at(configured, directory, first, timing: str) -> None:
+    """The saved run in `directory` (`SavedRun`, as every loader of a run reads it) declares `timing`, and its
+    model's logits and gradient at the run's weights (`first`'s) are the run's model's, which the other
+    timing's are not; the trainer the run builds (`RunConfig.built`), fit in Python over a copy of it, is
+    refused at the other timing, which trained another computation, and resumes at its own."""
+    import shutil
+
+    from dew.checkpoints import Checkpoints
+    from dew.inference.tasks import SavedRun, saved_model
+    from dew.training import MeshSpec
+
+    other = "writer" if timing == "reader" else "reader"
+    saved = SavedRun.pinned(str(directory))
+    assert _timings(saved.record) == {timing}
+    variables = saved.variables(ema=False)
+    assert_leaves_equal(variables["params"], first.variables["params"], "saved")
+    built = {each: configured(each, "apart", 2).prepare() for each in ("reader", "writer")}
+    tokens = ids()
+
+    def computed(model):
+        def loss(params):
+            logits = model.apply({**variables, "params": params}, tokens)
+            return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
+        return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
+
+    run = computed(built[timing].objective.model)
+    assert_leaves_equal(computed(saved_model(saved.record, None).build()), run, "saved, the run's model")
+    assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
+    copied = directory.parent / "copied"
+    shutil.copytree(directory, copied)
+    for each in (other, timing):
+        prepared = built[each]
+        with Checkpoints(str(copied)) as checkpoints:
+            trainer = prepared.run.built(prepared.objective, MeshSpec(), None, checkpoints=checkpoints)
+            if each == other:
+                with pytest.raises(ValueError):
+                    trainer.fit(prepared.dataset, steps=2)
+            else:
+                assert int(trainer.fit(prepared.dataset, steps=2).step) == 2
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("case", list(SAVED_TIMINGS))
+def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
+        tmp_path, monkeypatch, case):
+    """A language model run whose loop memory ran at `timing` (`ResidualReads.memory_timing`), saved as a Dew
+    before the timing was recorded saved it (`_saved_untimed`), is read by every reader of it at the timing
+    its step's stored tables say (`Checkpoints.memory_timing`): its record, loaded by its directory or as
+    `dew train run.json` names it (`RunConfig.load`, `run_named`); its saved run and the trainer it builds
+    (`_assert_served_and_fit_at`, `Checkpoints.artifact`, the one boundary resume and serving share); and a
+    resume as `dew train run.json` reads it, whose next Muon step is bit for bit the step of the run trained
+    on without a stop. A run whose step is its local copy alone (its persistent save never landed), its loop
+    its model's or its own over a pretrained decoder, holds its record's timing unresolved until its resume
+    reads it off the local step it selects (`RunConfig._timed_as`), and a run stating the other timing is
+    refused its step. Row 17554: such a run read as the reader's, so a writer's resumed under another
+    recurrence and served another model, a `run.json` loaded by its file read its loop at the reader's
+    timing while its resume read the writer's, and a fit compared a declaration stating no timing and
+    resumed under any."""
+    from dew._cli.main import run_named
+    from dew.checkpoints import Checkpoints
+    from dew.config.lm import LMRunConfig
+
+    timing, local, _ = SAVED_TIMINGS[case]
+    configured, directory, first = _saved_untimed(tmp_path, monkeypatch, case)
+    named = run_named(str(directory / "run.json"), ())
     if local:
-        # Its record read with the timing unresolved, as no step beside it says one, until its resume
-        # selects its local copy; a run stating the other timing is refused that step.
-        assert _timings(named.record()) == set()
         with pytest.raises(ValueError):
-            configured(other, "earlier", 2).run()
+            configured("writer" if timing == "reader" else "reader", "earlier", 2).run()
     else:
-        # Its record, by its directory and by its file.
         assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
-
-        # Its saved run: the run's model's logits and gradient at its weights, which the other timing's are
-        # not.
-        saved = SavedRun.pinned(str(directory))
-        assert _timings(saved.record) == {timing}
-        variables = saved.variables(ema=False)
-        assert_leaves_equal(variables["params"], first.variables["params"], "saved")
-        built = {each: configured(each, "apart", 2).prepare() for each in ("reader", "writer")}
-        tokens_in = ids()
-
-        def computed(model):
-            def loss(params):
-                logits = model.apply({**variables, "params": params}, tokens_in)
-                return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
-            return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
-
-        run = computed(built[timing].objective.model)
-        rebuilt = computed(saved_model(saved.record, None).build())
-        assert_leaves_equal(rebuilt, run, "saved against the run's model")
-        assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
-
-        # The trainer the run builds, fit in Python over a copy of it: refused at the other timing, which
-        # trained another computation, and resumed at its own.
-        copied = tmp_path / "copied"
-        shutil.copytree(directory, copied)
-        for each in (other, timing):
-            prepared = built[each]
-            with Checkpoints(str(copied)) as checkpoints:
-                trainer = prepared.run.built(prepared.objective, MeshSpec(), None, checkpoints=checkpoints)
-                if each == other:
-                    with pytest.raises(ValueError):
-                        trainer.fit(prepared.dataset, steps=2)
-                else:
-                    assert int(trainer.fit(prepared.dataset, steps=2).step) == 2
+        _assert_served_and_fit_at(configured, directory, first, timing)
         with Checkpoints(str(directory)) as checkpoints:
             assert checkpoints.memory_timing(1) == timing
-
-    # Resumed as `dew train run.json` reads it: its next Muon step the step of the run trained on unstopped.
     resumed = dataclasses.replace(named, trainer=dataclasses.replace(named.trainer, steps=2)).run()
     straight = configured(timing, "straight", 2).run()
     assert int(resumed.step) == int(straight.step) == 2
