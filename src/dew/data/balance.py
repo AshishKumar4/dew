@@ -381,8 +381,10 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
     a read saved there: its batches' own (`_bare`), or that of a read that gave their rows on and batched
     them again at that size (Grain's flat map of the batches under a batch of its rows: where the batches
     stood before the one it handed last and that batch's rows it handed, all or none), told apart by the
-    live batches' own position's shape, never a key's name, which the batches' may hold too (row 17393:
-    that position was refused)."""
+    live batches' own iterators' schema (`_schema`: the fields each iterator writes, down its parents),
+    never a key's name, which the batches' may hold too, nor the values its fields hold, a count's reasons
+    among them (row 17393: that position was refused; its review: a refusal counted under a reason a fresh
+    read's counts do not hold refused its own position)."""
 
     def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int):
         super().__init__(parent)
@@ -392,21 +394,24 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
         return _WholeBatchesIterator(self._batches.__iter__(), self._size)
 
 
-type _Shape = Mapping[str, _Shape | None]
-"""A position's shape (`_shape`): its keys, each a mapping's own shape or None for any other value."""
+type _Schema = tuple[frozenset[str], _Schema | None]
+"""The fields a chain of iterators writes (`_schema`): its own, then its parent's, None past the last."""
 
 
-def _shape(state: Mapping[str, object]) -> _Shape:
-    """A position's shape: its mappings' keys, at every depth, every other value one leaf (None)."""
-    return {key: _shape(value) if isinstance(value, Mapping) else None for key, value in state.items()}
+def _schema(state: Mapping[str, object]) -> _Schema:
+    """The fields a Grain iterator's position holds and, down its `parent` (Grain's own field for the
+    iterator it reads), each iterator's under it: what the iterators' classes write, whatever values the
+    fields hold (a count's reasons, a buffer's rows)."""
+    parent = state.get("parent")
+    return frozenset(state), _schema(parent) if isinstance(parent, Mapping) else None
 
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
     def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int):
         super().__init__(parent)
         self._batches, self._size = parent, size
-        # What a position of its batches' own holds, at any point of the read.
-        self._bare = _shape(parent.get_state())
+        # The fields a position of its batches' own holds, at any point of the read.
+        self._bare = _schema(parent.get_state())
 
     def __next__(self) -> list[Batch]:
         return next(self._batches)
@@ -415,12 +420,12 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
         return self._batches.get_state()
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        if _shape(state) == self._bare:
+        if _schema(state) == self._bare:
             self._batches.set_state(state)
             return
         parent = state.get("parent")
         if not (set(state) == {"parent", "next_index_in_buffer"} and isinstance(parent, Mapping)
-                and _shape(parent) == self._bare):
+                and _schema(parent) == self._bare):
             raise ValueError("the saved position at this read's delivered batches is no position of them; "
                              "resume it with the chain that saved it")
         handed = integer(state["next_index_in_buffer"], "the rows of a delivered batch handed on")

@@ -682,6 +682,28 @@ def test_a_position_main_saved_of_an_elastic_ramped_read_whose_batches_move_resu
     assert restored == stopped and stopped
 
 
+def fifths_refused(row) -> bool:
+    """Every row but each fifth kept: a filter, whose refusals its corpus counts by their reason."""
+    return int(row["index"]) % 5 != 0
+
+
+def test_an_elastic_ramped_read_whose_batches_move_resumes_where_its_filter_had_refused_rows():
+    """An elastic balanced read ramped from 4 records a step, whose batches a shuffle moves, read past rows
+    its filter refused, so the counts its position holds under the shuffle name the refusal's reason, which
+    a fresh read's do not: it resumes at each step saved as it was read (`dew.data.balance._WholeBatches`,
+    row 17393's review: a position's layout read off its whole shape refused this Dew's own position)."""
+    from resumed_support import resumed_pass
+
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    chain = (Pipeline(Memory(rows(64))).repeat().filter(fifths_refused, identity="fifths@1")
+             .batch(8, balance=WorkBalance(steps=1)).shuffle(9, window=2).elastic())
+    loader = ramped(compile(chain, loading=READ), Ramp(start=4, increment=4, samples=8))
+    given = resumed_pass(loader, 8, (2, 3, 5), lambda batch: np.asarray(batch["index"]).tolist())
+    assert not any(index % 5 == 0 for step in given for index in step), given
+
+
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
 def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and
