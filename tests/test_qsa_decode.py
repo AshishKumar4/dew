@@ -168,7 +168,7 @@ def test_an_observed_qsa_decode_step_normalizes_its_windows_once_and_keeps_them(
     """A QSA decoder's cached steps whose caller captures its indexer's norm (`capture_intermediates`): each
     call normalizes its windows once, the selection over the whole cache's (its observer's one call, as
     before the cache kept windows), and the cache it leaves holds those windows, so a step after it, no
-    longer observed, keeps the keys a step never observed keeps."""
+    longer observed, computes what a step of a run never observed does, bit for bit."""
     capacity = 32
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32")
     tokens = jnp.asarray(np.random.default_rng(17287).integers(0, 37, (2, 14)), jnp.int32)
@@ -193,7 +193,7 @@ def test_an_observed_qsa_decode_step_normalizes_its_windows_once_and_keeps_them(
     # Each observed step's norm called once a layer, over the whole cache's windows.
     assert all(len(leaves) == 2 and all(leaf.shape == (2, capacity, 16) for leaf in leaves)
                for leaves in captured[1:]), [[leaf.shape for leaf in leaves] for leaves in captured]
-    np.testing.assert_allclose(last, plain, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(last, plain)
 
 
 @COMPILES_ON_CPU

@@ -248,11 +248,12 @@ def _window_keys(sources, live, *, length: int):
 
 class Windows(NamedTuple):
     """A selection's windows as `qsa_selection` pools them, at its block indices `[B, G]`: their keys `[B, G,
-    width]` (normed and turned), first slots and counts of keys (a complete window's `ratio`)."""
+    width]` (normed and turned), first slots and counts of the keys they hold (a complete window's
+    `ratio`)."""
 
     keys: jax.Array
     first: jax.Array
-    count: jax.Array
+    held: jax.Array
 
 
 def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer) -> tuple[jax.Array, Windows]:
@@ -353,7 +354,7 @@ def selected_windows(spec: QSA, blocks, firsts, windows: Windows):
     a selection over the whole cache pooled (`qsa_selection`'s `Windows`) written, as a call whose indexer's
     norm is observed keeps them: its one call the selection's, none of its own."""
     total = windows.first.shape[1]
-    complete = (windows.count == spec.indexer_compress_ratio) & (windows.first < total)
+    complete = (windows.held == spec.indexer_compress_ratio) & (windows.first < total)
     return _windows_put(spec, blocks, firsts, windows.keys, jnp.where(complete, windows.first, -1))
 
 

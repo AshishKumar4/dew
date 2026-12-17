@@ -91,6 +91,7 @@ from dew.nn.kv_cache import (
     mixed_positions,
     open_kv_cache,
     rotated,
+    write_cache,
     written_as,
 )
 from dew.nn.local_attention import local_attention
@@ -1396,16 +1397,15 @@ class CausalSelfAttention(nn.Module):
         keys, key_places, held = raw, rotary, {}
         if append is not None:
             held = cache_variables(self, self._indexed(B))
-            total = held[INDEX_KEYS].value.shape[1]
-            rows = jnp.arange(B)[:, None]
-            slots = jnp.where(append.positions >= 0, append.positions, total)
             written_as(INDEX_KEYS, held[INDEX_KEYS].value.dtype, raw.dtype)
             # A text token's M-RoPE place is the same on each axis the cache keeps.
             axes = held[INDEX_PLACES].value.shape[2:]
             placed = jnp.broadcast_to(rotary[..., None] if rotary.ndim == 2 and axes else rotary,
                                       (B, S, *axes))
-            keys = held[INDEX_KEYS].value.at[rows, slots].set(raw, mode='drop')
-            key_places = held[INDEX_PLACES].value.at[rows, slots].set(placed, mode='drop')
+            # Each row's tokens at its own slots (`write_cache`, a scatter the rows batch, which a split of
+            # the rows splits with no gather).
+            keys = write_cache(held[INDEX_KEYS].value, raw, append.positions)
+            key_places = write_cache(held[INDEX_PLACES].value, placed, append.positions)
             kept(held[INDEX_KEYS], keys, INDEX_KEYS)
             kept(held[INDEX_PLACES], key_places, INDEX_PLACES)
         # Every complete block consumes a disjoint set of slots, and QSA always
@@ -1465,11 +1465,8 @@ class CausalSelfAttention(nn.Module):
 
     def _starts_written(self, held, append) -> jax.Array:
         """The call's keys' documents' first slots `[B, S]` (`call_starts`), kept at their slots."""
-        slots = append.positions
-        starts = call_starts(append.store.read_slots(DOCUMENTS), slots, held[INDEX_STARTS].value)
-        total = held[INDEX_STARTS].value.shape[1]
-        written = held[INDEX_STARTS].value.at[jnp.arange(slots.shape[0])[:, None],
-                                              jnp.where(slots >= 0, slots, total)].set(starts, mode='drop')
+        starts = call_starts(append.store.read_slots(DOCUMENTS), append.positions, held[INDEX_STARTS].value)
+        written = write_cache(held[INDEX_STARTS].value, starts, append.positions)
         kept(held[INDEX_STARTS], written, INDEX_STARTS)
         return starts
 
