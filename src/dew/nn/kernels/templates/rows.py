@@ -140,6 +140,11 @@ class Row:
         through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
         return scan.ranked(held, base, bound, self.exchanged, decision, interpret=self.interpret)
 
+    def counted(self, held, base, decision: "scan.Ranked"):
+        """The keys of `held` at or above each of a rank decision's candidates (`scan.counted`), int32
+        scalars, through the shared memory `map_rows` and `map_row_tiles` allocate for its decisions."""
+        return scan.counted(held, base, self.exchanged, decision, interpret=self.interpret)
+
     def counted_before(self, mask):
         """Each position's count of `mask`'s positions before it, fp32: a warpgroup scan of their indicators
         (`scan.linear_scan`, exclusive, every decay one) through the scan's own shared memory."""
@@ -186,6 +191,75 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
     vectors = len(given) + len(declared) if held is None else held
     return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width, vectors=vectors,
                             interpret=interpret, scratch=scratch))
+
+
+@dataclasses.dataclass(frozen=True)
+class Tiles:
+    """A row's tiles as `map_row_tiles`' transform walks them: `count` tiles of `width` entries, each loaded
+    whole into the warpgroup's registers (`load`) and its output's written whole (`store`)."""
+
+    source: Any
+    destination: Any
+    staged: Any
+    """The shared memory the row's tiles are kept in past their first load, or None: a row wider than a
+    block's shared memory holds beside its scratch reloaded from global memory at each pass."""
+    width: int
+    count: int
+    kept: set = dataclasses.field(default_factory=set, compare=False, hash=False)
+    """The tiles `staged` holds already, as the transform's passes load them (each pass a Python loop)."""
+
+    def load(self, at: int):
+        """Tile `at`, `[width]` in `scan.blocked`'s layout: read from `staged` once it holds it, else from the
+        row, which stages it where the row is staged. Each thread reads and stages its own positions, so the
+        stage takes no barrier."""
+        if self.staged is not None and at in self.kept:
+            return gpu.load(self.staged.at[at], layout=scan.blocked(self.width), optimized=False)
+        tile = gpu.load(self.source.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
+                        optimized=False)
+        if self.staged is not None:
+            scan.owned_store(self.staged.at[at], tile)
+            self.kept.add(at)
+        return tile
+
+    def store(self, at: int, value) -> None:
+        """Write `value` `[width]` as tile `at` of the row's output."""
+        gpu.store(self.destination.at[pl.ds(at * self.width, self.width)], value, optimized=False)
+
+
+def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, ranked: int = 0,
+                  held: int = 3):
+    """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries (a width `holds` keeps `held` rows
+    of): `transform(row, tiles)` walks the row's tiles as many passes as it needs (`Tiles.load`, a tile at a
+    time in the registers) and writes its output's (`Tiles.store`), a row of any width, its padding past `T`
+    `pad`. The row is staged in shared memory where it fits a block's beside the scratch, so a pass past the
+    first reads no global memory; a wider row's passes read the row again (its L2's). With `ranked`, the bits
+    a rank decision takes (`Row.ranked`, `Row.counted`), the shared memory their counts exchange through. Its
+    output `out_dtype` `[R, T]`."""
+    rows, size = x.shape
+    count = pl.cdiv(size, tile)
+    width = count * tile
+    if width != size:
+        x = jnp.pad(x, ((0, 0), (0, width - size)), constant_values=pad)
+    declared = (outputs.output(out_dtype, outputs.axis(x, 0), outputs.axis(x, 1)),)
+    interpret = generation.backend() != "gpu"
+    target = _target()
+    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
+    stage = gpu.SMEM((count, tile), x.dtype)
+    reduction = resources.allocated(scan.THREADS * jnp.dtype(jnp.float32).itemsize)
+    staging = family is not None and resources.scratch_bytes(
+        family, resources.Scope(program=(*scratch, stage))) + reduction <= targets.shared_budget(target)
+
+    def entry(source, destination, *refs):
+        held_scratch, *exchanged = refs[:len(scratch)]
+        staged = refs[len(scratch)] if staging else None
+        index = lax.axis_index("rows")
+        transform(Row(held_scratch, interpret, *exchanged),
+                  Tiles(source.at[index], destination.at[index], staged, tile, count))
+
+    (out,) = _warpgroup(entry, (x,), declared, name=name, grid=(rows,), width=tile, vectors=held,
+                        interpret=interpret, scratch=(*scratch, *((stage,) if staging else ())))
+    return out[:, :size]
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
