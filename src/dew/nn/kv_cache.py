@@ -1088,63 +1088,87 @@ class KVStore:
         held = self._get(name)
         return (held if self.layout.page_size is None else self._gathered(held))[..., 0]
 
-    def read_slots_at(self, name: str, at: jax.Array) -> jax.Array:
-        """The one-head leaf `name`'s entries at each row's slots `at` `[rows, K]` alone (`read_slots`'s),
-        read through its pages where it is paged."""
+    def read_slots_at(self, name: str, at: jax.Array, rows: jax.Array | None = None) -> jax.Array:
+        """The one-head leaf `name`'s entries at each row's slots `at` `[rows, K]` alone (`read_slots`'s), of
+        `rows` `[rows]` where given (a mixed call's, `write_tokens`), else of every row in order, read
+        through its pages where it is paged."""
         held = self._get(name)
         if self.layout.page_size is None:
-            return jnp.take_along_axis(held[..., 0], at, axis=1)
+            return jnp.take_along_axis((held if rows is None else held[rows])[..., 0], at, axis=1)
         size = self.layout.page_size
-        return held[0, jnp.take_along_axis(self._absolute(self._get(TABLE)), at // size, axis=1), at % size]
+        return held[0, jnp.take_along_axis(self._tables(rows), at // size, axis=1), at % size]
 
-    def put_entries(self, name: str, values: jax.Array, entries: jax.Array) -> None:
+    def put_entries(self, name: str, values: jax.Array, entries: jax.Array, rows: jax.Array | None = None
+                    ) -> None:
         """Keep `values` `[rows, tokens, *shape]` of the slot leaf `name` (`SlotLeaf`) at each row's
-        `entries` `[rows, tokens]` (a slot's, or its run's: `slot // per`); -1 drops. A dense leaf's by the
-        rows' own scatter (`write_cache`), a paged one's in its row's pages."""
+        `entries` `[rows, tokens]` (a slot's, or its run's: `slot // per`), of `rows` `[rows]` where given (a
+        mixed call's, one group of pages), else of every row in order; -1 drops. A dense leaf's by the rows'
+        own scatter (`write_cache`), a paged one's in its row's pages."""
         if self.layout.page_size is None:
-            self._write(name, lambda buffer, layer: write_cache(buffer, values, entries, layer))
-            return
-        rows = jnp.broadcast_to(jnp.arange(entries.shape[0])[:, None], entries.shape)
-        per = dict(self.slot_leaves)[name].per
-        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], rows, entries,
-                                                         self.layout.page_size // per, self.layout.groups,
-                                                         layer))
+            if rows is None:
+                self._write(name, lambda buffer, layer: write_cache(buffer, values, entries, layer))
+                return
+            index = (rows[:, None], jnp.where(entries >= 0, entries, DROPPED))
 
-    def entries(self, name: str, at: jax.Array | None = None) -> jax.Array:
-        """The slot leaf `name`'s entries (`SlotLeaf`): every row's `[rows, capacity // per, *shape]`, or
-        each row's at `at` `[rows, K]` alone, `[rows, K, *shape]`, read through its pages where it is
-        paged (no read of its other entries)."""
+            def put(buffer, layer):
+                at = index if layer is None else (layer, *index)
+                return buffer.at[at].set(values.astype(buffer.dtype), mode="drop")
+
+            self._write(name, put)
+            return
+        ids = jnp.arange(entries.shape[0]) if rows is None else rows
+        ids = jnp.broadcast_to(ids[:, None], entries.shape)
+        per = dict(self.slot_leaves)[name].per
+        groups = self.layout.groups if rows is None else 1
+        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, entries,
+                                                         self.layout.page_size // per, groups, layer))
+
+    def entries(self, name: str, at: jax.Array | None = None, rows: jax.Array | None = None
+                ) -> jax.Array:
+        """The slot leaf `name`'s entries (`SlotLeaf`), of `rows` `[rows]` where given (a mixed call's), else
+        of every row in order: each row's whole, `[rows, capacity // per, *shape]`, or its entries at `at`
+        `[rows, K]` alone, `[rows, K, *shape]`, read through its pages where it is paged (no read of its
+        other entries)."""
         held = self._get(name)
         if self.layout.page_size is None:
+            held = held if rows is None else held[rows]
             if at is None:
                 return held
             return jnp.take_along_axis(held, at.reshape(*at.shape, *(1,) * (held.ndim - 2)), axis=1)
         if at is None:
-            return self._gathered(held)[:, :, 0]
+            return _gather_pages(held, self._tables(rows), 1)[:, :, 0]
         size = held.shape[2]
-        page = jnp.take_along_axis(self._absolute(self._get(TABLE)), at // size, axis=1)
-        return held[0, page, at % size]
+        return held[0, jnp.take_along_axis(self._tables(rows), at // size, axis=1), at % size]
 
-    def gather(self, slots: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """The keys and values at each row's `slots` `[rows, K]`, `[rows, K, kv_heads, head_dim]` (and the
-        values' width), as `read` returns them (dequantized, the keys in the store's rotation), read where
-        they lie: a dense cache's at their slots, a paged pool's through its rows' tables, no other slot
-        read (a sparse decode's keys, `dew.nn.qsa.decode_slots`)."""
-        read = [self._gathered_slots(name, scale, slots) for name, scale in self.payloads]
+    def gather(self, slots: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+        """The keys and values at each row's `slots` `[rows, K]`, of `rows` `[rows]` where given, else of
+        every row in order, `[rows, K, kv_heads, head_dim]` (and the values' width), as `read` returns them
+        (dequantized, the keys in the store's rotation), read where they lie: a dense cache's at their
+        slots, a paged pool's through its rows' tables, no other slot read (a sparse decode's keys,
+        `dew.nn.qsa.decode_slots`)."""
+        read = [self._gathered_slots(name, scale, slots, rows) for name, scale in self.payloads]
         return read[0], read[-1]
 
-    def _gathered_slots(self, name: str, scale_name: str, slots: jax.Array) -> jax.Array:
+    def _tables(self, rows: jax.Array | None) -> jax.Array:
+        """The rows' tables `[rows, pages a row]` indexing the whole pool (`_absolute`), of `rows` where
+        given."""
+        table = self._absolute(self._get(TABLE))
+        return table if rows is None else table[rows]
+
+    def _gathered_slots(self, name: str, scale_name: str, slots: jax.Array, rows: jax.Array | None
+                        ) -> jax.Array:
         """Payload `name` at each row's `slots`, `[rows, K, heads, dim]` in the cache's dtype (`gather`)."""
         stored = self._get(name)
         scale = None if self.layout.quantized is None else self._get(scale_name)
         if self.layout.page_size is None:
+            stored = stored if rows is None else stored[rows]
             stored = jnp.take_along_axis(stored, slots[:, :, None, None], axis=1)
             # Head-major, `[rows, heads, capacity]` (`scale_shape`): each row's heads at the slots.
-            scale = None if scale is None else jnp.swapaxes(
-                jnp.take_along_axis(scale, slots[:, None, :], axis=2), 1, 2)
+            scale = None if scale is None else jnp.swapaxes(jnp.take_along_axis(
+                scale if rows is None else scale[rows], slots[:, None, :], axis=2), 1, 2)
         else:
             size = self.layout.page_size
-            page = jnp.take_along_axis(self._absolute(self._get(TABLE)), slots // size, axis=1)
+            page = jnp.take_along_axis(self._tables(rows), slots // size, axis=1)
             # The pool's heads lead (`[heads, pages, page_size, dim]`): each row's slots' heads.
             stored = jnp.moveaxis(stored[:, page, slots % size], 0, 2)
             scale = None if scale is None else jnp.moveaxis(scale[:, page, slots % size], 0, 2)

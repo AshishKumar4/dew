@@ -32,7 +32,7 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 on."""
 
 SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
-         "served qsa": 16, "served qsa, paged": 16}
+         "served qsa": 16, "served qsa, paged": 16, "served qsa, paged in pieces": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -145,16 +145,17 @@ def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
 
 
 @attending("reference")
-@pytest.mark.parametrize("label", ["served qsa", "served qsa, paged"])
+@pytest.mark.parametrize("label", ["served qsa", "served qsa, paged", "served qsa, paged in pieces"])
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
-    """A server of four rows over a QSA decoder, its prompts prefilled in a forward of their own narrower
-    than its rows, its rows' windows kept in its cache as their prompts and draws close them, the cache dense
-    or a pool of pages of 4 its rows share: every request draws what it draws alone, its likelihoods on par
-    with a full forward (check 1, `assert_served_as_exact`)."""
+    """A server of four rows over a QSA decoder, its prompts admitted in the step its rows decode in (a mixed
+    step: its decoding rows each reading the keys it keeps, its prompts' queries their selections as bits),
+    whole or in pieces of 3, its rows' windows kept in its cache as their prompts and draws close them, the
+    cache dense or a pool of pages of 4 its rows share: every request draws what it draws alone, its
+    likelihoods on par with a full forward (check 1, `assert_served_as_exact`)."""
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=64)
     task = TextGeneration(model, initialized(model))
     serving = {"slots": 4, "capacity": 64, **({"cache": PagedKV(page_size=4, pages=48)} if "paged" in label
-                                              else {})}
+                                              else {}), **({"chunk": 3} if "pieces" in label else {})}
     assert_served_as_exact(task, (Served(7), Served(5), Served(9)), label, serving=serving,
                            seeds=(SEEDS[label],) * 2, budget=8)
 

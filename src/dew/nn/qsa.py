@@ -366,6 +366,29 @@ def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAInd
                        place)
 
 
+def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: QSAIndexer) -> KeyBits:
+    """A prompt piece's selected keys as bits over its row's cache (`KeyBits`, `selected_bits`): its queries
+    `[P, Q, heads, width]` turned already, at slots `slots` `[P, Q]` (-1 padding), each keeping the
+    windows of its document it sees whole among its row's (`blocks` `[P, G, width]`, first slots `firsts`
+    `[P, G]`), scored and kept as `decode_slots` keeps a decoding query's, and its unfinished prefix, each
+    key's window its document's (`starts` `[P, T]`, its slots' documents' first slots) where the row holds it
+    (`held` `[P, T]`): no `[P, Q, T]` mask formed, its words `[P, T / 32, Q]` what its attention reads. The
+    windows' scores and choice sown as every indexer sows its own (`_sown`)."""
+    ratio = spec.indexer_compress_ratio
+    own = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
+    scores, agreements = _scores(spec, query, blocks, indexer)
+    opened = firsts[:, None, :] - own[..., None]
+    complete = ((slots >= 0)[..., None] & (opened >= 0) & (opened % ratio == 0)
+                & (firsts[:, None, :] + ratio <= slots[..., None] + 1))
+    _sown(indexer, scores, agreements, complete, spec.blocks)
+    chosen = top_k_keys(scores, complete, spec.blocks)
+    keys = jnp.arange(starts.shape[1], dtype=jnp.int32)[None]
+    groups = jnp.where(held, (starts + (keys - starts) // ratio * ratio) // ratio, -1)
+    prefix = own + (slots - own + 1) // ratio * ratio
+    runs = jnp.stack((prefix, jnp.maximum(slots + 1, prefix)), axis=-1)
+    return selected_bits(chosen, groups, jnp.where((slots >= 0)[..., None], runs, 0))
+
+
 def _kept_slots(chosen, firsts, start, place, *, ratio: int, kept: int):
     """`decode_slots`' slots and count of a row's kept windows `chosen` `[B, G]` from slots `firsts`, then
     its unfinished prefix, the keys after its document's last window it sees whole."""
