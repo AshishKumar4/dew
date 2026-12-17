@@ -326,12 +326,15 @@ def _divisors(rule: dict) -> dict[str, bool]:
                 if (floor["kind"] == "var" and call["kind"] == "call" and call["op"] == "log2_floor"
                         and call["args"][0]["kind"] == "var"):
                     floors[floor["name"]] = call["args"][0]["name"]
-    bounds = [fact["expr"]["args"] for fact in facts
-              if fact["kind"] == "expr" and fact["expr"]["kind"] == "call" and fact["expr"]["op"] == "<="]
-    return {
-        divisor: [{"kind": "int", "value": 0}, {"kind": "var", "name": floor}] in bounds
-        for floor, divisor in floors.items()
+    zero_le = {
+        args[1]["name"]
+        for fact in facts
+        if fact["kind"] == "expr" and fact["expr"]["kind"] == "call" and fact["expr"]["op"] == "<="
+        and len(args := fact["expr"]["args"]) == 2
+        and args[0] == {"kind": "int", "value": 0}
+        and args[1]["kind"] == "var"
     }
+    return {divisor: floor in zero_le for floor, divisor in floors.items()}
 
 
 def _consts(expr: z3.ExprRef, out: dict[str, z3.ExprRef]) -> dict[str, z3.ExprRef]:
