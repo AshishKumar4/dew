@@ -922,7 +922,8 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
     assert plan_tn.input_output_aliases == {2: 0}
     assert plan_tn.operand_views[0].leading_dim() == _M
 
-    # 64-bit K >= 2^32 fits in a single-block grid without truncation; grid > u32::MAX fails loudly.
+    # 64-bit K >= 2^32 fits in a single-block grid, and large M/N map onto legal CUDA grid-stride
+    # bounds (grid.x <= 2^31 - 1, grid.y <= 65_535) rather than exceeding device grid limits.
     plan_large_k = _rime.GemmLaunchPlan.derive(
         (1, 1 << 32),
         (1 << 32, 1),
@@ -933,16 +934,26 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
         target_sm="sm_90a",
     )
     assert plan_large_k.grid == (1, 1, 1)
-    with pytest.raises(ValueError):
-        _rime.GemmLaunchPlan.derive(
-            (1, 16),
-            (16, (1 << 32) * _rime.GEMM_LEAF_TILE),
-            dtype="bfloat16",
-            transpose_a=False,
-            transpose_b=False,
-            accumulate_inplace=False,
-            target_sm="sm_90a",
-        )
+    plan_large_n = _rime.GemmLaunchPlan.derive(
+        (1, 16),
+        (16, (1 << 32) * _rime.GEMM_LEAF_TILE),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_large_n.grid == (_rime.CUDA_MAX_GRID_X, 1, 1)
+    plan_skinny_m = _rime.GemmLaunchPlan.derive(
+        (1_048_561, 1),
+        (1, 1),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_skinny_m.grid == (1, _rime.CUDA_MAX_GRID_Y, 1)
 
     ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools(include_nvdisasm=True)
     assert nvdisasm_path is not None and nvdisasm_path.is_file()
@@ -1126,18 +1137,14 @@ def test_preassembly_schedule_keys_and_unified_cuda_toolchain(tmp_path, monkeypa
     ) != _rime.gemm_bf16_leaf_schedule_key("sm_90a", toolchain_identity=tc_rt13.identity)
 
 
-def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
-    ptxas_path, _ = _rime.resolve_cuda_tools()
-    img_a = _rime.compile_gemm_bf16_leaf(
-        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    img_b = _rime.compile_gemm_bf16_leaf(
-        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    assert img_a.image_digest != img_b.image_digest
+def _restore_persistent_cache(prev_loc: tuple[str, str | None] | None) -> None:
+    if prev_loc is None:
+        _rime.set_persistent_cache_dir(None)
+    else:
+        _rime.set_persistent_cache_dir(prev_loc[0], prev_loc[1])
 
-    # Persistent-cache write failure must propagate loudly, and sync_persistent_cache_dir() must
-    # switch from a direct root (`subdir=None`) to the root-anchored `(base, "rime_images")` pair.
+
+def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.CompiledKernelImage) -> None:
     not_a_dir = tmp_path / "occupied_file_not_dir"
     not_a_dir.write_bytes(b"occupied")
     prev_loc = _rime.persistent_cache_location()
@@ -1180,10 +1187,7 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
         finally:
             jax.config.update("jax_compilation_cache_dir", prev_jax_cache)
     finally:
-        if prev_loc is None:
-            _rime.set_persistent_cache_dir(None)
-        else:
-            _rime.set_persistent_cache_dir(prev_loc[0], prev_loc[1])
+        _restore_persistent_cache(prev_loc)
 
     # Real CUBIN claiming a wrong/legacy entry symbol is rejected at install time.
     with pytest.raises(ValueError):
@@ -1197,17 +1201,62 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
             img_a.kernels[0].frame_bytes,
         )
 
-    # Skinny matrix M = 1_048_561, N = K = 1 maps onto legal CUDA grid (1, 65_535, 1).
-    skinny_plan = _rime.GemmLaunchPlan.derive(
-        (1_048_561, 1),
-        (1, 1),
-        dtype="bfloat16",
-        transpose_a=False,
-        transpose_b=False,
-        accumulate_inplace=False,
-        target_sm="sm_90a",
+
+def _assert_bundle_and_legacy_abi_refusal(
+    exec_pkg: ahead.Executable, img_a: _rime.CompiledKernelImage
+) -> None:
+    assert exec_pkg.kernel_bundle is not None
+    tampered = bytearray(exec_pkg.kernel_bundle)
+    tampered[-1] ^= 0x01
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(bytes(tampered))
+
+    # Legacy v1 bundle (schema_version == 1) must be rejected on both install_bundle_refs and restore,
+    # and a legacy-symbol KernelImageRef must be rejected on explicit gemm_bf16_leaf(compiled_image=...).
+    v1_bundle = bytearray(exec_pkg.kernel_bundle)
+    v1_bundle[8:12] = (1).to_bytes(4, "little")
+    with pytest.raises(ValueError):
+        _rime.install_bundle_refs(bytes(v1_bundle))
+    v1_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(v1_bundle))
+    legacy_ref = dataclasses.replace(img_a.ref, entry_symbol="rime_gemm_bf16_leaf")
+    with pytest.raises(ValueError):
+        _rime.gemm_bf16_leaf(
+            jnp.zeros((_M, _K), dtype=jnp.bfloat16),
+            jnp.zeros((_K, _N), dtype=jnp.bfloat16),
+            target_sm="sm_90a",
+            platform="cpu",
+            compiled_image=legacy_ref,
+        )
+
+    tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
+    missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
+    prev_cache_loc = _rime.persistent_cache_location()
+    try:
+        _rime.set_persistent_cache_dir(None)
+        for bad_pkg, err_types in (
+            (v1_pkg, ValueError),
+            (tampered_pkg, ValueError),
+            (missing_pkg, (ValueError, RuntimeError)),
+        ):
+            _rime.clear_image_registry()
+            _rime.reset_ffi_probe()
+            with pytest.raises(err_types):
+                bad_pkg.loaded(jax.devices("cpu")[:1])
+            assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+    finally:
+        _restore_persistent_cache(prev_cache_loc)
+
+
+def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    img_a = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
-    assert skinny_plan.grid == (1, _rime.CUDA_MAX_GRID_Y, 1)
+    img_b = _rime.compile_gemm_bf16_leaf(
+        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    assert img_a.image_digest != img_b.image_digest
+    _assert_cache_boundary_and_symbol_refusal(tmp_path, img_a)
 
     valid_desc_hex = _rime.encode_launch_descriptor(
         img_a.image_digest,
@@ -1255,57 +1304,7 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
             jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
         ).compile()
     exec_pkg = ahead.Executable.of(compiled)
-    assert exec_pkg.kernel_bundle is not None
-
-    tampered = bytearray(exec_pkg.kernel_bundle)
-    tampered[-1] ^= 0x01
-    with pytest.raises(ValueError):
-        _rime.install_kernel_bundle(bytes(tampered))
-
-    # Legacy v1 bundle (schema_version == 1) must be rejected on both install_bundle_refs and restore,
-    # and a legacy-symbol KernelImageRef must be rejected on explicit gemm_bf16_leaf(compiled_image=...).
-    v1_bundle = bytearray(exec_pkg.kernel_bundle)
-    v1_bundle[8:12] = (1).to_bytes(4, "little")
-    with pytest.raises(ValueError):
-        _rime.install_bundle_refs(bytes(v1_bundle))
-    v1_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(v1_bundle))
-    legacy_ref = dataclasses.replace(img_a.ref, entry_symbol="rime_gemm_bf16_leaf")
-    with pytest.raises(ValueError):
-        _rime.gemm_bf16_leaf(
-            jnp.zeros((_M, _K), dtype=jnp.bfloat16),
-            jnp.zeros((_K, _N), dtype=jnp.bfloat16),
-            target_sm="sm_90a",
-            platform="cpu",
-            compiled_image=legacy_ref,
-        )
-
-    tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
-    missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
-    prev_cache_loc = _rime.persistent_cache_location()
-    try:
-        _rime.set_persistent_cache_dir(None)
-        _rime.clear_image_registry()
-        _rime.reset_ffi_probe()
-        with pytest.raises(ValueError):
-            v1_pkg.loaded(jax.devices("cpu")[:1])
-        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-
-        _rime.clear_image_registry()
-        _rime.reset_ffi_probe()
-        with pytest.raises(ValueError):
-            tampered_pkg.loaded(jax.devices("cpu")[:1])
-        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-
-        _rime.clear_image_registry()
-        _rime.reset_ffi_probe()
-        with pytest.raises((ValueError, RuntimeError)):
-            missing_pkg.loaded(jax.devices("cpu")[:1])
-        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-    finally:
-        if prev_cache_loc is None:
-            _rime.set_persistent_cache_dir(None)
-        else:
-            _rime.set_persistent_cache_dir(prev_cache_loc[0], prev_cache_loc[1])
+    _assert_bundle_and_legacy_abi_refusal(exec_pkg, img_a)
 
     _rime.clear_image_registry()
     exec_pkg.loaded(jax.devices("cpu")[:1])
