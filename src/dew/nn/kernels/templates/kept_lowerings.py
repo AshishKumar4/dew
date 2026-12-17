@@ -474,6 +474,9 @@ class PallasLowerings:
         self.held: collections.OrderedDict[str, bytes] = collections.OrderedDict()
         self._bytes = 0
         self._holding = threading.Lock()
+        # The request this thread last missed and its key (`looked`), which the lowering JAX then makes on
+        # this thread hands back (`store`): its key read once.
+        self._missed = threading.local()
         options.held_until_release(self)
 
     def released(self) -> None:
@@ -518,7 +521,12 @@ class PallasLowerings:
 
     def keyed(self, request) -> "Keyed | None":
         """`request`'s full key read once (`Keyed`): its kernel's identity (`identity_of`) and what the
-        lowering is given and reads (`_keyed`); None where it keys none."""
+        lowering is given and reads (`_keyed`); None where it keys none. A request this thread missed last
+        (`looked`), handed back with its lowering (`store`), keeps the key its miss read."""
+        missed, keyed = getattr(self._missed, "held", (None, None))
+        if missed is request:
+            self._missed.held = None, None
+            return keyed
         keyed = _keyed(request, self.identity_of(request))
         return None if keyed is None else Keyed(_key(keyed), keyed)
 
@@ -540,6 +548,7 @@ class PallasLowerings:
                 _noted("read", key)
             return artifact
         jax.monitoring.record_event(events + "miss")
+        self._missed.held = request, keyed
         self._said("missed", request, keyed)
         if (shipped := SHIPPED.get()) is not None:
             self._unshared(request, shipped, keyed)
