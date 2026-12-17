@@ -120,7 +120,7 @@ pub fn exists_regular_nofollow(path: &Path) -> Result<bool, FsError> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 mod unix_fs_io {
     use std::ffi::CString;
     use std::io::Write;
@@ -334,10 +334,10 @@ mod unix_fs_io {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 pub use unix_fs_io::{open_regular_nofollow, write_atomic_nofollow};
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 mod win_fs_io {
     use std::ffi::{OsStr, c_void};
     use std::io::Write;
@@ -772,62 +772,151 @@ mod win_fs_io {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 pub use win_fs_io::{open_regular_nofollow, write_atomic_nofollow};
 
-#[cfg(not(any(unix, windows)))]
-pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FsError::NotFound(path.display().to_string()));
-        }
-        Err(err) => return Err(FsError::Io(err.to_string())),
-    };
-    let meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
-    if !meta.is_file() {
-        return Err(FsError::Refused("entry path is not a regular file".into()));
-    }
-    Ok(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+// Miri does not implement Linux `O_DIRECTORY`/`O_NOFOLLOW` flags on `open64` or handle-relative
+// `openat`/`renameat` syscalls, so under Miri (and non-Unix/Windows targets) enforce the same
+// symlink/parent refusal and exclusive atomic-rename contract via portable `std::fs` calls.
+#[cfg(any(miri, not(any(unix, windows))))]
+mod fallback_fs_io {
     use std::io::Write;
-    let (parent, _) = split_checked_entry_path(path)?;
-    std::fs::create_dir_all(parent).map_err(|err| FsError::Io(err.to_string()))?;
-    let pid = std::process::id();
-    let mut created = None;
-    for attempt in 0..64u64 {
-        let tmp_path = parent.join(unique_tmp_name(pid, attempt));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => {
-                created = Some((tmp_path, file));
-                break;
+    use std::path::Path;
+
+    use super::{FsError, split_checked_entry_path, unique_tmp_name};
+
+    fn check_parent_dir(parent: &Path, missing_display: &Path) -> Result<(), FsError> {
+        let meta = match std::fs::symlink_metadata(parent) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::NotFound(missing_display.display().to_string()));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(FsError::Io(err.to_string())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(FsError::Refused(
+                "entry parent directory is a symlink or non-directory".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_parent_dir(parent: &Path, missing_display: &Path) -> Result<(), FsError> {
+        match check_parent_dir(parent, missing_display) {
+            Ok(()) => return Ok(()),
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        if let Some(grandparent) = parent.parent()
+            && !grandparent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(grandparent).map_err(|err| FsError::Io(err.to_string()))?;
+        }
+        match std::fs::create_dir(parent) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(FsError::Io(err.to_string())),
         }
+        check_parent_dir(parent, missing_display)
     }
-    let (tmp_path, mut file) = created.ok_or_else(|| {
-        FsError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
-    })?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+
+    pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FsError> {
+        let (parent, _) = split_checked_entry_path(path)?;
+        check_parent_dir(parent, path)?;
+        let link_meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::NotFound(path.display().to_string()));
+            }
+            Err(err) => return Err(FsError::Io(err.to_string())),
+        };
+        if link_meta.file_type().is_symlink() {
+            return Err(FsError::Refused("entry path is a symbolic link".into()));
+        }
+        if !link_meta.is_file() {
+            return Err(FsError::Refused("entry path is not a regular file".into()));
+        }
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FsError::NotFound(path.display().to_string()));
+            }
+            Err(err) => return Err(FsError::Io(err.to_string())),
+        };
+        let meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
+        if !meta.is_file() {
+            return Err(FsError::Refused("entry path is not a regular file".into()));
+        }
+        Ok(file)
+    }
+
+    pub fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        let (parent, _) = split_checked_entry_path(path)?;
+        ensure_parent_dir(parent, path)?;
+        let existing_perms = match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(FsError::Refused(
+                        "entry destination is a symbolic link".into(),
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(FsError::Refused(
+                        "entry destination is not a regular file".into(),
+                    ));
+                }
+                Some(meta.permissions())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(FsError::Io(err.to_string())),
+        };
+
+        let pid = std::process::id();
+        let mut created = None;
+        for attempt in 0..64u64 {
+            let tmp_path = parent.join(unique_tmp_name(pid, attempt));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if let Some(ref perms) = existing_perms {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                opts.mode((perms.mode() & 0o777) | 0o200);
+            }
+            match opts.open(&tmp_path) {
+                Ok(file) => {
+                    created = Some((tmp_path, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(FsError::Io(err.to_string())),
+            }
+        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            FsError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
+        })?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(FsError::Io(err.to_string()));
+        }
+        if let Some(perms) = existing_perms
+            && let Err(err) = file.set_permissions(perms)
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(FsError::Io(err.to_string()));
+        }
         drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(FsError::Io(err.to_string()));
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(FsError::Io(err.to_string()));
+        }
+        Ok(())
     }
-    drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(FsError::Io(err.to_string()));
-    }
-    Ok(())
 }
+
+#[cfg(any(miri, not(any(unix, windows))))]
+pub use fallback_fs_io::{open_regular_nofollow, write_atomic_nofollow};
 
 #[cfg(test)]
 mod tests {
