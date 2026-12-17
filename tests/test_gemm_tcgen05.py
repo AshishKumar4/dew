@@ -228,6 +228,26 @@ def test_a_64_row_tcgen05_tile_is_at_most_one_product_wide_however_it_is_stated(
         assert launch.op.pinnable(launch.arguments, pinned), pinned
 
 
+@COMPILES_ON_CPU
+def test_a_64_row_tcgen05_tile_a_depth_no_step_divides_compiles_padded_where_its_rows_stage_narrower():
+    """Row 17329 review: a B200 decode step's grouped product 144 deep (a frontier step's), on one CTA's
+    64-row tcgen05 tile 96 columns wide: its matrix's 96-column block stages at 64 bytes, no whole widest
+    swizzle (`ring_family.staged_swizzle`), and its rows' block with it, a step two of its tiles deep, whose
+    partial last step no copy's untiled view takes, so the launch pads the depth (`partial_runs`): its
+    kernel compiles within the B200's resources, where it ran the last step partial and did not lower ("a
+    multiple of its tiling 32, but got 144")."""
+    from test_kernel_configs import _compile_tiles
+
+    sizes = np.full((2,), 8, np.int32)
+    shapes = (jax.ShapeDtypeStruct((16, 144), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2, 144, 192), jnp.bfloat16))
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16), *shapes)
+    [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    _compile_tiles("sm100", launch.op, launch.arguments,
+                   [("a 144-deep product at 64 x 96", tiling.Tiles(64, 96, 64, 2, 1, family="tcgen05.64"))])
+
+
 def _nvfp4_chain_up():
     from test_gemm_nvfp4_chain import _finished_up_projection
 
