@@ -118,6 +118,114 @@ theorem ucode_inj {p q : UnaryPrim} (h : ucode p = ucode q) : p = q := by
 
 instance : Inhabited UnaryPrim := ⟨.Sign⟩
 
+/-- `binary_code`'s value. -/
+def bcode : BinaryPrim → Std.U8
+  | .Add => 0#u8
+  | .Sub => 1#u8
+  | .Mul => 2#u8
+  | .Div => 3#u8
+  | .Max => 4#u8
+  | .Min => 5#u8
+  | .Atan2 => 6#u8
+  | .Rem => 7#u8
+  | .Nextafter => 8#u8
+  | .Pow => 9#u8
+  | .And => 10#u8
+  | .Or => 11#u8
+  | .Xor => 12#u8
+  | .Fadd => 13#u8
+  | .Fsub => 14#u8
+  | .Fmul => 15#u8
+  | .Rescale => 16#u8
+
+theorem binary_code_eq (p : BinaryPrim) : binary_code p = ok (bcode p) := by
+  cases p <;> rfl
+
+/-- `bcode`'s left inverse. -/
+def binaryOfCode : ℕ → BinaryPrim
+  | 0 => .Add
+  | 1 => .Sub
+  | 2 => .Mul
+  | 3 => .Div
+  | 4 => .Max
+  | 5 => .Min
+  | 6 => .Atan2
+  | 7 => .Rem
+  | 8 => .Nextafter
+  | 9 => .Pow
+  | 10 => .And
+  | 11 => .Or
+  | 12 => .Xor
+  | 13 => .Fadd
+  | 14 => .Fsub
+  | 15 => .Fmul
+  | _ => .Rescale
+
+theorem binaryOfCode_bcode (p : BinaryPrim) : binaryOfCode (bcode p).val = p := by
+  cases p <;> rfl
+
+/-- `compare_code`'s value. -/
+def ccode : ComparePrim → Std.U8
+  | .Lt => 0#u8
+  | .Le => 1#u8
+  | .Eq => 2#u8
+  | .Ne => 3#u8
+  | .Ge => 4#u8
+  | .Gt => 5#u8
+
+theorem compare_code_eq (p : ComparePrim) : compare_code p = ok (ccode p) := by
+  cases p <;> rfl
+
+/-- `ccode`'s left inverse. -/
+def compareOfCode : ℕ → ComparePrim
+  | 0 => .Lt
+  | 1 => .Le
+  | 2 => .Eq
+  | 3 => .Ne
+  | 4 => .Ge
+  | _ => .Gt
+
+theorem compareOfCode_ccode (p : ComparePrim) : compareOfCode (ccode p).val = p := by
+  cases p <;> rfl
+
+/-- `shaped_code`'s value. -/
+def scode : ShapedPrim → Std.U8
+  | .BroadcastInDim => 0#u8
+  | .Reshape => 1#u8
+  | .Transpose => 2#u8
+  | .Squeeze => 3#u8
+
+theorem shaped_code_eq (p : ShapedPrim) : shaped_code p = ok (scode p) := by
+  cases p <;> rfl
+
+/-- `scode`'s left inverse. -/
+def shapedOfCode : ℕ → ShapedPrim
+  | 0 => .BroadcastInDim
+  | 1 => .Reshape
+  | 2 => .Transpose
+  | _ => .Squeeze
+
+theorem shapedOfCode_scode (p : ShapedPrim) : shapedOfCode (scode p).val = p := by
+  cases p <;> rfl
+
+/-- `reduce_code`'s value. -/
+def rcode : ReducePrim → Std.U8
+  | .Sum => 0#u8
+  | .Max => 1#u8
+  | .Min => 2#u8
+
+theorem reduce_code_eq (p : ReducePrim) : reduce_code p = ok (rcode p) := by
+  cases p <;> rfl
+
+/-- `rcode`'s left inverse. -/
+def reduceOfCode : ℕ → ReducePrim
+  | 0 => .Sum
+  | 1 => .Max
+  | _ => .Min
+
+theorem reduceOfCode_rcode (p : ReducePrim) : reduceOfCode (rcode p).val = p := by
+  cases p <;> rfl
+
 theorem vlt_len_iff {α : Type} (i : Std.Usize) (v : alloc.vec.Vec α) :
     i < alloc.vec.Vec.len v ↔ i.val < v.length := by
   constructor

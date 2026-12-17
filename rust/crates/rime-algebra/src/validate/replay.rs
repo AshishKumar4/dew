@@ -447,18 +447,25 @@ fn str_at<'a>(bytes: &'a [u8], indptr: &[usize], s: u32) -> &'a [u8] {
     &bytes[indptr[s as usize]..indptr[s as usize + 1]]
 }
 
-/// Whether a term's operator `got` is a pattern's `want`: a string atom by its bytes (each in its
-/// own table), any other by its value.
+/// Whether two byte strings are one.
+fn same_bytes(x: &[u8], y: &[u8]) -> bool {
+    let mut j = 0;
+    while j < x.len() && j < y.len() && x[j] == y[j] {
+        j += 1;
+    }
+    j == x.len() && j == y.len()
+}
+
+/// Whether a term's operator `got` is a pattern's `want`: a string atom of the certificate's table
+/// by its bytes against the rule table's, any other by its value.
 fn same_op(dag: &CheckedDag, table: &RuleTable, got: CheckedOp, want: CheckedOp) -> bool {
     match (got, want) {
         (CheckedOp::StrLit(a), CheckedOp::StrLit(b)) => {
-            let x = str_at(&dag.str_bytes, &dag.str_indptr, a);
-            let y = str_at(&table.str_bytes, &table.str_indptr, b);
-            let mut j = 0;
-            while j < x.len() && j < y.len() && x[j] == y[j] {
-                j += 1;
-            }
-            j == x.len() && j == y.len()
+            (a as usize) + 1 < dag.str_indptr.len()
+                && same_bytes(
+                    str_at(&dag.str_bytes, &dag.str_indptr, a),
+                    str_at(&table.str_bytes, &table.str_indptr, b),
+                )
         }
         _ => same_ops(got, want),
     }
@@ -1262,6 +1269,12 @@ mod tests {
             &t,
             CheckedOp::StrLit(0),
             CheckedOp::StrLit(0)
+        ));
+        assert!(!same_op(
+            &dag,
+            &t,
+            CheckedOp::StrLit(1),
+            CheckedOp::StrLit(1)
         ));
     }
 
