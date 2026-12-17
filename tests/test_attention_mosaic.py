@@ -1267,6 +1267,32 @@ def test_a_call_stating_the_accurate_form_rescues_its_16_bit_forward_under_a_fas
             assert rescued == {accurate}, (accurate, rescued)
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("dtype", "target"), [(jnp.bfloat16, "sm90"), (jnp.float32, "sm100")])
+def test_a_mosaic_forwards_rescale_is_compensated_only_where_its_call_states_the_accurate_form(
+        monkeypatch, dtype, target):
+    """A Mosaic forward's natural rescale (`attention_algebra.carried`) compensated (`natural_carried`)
+    where its call states the accurate form and plain (`natural_exp`) where it states the fast one, under
+    the run's fast forms, as its launch lowers it: a 16-bit call on an H100, and an fp32 one on a B200,
+    which rescues its walks and stages its operands as bf16 parts, where its walk took its accuracy from
+    its rescue on 16-bit staged parts and compensated a fast call's every rescale."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import attention_algebra
+
+    q = jax.ShapeDtypeStruct((1, 512, 2, 64), dtype)
+    spans = template.spans(512, 512, 1, causal=True)
+    compensated = []
+    original = attention_algebra.natural_carried
+    monkeypatch.setattr(attention_algebra, "natural_carried",
+                        lambda *args, **kwargs: compensated.append(True) or original(*args, **kwargs))
+    for accurate in (False, True):
+        compensated.clear()
+        lowered_for(jax.jit(lambda q_, form=accurate: attention_route.attend(
+            q_, q_, q_, spans, natural=True, accurate=form)), (q,), target)
+        assert bool(compensated) == accurate, (accurate, len(compensated))
+
+
 @INTERPRETS
 def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interpreted():
     """Rows 2440/2808/15740/15938: `lowered_once` drops call arrays, in-place scaled guard emits no host

@@ -414,7 +414,9 @@ class MosaicForward(_Mainloop[Tiles]):
     rescued: bool = True
     """Whether a walk whose sums or folded logits could pass fp32's range rewalks them (the scaled op over
     `algebra.may_scale`'s values, the natural rewalk past a fold's reach): the accurate forms' and fp32's
-    (`rescues`); a fast form's 16-bit call takes none, FlashAttention's way, such values ±2^100 and past."""
+    (`rescues`); a fast form's 16-bit call takes none, FlashAttention's way, such values ±2^100 and past.
+    Its rescale's accuracy the call's (`accurate`, the route's resolved flag; None the run's), no rescue's."""
+    accurate: bool | None = None
 
     def _decides_and_registers(self, ba: tokamax.BoundArguments, config: Tiles,
                                target: targets.GpuTarget | None = None, *, peaks: bool = False,
@@ -424,9 +426,8 @@ class MosaicForward(_Mainloop[Tiles]):
         """Resolve `decides`, `ForwardRegisters`, and (when `priced`) register count against `target`."""
         arguments = ba.arguments
         return self._decided_model(
-            arguments["query"], arguments["value"], arguments["score_params"],
-            arguments.get("residuals"), config, arguments.get("table"),
-            arguments.get("sources"), arguments.get("scales"),
+            arguments["query"], arguments["value"], arguments["score_params"], arguments.get("residuals"),
+            config, arguments.get("table"), arguments.get("sources"), arguments.get("scales"),
             arguments.get("initial"), arguments.get("drop"), arguments.get("start"), arguments.get("bits"),
             ids=_ids(arguments), peaks=peaks, columns=columns, decides=decides, priced=priced, masked=masked,
             target=target)
@@ -446,8 +447,7 @@ class MosaicForward(_Mainloop[Tiles]):
                        table=None, sources=None, scales=None, initial=None, drop=None, start=None,
                        bits=None, *, ids: bool = False,
                        peaks: bool = False, columns: int | None = None, decides: bool | None = None,
-                       priced: bool = True, masked: bool = False,
-                       target: targets.GpuTarget | None = None,
+                       priced: bool = True, masked: bool = False, target: targets.GpuTarget | None = None,
                        ) -> tuple[bool, ForwardRegisters, int | None]:
         """Resolve whether `config` decides its scaled walk, its `ForwardRegisters`, and (when `priced`) its
         register count in one pass: builds register facts once and reuses the scaled price so planning,
@@ -512,7 +512,7 @@ class MosaicForward(_Mainloop[Tiles]):
             products = tuple(by_width[w] for w in widths)
         form = {"scale": self.scale, "natural": self.natural, "rescued": self.rescued, "tiles": config,
                 "interpret": interpret, "counts": True if pricing else not self.scaled,
-                "registered": registered, "tmem_columns": target.tmem_columns}
+                "registered": registered, "tmem_columns": target.tmem_columns, "accurate": self.accurate}
         scaled = self._scaled_walk(table, sources, scales) and not decides
         if not pricing and (reason := refused(query.dtype, query.shape[3], value.shape[3], hooks,
                                              backward=False, family=family)):
@@ -1233,7 +1233,7 @@ class MosaicForward(_Mainloop[Tiles]):
         subtracted = self.subtracted and residuals is not Kept.SPLIT
         return folded_form(self.form, self.keys, ids=False, dtype=query.dtype, width=query.shape[-1],
                            scale=self.scale, natural=self.natural, score_mod=self.score_mod,
-                           subtracted=subtracted, rescued=self.rescued)
+                           subtracted=subtracted, rescued=self.rescued, accurate=self.accurate)
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      decides: bool | None = None) -> int:
@@ -1590,7 +1590,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                          head_width(value.shape[3])),
                        score_reduces=hook_reduces(hooks), masked=masked, splits=splits,
                        subtracted=subtracted, per_span=spans.per_span, parts=parts, rounds=hooks.rounds,
-                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued,
+                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued, accurate=accurate,
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)

@@ -558,26 +558,28 @@ def _block_of(kind: Kind, param: jax.Array, row, head, **walked) -> tuple:
 @overload
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: Literal[False] = False, natural: bool = NATURAL,
-            interpret: bool = False, out_dtype=None) -> jax.Array:
+            interpret: bool = False, out_dtype=None, accurate: bool | None = None) -> jax.Array:
     ...
 
 
 @overload
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: Literal[True] | Kept, natural: bool = NATURAL,
-            interpret: bool = False, out_dtype=None
+            interpret: bool = False, out_dtype=None, accurate: bool | None = None
             ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
     ...
 
 
 def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
             *, scale: float | None = None, residuals: bool | Kept = False, natural: bool = NATURAL,
-            interpret: bool = False, out_dtype=None):
-    """Run forward attention on the Pallas-Triton mainloop (`TritonForward`)."""
+            interpret: bool = False, out_dtype=None, accurate: bool | None = None):
+    """Run forward attention on the Pallas-Triton mainloop (`TritonForward`); `accurate`, the call's
+    resolved form where it states one, else the run's (`bind_forward`)."""
     if reason := refused(spans, hooks):
         raise NotImplementedError(reason)
     _, run = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural,
-                          out_dtype=out_dtype, residuals=_kept(residuals), interpret=interpret)
+                          out_dtype=out_dtype, residuals=_kept(residuals), interpret=interpret,
+                          accurate=accurate)
     return run()
 
 
@@ -966,7 +968,8 @@ def bind_backward(query, key, value, spans, hooks, dout, *, residuals, scale, na
                   rounded, interpret, offset, split=True):
     """Bind exactly the launch whose fit the route checks, including optional row offsets."""
     arrays, params, finish = program.bind_backward(
-        functools.partial(forward, scale=scale, residuals=Kept.SPLIT, natural=natural, interpret=interpret),
+        functools.partial(forward, scale=scale, residuals=Kept.SPLIT, natural=natural, interpret=interpret,
+                          accurate=accurate),
         query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale, rounded=rounded,
         offset=offset, accurate=accurate)
     how = program.recompute_for(params["scale"], params["score_mod"], natural=natural,

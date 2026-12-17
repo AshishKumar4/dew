@@ -436,7 +436,8 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
     launch = functools.partial(_launch, block_q=block_q, block_k=block_k, split=split, natural=natural,
                                accurate=accurate, initial=initial, drop=None if hooks is None else hooks.drop)
     arrays, params, finish = attention_program.bind_backward(
-        functools.partial(xla_mainloop, config, scale=scale, residuals=True, natural=natural),
+        functools.partial(xla_mainloop, config, scale=scale, residuals=True, natural=natural,
+                          accurate=accurate),
         query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale, rounded=rounded,
         offset=offset, accurate=accurate)
     return finish(launch(*arrays, **params))

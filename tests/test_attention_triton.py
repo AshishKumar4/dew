@@ -971,3 +971,31 @@ def test_triton_kernel_dot_keeps_ieee_fp32_range_in_native_launch():
         lambda _s: (np.full((16, 16), np.float32(3.40e38), np.float32),
                     np.eye(16, dtype=np.float32) * np.float32(0.5)),
         "triton kernel_dot keeps IEEE fp32 range above bfloat16.max", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+def test_a_portable_backward_replaying_its_forward_takes_its_calls_accuracy(forms):
+    """The plain-JAX mainloop's backward handed no residuals (`attention_portable.backward`) replays its
+    forward at the call's own accuracy, the other of the run's (accurate under its fast forms, fast under
+    its accurate ones): its gradients bit for bit those it takes handed the residuals of the forward the
+    call states (`xla_mainloop(..., residuals=True, accurate=...)`), where its replay took the run's forms
+    and paired their rescales with the other form's pullback. Logits of a wide range, whose natural
+    rescales the compensation changes."""
+    from dew.nn.numerics import Numerics
+
+    rng = np.random.default_rng(17518)
+    q, k, v, dout = (jnp.asarray(rng.standard_normal((1, 64, 2, 32)) * scale, jnp.float32)
+                     for scale in (6.0, 6.0, 1.0, 1.0))
+    spans = template.spans(64, 64, 1, causal=True)
+    tiles = attention_portable.Tiles(block_q=8, block_k=8, pad=8)
+    accurate = forms == "fast"
+    with generation.run_precision(Numerics(forms=forms)):
+        residuals = attention_portable.xla_mainloop(tiles, q, k, v, spans, None, residuals=True, natural=True,
+                                                    accurate=accurate)[1:]
+        supplied = attention_portable.backward(tiles, q, k, v, spans, None, dout, residuals=residuals,
+                                               natural=True, accurate=accurate)
+        replayed = attention_portable.backward(tiles, q, k, v, spans, None, dout, natural=True,
+                                               accurate=accurate)
+    for each, other in zip((supplied.query, supplied.key, supplied.value),
+                           (replayed.query, replayed.key, replayed.value), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(other))
