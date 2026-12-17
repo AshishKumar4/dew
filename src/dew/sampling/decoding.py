@@ -1266,6 +1266,10 @@ class LogitsChain:
     """
 
     transforms: tuple[LogitsTransform, ...]
+    head: int = 0
+    """How many of the drawing distribution's likeliest tokens a draw records at each slot beside the one it
+    draws, with their log-probabilities (`strategies.Draws.head_ids`, `head_log_probs`), which score
+    centering reads of a sampler (`dew.rl.surrogate.score_centering_terms`); 0 records none."""
 
     @property
     def greedy(self) -> bool:
@@ -1285,9 +1289,10 @@ class LogitsChain:
         return logits
 
 
-def chain(transforms: Sequence[LogitsTransform]) -> LogitsChain:
-    """The transforms as one callable, applied in order."""
-    return LogitsChain(tuple(transforms))
+def chain(transforms: Sequence[LogitsTransform], head: int = 0) -> LogitsChain:
+    """The transforms as one callable, applied in order, its draws recording `head` of its likeliest tokens
+    (`LogitsChain.head`)."""
+    return LogitsChain(tuple(transforms), head)
 
 
 class Finish(NamedTuple):

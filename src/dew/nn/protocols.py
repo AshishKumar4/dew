@@ -812,7 +812,10 @@ class CacheCapacity(Protocol):
     """A decoder at another decode-cache capacity: the same variables, and
     the same draws for a request that fits."""
 
-    def with_cache_capacity(self, capacity: int) -> Self: ...
+    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
+        """This model with a decode cache of `capacity` slots a row; `merging`, a cache whose rows merge into
+        this model's own (a server's prompt prefilled at its width), its leaves as that cache holds them."""
+        ...
 
 
 @runtime_checkable
@@ -1523,6 +1526,13 @@ class BlockDrafting(Protocol):
 
     @property
     def drafts_blocks(self) -> bool: ...
+
+    @property
+    def drafts_by_visits(self) -> bool:
+        """Whether its drafter's taps are the target's visits in a forward's order (a Markov block drafter's,
+        `CausalTransformer.visits`), which a count of its loop's passes skips; a DSpark drafter's are its
+        layers."""
+        ...
 
 
 @runtime_checkable

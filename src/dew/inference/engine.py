@@ -13,10 +13,11 @@ starves another.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from typing import Protocol
 
@@ -142,6 +143,10 @@ class Kind(Protocol):
     arrived: Callable[[], None]
     """Called after each submission, so an engine waiting for work wakes to it."""
 
+    admitting: Callable[[], contextlib.AbstractContextManager[None]]
+    """What a submission queues its request's every row under, whole: an engine's fence, which refuses one
+    once the engine closes, so none queues past the turn that saw nothing waiting (`Engine.close`)."""
+
     pooled: bool
     """Whether its steps span several processes, which step it together (`dew.inference.Server.run`); an
     engine steps a kind of one process, as only that process's submissions wake it."""
@@ -163,12 +168,15 @@ class Kind(Protocol):
 class Engine:
     """Serves `kinds` from one thread of its own between `start` and `close`: each turn, every busy
     kind takes one step, so a kind's long queue never starves another's; with none busy the thread
-    waits for a submission. A step that fails stops every kind, each request settled with the
-    failure, as one device's failure is every kind's.
+    waits for a submission; a close with none serving starts one to answer what was queued before it. A
+    step that fails stops every kind, each request settled with the failure, as one device's failure is
+    every kind's.
 
     A request's callback runs on the serving thread, inside its kind's step, and may `reload` or
     `close` from there. A program that ends without `close` stops the thread after the step in
-    progress (`dew._coordination.stop_at_exit`)."""
+    progress (`dew._coordination.stop_at_exit`). A submission queues its request whole under the engine's
+    fence (`Kind.admitting`), which `close` shuts and a turn reads what waits under: a request queued
+    before the close is answered, and one after it refused, none left between them unsettled."""
 
     def __init__(self, *kinds: Kind, name: str = "serving-engine") -> None:
         if not kinds:
@@ -184,36 +192,70 @@ class Engine:
         """Held for each step and each `reload`, which a kind serializes with its steps."""
         self._closed = False
         self._stopped = False
+        # Reentrant, so a request settled as it queues (no rows) may submit again from its callback.
+        self._admission = threading.RLock()
+        """Held for each submission's queuing, for `close`, and for a turn's look at what waits."""
         self._lifecycle = threading.Lock()
-        """Orders a start with the thread's own end, which clears what the start set."""
+        """Orders a start with a close or a stop, each its state set and the one thread it ends read together,
+        and with the thread's own end, which clears what the start set."""
         self._thread: threading.Thread | None = None
         self._withdraw: Callable[[], None] | None = None
         self.failure: BaseException | None = None
         for kind in kinds:
             kind.arrived = self._arrived.set
+            kind.admitting = self._admitting
 
     def start(self) -> None:
         with self._lifecycle:
             if self._thread is not None:
                 raise RuntimeError("the engine is serving already")
-            self._closed = self._stopped = False
-            thread = threading.Thread(target=self._serve, name=self.name, daemon=True)
-            # A step under way at exit runs to its end inside jaxlib, so exit waits for the thread rather
-            # than finalizing under it; the hook is in place before the thread runs a callback that
-            # could end it.
-            self._withdraw = stop_at_exit(thread, self._halt, timeout=None)
-            self._thread = thread
-            thread.start()
+            with self._admission:
+                self._closed = False
+            self._serving()
 
     def close(self) -> None:
-        """Stop serving once what waits is answered."""
-        self._closed = True
-        self._ended()
+        """Stop serving once what waits is answered, admitting no request after (`_admitting`): the thread
+        serving as it closes, which a start after it leaves serving on its own (row 17494: a start between
+        the close's mark and its read of the thread had it wait for the new one, which served on). With none
+        serving, one is started, closed from its first turn, to answer what was queued before the close
+        (row 17508: a request submitted before the engine's first start, which a close won, was left
+        unanswered as the close ended no thread)."""
+        with self._lifecycle:
+            with self._admission:
+                self._closed = True
+                waiting = any(kind.busy for kind in self.kinds)
+            if self._thread is None and waiting:
+                self._serving()
+            thread = self._thread
+        self._ended(thread)
+
+    def _serving(self) -> None:
+        """Start the serving thread, under `_lifecycle` with none serving: a stop before it halts none of
+        its turns."""
+        self._stopped = False
+        thread = threading.Thread(target=self._serve, name=self.name, daemon=True)
+        # A step under way at exit runs to its end inside jaxlib, so exit waits for the thread rather
+        # than finalizing under it; the hook is in place before the thread runs a callback that
+        # could end it.
+        self._withdraw = stop_at_exit(thread, self._halt, timeout=None)
+        self._thread = thread
+        thread.start()
+
+    @contextlib.contextmanager
+    def _admitting(self) -> Iterator[None]:
+        """A submission's queuing (`Kind.admitting`), refused once the engine closes."""
+        with self._admission:
+            if self._closed:
+                raise RuntimeError(f"{self.name} is closing and admits no request")
+            yield
 
     def stop(self) -> None:
-        """Stop serving after the step in progress; what waits is left to its kind's owner."""
-        self._halt()
-        self._ended()
+        """Stop serving after the step in progress; what waits is left to its kind's owner: the thread serving
+        as it stops, as `close` reads it."""
+        with self._lifecycle:
+            self._halt()
+            thread = self._thread
+        self._ended(thread)
 
     def reload(self, reloading: Callable[[], None]) -> None:
         """Run `reloading`, a kind's reload, between two steps."""
@@ -224,12 +266,11 @@ class Engine:
         self._stopped = True
         self._arrived.set()
 
-    def _ended(self) -> None:
-        """Wake the thread and wait for it to end, unless this is the thread, whose own callback
-        closed it: it ends once its turn returns, and its end clears what its start set (`_left`)."""
+    def _ended(self, thread: threading.Thread | None) -> None:
+        """Wake `thread`, the one a close or a stop ended, and wait for it to end, unless this is the thread,
+        whose own callback closed it: it ends once its turn returns, and its end clears what its start set
+        (`_left`)."""
         self._arrived.set()
-        with self._lifecycle:
-            thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join()
 
@@ -247,8 +288,11 @@ class Engine:
                 # Cleared before the look, so a submission after it wakes the wait; and closing is
                 # read before it, so a request that waits once closing is seen is seen too.
                 self._arrived.clear()
-                closed = self._closed
-                busy = [kind for kind in self.kinds if kind.busy]
+                # Under the fence: a request queued after this look is refused, so closing with none
+                # waiting leaves none unanswered.
+                with self._admission:
+                    closed = self._closed
+                    busy = [kind for kind in self.kinds if kind.busy]
                 for kind in busy:
                     with self._stepping:
                         # Read under the lock: a stop while a reload held it ends the turn here.

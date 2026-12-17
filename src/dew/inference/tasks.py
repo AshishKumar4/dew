@@ -324,8 +324,9 @@ def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
 
 
 @functools.cache
-def cache_sized(model: nn.Module, capacity: int | None) -> nn.Module:
-    """Return `model` with a decode cache of `capacity` slots, one model per capacity.
+def cache_sized(model: nn.Module, capacity: int | None, *, merging: bool = False) -> nn.Module:
+    """Return `model` with a decode cache of `capacity` slots, one model per capacity; `merging`, a cache
+    whose rows merge into `model`'s own (`CacheCapacity.with_cache_capacity`).
 
     A `CacheCapacity` model gives the same model at another cache size, a
     wrapper sizing the decoder it holds; any other model keeps its own cache.
@@ -335,7 +336,7 @@ def cache_sized(model: nn.Module, capacity: int | None) -> nn.Module:
     """
     if capacity is None or not isinstance(model, CacheCapacity):
         return model
-    return model.with_cache_capacity(capacity)
+    return model.with_cache_capacity(capacity, merging=merging)
 
 
 def _requested(generated: Generation, budget: int, padding: int) -> Generation:
@@ -357,7 +358,10 @@ def _requested(generated: Generation, budget: int, padding: int) -> Generation:
                    terminated=generated.terminated & (lengths <= budget),
                    behavior_log_probs=generated.behavior_log_probs[:, :budget],
                    raw_log_probs=generated.raw_log_probs[:, :budget],
-                   boundaries=None if generated.boundaries is None else generated.boundaries[:, :budget])
+                   boundaries=None if generated.boundaries is None else generated.boundaries[:, :budget],
+                   head_ids=None if generated.head_ids is None else generated.head_ids[:, :budget],
+                   head_log_probs=(None if generated.head_log_probs is None
+                                   else generated.head_log_probs[:, :budget]))
 
 
 def declared_objective(record: Mapping[str, object]) -> type[Objective]:
@@ -2033,7 +2037,9 @@ class TextGeneration(_NativeTextTask):
     @traced_in_its_form
     def __call__(self, request: Request, max_new_tokens: int | None = None, *,
                  key: int | jax.Array, n: int | None = None,
-                 sampling: Sampling | None = None, images: Media | None = None) -> Generation:
+                 sampling: Sampling | None = None, images: Media | None = None,
+                 loop_passes: int | None = None) -> Generation:
+        """`request`'s generation, at a looped model's `loop_passes` where given (`generate`'s)."""
         with region("inference.text"):
             inputs, budget, random_key = _task_inputs(self.processor, request, images=images,
                                           collective=self.mesh is not None,
@@ -2044,7 +2050,7 @@ class TextGeneration(_NativeTextTask):
             generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
                                  key=random_key, sampling=self.controls(sampling),
                                  n=self.n if n is None else n, trips=trips, prefix=self.prefix,
-                                 progress=self.progress)
+                                 progress=self.progress, loop_passes=loop_passes)
             padding = shaped.tokens.shape[1] - inputs.tokens.shape[1]
             return self._decoded(_requested(generated, budget, padding))
 
