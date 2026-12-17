@@ -885,7 +885,8 @@ def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_
                 jax.ShapeDtypeStruct((4, 8, 4), jnp.float32, sharding=batch),
                 jax.ShapeDtypeStruct((256,), jnp.float32, sharding=whole),
                 (jax.ShapeDtypeStruct((4, 8, 256), jnp.bfloat16, sharding=batch),) * 2)
-    with compiling_for("sm90", mesh), layer_scope(), generation.routes() as routes:
+    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`).
+    with compiling_for("sm90", mesh), jax.set_mesh(mesh), layer_scope(), generation.routes() as routes:
         compiled = jax.jit(with_gradients(read)).trace(*operands).lower().compile()
     routed = [each for each in routes if each.choice is generation.Choice.RMS_NORM]
     assert routed and {each.kernel for each in routed} == {"pallas"}, routed
