@@ -469,38 +469,25 @@ def _three_heads_agreements(acc):
     return (jnp.maximum(acc, 0) * 128 ** -0.5,)
 
 
-@COMPILES_ON_CPU
-@lowers("sm100")
-def test_a_b200s_three_head_indexer_scores_compile_within_the_shared_memory_their_launch_plans():
+def test_a_b200s_three_head_indexer_scores_take_no_grouped_launch_storing_their_sums():
     """Row 17199 review: a B200's indexer scores of three query heads, two batches' 1024 windows of 128-deep
     keys by 64 queries' heads (`np` sizes of whole tiles), each row's relus summed over its query's three
-    adjacent columns and stored transposed (`quantized.Form(3, summed)`): tcgen05's 64-column read-out holds
-    no whole group of three, so mma.sync's launch takes the form, its chunks' block sums reducing in its
-    kernel (`stores.Output.reduces`). Its kernel, as a call's certification settles it, compiles at the
-    shared memory its launch planned, the reduction scratch Mosaic GPU reserves for those sums among it (it
-    asked 2048 bytes past its plan, past the budget at a deeper ring), and spills nothing."""
-    import kernel_compile as kc
-    from fla_gdn_support import KernelCase
-
+    adjacent columns and stored transposed (`quantized.Form(3, summed)`): a three-column block splits the
+    accumulator's 8-column fragments, so no family's launch stores the form (`quantized.forms_refusal`) and
+    the call's capability probe says so (`gemm.epilogue_capable`), its caller taking another route, where
+    mma.sync's launch took it and spilled at every tile its certification stepped through, none holding.
+    An A100's 64-column sums of the same rows stay its launch's."""
     sizes = np.full((2,), 1024, np.int32)
-    epilogue = Hook(hooks.StatedEpilogue(_three_heads_agreements, (), out_forms=(
-        quantized.Form(3, transposed=True, summed=True),)))
-
-    def scores(keys, queries):
-        with generation.chosen(grouped_matmul="mosaic"):
-            return gemm.gemm(keys, queries, sizes, epilogue=epilogue, out_dtype=jnp.float32,
-                             out_dtypes=(jnp.float32,))
-
-    shapes = (jax.ShapeDtypeStruct((2048, 128), jnp.bfloat16),
-              jax.ShapeDtypeStruct((2, 128, 192), jnp.bfloat16))
-    with generation.assumed("sm100"), tuning.seen() as launched:
-        jax.eval_shape(scores, *shapes)
-    [tile] = [each.config for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert isinstance(tile, tiling.Tiles) and "mma.sync" in tile.family and tile.staging is not None, tile
-    found = kc.compile_mosaic_kernels([KernelCase("three-head indexer scores", lambda: (scores, shapes))],
-                                      "sm100")
-    assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
-    assert not (failed := kc.mosaic_failures(found, traced_models=True)), failed
+    keys = jax.ShapeDtypeStruct((2048, 128), jnp.bfloat16)
+    capable = {}
+    for generation_name, divisor, width in (("sm100", 3, 192), ("sm80", 64, 512)):
+        epilogue = Hook(hooks.StatedEpilogue(_three_heads_agreements, (), out_forms=(
+            quantized.Form(divisor, transposed=True, summed=True),)))
+        with generation.assumed(generation_name):
+            capable[generation_name] = gemm.epilogue_capable(
+                keys, jax.ShapeDtypeStruct((2, 128, width), jnp.bfloat16), out_dtype=jnp.float32,
+                epilogue=epilogue, group_sizes=sizes)
+    assert capable == {"sm100": False, "sm80": True}, capable
 
 
 def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_sizes():

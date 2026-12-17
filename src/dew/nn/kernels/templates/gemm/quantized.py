@@ -548,7 +548,7 @@ def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
             return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, narrowed=True)
         write = paired if form.packed else summed_blocks if form.summed else reduced
         return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, write=write,
-                             transposed=form.transposed, reduces=not form.packed)
+                             transposed=form.transposed)
 
     return tuple(output(dtype, form) for dtype, form in zip(dtypes, _formed(forms), strict=True))
 
@@ -614,8 +614,12 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None
     share's from its first, `stores._aligned_ladder`): a dense call's, or a grouped one's whose groups are
     whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), not one whose
     tile's share starts mid-tile; a narrowed output (`Form.narrowed`) where the tile's family stores one
-    (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
-    from dew.nn.kernels.templates import bundles
+    (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor. A reduced or
+    summed output's blocks are whole accumulator fragments (`issuer.ACCUMULATOR_COLUMNS`), each block's
+    reduction its fragments' own: a B200's indexer scores of three heads, three-column sums, spilled on
+    mma.sync at every tile its certification stepped through (216, 248 and 80 bytes) until none held, where
+    64-column sums and 16-column block scales compile within their registers."""
+    from dew.nn.kernels.templates import bundles, issuer
 
     narrowed = [form for form in _formed(out_forms) if form is not None and form.narrowed]
     if narrowed:
@@ -633,6 +637,11 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None
                     "of a narrowed output")
         if config.staging is not None and any(config.staging[0] % form.divisor for form in narrowed):
             return f"a chunk of {config.staging[0]} columns holds no whole column groups of a narrowed output"
+    reduced = [form.divisor for form in _formed(out_forms)
+               if form is not None and not (form.packed or form.narrowed)]
+    if any(divisor % issuer.ACCUMULATOR_COLUMNS for divisor in reduced):
+        return (f"a reduced or summed output's blocks of {reduced} columns are whole "
+                f"{issuer.ACCUMULATOR_COLUMNS}-column accumulator fragments")
     unit = _chunk_unit(out_forms)
     if unit is None:
         return None
