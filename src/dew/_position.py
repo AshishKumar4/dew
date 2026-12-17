@@ -21,7 +21,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 
 from dew._records import JSON, integer, json_value, listed, record, text
 
@@ -296,23 +296,39 @@ reader's position (`position`, base64), which is what a process count reads."""
 
 def per_share(position: bytes) -> Mapping[str, object]:
     """A per-share read's saved position (`dew.data.readers`): its data plan's record (`PLAN`) and its
-    iterator, under an elastic read's envelope (`REPLICATED`) or bare, as the share wrote it."""
-    return per_share_read(position)[1]()
+    iterator, under an elastic read's envelope (`REPLICATED`) or bare, as the share wrote it; nothing for a
+    position of another kind (`per_share_read`)."""
+    read = per_share_read(position)
+    return {} if read is None else read[1]
 
 
-def per_share_read(position: bytes) -> tuple[bool, Callable[[], Mapping[str, object]]]:
-    """Whether a per-share read's saved `position` is an elastic read's (`REPLICATED`), and what it holds
-    (`per_share`), its bytes parsed once for both: bytes that are not JSON, or JSON of no object, refused
-    as `per_share` refuses them where what it holds is asked, after a reader of the other kind is refused
-    its topology (`dew.data.readers`)."""
+OTHER_READS = (ENVELOPE, RAMPED, STEP_PHASES)
+"""The keys of the positions Dew writes of reads other than a per-share one: a global order's (`decode`), a
+ramp's over an elastic read (`ramped`) and phases' (`phase_position`)."""
+
+
+def per_share_read(position: bytes) -> tuple[bool, Mapping[str, object]] | None:
+    """A per-share read's saved `position`, its bytes parsed once: whether it is an elastic read's
+    (`REPLICATED`), and what it holds (its plan's record and iterator, which `share_parts` reads whole); None
+    for a position of another read Dew writes (`OTHER_READS`), read whole by its own parser, a damaged one
+    refused, which a per-share read takes for another lowering's (`dew.data.readers`). Bytes of no JSON
+    object are no position a Dew read writes, refused (row 17475's review: any other kind was taken for a
+    share's own)."""
     try:
-        stored = json.loads(position)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False, lambda: record(json.loads(position), "saved per-share position")
-    held = stored.get(REPLICATED) if isinstance(stored, dict) else None
-    if isinstance(held, dict):
-        return True, lambda: held
-    return False, lambda: record(stored, "saved per-share position")
+        stored = record(json.loads(position), "saved per-share position")
+    except (UnicodeDecodeError, json.JSONDecodeError) as unread:
+        raise ValueError("the saved data position is no JSON a Dew read writes: it is damaged; resume the "
+                         "run that wrote it with the dataset that wrote it") from unread
+    if ENVELOPE in stored:
+        read(position)
+    elif RAMPED in stored:
+        ramped(position)
+    elif STEP_PHASES in stored:
+        phase_position(position)
+    else:
+        held = stored.get(REPLICATED)
+        return (False, stored) if held is None else (True, record(held, "saved elastic position"))
+    return None
 
 
 def saved_plan(position: bytes) -> Mapping[str, object] | None:
