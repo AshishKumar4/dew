@@ -1163,8 +1163,17 @@ class Checkpoints:
         (1.7 s of a U-Net run's reload, which reads it before anything, row 3763); a local step's as its
         process holds it.
 
-        It is None when the step's objective declares no inference record."""
-        return saved_under(self, self.pinned(step), "artifact")
+        It is None when the step's objective declares no inference record. A declaration written before its
+        memory's timing was recorded reads at the timing its step's tables were stored under
+        (`memory_timing`, row 17554): the one source every reader of it shares, a resume's identity check
+        and a served model alike."""
+        from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+        pinned = self.pinned(step)
+        held = saved_under(self, pinned, "artifact")
+        if held is None or not record_needs_memory_timing(held):
+            return held
+        return with_record_memory_timing(held, self.memory_timing(pinned))
 
     def training(self, step: int) -> JSON:
         """What the objective's loss computed at `step` (`Objective.training_record`), which a resume holds

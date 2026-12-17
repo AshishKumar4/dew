@@ -371,15 +371,23 @@ EARLIER_MARKS = ("layout_unsettable", "additive_unsettable", "kernels_split")
 """The marks a Dew before 1.0 wrote beside a run's class record, which a record it saved still holds."""
 
 
-def _memory_timed(saved: dict[str, JSON], timing: Callable[[], str] | None) -> dict[str, JSON]:
+def _stepped_timing(directory: str) -> str | None:
+    """The timing the newest step beside a saved run's record in `directory` stored its memory's tables at
+    (`stored_memory_timing`), read from the files alone; None where no step lies beside it."""
+    stepped = latest_step_directory(directory)
+    return None if stepped is None else stored_memory_timing(stepped)
+
+
+def _memory_timed(saved: dict[str, JSON], timing: Callable[[], str | None] | None) -> dict[str, JSON]:
     """`saved`, a saved run's record, each residual read of memory lanes in it stating no timing (a record
-    written before row 17554 recorded it) stating the one `timing` reads off its checkpoint, where it gives
-    one (`dew.inference.tasks.with_record_memory_timing`); else as it is."""
+    written before row 17554 recorded it) stating the one `timing` reads off its checkpoint, asked only
+    where one is needed, where it gives one (`dew.inference.tasks.with_record_memory_timing`); else as it
+    is."""
     from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
 
-    if timing is None or not record_needs_memory_timing(saved):
+    if timing is None or not record_needs_memory_timing(saved) or (read := timing()) is None:
         return saved
-    return _records.record(with_record_memory_timing(saved, timing()), "saved run")
+    return _records.record(with_record_memory_timing(saved, read), "saved run")
 
 
 def run_record(saved: Mapping[str, object]) -> Mapping[str, object]:
@@ -1081,11 +1089,11 @@ class RunConfig:
         `trust` names the packages outside Dew the record may import."""
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
-        # A directory's steps say the timing its memory ran at where its record states none (row 17554).
-        stepped = None if named_file else latest_step_directory(str(directory))
         held = _records.record(json.loads((path if named_file else path / RUN_FILE).read_text()), "saved run")
-        record = _memory_timed(held, None if stepped is None else functools.partial(stored_memory_timing,
-                                                                                    stepped))
+        # The steps beside its record say the timing its memory ran at where it states none (row 17554): a
+        # run's record in its directory, named or not; a recipe's apart from any step states its own.
+        record = _memory_timed(held, functools.partial(_stepped_timing, str(path.parent if named_file
+                                                                              else path)))
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(record, trust)
         return run_class._from_saved(fields)
