@@ -1655,16 +1655,11 @@ class MosaicGmm(_Mosaic):
         return read_out(family, (config.share, pricing.tile_columns(config, family)), stored,
                         quantized.forms_of(hooks.out_forms, stored), config.staging, hooks.after()).columns
 
-    def _scale_loads(self, ba, config: tiling.Tiles, family: mosaic.Family):
-        """Its epilogue's plan of its scale loads (`allocations.gmm_allocations`' `scale_loads`): none."""
-        del ba, config, family
-
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
-        return self._allocated(ba, config, family, self._scale_loads(ba, config, family))
+        return self._allocated(ba, config, family, None)
 
-    def _allocated(self, ba, config: tiling.Tiles, family: mosaic.Family,
-                   scale_loads) -> allocations.Allocations:
-        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them."""
+    def _allocated(self, ba, config: tiling.Tiles, family, scale_loads) -> allocations.Allocations:
+        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them (none of its own)."""
         from .templates.gemm import allocations, quantized
 
         hooks, stored, formed = ba.arguments['hooks'], _stored_dtypes(ba), self._formed(ba)

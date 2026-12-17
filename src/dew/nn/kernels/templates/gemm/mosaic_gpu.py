@@ -153,14 +153,14 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         out_dtype, multiprocessors: int, interpret: bool | plgpu.InterpretGPUParams = False,
         prologue=None, prologue_operands: tuple = (), prologue_axes: tuple = (), epilogue=None,
         epilogue_operands: tuple = (), epilogue_axes: tuple = (), ranges: int = 1,
-        out_dtypes: tuple | None = None, dense: bool = False,
+        out_dtypes: tuple | None = None, dense: bool = False, scale_loads=None,
         paired: jax.Array | None = None, joined: jax.Array | None = None, exact_sums: bool = False,
         transpose_lhs: bool = False, first: jax.Array | None = None,
         scales: jax.Array | None = None, step_scales: tuple | None = None, mx_scales: tuple | None = None,
         gather: jax.Array | Gather | None = None, scatter: jax.Array | None = None, packed_rows: bool = False,
         registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
-        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = (),
-        scale_loads: "scales_of.ScaleLoads | None" = None) -> jax.Array | tuple[jax.Array, ...]:
+        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = ()
+        ) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` times its matrix of `rhs`, `[groups, depth, width]` or with
     `transpose_rhs` `[groups, width, depth]`: `[rows, width]` in `out_dtype`, unrouted tail rows zeroed. With
     `dense`, one matrix multiplies every row without a grouped schedule. With `paired`, a second matrix of
@@ -202,9 +202,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     matrix)` products summed with `lhs @ rhs` over their depths end to end, in order (`Chained`: a
     multi-matrix input gradient, row 8282; its overflowing tiles again, `guarded_walk`). An exactly summed
     fp32 product multiplies its operands' bf16 parts, its rows' formed in registers a step (`_formed_matrix`,
-    row 16795). `ranges`: `lhs`'s column ranges, each read where it lies (`ranged_refused`). `scale_loads`, a
-    step-scaled launch's plan of its epilogue's scale loads where it scales each window
-    (`step_scales.windowed`; its planner's, `grouped_quantized.MosaicStepScaledGmm._scale_loads`)."""
+    row 16795). `ranges`: `lhs`'s column ranges, each read where it lies (`ranged_refused`)."""
     rhs, formed = _formed_matrix(lhs, rhs, tiles, exact_sums, (transpose_lhs, transpose_rhs), (
         prologue, paired, joined, scales, step_scales, mx_scales, packed_format, packed_rows or None,
         beside or None, chained or None))
@@ -264,11 +262,10 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         step_scales=step_scales, scale_per=per, mx_scales=mx_scales, gather=gather, scatter=scatter,
         gather_slots=gather_slots, stored=None if scatter is None else rows, packed_rows=packed_rows,
         registers=registers, shared=shared, beside=side_by_side, beside_matrices=beside, chained=linked,
-        scale_loads=scale_loads,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows,
         formed=formed, ranges=ranges, packed_format=packed_format, forms=forms, aligned=aligned)
     outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail), settled=bodies.is_settled(rhs),
-                hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail,
+                hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail, scale_loads=scale_loads,
                 sides=(prologue_operands, epilogue_operands), flagged=linked is not None or tiles.splits > 1)
     return _gmm_outputs(walk, outs, (tiles, functools.partial(launched, fam, multiprocessors), walked,
                                      linked), dtypes, rows, forms, several=bool(out_dtypes or beside))
@@ -533,16 +530,14 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   shared: int | None = None, beside: "Beside | None" = None, beside_matrices: tuple = (),
                   when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
                   settled: bool = False, packed_format: str | None = None, forms: tuple = (),
-                  rows: int | None = None, aligned: bool = False,
-                  scale_loads: "scales_of.ScaleLoads | None" = None) -> tuple:
+                  rows: int | None = None, aligned: bool = False, scale_loads=None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
     one MMA a step, its prologue rewriting its share of the rows' slot, its epilogue its share of each side
     tile (and of a window's scales, `step_scales.persisted`). `lhs` is padded; `table` is `tile_groups`' at
     the pair's rows. A pair of multiprocessors shares its matrix block (`Family.streams`' multicast) or its
     products (`_gmm_views`). A `paired` matrix (or `joined` rows) streams into a second accumulator; `formed`
-    bf16 parts into the first (`formed_count`). A balanced `tail` shares the last wave's steps, the last
-    program at a tile adding the partials (`tail.Tail`, `mosaic.Family.fixed_up`); `chained`, a replay's."""
+    bf16 parts into the first (`formed_count`); a balanced `tail` its last wave; `chained`, a replay's."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides

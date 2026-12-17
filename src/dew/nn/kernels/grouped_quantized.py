@@ -294,6 +294,9 @@ class MosaicStepScaledGmm(_ScaledGmm):
         within = SCALE_DEPTH % config.block_n == 0
         return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
 
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family):
+        return self._allocated(ba, config, family, self._scale_loads(ba, config, family))
+
     def _scale_loads(self, ba, config: tiling.Tiles, family: mosaic.Family):
         """Its epilogue's scale loads where it scales each window (`step_scales.windowed`): the latency's plan
         over its steps (`step_scales.loads_of`, a row of scales each 128-deep step of its binding's depth: a
