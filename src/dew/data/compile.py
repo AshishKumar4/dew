@@ -170,6 +170,7 @@ from dew.data.pipeline import (
 )
 from dew.data.plan import (
     ASKED,
+    BALANCE_SHARES,
     DataResume,
     Plan,
     StepIdentity,
@@ -1897,10 +1898,10 @@ def _training_plan(
     _one_shape(host, partition)
     batching = pipeline.batching
     balance = batching.balance if isinstance(batching, BatchStage) else None
-    if balance is not None and balance.split is not None and (partition.ramp or partition.count > 1):
+    if balance is not None and balance.split is not None:
         # A balance dealing among microbatches deals by the read's shares (`WorkBalance.split`): a position
         # resumed over another count of them would read other rows.
-        plan = dataclasses.replace(plan, derived={**plan.derived, "balance_shares": str(partition.count)})
+        plan = dataclasses.replace(plan, derived={**plan.derived, BALANCE_SHARES: str(partition.count)})
     if "balance" in plan.rules and partition.ramp:
         from dew.data.balance import DELIVERED, delivers
 

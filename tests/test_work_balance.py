@@ -387,18 +387,18 @@ LEGACY_SPLIT = json.loads((Path(__file__).parent / "fixtures" / "work_balance_le
 """What a balance dealing a step's rows among 2 microbatches (`WorkBalance(split=2, steps=3)`) gave at the
 Dew before it dealt by row shard (6758815556's parent): its orders of 26 rows' works `7i mod 13` in steps of
 8 (seed 5) at each count of shares and window, the first 9 batches of 4 of `rows(40)` each read gave, and the
-position each read saved after its 4th."""
+position each read saved after its 4th; each of two shares' first 5 batches of 8 of `rows(48)` and its
+position after its 2nd; and a ramp's (`ramped_split`) first 6 steps and its position after its 3rd."""
 
 
 def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before_row_shards():
     """A balance stating the microbatches it dealt a step's rows among (`WorkBalance.split`), as a run saved
     before balances dealt by row shard states it, orders each window, at any count of shares, and reads its
     batches as that Dew did, and a position that Dew saved inside a window resumes into the rows it would
-    have read (row 17560: such a run's position was refused, its balance's field unknown, and its order
-    dealt by row shard). Read over 2 shares, its position binds them (`derived.balance_shares`): resumed over
-    1 it is refused, as its rows would be others."""
+    have read, over one share or two, and under a ramp (row 17560: such a run's position was refused, its
+    balance's field unknown, its order dealt by row shard, and a position its plan predates stated no count
+    of shares, which no position that Dew saved states)."""
     from dew.data.balance import balanced_order
-    from dew.data.plan import PlanChanged
 
     works = [(index * 7) % 13 for index in range(26)]
     balance = WorkBalance(split=2, steps=3, seed=5)
@@ -414,11 +414,52 @@ def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before
             resumed.set_state(json.dumps(LEGACY_SPLIT["positions"][read]).encode())
             assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 5)] == (
                 given[4:]), read
-    shared = compile(Memory(rows(40)).batch(8, balance=WorkBalance(split=2, steps=3)), read="memory",
+    # Over two shares, each share's batches as that Dew gave them, a position it saved resumed over the same
+    # shares; a ramp's alike.
+    shared = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="memory",
                      loading=READ)
-    with contextlib.closing(shared.train(DataPartition(0, 2))) as saving:
-        assert len(list(itertools.islice(saving, 2))) == 2
-        state = saving.get_state()
+    for share, held in LEGACY_SPLIT["shares"].items():
+        with contextlib.closing(shared.train(DataPartition(int(share), 2))) as stream:
+            assert indices(stream, 5) == held["batches"], share
+        with contextlib.closing(shared.train(DataPartition(int(share), 2))) as resumed:
+            resumed.set_state(json.dumps(held["position"]).encode())
+            assert indices(resumed, 3) == held["batches"][2:], share
+    ramped = ramped_split()
+    with contextlib.closing(ramped(DataPartition())) as stream:
+        assert indices(stream, 6) == LEGACY_SPLIT["ramp"]["batches"]
+    with contextlib.closing(ramped(DataPartition())) as resumed:
+        resumed.set_state(json.dumps(LEGACY_SPLIT["ramp"]["position"]).encode())
+        assert indices(resumed, 3) == LEGACY_SPLIT["ramp"]["batches"][3:]
+
+
+def ramped_split():
+    """`rows(48)` read by index in steps of 8 balanced among 2 microbatches, ramped from 4 records a step
+    (`Ramp`: two steps of 4, then 8): its training read's opener."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    data = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="indexed",
+                   loading=READ)
+    return ramped(data, Ramp(start=4, increment=4, samples=8)).train
+
+
+@pytest.mark.parametrize("saved", ["its own", "an earlier Dew's, its checkpoint's shares stated"])
+def test_a_microbatch_balanced_position_resumed_over_another_count_of_shares_is_refused(saved):
+    """A position a read balancing among microbatches (`WorkBalance.split`) saved over two shares deals its
+    rows by share, so resumed over one it is refused (`derived.balance_shares`, row 17560): one it saved
+    states its shares, and one an earlier Dew saved, which states none, holds those its checkpoint's
+    processes read over (`balance.shares_held`, as a checkpoint's position table hands it on)."""
+    from dew.data.balance import shares_held
+    from dew.data.plan import PlanChanged
+
+    shared = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="memory",
+                     loading=READ)
+    if saved == "its own":
+        with contextlib.closing(shared.train(DataPartition(0, 2))) as saving:
+            assert len(list(itertools.islice(saving, 2))) == 2
+            state = saving.get_state()
+    else:
+        state = shares_held(json.dumps(LEGACY_SPLIT["shares"]["0"]["position"]).encode(), 2)
     with contextlib.closing(shared.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
         resumed.set_state(state)
     assert "derived.balance_shares" in refused.value.differs, refused.value.differs

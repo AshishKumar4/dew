@@ -81,6 +81,41 @@ def row_work(row: Batch, field: str) -> int:
     return int(lengths @ lengths)
 
 
+def shares_held(position: bytes, count: int) -> bytes:
+    """`position`, a global one a read balancing among microbatches (`WorkBalance.split`) saved before its
+    plan stated the count of shares it was read over (`plan.BALANCE_SHARES`), stating `count`, the shares the
+    processes of the checkpoint holding it read over: the evidence a resume over another count is refused
+    by, as one stating its own is (row 17560); any other position as it is."""
+    import json
+
+    from dew import _position
+    from dew._records import record
+    from dew.data.plan import BALANCE_SHARES
+
+    place = _position.decode(position)
+    if place is None or place.plan is None:
+        return position
+    plan = record(place.plan, "saved data plan")
+    derived = record(plan.get("derived", {}), "saved derived order")
+    if BALANCE_SHARES in derived or not _splits(json.loads(place.order)):
+        return position
+    held = {**plan, "derived": {**derived, BALANCE_SHARES: str(count)}}
+    return _position.encode(dataclasses.replace(place, plan=held))
+
+
+def _splits(order: object) -> bool:
+    """Whether a saved order's description (`dew.data.plan.Plan.order`) balances its batch among
+    microbatches (`WorkBalance.split`)."""
+    match order:
+        case {"balance": {"split": int()}}:
+            return True
+        case dict():
+            return any(_splits(value) for value in order.values())
+        case list():
+            return any(_splits(value) for value in order)
+    return False
+
+
 def dealt_legacy(batch: int, shares: int, balance: WorkBalance) -> None:
     """Refuse a step's `batch` rows over `shares` shares a balance dealing among `balance.split` microbatches
     (`WorkBalance.split`) deals no whole stratum to: each share's rows a whole count of its microbatches."""
