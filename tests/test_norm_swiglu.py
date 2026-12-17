@@ -729,22 +729,21 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
 
 class _RowCase(typing.NamedTuple):
     """A row kernel split across two devices (`_row_kernels`): its function, its operands, the dimension of
-    each the mesh splits (None: whole on every device), the "auto" selector's verdict on them as placed (None
-    where a case asks none), and whether its mesh holds an Auto axis beside the Explicit one it splits
-    (`data`, which the read's logical axes name, `RESIDUAL`)."""
+    each the mesh splits (None: whole on every device) and the "auto" selector's verdict on them as placed
+    (None where a case asks none); an Auto axis beside the Explicit one is a 2 x 2 mesh's
+    (`test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard`)."""
     fn: typing.Callable
     operands: tuple
     splits: tuple
     select: typing.Callable | None = None
-    mixed: bool = False
 
 
 def _row_kernels() -> dict:
     """Each row kernel a mesh may split along the dimensions it holds whole, with operands of 8 tokens of
     2 x 4 rows (`_RowCase`): a row's features (a norm's, its seam's and gate's alike, a hyper-connection's
-    injected and collapsed streams'), a hyper-connection's streams, or its tokens, beside an Auto axis too
-    (the collapsed read's), a matrix's (Sinkhorn's), a memory's features (its lanes' and total's); each
-    selector the eval-shape matrix asked (rows 822, 17034) asked again on the placed operands (row 17176)."""
+    injected and collapsed streams'), a hyper-connection's streams, or its tokens, a matrix's (Sinkhorn's),
+    a memory's features (its lanes' and total's); each selector the eval-shape matrix asked (rows 822,
+    17034) asked again on the placed operands (row 17176)."""
     from dew.nn.sharding import RESIDUAL
 
     keys = iter(jax.random.split(jax.random.key(17025), 32))
@@ -785,8 +784,6 @@ def _row_kernels() -> dict:
         "collapsed": _RowCase(read, collapsed, (3, None, None), collapsed_select),
         "collapsed-streams": _RowCase(read, collapsed, (2, None, None), collapsed_select),
         "collapsed-tokens": _RowCase(read, collapsed, (1, None, None), collapsed_select),
-        "collapsed-mixed": _RowCase(joined(fused_collapsed(1e-6, bf16, axes=RESIDUAL)), collapsed,
-                                    (3, None, None), collapsed_select, mixed=True),
         "sinkhorn": _RowCase(fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,),
                              lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10)),
         "blend": _RowCase(fused_blend(), (normal((4, 2, 4, 256)),
@@ -806,7 +803,7 @@ def plain_portable(x, scale):
 
 
 ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated", "collapsed", "collapsed-streams",
-             "collapsed-tokens", "collapsed-mixed", "sinkhorn", "blend")
+             "collapsed-tokens", "sinkhorn", "blend")
 
 
 @pytest.mark.mesh(devices=2)
@@ -814,14 +811,14 @@ ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated", "collapsed
 def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(case):
     """Each row kernel, its value and every gradient, on two devices whose Explicit mesh splits a dimension
     it holds whole (a row's features, a hyper-connection's streams or tokens, a matrix's, a memory's; rows
-    822, 17034), beside an Auto axis too (the collapsed read's): each shard runs whole rows, the split moved
+    822, 17034): each shard runs whole rows, the split moved
     onto the tokens, and every output placed back as given; bitwise what one device computes, but a weight's
     gradient, whose rows' terms the two devices sum in another order (within the fp32 reduction bound). The
     "auto" selector takes the kernel on those operands as placed, where the case asks it (`_RowCase.select`,
     a GPU's: an H100's), each had left them to XLA."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    fn, operands, splits, select, mixed = _row_kernels()[case]
+    fn, operands, splits, select = _row_kernels()[case]
     kernel = case.partition("-")[0]
     out = jax.eval_shape(fn, *operands)
     seed = jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out)
@@ -831,10 +828,7 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
         return value, pull(seed)
 
     alone = jax.jit(step)(*operands)
-    devices = np.asarray(jax.devices()[:2])
-    mesh, axis = ((Mesh(devices.reshape(1, 2), ("data", "tensor"),
-                        axis_types=(AxisType.Auto, AxisType.Explicit)), "tensor") if mixed
-                  else (Mesh(devices, ("tp",), axis_types=(AxisType.Explicit,)), "tp"))
+    mesh, axis = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,)), "tp"
 
     def spec(operand, split):
         return PartitionSpec() if split is None else PartitionSpec(*(
@@ -863,6 +857,52 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
         else:
             assert_fp32_reduction_bound(got, want, *summed)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard():
+    """Row 17352: a hyper-connection's read and its norm (`norms.collapsed_rms_normalized`, its selected
+    path) on a 2 x 2 mesh, an Auto data axis splitting the batch beside an Explicit tensor axis splitting the
+    features, both active: its value and every gradient per shard (`sharded.split_checked`,
+    `assert_runs_per_shard`: no collective moving entries between devices, no sum but its weight's over the
+    batch, no copy at the kernel's edge), on par with one device, and the split program's own lowering
+    taking the fused kernel (`Choice.RMS_NORM`'s `pallas`), interpreted as an H100's."""
+    from jax.sharding import AxisType, PartitionSpec
+    from sharded import assert_runs_per_shard, split_checked
+
+    from dew.nn.sharding import RESIDUAL
+
+    def read(dtype, implementation="auto"):
+        def run(streams, pre, scale):
+            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, dtype, False, False, True,
+                                                  implementation=implementation, axes=RESIDUAL)
+        return run
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        streams = jax.random.normal(keys[0], (4, 8, 4, 256)).astype(jnp.bfloat16)
+        pre = jax.nn.sigmoid(jax.random.normal(keys[1], (4, 8, 4)))
+        scale = 1 + 0.1 * jax.random.normal(keys[2], (256,))
+        cotangent = tuple(jax.random.normal(key, (4, 8, 256)).astype(jnp.bfloat16) for key in keys[3:])
+        return streams, pre, scale, cotangent
+
+    def truth(*operands):
+        with jax.default_device(jax.devices("cpu")[0]):
+            return with_gradients(read(jnp.float64, "xla"))(*operands)
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    rows = PartitionSpec("data", None, "tensor")
+    specs = [PartitionSpec("data", None, None, "tensor"), PartitionSpec("data", None, None),
+             PartitionSpec("tensor"), (rows, rows)]
+    with generation.assumed("sm90", interpreted=True):
+        with generation.routes() as routes:
+            checked = split_checked(with_gradients(read(jnp.bfloat16)), draw, specs, mesh)
+        taken = {each.kernel for each in routes if each.choice is generation.Choice.RMS_NORM}
+        assert taken == {"pallas"}, taken
+        assert_runs_per_shard(with_gradients(read(jnp.bfloat16)), draw, specs, mesh,
+                              "collapsed read per shard over auto data and explicit tensor", seeds=4,
+                              truth_fn=truth, checked=checked)
 
 
 def _summed_across(kernel: str, at: int, operands) -> tuple | None:
