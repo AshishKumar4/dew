@@ -1125,18 +1125,13 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                             conditioned=bool(prepared.conditioning))
             return self._stacked_scores(params, prepared, inputs, targets, roles, rows, adaptation,
                                         predict=predict, logits=logits, train=train, rngs=rngs)
-        with self._watched(prepared, watched):
-            given = (("loop_passes", loop_passes), ("loop_refining", refined_at))
-            passes = {name: value for name, value in given if value is not None}
-            hidden, gathered = self._hidden_states(params, inputs, train, rngs, opened,
-                                                   {**packing, **replay, **passes}, layers, progress,
-                                                   exiting(self.model, self._weighing(train=train))
-                                                   if exits else None)
-        before = self._predecessors(prepared, depths)
-        if before is not None:
-            # Each target's state its predecessor's, a document's first token's its parent's last.
-            hidden = _predicted(hidden, before)
-        kept = tuple(self._layer_states().layer_state(gathered, index) for index in layers)
+        given = (("loop_passes", loop_passes), ("loop_refining", refined_at))
+        passes = {name: value for name, value in given if value is not None}
+        hidden, gathered, kept, before = self._trunk(
+            params, prepared, inputs, train=train, rngs=rngs, opened=opened,
+            packing={**packing, **replay, **passes}, layers=layers, progress=progress,
+            model=exiting(self.model, self._weighing(train=train)) if exits else None, depths=depths,
+            watched=watched)
         predict = self.token_accuracy if predict is None else predict
         table = self.fused_head(params) if z_loss is not None else None
         weights = self._target_weights(prepared, roles, at_least_fp32(hidden.dtype), rows)
@@ -1161,6 +1156,22 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             params, exited, targets, (losses, correct, total), before, table, weights, shares)
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
                       whole, inspected, moved, passes, recorded, walked, distilled)
+
+    def _trunk(self, params, prepared, inputs, *, train: bool, rngs, opened: list[str], packing, layers,
+               progress: Progress, model, depths: bool, watched: bool):
+        """The trunk's forward over `inputs` (`_hidden_states`): the final states each target is scored
+        from, a target's its predecessor's state where forks give them (`_predecessors`), the collections
+        it gathered, the states of `layers` and the predecessors; the one forward a token's scores and a
+        frozen teacher's states (`final_states`) read."""
+        with self._watched(prepared, watched):
+            hidden, gathered = self._hidden_states(params, inputs, train, rngs, opened, packing, layers,
+                                                   progress, model)
+        before = self._predecessors(prepared, depths)
+        if before is not None:
+            # Each target's state its predecessor's, a document's first token's its parent's last.
+            hidden = _predicted(hidden, before)
+        kept = tuple(self._layer_states().layer_state(gathered, index) for index in layers)
+        return hidden, gathered, kept, before
 
     def _predecessors(self, prepared, depths: bool) -> jax.Array | None:
         """Each target's predecessor's slot among the inputs where the rows' coordinates carry forks or a
@@ -1889,8 +1900,7 @@ class LMObjective(TokenScorer):
         which a distillation keeps apart from its own mass (row 9071: refused). The indexer warm-up scores
         no tokens, so it has nothing to distill.
         """
-        if self._warmup:
-            raise ValueError("the indexer warm-up scores no token, so it has no prediction")
+        self._refuse_unpredicted()
         statistics, aux, scores, _ = self._scored_loss(params, batch, step, train=train, layers=layers,
                                                        logits=logits, terms=terms)
         assert scores.logits is not None or not logits
@@ -1907,15 +1917,20 @@ class LMObjective(TokenScorer):
         """The final states its head scores `batch`'s targets from in evaluation mode at `step`, each target's
         its predecessor's where forks give them, and the states of `layers`, no head applied
         (`Objective.final_states`)."""
+        self._refuse_unpredicted()
         prepared = self._text(batch)
         self._refuse_blocks(prepared, depths=False)
         inputs, _ = self._rows(prepared)
-        hidden, gathered = self._hidden_states(thaw(params), inputs, train=False, rngs=None, collections=[],
-                                               packing=_inputs(prepared).kwargs(), layers=layers,
-                                               progress=self.progress(step))
-        before = self._predecessors(prepared, depths=False)
-        return (hidden if before is None else _predicted(hidden, before),
-                tuple(self._layer_states().layer_state(gathered, index) for index in layers))
+        hidden, _, kept, _ = self._trunk(thaw(params), prepared, inputs, train=False, rngs=None, opened=[],
+                                         packing=_inputs(prepared).kwargs(), layers=layers,
+                                         progress=self.progress(step), model=None, depths=False,
+                                         watched=False)
+        return hidden, kept
+
+    def _refuse_unpredicted(self) -> None:
+        """Refuse a prediction where its loss scores no token: the indexer warm-up's."""
+        if self._warmup:
+            raise ValueError("the indexer warm-up scores no token, so it has no prediction")
 
     def _scored_loss(self, params, batch, step: Step, *, train: bool, layers: Sequence[int] = (),
                      summed: bool = False, logits: bool = False, predict: bool | None = None,
