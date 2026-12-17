@@ -38,59 +38,113 @@ from jaxlib._jax import PjitFunction
 from dew import _hashing, _rime, _sources
 from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
-from dew._rime import facts as _rime_facts
+from dew._rime import CANON_NODE_KINDS as _NK, facts as _rime_facts
 
 _RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
 
-# NodeKind tags matching `rust/crates/rime-canon/src/graph.rs`.
-_K_NULL = 0
-_K_BOOL = 1
-_K_INT = 2
-_K_FLOAT_BITS = 3
-_K_COMPLEX_BITS = 4
-_K_STR = 5
-_K_BYTES = 6
-_K_DTYPE = 7
-_K_SCALAR_ARRAY = 8
-_K_ND_ARRAY = 9
-_K_JAX_ARRAY = 10
-_K_SEQUENCE = 11
-_K_SET = 12
-_K_MAP = 13
-_K_MAP_ENTRY = 14
-_K_RECORD = 15
-_K_NAMED_FIELD = 16
-_K_NAMED = 17
-_K_CLASS = 18
-_K_OWN = 19
-_K_CLASS_DEF = 20
-_K_GENERATED_FIELD = 21
-_K_FUNCTION = 22
-_K_FUNCTION_READS = 23
-_K_MODULE = 24
-_K_LOGGER = 25
-_K_PARTIAL = 26
-_K_METHOD = 27
-_K_JIT = 28
-_K_OUTER_PROGRAM = 29
-_K_NATIVE = 30
-_K_STATELESS = 31
-_K_MADE_CLASS = 32
-_K_OBJECT = 33
-_K_FORMAT = 34
-_K_LAYOUT_AUTO = 35
-_K_DEVICE = 36
-_K_DEVICE_SHARDING = 37
-_K_TRACEBACK = 38
-_K_TREE_NODE = 39
-_K_TREE_LEAF = 40
-_K_TREE_NONE = 41
-_K_CONVERTER = 42
-_K_LIBRARY_SENTINEL = 43
-_K_CUSTOM_RULE = 44
-_K_KNOWN_OVERRIDE = 45
-_K_MISSING = 46
-_K_UNSPECIFIED = 47
+# NodeKind tags exported once by Rust `rime-canon::graph::NodeKind::ALL_TAGS`.
+(
+    _K_NULL,
+    _K_BOOL,
+    _K_INT,
+    _K_FLOAT_BITS,
+    _K_COMPLEX_BITS,
+    _K_STR,
+    _K_BYTES,
+    _K_DTYPE,
+    _K_SCALAR_ARRAY,
+    _K_ND_ARRAY,
+    _K_JAX_ARRAY,
+    _K_SEQUENCE,
+    _K_SET,
+    _K_MAP,
+    _K_MAP_ENTRY,
+    _K_RECORD,
+    _K_NAMED_FIELD,
+    _K_NAMED,
+    _K_CLASS,
+    _K_OWN,
+    _K_CLASS_DEF,
+    _K_GENERATED_FIELD,
+    _K_FUNCTION,
+    _K_FUNCTION_READS,
+    _K_MODULE,
+    _K_LOGGER,
+    _K_PARTIAL,
+    _K_METHOD,
+    _K_JIT,
+    _K_OUTER_PROGRAM,
+    _K_NATIVE,
+    _K_STATELESS,
+    _K_MADE_CLASS,
+    _K_OBJECT,
+    _K_FORMAT,
+    _K_LAYOUT_AUTO,
+    _K_DEVICE,
+    _K_DEVICE_SHARDING,
+    _K_TRACEBACK,
+    _K_TREE_NODE,
+    _K_TREE_LEAF,
+    _K_TREE_NONE,
+    _K_CONVERTER,
+    _K_LIBRARY_SENTINEL,
+    _K_CUSTOM_RULE,
+    _K_KNOWN_OVERRIDE,
+    _K_MISSING,
+    _K_UNSPECIFIED,
+) = (
+    _NK[name]
+    for name in (
+        "NULL",
+        "BOOL",
+        "INT",
+        "FLOAT_BITS",
+        "COMPLEX_BITS",
+        "STR",
+        "BYTES",
+        "DTYPE",
+        "SCALAR_ARRAY",
+        "ND_ARRAY",
+        "JAX_ARRAY",
+        "SEQUENCE",
+        "SET",
+        "MAP",
+        "MAP_ENTRY",
+        "RECORD",
+        "NAMED_FIELD",
+        "NAMED",
+        "CLASS",
+        "OWN",
+        "CLASS_DEF",
+        "GENERATED_FIELD",
+        "FUNCTION",
+        "FUNCTION_READS",
+        "MODULE",
+        "LOGGER",
+        "PARTIAL",
+        "METHOD",
+        "JIT",
+        "OUTER_PROGRAM",
+        "NATIVE",
+        "STATELESS",
+        "MADE_CLASS",
+        "OBJECT",
+        "FORMAT",
+        "LAYOUT_AUTO",
+        "DEVICE",
+        "DEVICE_SHARDING",
+        "TRACEBACK",
+        "TREE_NODE",
+        "TREE_LEAF",
+        "TREE_NONE",
+        "CONVERTER",
+        "LIBRARY_SENTINEL",
+        "CUSTOM_RULE",
+        "KNOWN_OVERRIDE",
+        "MISSING",
+        "UNSPECIFIED",
+    )
+)
 
 
 class Unestablished(ValueError):

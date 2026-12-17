@@ -138,12 +138,15 @@ LOOP_K:
     mov.b16 %h0, 0;
     @!%p3 bra SKIP_LOAD_A;
     @%p1 bra A_TRANSPOSED;
-    mad.lo.u32 %r21, %r12, %r3, %r20;     // row * lda + ka
+    mul.wide.u32 %rd4, %r12, %r3;         // (u64)row * (u64)lda
+    cvt.u64.u32 %rd7, %r20;               // (u64)ka
     bra A_ADDR_DONE;
 A_TRANSPOSED:
-    mad.lo.u32 %r21, %r20, %r3, %r12;     // ka * lda + row
+    mul.wide.u32 %rd4, %r20, %r3;         // (u64)ka * (u64)lda
+    cvt.u64.u32 %rd7, %r12;               // (u64)row
 A_ADDR_DONE:
-    mul.wide.u32 %rd4, %r21, 2;
+    add.u64 %rd4, %rd4, %rd7;
+    shl.b64 %rd4, %rd4, 1;                // * sizeof(bf16)
     add.u64 %rd4, %rd0, %rd4;
     ld.global.u16 %h0, [%rd4];
 SKIP_LOAD_A:
@@ -157,12 +160,15 @@ SKIP_LOAD_A:
     mov.b16 %h1, 0;
     @!%p5 bra SKIP_LOAD_B;
     @%p2 bra B_TRANSPOSED;
-    mad.lo.u32 %r23, %r22, %r4, %r14;     // kb * ldb + col
+    mul.wide.u32 %rd5, %r22, %r4;         // (u64)kb * (u64)ldb
+    cvt.u64.u32 %rd7, %r14;               // (u64)col
     bra B_ADDR_DONE;
 B_TRANSPOSED:
-    mad.lo.u32 %r23, %r14, %r4, %r22;     // col * ldb + kb
+    mul.wide.u32 %rd5, %r14, %r4;         // (u64)col * (u64)ldb
+    cvt.u64.u32 %rd7, %r22;               // (u64)kb
 B_ADDR_DONE:
-    mul.wide.u32 %rd5, %r23, 2;
+    add.u64 %rd5, %rd5, %rd7;
+    shl.b64 %rd5, %rd5, 1;                // * sizeof(bf16)
     add.u64 %rd5, %rd1, %rd5;
     ld.global.u16 %h1, [%rd5];
 SKIP_LOAD_B:
@@ -209,8 +215,10 @@ LOOP_K_END:
     and.pred %p8, %p8, %p9;
     @!%p8 bra DONE;
 
-    mad.lo.u32 %r31, %r12, %r5, %r14;     // row * ldc + col
-    mul.wide.u32 %rd6, %r31, 2;
+    mul.wide.u32 %rd6, %r12, %r5;         // (u64)row * (u64)ldc
+    cvt.u64.u32 %rd7, %r14;               // (u64)col
+    add.u64 %rd6, %rd6, %rd7;
+    shl.b64 %rd6, %rd6, 1;                // * sizeof(bf16)
     add.u64 %rd6, %rd2, %rd6;
 
     // Optional in-place accumulation (`flags & 1`).
@@ -248,6 +256,8 @@ mod tests {
         assert!(p90.contains(".version 8.0\n.target sm_90a\n"));
         assert!(p100.contains(".version 8.6\n.target sm_100a\n"));
         assert!(p103.contains(".version 8.8\n.target sm_103a\n"));
+        assert!(!p90.contains("mad.lo.u32"), "global A/B/C indexing must stay 64-bit");
+        assert!(p90.contains("mul.wide.u32 %rd4") && p90.contains("shl.b64 %rd4, %rd4, 1"));
         assert!(emit_gemm_bf16_leaf_ptx(TargetSm::TpuV6e).is_err());
     }
 }

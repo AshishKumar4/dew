@@ -2,8 +2,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PtxError;
+
+static DISASM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
@@ -27,6 +30,7 @@ const EIATTR_REGCOUNT: u8 = 0x2f;
 pub struct KernelCubinInfo {
     pub name: String,
     pub registers: u32,
+    pub has_regcount: bool,
     pub frame_bytes: u32,
     pub min_stack_bytes: u32,
     pub static_smem_bytes: u32,
@@ -165,6 +169,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
             kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
                 name: kname.to_string(),
                 registers: regs,
+                has_regcount: false,
                 frame_bytes: 0,
                 min_stack_bytes: 0,
                 static_smem_bytes: 0,
@@ -212,9 +217,13 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                             .filter(|s| !s.is_empty())
                             .cloned()
                             .or_else(|| {
-                                (kernels.len() == 1)
-                                    .then(|| kernels.keys().next().cloned())
-                                    .flatten()
+                                if kernels.len() == 1 {
+                                    kernels.keys().next().cloned()
+                                } else if kernels.is_empty() {
+                                    Some(String::new())
+                                } else {
+                                    None
+                                }
                             })
                     } else {
                         None
@@ -226,6 +235,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                     let entry = kernels.entry(kname.clone()).or_insert_with(|| KernelCubinInfo {
                         name: kname.clone(),
                         registers: text_regs.get(&kname).copied().unwrap_or(0),
+                        has_regcount: false,
                         frame_bytes: 0,
                         min_stack_bytes: 0,
                         static_smem_bytes: 0,
@@ -235,6 +245,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                     match attr {
                         EIATTR_REGCOUNT if payload.len() >= 8 => {
                             entry.registers = entry.registers.max(read_u32(payload, 4)?);
+                            entry.has_regcount = true;
                         }
                         EIATTR_FRAME_SIZE if payload.len() >= 8 => {
                             entry.frame_bytes = entry.frame_bytes.max(read_u32(payload, 4)?);
@@ -275,8 +286,9 @@ pub fn audit_sass(
     nvdisasm_path: &Path,
     scratch_dir: &Path,
 ) -> Result<SassAudit, PtxError> {
+    let seq = DISASM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let unique = format!(
-        "dew-disasm-{}-{}",
+        "dew-disasm-{}-{seq}-{}",
         std::process::id(),
         blake3::hash(cubin).to_hex()
     );
@@ -378,6 +390,69 @@ mod tests {
     #[test]
     fn rejects_corrupt_elf_magic() {
         assert!(inspect_cubin(b"NOT_AN_ELF_FILE_AT_ALL").is_err());
+    }
+
+    #[test]
+    fn inspects_symtab_free_nv_info_only_cubin_and_tracks_has_regcount() {
+        let names = b"\0.shstrtab\0.nv.info\0";
+        let mut info = Vec::new();
+        // EIATTR_REGCOUNT (0x2f) = 168, EIATTR_FRAME_SIZE (0x11) = 344
+        for (attr, val) in [(EIATTR_REGCOUNT, 168u32), (EIATTR_FRAME_SIZE, 344u32)] {
+            info.extend_from_slice(&[EIFMT_SVAL, attr]);
+            info.extend_from_slice(&8u16.to_le_bytes());
+            info.extend_from_slice(&0u32.to_le_bytes());
+            info.extend_from_slice(&val.to_le_bytes());
+        }
+        let sections_at = (64 + names.len() + info.len()) as u64;
+        let mut elf = Vec::new();
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        elf.extend_from_slice(&[0u8; 9]);
+        elf.extend_from_slice(&2u16.to_le_bytes()); // e_type
+        elf.extend_from_slice(&EM_CUDA.to_le_bytes()); // e_machine
+        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+        elf.extend_from_slice(&sections_at.to_le_bytes()); // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        elf.extend_from_slice(names);
+        elf.extend_from_slice(&info);
+        let push_shdr = |buf: &mut Vec<u8>, name: u32, ty: u32, off: u64, sz: u64, align: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&align.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        };
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, 1, 3, 64, names.len() as u64, 1);
+        push_shdr(&mut elf, 11, 0x7000_0000, (64 + names.len()) as u64, info.len() as u64, 4);
+
+        let parsed = inspect_cubin(&elf).unwrap();
+        assert_eq!(parsed.kernels.len(), 1);
+        assert!(parsed.kernels[0].has_regcount);
+        assert_eq!(parsed.kernels[0].registers, 168);
+        assert_eq!(parsed.kernels[0].frame_bytes, 344);
+
+        // Mutate the EIATTR_REGCOUNT tag to EIATTR_MIN_STACK_SIZE (0x12) so no regcount exists.
+        let mut no_reg = elf;
+        let info_start = 64 + names.len();
+        no_reg[info_start + 1] = EIATTR_MIN_STACK_SIZE;
+        let parsed_no_reg = inspect_cubin(&no_reg).unwrap();
+        assert_eq!(parsed_no_reg.kernels.len(), 1);
+        assert!(!parsed_no_reg.kernels[0].has_regcount);
+        assert_eq!(parsed_no_reg.kernels[0].min_stack_bytes, 168);
+        assert_eq!(parsed_no_reg.kernels[0].frame_bytes, 344);
     }
 
     #[test]
