@@ -71,6 +71,7 @@ from ..precision import (
     EXACT_FLOAT32,
     activation_and_slope,
     at_least_fp32,
+    float32_matmul,
     logistic_value,
     rms_weighted,
     rounded_to,
@@ -1612,13 +1613,15 @@ def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> 
         for at, read in zip(scalar, values, strict=True):
             reads[at] = read if kinds[at] != "value" else read[0]
         written = tuple(_round(each, out, interpret) for each in made(*reads))
+        # The written values summed in fp32, each exact there.
+        wide = tuple(each.astype(jnp.float32) for each in written)
 
         def summands():
             # Each made as the walk sums it: no mix's product held beside the others'.
-            yield functools.reduce(jnp.add, map(jnp.square, written))
+            yield functools.reduce(jnp.add, map(jnp.square, wide))
             for k in range(mixes):
                 yield functools.reduce(jnp.add, (table_tiles[0][k * parts + p] * tile
-                                                 for p, tile in enumerate(written)))
+                                                 for p, tile in enumerate(wide)))
 
         return ((written,), summands(), ())
 
@@ -1683,14 +1686,16 @@ def _written_statistics(formed: Hook, table, lead: tuple[int, ...], out, *, kern
         streams = made.whole(*laid).astype(out)
         flat = streams.astype(jnp.float32).reshape(-1, parts * width)
         squares = jnp.sum(jnp.square(flat), axis=1)
-        sums = None if table is None else jnp.matmul(flat, table.astype(jnp.float32).T,
-                                                      precision=jax.lax.Precision.HIGHEST)
+        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`).
+        sums = None if table is None else float32_matmul(flat, table.astype(jnp.float32).T)
     else:
         flat, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made,
                                                  interpret=interpret)
         streams = flat.reshape(-1, parts, width)
     written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
-    return written if table is None else (*written, sums.reshape(*lead, -1))
+    if sums is None:
+        return written
+    return (*written, sums.reshape(*lead, -1))
 
 _STREAMS_AXES = ("rows", "parts", "columns")
 """A formed side's axes holding the streams it mixes (`formed_rows.KINDS`' 'rows'), whose shape the written
