@@ -151,6 +151,23 @@ def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_meaning():
     _held_to_truth("anchored", stream=True, weighed=True)
 
 
+@pytest.mark.parametrize("interpret", [None, True], ids=["meaning", "interpreted walks"])
+def test_an_anchored_reads_valid_sources_take_no_cotangent(interpret):
+    """An anchored read differentiated in the sources it reads (`valid`, a mask its scores read as `valid > 0`
+    and its shares count so): no cotangent of it, exactly, on its meaning's path (a CPU's) and its walks'
+    (interpreted), as a mask the walks form none of takes none (row 17601: the shares' count summed the mask
+    itself, so its meaning gave the mask the shares' cotangent)."""
+    values, at, operands = _operands("anchored", valid=True)
+
+    def read(valid):
+        out, = mixed_sources.mixed_sources(values, at, kind="anchored", norm_eps=1e-6, scaled=True,
+                                           interpret=interpret, **dict(operands, valid=valid))
+        return jnp.sum(jnp.sin(out))
+
+    cotangent = jax.grad(read)(jnp.asarray(operands["valid"]))
+    np.testing.assert_array_equal(np.asarray(cotangent), np.zeros_like(operands["valid"]))
+
+
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
     """A looped model's anchored read with its stream and every cotangent of its operands, its rows placed by
     their logical `axes` where given."""

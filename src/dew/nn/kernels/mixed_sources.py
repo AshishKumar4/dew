@@ -173,12 +173,13 @@ def _expanded(read: _Read, values: jax.Array) -> jax.Array:
 
 def _shares(read: _Read, scores: jax.Array, valid: jax.Array | None) -> jax.Array:
     """Each row's shares of its sources' scores `[R, n]` (`_scores`', a source it does not read minus
-    infinity): `anchored`'s `n softmax` over those it reads (its exponents over their mean), a mixture's
+    infinity): `anchored`'s `n softmax` over those it reads (its exponents over their mean, their count a
+    count of the sources `valid` marks, as the scores' mask reads them: no cotangent of it), a mixture's
     softmax; a source it does not read none."""
     shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
     total = jnp.sum(shares, axis=-1, keepdims=True)
     if read.anchored:
-        count = read.n if valid is None else jnp.sum(valid)
+        count = read.n if valid is None else jnp.sum((valid > 0).astype(shares.dtype))
         return shares / (total / count)
     return shares / total
 
