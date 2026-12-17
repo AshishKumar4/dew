@@ -634,7 +634,8 @@ _skip = bind(Statement("test_the_decode_step_holds_every_order", meaning=_skip_p
 (`_skip_backward`), forward mode and every higher order the product's: its gradient in `D` a bias's, each
 token's products summed over its values and those sums over the tokens by the backend's reduction
 (`precision.fp32_sum`, a CPU's in float64 where Dew's tests widen its arithmetic), the template's own form
-(`mainloop_backward._sum_skip_bands`: a token's value columns, then its tokens compensated): neither held to
+(`mainloop_backward._summed_skip`: a token's value columns, then its tokens, by the backend's reduction
+under the fast forms and in two bands joined compensated under the accurate forms): neither held to
 a finer sum than its own. XLA:CPU's reduction of every product at once, or a contraction of them in fp32,
 rounds with the tokens summed (Mamba2's rated decay, test_recurrence_stability; a MIMO call through the TPU
 route, test_ssd_kernel's turned calls). A custom VJP alone refused `jax.jvp` through a decode step's
