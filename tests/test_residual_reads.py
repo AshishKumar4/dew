@@ -597,8 +597,8 @@ def test_a_steps_stored_tables_say_the_timing_its_untimed_record_reads(tmp_path,
     bears a name an earlier Dew gave a writer's (`legacy_named`), in the step's trees or a frozen collection
     it records (a LoRA run's base), else 'reader' (`checkpoints.stored_memory_timing`, read off the files
     alone; `Checkpoints.memory_timing`); and a saved run's record stating none reads at it, as
-    `RunConfig.load` and a resume (`ResumeRead.record`, `RunConfig._saved_record`) read it (row 17554: such a record read as a
-    reader, and its writer's tables were read where a reader reads them)."""
+    `RunConfig.load` and a resume (`ResumeRead.record`, `RunConfig._saved_record`) read it (row 17554: such
+    a record read as a reader, and its writer's tables were read where a reader reads them)."""
     from dew.batch import FROZEN
     from dew.checkpoints import Checkpoints, latest_step_directory, stored_memory_timing
     from dew.config import RunConfig
