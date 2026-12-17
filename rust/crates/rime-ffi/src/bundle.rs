@@ -202,7 +202,8 @@ impl ImageEntry {
     }
 
     /// Verifies that `self.cubin` hashes to `self.image_digest` and is a valid ELF64 CUBIN
-    /// containing an executable `.text.<entry_symbol>` section.
+    /// exporting `self.entry_symbol` as a launchable CUDA kernel entry (`STT_FUNC` +
+    /// `STO_CUDA_ENTRY` defined in a non-empty executable `SHT_PROGBITS | SHF_EXECINSTR` section).
     pub fn verify(&self) -> Result<(), FfiError> {
         let computed = *blake3::hash(&self.cubin).as_bytes();
         if computed != self.image_digest {
@@ -211,17 +212,18 @@ impl ImageEntry {
                 computed: to_hex(&computed),
             });
         }
-        // Require positive evidence of a non-empty executable `.text.<entry_symbol>` section in the
-        // parsed ELF64 CUBIN (rejecting sectionless ELFs, metadata-only `.nv.info` stubs, and
-        // legacy-symbol binaries before install or launch).
+        // Require positive evidence of a defined, exported launchable CUDA kernel entry symbol
+        // (`STO_CUDA_ENTRY` + `STT_FUNC` bound to executable text) so sectionless ELFs,
+        // metadata-only `.nv.info` stubs, symtab-free binaries, and device-only callees are
+        // rejected before install or launch.
         let info = rime_ptx::cubin::inspect_cubin(&self.cubin)?;
         if !info
             .kernels
             .iter()
-            .any(|k| k.name == self.entry_symbol && k.has_text)
+            .any(|k| k.name == self.entry_symbol && k.has_text && k.is_kernel_entry)
         {
             return Err(FfiError::InvalidBundle(Cow::Owned(format!(
-                "CUBIN does not define executable entry symbol {:?}",
+                "CUBIN does not export launchable CUDA kernel entry symbol {:?}",
                 self.entry_symbol
             ))));
         }
@@ -744,12 +746,120 @@ pub(crate) mod tests {
         elf
     }
 
-    /// Minimal ELF64 `EM_CUDA` CUBIN containing a non-empty executable `.text.<sym>` section
-    /// (`SHT_PROGBITS | SHF_EXECINSTR`).
+    /// Minimal ELF64 `EM_CUDA` CUBIN containing executable `.text.<sym>` sections and a `.symtab`
+    /// exporting each `(name, is_kernel_entry)` function symbol (`STO_CUDA_ENTRY` iff
+    /// `is_kernel_entry` is true).
+    fn minimal_elf_cubin_with_funcs(funcs: &[(&str, bool)]) -> Vec<u8> {
+        let mut shstr = vec![0u8];
+        let shstr_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab\0");
+        let strtab_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(b".strtab\0");
+        let symtab_name_off = shstr.len() as u32;
+        shstr.extend_from_slice(b".symtab\0");
+
+        let mut text_name_offs = Vec::with_capacity(funcs.len());
+        let mut strtab = vec![0u8];
+        let mut symtab = Vec::new();
+        // STN_UNDEF
+        symtab.extend_from_slice(&[0u8; 24]);
+
+        for (i, &(sym, is_entry)) in funcs.iter().enumerate() {
+            let sec_name = format!(".text.{sym}");
+            text_name_offs.push(shstr.len() as u32);
+            shstr.extend_from_slice(sec_name.as_bytes());
+            shstr.push(0);
+
+            let sym_name_off = strtab.len() as u32;
+            strtab.extend_from_slice(sym.as_bytes());
+            strtab.push(0);
+
+            let shndx = (4 + i) as u16;
+            let st_info: u8 = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+            let st_other: u8 = if is_entry { 0x10 } else { 0x00 }; // STO_CUDA_ENTRY vs device func
+            symtab.extend_from_slice(&sym_name_off.to_le_bytes());
+            symtab.push(st_info);
+            symtab.push(st_other);
+            symtab.extend_from_slice(&shndx.to_le_bytes());
+            symtab.extend_from_slice(&0u64.to_le_bytes()); // st_value
+            symtab.extend_from_slice(&16u64.to_le_bytes()); // st_size
+        }
+
+        let mut payload = Vec::new();
+        let shstr_off = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&shstr);
+        let strtab_off = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&strtab);
+        while payload.len() % 8 != 0 {
+            payload.push(0);
+        }
+        let symtab_off = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&symtab);
+        let mut text_offs = Vec::with_capacity(funcs.len());
+        for _ in funcs {
+            text_offs.push(64u64 + payload.len() as u64);
+            payload.extend_from_slice(&[0u8; 16]);
+        }
+        let shoff = 64u64 + payload.len() as u64;
+        let shnum = (4 + funcs.len()) as u16;
+
+        let mut elf = Vec::with_capacity(shoff as usize + usize::from(shnum) * 64);
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        elf.extend_from_slice(&[0u8; 9]);
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&190u16.to_le_bytes()); // EM_CUDA
+        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+        elf.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        elf.extend_from_slice(&payload);
+
+        let push_shdr = |buf: &mut Vec<u8>,
+                         name: u32,
+                         ty: u32,
+                         flags: u64,
+                         off: u64,
+                         sz: u64,
+                         link: u32,
+                         entsize: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&link.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+            buf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
+            buf.extend_from_slice(&entsize.to_le_bytes());
+        };
+        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0); // 0: SHT_NULL
+        push_shdr(&mut elf, shstr_name_off, 3, 0, shstr_off, shstr.len() as u64, 0, 0); // 1: .shstrtab
+        push_shdr(&mut elf, strtab_name_off, 3, 0, strtab_off, strtab.len() as u64, 0, 0); // 2: .strtab
+        push_shdr(&mut elf, symtab_name_off, 2, 0, symtab_off, symtab.len() as u64, 2, 24); // 3: .symtab
+        for (&name_off, &off) in text_name_offs.iter().zip(text_offs.iter()) {
+            push_shdr(&mut elf, name_off, 1, 0x6, off, 16, 0, 0); // SHT_PROGBITS | SHF_ALLOC | SHF_EXECINSTR
+        }
+        elf
+    }
+
+    /// Minimal ELF64 `EM_CUDA` CUBIN exporting `sym` as a launchable CUDA kernel entry
+    /// (`STT_FUNC | STB_GLOBAL`, `STO_CUDA_ENTRY`) bound to executable `.text.<sym>`.
     pub(crate) fn minimal_elf_cubin_for_symbol(sym: &str) -> Vec<u8> {
+        minimal_elf_cubin_with_funcs(&[(sym, true)])
+    }
+
+    /// Symtab-free ELF64 `EM_CUDA` binary containing `.text.<sym>` without any `.symtab`.
+    fn minimal_symtab_free_text_cubin(sym: &str) -> Vec<u8> {
         let text_sec_name = format!(".text.{sym}");
-        let mut shstr = Vec::new();
-        shstr.push(0);
+        let mut shstr = vec![0u8];
         let shstr_name_off = shstr.len() as u32;
         shstr.extend_from_slice(b".shstrtab\0");
         let text_name_off = shstr.len() as u32;
@@ -764,19 +874,19 @@ pub(crate) mod tests {
         let mut elf = Vec::with_capacity(shoff as usize + 3 * 64);
         elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
         elf.extend_from_slice(&[0u8; 9]);
-        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf.extend_from_slice(&190u16.to_le_bytes()); // EM_CUDA
-        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
-        elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
-        elf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
-        elf.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
-        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-        elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
-        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
-        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
-        elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
-        elf.extend_from_slice(&3u16.to_le_bytes()); // e_shnum
-        elf.extend_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        elf.extend_from_slice(&2u16.to_le_bytes());
+        elf.extend_from_slice(&190u16.to_le_bytes());
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&shoff.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&3u16.to_le_bytes());
+        elf.extend_from_slice(&1u16.to_le_bytes());
         elf.extend_from_slice(&shstr);
         elf.extend_from_slice(&text_bytes);
 
@@ -784,24 +894,17 @@ pub(crate) mod tests {
             buf.extend_from_slice(&name.to_le_bytes());
             buf.extend_from_slice(&ty.to_le_bytes());
             buf.extend_from_slice(&flags.to_le_bytes());
-            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+            buf.extend_from_slice(&0u64.to_le_bytes());
             buf.extend_from_slice(&off.to_le_bytes());
             buf.extend_from_slice(&sz.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
-            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
-            buf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
-            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
         };
-        push_shdr(&mut elf, 0, 0, 0, 0, 0); // SHT_NULL
-        push_shdr(&mut elf, shstr_name_off, 3, 0, shstr_off, shstr.len() as u64); // SHT_STRTAB
-        push_shdr(
-            &mut elf,
-            text_name_off,
-            1,   // SHT_PROGBITS
-            0x6, // SHF_ALLOC | SHF_EXECINSTR
-            text_off,
-            text_bytes.len() as u64,
-        );
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, shstr_name_off, 3, 0, shstr_off, shstr.len() as u64);
+        push_shdr(&mut elf, text_name_off, 1, 0x6, text_off, text_bytes.len() as u64);
         elf
     }
 
@@ -972,11 +1075,32 @@ pub(crate) mod tests {
             );
         }
 
-        // Sectionless SHT_NULL ELF, metadata-only `.nv.info.<sym>` ELF, and wrong-symbol executable
-        // ELF must all be rejected by `ImageEntry::verify`.
+        // Sectionless SHT_NULL ELF, metadata-only `.nv.info.<sym>`, symtab-free `.text.<sym>`,
+        // device-only callee (no STO_CUDA_ENTRY), and wrong-symbol CUBINs must all be rejected.
+        let multi_func =
+            minimal_elf_cubin_with_funcs(&[("rime_entry_only", true), ("rime_expected", false)]);
+        let multi_digest = *blake3::hash(&multi_func).as_bytes();
+        let ok_entry = ImageEntry {
+            image_digest: multi_digest,
+            recipe_key: [0x33; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_entry_only".into(),
+            smem_bytes: 0,
+            uses_pdl: false,
+            required_features: 0,
+            reg_count: 32,
+            frame_bytes: 0,
+            cubin: multi_func.clone(),
+        };
+        let mut ok_bundle = KernelBundle::new();
+        ok_bundle.insert_verified(ok_entry).expect("exported kernel entry");
+        assert!(KernelBundle::decode_and_verify(&ok_bundle.encode()).is_ok());
+
         for (label, bad_cubin) in [
             ("sectionless_sht_null", minimal_elf_cubin()),
             ("metadata_only_nv_info", minimal_metadata_only_cubin("rime_expected")),
+            ("symtab_free_text", minimal_symtab_free_text_cubin("rime_expected")),
+            ("device_only_callee_no_sto_cuda_entry", multi_func),
             ("wrong_symbol_exec", minimal_elf_cubin_for_symbol("rime_other")),
         ] {
             let entry = ImageEntry {
@@ -994,6 +1118,15 @@ pub(crate) mod tests {
             assert!(
                 matches!(entry.verify(), Err(FfiError::InvalidBundle(_))),
                 "ImageEntry::verify must reject {label}"
+            );
+            let mut bad_bundle = KernelBundle::new();
+            bad_bundle.entries.insert(entry.image_digest, entry);
+            assert!(
+                matches!(
+                    KernelBundle::decode_and_verify(&bad_bundle.encode()),
+                    Err(FfiError::InvalidBundle(_))
+                ),
+                "KernelBundle::decode_and_verify must reject {label}"
             );
         }
 

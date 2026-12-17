@@ -24,13 +24,19 @@ const EIATTR_FRAME_SIZE: u8 = 0x11;
 const EIATTR_MIN_STACK_SIZE: u8 = 0x12;
 const EIATTR_REGCOUNT: u8 = 0x2f;
 
-/// Structured per-kernel resource metadata extracted directly from CUBIN ELF64 `.nv.info`.
+/// Structured per-kernel resource metadata extracted directly from CUBIN ELF64 `.nv.info`
+/// and `.symtab`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelCubinInfo {
     pub name: String,
     /// True iff the CUBIN contains a non-empty executable `SHT_PROGBITS | SHF_EXECINSTR`
-    /// `.text.<name>` section (not merely `.nv.info` resource metadata).
+    /// section containing this function's code (not merely `.nv.info` resource metadata).
     pub has_text: bool,
+    /// True iff `.symtab` exports `name` as a defined global/weak `STT_FUNC` symbol carrying
+    /// `STO_CUDA_ENTRY` (`0x10` in `st_other`) whose section is a non-empty executable
+    /// `SHT_PROGBITS | SHF_EXECINSTR` section with `[st_value..st_value + st_size]` in bounds.
+    /// Device-only callees (`.func`) have `is_kernel_entry == false`.
+    pub is_kernel_entry: bool,
     pub registers: u32,
     pub has_regcount: bool,
     pub frame_bytes: u32,
@@ -138,33 +144,26 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     }
     let section_name = |off: usize| -> &str { read_cstr(shstr, off) };
 
-    // Parse `.symtab` (`SHT_SYMTAB = 2`) + its linked `.strtab` so global `.nv.info` entries
-    // keyed by `(u32 sym_idx, u32 value)` resolve to the exact kernel symbol name.
+    // Parse `.symtab` (`SHT_SYMTAB = 2`) + its linked `.strtab` and optional `SHT_SYMTAB_SHNDX`
+    // (`18`) so both global `.nv.info` symbol references AND launchable CUDA kernel entries
+    // (`STT_FUNC` + `STB_GLOBAL`/`STB_WEAK` + `STO_CUDA_ENTRY` defined in executable text) are
+    // resolved accurately.
+    const SHT_PROGBITS: u32 = 1;
     const SHT_SYMTAB: u32 = 2;
-    let mut sym_names: Vec<String> = Vec::new();
-    if let Some(symtab) = sections.iter().find(|s| s.sh_type == SHT_SYMTAB) {
-        let entsize = if symtab.sh_entsize >= 24 { symtab.sh_entsize } else { 24 };
-        let strtab_bytes = sections
-            .get(symtab.sh_link as usize)
-            .and_then(|s| slice_checked(bytes, s.offset, s.size).ok())
-            .unwrap_or(&[]);
-        let sym_bytes = slice_checked(bytes, symtab.offset, symtab.size)?;
-        let count = sym_bytes.len() / entsize;
-        sym_names.reserve(count);
-        for idx in 0..count {
-            let st_name = read_u32(sym_bytes, idx * entsize)? as usize;
-            sym_names.push(read_cstr(strtab_bytes, st_name).to_string());
-        }
-    }
+    const SHT_SYMTAB_SHNDX: u32 = 18;
+    const SHF_EXECINSTR: u64 = 0x4;
+    const SHN_UNDEF: u16 = 0;
+    const SHN_LORESERVE: u16 = 0xff00;
+    const SHN_XINDEX: u16 = 0xffff;
+    const STT_FUNC: u8 = 2;
+    const STB_GLOBAL: u8 = 1;
+    const STB_WEAK: u8 = 2;
+    const STO_CUDA_ENTRY: u8 = 0x10;
 
-    // Map kernel name -> static shared bytes from `.nv.shared.<name>` and `.text.<name>` fallback regs.
     let mut static_smem: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut text_regs: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut kernels: std::collections::BTreeMap<String, KernelCubinInfo> =
         std::collections::BTreeMap::new();
-
-    const SHT_PROGBITS: u32 = 1;
-    const SHF_EXECINSTR: u64 = 0x4;
 
     for sec in &sections {
         let name = section_name(sec.name_off);
@@ -183,6 +182,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
             let entry = kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
                 name: kname.to_string(),
                 has_text: false,
+                is_kernel_entry: false,
                 registers: regs,
                 has_regcount: false,
                 frame_bytes: 0,
@@ -192,6 +192,89 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
             });
             if is_exec_progbits {
                 entry.has_text = true;
+            }
+        }
+    }
+
+    let mut sym_names: Vec<String> = Vec::new();
+    if let Some((symtab_idx, symtab)) = sections
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.sh_type == SHT_SYMTAB)
+    {
+        let entsize = if symtab.sh_entsize >= 24 { symtab.sh_entsize } else { 24 };
+        let strtab_bytes = sections
+            .get(symtab.sh_link as usize)
+            .and_then(|s| slice_checked(bytes, s.offset, s.size).ok())
+            .unwrap_or(&[]);
+        let shndx_bytes = sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB_SHNDX && s.sh_link as usize == symtab_idx)
+            .and_then(|s| slice_checked(bytes, s.offset, s.size).ok());
+        let sym_bytes = slice_checked(bytes, symtab.offset, symtab.size)?;
+        let count = sym_bytes.len() / entsize;
+        sym_names.reserve(count);
+        for idx in 0..count {
+            let off = idx * entsize;
+            let st_name = read_u32(sym_bytes, off)? as usize;
+            let st_info = sym_bytes[off + 4];
+            let st_other = sym_bytes[off + 5];
+            let st_shndx = read_u16(sym_bytes, off + 6)?;
+            let st_value = read_u64(sym_bytes, off + 8)? as usize;
+            let st_size = read_u64(sym_bytes, off + 16)? as usize;
+            let sym_name = read_cstr(strtab_bytes, st_name).to_string();
+            sym_names.push(sym_name.clone());
+
+            if sym_name.is_empty() || (st_info & 0x0f) != STT_FUNC {
+                continue;
+            }
+            let resolved_shndx: Option<usize> = if st_shndx == SHN_XINDEX {
+                shndx_bytes
+                    .and_then(|tb| read_u32(tb, idx * 4).ok())
+                    .map(|v| v as usize)
+            } else if st_shndx != SHN_UNDEF && st_shndx < SHN_LORESERVE {
+                Some(st_shndx as usize)
+            } else {
+                None
+            };
+            let Some(shndx) = resolved_shndx else {
+                continue;
+            };
+            let Some(sec) = sections.get(shndx) else {
+                continue;
+            };
+            if sec.sh_type != SHT_PROGBITS || (sec.sh_flags & SHF_EXECINSTR) == 0 || sec.size == 0 {
+                continue;
+            }
+            let _ = slice_checked(bytes, sec.offset, sec.size)?;
+            if st_value >= sec.size
+                || st_value
+                    .checked_add(st_size)
+                    .is_none_or(|end| end > sec.size)
+            {
+                continue;
+            }
+            let bind = st_info >> 4;
+            let exported_entry =
+                (bind == STB_GLOBAL || bind == STB_WEAK) && (st_other & STO_CUDA_ENTRY) != 0;
+            let regs = text_regs
+                .get(&sym_name)
+                .copied()
+                .unwrap_or(sec.sh_info >> 24);
+            let entry = kernels.entry(sym_name.clone()).or_insert_with(|| KernelCubinInfo {
+                name: sym_name,
+                has_text: false,
+                is_kernel_entry: false,
+                registers: regs,
+                has_regcount: false,
+                frame_bytes: 0,
+                min_stack_bytes: 0,
+                static_smem_bytes: 0,
+                max_threads: None,
+            });
+            entry.has_text = true;
+            if exported_entry {
+                entry.is_kernel_entry = true;
             }
         }
     }
@@ -253,6 +336,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                     let entry = kernels.entry(kname.clone()).or_insert_with(|| KernelCubinInfo {
                         name: kname.clone(),
                         has_text: false,
+                        is_kernel_entry: false,
                         registers: text_regs.get(&kname).copied().unwrap_or(0),
                         has_regcount: false,
                         frame_bytes: 0,
@@ -464,6 +548,130 @@ mod tests {
         assert!(!parsed_no_reg.kernels[0].has_regcount);
         assert_eq!(parsed_no_reg.kernels[0].min_stack_bytes, 168);
         assert_eq!(parsed_no_reg.kernels[0].frame_bytes, 344);
+    }
+
+    #[test]
+    fn multi_function_cubin_marks_only_sto_cuda_entry_defined_in_exec_text() {
+        let mut shstr = vec![0u8];
+        let shstr_off_name = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab\0");
+        let strtab_off_name = shstr.len() as u32;
+        shstr.extend_from_slice(b".strtab\0");
+        let symtab_off_name = shstr.len() as u32;
+        shstr.extend_from_slice(b".symtab\0");
+        let text_k_name = shstr.len() as u32;
+        shstr.extend_from_slice(b".text.my_kernel\0");
+        let text_d_name = shstr.len() as u32;
+        shstr.extend_from_slice(b".text.my_callee\0");
+        let rodata_name = shstr.len() as u32;
+        shstr.extend_from_slice(b".rodata\0");
+
+        let mut strtab = vec![0u8];
+        let add_str = |buf: &mut Vec<u8>, s: &str| -> u32 {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            off
+        };
+        let s_kernel = add_str(&mut strtab, "my_kernel");
+        let s_callee = add_str(&mut strtab, "my_callee");
+        let s_local = add_str(&mut strtab, "local_entry");
+        let s_undef = add_str(&mut strtab, "undef_entry");
+        let s_rodata = add_str(&mut strtab, "rodata_entry");
+
+        let mut symtab = Vec::new();
+        let push_sym =
+            |buf: &mut Vec<u8>, name: u32, info: u8, other: u8, shndx: u16, val: u64, sz: u64| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.push(info);
+                buf.push(other);
+                buf.extend_from_slice(&shndx.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+            };
+        // Section indices: 0=NULL, 1=.shstrtab, 2=.strtab, 3=.symtab, 4=.text.my_kernel,
+        // 5=.text.my_callee, 6=.rodata.
+        push_sym(&mut symtab, 0, 0, 0, 0, 0, 0); // STN_UNDEF
+        push_sym(&mut symtab, s_kernel, (1 << 4) | 2, 0x10, 4, 0, 16); // global STT_FUNC + STO_CUDA_ENTRY
+        push_sym(&mut symtab, s_callee, (1 << 4) | 2, 0x00, 5, 0, 16); // global STT_FUNC device callee (no STO_CUDA_ENTRY)
+        push_sym(&mut symtab, s_local, 2, 0x10, 4, 0, 16); // STB_LOCAL (not exported)
+        push_sym(&mut symtab, s_undef, (1 << 4) | 2, 0x10, 0, 0, 0); // SHN_UNDEF
+        push_sym(&mut symtab, s_rodata, (1 << 4) | 2, 0x10, 6, 0, 16); // non-exec .rodata
+
+        let text_k = [0u8; 16];
+        let text_d = [0u8; 16];
+        let rodata = [0u8; 16];
+
+        let mut payload = Vec::new();
+        let off_shstr = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&shstr);
+        let off_strtab = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&strtab);
+        while payload.len() % 8 != 0 {
+            payload.push(0);
+        }
+        let off_symtab = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&symtab);
+        let off_tk = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&text_k);
+        let off_td = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&text_d);
+        let off_ro = 64u64 + payload.len() as u64;
+        payload.extend_from_slice(&rodata);
+        let shoff = 64u64 + payload.len() as u64;
+
+        let mut elf = Vec::new();
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        elf.extend_from_slice(&[0u8; 9]);
+        elf.extend_from_slice(&2u16.to_le_bytes());
+        elf.extend_from_slice(&EM_CUDA.to_le_bytes());
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&shoff.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&7u16.to_le_bytes());
+        elf.extend_from_slice(&1u16.to_le_bytes());
+        elf.extend_from_slice(&payload);
+
+        let push_shdr = |buf: &mut Vec<u8>,
+                         name: u32,
+                         ty: u32,
+                         flags: u64,
+                         off: u64,
+                         sz: u64,
+                         link: u32,
+                         entsize: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&link.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+            buf.extend_from_slice(&entsize.to_le_bytes());
+        };
+        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, shstr_off_name, 3, 0, off_shstr, shstr.len() as u64, 0, 0);
+        push_shdr(&mut elf, strtab_off_name, 3, 0, off_strtab, strtab.len() as u64, 0, 0);
+        push_shdr(&mut elf, symtab_off_name, 2, 0, off_symtab, symtab.len() as u64, 2, 24);
+        push_shdr(&mut elf, text_k_name, 1, 0x6, off_tk, text_k.len() as u64, 0, 0);
+        push_shdr(&mut elf, text_d_name, 1, 0x6, off_td, text_d.len() as u64, 0, 0);
+        push_shdr(&mut elf, rodata_name, 1, 0x2, off_ro, rodata.len() as u64, 0, 0);
+
+        let info = inspect_cubin(&elf).unwrap();
+        let find = |n: &str| info.kernels.iter().find(|k| k.name == n);
+        assert!(find("my_kernel").is_some_and(|k| k.has_text && k.is_kernel_entry));
+        assert!(find("my_callee").is_some_and(|k| k.has_text && !k.is_kernel_entry));
+        assert!(find("local_entry").is_some_and(|k| k.has_text && !k.is_kernel_entry));
+        assert!(find("undef_entry").is_none());
+        assert!(find("rodata_entry").is_none());
     }
 
     #[test]

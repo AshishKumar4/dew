@@ -35,6 +35,7 @@ class PtxasProbe(TypedDict):
 
 class KernelCubinDict(TypedDict):
     name: str
+    is_kernel_entry: bool
     registers: int
     has_regcount: bool
     frame_bytes: int

@@ -494,18 +494,7 @@ fn assemble_and_inspect<'py>(
     )?;
     out.set_item("assembler_digest", to_hex(&assembled.assembler.digest()))?;
 
-    let kernels = pyo3::types::PyList::empty(py);
-    for k in &assembled.info.kernels {
-        let kd = PyDict::new(py);
-        kd.set_item("name", &k.name)?;
-        kd.set_item("registers", k.registers)?;
-        kd.set_item("has_regcount", k.has_regcount)?;
-        kd.set_item("frame_bytes", k.frame_bytes)?;
-        kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
-        kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
-        kd.set_item("max_threads", k.max_threads)?;
-        kernels.append(kd)?;
-    }
+    let kernels = kernel_cubin_list_to_py(py, &assembled.info.kernels)?;
     out.set_item("kernels", kernels)?;
 
     let notes = pyo3::types::PyList::empty(py);
@@ -532,25 +521,33 @@ fn assemble_and_inspect<'py>(
     Ok(out)
 }
 
-/// Inspects an existing ELF64 CUBIN binary directly in Rust.
-#[pyfunction]
-fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py, PyDict>> {
-    let info = inspect_cubin(cubin).map_err(val_err)?;
-    let out = PyDict::new(py);
-    out.set_item("elf_flags", info.elf_flags)?;
-    let kernels = pyo3::types::PyList::empty(py);
-    for k in info.kernels {
+fn kernel_cubin_list_to_py<'py>(
+    py: Python<'py>,
+    kernels: &[rime_ptx::cubin::KernelCubinInfo],
+) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    let list = pyo3::types::PyList::empty(py);
+    for k in kernels {
         let kd = PyDict::new(py);
-        kd.set_item("name", k.name)?;
+        kd.set_item("name", &k.name)?;
+        kd.set_item("is_kernel_entry", k.is_kernel_entry)?;
         kd.set_item("registers", k.registers)?;
         kd.set_item("has_regcount", k.has_regcount)?;
         kd.set_item("frame_bytes", k.frame_bytes)?;
         kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
         kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
         kd.set_item("max_threads", k.max_threads)?;
-        kernels.append(kd)?;
+        list.append(kd)?;
     }
-    out.set_item("kernels", kernels)?;
+    Ok(list)
+}
+
+/// Inspects an existing ELF64 CUBIN binary directly in Rust.
+#[pyfunction]
+fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let info = inspect_cubin(cubin).map_err(val_err)?;
+    let out = PyDict::new(py);
+    out.set_item("elf_flags", info.elf_flags)?;
+    out.set_item("kernels", kernel_cubin_list_to_py(py, &info.kernels)?)?;
     Ok(out)
 }
 

@@ -1202,6 +1202,60 @@ def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.Compi
             img_a.kernels[0].frame_bytes,
         )
 
+    # Real ptxas multi-function CUBIN (kernel entry + non-entry device callee): accept the exported
+    # kernel entry (`STO_CUDA_ENTRY`) and reject its device-only callee at both install and restore.
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    multi_ptx = """.version 8.0
+.target sm_90a
+.address_size 64
+.visible .func (.param .u32 ret_val) rime_device_callee (.param .u32 x) {
+    .reg .u32 %r<2>;
+    ld.param.u32 %r0, [x];
+    add.u32 %r1, %r0, 1;
+    st.param.u32 [ret_val], %r1;
+    ret;
+}
+.visible .entry rime_entry_kernel_ (.param .u64 out_ptr) {
+    .reg .u64 %rd0;
+    .reg .u32 %r0;
+    .param .u32 p_in;
+    .param .u32 p_out;
+    ld.param.u64 %rd0, [out_ptr];
+    st.param.u32 [p_in], 41;
+    call.uni (p_out), rime_device_callee, (p_in);
+    ld.param.u32 %r0, [p_out];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+"""
+    assembled = _rime.assemble_and_inspect(
+        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), ["-O0"]
+    )
+    multi_cubin = assembled["cubin"]
+    by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(multi_cubin)["kernels"]}
+    assert by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+    assert by_name["rime_device_callee"]["is_kernel_entry"] is False
+
+    multi_recipe = "22" * 32
+    multi_digest = _rime.install_verified_image(
+        multi_cubin, multi_recipe, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+    )
+    multi_bundle = _rime.export_kernel_bundle([multi_digest])
+    assert _rime.install_kernel_bundle(multi_bundle) == 1
+
+    with pytest.raises(ValueError):
+        _rime.install_verified_image(
+            multi_cubin, multi_recipe, "sm_90a", "rime_device_callee", 0, 16, 0
+        )
+    # Same-length entry_symbol rewrite keeps bundle framing and image_digest intact so restore
+    # must reject specifically because `rime_device_callee` lacks `STO_CUDA_ENTRY`.
+    assert b"rime_entry_kernel_" in multi_bundle
+    callee_bundle = multi_bundle.replace(b"rime_entry_kernel_", b"rime_device_callee", 1)
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(callee_bundle)
+    with pytest.raises(ValueError):
+        _rime.install_bundle_refs(callee_bundle)
+
 
 def _assert_bundle_and_legacy_abi_refusal(
     exec_pkg: ahead.Executable, img_a: _rime.CompiledKernelImage
