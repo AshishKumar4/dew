@@ -1816,7 +1816,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
     and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched, product_parts
+    from dew.nn.kernels.gemm_route import parts_route, product_parts
 
     held = _held(group_sizes)
 
@@ -1834,17 +1834,16 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             epilogue_arrays, epilogue_axes, dtypes, several=several, transpose_rhs=transpose_rhs,
             interpret=interpret, precision=precision, dense=dense, paired=paired, first=first, gather=gather,
             scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained)
-        formed = counts is not None and _parts_launched(*own(formed=True), whole=whole)
-        if (counts is not None and not formed and prologue is None and paired is None and scatter is None
-                and not several and not chained and _parts_launched(*_gemm_call(
-                    # A user's epilogue runs on the last part alone, handed its whole output there where
-                    # no fragment computes it (`grouped_matmul._output_launch`): the parts launch as the
-                    # product's own.
-                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
-                    *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)),
-                    dtypes, several=False, transpose_rhs=transpose_rhs,
-                    interpret=interpret, precision=precision, dense=dense, paired=None, first=first,
-                    gather=gather, scatter=None, summed_as=summed_as), whole=whole)):
+        # A user's epilogue runs on the last part alone, handed its whole output there where no fragment
+        # computes it (`grouped_matmul._output_launch`): the parts launch as the product's own.
+        parts = None if (prologue is not None or paired is not None or scatter is not None or several
+                         or chained) else functools.partial(
+            _gemm_call, lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes, None, (), (),
+            *((None, (), ()) if visible_epilogue else (epilogue, epilogue_arrays, epilogue_axes)), dtypes,
+            several=False, transpose_rhs=transpose_rhs, interpret=interpret, precision=precision, dense=dense,
+            paired=None, first=first, gather=gather, scatter=None, summed_as=summed_as)
+        formed, apart = parts_route(own, counts, whole, parts)
+        if apart:
             def part(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes):
                 visible = visible_epilogue and epilogue is not None and epilogue is not _added
                 return _gemm(left, right, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
