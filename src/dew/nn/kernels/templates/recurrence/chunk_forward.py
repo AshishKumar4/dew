@@ -40,6 +40,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     multiplies,
     padded_widths,
     per_key_refusal,
+    walks_table,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.states import _states
@@ -81,15 +82,15 @@ def resets(starts, length: int, chunk: int, *, decays: bool, forked: bool) -> bo
 
 
 def _aligned_runs(starts, bound: int, chunk: int) -> jax.Array:
-    """The walks' table (`Walked`, `[B * N, 7]`) of a packed call laid on its rows' own chunks, its documents
-    started by resets (`resets`): each row's runs, a run from a chunk a document starts in (and the row's
-    first) to the chunk before the next such chunk, at most `N = min(bound + 1, chunks a row)` a row (a later
-    start chunk walked through, its reset a decay). A reset kills the memory a chunk enters, so a run's
-    walk need not take the memory the chunk before it left: it starts from none. Where its first chunk's
-    first start lies past its first token, that chunk's rows before it read the memory the run before it
-    leaves, which that run stores, walking the chunk as its last (`quiet_last`), and this run stores nothing
-    there (`quiet_first`); its own memory at the chunk's end is the same either way, the reset having
-    killed what entered. The row's first run takes its memory and its last gives it."""
+    """The walks' table (`Walked`, `[B * N, 8]`, `walks_table`) of a packed call laid on its rows' own
+    chunks, its documents started by resets (`resets`): each row's runs, a run from a chunk a document starts
+    in (and the row's first) to the chunk before the next such chunk, at most `N = min(bound + 1, chunks a
+    row)` a row (a later start chunk walked through, its reset a decay). A reset kills the memory a chunk
+    enters, so a run's walk need not take the memory the chunk before it left: it starts from none. Where
+    its first chunk's first start lies past its first token, that chunk's rows before it read the memory the
+    run before it leaves, which that run stores, walking the chunk as its last (`quiet_last`), and this run
+    stores nothing there (`quiet_first`); its own memory at the chunk's end is the same either way, the
+    reset having killed what entered. The row's first run takes its memory and its last gives it."""
     batch, length = starts.shape
     per_row = length // chunk
     count = min(bound + 1, per_row)
@@ -109,17 +110,17 @@ def _aligned_runs(starts, bound: int, chunk: int) -> jax.Array:
     tail = jnp.take_along_axis(split, after, axis=1)
     last = jnp.where(after < per_row, after - 1 + tail, per_row - 1)
     index = jnp.arange(count)[None, :]
-    return tables.packed(Walked(
+    return walks_table(Walked._make([
         *(x.reshape(-1) for x in (
             jnp.where(live, rows * per_row + first, 0), jnp.where(live, last - first + 1, 0),
             jnp.broadcast_to(rows, first.shape), live & (index == 0), live & (after >= per_row),
             live & (index > 0) & jnp.take_along_axis(split, jnp.minimum(first, per_row), axis=1),
-            live & tail))))
+            live & tail)), jnp.zeros(batch * count, jnp.int32)]))
 
 
 def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=None, *, chunk: int,
             forked: bool = False, aligned: bool = False):
-    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 7], laid, unlaid)`, each
+    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 8], laid, unlaid)`, each
     chunk's tokens, each sequence's walk (`Walked`; `_states`), and the maps from `[B, T, ...]` to the
     chunks' rows
     `[chunks * C, ...]` (a chunk's rows past its tokens zero) and back. An aligned call's chunks are its
@@ -138,7 +139,7 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
             none = np.zeros(batch)
             sequences = jnp.asarray(tables.packed(Walked(
                 np.arange(batch) * (length // chunk), np.full(batch, length // chunk), np.arange(batch),
-                np.ones(batch), np.ones(batch), none, none), np), jnp.int32)
+                np.ones(batch), np.ones(batch), none, none, np.full(batch, batch)), np), jnp.int32)
         return (chunks, jnp.full((chunks,), chunk, jnp.int32), sequences,
                 lambda x: x.reshape(tokens, *x.shape[2:]), lambda x: x.reshape(batch, length, *x.shape[1:]))
     if starts is None:
@@ -152,17 +153,17 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
     sizes = -(-span.tokens // chunk)
     live = span.tokens > 0
     none = jnp.zeros_like(sizes)
-    sequences = tables.packed(Walked(jnp.cumsum(sizes) - sizes, sizes, span.memory,
-                                     live & (span.takes == 1), live & (span.gives == 1), none, none))
+    sequences = walks_table(Walked(jnp.cumsum(sizes) - sizes, sizes, span.memory,
+                                   live & (span.takes == 1), live & (span.gives == 1), none, none, none))
     if forked:
         # A row's documents' chunks follow one another (`cu_seqlens`' order): its walk their first's on.
         row = jnp.clip(span.memory, 0, batch - 1)
         opening = jax.ops.segment_min(jnp.where(live, jnp.cumsum(sizes) - sizes, chunks), row,
                                       num_segments=batch)
         walked = jax.ops.segment_sum(jnp.where(live, sizes, 0), row, num_segments=batch)
-        sequences = tables.packed(Walked(opening, walked, jnp.arange(batch), jnp.ones(batch, jnp.int32),
-                                         jnp.ones(batch, jnp.int32), jnp.zeros(batch, jnp.int32),
-                                         jnp.zeros(batch, jnp.int32)))
+        sequences = walks_table(Walked(opening, walked, jnp.arange(batch), jnp.ones(batch, jnp.int32),
+                                       jnp.ones(batch, jnp.int32), jnp.zeros(batch, jnp.int32),
+                                       jnp.zeros(batch, jnp.int32), jnp.zeros(batch, jnp.int32)))
     place = jnp.arange(chunk)
     real = (place[None, :] < taken[:, None]).reshape(-1)
     index = jnp.where(real, (table.start[:, None] + place[None, :]).reshape(-1), tokens)

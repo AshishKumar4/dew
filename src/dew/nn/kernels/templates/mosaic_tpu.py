@@ -724,9 +724,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # A core's scalar is its own: no lanes to read alike.
         return value
 
-    def stream(self, streams, views, lo, hi, *, again=None) -> None:
+    def stream(self, streams, views, lo, hi, *, again=None, counted=0) -> None:
         # No producer role: the walk issues its own copies.
-        del streams, views, lo, hi, again
+        del streams, views, lo, hi, again, counted
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,

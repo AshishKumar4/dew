@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels import recurrence_algebra as algebra, tables
+from dew.nn.kernels import recurrence_algebra as algebra
 from dew.nn.kernels.templates import corrections, mosaic_sm100, operands, product
 from dew.nn.kernels.templates.operands import Issuer
 from dew.nn.kernels.templates.recurrence.mainloop import (
@@ -18,7 +18,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Held,
     Operand,
     Tiles,
-    Walked,
     column_sums,
     column_sums_scratch,
     f32,
@@ -26,9 +25,10 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     held_tile,
     launch_kernel,
     lowered_once,
+    memory_walking,
     product_fragments,
+    program_walks,
     role_tiles,
-    sequence_live,
     sequence_walk,
     staging_tiles,
     stored_unless,
@@ -36,7 +36,9 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_tile,
     stream_views,
     table_held,
+    walk_lanes,
     walk_stores,
+    walked_live,
 )
 from dew.nn.kernels.templates.recurrence.state_checkpoint import memory_landing, memory_stored, memory_stores
 from dew.nn.kernels.templates.recurrence.table import (
@@ -329,26 +331,28 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     width, value_width, family = call.width, call.value_width, call.family
     plain, key_width, walk_call = walked_keys(call, tiles, table)
     slices, walkers, walked_width = key_width // call.block, tiles.walkers, bv * tiles.walkers
-    batch = h0.shape[0] // (call.heads * width)
-    initial = Operand(h0.shape[0], 1, jnp.dtype(jnp.float32))
-
+    batch, initial = h0.shape[0] // (call.heads * width), Operand(h0.shape[0], 1, jnp.dtype(jnp.float32))
     # Where the keys take the write gate, the corrected values are the values as given: none stored.
     stores_corrected = not (call.gated_keys or plain)
+    bound = sequences.shape[0]
+    lanes = walk_lanes(call, call.heads * (value_width // walked_width) * (width // key_width), bound,
+                       loops=table is None and not kept)
 
     def program(at, k_ref, w_ref, u_ref, *refs, streams, staging, landing):
         prefix_refs, (beta_ref, h0_ref, seq_ref, taken_ref, *refs) = refs[:len(prefix)], refs[len(prefix):]
         table_refs, (h_ref, *outputs), stored_ref = program_refs(table, refs)
         corrected_ref, final_ref = outputs if stores_corrected else (None, *outputs)
-        j, s, h = at["blocks"], at["sequences"], at["heads"]
+        j, lane, h = at["blocks"], at["sequences"], at["heads"]
         key_start = at['key_blocks'] * key_width if key_width != width else 0
-        sequence = tables.unpacked(Walked, lambda i: family.entry_of(seq_ref.at[s], i))
-        row = sequence.row
         roled = role_tiles(staging, landing, walkers)
         memory = functools.partial(_memory_row, call, h, key_start)
         walked = j * walked_width
-        chunks, entering = _state_streams(call, streams, k_ref, w_ref, u_ref, h0_ref, h, key_start, walked,
-                                         key_width, walked_width, lambda i: memory(row, i), slices,
-                                         keys, keyed, held, values, initial)
+        chunks = _state_streams(call, streams, k_ref, w_ref, u_ref, h, key_start, walked, key_width,
+                                walked_width, keys, keyed, held, values)
+
+        walking = memory_walking(call, streams['once'], 'initial', initial, h0_ref, final_ref, memory, walked,
+                                 walked_width, slices, bv)
+        walks, row = program_walks(seq_ref, lane, lanes, bound, family.entry_of, walking)
 
         prefetch = (functools.partial(_prefetched_ends, call, prefix_refs, h) if call.per_key
                     else functools.partial(_prefetched, walk_call, prefix_refs,
@@ -356,13 +360,14 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         # Each key slice's part of the memory and, where stored, the corrected values, a store each in flight.
         before_store = walk_stores(family, memory_stores(walk_call) + int(stores_corrected))
 
-        def step(role):
+        def step(role, sequence):
             (staged, scratch), lands = roled(role)
             issue = Issuer(call, {"corrected": staged[0], "write": staged[-1]})
             column = walked + role * bv
-            return functools.partial(_states_step, lands, issue, scratch, column, role)
+            return functools.partial(_states_step, lands, issue, scratch, column, role, sequence)
 
-        def _states_step(lands, issue, scratch, column, role, n, slots, state, accumulators, loaded):
+        def _states_step(lands, issue, scratch, column, role, sequence, n, slots, state, accumulators,
+                         loaded):
             span = pl.ds(n * chunk, chunk)
             turned_loads = table_refs[1] if table is not None and table.turning is not None else None
             load_scale = turn_load_scale(family, turned_loads, n)
@@ -413,10 +418,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             state = algebra.carried(state, key_tile, gated, decay, held.dtype, issue, last=separate)
             return state, accumulators
 
-        sequence_walk(walk_call, initial, 'initial', entering, chunks, step, sequence,
-                      lambda role, i: final_ref.at[pl.ds(memory(row, i), call.block),
-                                                   pl.ds(walked + role * bv, bv)], bv,
-                      prefetch=prefetch, keeps=kept,
+        sequence_walk(walk_call, initial, 'initial', chunks, step, walks, bv, prefetch=prefetch, keeps=kept,
                       landing=lambda role: roled(role)[1].get('final'), walkers=walkers,
                       producer=call.producer(_states),
                       table=taken_by(table, table_refs, stored_ref, call, h, lambda role: walked + role * bv,
@@ -424,8 +426,8 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
 
     inputs = (k, k if w is None else w, u, *prefix, beta, h0, sequences, taken)
     launched, stored = stored_split(table, _states_launched(
-        program, call, tiles, delta, keys, values, batch, sequences.shape[0], stores_corrected, table,
-        walks=len(inputs) - 2, walk_call=walk_call, kept=kept)(*inputs,
+        program, call, tiles, delta, keys, values, batch, lanes, stores_corrected, table,
+        walks=len(inputs) - 2, walk_call=walk_call, kept=kept, looping=lanes < bound)(*inputs,
                                                               *(() if table is None else table.operands)))
     if stores_corrected:
         return (*launched, stored)
@@ -434,28 +436,26 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     return h, u, final, stored
 
 
-def _state_streams(call, streams, k, w, u, h0, head, key_start, walked, key_width, walked_width,
-                   first_row, slices, keys, keyed, held, values, initial):
-    """A state's time stream and its single initial-memory stream for this key/value rectangle."""
+def _state_streams(call, streams, k, w, u, head, key_start, walked, key_width, walked_width, keys, keyed,
+                   held, values):
+    """A state's time streams for this key/value rectangle, opened at their views."""
     operands = {'keys': keys.views(k, 0, call.rows, head // keyed * call.width + key_start, key_width),
                 'values': values.views(u, 0, call.rows, head * call.value_width + walked, walked_width)}
     if call.delta:
         operands['w'] = held.views(w, 0, call.rows, head * call.width, call.width)
-    entering = {f'initial{i}': initial.views(h0, first_row(i), call.block, walked, walked_width)
-                for i in range(slices)}
-    operands, entering = stream_views(**operands), stream_views(**entering)
-    return ((call.family.opened(streams['walked'], operands), operands),
-            (call.family.opened(streams['once'], entering), entering))
+    operands = stream_views(**operands)
+    return call.family.opened(streams['walked'], operands), operands
 
 
 def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Operand, values: Operand,
                      batch: int, sequences: int, stores_corrected: bool, table: Table | None, *, walks: int,
-                     walk_call: Call, kept: bool = False):
+                     walk_call: Call, kept: bool = False, looping: bool = False):
     """`_states`' `program` launched (`launch_kernel`): its outputs (the memories, the corrected values where
     it stores them, the final memories, and a forked call's stored slots where its `table` holds any), its
     streamed blocks and its initial memories' at `tiles`, its staging and landing tiles (a stored slot's,
     `table_landing`) and what its final memories' landing waits after (`final_memory_landing`), its walk
-    over `sequences` (its walks' table the `walks`-th operand, `sequence_live`) and its register model
+    over `sequences` lanes (a sequence each, its walks' table the `walks`-th operand, `sequence_live`; or,
+    `looping`, each lane's live sequences in turn, `lane_walks`) and its register model
     (`_states_held`, `table_held`); the memory its walk keeps in its issuer's memory where `kept` (`_kept`),
     a key slice's sums each (`sums`)."""
     chunk = call.chunk
@@ -475,7 +475,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     landing = {**memory_landing(walk_call, bv),
                **({"corrected": held.landing(chunk, bv)} if stores_corrected else {}), **final_landing,
                **table_landing(call, table is not None and table.held > 0, bv)}
-    # A sequence's chunks, the mean over the laid sequences; two products a chunk.
+    # A program's chunks, the mean over its lanes; two products a chunk.
     steps = call.chunks / sequences
     # A sequence and head's programs adjacent in the launch's order (its last axes the hardware's fastest), so
     # its value blocks read its keys and its key blocks its values while L2 holds them, as fla's chunk_fwd_h
@@ -486,7 +486,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                          grid_names=tuple(grid), blocks=blocks, stages=tiles.stages,
                          ringed=True, walks_roles=True,
-                         live=sequence_live(walks),
+                         live=walked_live(walks, looping),
                          steps=steps, model=(2 if call.unit_write and not stores_corrected else 4) * chunk
                          * walk_call.width * walked_width * steps,
                          consumers=tiles.walkers, staging=staging,
