@@ -126,7 +126,7 @@ pub fn saturate_ruleset(
             resolved_env.clear();
             resolved_env.reserve(raw_env.len());
             for (vi, &v) in raw_env.iter().enumerate() {
-                if (v & TEMP_VEC_TAG) != 0 {
+                if rule.var_sorts[vi].is_vec_sort() && (v & TEMP_VEC_TAG) != 0 {
                     let tidx = (v & !TEMP_VEC_TAG) as usize;
                     let interned = match rule.var_sorts[vi] {
                         Sort::I64Vec => {
@@ -195,16 +195,17 @@ fn search_rule(
 
     if rule.subplans.is_empty() {
         if cursor_epoch == 0 {
-            let mut ok = true;
-            for prim in &rule.zero_atom_prims {
-                if !eval_prim_readonly(egraph, prim, &mut env, true, buf) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                push_match(buf, rule_idx, &env, &witnesses);
-            }
+            exec_plan_steps(
+                egraph,
+                rule_idx,
+                &rule.zero_atom_steps,
+                0,
+                cursor_epoch,
+                true,
+                &mut env,
+                &mut witnesses,
+                buf,
+            );
         }
         buf.scratch_env = env;
         buf.scratch_witnesses = witnesses;
@@ -328,6 +329,7 @@ fn exec_plan_steps(
             table,
             epoch_filter,
             prefix_mask,
+            prefix_vec_mask,
             prefix_slots,
             self_eqs,
             binds,
@@ -348,8 +350,9 @@ fn exec_plan_steps(
                 let Some(v) = eval_slot_readonly(egraph, slot, env) else {
                     return;
                 };
-                if (v & TEMP_VEC_TAG) != 0 {
+                if (*prefix_vec_mask & (1u16 << i)) != 0 && (v & TEMP_VEC_TAG) != 0 {
                     // An un-interned temporary vector cannot exist in any committed table row.
+                    // Guard strictly on vector columns so negative `i64`/`f64` scalars match.
                     return;
                 }
                 key_vals[i] = v;
@@ -462,12 +465,12 @@ fn exec_plan_steps(
             step,
             inverse_vec_of,
             out_already_bound,
-            elem_bound_mask,
+            elem_already_bound,
         } => {
             let ok = if *inverse_vec_of {
                 match step {
                     PrimStep::VecOf { sort, elems, out } => {
-                        eval_vec_of_inverse(egraph, *sort, elems, out, env, *elem_bound_mask, buf)
+                        eval_vec_of_inverse(egraph, *sort, elems, out, env, elem_already_bound, buf)
                     }
                     _ => false,
                 }
@@ -802,7 +805,7 @@ pub fn eval_vec_of_inverse(
     elems: &[Slot],
     out: &Slot,
     env: &mut [Val],
-    elem_bound_mask: u64,
+    elem_already_bound: &[bool],
     buf: &MatchBuffer,
 ) -> bool {
     let Some(vid) = eval_slot_readonly(egraph, out, env) else {
@@ -816,7 +819,7 @@ pub fn eval_vec_of_inverse(
             }
             for (i, slot) in elems.iter().enumerate() {
                 let val = slice[i] as Val;
-                let already_bound = i < 64 && (elem_bound_mask & (1u64 << i)) != 0;
+                let already_bound = elem_already_bound[i];
                 if !bind_or_check_slot(egraph, slot, val, env, already_bound) {
                     return false;
                 }
@@ -830,7 +833,7 @@ pub fn eval_vec_of_inverse(
             }
             for (i, slot) in elems.iter().enumerate() {
                 let val = slice[i] as Val;
-                let already_bound = i < 64 && (elem_bound_mask & (1u64 << i)) != 0;
+                let already_bound = elem_already_bound[i];
                 if !bind_or_check_slot(egraph, slot, val, env, already_bound) {
                     return false;
                 }

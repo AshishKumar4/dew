@@ -42,6 +42,11 @@ impl Sort {
     }
 
     #[inline]
+    pub const fn is_vec_sort(self) -> bool {
+        matches!(self, Self::I64Vec | Self::TermVec)
+    }
+
+    #[inline]
     pub const fn eq_sort_index(self) -> Option<usize> {
         match self {
             Self::Term => Some(0),

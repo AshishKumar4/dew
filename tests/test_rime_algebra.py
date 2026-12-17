@@ -138,6 +138,14 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     literals, expected = cost.region_contract(region, roots=roots)
     nodes, seeds, root_refs = builder.build()
 
+    unchecked = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
+        exact=False, checked=False, exact_step_budget=50_000,
+        literals=literals, expected_roots=expected,
+    )
+    assert unchecked["certified_global"] is False
+    assert unchecked["solver_within_tol"] is False
     greedy = _rime.native_algebra_saturate_and_extract(
         nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
         target_h100, "fused", leaves, params, root_name="main",
@@ -162,6 +170,7 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
         exact=False, checked=True, exact_step_budget=0,
         literals=literals, expected_roots=expected,
     )
+    assert bnb["certified_global"] is True and milp["certified_global"] is True
     assert milp["verdict_telemetry"]["solved"] >= 1
     assert checked_milp["verdict_telemetry"]["solved"] >= 1
 

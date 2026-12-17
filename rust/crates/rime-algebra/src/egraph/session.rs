@@ -751,7 +751,6 @@ impl NativeSession {
         depth: usize,
         saturation: Saturation,
     ) -> Result<SaturationReport, AlgebraError> {
-        const FACT_MAX_ITERS: usize = 64;
         let (node_limit, iter_limit) = saturation.checked_limits(equations, depth)?;
         let mut fact_cursors = vec![0u32; fact_rulesets.len()];
         let mut step_cursors = vec![0u32; step_rulesets.len()];
@@ -766,10 +765,10 @@ impl NativeSession {
             if fact_rulesets.is_empty() {
                 return;
             }
-            for _ in 0..FACT_MAX_ITERS {
+            loop {
                 let mut any = false;
                 for (i, rs) in fact_rulesets.iter().enumerate() {
-                    let res = saturate_ruleset(eg, rs, &mut cursors[i], FACT_MAX_ITERS, usize::MAX, buf);
+                    let res = saturate_ruleset(eg, rs, &mut cursors[i], usize::MAX, usize::MAX, buf);
                     any |= res.changed;
                 }
                 if !any {

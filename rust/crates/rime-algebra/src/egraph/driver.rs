@@ -173,8 +173,8 @@ pub fn native_extract_from_egraph(
     let mut final_work = greedy_work.clone();
     let mut final_seq_work = greedy_seq_work.clone();
     let mut final_extra = greedy_main_ex + greedy_seq_ex;
-    let mut solver_within_tol = !(exact || checked);
-    let mut certified_global = !(exact || checked);
+    let mut solver_within_tol = false;
+    let mut certified_global = false;
     let mut verdict_telemetry = VerdictTelemetry::default();
 
     if exact || checked {
@@ -412,7 +412,7 @@ pub fn native_saturate_and_extract_region_full(
         let builtins = builtin_term_rulesets();
         let mut c_facts = 0u32;
         let mut buf = MatchBuffer::default();
-        let _ = saturate_ruleset(&mut sess.egraph, &builtins["rs_facts"], &mut c_facts, 64, usize::MAX, &mut buf);
+        let _ = saturate_ruleset(&mut sess.egraph, &builtins["rs_facts"], &mut c_facts, usize::MAX, usize::MAX, &mut buf);
         let pre_facts = NativePricingFacts::from_egraph(&sess.egraph);
         let pre_bundle =
             build_native_priced_term_graph(&sess.egraph, &pre_facts, price_spec, root_name)
@@ -674,7 +674,7 @@ pub fn native_derive_scan_chunk(
             break;
         }
         let r_id = saturate_ruleset(&mut sess.egraph, id_rs, &mut c_id, 1, usize::MAX, &mut buf);
-        let r_sh = saturate_ruleset(&mut sess.egraph, sh_rs, &mut c_sh, 64, usize::MAX, &mut buf);
+        let r_sh = saturate_ruleset(&mut sess.egraph, sh_rs, &mut c_sh, usize::MAX, usize::MAX, &mut buf);
         iterations += 1;
         matches += r_id.rules_fired + r_sh.rules_fired;
         if !r_id.changed && !r_sh.changed {
@@ -683,7 +683,7 @@ pub fn native_derive_scan_chunk(
     }
     let sat_nodes = sess.egraph.total_rows();
     let mut c_st = 0u32;
-    let _ = saturate_ruleset(&mut sess.egraph, st_rs, &mut c_st, 64, usize::MAX, &mut buf);
+    let _ = saturate_ruleset(&mut sess.egraph, st_rs, &mut c_st, usize::MAX, usize::MAX, &mut buf);
 
     let facts = NativePricingFacts::from_egraph(&sess.egraph);
     let (bundle, chunk_works) =
@@ -824,8 +824,8 @@ impl NativeSession {
         let mut buf = MatchBuffer::default();
         let mut any = false;
         let mut total_fired = 0usize;
-        for _ in 0..64 {
-            let r1 = saturate_ruleset(&mut self.egraph, walking_rs, &mut c_walk, 64, usize::MAX, &mut buf);
+        loop {
+            let r1 = saturate_ruleset(&mut self.egraph, walking_rs, &mut c_walk, usize::MAX, usize::MAX, &mut buf);
             any |= r1.changed;
             total_fired += r1.rules_fired;
             let mut changed = r1.changed;
@@ -834,7 +834,7 @@ impl NativeSession {
                     &mut self.egraph,
                     &derive["rs_moment_walking"],
                     &mut c_mom,
-                    64,
+                    usize::MAX,
                     usize::MAX,
                     &mut buf,
                 );
@@ -858,7 +858,7 @@ impl NativeSession {
             &mut self.egraph,
             &derive["rs_plain_walked"],
             &mut cursor,
-            64,
+            usize::MAX,
             usize::MAX,
             &mut buf,
         );
@@ -939,10 +939,10 @@ impl NativeSession {
         let mut c_mdec = 0u32;
         let mut buf = MatchBuffer::default();
         let run_derive_facts = |eg: &mut NativeEGraph, cursors: &mut [u32], b: &mut MatchBuffer| {
-            for _ in 0..64 {
+            loop {
                 let mut any = false;
                 for (i, rs) in fact_sets.iter().enumerate() {
-                    let r = saturate_ruleset(eg, rs, &mut cursors[i], 64, usize::MAX, b);
+                    let r = saturate_ruleset(eg, rs, &mut cursors[i], usize::MAX, usize::MAX, b);
                     any |= r.changed;
                 }
                 if !any {

@@ -9,8 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
 use rime_algebra::milp::{
-    DiskVerdictCache, MilpProposal, VerdictCache, VerdictLookup, decode_verdict_payload,
-    encode_verdict_payload,
+    MilpProposal, VerdictCache, VerdictLookup, decode_verdict_payload, encode_verdict_payload,
+    verdict_entry_filename,
 };
 use rime_algebra::store::{self, StoreError};
 
@@ -687,7 +687,7 @@ impl SafeDiskVerdictCache {
 
 impl VerdictCache for SafeDiskVerdictCache {
     fn read(&self, key: &[u8; 32], width: usize) -> VerdictLookup {
-        let fname = DiskVerdictCache::entry_filename(key);
+        let fname = verdict_entry_filename(key);
         for dir in &self.search_dirs {
             let path = dir.join(&fname);
             let file = match open_regular_nofollow(&path) {
@@ -714,7 +714,7 @@ impl VerdictCache for SafeDiskVerdictCache {
         let Some(payload) = encode_verdict_payload(proposal) else {
             return;
         };
-        let path = dir.join(DiskVerdictCache::entry_filename(key));
+        let path = dir.join(verdict_entry_filename(key));
         // Best-effort cache write: an unusable/symlinked or oversized verdict never aborts a solve.
         let _ = write_bounded_nofollow_file(&path, key, &payload, store::MAX_VERDICT_BYTES);
     }

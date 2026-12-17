@@ -84,6 +84,29 @@ impl TableRef {
             Self::Rel(r) => r.sig().args.len(),
         }
     }
+
+    #[inline]
+    pub const fn col_sort(self, col_idx: usize) -> Sort {
+        match self {
+            Self::Ctor(c) => {
+                let sig = c.sig();
+                if col_idx == sig.args.len() {
+                    sig.ret
+                } else {
+                    sig.args[col_idx]
+                }
+            }
+            Self::Func(f) => {
+                let sig = f.sig();
+                if col_idx == sig.args.len() {
+                    sig.ret
+                } else {
+                    sig.args[col_idx]
+                }
+            }
+            Self::Rel(r) => r.sig().args[col_idx],
+        }
+    }
 }
 
 /// Compile-time constant value (strings/vecs interned into `NativeEGraph` at bind time).
@@ -158,6 +181,8 @@ pub enum PlanStep {
         epoch_filter: EpochFilter,
         /// Exact bitmask over `0..arity` (+ bit `arity` for `out` if `has_out`).
         prefix_mask: ColMask,
+        /// Bit `i` is set iff `prefix_slots[i]` probes a vector-sorted column (`I64Vec`/`TermVec`).
+        prefix_vec_mask: ColMask,
         /// Ordered slots corresponding to set bits in `prefix_mask` (low bit to high bit).
         prefix_slots: Vec<Slot>,
         /// Any intra-atom repeated-variable checks among unbound columns.
@@ -172,8 +197,9 @@ pub enum PlanStep {
         inverse_vec_of: bool,
         /// For forward mode: whether `out` slot is already bound (check eq vs bind).
         out_already_bound: bool,
-        /// For `inverse_vec_of`: bitmask of `elems[i]` already bound prior to this step.
-        elem_bound_mask: u64,
+        /// For `inverse_vec_of`: `elem_already_bound[i]` is true iff `elems[i]` was bound before
+        /// element `i` is matched (pre-bound or earlier occurrence in the same `VecOf`).
+        elem_already_bound: Vec<bool>,
     },
 }
 
@@ -220,8 +246,8 @@ pub struct CompiledRule {
     pub atom_count: u16,
     /// `K` differential sub-plans (one per `TableAtom`), or empty if `table_atoms == 0` / unsat.
     pub subplans: Vec<Vec<PlanStep>>,
-    /// Non-empty only for valid 0-atom constant-premise rules.
-    pub zero_atom_prims: Vec<PrimStep>,
+    /// Scheduled primitive steps for valid 0-atom constant-premise rules.
+    pub zero_atom_steps: Vec<PlanStep>,
     pub unsatisfiable: bool,
     pub actions: Vec<CompiledAction>,
     /// Required `(TableRef, ColMask)` prefix indices across all `ProbeAtom` steps.
@@ -1507,11 +1533,17 @@ fn compile_directed_rule(
     let mut bound_vars = vec![false; var_sorts.len()];
     let mut required_indices: Vec<(TableRef, ColMask)> = Vec::new();
     let mut subplans: Vec<Vec<PlanStep>> = Vec::new();
-    let mut zero_atom_prims: Vec<PrimStep> = Vec::new();
+    let mut zero_atom_steps: Vec<PlanStep> = Vec::new();
 
     if atoms.is_empty() {
-        schedule_ready_prims(&prims, &mut vec![false; prims.len()], &mut bound_vars, &mut Vec::new())?;
-        zero_atom_prims = prims;
+        let mut prim_done = vec![false; prims.len()];
+        schedule_ready_prims(&prims, &mut prim_done, &mut bound_vars, &mut zero_atom_steps)?;
+        if let Some(missing) = prim_done.iter().position(|&d| !d) {
+            return Err(CompileError::UnboundPremiseVar(format!(
+                "unschedulable primitive step #{missing}: {:?}",
+                prims[missing]
+            )));
+        }
     } else {
         for delta_idx in 0..atoms.len() {
             let (plan, plan_bound) = plan_one_subplan(
@@ -1545,7 +1577,7 @@ fn compile_directed_rule(
         var_names,
         atom_count: atoms.len() as u16,
         subplans,
-        zero_atom_prims,
+        zero_atom_steps,
         unsatisfiable: ctx.unsatisfiable,
         actions: compiled_actions,
         required_indices,
@@ -1583,10 +1615,12 @@ fn plan_one_subplan(
                 } else {
                     first_col_for_var.insert(*v, c);
                     binds.push((c, *v));
-                    bound[*v as usize] = true;
                 }
             }
         }
+    }
+    for &(_, v) in &binds {
+        bound[v as usize] = true;
     }
     steps.push(PlanStep::ScanDelta {
         atom_idx: delta_idx as u16,
@@ -1639,11 +1673,14 @@ fn plan_one_subplan(
         let atom = &atoms[next_idx];
         let slots = atom_slots(atom);
         let mut prefix_mask: ColMask = 0;
+        let mut prefix_vec_mask: ColMask = 0;
         let mut prefix_slots: Vec<Slot> = Vec::new();
         let mut self_eqs: Vec<(u8, u8)> = Vec::new();
         let mut binds: Vec<(u8, u16)> = Vec::new();
         let mut new_var_first_col: HashMap<u16, u8> = HashMap::new();
 
+        // Classify every column strictly against bindings known *before* this atom so repeated
+        // fresh variables in the same atom emit intra-row `self_eqs` instead of probing stale env.
         for (col_idx, slot) in slots.iter().enumerate() {
             let c = col_idx as u8;
             let is_known = match slot {
@@ -1651,6 +1688,10 @@ fn plan_one_subplan(
                 Slot::Var(v) => bound[*v as usize],
             };
             if is_known {
+                let pos = prefix_slots.len();
+                if atom.table.col_sort(col_idx).is_vec_sort() {
+                    prefix_vec_mask |= 1u16 << pos;
+                }
                 prefix_mask |= 1u16 << c;
                 prefix_slots.push(slot.clone());
             } else if let Slot::Var(v) = slot {
@@ -1659,9 +1700,11 @@ fn plan_one_subplan(
                 } else {
                     new_var_first_col.insert(*v, c);
                     binds.push((c, *v));
-                    bound[*v as usize] = true;
                 }
             }
+        }
+        for &(_, v) in &binds {
+            bound[v as usize] = true;
         }
         let arity = atom.table.arity();
         let full_key_mask: ColMask = if arity == 0 {
@@ -1690,6 +1733,7 @@ fn plan_one_subplan(
             table: atom.table,
             epoch_filter,
             prefix_mask,
+            prefix_vec_mask,
             prefix_slots,
             self_eqs,
             binds,
@@ -1754,7 +1798,7 @@ fn schedule_ready_prims(
                             step: prim.clone(),
                             inverse_vec_of: false,
                             out_already_bound: out_bound,
-                            elem_bound_mask: 0,
+                            elem_already_bound: Vec::new(),
                         });
                         prim_done[i] = true;
                         progress = true;
@@ -1766,7 +1810,7 @@ fn schedule_ready_prims(
                             step: prim.clone(),
                             inverse_vec_of: false,
                             out_already_bound: true,
-                            elem_bound_mask: 0,
+                            elem_already_bound: Vec::new(),
                         });
                         prim_done[i] = true;
                         progress = true;
@@ -1780,7 +1824,7 @@ fn schedule_ready_prims(
                             step: prim.clone(),
                             inverse_vec_of: false,
                             out_already_bound: out_bound,
-                            elem_bound_mask: 0,
+                            elem_already_bound: Vec::new(),
                         });
                         prim_done[i] = true;
                         progress = true;
@@ -1795,7 +1839,7 @@ fn schedule_ready_prims(
                             step: prim.clone(),
                             inverse_vec_of: false,
                             out_already_bound: out_bound,
-                            elem_bound_mask: 0,
+                            elem_already_bound: Vec::new(),
                         });
                         prim_done[i] = true;
                         progress = true;
@@ -1810,23 +1854,21 @@ fn schedule_ready_prims(
                             step: prim.clone(),
                             inverse_vec_of: false,
                             out_already_bound: out_bound,
-                            elem_bound_mask: 0,
+                            elem_already_bound: Vec::new(),
                         });
                         prim_done[i] = true;
                         progress = true;
                     } else if slot_is_bound(out, bound) {
-                        let mut mask = 0u64;
-                        for (ei, e) in elems.iter().enumerate() {
-                            if slot_is_bound(e, bound) && ei < 64 {
-                                mask |= 1u64 << ei;
-                            }
+                        let mut elem_already_bound = Vec::with_capacity(elems.len());
+                        for e in elems {
+                            elem_already_bound.push(slot_is_bound(e, bound));
                             bind_slot(e, bound);
                         }
                         steps.push(PlanStep::EvalPrim {
                             step: prim.clone(),
                             inverse_vec_of: true,
                             out_already_bound: true,
-                            elem_bound_mask: mask,
+                            elem_already_bound,
                         });
                         prim_done[i] = true;
                         progress = true;

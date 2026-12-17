@@ -1783,4 +1783,410 @@ mod tests {
         crate::validate::validate_checked_token_dag(&tok_dag)
             .expect("native Affine CheckedDag must pass token boundary validator");
     }
+
+    #[test]
+    fn native_ematch_enforces_repeated_pattern_vars_and_vec_destructuring_past_63() {
+        use crate::ast::{Action, Expr, Fact, RuleSpec};
+        use crate::egraph::compile::compile_runtime_native_ruleset;
+        use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
+        use crate::egraph::session::{NativeSession, TypedArg};
+
+        // 1. Non-seed ProbeAtom with a repeated fresh variable: `abs(a) + max(b, b) -> abs(a) + b`.
+        let a = Expr::var("a");
+        let b = Expr::var("b");
+        let p0 = Expr::var("p0");
+        let p1 = Expr::var("p1");
+        let p2 = Expr::var("p2");
+        let abs_a = Expr::call("TermUnary", vec![a.clone(), Expr::str_lit("abs"), p0.clone()]);
+        let max_bb = Expr::call(
+            "TermBinary",
+            vec![b.clone(), Expr::str_lit("max"), b.clone(), p1],
+        );
+        let lhs = Expr::call("TermBinary", vec![abs_a.clone(), Expr::str_lit("add"), max_bb, p2.clone()]);
+        let rhs = Expr::call("TermBinary", vec![abs_a, Expr::str_lit("add"), b, p2]);
+        let mut sorts = BTreeMap::new();
+        sorts.insert("a".into(), Sort::Term);
+        sorts.insert("b".into(), Sort::Term);
+        sorts.insert("p0".into(), Sort::I64);
+        sorts.insert("p1".into(), Sort::I64);
+        sorts.insert("p2".into(), Sort::I64);
+        let rs_rep = compile_runtime_native_ruleset(
+            "rep_var",
+            &[(RuleSpec::rewrite(lhs, rhs, vec![]), sorts)],
+        )
+        .expect("compile repeated-var rule");
+
+        let mut s = NativeSession::new();
+        let (la, _) = s.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (lb, _) = s.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+        let (lc, _) = s.intern_node(CtorId::TermLeaf, &[TypedArg::Int(2)]).unwrap();
+        let (ea, _) = s
+            .intern_node(
+                CtorId::TermUnary,
+                &[TypedArg::Term(la), TypedArg::Str("abs".into()), TypedArg::Int(0)],
+            )
+            .unwrap();
+        let (max_bc, _) = s
+            .intern_node(
+                CtorId::TermBinary,
+                &[TypedArg::Term(lb), TypedArg::Str("max".into()), TypedArg::Term(lc), TypedArg::Int(1)],
+            )
+            .unwrap();
+        let (max_bb_ec, _) = s
+            .intern_node(
+                CtorId::TermBinary,
+                &[TypedArg::Term(lb), TypedArg::Str("max".into()), TypedArg::Term(lb), TypedArg::Int(1)],
+            )
+            .unwrap();
+        let (sum_bc, _) = s
+            .intern_node(
+                CtorId::TermBinary,
+                &[TypedArg::Term(ea), TypedArg::Str("add".into()), TypedArg::Term(max_bc), TypedArg::Int(2)],
+            )
+            .unwrap();
+        let (sum_bb, _) = s
+            .intern_node(
+                CtorId::TermBinary,
+                &[TypedArg::Term(ea), TypedArg::Str("add".into()), TypedArg::Term(max_bb_ec), TypedArg::Int(2)],
+            )
+            .unwrap();
+        let (sum_b, _) = s
+            .intern_node(
+                CtorId::TermBinary,
+                &[TypedArg::Term(ea), TypedArg::Str("add".into()), TypedArg::Term(lb), TypedArg::Int(2)],
+            )
+            .unwrap();
+        let (sum_c, _) = s
+            .intern_node(
+                CtorId::TermBinary,
+                &[TypedArg::Term(ea), TypedArg::Str("add".into()), TypedArg::Term(lc), TypedArg::Int(2)],
+            )
+            .unwrap();
+
+        let mut cursor = 0u32;
+        let mut buf = MatchBuffer::default();
+        saturate_ruleset(&mut s.egraph, &rs_rep, &mut cursor, 8, usize::MAX, &mut buf);
+        assert_eq!(
+            s.egraph.uf[0].find_const(sum_bb),
+            s.egraph.uf[0].find_const(sum_b),
+            "abs(a) + max(b, b) must rewrite to abs(a) + b"
+        );
+        assert_ne!(
+            s.egraph.uf[0].find_const(sum_bc),
+            s.egraph.uf[0].find_const(sum_b),
+            "abs(a) + max(b, c) must never match repeated-var rule to abs(a) + b"
+        );
+        assert_ne!(
+            s.egraph.uf[0].find_const(sum_bc),
+            s.egraph.uf[0].find_const(sum_c),
+            "abs(a) + max(b, c) must never match repeated-var rule to abs(a) + c"
+        );
+
+        // 2. Inverse `vec-of` destructuring past element index 63 (repeated var at 64 and 65).
+        let mut pat_elems: Vec<Expr> = (0..64).map(|_| Expr::int(1)).collect();
+        pat_elems.push(Expr::var("d"));
+        pat_elems.push(Expr::var("d"));
+        let vec_rule = RuleSpec::rule(
+            vec![Fact::eq(
+                Expr::call("shape", vec![Expr::var("x")]),
+                Expr::call("vec-of", pat_elems),
+            )],
+            vec![Action::expr(Expr::call("positive", vec![Expr::var("x")]))],
+        );
+        let mut vsorts = BTreeMap::new();
+        vsorts.insert("x".into(), Sort::Term);
+        vsorts.insert("d".into(), Sort::I64);
+        let rs_vec = compile_runtime_native_ruleset("vec66", &[(vec_rule, vsorts)])
+            .expect("compile 66-element inverse vec-of rule");
+
+        let mut s2 = NativeSession::new();
+        let (u, _) = s2.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (v, _) = s2.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+        let mut bad_shape = vec![1i64; 64];
+        bad_shape.extend_from_slice(&[7, 9]);
+        let mut good_shape = vec![1i64; 64];
+        good_shape.extend_from_slice(&[7, 7]);
+        s2.set_fact(FuncId::Shape, &[TypedArg::Term(u)], &TypedArg::IntVec(bad_shape))
+            .unwrap();
+        s2.set_fact(FuncId::Shape, &[TypedArg::Term(v)], &TypedArg::IntVec(good_shape))
+            .unwrap();
+        let mut c2 = 0u32;
+        saturate_ruleset(&mut s2.egraph, &rs_vec, &mut c2, 8, usize::MAX, &mut buf);
+        assert!(
+            !s2.egraph.has_rel(RelId::Positive, &[u as u64]),
+            "66-elem vec destructuring must reject unequal elements at positions 64 and 65"
+        );
+        assert!(
+            s2.egraph.has_rel(RelId::Positive, &[v as u64]),
+            "66-elem vec destructuring must accept equal elements at positions 64 and 65"
+        );
+    }
+
+    #[test]
+    fn native_ematch_joins_negative_i64_and_f64_scalar_keys() {
+        use crate::ast::{Action, Expr, Fact, RuleSpec};
+        use crate::egraph::compile::compile_runtime_native_ruleset;
+        use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
+        use crate::egraph::session::{NativeSession, TypedArg};
+
+        // Probe `log2_bound(x) == -1` as a non-seed join (high bit of `-1i64 as u64` is 1)
+        // and probe `TermLiteral(-1.0)` (sign bit of `-1.0f64.to_bits()` is 1).
+        let x = Expr::var("x");
+        let p = Expr::var("p");
+        let r_neg_i64 = RuleSpec::rule(
+            vec![
+                Fact::eq(Expr::var("t"), Expr::call("TermUnary", vec![x.clone(), Expr::str_lit("abs"), p.clone()])),
+                Fact::eq(Expr::call("log2_bound", vec![x.clone()]), Expr::int(-1)),
+            ],
+            vec![Action::expr(Expr::call("positive", vec![x.clone()]))],
+        );
+        let r_neg_f64 = RuleSpec::rule(
+            vec![
+                Fact::eq(Expr::var("u"), Expr::call("TermUnary", vec![Expr::var("y"), Expr::str_lit("neg"), p])),
+                Fact::eq(Expr::var("y"), Expr::call("TermLiteral", vec![Expr::float(-1.0)])),
+            ],
+            vec![Action::expr(Expr::call("positive", vec![Expr::var("u")]))],
+        );
+        let mut s1 = BTreeMap::new();
+        s1.insert("t".into(), Sort::Term);
+        s1.insert("x".into(), Sort::Term);
+        s1.insert("p".into(), Sort::I64);
+        let mut s2 = BTreeMap::new();
+        s2.insert("u".into(), Sort::Term);
+        s2.insert("y".into(), Sort::Term);
+        s2.insert("p".into(), Sort::I64);
+        let rs = compile_runtime_native_ruleset("neg_keys", &[(r_neg_i64, s1), (r_neg_f64, s2)])
+            .expect("compile negative-scalar join rules");
+
+        let mut sess = NativeSession::new();
+        let (lx, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (_abs_x, _) = sess
+            .intern_node(
+                CtorId::TermUnary,
+                &[TypedArg::Term(lx), TypedArg::Str("abs".into()), TypedArg::Int(0)],
+            )
+            .unwrap();
+        sess.set_fact(FuncId::Log2Bound, &[TypedArg::Term(lx)], &TypedArg::Int(-1))
+            .unwrap();
+
+        let (lit_neg, _) = sess
+            .intern_node(CtorId::TermLiteral, &[TypedArg::Float((-1.0_f64).to_bits())])
+            .unwrap();
+        let (neg_lit, _) = sess
+            .intern_node(
+                CtorId::TermUnary,
+                &[TypedArg::Term(lit_neg), TypedArg::Str("neg".into()), TypedArg::Int(1)],
+            )
+            .unwrap();
+
+        let mut cursor = 0u32;
+        let mut buf = MatchBuffer::default();
+        saturate_ruleset(&mut sess.egraph, &rs, &mut cursor, 8, usize::MAX, &mut buf);
+        assert!(
+            sess.egraph.has_rel(RelId::Positive, &[lx as u64]),
+            "probe on negative i64 scalar key log2_bound(x) == -1 must match"
+        );
+        assert!(
+            sess.egraph.has_rel(RelId::Positive, &[neg_lit as u64]),
+            "probe on negative f64 scalar key -1.0 must match"
+        );
+    }
+
+    #[test]
+    fn native_unchecked_greedy_is_uncertified_and_deep_chunk_stateful_reaches_fixpoint() {
+        use crate::egraph::driver::{
+            NativeOracleConfig, native_derive_scan_chunk, native_saturate_and_extract_region_full,
+        };
+        use crate::egraph::session::{TypedNodeDef, TypedRegionJob, TypedSeed};
+        use crate::engine::Saturation;
+        use crate::pricing::{
+            ChunkPriceSpec, FormsTable, LeafPriceInfo, ParamPriceInfo, PriceSchedule, PricedTarget,
+            RegionPriceSpec, ShapedParamKind,
+        };
+        use crate::scan_rules::ChunkSpec;
+        use rime_facts::target_by_sku;
+
+        let h100 = PricedTarget::new(target_by_sku("h100", "sm_90a").expect("H100 present"))
+            .expect("valid target");
+
+        // 1. Unchecked greedy (`exact=false, checked=false`) must NEVER report certified_global=true.
+        let rnodes = vec![
+            TypedNodeDef::Int(0),                                                    // 0
+            TypedNodeDef::Int(1),                                                    // 1
+            TypedNodeDef::Str("add".into()),                                         // 2
+            TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![0] },        // 3: leaf(0)
+            TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![1] },        // 4: leaf(1)
+            TypedNodeDef::Ctor { ctor: CtorId::TermBinary, children: vec![3, 2, 4, 0] }, // 5: a + b
+            TypedNodeDef::TermVec(vec![5]),                                          // 6
+            TypedNodeDef::Ctor { ctor: CtorId::TermBundle, children: vec![6] },      // 7
+        ];
+        let rjob = TypedRegionJob {
+            nodes: rnodes,
+            roots: vec![("main".into(), 7)],
+            seeds: vec![],
+            equations: 1,
+            depth: 1,
+            admitted_rulesets: vec!["identities".into()],
+            saturation: Saturation::new(1000, 4).unwrap(),
+        };
+        let mut leaves = BTreeMap::new();
+        leaves.insert(
+            0,
+            LeafPriceInfo {
+                shape: vec![16],
+                dtype: "float32".into(),
+                itemsize_override: None,
+                outside_work: None,
+            },
+        );
+        leaves.insert(
+            1,
+            LeafPriceInfo {
+                shape: vec![16],
+                dtype: "float32".into(),
+                itemsize_override: None,
+                outside_work: None,
+            },
+        );
+        let rspec = RegionPriceSpec {
+            target: h100.clone(),
+            schedule: PriceSchedule::Fused,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: FormsTable::default(),
+            leaves,
+            params: vec![ParamPriceInfo {
+                prim_name: "add".into(),
+                registered_op: Some(("binary".into(), "add".into())),
+                op_checked: true,
+                reduce_axes: vec![],
+                convert_new_dtype: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                product: None,
+                shaped_kind: ShapedParamKind::Other,
+                shaped_dims: vec![],
+                shaped_axes: vec![],
+            }],
+            literals: Some(vec![]),
+            expected_roots: Some(vec![(Some(vec![16]), Some("float32".into()))]),
+            states: vec![],
+            allowed_state_sides: None,
+            rescaled_ops: vec![],
+        };
+        let greedy_only = native_saturate_and_extract_region_full(
+            &rjob,
+            &[],
+            &rspec,
+            Some("main"),
+            false,
+            false,
+            false,
+            None,
+            false,
+            10_000,
+            1,
+            0,
+            NativeOracleConfig::default(),
+        )
+        .expect("unchecked greedy");
+        assert!(!greedy_only.certified_global, "unchecked greedy must not report certified_global=true");
+        assert!(!greedy_only.solver_within_tol, "unchecked greedy must not report solver_within_tol=true");
+
+        let exact_res = native_saturate_and_extract_region_full(
+            &rjob,
+            &[],
+            &rspec,
+            Some("main"),
+            false,
+            false,
+            true,
+            None,
+            false,
+            10_000,
+            1,
+            0,
+            NativeOracleConfig::default(),
+        )
+        .expect("exact B&B");
+        assert!(exact_res.certified_global && exact_res.solver_within_tol);
+
+        // 2. A 72-deep (>64) state-dependent chunk chain must still propagate `stateful` to fixpoint,
+        //    forcing `ChunkSubstituted` to cost `+inf` and selecting the legal `ChunkLoop` form.
+        let mut cnodes = Vec::new();
+        cnodes.push(TypedNodeDef::Str("w".into())); // 0
+        cnodes.push(TypedNodeDef::Ctor { ctor: CtorId::ChunkEntering, children: vec![] }); // 1: stateful base
+        cnodes.push(TypedNodeDef::Ctor { ctor: CtorId::ChunkToken, children: vec![0] }); // 2: stateless token
+        let mut deep = 1usize;
+        for _ in 0..72 {
+            let next = cnodes.len();
+            cnodes.push(TypedNodeDef::Ctor {
+                ctor: CtorId::ChunkPlus,
+                children: vec![deep, 2],
+            });
+            deep = next;
+        }
+        let legal_idx = cnodes.len();
+        cnodes.push(TypedNodeDef::Ctor { ctor: CtorId::ChunkLoop, children: vec![deep] });
+        let illegal_sub_idx = cnodes.len();
+        cnodes.push(TypedNodeDef::Ctor {
+            ctor: CtorId::ChunkSubstituted,
+            children: vec![2, deep],
+        });
+        let cjob = TypedRegionJob {
+            nodes: cnodes,
+            roots: vec![("root".into(), legal_idx)],
+            seeds: vec![TypedSeed::Union {
+                lhs: legal_idx,
+                rhs: illegal_sub_idx,
+            }],
+            equations: 80,
+            depth: 74,
+            admitted_rulesets: vec![],
+            saturation: Saturation::new(10_000, 1).unwrap(),
+        };
+        let cspec = ChunkSpec {
+            corrects: true,
+            scalar: false,
+            values_read: false,
+            apart: 1,
+            across: false,
+            before: false,
+            erased: false,
+            tokens: 64,
+            keys: 32,
+            values: 32,
+            readout_stride: 1,
+        };
+        let pspec = ChunkPriceSpec {
+            tokens: 64,
+            keys: 32,
+            values: 32,
+            decay_keys: 1,
+            apart: 1,
+            across: false,
+            readout_stride: 1,
+            target: h100,
+            schedule: PriceSchedule::Fused,
+            precision_names: vec![],
+            asks_default: true,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let derived = native_derive_scan_chunk(
+            cspec,
+            &pspec,
+            &cjob,
+            false,
+            0,
+            NativeOracleConfig::default(),
+        )
+        .expect("deep chunk derive must succeed");
+        assert_ne!(
+            derived.dag.ops[derived.dag.root],
+            CheckedOp::ChunkSubstituted,
+            "72-deep stateful chain must never be extracted as stateless ChunkSubstituted"
+        );
+        assert_eq!(derived.dag.ops[derived.dag.root], CheckedOp::ChunkLoop);
+    }
 }

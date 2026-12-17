@@ -278,6 +278,32 @@ fn invalidate_stale_cmake_build(target: &str, out_dir: &Path) {
     }
 }
 
+fn verify_highs_license(src_dir: &Path) {
+    let upstream_path = src_dir.join("LICENSE.txt");
+    let upstream = fs::read_to_string(&upstream_path).unwrap_or_else(|e| {
+        panic!(
+            "pinned HiGHS archive missing LICENSE.txt at {}: {e}",
+            upstream_path.display()
+        )
+    });
+    let repo_license = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("licenses")
+        .join("highs-LICENSE");
+    if repo_license.is_file() {
+        println!("cargo:rerun-if-changed={}", repo_license.display());
+        let shipped = fs::read_to_string(&repo_license)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", repo_license.display()));
+        assert_eq!(
+            shipped.replace("\r\n", "\n").trim(),
+            upstream.replace("\r\n", "\n").trim(),
+            "licenses/highs-LICENSE must match pinned HiGHS LICENSE.txt verbatim"
+        );
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
@@ -291,6 +317,7 @@ fn main() {
         .any(|f| f == "crt-static");
 
     let src_dir = resolve_highs_source();
+    verify_highs_license(&src_dir);
     let mut cfg = cmake::Config::new(&src_dir);
     cfg.profile("Release")
         .define("BUILD_SHARED_LIBS", "OFF")
