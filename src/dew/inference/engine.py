@@ -195,7 +195,8 @@ class Engine:
         self._admission = threading.RLock()
         """Held for each submission's queuing, for `close`, and for a turn's look at what waits."""
         self._lifecycle = threading.Lock()
-        """Orders a start with the thread's own end, which clears what the start set."""
+        """Orders a start with a close or a stop, each its state set and the one thread it ends read together,
+        and with the thread's own end, which clears what the start set."""
         self._thread: threading.Thread | None = None
         self._withdraw: Callable[[], None] | None = None
         self.failure: BaseException | None = None
@@ -207,7 +208,8 @@ class Engine:
         with self._lifecycle:
             if self._thread is not None:
                 raise RuntimeError("the engine is serving already")
-            self._closed = self._stopped = False
+            with self._admission:
+                self._closed = self._stopped = False
             thread = threading.Thread(target=self._serve, name=self.name, daemon=True)
             # A step under way at exit runs to its end inside jaxlib, so exit waits for the thread rather
             # than finalizing under it; the hook is in place before the thread runs a callback that
@@ -217,10 +219,14 @@ class Engine:
             thread.start()
 
     def close(self) -> None:
-        """Stop serving once what waits is answered, admitting no request after (`_admitting`)."""
-        with self._admission:
-            self._closed = True
-        self._ended()
+        """Stop serving once what waits is answered, admitting no request after (`_admitting`): the thread
+        serving as it closes, which a start after it leaves serving on its own (row 17494: a start between
+        the close's mark and its read of the thread had it wait for the new one, which served on)."""
+        with self._lifecycle:
+            with self._admission:
+                self._closed = True
+            thread = self._thread
+        self._ended(thread)
 
     @contextlib.contextmanager
     def _admitting(self) -> Iterator[None]:
@@ -231,9 +237,12 @@ class Engine:
             yield
 
     def stop(self) -> None:
-        """Stop serving after the step in progress; what waits is left to its kind's owner."""
-        self._halt()
-        self._ended()
+        """Stop serving after the step in progress; what waits is left to its kind's owner: the thread serving
+        as it stops, as `close` reads it."""
+        with self._lifecycle:
+            self._halt()
+            thread = self._thread
+        self._ended(thread)
 
     def reload(self, reloading: Callable[[], None]) -> None:
         """Run `reloading`, a kind's reload, between two steps."""
@@ -244,12 +253,11 @@ class Engine:
         self._stopped = True
         self._arrived.set()
 
-    def _ended(self) -> None:
-        """Wake the thread and wait for it to end, unless this is the thread, whose own callback
-        closed it: it ends once its turn returns, and its end clears what its start set (`_left`)."""
+    def _ended(self, thread: threading.Thread | None) -> None:
+        """Wake `thread`, the one a close or a stop ended, and wait for it to end, unless this is the thread,
+        whose own callback closed it: it ends once its turn returns, and its end clears what its start set
+        (`_left`)."""
         self._arrived.set()
-        with self._lifecycle:
-            thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join()
 

@@ -138,6 +138,45 @@ def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
     assert outcome.get("refused") or outcome["answer"].result(timeout=10) == ("a", "a", "x", 1.0), outcome
 
 
+def test_a_close_racing_a_start_ends_the_thread_it_closed_and_the_start_serves_on():
+    """A start (`Engine.start`) racing a close of the idle engine (`Engine.close`) between the close's mark
+    and its wait for the serving thread: the close ends the thread it closed (none), the start's thread
+    serving on, which answers a request submitted beside it and ends at the next close (row 17494: the close
+    read the started thread and waited for it, which, its engine marked open again, served on and never
+    ended)."""
+    raced = threading.Event()
+
+    class Racing(Engine):
+        def _ended(self, *thread):
+            if not raced.is_set():
+                # The start's own thread beside the close, bounded: it waits on no lock the close holds.
+                raced.set()
+                starter = threading.Thread(target=self.start, daemon=True)
+                starter.start()
+                starter.join(timeout=30)
+                assert not starter.is_alive()
+            super()._ended(*thread)
+
+    server = ScoringServer.from_task(Named("a"), weights(1.0))
+    engine = Racing(server)
+    closer = threading.Thread(target=engine.close, daemon=True)
+    closer.start()
+    closer.join(timeout=60)
+    assert raced.is_set() and not closer.is_alive()
+    answers: list = []
+    def submitted():
+        answers.append(server.submit("x").result(timeout=30))
+
+    submitter = threading.Thread(target=submitted, daemon=True)
+    submitter.start()
+    submitter.join(timeout=60)
+    assert answers == [("a", "a", "x", 1.0)], answers
+    ender = threading.Thread(target=engine.close, daemon=True)
+    ender.start()
+    ender.join(timeout=60)
+    assert not ender.is_alive()
+
+
 @dataclass(frozen=True)
 class Formed(Named):
     """`Named` over a packed matrix: each row answered with the form its served matrix states, the encoder
