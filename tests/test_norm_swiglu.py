@@ -868,7 +868,7 @@ def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_
     its value and every gradient per shard (`sharded.split_checked`, `assert_runs_per_shard`: no collective
     moving entries between devices, no sum but its weight's over the batch, no copy at the kernel's edge),
     on par with one device, the split program's own lowering taking the fused kernel (`Choice.RMS_NORM`'s
-    `pallas`), interpreted as an H100's."""
+    `pallas`, named), interpreted as an H100's."""
     from jax.sharding import AxisType, PartitionSpec
     from sharded import assert_runs_per_shard, layer_scope, split_checked
 
@@ -897,7 +897,9 @@ def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_
                 axis_types=(AxisType.Auto, AxisType.Explicit))
     batch = PartitionSpec("data")
     specs = [batch, batch, PartitionSpec(), (batch, batch)]
-    with generation.assumed("sm90", interpreted=True), layer_scope():
+    # The kernel named, as the shared per-shard cells name theirs (`sharded.assert_kernel_runs_per_shard`):
+    # the CPU's devices run it interpreted, which an unnamed call's capability leaves to XLA.
+    with generation.assumed("sm90", interpreted=True), layer_scope(rms_norm="pallas"):
         with generation.routes() as routes:
             checked = split_checked(with_gradients(read(jnp.bfloat16)), draw, specs, mesh)
         taken = {each.kernel for each in routes if each.choice is generation.Choice.RMS_NORM}
