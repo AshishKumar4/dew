@@ -51,6 +51,7 @@ from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand, twice_scaled
 from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
 from dew.nn.sharding import (
+    auto_part,
     automatic_axes,
     constrained,
     explicit_placement,
@@ -1555,21 +1556,21 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
         return None
     mesh = jax.sharding.get_abstract_mesh()
     axes = frozenset(stacked_axes(mesh, mesh.explicit_axes))
-    weights = [explicit_placement(jax.typeof(matrix)) for matrix in matrices]
-    # A gathered loop's matrices are reduced over its Explicit axes; an ordinary weight beside an Explicit
-    # axis is placed as the layout places it, replicated over that axis (row 17369).
-    if axes and any(weight is not None and matrix.ndim == 2 and weight.spec.reduced
-                    for matrix, weight in zip(matrices, weights, strict=True)):
-        gathered = {}
-        for index, (matrix, weight) in enumerate(zip(matrices, weights, strict=True), start=1):
-            held = axes if matrix.ndim == 2 else frozenset()
-            if (weight is None or matrix.ndim not in (1, 2) or weight.spec.reduced != held
-                    or weight.spec.unreduced or any(weight.spec.partitions)):
-                return None
-            gathered[index] = weight.spec
+    # Each Explicit axis as the weight's type states it: whole on it, reduced over it where a gathered
+    # loop holds it (its matrices, every one, its vectors none), else replicated over it (row 17369: an
+    # ordinary weight beside an Explicit data axis); each Auto axis as the layout places the weight.
+    weights = [explicit_placement(jax.typeof(matrix)) if axes else None for matrix in matrices]
+    if axes and any(weight is None or matrix.ndim not in (1, 2) or weight.spec.unreduced
+                    or any(weight.spec.partitions) for matrix, weight in zip(matrices, weights, strict=True)):
+        return None
+    if any(weight is not None and weight.spec.reduced for weight in weights):
+        if any(weight.spec.reduced != (axes if matrix.ndim == 2 else frozenset())
+               for matrix, weight in zip(matrices, weights, strict=True)):
+            return None
+        gathered = {index: weight.spec for index, weight in enumerate(weights, start=1)}
     else:
         # Read the stored path, or a scanned layer can reshard its full bank every iteration.
-        gathered = {index: layout.leaf_spec(mesh, stored_path(path), each)
+        gathered = {index: auto_part(layout.leaf_spec(mesh, stored_path(path), each), mesh)
                     for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)

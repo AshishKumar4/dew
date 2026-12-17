@@ -324,9 +324,9 @@ def test_a_projection_on_an_explicit_data_axis_beside_an_auto_fsdp_one_runs_per_
     """Row 17369: an up projection on four compile-only H100s, an Explicit data axis beside an Auto fsdp one
     (`MeshSpec(fsdp=2, explicit=("data",))`'s), its rows on both and its weight where the layout places it
     (split over fsdp, replicated over data, no gathered loop's reduction): it runs per shard
-    (`projections.shard_placement`, the weight's placement the layout's), its trace mapping its rows' shards,
-    where any Explicit axis demanded a gathered loop's reduced weight and the product fell to the
-    partitioner."""
+    (`projections.shard_placement`, the weight's placement on fsdp the layout's, on data its type's), its
+    trace mapping its rows' shards and its gradients typed as its operands, where any Explicit axis demanded
+    a gathered loop's reduced weight and the product fell to the partitioner."""
     from jax.sharding import AxisType, NamedSharding
 
     from dew.nn.kernels.generation import compile_only_gpus
@@ -344,6 +344,9 @@ def test_a_projection_on_an_explicit_data_axis_beside_an_auto_fsdp_one_runs_per_
           jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
           placing(LAYOUT), _declared()):
         traced = jax.jit(_call({"axis": "data"})).trace(*placed)
+        # Its gradients typed as its operands are (the map's transpose: the weight's summed over data).
+        jax.jit(with_gradients(_call({"axis": "data"}))).trace(
+            *placed, jax.ShapeDtypeStruct((8, 4096, 9728), jnp.bfloat16, sharding=placed[0].sharding))
     assert any(eq.primitive.name == "shard_map" for eq in equations(traced.jaxpr.jaxpr)), weight
 
 

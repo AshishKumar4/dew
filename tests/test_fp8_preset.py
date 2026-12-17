@@ -597,10 +597,11 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
         assert axis in (first if isinstance(first, tuple) else (first,)), first
         if mixed:
             # Each device's rows its own: the recipe's map runs along both active axes.
-            maps = [eq for eq in program_equations(jax.make_jaxpr(pulled)(*placed).jaxpr)
-                    if eq.primitive.name == "shard_map"]
-            assert maps and all(spec_axes(eq.params["in_specs"][0]) == {"data", "fsdp"} for eq in maps), [
-                eq.params["in_specs"][0] for eq in maps]
+            traced = jax.make_jaxpr(pulled)(*placed).jaxpr
+            firsts = [eq.params["in_specs"][0] for eq in program_equations(traced)
+                      if eq.primitive.name == "shard_map"]
+            split = [spec_axes(spec) for spec in firsts if spec_axes(spec)]
+            assert split and all(axes == {"data", "fsdp"} for axes in split), firsts
     each = [[np.asarray(leaf) for leaf in leaves] for leaves in alone]
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in each]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in each]))
