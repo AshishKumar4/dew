@@ -107,7 +107,8 @@ def open_latent_cache(module: nn.Module, store: KVSpec, index: Opened | None, ke
         full_key, full_value = written(new_key, new_value)
         if cached_index is not None:
             written_as(INDEX_KEYS, cached_index.value.dtype, new_index_keys.dtype)
-            kept(cached_index, write_cache(cached_index.value, new_index_keys, written.positions), INDEX_KEYS)
+            kept(cached_index, write_cache(cached_index.value, new_index_keys, written.positions), INDEX_KEYS,
+                 positioned=True)
         return full_key, full_value, None if cached_index is None else cached_index.value
 
     return positions, append, written

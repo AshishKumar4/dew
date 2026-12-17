@@ -1,7 +1,7 @@
 """The programs a user's path compiles at Dew's compile point (`dew.nn.kernels.options.OuterProgram`) are read
 by the algebra pass (docs/design/algebra.md §2, row 6137): a host-master step's phases, an evaluation, a
 text generation and an RL rollout each compile their programs there (`options.keeping`), each recording its
-pass as it traces (`report.passes`, each path's window apart), and none with the pass switched off
+pass as it traces (`records.passes`, each path's window apart), and none with the pass switched off
 (`algebra.passes(on=False)`)."""
 
 import jax
@@ -13,9 +13,10 @@ from flax import linen as nn
 from model_support import decoder
 
 from dew import algebra
+from dew.algebra import records
 from dew.inference import TextGeneration
 from dew.nn.kernels import options
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 from dew.objectives.rl import GRPOObjective, RolloutScheduler
 from dew.sampling.text import Sampling
 from dew.training import Trainer
@@ -23,14 +24,14 @@ from dew.training import Trainer
 
 def _read_by_pass(run, *args, **kwargs):
     names = []
-    before = len(report.passes())
+    before = len(records.passes())
     with options.keeping(lambda program, *_: names.append(program.called)):
         run(*args, **kwargs)
-    passes = len(report.passes()) - before
+    passes = len(records.passes()) - before
     assert names and passes >= len(names), (passes, names)
 
 
-@report.refusals()
+@refusals.scope()
 def test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_off():
     """A generation's programs, then a policy's sampled rollout over prompts; the same generation under
     another key traced with the pass off records none."""
@@ -40,10 +41,10 @@ def test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_o
     sampling = Sampling(temperature=1.2, eos_token_ids=(3, 7), pad_token_id=12)
     # The init's own program is read by the pass (`Objective.init`, one program outside a trace): what the
     # generation with the pass off records is counted from after it.
-    drawn = len(report.passes())
+    drawn = len(records.passes())
     with algebra.passes(on=False):
         TextGeneration(model, params, sampling=sampling)([[1, 2, 3]], 3, key=0)
-    assert len(report.passes()) == drawn
+    assert len(records.passes()) == drawn
     generate = TextGeneration(model, params, sampling=sampling)
     _read_by_pass(generate, [[1, 2, 3]], 3, key=0)
     rollout = RolloutScheduler.sampled(objective, lambda text, record: float(len(text) % 3), groups=2,

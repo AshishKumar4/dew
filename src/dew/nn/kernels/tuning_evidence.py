@@ -17,7 +17,7 @@ from dew import _cache, _facts
 from dew.algebra.terms import equation_configs, opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 
 
 def fingerprint(closed) -> str:
@@ -152,6 +152,8 @@ def bound_replays(admission: Admission | None):
 
 
 def candidate(op, bucket, config):
+    from dew.nn.kernels.templates import report
+
     configured = op.replace(config=config)
     specs, fill = programs.holes((bucket.args, bucket.kwargs), lambda x: isinstance(x, jax.ShapeDtypeStruct))
 
@@ -159,7 +161,7 @@ def candidate(op, bucket, config):
         args, kwargs = fill(list(arrays))
         return configured(*args, **kwargs)
 
-    with _cache.KERNEL_SEEN(None), report.unblocked():
+    with _cache.KERNEL_SEEN(None), refusals.unblocked():
         # Trace the complete configured launch, including rewalks, deferred hooks and pulled products,
         # not merely the hook's nominal tile or the name carried by its kernel.
         return jax.make_jaxpr(report.reversed_run(run) if op.pulled else run)(*specs)

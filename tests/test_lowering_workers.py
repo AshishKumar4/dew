@@ -19,7 +19,7 @@ from generation_support import COMPILES_ON_CPU
 from process_support import fresh
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates import lowering_workers, report
+from dew.nn.kernels.templates import launch_names, lowering_workers
 
 
 def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True) -> collections.Counter:
@@ -283,7 +283,7 @@ def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings()
     rows = jax.ShapeDtypeStruct((88, 1000), jnp.bfloat16, sharding=placed)
     scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=placed)
     with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")),
-          kept_lowerings.holding(Asked(None, report.kernel_identity))):
+          kept_lowerings.holding(Asked(None, launch_names.kernel_identity))):
         jax.jit(lambda rows, scale: norm_swiglu.rms_norm(rows, scale, 1e-6, jnp.bfloat16, offset=False,
                                                          after_cast=False, portable=plain)
                 ).trace(rows, scale).lower()

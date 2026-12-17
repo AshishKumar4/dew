@@ -342,42 +342,22 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
 
 
-def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[int]:
+def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[tuple[int, float]]:
     """Each collapsed norm reverse's call in `lowered`'s StableHLO (`rms_norm_backward`'s launch reading each
-    row's `streams` weights) the step reaches, at each site that reaches it (a function every layer calls,
-    once a call), as its typed operands state it: how many arrays of its streams' layout (the rows' streams
-    laid side by side, its cotangent's own) it reads. Its streams themselves, one; the residual streams'
-    cotangent its hook adds to its own, another: one the call left to an add outside it reads none beside
-    them."""
-    from jax.extend.mlir import ir
+    row's `streams` weights) the step reaches, each lowered once with the times a step runs it
+    (`lowered.kernel_launches`: a function every layer calls, once a call), as a device's typed operands
+    state it: how many arrays of its streams' layout (the rows' streams laid side by side, its cotangent's
+    own) it reads. Its streams themselves, one; the residual streams' cotangent its hook adds to its own,
+    another: one the call left to an add outside it reads none beside them."""
+    from dew.nn.kernels.lowered import kernel_launches
 
-    from dew.nn.kernels.lowered import kernel_call, typed
-
-    module = lowered.compiler_ir(dialect="stablehlo")
-    assert module is not None
     found = []
-    with module.context:
-        functions = {ir.StringAttr(op.operation.attributes["sym_name"]).value: op.operation
-                     for op in module.body.operations if op.operation.name == "func.func"}
-
-        def walk(operation) -> None:
-            for region in operation.regions:
-                for block in region.blocks:
-                    for inner in block.operations:
-                        inner = inner.operation
-                        if inner.name == "func.call":
-                            walk(functions[ir.FlatSymbolRefAttr(inner.attributes["callee"]).value])
-                        elif inner.name == "stablehlo.custom_call":
-                            target = ir.StringAttr(inner.attributes["call_target_name"]).value
-                            call = kernel_call(target, inner)
-                            operands, results = typed(inner.operands), typed(inner.results)
-                            laid = max((shape for shape, _ in results), key=math.prod, default=())
-                            if (call is not None and call.name.startswith("rms_norm_backward") and laid
-                                    and (laid[0], streams) in {shape for shape, _ in operands}):
-                                found.append(sum(shape == laid for shape, _ in operands))
-                        walk(inner)
-
-        walk(functions["main"])
+    for call, times in kernel_launches(lowered):
+        operands, results = call.signature
+        laid = max((shape for shape, _ in results), key=math.prod, default=())
+        if (call.name.startswith("rms_norm_backward") and laid
+                and (laid[0], streams) in {shape for shape, _ in operands}):
+            found.append((sum(shape == laid for shape, _ in operands), times))
     return found
 
 
@@ -398,8 +378,9 @@ def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in
     streams = model.hyper_connections.hc_mult
     written = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh), streams)
     rewritten = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh, jit=dew.jit), streams)
-    assert written and set(written) == {1}, written
-    assert len(rewritten) == len(written) and min(rewritten) >= 2, (rewritten, written)
+    assert written and {reads for reads, _ in written} == {1}, written
+    assert rewritten and min(reads for reads, _ in rewritten) >= 2, (rewritten, written)
+    assert sum(times for _, times in rewritten) == sum(times for _, times in written), (rewritten, written)
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():

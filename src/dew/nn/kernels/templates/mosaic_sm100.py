@@ -35,6 +35,7 @@ from dew import _cache, _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
+    copies,
     corrections,
     handoffs,
     issuer,
@@ -464,19 +465,114 @@ def scale_memory(tiles: tuple[int, ...], stages: int) -> tuple[int, int]:
 @dataclasses.dataclass(frozen=True)
 class ScaleRing(CommittedRing):
     """A block-scale stream's ring (`SCALE_TILE`): each slot's shared-memory tiles paired with the tensor
-    memory its products read them from (`Tcgen05Issuer.scaled_products`), a slot's columns of `tmem`. A slot's
+    memory its products read them from (`Tcgen05Issuer.scaled_products`), a step's columns of `tmem`. A step's
     scales are copied to its tensor memory by the product warp before its products (tcgen05.cp then
     tcgen05.mma, pipelined in issue order: PTX ISA 9.7.18.6.2), and again only once its products' commit has
-    released the slot and the producer refilled it, so no copy overwrites scales a product still reads."""
+    released the slot and the producer refilled it, so no copy overwrites scales a product still reads.
+
+    With `span` steps a slot (`Tcgen05Rings.scale_spans`, row 16429), a shared-memory slot holds that many
+    steps' tiles, which lie side by side in `scales_tiled`'s layout: loaded by one copy at its first step (a
+    TMA copy's fixed occupancy of a step, two a step beside the operands', cost an MX step 67 to 119 ns on a
+    B200) and given back by the commit after its last step's products. Its tensor memory stays a
+    step's slot at the walk's depth (`stages`), the step's turn's, which the operands' rings' refill chain
+    frees as it does at one step a slot. Its slots (`slots`) hold the steps the producer runs ahead of the
+    products (`spanned_slots`). `ragged` (`mosaic.ScaleSpans.ragged`): each walk's slots from its own first
+    step, its last given back at its last step however few of the span it holds, their turns the walks'
+    carried (`persistent.Scheduled.spanned`), the ring bound to each tile's (`walk`, `on_tile`)."""
 
     tmem: Any = None
+    span: int = 1
+    ragged: bool = False
+    walk: tuple | None = None
+    """A ragged ring's tile: its first step's counter, its first slot's turn and its steps (`on_tile`)."""
+
+    def on_tile(self, counter, turned, steps) -> "ScaleRing":
+        """`rings.Ring.on_tile`: a ragged ring bound to the tile at step `counter`, its slots from turn
+        `turned`, `steps` steps long."""
+        if not self.ragged:
+            return self
+        if turned is None:
+            raise ValueError("a ragged scale ring's walks carry their slots' turns (`persistent.tiled`'s "
+                             "`spans`)")
+        return dataclasses.replace(self, walk=(counter, turned, steps))
+
+    def drained_turns(self, end, turned=None):
+        """`rings.Ring.drained_turns`: the walks' carried turns where ragged, else whole spans of `end`."""
+        return turned if self.ragged else (end + self.span - 1) // self.span
+
+    @property
+    def stages(self) -> int:
+        """The walk's turns of it, a step's each: its tensor memory's slots (`scale_memory` of a step's
+        tiles); its shared memory's slots where each holds a step (`span` one)."""
+        if self.span == 1:
+            return super().stages
+        rows, columns = scale_memory(self._step_tiles(), 1)
+        return self.tmem.shape[1] // columns if rows == SCALE_ROWS else self.tmem.shape[0] // rows
+
+    def _step_tiles(self) -> tuple:
+        """A step's tiles (`scale_tiles`' shape): spanned, one of a slot's `span` steps (`spanned_scales`'
+        `[tiles, span, step, 32, 16]`)."""
+        tiles, _, step, *tile = self.smem.shape[1:]
+        return (tiles, step, *tile)
+
+    def load(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
+        """`rings.Ring.load`; spanned, the ring's load of a slot's turn (`_placed`) at its first step: the
+        copy of the slot's steps (`view`'s, `block_scale_views`) once its turn before is given back."""
+        if self.span == 1:
+            super().load(turn, view, ahead)
+            return
+        load, (held, within, _) = super().load, self._placed(turn)
+        _when(within == 0, lambda: load(held, view, ahead))
 
     def acquire(self, turn: rings.Turn):
-        return super().acquire(turn), self._scales(turn)
+        if self.span == 1:
+            return super().acquire(turn), self._scales(turn)
+        loaded, (held, within, _) = super().loaded, self._placed(turn)
+        _when(within == 0, lambda: loaded(held))
+        return self._step(rings.opaque(held.slot), within), self._scales(turn)
+
+    def slot(self, turn: rings.Turn):
+        if self.span == 1:
+            return super().slot(turn)
+        held, within, _ = self._placed(turn)
+        return self._step(rings.opaque(held.slot), within)
+
+    def _step(self, slot, within):
+        """A step's tiles of a spanned slot (`[1, span, step, 32, 16]`, one tile of rows,
+        `Tcgen05Rings.spanned`) as tcgen05.cp reads them, a contiguous `[1, step, 32, 16]`."""
+        return self.smem.at[slot, 0, pl.ds(within, 1)]
+
+    def release(self, turn: rings.Turn) -> None:
+        """`CommittedRing.release`; spanned, the slot's at its last step (its products' commit covering every
+        step's before it)."""
+        if self.span == 1:
+            super().release(turn)
+            return
+        commit, (held, _, last) = super().release, self._placed(turn)
+        _when(last, lambda: commit(held))
+
+    def _placed(self, turn: rings.Turn) -> tuple:
+        """Step `turn`'s place, the one mapping of a step to its slot (the ring's own loads, waits and
+        give-backs `rings.Ring`'s at the slot's turn): its shared-memory slot's turn (`span` steps a turn of
+        its `slots`), its place among the slot's steps (`_step`) and whether it is the slot's last. A ragged
+        ring's from its tile's first step (`walk`), its walk's last step its slot's last too; else from the
+        counter's, a Python int where the slot is known and `span` divides the walk's depth (an unrolled
+        rotation, `rings.stepping`)."""
+        if self.walk is not None:
+            first, turned, steps = self.walk
+            step = turn.counter - first
+            within = step % self.span
+            return (rings.Turn.of(turned + step // self.span, self.slots), within,
+                    (within == self.span - 1) | (step == steps - 1))
+        if self.ragged:
+            raise ValueError("a ragged scale ring steps a tile it is bound to (`on_tile`)")
+        within = (turn.slot % self.span if isinstance(turn.slot, int) and self.stages % self.span == 0
+                  else turn.counter % self.span)
+        return rings.Turn.of(turn.counter // self.span, self.slots), within, within == self.span - 1
 
     def _scales(self, turn: rings.Turn):
-        """`turn`'s slot's tensor memory (`scale_memory`): its columns of `tmem`, or its tiles of rows."""
-        slot, slots, (rows, columns) = rings.opaque(turn.slot), self.smem.shape[0], self.tmem.shape
+        """`turn`'s step's tensor memory (`scale_memory`): its columns of `tmem`, or its tiles of rows."""
+        slot, slots, (rows, columns) = rings.opaque(turn.slot), self.stages, self.tmem.shape
         if rows == SCALE_ROWS:
             return self.tmem.at[:, pl.ds(slot * (columns // slots), columns // slots)]
         # Whole tiles of rows, the only rows a tensor-memory ref of scales slices: its first row a multiple of
@@ -484,13 +580,55 @@ class ScaleRing(CommittedRing):
         return self.tmem.at[pl.ds(pl.multiple_of(slot * (rows // slots), SCALE_ROWS), rows // slots), :]
 
 
+def spanned_scales(scales: tuple, spans: mosaic.ScaleSpans, step: int, *, past: bool = False) -> tuple:
+    """Block scales in `scales_tiled`'s layout (`[..., rows / 128, tiles, 32, 16]`), the rows' and the
+    matrix's, each stream of several steps a slot (`spans`, its family's `scale_spans`) with its tiles split
+    into steps of `step` tiles (`[rows / 128, steps, step, 32, 16]`), so a slot's span is one copy's box and
+    each tile of rows' step a contiguous view (`ScaleRing._step`, `block_scale_views`): a free reshape, the
+    depth whole steps (`mosaic_gpu.spanned_refused`), a matrix's groups and column tiles one axis, so a copy
+    strides five dimensions at most (an NVFP4 matrix's six refused). `past`: a ragged span's box read past
+    the last step padded with it, where no tensor copy's bounds read zeros there (an interpreted slice
+    clamps)."""
+    def split(each, span: int):
+        if span == 1:
+            return each
+        stepped = each.reshape(-1, each.shape[-3] // step, step, *SCALE_TILE)
+        if not past:
+            return stepped
+        return jnp.pad(stepped, [(0, 0), (0, span - 1)] + [(0, 0)] * 3, mode='edge')
+
+    streams = (spans.a_scales, spans.b_scales)
+    return tuple(split(each, span) for each, span in zip(scales, streams, strict=True))
+
+
+def scale_spans(steps: int, *, whole: bool = True) -> tuple[int, ...]:
+    """The scale spans a walk of `steps` steps a tile takes (`Tiles.scale_span`), widest first, its span axis
+    at most a tensor map box's (`copies.BOX_ELEMENTS`: a slot's box `[1, span, step, 32, 16]`,
+    `spanned_scales`), the launch's resources bounding it further (`grouped_mosaic._Mosaic._spanned`): each a
+    whole divisor of its steps, so no slot holds two walks' steps (`whole`); or, its walks' slots ragged
+    (`mosaic.ScaleSpans.ragged`), none needing to divide them, the powers of two up to the widest."""
+    widest = min(steps, copies.BOX_ELEMENTS)
+    if not whole:
+        return tuple(1 << power for power in range(widest.bit_length() - 1, -1, -1))
+    return tuple(span for span in range(widest, 0, -1) if steps % span == 0)
+
+
+def spanned_slots(stages: int, span: int) -> int:
+    """The shared-memory slots of a block-scale ring of `span` steps a slot (`ScaleRing`) beside rings of
+    `stages`: a step's refill waits for the products of the step `stages` before it, and a slot's for its
+    turn before's last step, `span * (slots - 1) + 1` before, so as many slots as hold `stages - 1` steps
+    past a slot's (its producer running no fewer steps ahead); `stages` at a step a slot."""
+    return -(-(stages - 1) // span) + 1
+
+
 @dataclasses.dataclass(frozen=True)
-class PairedScaleRing(PairedRing, ScaleRing):
+class PairedScaleRing(ScaleRing, PairedRing):
     """A pair's block-scale ring: each slot's tiles loaded as `PairedRing` loads a step (the rows' scales
     split, each CTA its own rows'; the matrix's replicated, each CTA the pair's columns', which the pair's
     product reads in each CTA's tensor memory), its tensor memory `ScaleRing`'s, allocated over the pair and
     filled on both CTAs by the leader's collective copies (`Tcgen05Issuer.scaled_products`; JAX's
-    `tcgen05.async_copy_scales_smem_to_tmem` and its collective block-scaled MMA tests)."""
+    `tcgen05.async_copy_scales_smem_to_tmem` and its collective block-scaled MMA tests); its turns
+    `ScaleRing`'s, a slot given back by `PairedRing`'s commit over the pair."""
 
     def _copied(self, tile) -> tuple:
         # The matrix's scales, a block of no pair's indices: each CTA loads it whole (`Topology.replicated`).
@@ -500,16 +638,34 @@ class PairedScaleRing(PairedRing, ScaleRing):
 
 
 def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[jax.Array], jax.Array], *,
-                      paired: bool = False) -> dict[str, tuple]:
+                      spans: mosaic.ScaleSpans, paired: bool = False) -> dict[str, tuple]:
     """A block-scaled product's scale rings' views (`ScaleRing`'s, `PairedScaleRing`'s, by their names): its
     rows' and its matrix's scale tiles at the tile's (`row_scales`, `matrix_scales`, `scales_tiled`'s), a
-    step j's whole tiles at `step(j)`; a pair's rows' split as its rows are (`rings.Paired`), each CTA its own
-    128-row tile's, its matrix's loaded whole by each CTA."""
-    def at(j):
-        return 0, step(j), 0, 0
+    step j's whole tiles at `step(j)`, or, a stream of several steps a slot (`spans`, its family's
+    `scale_spans`, its scales split so: `spanned_scales`), the slot's of the span holding it (its ring
+    copying them at the span's first step, `ScaleRing.load`; a ragged span's from its walk's own first
+    step); a pair's rows' split as its rows are (`rings.Paired`), each CTA its own 128-row tile's, its
+    matrix's loaded whole by each CTA."""
+    def at(span: int):
+        if span == 1:
+            return lambda j: (0, step(j), 0, 0)
+        if spans.ragged:
+            # The slot's span from its walk's own first step: the steps from step `j`'s slot's first.
+            return lambda j: (0, pl.ds(step(j - j % span), span), 0, 0, 0)
+        return lambda j: (0, step(j) // span, 0, 0, 0)
 
-    return {'a_scales': (row_scales, (lambda j: rings.Paired(at(j), 0)) if paired else at),
-            'b_scales': (matrix_scales, at)}
+    rows = at(spans.a_scales)
+    return {'a_scales': (row_scales, (lambda j: rings.Paired(rows(j), 0)) if paired else rows),
+            'b_scales': (matrix_scales, at(spans.b_scales))}
+
+
+def _when(predicate, body: Callable[[], None]) -> None:
+    """`body()` where `predicate` holds: at trace time where it is a Python bool, else at run time."""
+    if isinstance(predicate, bool):
+        if predicate:
+            body()
+        return
+    pl.when(predicate)(body)
 
 
 CHUNK_COLUMNS = 64
@@ -793,14 +949,40 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     def turned(self, turns: int) -> "Tcgen05Rings | None":
         # Two turns, or one (CUTLASS's sm100 block-scaled builder's at a 256-column product, whose two turns
         # and scale rings outgrow tensor memory): its epilogue then reads a tile out before the next tile's
-        # products issue (`Accumulators` of one). One family a count (`_turned`), as caches keyed by it ask.
+        # products issue (`Accumulators` of one). One family a count (`_turned`), as caches keyed by it ask;
+        # its scale spans kept (`spanned`).
         if turns not in (1, 2):
             return None
         base = self.untuned or self
-        return base if turns == base.turns else _turned(base, turns)
+        turned = base if turns == base.turns else _turned(base, turns)
+        return turned if turned.scale_spans == self.scale_spans else _spanned(turned, self.scale_spans)
 
     untuned: "Tcgen05Rings | None" = None
     """The family a turned one (`turned`) was made from; None for one at its own turns."""
+
+    scale_spans: mosaic.ScaleSpans = mosaic.STEPPED
+    """The steps a slot of each of its block-scale rings holds (`ScaleRing.span`), its tile's (`spanned`)."""
+
+    def spanned(self, span: int, extents: tuple[int, int]) -> "Tcgen05Rings | None":
+        """`mosaic.Family.spanned`: any span a slot's one copy boxes, its span axis at most a tensor map box's
+        (`copies.BOX_ELEMENTS`; the walk's steps and the launch's resources bound it further: `scale_spans`,
+        `mosaic_gpu.spanned_refused`), on each stream whose step's scales are one tile of rows (of
+        `extents`, a CTA's rows and its products' columns), a step a slot where several (a 256-column pair's
+        matrix scales): a spanned step of several tiles of rows would lie apart in its slot, copied to tensor
+        memory a tcgen05.cp a tile (which reads a contiguous source alone), more issues a step than its
+        stepped slot's one (row 16429 review). One family a layout (`_spanned`), as caches keyed by it ask."""
+        if not 1 <= span <= copies.BOX_ELEMENTS:
+            return None
+        rows, columns = extents
+        spans = mosaic.ScaleSpans(span if rows == SCALE_ROWS else 1, span if columns == SCALE_ROWS else 1,
+                                  self.scale_spans.ragged)
+        return self if spans == self.scale_spans else _spanned(self, spans)
+
+    def ragged_spans(self) -> "Tcgen05Rings":
+        spans = self.scale_spans
+        if spans.ragged or max(spans.a_scales, spans.b_scales) == 1:
+            return self  # ragged already, or no ring of several steps a slot
+        return _spanned(self, spans._replace(ragged=True))
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange) -> tuple[Callable, Callable] | None:
@@ -909,10 +1091,15 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                    rings.ring(shape, dtype, stages, swizzle=(swizzles or {}).get(name),
                                copies=(copies or {}).get(name, 1), released_by_products=True)
                    for name, (shape, dtype) in blocks.items()}
-        # A block-scale stream's slots each pair with the tensor memory its products read them from
-        # (`scale_memory`), a pair's allocated over both CTAs, as its product reads it.
+        # A block-scale stream's steps each pair with the tensor memory their products read them from
+        # (`scale_memory`), a pair's allocated over both CTAs, as its product reads it; its `scale_spans`
+        # steps a shared-memory slot (`ScaleRing.span`), its slots `spanned_slots`.
         for name, (shape, dtype) in blocks.items():
             if tuple(shape[-2:]) == SCALE_TILE:
+                if (span := self.scale_spans.at(name)) > 1:
+                    tiles, step, *tile = shape
+                    streams[name] = rings.ring((tiles, span, step, *tile), dtype, spanned_slots(stages, span),
+                                               released_by_products=True)
                 streams[name]['tmem'] = plgpu.TMEM(scale_memory(shape, stages), dtype,
                                                    layout=plgpu.TMEMLayout.SCALES_LAYOUT,
                                                    collective=self.topology.paired)
@@ -922,15 +1109,20 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         from dew.nn.kernels.templates import gathered  # it builds on `rings.Ring`
 
         del views
+        # A block-scale stream's slots its `scale_spans` steps each, as `streams` allocated them.
+        def spanned(name: str) -> dict:
+            span = self.scale_spans.at(name)
+            return {'span': span, 'ragged': self.scale_spans.ragged and span > 1}
+
         if self.topology.paired:
             # A gathered stream's slots each CTA's own rows (`gathered.Committed`'s `topology`).
-            return {name: (PairedScaleRing if 'tmem' in scoped else PairedRing)(**scoped,
-                                                                                 topology=self.topology)
+            return {name: PairedScaleRing(**scoped, topology=self.topology, **spanned(name))
+                    if 'tmem' in scoped else PairedRing(**scoped, topology=self.topology)
                     if isinstance(scoped['full'].dtype, plgpu_core.BarrierType)
                     else gathered.Committed(**scoped, topology=self.topology)
                     for name, scoped in allocated.items()}
         # A gathered stream's load barriers are shared memory of its own (`gathered.ring`).
-        return {name: ScaleRing(**scoped) if 'tmem' in scoped
+        return {name: ScaleRing(**scoped, **spanned(name)) if 'tmem' in scoped
                 else CommittedRing(**scoped) if isinstance(scoped['full'].dtype, plgpu_core.BarrierType)
                 else gathered.Committed(**scoped) for name, scoped in allocated.items()}
 
@@ -992,21 +1184,10 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is its product warp's
         and its epilogue's apart, its accumulators in tensor memory, so no one role walks a tile's plan whole
         (`mosaic.Walk.persisted`)."""
-        del exchanged  # its partials leave tensor memory as its threads' stores
+        del exchanged, whole  # its partials leave tensor memory as its threads' stores, which read no window
         self.pingponged(pingpong)
         self.settling(settled)
-        if once is not None:
-            raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "
-                                      f"read are two roles'")
-        del whole  # its stores read no window back
-        if not accumulators:
-            raise ValueError(f"{self._HOME}: a persistent launch states their shapes (`accumulators`)")
-        if self.topology.paired and (summed or prepared is not None):
-            raise NotImplementedError("a pair's tiles are a plain product's: no exact sums or rewritten "
-                                      "steps")
-        rows = {shape[0] for shape in accumulators}
-        if rows != {self.rows}:
-            raise ValueError(f"a tcgen05 accumulator is {self.rows} rows on one CTA, not {sorted(rows)}")
+        self._persisted_refused(once, accumulators, summed=bool(summed), rewritten=prepared is not None)
         del in_flight  # the products' commit releases each step's slots
         opened = self.opened(streams)
         for ring in opened.values():
@@ -1018,6 +1199,9 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         offsets = [sum(shape[1] for shape in accumulators[:index]) for index in range(len(accumulators))]
         def windows(steps):
             return 1 if not summed else (steps + summed - 1) // summed
+
+        # Ragged scale spans' slot turns carried across the tiles (`mosaic.ScaleSpans.ragged`); no carry else.
+        spans = self.scale_spans.turns if self.scale_spans.ragged else None
 
         roles = self.persist_schedule(consumers, width, summed=bool(summed), rewrites=prepared is not None,
                                       producer=producer, claims=len(claimed))
@@ -1058,13 +1242,14 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 issued_here = {name: shared for name, ring in opened.items()
                                if (shared := ring.issued_by(index, count)) is not None}
                 loads = functools.partial(rings.loads, issued_here)
-                loaded, _ = persistent.tiled(tiles, schedule, loads, axis=axis)
+                loaded, _, *turned = persistent.tiled(tiles, schedule, loads, axis=axis, spans=spans)
                 bodies.released(interpret)
-                rings.drain(issued_here.values(), loaded)
+                rings.drain(issued_here.values(), loaded, *turned)
 
             def issue_all(index):
                 del index  # one product warp
-                _, computed = persistent.tiled(tiles, schedule, products, axis=axis, turns=windows)
+                _, computed, *_ = persistent.tiled(tiles, schedule, products, axis=axis, turns=windows,
+                                                   spans=spans)
                 tensor.drain(computed)
 
             rewriting = {}
@@ -1078,7 +1263,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 rewriting["rewrite"] = rewrite
             if claimed:
                 roles.run(epilogue=epilogue, issuing=lambda _: self._claiming(
-                    claimed, claims[0], claiming, schedule, opened, products, tensor, windows, interpret))
+                    claimed, claims[0], claiming, schedule, opened, products, tensor, (windows, spans),
+                    interpret))
             else:
                 roles.run(epilogue=epilogue, load=load, mma=issue_all, **rewriting)
 
@@ -1088,11 +1274,29 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                              *rings.publish_barriers(rewrites), *staging, collective_axes="wg",
                              **(persistent.claiming_scratch(claimed) if claimed else {}))
 
+    def _persisted_refused(self, once, accumulators: tuple, *, summed: bool, rewritten: bool) -> None:
+        """`persist`'s refusal of a launch it does not walk: once streams (a tile's products and its read are
+        two roles'), no accumulators stated, a pair's exact sums or rewritten steps, or accumulators of
+        other than a CTA's rows."""
+        if once is not None:
+            raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "
+                                      f"read are two roles'")
+        if not accumulators:
+            raise ValueError(f"{self._HOME}: a persistent launch states their shapes (`accumulators`)")
+        if self.topology.paired and (summed or rewritten):
+            raise NotImplementedError("a pair's tiles are a plain product's: no exact sums or rewritten "
+                                      "steps")
+        rows = {shape[0] for shape in accumulators}
+        if rows != {self.rows}:
+            raise ValueError(f"a tcgen05 accumulator is {self.rows} rows on one CTA, not {sorted(rows)}")
+
     def _claiming(self, claimed: tuple, claims, allocations, schedule: Callable, opened: dict,
-                  products: Callable, tensor: "Tensor", windows: Callable, interpret) -> None:
+                  products: Callable, tensor: "Tensor", turns: tuple, interpret) -> None:
         """A claiming launch's issuing warpgroup (`CLAIMING`): each tile claimed at a warpgroup's semantics
         and handed to the epilogue (`persistent.claiming`), its first load warp's loads and its product
-        warp's products of it run in its warps, a warp map a tile (no warp reads a claim), then drained."""
+        warp's products of it run in its warps, a warp map a tile (no warp reads a claim), then drained;
+        `turns` the tiles' accumulator windows and ragged scale spans' slot turns (`persist`'s)."""
+        windows, spans = turns
         load, mma = 0, ISSUING[0].count
         # The first load warp loads every ring whole (a ring spread over the load warps, its first's share).
         issued = {name: shared for name, ring in opened.items()
@@ -1105,14 +1309,14 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 pl.when(warp == load)(lambda: loads(counter, scheduled, done))
                 pl.when(warp == mma)(lambda: products(counter, scheduled, done))
 
-        loaded, computed = persistent.claiming(claimed, claims, allocations, schedule=schedule,
-                                               visit=visit, turns=windows)
+        loaded, computed, *turned = persistent.claiming(claimed, claims, allocations, schedule=schedule,
+                                                        visit=visit, turns=windows, spans=spans)
 
         @plgpu.warp_map
         def drained(warp):
             def loads_drained():
                 bodies.released(interpret)
-                rings.drain(issued.values(), loaded)
+                rings.drain(issued.values(), loaded, *turned)
 
             pl.when(warp == load)(loads_drained)
             pl.when(warp == mma)(lambda: tensor.drain(computed))
@@ -1156,6 +1360,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         of them, each window then a commit the epilogue waits on."""
         def products(counter, scheduled: persistent.Scheduled, done_turns):
             active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
+            # Each ring at the tile (a ragged scale ring's slots from its first step, `rings.Ring.on_tile`).
+            here = {name: ring.on_tile(counter, scheduled.spanned, steps) for name, ring in opened.items()}
 
             @pl.when(active)
             def _():
@@ -1165,7 +1371,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                     tensor.freed(turn)
 
                 def walked(segments, start, shapes, accumulators: tuple):
-                    return self.walk(opened, persistent.at_counter(segments, counter), start, shapes,
+                    return self.walk(here, persistent.at_counter(segments, counter), start, shapes,
                                      interpret, initial=accumulators, unrolled=unrolled)
 
                 def walk(step, start, shapes, *, initial=None):
@@ -1265,6 +1471,13 @@ class Tcgen05PairRings(Tcgen05Rings):
 def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
     """`family` taking `turns` accumulator turns (`Tcgen05Rings.turned`): one copy a family and count."""
     return dataclasses.replace(family, turns=turns, untuned=family)
+
+
+@functools.cache
+def _spanned(family: Tcgen05Rings, spans: mosaic.ScaleSpans) -> Tcgen05Rings:
+    """`family` holding `spans` steps a slot of each scale ring (`Tcgen05Rings.spanned`): one copy a family
+    and layout."""
+    return dataclasses.replace(family, scale_spans=spans)
 
 
 RINGS = Tcgen05Rings()

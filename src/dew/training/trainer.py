@@ -31,7 +31,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
 from dew import _cache, _faults
-from dew._cleanup import attempted
+from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
@@ -79,7 +79,7 @@ from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
 from dew.nn.kernels.options import Compiling, attempting, shapes_of
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 from dew.nn.numerics import Numerics
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule, boxed, stacked_axes, tracing
@@ -267,7 +267,7 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     compiled without its GPU kind's tuned choices (`AheadOfTime.tuned`) is not run: the run compiles its
     step as without it, said once (`AheadOfTime.runnable`)."""
     tune_kernels: bool = False
-    """Opts in to the tuner (`dew.nn.kernels.tuning.tune`), else each launch takes its derived config. It
+    """Opts in to the tuner (`dew.nn.kernels.tuning_run.tune`), else each launch takes its derived config. It
     measures each of Dew's own launches that declares variants to time (`KernelOp`); tokamax's flash kernel
     runs at tokamax's heuristic config, which it does not measure."""
     record: bool = False
@@ -848,7 +848,7 @@ class Trainer(Generic[Loss, Effects]):
             key = transfer(key, NamedSharding(self.state_mesh, P()))
         # Its kernels certified on the GPU the run targets, outside the mesh its step traces under (row 6824);
         # a host step's start traced on the CPU companion it is built on (`placed_host`, row 10569).
-        with report.targeting(self.device_mesh), (jax.default_device(self.state_mesh.local_devices[0])
+        with refusals.targeting(self.device_mesh), (jax.default_device(self.state_mesh.local_devices[0])
                                                   if self.host_master else contextlib.nullcontext()):
             stated = self._step_key(self.objective, self._compiler)
             # The kept trace's owner: the class, or the instance where it overrides `initial_state`, which may
@@ -1243,23 +1243,9 @@ class Trainer(Generic[Loss, Effects]):
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
             ahead = self._compiler.ahead
-            # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds.
-            primary: BaseException | None = None
-            try:
-                # A run handed a step compiled ahead runs every program compiled with it as compiled
-                # (`_taking`).
-                with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
-                # The state a checkpoint would hold: the step rebuilds its narrow copies.
-                trained = dataclasses.replace(trained, compute=None)
-                # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
-                # that fails is the run's outcome.
-                if plan.restore_best and run.preempted is None:
-                    trained = self._best_model(trained, run)
-            except BaseException as raised:
-                primary = raised
-                raise
-            finally:
+            # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
+            # (`dew._cleanup.exited`).
+            def closing(primary: BaseException | None) -> None:
                 error = self._closed(run, primary, profiler)
                 # After the run's log, tracker and outcome closed: a plan still running off the loop is
                 # waited for, which a run that failed or stopped need not wait on to close.
@@ -1273,6 +1259,18 @@ class Trainer(Generic[Loss, Effects]):
                 self._compiler.abandoned()
                 if primary is None and error is not None:
                     raise error
+
+            with exited(closing):
+                # A run handed a step compiled ahead runs every program compiled with it as compiled
+                # (`_taking`).
+                with self._taking(), streaming.noting(self):
+                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
+                # The state a checkpoint would hold: the step rebuilds its narrow copies.
+                trained = dataclasses.replace(trained, compute=None)
+                # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
+                # that fails is the run's outcome.
+                if plan.restore_best and run.preempted is None:
+                    trained = self._best_model(trained, run)
         if run.preempted is not None:
             raise Preempted(run.preempted)
         # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
