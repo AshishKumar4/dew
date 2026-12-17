@@ -397,7 +397,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
             raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
                 "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
                 "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
-        consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name), *laid,
+        dims = tuple(tuple(side.axes) for side in hook.sides)
+        consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name, dims), *laid,
                      tuple(map(jnp.dtype, stored_as)))
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
