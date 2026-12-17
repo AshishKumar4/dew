@@ -83,6 +83,51 @@ def test_a_requests_callback_reloads_from_inside_its_step():
         engine.close()
 
 
+def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
+    """A submission racing the engine's close (`Engine.close`) is answered or refused, none left unsettled:
+    the turn that finds nothing waiting looks under the fence a submission queues under
+    (`Kind.admitting`), so a request let in right after that look, its submitter already calling, is refused
+    (row 17435: the look and a queuing raced, and a request queued after the turn found none waiting was
+    left unanswered as the engine stopped)."""
+    import time
+
+    looked, calling, armed = threading.Event(), threading.Event(), threading.Event()
+
+    class Watched(ScoringServer):
+        @property
+        def busy(self) -> bool:
+            busy = super().busy
+            if armed.is_set() and not busy and not looked.is_set():
+                # The closing turn's look found nothing waiting: let the submitter in, and give its request
+                # a second to queue before the turn reads its look.
+                looked.set()
+                calling.wait()
+                deadline = time.monotonic() + 1.0
+                while not super().busy and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            return busy
+
+    server = Watched.from_task(Named("a"), weights(1.0))
+    engine = Engine(server)
+    engine.start()
+    outcome: dict = {}
+
+    def submitted():
+        looked.wait()
+        calling.set()
+        try:
+            outcome["answer"] = server.submit("x")
+        except RuntimeError:
+            outcome["refused"] = True
+
+    submitter = threading.Thread(target=submitted)
+    submitter.start()
+    armed.set()
+    engine.close()
+    submitter.join()
+    assert outcome.get("refused") or outcome["answer"].result(timeout=10) == ("a", "a", "x", 1.0), outcome
+
+
 @dataclass(frozen=True)
 class Formed(Named):
     """`Named` over a packed matrix: each row answered with the form its served matrix states, the encoder

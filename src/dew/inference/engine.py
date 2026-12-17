@@ -13,10 +13,11 @@ starves another.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from typing import Protocol
 
@@ -142,6 +143,10 @@ class Kind(Protocol):
     arrived: Callable[[], None]
     """Called after each submission, so an engine waiting for work wakes to it."""
 
+    admitting: Callable[[], contextlib.AbstractContextManager[None]]
+    """What a submission queues its request's every row under, whole: an engine's fence, which refuses one
+    once the engine closes, so none queues past the turn that saw nothing waiting (`Engine.close`)."""
+
     pooled: bool
     """Whether its steps span several processes, which step it together (`dew.inference.Server.run`); an
     engine steps a kind of one process, as only that process's submissions wake it."""
@@ -168,7 +173,9 @@ class Engine:
 
     A request's callback runs on the serving thread, inside its kind's step, and may `reload` or
     `close` from there. A program that ends without `close` stops the thread after the step in
-    progress (`dew._coordination.stop_at_exit`)."""
+    progress (`dew._coordination.stop_at_exit`). A submission queues its request whole under the engine's
+    fence (`Kind.admitting`), which `close` shuts and a turn reads what waits under: a request queued
+    before the close is answered, and one after it refused, none left between them unsettled."""
 
     def __init__(self, *kinds: Kind, name: str = "serving-engine") -> None:
         if not kinds:
@@ -184,6 +191,9 @@ class Engine:
         """Held for each step and each `reload`, which a kind serializes with its steps."""
         self._closed = False
         self._stopped = False
+        # Reentrant, so a request settled as it queues (no rows) may submit again from its callback.
+        self._admission = threading.RLock()
+        """Held for each submission's queuing, for `close`, and for a turn's look at what waits."""
         self._lifecycle = threading.Lock()
         """Orders a start with the thread's own end, which clears what the start set."""
         self._thread: threading.Thread | None = None
@@ -191,6 +201,7 @@ class Engine:
         self.failure: BaseException | None = None
         for kind in kinds:
             kind.arrived = self._arrived.set
+            kind.admitting = self._admitting
 
     def start(self) -> None:
         with self._lifecycle:
@@ -206,9 +217,18 @@ class Engine:
             thread.start()
 
     def close(self) -> None:
-        """Stop serving once what waits is answered."""
-        self._closed = True
+        """Stop serving once what waits is answered, admitting no request after (`_admitting`)."""
+        with self._admission:
+            self._closed = True
         self._ended()
+
+    @contextlib.contextmanager
+    def _admitting(self) -> Iterator[None]:
+        """A submission's queuing (`Kind.admitting`), refused once the engine closes."""
+        with self._admission:
+            if self._closed:
+                raise RuntimeError(f"{self.name} is closing and admits no request")
+            yield
 
     def stop(self) -> None:
         """Stop serving after the step in progress; what waits is left to its kind's owner."""
@@ -247,8 +267,11 @@ class Engine:
                 # Cleared before the look, so a submission after it wakes the wait; and closing is
                 # read before it, so a request that waits once closing is seen is seen too.
                 self._arrived.clear()
-                closed = self._closed
-                busy = [kind for kind in self.kinds if kind.busy]
+                # Under the fence: a request queued after this look is refused, so closing with none
+                # waiting leaves none unanswered.
+                with self._admission:
+                    closed = self._closed
+                    busy = [kind for kind in self.kinds if kind.busy]
                 for kind in busy:
                     with self._stepping:
                         # Read under the lock: a stop while a reload held it ends the turn here.

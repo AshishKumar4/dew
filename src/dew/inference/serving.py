@@ -737,6 +737,10 @@ class Server:
     `reload` casts the weights it is handed.
     """
 
+    admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
+    """What a submission queues its request's rows under (`dew.inference.engine.Kind.admitting`): an engine's
+    fence where one serves the server, none otherwise."""
+
     def __init__(self, model: nn.Module, variables: Variables, processor: Processor | None, *,
                  sampling: Sampling, transforms: tuple[LogitsTransform, ...], stopping: Finishing,
                  grammar: Grammar | None, rows: Rows, slots: int, capacity: int, admission: int,
@@ -1226,14 +1230,17 @@ class Server:
 
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None) -> Ticket:
-        """One ticket covers every continuation in draw order. Each continuation has its own pages."""
+        """One ticket covers every continuation in draw order. Each continuation has its own pages. Every
+        continuation queues under one admission (`Kind.admitting`): an engine closing takes all or none."""
         if self.released:
             raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
-        ticket = self._queued(first)
-        for continuation in range(1, self.n):
-            row = self._prepared(prompt, max_new_tokens, seed, fold, adapter, continuation)
-            self._queued(dataclasses.replace(row, ticket=ticket, continuation=continuation))
+        rows = [self._prepared(prompt, max_new_tokens, seed, fold, adapter, continuation)
+                for continuation in range(1, self.n)]
+        with self.admitting():
+            ticket = self._queued(first)
+            for continuation, row in enumerate(rows, start=1):
+                self._queued(dataclasses.replace(row, ticket=ticket, continuation=continuation))
         return ticket
 
     def _queued(self, row: _Row) -> Ticket:

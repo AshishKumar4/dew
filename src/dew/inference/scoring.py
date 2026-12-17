@@ -164,6 +164,10 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     Build one with `from_task`.
     """
 
+    admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
+    """What a submission queues its request under (`dew.inference.engine.Kind.admitting`): an engine's fence
+    where one serves the server, none otherwise."""
+
     def __init__(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
                  rows: int | None = None) -> None:
         if rows is not None and rows < 1:
@@ -245,16 +249,18 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         # Laid out by the task served now, which scores it with its weights, whatever reloads meanwhile.
         served = self._served
         waiting: _Request[Row, Payload, Output, Answer] = _Request(served[0].admit(request), served)
-        if waiting.scored.rows:
-            self._waiting.append(waiting)
-        else:
-            self._waiting.check()
-            # A request of no rows needs no pass: it is answered as it is admitted.
-            waiting.future.set_running_or_notify_cancel()
-            waiting.future.admitted = waiting.future.finished = time.perf_counter()
-            settled(waiting.future, served[0].answer(waiting.scored.payload, []))
-            return waiting.future
-        self.arrived()
+        # Queued under an engine's fence (`dew.inference.engine.Kind.admitting`), refused once it closes.
+        with self.admitting():
+            if waiting.scored.rows:
+                self._waiting.append(waiting)
+            else:
+                self._waiting.check()
+                # A request of no rows needs no pass: it is answered as it is admitted.
+                waiting.future.set_running_or_notify_cancel()
+                waiting.future.admitted = waiting.future.finished = time.perf_counter()
+                settled(waiting.future, served[0].answer(waiting.scored.payload, []))
+                return waiting.future
+            self.arrived()
         return waiting.future
 
     def step(self) -> None:
