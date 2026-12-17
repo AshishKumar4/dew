@@ -160,8 +160,13 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
                                    before["reader"])
     assert len(before["logged"]) == 1
     assert set(before["sites"]) == {"dew._computed:loaded:name", "dew._computed:cached:alias.modules"}
-    kept = digests(package / "training" / "rungs.py", package / "_unread.py", package / "_version.py")
-    assert {name for name in before if kept[name] != before[name]} - {"whole", "logged"} == {"computed"}, kept
+    # A digest taken apart from a package reads neither its lazy table nor a module reached only through it.
+    assert "dew._apart_root" in before["apart_closure"], before["apart_closure"]
+    assert not {"dew._apart_package", "dew._apart_target"} & set(before["apart_closure"])
+    kept = digests(package / "training" / "rungs.py", package / "_unread.py", package / "_version.py",
+                   package / "_apart_target.py", package / "_apart_package" / "__init__.py")
+    assert ({name for name in before if kept[name] != before[name]} - {"whole", "logged"}
+            == {"computed", "through"}), kept
     for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
                         ("nn", "kernels", "generation.py"): True, ("algebra", "rules.py"): False,
                         ("_rime", "facts.py"): False}.items():
@@ -170,12 +175,6 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
         assert (now["stored"] == kept["stored"]) == read, parts
         assert not read or now["reader"] != kept["reader"], parts
         kept = now
-    # A digest taken apart from a package reads neither its lazy table nor a module reached only through it.
-    assert "dew._apart_root" in before["apart_closure"], before["apart_closure"]
-    assert not {"dew._apart_package", "dew._apart_target"} & set(before["apart_closure"])
-    through = digests(package / "_apart_target.py", package / "_apart_package" / "__init__.py")
-    assert through["through"] != kept["through"] and through["apart"] == kept["apart"]
-    kept = through
     now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
     assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
@@ -599,9 +598,9 @@ def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_e
     before = codes()
     assert before["opaque"] == ["scoped", "unestablished", "unestablished", "scoped"] and before["launch"]
     assert before["steps"] == ["unestablished"] * 4
-    assert codes(package / "_spare_rung.py") == before
-    helped = codes(package / "_rung_helper.py")
-    assert helped["helped"] != before["helped"] and helped["lm"] == before["lm"]
+    # A file no step imports and a helper only the user's steps call: the helped steps' codes move alone.
+    helped = codes(package / "_spare_rung.py", package / "_rung_helper.py")
+    assert {name for name in before if helped[name] != before[name]} == {"helped", "held"}, helped
     assert all(after != earlier for after, earlier in zip(helped["held"], before["held"], strict=True))
     hooked = codes(package / "nn" / "kernels" / "templates" / "attention.py")
     assert hooked["capped"] != before["capped"]
