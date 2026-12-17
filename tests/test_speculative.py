@@ -384,6 +384,34 @@ def test_a_media_decoder_over_streams_drafts_from_the_streams_its_prediction_dep
     assert all(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(depth["hc_head"]))
 
 
+def test_a_cross_attending_decoder_drafting_with_its_depth_emits_its_greedy_walk():
+    """A decoder reading a context through cross-attention and drafting with its prediction depth
+    (`Speculative`) emits the walk it draws a token at a time: its staged verify writes no document counter
+    a continuation of one document leaves as it stands (`cross_attention._held`; row 17417: the verify wrote
+    the row's last document after its last token alone, which a staged call refuses, at its first block)."""
+    from flax import linen as nn
+
+    from dew.nn.cross_attention import CrossAttention
+    from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
+
+    model = predictor("attention", cross_attention=CrossAttention(layer_ids=(0,), context_length=4,
+                                                                  context_features=6))
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((2, 3), jnp.int32)))
+    # Its blocks' gates away from zero, so the context moves the draws.
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: jnp.full_like(leaf, 0.8) if path[-1].key.startswith("alpha_") else leaf, params)
+    rng = np.random.default_rng(17417)
+    inputs = ModelInputs(jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32), conditioning={
+        CONTEXT: jnp.asarray(rng.standard_normal((2, 4, 6)), jnp.float32),
+        CONTEXT_LENGTHS: jnp.asarray([4, 2], jnp.int32)})
+
+    def drawn(**strategy) -> np.ndarray:
+        return np.asarray(generate(model, params, inputs, 6, key=jax.random.key(0),
+                                   sampling=Sampling(temperature=0, **strategy)).tokens)
+
+    np.testing.assert_array_equal(drawn(strategy=Speculative(block=3)), drawn())
+
+
 def test_a_row_holding_its_pending_token_draws_no_opening_token():
     """A row whose last block left its token pending (`DecoderState.pending`) feeds it as its block's first
     candidate and draws none at the block's opening: under a chain no draw of which repeats a token
@@ -417,14 +445,17 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
     token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
-    operands, `decode_kernel`): lowered for an sm103, the verify makes every custom call one decode token
-    makes, each of its shapes (row 17289's review: its tokens ran the portable recurrence or the stepped rule
-    alone, the decode token's fused kernel switched off by the staging)."""
+    operands, `decode_kernel`): lowered for an sm103, the decode token's fused kernel, the Mosaic launch
+    that reads the layer's state, is one the verify reaches, the same kernel (its name and its module) over
+    the same typed operands and results, as is every other Mosaic launch the token reaches (row 17289's
+    review: its tokens ran the portable recurrence or the stepped rule alone, the decode token's fused kernel
+    switched off by the staging; row 17420: a launch's target and shapes alone matched another kernel's of
+    them, and a launch no run reaches counted)."""
     import collections
 
     from dew.nn.inputs import ModelInputs
     from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.lowered import reached_calls
     from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
     from dew.sampling.text import decode_ops, prefill_state
 
@@ -450,12 +481,40 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
         for step, width in ((decoded, ()), (verified, (block,))):
             given = jnp.zeros((rows, *width), jnp.int32)
             lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
-            # Each launch by its kernel and the shapes it reads and writes: the fused token's apart from the
-            # stepped rule's alone.
-            calls.append(collections.Counter((call.target, call.operands, call.results)
-                                             for call in custom_calls(lowered)))
+            # Each Mosaic launch some run reaches (every arm of a conditional, none behind a loop of no
+            # trips) by its kernel's name and module and the typed arrays it reads and returns.
+            calls.append(collections.Counter((call.name, call.ir, call.signature)
+                                             for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
     token, staged = calls
-    assert token and staged >= token, (token, staged)
+    # The layer's state `[B, Hv, Dk, Dv]`, which the fused step reads.
+    states = {leaf.shape for leaf in jax.tree.leaves(state.cache) if leaf.ndim == 4}
+    fused = [call for call in token if any(shape in states for shape, _ in call[2][0])]
+    assert fused and staged >= token, ([(name, signature) for name, _, signature in token],
+                                       [(name, signature) for name, _, signature in staged])
+
+
+@pytest.mark.parametrize("layout", ["packed", "gapped"])
+def test_a_held_convs_history_after_each_token_is_the_one_its_tokens_up_to_it_leave(layout):
+    """A held convolution's history after each token of a staged call (`held_conv1d(each=True)`,
+    `stream_histories`) is the history the call's tokens up to it leave (`held_conv1d`'s), read off the
+    call's own stream: of a packed call, the token's own document's entries alone; of a call with gaps, its
+    real tokens', a padding token's the token's before (row 17421: a second stream, unpacked and padded its
+    own way, read them)."""
+    from dew.nn.linear import held_conv1d
+
+    rng = np.random.default_rng(17421)
+    x = jnp.asarray(rng.standard_normal((2, 5, 3)), jnp.float32)
+    held = jnp.asarray(rng.standard_normal((2, 3, 3)), jnp.float32)
+    taps = jnp.asarray(rng.standard_normal((3, 4)), jnp.float32)
+    valid, segments = {"packed": (None, jnp.asarray([[1, 1, 2, 2, 2], [1, 1, 1, 1, 2]], jnp.int32)),
+                       "gapped": (jnp.asarray([[1, 0, 1, 1, 0], [1, 1, 0, 1, 1]], bool), None)}[layout]
+    _, each = held_conv1d(x, taps, valid, held, segments=segments, each=True)
+    for token in range(x.shape[1]):
+        upto = slice(0, token + 1)
+        _, history = held_conv1d(x[:, upto], taps, None if valid is None else valid[:, upto], held,
+                                 segments=None if segments is None else segments[:, upto])
+        np.testing.assert_array_equal(np.asarray(each[token]), np.asarray(history))
+
 
 def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
     """Under a staged call (a speculative block's one verify, `kv_cache.staged`), a cache leaf written after
