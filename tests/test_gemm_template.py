@@ -453,7 +453,7 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     assert capable and isinstance(tile, tiling.Tiles) and tile.staging is not None, (capable, tile)
     case = KernelCase("indexer-shaped row sums", lambda: (summed, shapes))
     found = kc.compile_mosaic_kernels([case], "sm80")
-    assert len(found) == 1 and found[0].get("kernels"), found
+    assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
     assert not (failed := kc.mosaic_failures(found)), failed
 
 
