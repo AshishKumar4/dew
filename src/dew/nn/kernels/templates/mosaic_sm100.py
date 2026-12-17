@@ -271,7 +271,8 @@ class Accumulators:
         return tmem, *self.barriers()
 
     def opened(self, tmem, done, read) -> "Tensor":
-        return Tensor(self, tmem, done, read)
+        # Half-lane accumulators each their own allocation (`allocated`), the first standing for them all.
+        return Tensor(self, tmem[0], done, read, tmem) if self.half_lane else Tensor(self, tmem, done, read)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -284,6 +285,8 @@ class Tensor:
     tmem: Ref
     done: state_types.AbstractRef
     read_done: state_types.AbstractRef
+    apart: tuple[Ref, ...] = ()
+    """Each accumulator's own tensor memory where its tiles are half-lane (`Accumulators.half_lane`)."""
 
     def turn(self, counter) -> rings.Turn:
         """Turn `counter` round the accumulators (`rings.Turn`, its slot the accumulator's index)."""
@@ -309,7 +312,7 @@ class Tensor:
         if (first, count) not in zip(offsets, self.shape.widths, strict=True):
             raise ValueError(f"half-lane accumulators of {self.shape.widths} columns hold none of {count} "
                              f"columns from {first}")
-        return self.tmem[offsets.index(first)]
+        return self.apart[offsets.index(first)]
 
     def issued(self, turn: rings.Turn) -> None:
         """The product warp's turn's products all issued: the reader may wait on them."""
