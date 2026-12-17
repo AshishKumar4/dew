@@ -440,12 +440,13 @@ def test_a_tiled_distillation_reads_each_head_once_and_leaves_out_what_its_whole
     assert all(bool(np.all(np.isfinite(leaf))) for leaf in jax.tree.leaves(gradient))
 
 
-def gathered_dtypes(jaxpr, size: int) -> list:
-    """The dtypes of what `jaxpr` gathers (`all_gather`) at any depth, of operands of two dimensions and
-    `size` elements: a head's table as each device holds its share of it."""
-    return [equation.invars[0].aval.dtype for equation in equations(jaxpr)
-            if equation.primitive.name == "all_gather" and equation.invars[0].aval.ndim == 2
-            and equation.invars[0].aval.size == size]
+def collected_dtypes(jaxpr, collective: str, size: int) -> set:
+    """The dtypes `jaxpr` moves by `collective` at any depth (`all_gather`, or its transpose
+    `reduce_scatter`), of a head's table as each device holds its share of it, two dimensions of `size`
+    elements: the gather's operand, the scatter's result."""
+    held = [(equation.invars if collective == "all_gather" else equation.outvars)[0].aval
+            for equation in equations(jaxpr) if equation.primitive.name == collective]
+    return {aval.dtype for aval in held if aval.ndim == 2 and aval.size == size}
 
 
 def mesh_distillation(tied: bool):
@@ -490,8 +491,10 @@ def test_a_tiled_distillation_scores_on_a_mesh_whose_data_axis_is_explicit():
 @pytest.mark.mesh(devices=2)
 def test_a_tiled_distillation_gathers_its_tied_students_table_as_its_products_read_it():
     """A bf16 tiled distillation whose student's head is its embeddings, split over two devices: its head
-    gathers the table as its products read it, narrowed to bf16 (`OutputTable.product_matrix`), never the
-    fp32 parameter whole (row 17397: the distillation read the stored matrix past the narrow read)."""
+    gathers the table's shards as its products read them, narrowed to bf16 (`OutputTable.product_matrix`),
+    and its gradient's transpose of that gather sums the ranks' cotangents at the fp32 parameter's width,
+    none rounded to bf16 before they meet (row 17397: the distillation gathered the fp32 parameter whole;
+    its review: the narrow read gathered, each rank's cotangent rounded first)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     objective, params, batch = mesh_distillation(tied=True)
@@ -506,8 +509,11 @@ def test_a_tiled_distillation_gathers_its_tied_students_table_as_its_products_re
     with jax.set_mesh(mesh):
         traced = jax.make_jaxpr(functools.partial(student_gradient, objective))(
             jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp"))))
-    gathered = gathered_dtypes(traced.jaxpr, 64 * 32 // 2)
-    assert gathered and all(dtype == jnp.bfloat16 for dtype in gathered), gathered
+    # The student's 64 x 32 embedding, half of it on each device.
+    gathered, scattered = (collected_dtypes(traced.jaxpr, name, 64 * 32 // 2)
+                           for name in ("all_gather", "reduce_scatter"))
+    assert jnp.dtype(jnp.bfloat16) in gathered, gathered
+    assert scattered == {jnp.dtype(jnp.float32)}, scattered
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():

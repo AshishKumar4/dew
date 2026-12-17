@@ -92,7 +92,8 @@ from dew.nn.protocols import (
     head_table,
     logits_width,
 )
-from dew.nn.sharding import manual_map
+from dew.nn.programs import narrower
+from dew.nn.sharding import manual_map, narrowly
 
 
 def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:
@@ -1053,7 +1054,7 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     # A traced cap keeps `final_logit_softcap` differentiable; the head is
     # held vocabulary-major so a column tile is a row slice.
     cap = None if head.softcap is None else jnp.asarray(head.softcap, at_least_fp32(hidden.dtype))
-    table = _read_table(head, hidden)
+    held = _read_table(head, hidden)
     product = _observed(_head_product(head, hidden))
 
     def scored(hidden, table, targets, excluded, cap, columns, *, picked: bool = False,
@@ -1077,8 +1078,8 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     left_out = None if excluded is None else jnp.asarray(excluded, jnp.int32)
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
-        return scored(hidden, table, targets, left_out, cap, columns)
-    return _sharded_head(mesh, hidden, table, targets, left_out, cap, columns, scored, column_logits,
+        return scored(hidden, held.read, targets, left_out, cap, columns)
+    return _sharded_head(mesh, hidden, held, targets, left_out, cap, columns, scored, column_logits,
                          predict=predict)
 
 
@@ -1299,7 +1300,7 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
                          f"{[each.shape for each in weighing]} weights")
     states = head.states(hidden)
     precision = _observed(_head_product(head, states))
-    table = _read_table(head, states)
+    held = _read_table(head, states)
     columns = _Columns.of(head, at_least_fp32(states.dtype))
     statics = (float(z_loss), head.softcap)
 
@@ -1317,8 +1318,8 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
     excluded_column = excluded
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
-        return summed(states, table, (targets, *weighing), None, None, columns)
-    shares, terms = _sharded_head(mesh, states, table, (targets, *weighing), None, None, columns, summed,
+        return summed(states, held.read, (targets, *weighing), None, None, columns)
+    shares, terms = _sharded_head(mesh, states, held, (targets, *weighing), None, None, columns, summed,
                                   None, predict=predict)
     return jnp.sum(shares), terms
 
@@ -1375,13 +1376,26 @@ states, the targets, their weights and whether the top-1 column is asked, each t
 teacher's reading beside them (`Distilled`)."""
 
 
-def _read_table(head: OutputTable, states: jax.Array) -> jax.Array:
-    """`head`'s table vocabulary-major, as a product over `states` reads it (`OutputTable.product_matrix`):
-    through the step's compute copy where the product rounds it to bf16, which a mesh gathers as it is held,
-    the stored matrix otherwise. Every head's one read of its table (row 17397: a distillation read the
-    stored fp32 matrix past the copy and gathered it whole)."""
-    held = head.product_matrix(states)
-    return held if head.vocab_major else held.T
+class _Table(NamedTuple):
+    """A head's table vocabulary-major, as its products over a device's states read it (`_read_table`):
+    `read`, through the step's compute copy where they round it to bf16 (`OutputTable.product_matrix`),
+    what they take where nothing gathers it; `stored`, the scored matrix as stored, and `narrow`, the dtype
+    they read it in where that is narrower, which a mesh's head gathers as `read`'s bits, its cotangent
+    pulled back to `stored` at `stored`'s width, each rank's summed with the others' unrounded
+    (`_sharded_head`, `dew.nn.sharding.narrowly`)."""
+
+    read: jax.Array
+    stored: jax.Array
+    narrow: jnp.dtype | None
+
+
+def _read_table(head: OutputTable, states: jax.Array) -> _Table:
+    """`head`'s table as its products over `states` read it (`_Table`): every head's one read of its table
+    (row 17397: a distillation read the stored fp32 matrix past the narrow read and gathered it whole; its
+    review: the narrow read gathered, its ranks' cotangents rounded before they met)."""
+    read, stored = head.product_matrix(states), head.scored_matrix()
+    narrow = read.dtype if narrower(read.dtype, stored.dtype) else None
+    return _Table(*(held if head.vocab_major else held.T for held in (read, stored)), narrow)
 
 
 def head_distillation(hidden, head: OutputTable, targets, weights, reference, reference_head: OutputTable,
@@ -1407,10 +1421,10 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
     if hidden.shape[:-1] != targets.shape or reference.shape[:-1] != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {targets.shape} targets")
-    table, other = _read_table(head, hidden), _read_table(reference_head, reference)
-    if table.shape[0] != other.shape[0]:
+    held, other = _read_table(head, hidden), _read_table(reference_head, reference).read
+    if held.read.shape[0] != other.shape[0]:
         raise ValueError(f"the KL compares two distributions column by column, and the head scores "
-                         f"{table.shape[0]} ids where the reference's scores {other.shape[0]}")
+                         f"{held.read.shape[0]} ids where the reference's scores {other.shape[0]}")
     work = at_least_fp32(hidden.dtype)
     products = _head_product(head, hidden), _head_product(reference_head, reference)
     cap = None if head.softcap is None else jnp.asarray(head.softcap, work)
@@ -1486,31 +1500,31 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     left_out = None if excluded is None else jnp.asarray(excluded, jnp.int32)
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
-        outputs = scored(hidden, table, read, left_out, cap, columns, reference_table)
+        outputs = scored(hidden, held.read, read, left_out, cap, columns, reference_table)
     else:
-        outputs = _sharded_head(mesh, hidden, table, read, left_out, cap, columns, scored, None,
+        outputs = _sharded_head(mesh, hidden, held, read, left_out, cap, columns, scored, None,
                                 predict=predict, reference=reference_table)
     losses, top, log_z, taught, divergence, finite = outputs
     return (losses, top, log_z), Distilled(taught, divergence, finite)
 
 
 @overload
-def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, column_logits: Callable, *,
-                  predict: bool) -> Terms: ...
+def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, head,
+                  column_logits: Callable, *, predict: bool) -> Terms: ...
 
 
 @overload
-def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, column_logits: None, *,
+def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, head, column_logits: None, *,
                   predict: bool, reference: None = None) -> tuple[jax.Array, Terms]: ...
 
 
 @overload
-def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, column_logits: None, *,
+def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, head, column_logits: None, *,
                   predict: bool, reference: tuple[jax.Array, _Columns]
                   ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
-def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, column_logits, *,
+def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, head, column_logits, *,
                   predict: bool, reference: tuple[jax.Array, _Columns] | None = None):
     """`head` on a mesh: each device scores its own tokens in a `shard_map`,
     against the head's own columns where they stay split (`_vocabulary_split`)
@@ -1520,15 +1534,18 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
     and gathers the head whole. `targets` may be a tuple of arrays whose leading `[batch, length]`
     dimensions are alike, split alike. A `reference`, a second head's vocabulary-major table and its
     per-column terms (`head_distillation`'s), is gathered whole as the head is, `head` takes it last and
-    returns the student's terms and the teacher's reading per token."""
+    returns the student's terms and the teacher's reading per token. The head's table (`held`) is read as
+    its products read it where nothing gathers it, and gathered from its stored shards in the dtype they
+    read it in, its gradient summed over the ranks at the stored width (`_Table`, `narrowly`)."""
     sums = column_logits is None and reference is None
+    table, narrow = held.stored, held.narrow
     operands = (hidden, table, targets, excluded, cap, columns, *(() if reference is None else (reference,)))
     spec = token_spec(jax.tree.leaves(targets)[0].shape)
     # Each of `targets` split as the tokens are, but a scalar one (a distillation's temperature), whole.
     read = jax.tree.map(lambda each: spec if jnp.ndim(each) else P(), targets)
     axes = spec_axes(spec)
     if not axes:
-        return head(*operands)
+        return head(hidden, held.read, *operands[2:])
     # The head arrives in its own shards on the token axes and is gathered
     # whole inside, so its gradient leaves reduce-scattered onto them rather
     # than summed whole. Unchecked, the transpose sums the cotangents of
@@ -1543,13 +1560,20 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
                          for entry in (*entries, *[None] * (2 - len(entries))))
         return group, widths
 
-    def whole(table, columns, kept: tuple[tuple[str, ...], tuple[str, ...]]):
-        """A table and its per-column terms gathered over the token axes that split them."""
+    def whole(table, columns, kept: tuple[tuple[str, ...], tuple[str, ...]], narrow=None):
+        """A table and its per-column terms gathered over the token axes that split them, the table's bits
+        in `narrow` where given (`narrowly`)."""
         group, widths = kept
-        if widths:
-            table = jax.lax.all_gather(table, widths, axis=1, tiled=True)
+
+        def gathered(table):
+            if widths:
+                table = jax.lax.all_gather(table, widths, axis=1, tiled=True)
+            if group:
+                table = jax.lax.all_gather(table, group, axis=0, tiled=True)
+            return table
+
+        table = narrowly(gathered, table, narrow)
         if group:
-            table = jax.lax.all_gather(table, group, axis=0, tiled=True)
             columns = jax.tree.map(lambda terms: jax.lax.all_gather(terms, group, axis=0, tiled=True),
                                    columns)
         return table, columns
@@ -1560,13 +1584,13 @@ def _sharded_head(mesh, hidden, table, targets, excluded, cap, columns, head, co
     # A whole row is what a reference's head reads (`head_distillation`), so its heads are never split.
     split = not sums and reference is None and bool(group) and (hidden.size // math.prod(
         mesh.shape[axis] for axis in axes) * size * hidden.dtype.itemsize
-        < table.size * table.dtype.itemsize)
+        < table.size * jnp.dtype(narrow or table.dtype).itemsize)
 
     def local(hidden, table, targets, excluded, cap, columns, *gathered):
         if split:
-            return _vocabulary_split(hidden, whole(table, None, ((), widths))[0], targets, excluded, cap,
-                                     columns, group, head, column_logits)
-        table, columns = whole(table, columns, (group, widths))
+            return _vocabulary_split(hidden, whole(table, None, ((), widths), narrow)[0], targets, excluded,
+                                     cap, columns, group, head, column_logits)
+        table, columns = whole(table, columns, (group, widths), narrow)
         if other is not None:
             (reference_table, reference_columns), = gathered
             return head(hidden, table, targets, excluded, cap, columns,
