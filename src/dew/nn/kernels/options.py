@@ -1701,7 +1701,8 @@ def kernel_context() -> PriceContext | None:
           _records.scoped(tuning._READING, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
-          _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BOUND(None), _records.scoped(refusals._CERTIFYING, None),
+          _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BARE(None), _cache.KERNEL_BOUND(None),
+          _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
         return price_context(provenance=False)

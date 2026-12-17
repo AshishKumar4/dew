@@ -482,7 +482,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # call's named kernel refuses unhooked has no launch to weigh (as `gemm_route._keeps_launch` reads a
         # call a chosen kernel refuses).
         try:
-            with generation.routes(alone=True), grouped_matmul.weighed_facts() as found:
+            with generation.routes(alone=True), grouped_matmul.bare_facts() as found:
                 bare()
         except KernelRefused:
             return []

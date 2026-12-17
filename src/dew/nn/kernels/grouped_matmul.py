@@ -506,6 +506,8 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     route = generation.published(selected)
     if (collected := _cache.KERNEL_WEIGHED.value) is not None:
         collected.facts.append(_weighed(case.call, route.kernel))
+    if (bare := _cache.KERNEL_BARE.value) is not None:
+        bare.facts.append(_weighed(case.call, route.kernel, bare=True))
     if (bound := _cache.KERNEL_BOUND.value) is not None:
         bound.found.append((case.call, route.kernel))
     if finish is not None:
@@ -549,11 +551,11 @@ class _Bound:
         self.found: list[tuple[base.Call, str]] = []
 
 
-def _weighed(call: base.Call, kernel: str) -> Weighed:
+def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
     """`call`, which selected `kernel`, as a weighing reads it (`Weighed`): its derived tile where its launch
-    is the Mosaic template's, the one a weighing reads (`fused_gemm._mosaic_launch`), none derived for any
-    other."""
-    if kernel != MosaicGmm.name or (bound := call.bound.get(MosaicGmm.name)) is None:
+    is the Mosaic template's, the one a weighing reads (`fused_gemm._mosaic_launch`); with `bare`, its Mosaic
+    binding's whatever its launch, what a hooked launch's residency is judged against (`bare_facts`)."""
+    if (kernel != MosaicGmm.name and not bare) or (bound := call.bound.get(MosaicGmm.name)) is None:
         return Weighed(kernel, None, None)
     template, ba = bound
     return Weighed(kernel, template.derived(ba, generation.gpu_target()),
@@ -561,6 +563,7 @@ def _weighed(call: base.Call, kernel: str) -> Weighed:
 
 
 _cache.collecting(_cache.KERNEL_WEIGHED, "facts")
+_cache.collecting(_cache.KERNEL_BARE, "facts")
 
 
 @contextlib.contextmanager
@@ -573,6 +576,17 @@ def weighed_facts() -> Iterator[list[Weighed]]:
     left unjudged (test_algebra_fusion's neighbour costing a program)."""
     collected = _Weighed()
     with _cache.KERNEL_WEIGHED(collected):
+        yield collected.facts
+
+
+@contextlib.contextmanager
+def bare_facts() -> Iterator[list[Weighed]]:
+    """Each call traced in the block that `launched` selects for, in order, its Mosaic binding's tile whatever
+    launch it selects (`Weighed`, `_weighed`'s `bare`), a held trace's too: the bare product a hooked launch's
+    residency is judged against (`fused_gemm.hooked_resident`), on the same bundle whichever launch the bare
+    call takes (`dew._cache.KERNEL_BARE`)."""
+    collected = _Weighed()
+    with _cache.KERNEL_BARE(collected):
         yield collected.facts
 
 

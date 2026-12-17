@@ -773,14 +773,20 @@ so a product traced before (a fusion pass's bare product, weighed for its reside
 again, and a trace in another thread records into it too (`carried`); a held trace keys on whether one
 collects, and collects its facts again (`collecting`)."""
 
+KERNEL_BARE = _context(None)
+"""The collection a `dew.nn.kernels.grouped_matmul.bare_facts` block records each call's Mosaic binding's
+tile into, whatever launch the call selects (`grouped_matmul.Weighed`): what a hooked launch's residency is
+judged against (`fused_gemm.hooked_resident`'s bare product), a held trace keying on whether one collects
+and collecting its facts again (`collecting`), as `KERNEL_WEIGHED`'s."""
+
 KERNEL_BOUND = _context(None)
 """The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
 into as they are bound (their templates' bindings, hooks and closures, values of the trace that made them):
 no held trace keeps them, so a held trace keys on its identity (no `collecting`) and a block reading them
 traces afresh."""
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BOUND)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, `KERNEL_WEIGHED`, `KERNEL_BOUND`): JAX
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
 keys its trace caches on their values' identities so a cached trace records again, and the program is the
 same under any of them, as the persistent cache's key reads none."""
 
