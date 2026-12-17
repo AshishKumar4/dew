@@ -5,8 +5,8 @@
 
 use super::kernel::{
     BinaryPrim, CheckedDag, CheckedOp, DtypeKind, Language, NodeType, TermContract, UnaryPrim,
-    binary_code, check_layout, compare_code, names_str, reduce_code, shaped_code, sort_dag,
-    spans_ok, type_term_dag, unary_code,
+    binary_code, check_layout, compare_code, index_of, names_str, reduce_code, shaped_code,
+    sort_dag, spans_ok, type_term_dag, unary_code,
 };
 
 /// How closely two terms agree: bit for bit (`Exact`); as exact real values, their rounding
@@ -274,13 +274,15 @@ fn agreement(replay: &Replay, i: usize, s: usize) -> Result<(usize, usize, Level
 }
 
 /// Whether operator `op`'s result keeps the real value it has when operand `j` changes for one
-/// equal to it in the reals, given whether both operands are of a real dtype (`real`) and whether
-/// the operand's value is never zero (`nonzero`): only where `op` is known to read no more of that
-/// operand than its real value. A zero's sign is read by a divisor, `integer_pow`, `pow`'s base and
-/// `rsqrt`, unless the operand is never zero; the side of a complex branch cut (−1+0i against
-/// −1−0i) by `log`, `log2`, `log1p`, `sqrt`, `rsqrt` and `pow`'s base, unless the operand is real;
-/// and always by `atan2`, a bitcast, a bitwise operator and anything not listed.
-fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool) -> bool {
+/// equal to it in the reals, given whether both operands are of a real dtype (`real`), whether the
+/// operand's value is never zero (`nonzero`) and whether `op` is an `integer_pow` whose frozen
+/// exponent is nonnegative (`whole`, a polynomial in its base): only where `op` is known to read no
+/// more of that operand than its real value. A zero's sign is read by a divisor, `integer_pow`'s
+/// base under a negative exponent, `pow`'s base and `rsqrt`, unless the operand is never zero; the
+/// side of a complex branch cut (−1+0i against −1−0i) by `log`, `log2`, `log1p`, `sqrt`, `rsqrt`
+/// and `pow`'s base, unless the operand is real; and always by `atan2`, a bitcast, a bitwise
+/// operator and anything not listed.
+fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool, whole: bool) -> bool {
     match op {
         CheckedOp::TermBinary(p) => match p {
             BinaryPrim::Add
@@ -313,7 +315,7 @@ fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool) -> bool {
             | UnaryPrim::Round => true,
             UnaryPrim::Log | UnaryPrim::Log2 | UnaryPrim::Log1p | UnaryPrim::Sqrt => real,
             UnaryPrim::Rsqrt => real && nonzero,
-            UnaryPrim::IntegerPow => nonzero,
+            UnaryPrim::IntegerPow => nonzero || (j == 0 && whole),
             _ => false,
         },
         CheckedOp::TermCompare(_)
@@ -370,9 +372,30 @@ fn nonzero_at(table: &RuleTable, replay: &Replay, i: usize, n: usize) -> bool {
     found
 }
 
+/// Whether node `n` is an `integer_pow` whose frozen exponent is nonnegative: a polynomial in its
+/// base.
+fn whole_pow(stmt: &Statement, n: usize) -> bool {
+    match (&stmt.sorting, stmt.terms.ops[n]) {
+        (Sorting::Term(c), CheckedOp::TermUnary(UnaryPrim::IntegerPow)) => {
+            let ch = children(&stmt.terms, n);
+            ch.len() == 2
+                && match stmt.terms.ops[ch[1]] {
+                    CheckedOp::IntLit(v) => match index_of(v, c.params.len()) {
+                        Some(k) => c.params[k].exponent >= 0,
+                        None => false,
+                    },
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 /// Whether operand `j` of `op`, agreeing in the reals with its counterpart, lifts through `op` at
-/// step `i`: for whether both are of a real dtype (`real`), and, only where `op` needs it, whether a
-/// step before `i` concluded node `n` never zero.
+/// step `i`: for whether both are of a real dtype (`real`) and whether `op` is a polynomial
+/// `integer_pow` (`whole`), and, only where `op` needs it, whether a step before `i` concluded node
+/// `n` never zero.
+#[allow(clippy::too_many_arguments)]
 fn lifts(
     table: &RuleTable,
     replay: &Replay,
@@ -380,16 +403,17 @@ fn lifts(
     op: CheckedOp,
     j: usize,
     real: bool,
+    whole: bool,
     n: usize,
 ) -> bool {
-    respects_reals(op, j, real, false)
-        || (respects_reals(op, j, real, true) && nonzero_at(table, replay, i, n))
+    respects_reals(op, j, real, false, whole)
+        || (respects_reals(op, j, real, true, whole) && nonzero_at(table, replay, i, n))
 }
 
 /// The level joining the agreements of steps `args` cited by step `i`, child `j` of `a` agreeing
 /// with child `j` of `b`, under operator `op`: an operand agreeing only in the reals where `op`
-/// reads more of it than its real value, for the operands' dtypes (`real`, per node) and the facts
-/// concluded of them, lifts to nothing.
+/// reads more of it than its real value, for the operands' dtypes (`real`, per node), whether `op`
+/// is a polynomial `integer_pow` (`whole`) and the facts concluded of them, lifts to nothing.
 #[allow(clippy::too_many_arguments)]
 fn cong_level(
     table: &RuleTable,
@@ -397,6 +421,7 @@ fn cong_level(
     replay: &Replay,
     i: usize,
     op: CheckedOp,
+    whole: bool,
     left: &[usize],
     right: &[usize],
     args: &[usize],
@@ -417,6 +442,7 @@ fn cong_level(
                         op,
                         j,
                         real[left[j]] && real[right[j]],
+                        whole,
                         left[j],
                     )
                 {
@@ -460,7 +486,18 @@ fn cong(
     {
         return Err(CertFault::Cong);
     }
-    let level = cong_level(table, real, replay, i, stmt.terms.ops[a], left, right, args)?;
+    let whole = whole_pow(stmt, a);
+    let level = cong_level(
+        table,
+        real,
+        replay,
+        i,
+        stmt.terms.ops[a],
+        whole,
+        left,
+        right,
+        args,
+    )?;
     Ok(Concl::Eq(a, b, level))
 }
 
@@ -1278,14 +1315,16 @@ mod tests {
     /// `n = literal(2)` (-0); 15 `x / p`; 16 `x / n`; 17 `p / x`; 18 `n / x`; 19 `q = literal(3)`
     /// (complex -1+0i); 20 `r = literal(4)` (complex -1-0i); 21 `q' = literal(3)`; 22 `log(q)`; 23
     /// `log(r)`; 24 `log(q')`; 25 `s = literal(5)` (a positive radicand); 26 `s' = literal(6)`; 27
-    /// `rsqrt(s)`; 28 `rsqrt(s')`; 29 `sqrt(s)`; 30 `sqrt(s')`. Parameters: 0 `add`, 1 `sign`,
-    /// 2 `div`, 3 `log`, 4 `rsqrt`, 5 `sqrt`.
+    /// `rsqrt(s)`; 28 `rsqrt(s')`; 29 `sqrt(s)`; 30 `sqrt(s')`; 31 the integer `7`; 32 `p ** 2`; 33
+    /// `n ** 2`; 34 `p ** -1`; 35 `n ** -1`. Parameters: 0 `add`, 1 `sign`, 2 `div`, 3 `log`, 4
+    /// `rsqrt`, 5 `sqrt`, 6 `integer_pow` `y = 2`, 7 `integer_pow` `y = -1`.
     fn terms() -> CheckedDag {
         let add = CheckedOp::TermBinary(BinaryPrim::Add);
         let div = CheckedOp::TermBinary(BinaryPrim::Div);
         let sign = CheckedOp::TermUnary(UnaryPrim::Sign);
         let log = CheckedOp::TermUnary(UnaryPrim::Log);
-        let nodes: [(CheckedOp, &[usize]); 31] = [
+        let pow = CheckedOp::TermUnary(UnaryPrim::IntegerPow);
+        let nodes: [(CheckedOp, &[usize]); 36] = [
             (CheckedOp::IntLit(0), &[]),
             (CheckedOp::IntLit(1), &[]),
             (CheckedOp::IntLit(2), &[]),
@@ -1317,6 +1356,11 @@ mod tests {
             (CheckedOp::TermUnary(UnaryPrim::Rsqrt), &[26, 4]),
             (CheckedOp::TermUnary(UnaryPrim::Sqrt), &[25, 5]),
             (CheckedOp::TermUnary(UnaryPrim::Sqrt), &[26, 5]),
+            (CheckedOp::IntLit(7), &[]),
+            (pow, &[13, 6]),
+            (pow, &[14, 6]),
+            (pow, &[13, 31]),
+            (pow, &[14, 31]),
         ];
         let mut dag = CheckedDag {
             ops: Vec::new(),
@@ -1386,6 +1430,14 @@ mod tests {
                 param(ParamPrim::Unary(UnaryPrim::Log)),
                 param(ParamPrim::Unary(UnaryPrim::Rsqrt)),
                 param(ParamPrim::Unary(UnaryPrim::Sqrt)),
+                ParamContract {
+                    exponent: 2,
+                    ..param(ParamPrim::Unary(UnaryPrim::IntegerPow))
+                },
+                ParamContract {
+                    exponent: -1,
+                    ..param(ParamPrim::Unary(UnaryPrim::IntegerPow))
+                },
             ],
             roots: vec![],
             trailing_roots: true,
@@ -1599,6 +1651,36 @@ mod tests {
             vec![(29, 30, 2)],
         );
         assert_eq!(check(&root), Ok(vec![Level::Reorders]));
+    }
+
+    #[test]
+    fn an_integer_power_lifts_by_its_frozen_exponent() {
+        // `x ** 2` is a polynomial: +0 and -0 squared are both +0, with no fact needed.
+        let square = case(
+            vec![
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(6), vec![]),
+                (CertStep::Cong(32, 33), vec![0, 1]),
+            ],
+            vec![(32, 33, 2)],
+        );
+        assert_eq!(check(&square), Ok(vec![Level::Reorders]));
+        // `x ** -1` reads the zero's sign: +inf against -inf.
+        let reciprocal = case(
+            vec![
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(31), vec![]),
+                (CertStep::Cong(34, 35), vec![0, 1]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            check(&reciprocal),
+            Err(CertRejected {
+                step: 2,
+                fault: CertFault::Level
+            })
+        );
     }
 
     #[test]

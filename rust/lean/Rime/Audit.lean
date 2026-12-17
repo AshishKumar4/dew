@@ -315,14 +315,15 @@ def guarantees : List Guarantee := [
       a seed's, step's and head's arguments, fit a usize: in every model of agreement where the \
       table's rows are sound and the statement's seeds hold, each claim's source and extracted \
       terms agree at the level reported (Reorders lifted only through operands read for their \
-      real value, given their dtypes by the statement's typing and the never-zero facts concluded \
-      of them; at Bounded the rewriting alone, which only the final candidate's measured error \
-      admits)" },
+      real value, given their dtypes by the statement's typing, the never-zero facts concluded \
+      of them and integer_pow's frozen exponent; at Bounded the rewriting alone, which only the \
+      final candidate's measured error admits)" },
   -- The solver boundary's extraction choices: an accepted choice is feasible and priced exactly.
   { entry := `rime_algebra.validate.choice.check_choice, proof := `Rime.Algebra.check_choice_sound
     domain := "every extraction problem and solver choice: accepted only where every root is \
       taken, every taken class's node is its own, priced at nothing below zero nor NaN and \
-      reading only taken classes ranked below its own (so no cycle), and no no-good cut is \
+      reading only taken classes ranked below its own (so no cycle), every taken class a root or \
+      read by a taken node (so exactly the classes reached from the roots), and no no-good cut is \
       taken whole; priced at each sum's exact value over the chosen nodes rounded once and each \
       max the largest of +0 and theirs"
     trusts := [`core.f64.F64.to_bits] },

@@ -3,8 +3,10 @@
 //! extract, the no-good cuts already added, and every node's price. The solver answers with the node
 //! chosen for each class and a rank per class. `check_choice` accepts exactly a choice that takes
 //! every root, a node of its own class for every class it takes, every class a taken node reads at a
-//! lower rank (so the choice has no cycle, with no cycle search), no whole cut, and no price below
-//! zero; and it prices the choice itself, each sum rounded once from the exact sum (`ExactSum`).
+//! lower rank (so the choice has no cycle, with no cycle search), no class but a root or one a taken
+//! node reads (so, ranks rising to a root, every taken class is reached from a root), no whole cut,
+//! and no price below zero; and it prices the choice itself, each sum rounded once from the exact sum
+//! (`ExactSum`).
 
 use rime_facts::exact::ExactSum;
 
@@ -63,6 +65,8 @@ pub enum ChoiceFault {
     Order,
     /// A root the choice leaves out.
     Root,
+    /// A class the choice takes that is neither a root nor read by a chosen node.
+    Unreached,
     /// A no-good cut the choice takes whole.
     Cut,
 }
@@ -205,6 +209,43 @@ fn untaken_root(p: &ChoiceProblem, c: &Choice) -> usize {
     r
 }
 
+/// Which classes the choice is asked to take: the roots and every class a chosen node reads.
+fn wanted(p: &ChoiceProblem, c: &Choice) -> Vec<bool> {
+    let mut want = Vec::new();
+    let mut k = 0;
+    while k < p.num_classes {
+        want.push(false);
+        k += 1;
+    }
+    let mut r = 0;
+    while r < p.roots.len() {
+        want[p.roots[r]] = true;
+        r += 1;
+    }
+    let mut k = 0;
+    while k < p.num_classes {
+        if let Some(m) = c.chosen[k] {
+            let mut j = p.child_indptr[m];
+            while j < p.child_indptr[m + 1] {
+                want[p.child_classes[j]] = true;
+                j += 1;
+            }
+        }
+        k += 1;
+    }
+    want
+}
+
+/// The first class the choice takes unasked (the class count where it takes none).
+fn unwanted(p: &ChoiceProblem, c: &Choice) -> usize {
+    let want = wanted(p, c);
+    let mut k = 0;
+    while k < p.num_classes && (c.chosen[k].is_none() || want[k]) {
+        k += 1;
+    }
+    k
+}
+
 /// The first cut the choice takes whole (the cut count where it takes none whole).
 fn whole_cut(p: &ChoiceProblem, c: &Choice) -> usize {
     let cuts = p.cut_indptr.len() - 1;
@@ -238,8 +279,8 @@ fn maxes_of(p: &ChoiceProblem, c: &Choice) -> Vec<f64> {
 }
 
 /// The choice's price if it is feasible for the problem: every root taken, every taken class's node
-/// its own, priced at no value below zero and reading only taken classes ranked below it, and no
-/// no-good cut taken whole.
+/// its own, priced at no value below zero and reading only taken classes ranked below it, every
+/// taken class a root or read by a taken node, and no no-good cut taken whole.
 pub fn check_choice(p: &ChoiceProblem, c: &Choice) -> Result<Price, ChoiceRejected> {
     if !laid_out(p, c) {
         return Err(ChoiceRejected {
@@ -256,6 +297,13 @@ pub fn check_choice(p: &ChoiceProblem, c: &Choice) -> Result<Price, ChoiceReject
         return Err(ChoiceRejected {
             at: p.roots[r],
             fault: ChoiceFault::Root,
+        });
+    }
+    let u = unwanted(p, c);
+    if u < p.num_classes {
+        return Err(ChoiceRejected {
+            at: u,
+            fault: ChoiceFault::Unreached,
         });
     }
     let q = whole_cut(p, c);
@@ -343,6 +391,12 @@ mod tests {
         assert_eq!(check_choice(&p, &flat), rejected(0, ChoiceFault::Order));
         let rootless = choice([None, Some(2), None], [0, 0, 0]);
         assert_eq!(check_choice(&p, &rootless), rejected(0, ChoiceFault::Root));
+        // `g(a)` and a stray `b(a)` no taken node reads: only `f`, not chosen, reads class 2.
+        let stray = choice([Some(1), Some(2), Some(3)], [1, 0, 1]);
+        assert_eq!(
+            check_choice(&p, &stray),
+            rejected(2, ChoiceFault::Unreached)
+        );
         let cut = choice([Some(0), Some(2), Some(3)], [2, 0, 1]);
         assert_eq!(check_choice(&p, &cut), rejected(0, ChoiceFault::Cut));
         let mut negative = problem();

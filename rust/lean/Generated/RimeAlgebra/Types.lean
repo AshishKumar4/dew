@@ -25,7 +25,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_algebra::validate::choice::ChoiceProblem]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 20:0-32:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 22:0-34:1
     Visibility: public -/
 structure validate.choice.ChoiceProblem where
   num_classes : Std.Usize
@@ -41,21 +41,21 @@ structure validate.choice.ChoiceProblem where
   maxes : alloc.vec.Vec (alloc.vec.Vec F64)
 
 /-- [rime_algebra::validate::choice::Choice]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 37:0-40:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 39:0-42:1
     Visibility: public -/
 structure validate.choice.Choice where
   chosen : alloc.vec.Vec (Option Std.Usize)
   rank : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::choice::Price]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 46:0-49:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 48:0-51:1
     Visibility: public -/
 structure validate.choice.Price where
   sums : alloc.vec.Vec F64
   maxes : alloc.vec.Vec F64
 
 /-- [rime_algebra::validate::choice::ChoiceFault]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 53:0-68:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 55:0-72:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.choice.ChoiceFault where
@@ -65,10 +65,11 @@ inductive validate.choice.ChoiceFault where
 | Closure : validate.choice.ChoiceFault
 | Order : validate.choice.ChoiceFault
 | Root : validate.choice.ChoiceFault
+| Unreached : validate.choice.ChoiceFault
 | Cut : validate.choice.ChoiceFault
 
 /-- [rime_algebra::validate::choice::ChoiceRejected]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 72:0-75:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 76:0-79:1
     Visibility: public -/
 structure validate.choice.ChoiceRejected where
   «at» : Std.Usize

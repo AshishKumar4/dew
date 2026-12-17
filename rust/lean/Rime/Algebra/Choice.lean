@@ -9,8 +9,10 @@ the roots, the no-good cuts already added and every node's price — and an untr
 with the node chosen for each class and a rank per class. `check_choice_sound`: a choice
 `check_choice` accepts takes every root and, for every class it takes, a node of that class, priced
 at nothing below zero nor NaN, whose read classes it takes too at a lower rank, so that it has no
-cycle (`feasible_acyclic`); it takes no cut whole; and its price is each summed value's exact sum
-over the chosen nodes rounded once (`exactResult`) and each max the largest of `+0` and theirs.
+cycle (`feasible_acyclic`); it takes no class but a root or one a chosen node reads, so that it
+takes exactly the classes its chosen nodes reach from the roots (`feasible_rooted`); it takes no cut
+whole; and its price is each summed value's exact sum over the chosen nodes rounded once
+(`exactResult`) and each max the largest of `+0` and theirs.
 -/
 
 open Aeneas Aeneas.Std Result rime_algebra
@@ -45,11 +47,20 @@ def NodeOk (p : ChoiceProblem) (c : Choice) (k m : ℕ) : Prop :=
   m < p.node_owner.length ∧ (p.node_owner.val[m]!).val = k ∧ PricedOk p m ∧
     ∀ d ∈ kidsOf p m, (chosenAt c d).isSome ∧ rankAt c d < rankAt c k
 
+/-- Class `k`'s chosen node reads class `d`. -/
+def Reads (p : ChoiceProblem) (c : Choice) (k d : ℕ) : Prop :=
+  ∃ m, chosenAt c k = some m ∧ d ∈ kidsOf p m
+
+/-- Class `k` is asked for: a root, or read by a chosen node. -/
+def Asked (p : ChoiceProblem) (c : Choice) (k : ℕ) : Prop :=
+  (∃ r ∈ p.roots.val, r.val = k) ∨ ∃ q, Reads p c q k
+
 /-- The choice is feasible for the problem: every taken class's node allowed, every root taken,
-and no cut taken whole. -/
+every taken class asked for, and no cut taken whole. -/
 def Feasible (p : ChoiceProblem) (c : Choice) : Prop :=
   (∀ k m, chosenAt c k = some m → NodeOk p c k m) ∧
   (∀ r ∈ p.roots.val, (chosenAt c r.val).isSome) ∧
+  (∀ k, (chosenAt c k).isSome → Asked p c k) ∧
   ∀ q, q + 1 < p.cut_indptr.length →
     ∃ m ∈ spanOf p.cut_indptr p.cut_nodes.val q,
       chosenAt c (p.node_owner.val[m.val]!).val ≠ some m.val
@@ -76,10 +87,6 @@ def sumOf (p : ChoiceProblem) (c : Choice) (k : ℕ) : F64 :=
 def maxOf (p : ChoiceProblem) (c : Choice) (k : ℕ) : F64 :=
   (maxesUpTo p c k c.chosen.length).foldl keepMax (F64.ofBits 0#64)
 
-/-- Class `k`'s chosen node reads class `d`. -/
-def Reads (p : ChoiceProblem) (c : Choice) (k d : ℕ) : Prop :=
-  ∃ m, chosenAt c k = some m ∧ d ∈ kidsOf p m
-
 /-- A feasible choice has no cycle: no class reaches itself through the classes its chosen nodes
 read. -/
 theorem feasible_acyclic {p : ChoiceProblem} {c : Choice} (h : Feasible p c) (k : ℕ) :
@@ -95,6 +102,39 @@ theorem feasible_acyclic {p : ChoiceProblem} {c : Choice} (h : Feasible p c) (k 
       exact lt_trans ((h.1 _ m hm).2.2.2 _ hd).2 ih
   intro hk
   exact lt_irrefl _ (hdesc k k hk)
+
+/-- A feasible choice takes exactly the classes its chosen nodes reach from the roots: each taken
+class is reached (ranks rise along the nodes that ask for it, to a root), and each reached class is
+taken (roots taken, every class a chosen node reads taken). So its price is the price of the
+extraction from the roots, and of nothing else. -/
+theorem feasible_rooted {p : ChoiceProblem} {c : Choice} (h : Feasible p c) (k : ℕ) :
+    (chosenAt c k).isSome ↔ ∃ r ∈ p.roots.val, Relation.ReflTransGen (Reads p c) r.val k := by
+  constructor
+  · have hK : ∀ q, rankAt c q ≤ (c.rank.val.map (·.val)).sum := by
+      intro q
+      unfold rankAt
+      by_cases hq : q < c.rank.val.length
+      · rw [getElem!_pos c.rank.val q hq]
+        exact List.le_sum_of_mem (List.mem_map_of_mem (List.getElem_mem hq))
+      · rw [getElem!_neg c.rank.val q hq]
+        exact Nat.zero_le _
+    suffices H : ∀ n k, (c.rank.val.map (·.val)).sum - rankAt c k = n → (chosenAt c k).isSome →
+        ∃ r ∈ p.roots.val, Relation.ReflTransGen (Reads p c) r.val k from H _ k rfl
+    intro n
+    induction n using Nat.strong_induction_on with
+    | _ n ih =>
+      intro k hn hk
+      rcases h.2.2.1 k hk with ⟨r, hr, hrk⟩ | ⟨q, m, hm, hd⟩
+      · exact ⟨r, hr, hrk ▸ .refl⟩
+      · have hlt := ((h.1 q m hm).2.2.2 k hd).2
+        obtain ⟨r, hr, hrq⟩ := ih _ (by have := hK q; omega) q rfl (by rw [hm]; rfl)
+        exact ⟨r, hr, hrq.tail ⟨m, hm, hd⟩⟩
+  · rintro ⟨r, hr, hrk⟩
+    induction hrk with
+    | refl => exact h.2.1 r hr
+    | tail _ hd _ =>
+      obtain ⟨m, hm, hdm⟩ := hd
+      exact ((h.1 _ m hm).2.2.2 _ hdm).1
 
 /-- How the checker lays the problem and the choice out. -/
 def Laid (p : ChoiceProblem) (c : Choice) : Prop :=
@@ -674,6 +714,255 @@ theorem whole_cut_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) :
       · exact hall q' (by omega)
   · exact ⟨by simp, fun q hq => absurd hq (by simp)⟩
 
+/-! ## Every taken class asked for -/
+
+/-- Marking class `i`, itself asked for, keeps every marked class asked for. -/
+theorem asked_set {p : ChoiceProblem} {c : Choice} {w : alloc.vec.Vec Bool} {i : Std.Usize}
+    (hw : ∀ d, w.val[d]! = true → Asked p c d) (hi : Asked p c i.val) :
+    ∀ d, (w.set i true).val[d]! = true → Asked p c d := by
+  intro d hd
+  rw [alloc.vec.Vec.set_val_eq] at hd
+  by_cases hdi : d = i.val
+  · rw [hdi]; exact hi
+  by_cases hdl : d < w.val.length
+  · rw [getElem!_pos _ d (by simpa using hdl), List.getElem_set_ne (Ne.symm hdi)] at hd
+    exact hw d (by rw [getElem!_pos _ d hdl]; exact hd)
+  · rw [getElem!_neg _ d (by simpa using hdl)] at hd
+    exact absurd hd (by decide)
+
+/-- An entry within span `r` is one of the span's. -/
+theorem mem_spanOf {α : Type} [Inhabited α] (ip : alloc.vec.Vec Std.Usize) (xs : List α)
+    (r j : ℕ) (hlo : ip.val[r]!.val ≤ j) (hhi : j < ip.val[r + 1]!.val) (hj : j < xs.length) :
+    xs[j]! ∈ spanOf ip xs r := by
+  unfold spanOf
+  rw [getElem!_pos xs j hj]
+  apply List.mem_iff_getElem.mpr
+  refine ⟨j - ip.val[r]!.val, by simp only [List.length_take, List.length_drop]; omega, ?_⟩
+  simp only [List.getElem_take, List.getElem_drop, Nat.add_sub_cancel' hlo]
+
+theorem wanted_loop0_spec (p : ChoiceProblem) :
+    wanted_loop0 p (alloc.vec.Vec.new Bool) 0#usize ⦃ r => r.1 = p.num_classes ∧
+      r.2.1 = p.child_indptr ∧ r.2.2.1 = p.child_classes ∧ r.2.2.2.1 = p.roots ∧
+      r.2.2.2.2.length = p.num_classes.val ∧ ∀ x ∈ r.2.2.2.2.val, x = false ⦄ := by
+  unfold wanted_loop0
+  apply loop.spec_decr_nat
+    (fun (st : alloc.vec.Vec Bool × Std.Usize) => p.num_classes.val - st.2.val)
+    (fun st => st.2.val ≤ p.num_classes.val ∧ st.1.length = st.2.val ∧ ∀ x ∈ st.1.val, x = false)
+  · rintro ⟨w, k⟩ ⟨hk, hwl, hw⟩
+    dsimp only at hk hwl hw ⊢
+    unfold wanted_loop0.body
+    by_cases hlt : k.val < p.num_classes.val
+    swap
+    · rw [if_neg' (fun h => hlt ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
+      exact ⟨rfl, rfl, rfl, rfl, by dsimp only; omega, hw⟩
+    rw [if_pos' ((UScalar.lt_equiv _ _).mpr hlt)]
+    have hpush : w.val.length < Usize.max := by
+      have h1 : w.length = w.val.length := rfl
+      clear * - hlt hwl h1
+      scalar_tac
+    step with alloc.vec.Vec.push_spec as ⟨w1, hw1⟩
+    step as ⟨k1, hk1⟩
+    refine ⟨by omega, ?_, ?_, by omega⟩
+    · show w1.val.length = k1.val
+      rw [hw1, List.length_append, List.length_singleton]
+      have : w.length = w.val.length := rfl
+      omega
+    · intro x hx
+      rw [hw1, List.mem_append, List.mem_singleton] at hx
+      rcases hx with hx | hx
+      · exact hw x hx
+      · exact hx
+  · exact ⟨by simp, by simp, by simp⟩
+
+theorem wanted_loop1_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c)
+    (w : alloc.vec.Vec Bool) (hwl : w.length = p.num_classes.val)
+    (hw : ∀ d, w.val[d]! = true → Asked p c d) :
+    wanted_loop1 p.roots w 0#usize ⦃ w' => w'.length = p.num_classes.val ∧
+      ∀ d, w'.val[d]! = true → Asked p c d ⦄ := by
+  obtain ⟨-, -, -, -, -, -, hroots, -⟩ := hl
+  have hrl : p.roots.length = p.roots.val.length := rfl
+  unfold wanted_loop1
+  apply loop.spec_decr_nat
+    (fun (st : alloc.vec.Vec Bool × Std.Usize) => p.roots.length - st.2.val)
+    (fun st => st.2.val ≤ p.roots.length ∧ st.1.length = p.num_classes.val ∧
+      ∀ d, st.1.val[d]! = true → Asked p c d)
+  · rintro ⟨w, r⟩ ⟨hr, hwl, hw⟩
+    dsimp only at hr hwl hw ⊢
+    unfold wanted_loop1.body
+    by_cases hlt : r.val < p.roots.length
+    swap
+    · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
+      exact ⟨hwl, hw⟩
+    rw [if_pos' ((vlt_len_iff _ _).mpr hlt)]
+    step with alloc.vec.Vec.index_usize_spec as ⟨x, hx⟩
+    have hxm : x ∈ p.roots.val := by rw [hx]; exact List.getElem_mem _
+    have hxb : x.val < w.length := by rw [hwl]; exact hroots x hxm
+    step with alloc.vec.Vec.index_mut_usize_spec w x hxb as ⟨_y, back, _hy, hback⟩
+    step as ⟨r1, hr1⟩
+    refine ⟨by omega, ?_, ?_, by omega⟩
+    · show (back true).length = p.num_classes.val
+      rw [hback]; simp only [alloc.vec.Vec.set_length]; exact hwl
+    · rw [hback]
+      exact asked_set hw (Or.inl ⟨x, hxm, rfl⟩)
+  · exact ⟨by simp, hwl, hw⟩
+
+theorem wanted_loop2_loop0_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c)
+    (k m : Std.Usize) (hm : m.val < p.node_owner.length) (hkm : chosenAt c k.val = some m.val)
+    (w : alloc.vec.Vec Bool) (hwl : w.length = p.num_classes.val)
+    (hw : ∀ d, w.val[d]! = true → Asked p c d) (j : Std.Usize)
+    (hj : (p.child_indptr.val[m.val]!).val ≤ j.val) :
+    wanted_loop2_loop0 p.child_indptr p.child_classes w m j ⦃ w' =>
+      w'.length = p.num_classes.val ∧ ∀ d, w'.val[d]! = true → Asked p c d ⦄ := by
+  obtain ⟨-, -, -, hcsp, hcil, hkids, -⟩ := hl
+  have hipl : p.child_indptr.length = p.child_indptr.val.length := rfl
+  have hccl : p.child_classes.length = p.child_classes.val.length := rfl
+  have hm1 : m.val + 1 < p.child_indptr.length := by omega
+  have hhi : (p.child_indptr.val[m.val + 1]!).val ≤ p.child_classes.length := by
+    have := spans_le_last hcsp (m.val + 1) (by simp [vdims]; omega)
+    rwa [getElem!_map_val (by omega)] at this
+  unfold wanted_loop2_loop0
+  apply loop.spec_decr_nat
+    (fun (st : alloc.vec.Vec Bool × Std.Usize) => (p.child_indptr.val[m.val + 1]!).val - st.2.val)
+    (fun st => (p.child_indptr.val[m.val]!).val ≤ st.2.val ∧ st.1.length = p.num_classes.val ∧
+      ∀ d, st.1.val[d]! = true → Asked p c d)
+  · rintro ⟨w, j⟩ ⟨hj, hwl, hw⟩
+    dsimp only at hj hwl hw ⊢
+    unfold wanted_loop2_loop0.body
+    step as ⟨i, hi⟩
+    step with alloc.vec.Vec.index_usize_spec p.child_indptr i (by omega) as ⟨hiv, hhiv⟩
+    have hhiv' : hiv.val = (p.child_indptr.val[m.val + 1]!).val := by
+      rw [getElem!_pos p.child_indptr.val (m.val + 1) (by omega), hhiv]
+      simp only [hi]
+    by_cases hlt : j.val < hiv.val
+    swap
+    · rw [if_neg' (fun h => hlt ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
+      exact ⟨hwl, hw⟩
+    rw [if_pos' ((UScalar.lt_equiv _ _).mpr hlt)]
+    step with alloc.vec.Vec.index_usize_spec p.child_classes j (by omega) as ⟨d, hd⟩
+    have hdm' : d ∈ spanOf p.child_indptr p.child_classes.val m.val := by
+      have := mem_spanOf p.child_indptr p.child_classes.val m.val j.val hj (by omega) (by omega)
+      rwa [getElem!_pos p.child_classes.val j.val (by omega), ← hd] at this
+    have hdm := hdm'
+    have hdb : d.val < w.length := by
+      unfold spanOf at hdm
+      rw [hwl]; exact hkids d (List.mem_of_mem_drop (List.mem_of_mem_take hdm))
+    step with alloc.vec.Vec.index_mut_usize_spec w d hdb as ⟨_y, back, _hy, hback⟩
+    step as ⟨j1, hj1⟩
+    refine ⟨by omega, ?_, ?_, by omega⟩
+    · show (back true).length = p.num_classes.val
+      rw [hback]; simp only [alloc.vec.Vec.set_length]; exact hwl
+    · rw [hback]
+      exact asked_set hw (Or.inr ⟨k.val, m.val, hkm, List.mem_map_of_mem hdm'⟩)
+  · exact ⟨hj, hwl, hw⟩
+
+theorem wanted_loop2_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c)
+    (hch : ∀ i m, chosenAt c i = some m → m < p.node_owner.length)
+    (w : alloc.vec.Vec Bool) (hwl : w.length = p.num_classes.val)
+    (hw : ∀ d, w.val[d]! = true → Asked p c d) :
+    wanted_loop2 p.num_classes p.child_indptr p.child_classes c w 0#usize ⦃ w' =>
+      w'.length = p.num_classes.val ∧ ∀ d, w'.val[d]! = true → Asked p c d ⦄ := by
+  have hl' := hl
+  obtain ⟨hcl, -, -, -, hcil, -⟩ := hl'
+  have hcvl : c.chosen.length = c.chosen.val.length := rfl
+  have hipl : p.child_indptr.length = p.child_indptr.val.length := rfl
+  unfold wanted_loop2
+  apply loop.spec_decr_nat
+    (fun (st : alloc.vec.Vec Bool × Std.Usize) => p.num_classes.val - st.2.val)
+    (fun st => st.2.val ≤ p.num_classes.val ∧ st.1.length = p.num_classes.val ∧
+      ∀ d, st.1.val[d]! = true → Asked p c d)
+  · rintro ⟨w, k⟩ ⟨hk, hwl, hw⟩
+    dsimp only at hk hwl hw ⊢
+    unfold wanted_loop2.body
+    by_cases hlt : k.val < p.num_classes.val
+    swap
+    · rw [if_neg' (fun h => hlt ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
+      exact ⟨hwl, hw⟩
+    rw [if_pos' ((UScalar.lt_equiv _ _).mpr hlt)]
+    step with alloc.vec.Vec.index_usize_spec as ⟨o, ho⟩
+    have hoc : o.map (·.val) = chosenAt c k.val := by
+      unfold chosenAt; rw [getElem!_pos c.chosen.val k.val (by omega), ho]
+    cases o with
+    | none =>
+      simp only
+      step as ⟨k1, hk1⟩
+      exact ⟨by omega, hwl, hw, by omega⟩
+    | some m =>
+      simp only
+      have hkm : chosenAt c k.val = some m.val := by rw [← hoc]; rfl
+      have hm := hch k.val m.val hkm
+      step with alloc.vec.Vec.index_usize_spec p.child_indptr m (by omega) as ⟨j, hj⟩
+      step with wanted_loop2_loop0_spec p c hl k m hm hkm w hwl hw j
+        (le_of_eq (by rw [hj, getElem!_pos p.child_indptr.val m.val (by omega)]))
+        as ⟨w1, hw1l, hw1⟩
+      step as ⟨k1, hk1⟩
+      exact ⟨by omega, hw1l, hw1, by omega⟩
+  · exact ⟨by simp, hwl, hw⟩
+
+/-- `wanted(p, c)`: every class it marks is asked for, one mark per class. -/
+theorem wanted_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c)
+    (hch : ∀ i m, chosenAt c i = some m → m < p.node_owner.length) :
+    wanted p c ⦃ w => w.length = p.num_classes.val ∧ ∀ d, w.val[d]! = true → Asked p c d ⦄ := by
+  unfold validate.choice.wanted
+  step with wanted_loop0_spec p as ⟨i, v, v1, v2, w, hi, hv, hv1, hv2, hwl, hw⟩
+  subst hi hv hv1 hv2
+  have hw0 : ∀ d, w.val[d]! = true → Asked p c d := by
+    intro d hd
+    by_cases hdl : d < w.val.length
+    · rw [getElem!_pos _ d hdl, hw _ (List.getElem_mem hdl)] at hd; cases hd
+    · rw [getElem!_neg _ d hdl] at hd; exact absurd hd (by decide)
+  step with wanted_loop1_spec p c hl w hwl hw0 as ⟨w1, hw1l, hw1⟩
+  exact wanted_loop2_spec p c hl hch w1 hw1l hw1
+
+/-- `unwanted(p, c)`: the classes before it are not taken or asked for; it is the first class taken
+unasked, or the class count. -/
+theorem unwanted_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c)
+    (hch : ∀ i m, chosenAt c i = some m → m < p.node_owner.length) :
+    unwanted p c ⦃ u => u.val ≤ p.num_classes.val ∧
+      ∀ k < u.val, (chosenAt c k).isSome → Asked p c k ⦄ := by
+  have hl' := hl
+  obtain ⟨hcl, -⟩ := hl'
+  have hcvl : c.chosen.length = c.chosen.val.length := rfl
+  unfold unwanted
+  step with wanted_spec p c hl hch as ⟨w, hwl, hw⟩
+  unfold unwanted_loop
+  apply loop.spec_decr_nat (fun (k : Std.Usize) => p.num_classes.val - k.val)
+    (fun (k : Std.Usize) => k.val ≤ p.num_classes.val ∧
+      ∀ k' < k.val, (chosenAt c k').isSome → Asked p c k')
+  · rintro k ⟨hk, hall⟩
+    unfold unwanted_loop.body
+    by_cases hlt : k.val < p.num_classes.val
+    swap
+    · rw [if_neg' (fun h => hlt ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
+      exact ⟨hk, hall⟩
+    rw [if_pos' ((UScalar.lt_equiv _ _).mpr hlt)]
+    step with alloc.vec.Vec.index_usize_spec as ⟨o, ho⟩
+    have hoc : o.map (·.val) = chosenAt c k.val := by
+      unfold chosenAt; rw [getElem!_pos c.chosen.val k.val (by omega), ho]
+    have hstep : ∀ (hk' : (chosenAt c k.val).isSome → Asked p c k.val),
+        ∀ k' < k.val + 1, (chosenAt c k').isSome → Asked p c k' := by
+      intro hk' k' hk'' hs
+      by_cases hkk : k' = k.val
+      · rw [hkk] at hs ⊢; exact hk' hs
+      · exact hall k' (by omega) hs
+    cases o with
+    | none =>
+      simp only [Option.isNone_none, ↓reduceIte]
+      step as ⟨k1, hk1⟩
+      refine ⟨by omega, fun k' hk' => hstep (fun hs => ?_) k' (by omega), by omega⟩
+      rw [← hoc] at hs; simp at hs
+    | some m =>
+      simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
+      have hwvl : w.length = w.val.length := rfl
+      step with alloc.vec.Vec.index_usize_spec w k (by omega) as ⟨b, hb⟩
+      by_cases hbt : b = true
+      · rw [if_pos' hbt]
+        step as ⟨k1, hk1⟩
+        refine ⟨by omega, fun k' hk' => hstep (fun _ => hw k.val ?_) k' (by omega), by omega⟩
+        rw [getElem!_pos w.val k.val (by omega), ← hb]; exact hbt
+      · rw [if_neg' hbt, WP.spec_ok]
+        exact ⟨hk, hall⟩
+  · exact ⟨by simp, fun k hk => absurd hk (by simp)⟩
+
 /-! ## The price -/
 
 theorem chosenUpTo_succ (c : Choice) (i : ℕ) (hi : i < c.chosen.val.length) :
@@ -923,8 +1212,9 @@ theorem maxes_of_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c)
 
 /-! ## The checker -/
 
-/-- A choice the checker accepts is feasible, and its price is the exact one: each sum the exact
-sum over the chosen nodes rounded once, each max the largest of `+0` and theirs. -/
+/-- A choice the checker accepts is feasible (so it takes exactly the classes reached from the
+roots, `feasible_rooted`), and its price is the exact one: each sum the exact sum over the chosen
+nodes rounded once, each max the largest of `+0` and theirs. -/
 theorem check_choice_sound (p : ChoiceProblem) (c : Choice) :
     check_choice p c ⦃ r => ∀ price, r = .Ok price → Feasible p c ∧
       price.sums.length = p.sum_width.val ∧ price.maxes.length = p.max_width.val ∧
@@ -951,6 +1241,17 @@ theorem check_choice_sound (p : ChoiceProblem) (c : Choice) :
       step with alloc.vec.Vec.index_usize_spec as ⟨x, _⟩
       simp
     rw [if_neg' (fun h => hrl ((vlt_len_iff _ _).mp h))]
+    have hch : ∀ i m, chosenAt c i = some m → m < p.node_owner.length :=
+      fun i m h => (hnodes i m h).1
+    step with unwanted_spec p c hl hch as ⟨u, hu, huall⟩
+    by_cases hul : u.val < p.num_classes.val
+    · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hul)]; simp
+    rw [if_neg' (fun h => hul ((UScalar.lt_equiv _ _).mp h))]
+    have hasked : ∀ k, (chosenAt c k).isSome → Asked p c k := by
+      intro k hk
+      obtain ⟨m, hm⟩ := Option.isSome_iff_exists.mp hk
+      have := chosenAt_lt hm
+      exact huall k (by omega) hk
     step with whole_cut_spec p c hl as ⟨q, hq, hqall⟩
     have hq1 := spans_nonempty hl.2.2.2.2.2.2.2.1
     rw [alloc.vec.Vec.len_val] at hq1
@@ -962,13 +1263,11 @@ theorem check_choice_sound (p : ChoiceProblem) (c : Choice) :
     by_cases hql : q.val < cuts.val
     · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hql)]; simp
     rw [if_neg' (fun h => hql ((UScalar.lt_equiv _ _).mp h))]
-    have hch : ∀ i m, chosenAt c i = some m → m < p.node_owner.length :=
-      fun i m h => (hnodes i m h).1
     step with sums_of_spec p c hl hch as ⟨sums, hsl, hsums⟩
     step with maxes_of_spec p c hl hch as ⟨maxes, hml, hmaxes⟩
     intro price hprice
     cases hprice
-    refine ⟨⟨hnodes, fun x hx => ?_, fun q' hq' => ?_⟩, hsl, hml, hsums, hmaxes⟩
+    refine ⟨⟨hnodes, fun x hx => ?_, hasked, fun q' hq' => ?_⟩, hsl, hml, hsums, hmaxes⟩
     · obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hx
       have := hrall i (by have : p.roots.length = p.roots.val.length := rfl; omega)
       rwa [getElem!_pos p.roots.val i hi] at this
