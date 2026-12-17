@@ -54,8 +54,8 @@ def counted_passes(looped, x, bank, passes):
     one row of its slots' tokens and prompts, `serving_kernel._mixed_step`), each traced alone over its own
     collections and run where a count reaches it, skipped past every count (`sown_switch`): the state, bank
     and publications of the last pass each count reaches, every entry of a pass it does not as it stands, a
-    token past its own count taking no part in the pass (a shared cache's entries the last run pass's
-    writes); one program for every count."""
+    token past its own count taking no part in the pass; one program for every count (a cache its passes
+    share refused, `looping.count_refusal`)."""
     own = jnp.ndim(passes) > 0
 
     def skip(module, carry):

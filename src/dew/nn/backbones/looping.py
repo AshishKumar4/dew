@@ -969,15 +969,20 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     return x
 
 
-def count_refusal(loop: Loop, *, traced: bool = False) -> str | None:
+def count_refusal(loop: Loop, *, traced: bool = False, cached: bool = False) -> str | None:
     """Why a count of passes given per call cannot run `loop`'s (`run_loop`'s `passes`, a served request's
-    `loop_passes`), a `traced` one (an input of the call's program) among them, None where it can."""
+    `loop_passes`), a `traced` one (an input of the call's program) among them, a `cached` call's, None
+    where it can."""
     if loop.euler:
         return ("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), which "
                 "fewer passes given per call would leave short of the block's output")
     if loop.exit_threshold is not None or loop.blocks is not None:
         return ("a count of passes given per call runs that many of one block's passes: not under an exit "
                 "threshold, which chooses each token's, or over several blocks")
+    if traced and cached and loop.shared_cache:
+        return ("a cached call's traced count of passes sharing one cache (`Loop.shared_cache`) runs each "
+                "pass it reaches over the cache as the first pass found it, which no switch of its passes "
+                "keeps: give a cached call over a shared cache a count it knows as it traces, or none")
     if traced and not loop.walk.latest:
         return (f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
                 "evaluations, a count it knows as it traces (`_Passes.sampled`)")
@@ -988,7 +993,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
     run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
     loop = model.loop
-    refusal = count_refusal(loop, traced=type(passes) is not int)
+    refusal = count_refusal(loop, traced=type(passes) is not int, cached=decode)
     if refusal is not None:
         raise ValueError(refusal)
     known = decode and type(passes) is int

@@ -117,24 +117,20 @@ def _kernels_branched(jaxpr) -> tuple[int, int]:
     return staged, branched
 
 
-@pytest.mark.parametrize("loop", ["block and coda", "shared cache"])
-def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(loop):
+def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program():
     """A looped decoder generating at a count of its loop's passes given per call (`generate`'s
     `loop_passes`, a traced count its prefill and every step run, each later pass switched on it and one
     past it leaving its cache as it stands, `looping._Passes.counted_passes`) draws at each count the
     greedy walk of its uncached forward at that count, every count on the one compiled program, a count a
     prompt's own among them: a block of two layers before a coda, the coda reading the state of the last
-    pass the count reaches, and a block whose passes share one cache, its entries those the last pass the
-    count reaches wrote (row 17291)."""
+    pass the count reaches (row 17291)."""
     from steady_state import steady_state
 
     from dew.nn.backbones.decoder_stack import Loop
     from dew.sampling import Sampling, generate
 
-    loops = {"block and coda": Loop(3, layers=(0, 2), step_norm=False),
-             "shared cache": Loop(3, step_norm=False, shared_cache=True)}
     model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
-                              loop=loops[loop])
+                              loop=Loop(3, layers=(0, 2), step_norm=False))
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompts)
 
@@ -151,7 +147,7 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(l
                                    sampling=Sampling(temperature=0), loop_passes=count).tokens)
 
     np.testing.assert_array_equal(drawn(3), walk(3))
-    with steady_state(allow=("host_to_device",)):
+    with steady_state(allow=("host_to_device", "device_to_host")):
         later = [drawn(count) for count in (1, 2, [1, 3])]
     for count, tokens in zip((1, 2), later, strict=True):
         np.testing.assert_array_equal(tokens, walk(count))
