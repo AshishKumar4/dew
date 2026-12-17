@@ -26,6 +26,7 @@ from dew._records import JSON
 from dew._stated import tree_shape
 from dew.algebra.program import replaying
 from dew.nn.kernels.options import OuterProgram, abstract_signature, held_context, owned_program
+from dew.nn.kernels.templates import refusals
 
 
 @contextlib.contextmanager
@@ -338,14 +339,13 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
     facts its making read read again (row 16003): kept for every caller, what its trace captured would
     outlive them."""
     def made() -> TracedDraw[Tree, Built, Rest]:
-        from dew.nn.kernels.templates import report
 
         traced, through = passed_through(function, lambda built: parts.split(built)[1])
-        # The launches its trace reaches certified aside and settled as it ends (`report.certifying_aside`):
+        # The launches its trace reaches certified aside and settled as it ends (`refusals.certifying_aside`):
         # certified in turn they took a start's tracing thread before its step's lowering (row 5324); a
         # launch the settling refused leaves the start's lowering to step past it.
         # A fresh draw's (`fresh_draw`): its forward's values reach none of the variables.
-        with report.certifying_aside(), fresh_draw():
+        with refusals.certifying_aside(), fresh_draw():
             trace = owned_program(traced).trace(held, key)
         abstract = trace.out_info
         leaves = jax.tree.structure(parts.split(abstract)[1]).num_leaves

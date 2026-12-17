@@ -46,7 +46,7 @@ from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.kernels.templates import compiling, report
+from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
 from dew.nn.sharding import boxed, looked_up
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -249,7 +249,7 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
                         first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
     """Return `program` compiled under `options`, or None if XLA refuses it for memory (`refused_for_memory`).
 
-    It compiles through the kernel templates' reports (`report.compiled`): where a launch's kernel
+    It compiles through the kernel templates' reports (`compiling.compiled`): where a launch's kernel
     spills, its config is refused and the step lowered afresh (`relower`), its derivation taking the
     next config, and compiled once more. A refusal is appended to `refusals`. XLA:TPU checks a
     program's temporaries against HBM while it compiles and raises RESOURCE_EXHAUSTED instead of
@@ -260,7 +260,7 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     another thread made it (`compiling.attempts`).
     """
     try:
-        return admitted_or_missed(lambda: report.compiled(program, options, relower=relower, first=first),
+        return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
     except jax.errors.JaxRuntimeError as error:
         if not refused_for_memory(error.error_code_string, str(error)):
@@ -292,7 +292,7 @@ def refused_for_memory(code: str, message: str) -> bool:
     wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. A GPU
     left a fraction of its memory for a decoder's step refuses it so at the whole head's GEMM, every config
     short of room: the step at a rung that holds less compiles. What a compile's audits raise once XLA has
-    compiled the program (`report.compiled`'s) is theirs, never a refusal (row 16010)."""
+    compiled the program (`compiling.compiled`'s) is theirs, never a refusal (row 16010)."""
     if code == 'RESOURCE_EXHAUSTED':
         return UNSERIALIZED not in message
     failures = AUTOTUNED_FAILURES.search(message)
@@ -1607,9 +1607,9 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
 
 def rewrite_record(made) -> dict[str, JSON]:
     """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
-    `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
-    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier window
-    of its structure derived it."""
+    `records.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes
+    and limits, its price before and after, its seconds, the roots its splice took, and whether an earlier
+    window of its structure derived it."""
     fired: dict[str, JSON] = dict(made.fired)
     limits: list[JSON] = list(made.limits)
     admitted: list[JSON] = list(made.admitted)

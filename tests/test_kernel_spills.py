@@ -1,4 +1,4 @@
-"""`report.compiled`'s step-down (row 2384): a spilling launch's config refused and its program lowered
+"""`compiling.compiled`'s step-down (row 2384): a spilling launch's config refused and its program lowered
 afresh at the next, what the run keeps the program lowered then; a program of no template launch
 compiles as jit does."""
 
@@ -40,7 +40,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, grouped_matmul, tuning, verdict_store
 from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
-from dew.nn.kernels.templates import assembled, report, sass
+from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 from dew.nn.norms import stream_rms_normalized
 from dew.nn.numerics import Numerics
@@ -122,7 +122,7 @@ def spilled(tmp_path, script: str, *arguments: str):
 
 AHEAD = """
 import json, sys
-from test_kernel_spills import BATCH, experts, report, compile_only_gpus, generation
+from test_kernel_spills import BATCH, experts, report, compile_only_gpus, generation, refusals
 from dew.training import MeshSpec
 from dew.training.ahead import AheadOfTime, compile_ahead, handed
 
@@ -131,22 +131,22 @@ previous = AheadOfTime.load(path) if mode == "refused" else None
 if previous:
     identity, config, _ = previous.refusals[0]
     foreign = (identity, config, frozenset({("another kernel", None)}))
-    report.refuse([foreign])
+    refusals.refuse([foreign])
     with generation.assumed(previous.target), handed(previous):
-        assert sorted(map(repr, report.refused_launches())) == sorted(map(repr, previous.refusals))
-    assert foreign in report.refusal_snapshot()
+        assert sorted(map(repr, refusals.refused_launches())) == sorted(map(repr, previous.refusals))
+    assert foreign in refusals.refusal_snapshot()
     path += ".again"
 
-with report.refusals():
+with refusals.scope():
     if previous:
-        report.refuse(previous.refusals)
+        refusals.refuse(previous.refusals)
     memory, share = (int(limits[0]), float(limits[1])) if limits else (80 * 2**30, None)
     devices = compile_only_gpus("sm90", 1, memory, share=share)
     ahead = compile_ahead(experts(MeshSpec().build(devices), float(nonce)), BATCH)
     ahead.save(path)
     read = AheadOfTime.load(path).plan
     # Every field must survive serialization. Configs are text on disk.
-    misses = [{**vars(miss), "config": repr(miss.config)} for miss in report.misses()]
+    misses = [{**vars(miss), "config": repr(miss.config)} for miss in refusals.misses()]
     print(json.dumps([len(ahead.refusals), misses, read["spills"], read["refused"]]))
 """
 
@@ -246,18 +246,18 @@ import json, sys
 import jax
 from test_kernel_spills import BATCH, experts
 from dew._records import listed, record
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, refusals
 from dew.training import MeshSpec
 from dew.training.ahead import AheadOfTime
 
 nonce, handed = float(sys.argv[1]), sys.argv[2]
 here = MeshSpec().build(jax.devices()[:1])
-with report.refusals():
+with refusals.scope():
     run = experts(here, nonce, ahead=AheadOfTime.load(handed) if handed else None)
     state = run.fit(BATCH, steps=1, log_every=1)
     first, *_ = listed(record(run.plan, "plan")["probes"], "probes", read=record, what="probes")
     print(json.dumps({"step": int(state.step), "ahead": first["ahead"],
-                      "stepped": [miss.stepped for miss in report.misses()]}))
+                      "stepped": [miss.stepped for miss in refusals.misses()]}))
 """
 """A run on this host's GPU, in a registry of its own, handed the step compiled ahead at argv[2], or
 none where it is empty."""
@@ -384,7 +384,7 @@ def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
     np.testing.assert_array_equal(outputs[1], jnp.full(3, 2.0))
 
 
-@report.refusals()
+@refusals.scope()
 def _competing(two, *, reselect, spill):
     """A peer stages A while the batch owns B and the process changes back to B before publication."""
     from dew import _cache, _facts
@@ -399,7 +399,7 @@ def _competing(two, *, reselect, spill):
     def subtract(x):
         amount = offset()
         if spill and amount == 2:
-            report._refused_launch("second", "tile", {"kernel"})
+            refusals._refused_launch("second", "tile", {"kernel"})
         return x - amount
 
     shift = owned_program(subtract)
@@ -415,7 +415,7 @@ def _competing(two, *, reselect, spill):
         nonlocal current
         current = 2
         # Only B sees its own refusal. The peer joins the original reservation.
-        with report.refusals():
+        with refusals.scope():
             shift(two)
         current = 1
         waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
@@ -490,13 +490,13 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
         return current
 
     shift = owned_program(lambda x: x + amount())
-    with report.refusals():
-        report.refuse([("unrelated", "tile", {"other"})])
+    with refusals.scope():
+        refusals.refuse([("unrelated", "tile", {"other"})])
         current = 2
         with collecting():
             shift(two)
         current = 1
-        with report.refusals(), collecting() as fresh:
+        with refusals.scope(), collecting() as fresh:
             shift(two)
         reading.append(True)
         with collecting() as reused:
@@ -732,7 +732,7 @@ def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_n
 def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_beside_it():
     """A program of one Pallas-Triton launch, no Mosaic GPU kernel in it, compiled for a compile-only H100:
     its launch's spill (a row softmax of a 64 x 512 block at one warp, 1024 values a thread) is read from its
-    binary and recorded as any template launch's is (`report.misses`), whatever kernels share its program
+    binary and recorded as any template launch's is (`refusals.misses`), whatever kernels share its program
     (row 3960: the compile read binaries only beside a Mosaic kernel). The 9B's stream norm, 4096 wide, and
     its reverse at their derived configs spill nothing (row 16057: its reverse's four warps spilled)."""
 
@@ -754,9 +754,9 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
         return jax.jit(jax.grad(normed, argnums=(0, 1, 2))).trace(rows, rows, scale).lower()
 
     with _on_an_h100(devices, certifying=False):
-        report.compiled(lowered(), relower=lowered)
-        report.compiled(norm(), relower=norm)
-        missed = [(miss.kernel, miss.spilled > 0) for miss in report.misses()]
+        compiling.compiled(lowered(), relower=lowered)
+        compiling.compiled(norm(), relower=norm)
+        missed = [(miss.kernel, miss.spilled > 0) for miss in refusals.misses()]
     assert missed == [("dew_softmax", True)]
 
 
@@ -780,7 +780,7 @@ def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
         with pytest.raises(report.Uninspected) as raised:
             report.kept(lowered, relower=lambda: lowered, read=unreadable)
         assert raised.value.__cause__ is refusal and not isinstance(raised.value, jax.errors.JaxRuntimeError)
-        assert not report.misses()
+        assert not refusals.misses()
 
 
 def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
@@ -818,10 +818,10 @@ def _on_an_h100(devices, *, certifying: bool = True, store: bool = False):
         if store:
             apart = stack.enter_context(tempfile.TemporaryDirectory())
             stack.enter_context(verdict_store.verdicts_kept_in(apart))
-        stack.enter_context(report.refusals())
+        stack.enter_context(refusals.scope())
         stack.enter_context(generation.assumed("sm90"))
         if certifying:
-            stack.enter_context(report.certifying(devices.devices.flat[0]))
+            stack.enter_context(refusals.certifying(devices.devices.flat[0]))
         stack.enter_context(jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")))
         yield
 
@@ -837,7 +837,7 @@ class TwiceUncounted(Uncounted):
 @lowers("sm90")
 def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compiles_whole_once_more():
     """A program of one launch whose kernel spills at its first two configs, compiled for a compile-only H100
-    (`report.compiled`) with its launches certified there (`report.certifying`, as a process on an H100
+    (`compiling.compiled`) with its launches certified there (`refusals.certifying`, as a process on an H100
     certifies them on its own): each config is refused as the launch compiles alone before its program
     traces (`report.certified`), and the program compiles whole once, at the config that holds, where a
     step-down after its compile compiled it whole each step (row 5359: most of a step-down's time on an
@@ -845,8 +845,8 @@ def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compi
     alone is its code in the program, the fact certification rests on."""
     devices, lowered = _paired_step(TwiceUncounted())
     with _on_an_h100(devices), Compiles("stepped") as compiles:
-        report.compiled(lowered(), relower=lowered)
-        misses = report.misses()
+        compiling.compiled(lowered(), relower=lowered)
+        misses = refusals.misses()
     assert [miss.stepped for miss in misses] == [True, True], misses
     assert len({miss.config for miss in misses}) == 2 and all(miss.spilled for miss in misses), misses
     assert compiles.count == 1
@@ -864,11 +864,11 @@ def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in
     replay the second time and records its stepped miss in both (row 12007). Its launch is its own
     (`UncountedTwice`), as `Uncounted` was certified by the test before."""
     devices, lowered = _paired_step(UncountedTwice())
-    queued: list[report.Recorded] = []
+    queued: list[refusals.Recorded] = []
 
     def twice():
         for _ in range(2):
-            with report.recording() as recorded:
+            with refusals.recording() as recorded:
                 queued.append(recorded)
                 value = lowered()
         return value
@@ -880,8 +880,8 @@ def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in
         return lowered()
 
     with _on_an_h100(devices, store=True):
-        report.lowered_aside(twice, retraced, lambda value: value)
-        misses = report.misses()
+        refusals.lowered_aside(twice, retraced, lambda value: value)
+        misses = refusals.misses()
     assert misses and all(miss.stepped for miss in misses) and retries, (misses, retries)
     assert [tuple(recorded.missed) for recorded in queued] == [misses, misses], queued
 
@@ -891,22 +891,22 @@ class SpillingOnly(Uncounted):
     launch whose every legal config spills."""
 
     def candidate(self, ba, config, target):
-        return Uncounted.candidate(self, ba, config, target) and not report.refused_launches()
+        return Uncounted.candidate(self, ba, config, target) and not refusals.refused_launches()
 
 
 @COMPILE_ONLY
 @lowers("sm90")
 def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept():
     """A program whose launch spills at every config its derivation has, compiled for a compile-only H100
-    (`report.compiled`) with its launches certified there (`report.certifying`, as a process on an H100
-    certifies them on its own): the compile raises (`report.Exhausted`) and keeps no executable, as a derived
-    kernel never spills (docs/design/kernel-templates.md), its misses recorded as not stepped, its launch
-    having no config to step to (row 6162)."""
+    (`compiling.compiled`) with its launches certified there (`refusals.certifying`, as a process on an H100
+    certifies them on its own): the compile raises (`refusals.Exhausted`) and keeps no executable, as a
+    derived kernel never spills (docs/design/kernel-templates.md), its misses recorded as not stepped, its
+    launch having no config to step to (row 6162)."""
     devices, lowered = _paired_step(SpillingOnly())
     with _on_an_h100(devices):
-        with pytest.raises(report.Exhausted):
-            report.compiled(lowered(), relower=lowered)
-        misses = report.misses()
+        with pytest.raises(refusals.Exhausted):
+            compiling.compiled(lowered(), relower=lowered)
+        misses = refusals.misses()
     assert misses and not any(miss.stepped for miss in misses), misses
 
 
@@ -915,7 +915,7 @@ class Unread(Uncounted):
 
     def remaining(self, ba):
         # Its offer read under no refusal: the first, spilling tile, whatever a compile refused.
-        with report.reading(()):
+        with refusals.reading(()):
             return super().remaining(ba)
 
 
@@ -932,7 +932,7 @@ class ReofferedUntilAnother(Reoffered):
     """Only read refusals once a second tile has also been refused."""
 
     def remaining(self, ba):
-        if len(report.refused_launches()) < 2:
+        if len(refusals.refused_launches()) < 2:
             return super().remaining(ba)
         return Uncounted.remaining(self, ba)
 
@@ -942,16 +942,16 @@ class ReofferedUntilAnother(Reoffered):
 def test_a_kept_refusal_is_kept_no_longer_once_its_launch_is_refused_at_another_tile():
     """A program whose launch's first tile spills and whose derivation offers it again
     (`ReofferedUntilAnother`), lowered with its launches certified aside on a compile-only H100: the refusal
-    is kept, so the program is not lowered afresh past it (`report.refused_in`); once the launch is refused
-    at another tile too (a handed plan's refusal, `report.refuse`), after which its derivation steps past
+    is kept, so the program is not lowered afresh past it (`refusals.refused_in`); once the launch is refused
+    at another tile too (a handed plan's refusal, `refusals.refuse`), after which its derivation steps past
     both, the program launching the first tile is lowered afresh past it again (row 5556)."""
     devices, lowered = _paired_step(ReofferedUntilAnother())
     with _on_an_h100(devices, store=True):
-        program = report.lowered_aside(lowered, lowered, lambda value: value)
-        [(identity, tile, kernels)] = report.refusal_snapshot()
-        assert not report.refused_in(program)
-        report.refuse([(identity, dataclasses.replace(tile, block_n=128), kernels)])
-        assert report.refused_in(program) == {(identity, tile)}
+        program = refusals.lowered_aside(lowered, lowered, lambda value: value)
+        [(identity, tile, kernels)] = refusals.refusal_snapshot()
+        assert not refusals.refused_in(program)
+        refusals.refuse([(identity, dataclasses.replace(tile, block_n=128), kernels)])
+        assert refusals.refused_in(program) == {(identity, tile)}
 
 
 class UncountedOwned(Uncounted):
@@ -981,7 +981,7 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
         if type(launch) is Unread:
             owned_program(lambda x, gate, up: jax.tree.map(lambda each: 2 * each, counted(x, gate, up))
                           ).compiled(*operands)
-        misses = report.misses()
+        misses = refusals.misses()
     # The first tile's misses alone, each spilling.
     assert misses and len({repr(miss.config) for miss in misses}) == 1, misses
     assert all(miss.spilled for miss in misses), misses
@@ -1009,7 +1009,7 @@ def stepped_projection(tmp_path_factory):
         devices, step, operands = _paired(op)
         with verdict_store.verdicts_kept_in(store), _on_an_h100(devices):
             owned_program(step).compiled(*operands)
-            [(_, tile, _)] = report.refusal_snapshot()
+            [(_, tile, _)] = refusals.refusal_snapshot()
         pinned = functools.partial(paired_projection, op.replace(config=tile))
         return store, devices, operands, step, pinned
 
@@ -1040,32 +1040,32 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
     with verdict_store.verdicts_kept_in(store), _on_an_h100(devices):
         with pytest.raises(tuning.Unpinnable) if given else contextlib.nullcontext():
             owned_program(counted).trace(*operands)
-        refused = report.refusal_snapshot()
+        refused = refusals.refusal_snapshot()
     assert len(refused) == 1 and len(traced) == (2 if given else 1), (refused, traced)
 
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_refusal_another_thread_records_as_a_trace_reads_it_retraces_the_program_though_it_launches_none():
-    """A trace reading a launch's refusals to choose a path that launches nothing of it (`report.refusals_of`,
-    as a fusion reads legality) is traced again under another thread's refusal and runs the path it
-    chooses: only a trace answers it (`report.refusals_held`)."""
+    """A trace reading a launch's refusals to choose a path that launches nothing of it
+    (`refusals.refusals_of`, as a fusion reads legality) is traced again under another thread's refusal and
+    runs the path it chooses: only a trace answers it (`refusals.refusals_held`)."""
     identity = "a launch the program reads and never launches"
     traced, asked, refused = [], threading.Event(), threading.Event()
 
     def other(context):
         if asked.wait(60):
-            context.run(report._refused_launch, identity, "tile", {"kernel"})
+            context.run(refusals._refused_launch, identity, "tile", {"kernel"})
             refused.set()
 
     def stepped(x):
         traced.append(1)
-        chosen = bool(report.refusals_of(identity))
+        chosen = bool(refusals.refusals_of(identity))
         if not asked.is_set():
             asked.set()
             assert refused.wait(60), "the other thread recorded no refusal"
         return x + 1.0 if chosen else x * 2.0
 
-    with report.refusals():
+    with refusals.scope():
         thread = threading.Thread(target=other, args=(contextvars.copy_context(),))
         thread.start()
         result = owned_program(stepped)(jnp.full(4, 3.0, jnp.float32))
@@ -1091,7 +1091,7 @@ class TwoKernels(grouped_matmul.MosaicGmm):
 def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path):
     """A launch of two kernels its template names alike (the grouped forward and its re-launch over half its
     rows, both `dew_gmm`, as a training call's keys-alone re-forming beside its weighted launch were both
-    `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
+    `recurrence_weighted`) is two names, each kernel's form apart (`refusals.forming`: the half call's shape),
     so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
     (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
     compiles each alone (`lowered.compiled_alone`)."""
@@ -1113,7 +1113,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
         previous = lowering_provider.set_provider(Capture())
         try:
-            with report.certifying(devices.devices.flat[0]):
+            with refusals.certifying(devices.devices.flat[0]):
                 program = lowered()
         finally:
             lowering_provider.set_provider(previous)
@@ -1179,7 +1179,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
                 assert len(rebound) == 1, (target, rebound)
                 calls = [c for c in kernel_calls(lowered_two, unrun=True) if c.kind == "mosaic_gpu"]
                 body, = {(c.name, c.launch) for c in calls}
-                assert len({report.called(c).identity for c in calls}) == 2
+                assert len({refusals.called(c).identity for c in calls}) == 2
                 bodies.append(body)
     assert len(set(bodies)) == len(bodies), bodies
 
@@ -1188,7 +1188,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
 @lowers("sm90")
 @pytest.mark.parametrize("placed", ["its mesh", "its run's target"])
 def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(placed):
-    """A launch traced under a compile-only H100's mesh, or in a run targeting it (`report.targeting`), is
+    """A launch traced under a compile-only H100's mesh, or in a run targeting it (`refusals.targeting`), is
     certified once, on that mesh's GPU, wherever the process runs (rows 6791, 6824: a host's own GPU
     certified a GH200's recurrent step twice, and a host of none certified nothing)."""
     # `TwoKernels`, a launch of its own each placement, by its name: certified here, whatever this process
@@ -1197,7 +1197,7 @@ def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(pl
     op = type(f"Placed{'OnMesh' if placed == 'its mesh' else 'ByTarget'}", (TwoKernels,), {})()
     devices, lowered = _paired_step(op)
     before = {id(each) for each in report.certifications()}
-    placing = jax.set_mesh(devices) if placed == "its mesh" else report.targeting(devices)
+    placing = jax.set_mesh(devices) if placed == "its mesh" else refusals.targeting(devices)
     with generation.assumed("sm90"), placing:
         lowered()
     [certified] = [each for each in report.certifications()
@@ -1223,7 +1223,7 @@ def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
     alone = jax.make_jaxpr(lambda operand: operand)(placed[0])
     device = jax.devices()[0]
     assert replay_mesh(beside, device).axis_types == (explicit, explicit)
-    with report.targeting(plain):
+    with refusals.targeting(plain):
         replayed = replay_mesh(alone, device)
     assert replayed.axis_types == (explicit, auto) and replayed.devices.tolist() == plain.devices.tolist()
 
@@ -1286,7 +1286,7 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
 def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
     """A Dew kernel called under a plain jit on this GPU, no mesh and no run naming a target, is certified
     on the device the call runs on (JAX's default device) and runs there: a target a run names
-    (`report.targeting`) leaves a plain call's certification where it was. Its arithmetic is
+    (`refusals.targeting`) leaves a plain call's certification where it was. Its arithmetic is
     test_norm_swiglu's."""
     # Rows of no other test's, so this process certifies the launch here.
     x = jax.random.normal(jax.random.key(0), (232, 384), jnp.bfloat16)
@@ -1627,7 +1627,7 @@ def test_a_trial_certifies_none_of_the_launches_it_traces():
         return gemm.gemm(rows, matrix, jnp.asarray([512], jnp.int32), out_dtype=jnp.bfloat16)
 
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          report.certifying(compile_only_gpus("sm90")[0])):
+          refusals.certifying(compile_only_gpus("sm90")[0])):
         before = len(report.certifications())
         with _cache.trial():
             jax.eval_shape(product, *shapes)

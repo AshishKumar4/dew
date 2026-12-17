@@ -2260,7 +2260,7 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
     the thread's trace context less the contexts a trace reads only as facts (`options.trace_context`'s
     `facts_apart`: the device a launch is certified on), reusing a precomputed `base` where given. Those facts
     and the individual launch refusals are recorded and validated per entry by `_cache.holding`
-    (`_facts.traced_fact`, `report.refusals_of`), so a refusal on one launch invalidates only entries that
+    (`_facts.traced_fact`, `refusals.refusals_of`), so a refusal on one launch invalidates only entries that
     read that launch's refusals, and a region traced inside a certifying block is the one traced outside it
     where its facts answer alike (keyed on the device, a step's 41 written regions traced 119 times)."""
     if base is not None:

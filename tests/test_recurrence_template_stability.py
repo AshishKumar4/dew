@@ -394,7 +394,7 @@ def test_a_gradients_kernels_are_each_certified_as_its_program_lowers():
     """The gated delta net's bf16 gradient compiled for a compile-only H100 as a start compiles it
     (`compiled_gradient`): every Mosaic GPU kernel its program runs, its training forward's and its fast
     backward's, is one certification compiled alone, its launch certified as reverse mode runs it
-    (`report.pulled`), so a spilling kernel of it refuses its config there, not in a retrace of the whole
+    (`refusals.pulled`), so a spilling kernel of it refuses its config there, not in a retrace of the whole
     program (row 5905)."""
     record, = compiled_gradient(SITES['gated'], 'the gated delta net gradient')
     assert record["modules"] and set(record["modules"]) <= set(record["certified"]), record

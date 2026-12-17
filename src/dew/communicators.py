@@ -24,7 +24,7 @@ reports the bytes each GPU's driver saw go: NCCL's, and the runtime's own beside
 in Dew's cache per configuration (`configuration`), so a host pays for it once. The pool's share then leaves
 that room at NCCL's full speed, the run's share its upper bound (`dew._devices.pool_bound`, `pool_share`): the
 pool need hold only the compiled step, which the fit check holds to it, so no channel or buffer of NCCL's is
-cut to fit. Every program Dew compiles passes one point (`dew.nn.kernels.templates.report.compiled`), where
+cut to fit. Every program Dew compiles passes one point (`dew.nn.kernels.templates.compiling.compiled`), where
 its communicators, read from its HLO by the parser the FLOP count reads, are held with those of the programs
 before it to the room left (`admit`), so a program that would fail to connect is refused before it runs."""
 

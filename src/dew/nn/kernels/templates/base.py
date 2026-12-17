@@ -16,7 +16,7 @@ import tokamax
 from dew import _cache, _code, _facts
 from dew._facts import Held
 from dew.nn.kernels import generation, targets, tuning, verdict_store
-from dew.nn.kernels.templates import report, resources
+from dew.nn.kernels.templates import refusals, resources
 from dew.nn.precision import wide_cpu_arithmetic
 
 _log = logging.getLogger(__name__)
@@ -46,13 +46,13 @@ def derivation_contexts() -> tuple:
 
 def _derived_once(derive: Callable) -> Callable:
     """A launch's `derived`, run once for what it reads: the call, the target and the configs its compiles
-    refused (`report.derivation_inputs`), and the contexts its forms and costs read (`derivation_contexts`:
+    refused (`refusals.derivation_inputs`), and the contexts its forms and costs read (`derivation_contexts`:
     the run's numerics, algebra pass and kernel choices, the settings); held through `_cache.holding`, the
     latest `DERIVATIONS_HELD`; every later eligibility check and planner candidate reads that once; a start
     after reads it from the tuning store (`_kept_derivation`)."""
     @functools.wraps(derive)
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget):
-        inputs = report.derivation_inputs(self, ba, target)
+        inputs = refusals.derivation_inputs(self, ba, target)
         contexts = derivation_contexts()
         return _cache.holding(_DERIVED, (derive, inputs, *contexts),
                               lambda: _kept_derivation(derive, self, ba, target, inputs, contexts),
@@ -74,18 +74,18 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
         config, *kept = stored
         # Each read again as its derivation read it, for a holding around this one: none refused since, it
         # holds.
-        refused = [report.refusals_of(identity) for identity in (kept[0] if kept else ())]
+        refused = [refusals.refusals_of(identity) for identity in (kept[0] if kept else ())]
         return config if not any(refused) else derive(op, ba, target)
     with _facts.recording() as reads:
         config = derive(op, ba, target)
     # Kept only where its key states every fact it read, each answering as the key holds it: its own
-    # launch's refusals as its snapshot (`report.refusals_of`; a refusal another compile records meanwhile
+    # launch's refusals as its snapshot (`refusals.refusals_of`; a refusal another compile records meanwhile
     # would step it to a config the key does not state, row 15491) and the settings as its contexts
     # (`SETTINGS`); another fact's answer would hold it where that answer no longer does. Another launch's
     # refusals read as none (a GEMM's rungs, each read at its own launch: `gemm.producers._spilled`) are kept
     # with it by that launch's identity, read again where it is read (row 6593: a warm start derived each
     # such GEMM launch afresh, seconds of its tracing).
-    keyed: dict[Hashable, Hashable] = {_fact(report.refusals_of, inputs[0]): _facts.stated(inputs[2]),
+    keyed: dict[Hashable, Hashable] = {_fact(refusals.refusals_of, inputs[0]): _facts.stated(inputs[2]),
              **{_fact(setting): _facts.stated(value)
                 for setting, value in zip(SETTINGS, contexts[-len(SETTINGS):], strict=True)}}
     besides = []
@@ -104,8 +104,8 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
 _UNKEYED = object()
 """A fact's answer a stored derivation's key does not state (`_kept_derivation`): equal to no answer."""
 
-_REFUSALS = f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}"
-"""A launch's refusals as a recording reads them (`report.refusals_of`): another launch's read as none, a
+_REFUSALS = f"{refusals.refusals_of.__module__}.{refusals.refusals_of.__qualname__}"
+"""A launch's refusals as a recording reads them (`refusals.refusals_of`): another launch's read as none, a
 stored derivation keeps by its identity (`_kept_derivation`)."""
 
 
@@ -116,9 +116,9 @@ def _fact(fact: Callable, *question) -> tuple[str, Hashable]:
 
 def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tuple, contexts: tuple
                     ) -> str | None:
-    """What decides `derive`'s config for a stored derivation (`report.stored_key`): what its in-process
-    holding keys on (`_derived_once`: the launch's identity, the whole target, the configs its compiles
-    refused, deterministic ops and its contexts, `derivation_contexts`) beside the template's
+    """What decides `derive`'s config for a stored derivation (`verdict_store.stored_key`): what its
+    in-process holding keys on (`_derived_once`: the launch's identity, the whole target, the configs its
+    compiles refused, deterministic ops and its contexts, `derivation_contexts`) beside the template's
     code and its hooks' (`op_provenance`) and the installation's seal. None where one of them has no JSON
     form (`tuning.encoded`) or the installation no seal."""
     identity, target, refusals, deterministic = inputs
@@ -128,7 +128,7 @@ def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tu
     except TypeError as unencoded:
         _log.debug("%s's derivation is kept by no start: %s", type(op).__name__, unencoded)
         return None
-    return report.stored_key(_code.op_provenance(op, ba.arguments), *fields)
+    return verdict_store.stored_key(_code.op_provenance(op, ba.arguments), *fields)
 
 
 class Template[Config: Hashable](tuning.KernelOp):
@@ -181,11 +181,11 @@ class Template[Config: Hashable](tuning.KernelOp):
     def legal(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> bool:
         """Whether a program of the launch of `ba` at `config` fits a block of `target`
         (`targets.shared_budget`), a compile of this process having found it spill nothing and its
-        warpgroup MMAs unserialized (`report.refused`): its registers and its products' issue are the
+        warpgroup MMAs unserialized (`refusals.refused`): its registers and its products' issue are the
         assembler's verdict (`tuning`'s certification, a program's compile, `report.settled`), not a
         model's, and a generated kernel spills nothing."""
         return (self.staged_bytes(ba, config, target) <= self.program_shared(config, target)
-                and not report.refused(self, ba, config, target))
+                and not refusals.refused(self, ba, config, target))
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether the launch's derivation takes its ranking's first legal config for `ba` on `target`
@@ -197,7 +197,7 @@ class Template[Config: Hashable](tuning.KernelOp):
         """Whether the launch's derivation takes `config` for `ba` on `target`: a legal config (`legal`) it
         proposes (`proposes`). The model proposes, the assembler decides: a proposed config that spills
         or whose warpgroup MMAs ptxas serializes is refused by the compile that finds it, and the derivation
-        steps past it (`report.refused`)."""
+        steps past it (`refusals.refused`)."""
         return self.legal(ba, config, target) and self.proposes(ba, config, target)
 
     def proposes(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget, *,
@@ -222,9 +222,11 @@ class Template[Config: Hashable](tuning.KernelOp):
         (`derived`), past each its certification already refused, here or as the store holds it
         (`report.refused_before`), its derivation reading them refused (`report.read_past`); none where it
         is not, which an implementation's eligibility reads. Where the derivation steps past them, each is
-        refused here and a miss (`report.refuse_launch`, `report.missed`), the last stepped down only where
+        refused here and a miss (`refusals.refuse_launch`, `report.missed`), the last stepped down only where
         another config is taken past it; one it offers again is left to its taking, which keeps or names
         it."""
+        from dew.nn.kernels.templates import report
+
         config, passed = self.derived(ba, target), {}
         while (config is not None and config not in passed
                and (refused := report.refused_before(self, ba, config))):
@@ -234,7 +236,7 @@ class Template[Config: Hashable](tuning.KernelOp):
         if stepped := config not in passed:
             # Refused before the config it steps to is judged legal, which reads them as its derivation did.
             for each, refused in passed.items():
-                report.refuse_launch(self, ba, each, report.spilled(refused))
+                refusals.refuse_launch(self, ba, each, refusals.spilled(refused))
         legal = config is not None and self.legal(ba, config, target)
         for index, (each, refused) in enumerate(passed.items() if stepped else ()):
             report.missed(self, ba, each, refused, stepped=index + 1 < len(passed) or legal)
@@ -288,12 +290,12 @@ class Template[Config: Hashable](tuning.KernelOp):
     def unpinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> str:
         """Why `config` is no pin for `ba` (`pinnable`): no config of the launch's type, staging more shared
         memory than a GPU block holds, refused by a compile of this process that assembled it
-        (`report.refused`: spilling, or its warpgroup MMAs serialized), or outside what the launch's kernel
+        (`refusals.refused`: spilling, or its warpgroup MMAs serialized), or outside what the launch's kernel
         takes (its legality's other rules)."""
         if not self._typed(config):
             return f"it is no {self.config_cls.__name__}"
         target = self.launch_target()
-        if report.refused(self, ba, config, target):
+        if refusals.refused(self, ba, config, target):
             return ("its kernel spilled or serialized its warpgroup MMAs where a compile of this process "
                     "assembled it")
         staged, shared = self.staged_bytes(ba, config, target), self.program_shared(config, target)
@@ -317,10 +319,10 @@ class Template[Config: Hashable](tuning.KernelOp):
         offered = self.offering(ba, self.launch_target())
         return offered[0] if offered else None
 
-    def exhausted(self, ba: tokamax.BoundArguments) -> report.Exhausted:
+    def exhausted(self, ba: tokamax.BoundArguments) -> refusals.Exhausted:
         # A call no config fits refuses as fitting does (`unfitted`), naming what it stages; one
         # certification refused every config of refuses as any launch's does.
-        if report.refusals_at(self, ba, self.launch_target()):
+        if refusals.refusals_at(self, ba, self.launch_target()):
             return super().exhausted(ba)
         return self.unfitted(ba, self.launch_target())
 
@@ -345,7 +347,7 @@ class Template[Config: Hashable](tuning.KernelOp):
                                              if self.takes(ba, config, target)))))
 
 
-class Unfitted(report.Exhausted):
+class Unfitted(refusals.Exhausted):
     """A call no config of a launch holds: its programs stage at least `least` bytes of shared memory,
     past the `budget` a block of `generation` holds, or (`least` None) no config's threads hold their
     registers (`Template.register_budget`), or the launch declares none."""

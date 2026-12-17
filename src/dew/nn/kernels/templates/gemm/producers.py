@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import report, resources
+from dew.nn.kernels.templates import refusals, resources
 from dew.nn.kernels.templates.gemm import pricing, tiling
 
 
@@ -110,7 +110,7 @@ def rungs(op, ba, config: tiling.Tiles, target=None) -> Iterator[tiling.Tiles]:
 
 def settled(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
     """`config` started (`started`), then its ladder's rungs (`rungs`) while a compile refused each: the tile
-    a derivation takes, refused (`report.refused`) where its ladder's foot spilled too."""
+    a derivation takes, refused (`refusals.refused`) where its ladder's foot spilled too."""
     target = op.launch_target() if target is None else target
     with generation.as_target(target):
         config = started(op, ba, config, target)
@@ -122,9 +122,9 @@ def settled(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
 
 
 def _spilled(op, ba, config: tiling.Tiles, target=None) -> bool:
-    """Whether a compile of this process refused `config`, `op`'s kernel spilling (`report.refused_at`)."""
+    """Whether a compile of this process refused `config`, `op`'s kernel spilling (`refusals.refused_at`)."""
     target = op.launch_target() if target is None else target
-    refused = report.refused_at(op, ba, config, target)
+    refused = refusals.refused_at(op, ba, config, target)
     return any(kernel.startswith(op.KERNEL) for kernel in refused)
 
 def _tables(gather) -> tuple:

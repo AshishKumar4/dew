@@ -20,7 +20,7 @@ from .chunked_launch import Forked
 from .generation import INHERENT, Choice
 from .recurrence_chunk import _per_product
 from .selection import Kernel, Op, Requirement, select
-from .templates import base, copies, report as launch_report, scan as block_scan
+from .templates import base, copies, refusals, scan as block_scan
 
 
 @dataclasses.dataclass(frozen=True)
@@ -204,8 +204,8 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
         # (`Forked.walked`).
         rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
         three = P(rows, None, None)
-        # A gradient's call as reverse mode runs it (`launch_report.pulling`), which its derivation reads.
-        keywords = {'interpret': generation.backend() != 'gpu', 'training': launch_report.pulling()}
+        # A gradient's call as reverse mode runs it (`refusals.pulling`), which its derivation reads.
+        keywords = {'interpret': generation.backend() != 'gpu', 'training': refusals.pulling()}
         if forked is not None:
             table = forked
 

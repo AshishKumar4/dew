@@ -20,7 +20,7 @@ from dew.batch import Batch
 from dew.distributed.host import released, snapshot
 from dew.distributed.placement import placed_bytes
 from dew.nn.kernels.options import OuterProgram, running, shapes_of
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import compiling
 from dew.state import TrainState, WindowCount, apart, local_count, together
 from dew.telemetry.profile import Profiler, active_profile
 from dew.training.profiling import PGLE_CAPTURE
@@ -130,7 +130,7 @@ class Trials:
 
 type Ran = tuple[OuterProgram, jax.stages.Compiled, jax.stages.Lowered, Callable[[], jax.stages.Lowered]]
 """An executable a profiled trial ran (`Trials.profiled_programs`): its program, it, its lowering and what
-lowers it again (a spill's relowering, `report.compiled`)."""
+lowers it again (a spill's relowering, `compiling.compiled`)."""
 
 
 def profile_of(run: Callable[[], None], runs: int) -> bytes:
@@ -152,7 +152,7 @@ def guided_compile(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                    relower: Callable[[], jax.stages.Lowered]) -> jax.stages.Compiled:
     """`lowered` compiled again under `options` guided by `profile` (`profile_of`), as JAX's jit guides
     AutoPGLE's (XLA's feedback-directed `fdo_profile`), through the kernel templates' reports
-    (`report.compiled`, `relower` lowering afresh where a kernel spills): a device plan's step
+    (`compiling.compiled`, `relower` lowering afresh where a kernel spills): a device plan's step
     (`Planned.guided`) and each program of a host step (`StepCompiler._guided_host`) alike."""
     from jax._src.interpreters import pxla
 
@@ -160,4 +160,4 @@ def guided_compile(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     # executable cache in pxla. Retire that entry before building the replacement, leaving other
     # programs and all live callers' references alone.
     pxla._cached_compilation.evict_weakref(lowered.compiler_ir("stablehlo"))
-    return report.compiled(lowered, {**(options or {}), "fdo_profile": profile}, relower=relower)
+    return compiling.compiled(lowered, {**(options or {}), "fdo_profile": profile}, relower=relower)

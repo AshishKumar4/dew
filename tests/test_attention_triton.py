@@ -34,6 +34,7 @@ from dew.nn.kernels.templates import (
     attention_portable,
     attention_triton,
     band,
+    refusals,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.parity import FEWEST_SEEDS
@@ -576,7 +577,6 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     from fla_gdn_support import KernelCase
     from kernel_compile import _compiled
 
-    from dew.nn.kernels.templates import report
 
     score_mod, kinds, draw = score_hooks(hooks, 512, 512, width, rows=1, heads=4)
     shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
@@ -602,7 +602,7 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
         h = template.Hooks(score=Hook(score_mod, tuple(map(Side, p, kinds))), initial=init)
         train = _pinned_step(spans, h, pins=False, natural=natural)
         outputs = []
-        with report.certifying(None):
+        with refusals.certifying(None):
             for cfg in configs:
                 with tuning.pinned({attention_triton.TritonForward: cfg,
                                     attention_triton.TritonBackward: joint(cfg)}):
@@ -623,7 +623,7 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     for binary in record["binaries"]:
         kernel = binary["kernel"]
         assert binary["launch"] is not None and binary["shared"] is not None, binary
-        launch = report.traced(binary["launch"])
+        launch = refusals.traced(binary["launch"])
         assert launch is not None, binary
         if kernel.startswith("attention_forward"):
             op = attention_triton.TritonForward(score_kinds=score_kinds, scaled=kernel.endswith("_scaled"))
@@ -796,7 +796,7 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     limit = targets.TARGETS["sm120"].shared_limit
     said = dataclasses.replace(targets.TARGETS["sm120"], shared_limit=targets.TARGETS["sm80"].shared_limit)
@@ -804,14 +804,14 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     mesh = kernel_compile._device("sm120")
     shape = jax.ShapeDtypeStruct(
         (1, 512, 2, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
-    with report.refusals():
-        with (report.certifying(compile_only_gpus("sm120")[0]), generation.assumed(said),
+    with refusals.scope():
+        with (refusals.certifying(compile_only_gpus("sm120")[0]), generation.assumed(said),
               jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm120"))):
             lowered = jax.jit(lambda q, k, v: attention_triton.forward(
                 q, k, v, spans, None, natural=True)).trace(*[shape] * 3).lower()
         compiled = compiling.xla_compiled(lowered, None)
-        misses = [m for m in report.misses() if m.shared is not None]
-        refused = {cfg for _, cfg, _ in report.refused_launches()}
+        misses = [m for m in refusals.misses() if m.shared is not None]
+        refused = {cfg for _, cfg, _ in refusals.refused_launches()}
     assert misses and all(m.stepped and m.shared > limit for m in misses)
     assert {m.config for m in misses} <= refused
     shared = [b.shared for b in assembled.binaries(compiled) if b.shared is not None]

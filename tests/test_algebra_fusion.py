@@ -15,7 +15,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew import _facts, algebra
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 from dew.nn.numerics import Numerics
 
 
@@ -261,7 +261,7 @@ def _chained_types(rows: int) -> list[jax.ShapeDtypeStruct]:
 
 def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of_its_kind():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
-    H100) is traced once across blocks certifying launches on two compile-only H100s (`report.certifying`):
+    H100) is traced once across blocks certifying launches on two compile-only H100s (`refusals.certifying`):
     the trace the second block takes is the one the first held, as the device a block names is a context
     its trace reads only as a fact, the device's kind (`report.certifying_kind`, asked again wherever the
     held trace is taken), not a key of it; keyed on the device, a step's ladder of plans, each on its own
@@ -273,10 +273,10 @@ def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of
     first, second = compile_only_gpus("sm90", 2)
     before = set(fusion._traces)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        with report.certifying(first):
+        with refusals.certifying(first):
             jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
         held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
-        with report.certifying(second):
+        with refusals.certifying(second):
             jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
     taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
     assert held and taken.keys() == held.keys(), (held, taken)
@@ -967,7 +967,7 @@ def test_a_name_on_a_products_rows_stays_outside_its_prologue():
     shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
     [device] = generation.compile_only_gpus("sm90")
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), \
-            report.certifying(device), generation.routes() as found:
+            refusals.certifying(device), generation.routes() as found:
         traced = jax.jit(algebra.rewritten(named_rows, kernels=True)).trace(*shapes)
     assert any(route.choice == "gemm_prologue" and route.kernel == "fused" for route in found), [
         (route.choice, route.kernel) for route in found]

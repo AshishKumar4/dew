@@ -22,7 +22,7 @@ from test_recurrence_mosaic import (
 )
 
 from dew.nn.kernels import chunked_launch, generation
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals, report
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop_backward, template
 
 pytestmark = pytest.mark.kernel
@@ -95,7 +95,7 @@ def test_a_forked_calls_walks_keep_its_table_spilling_none(target, name, trainin
     each document's memory up from the call's table and keeping its stored finals (`table.Taking`,
     `table.Returning`; ledger 5376) lower, every kernel spilling none and every report read
     (`kernel_compile.mosaic_failures`), at the tiles a run settles on: a launch spilling at its derived tiles
-    refused and the call derived again, as a run's compile steps it down (`report.refuse_launch`,
+    refused and the call derived again, as a run's compile steps it down (`refusals.refuse_launch`,
     `stepped_down`; such a spill the register model's miss, row 5357). A call whose table walk the template
     derives no tiles for is one it derives none for unforked, the template ineligible for it alike: the
     table's slice a step holds no call out the walk takes otherwise; and a training pass whose gradient the
@@ -142,7 +142,7 @@ def _forked_ladder(target: str, name: str, training: bool, build: str) -> None:
         # The roles each spill stood in, as the build's certification states them, its ladder's steps.
         with generation.assumed(facts):
             roles = spill_roles(found)
-            report.refuse_launch(template.MOSAIC, bound, tiles,
+            refusals.refuse_launch(template.MOSAIC, bound, tiles,
                                  {kernel: roles.get(kernel) for kernel in spilling})
 
 
@@ -158,8 +158,8 @@ def test_a_write_gated_training_calls_start_certifies_its_consumers_spill_three_
 
     _, bound, tiles, _ = forked_case('sm90', 'a write gate', training=True)
     before = {id(certified) for certified in report.certifications()}
-    with (report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]),
-          report.pulled()):
+    with (refusals.scope(), generation.assumed('sm90'), refusals.certifying(compile_only_gpus('sm90')[0]),
+          refusals.pulled()):
         template.MOSAIC._certified(bound, tiles)
     bodies = _certified_bodies([each for each in report.certifications() if id(each) not in before])
     spilling = bodies.pop('recurrence_scores_back')

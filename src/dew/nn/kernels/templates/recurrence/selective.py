@@ -34,7 +34,15 @@ from dew._rime.facts import Stated
 from dew.nn import derivative_kinds, derivatives, precision
 from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, targets, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
-from dew.nn.kernels.templates import base, emission, mosaic, report, resources, scan as block_scan, swizzling
+from dew.nn.kernels.templates import (
+    base,
+    emission,
+    mosaic,
+    refusals,
+    resources,
+    scan as block_scan,
+    swizzling,
+)
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.recurrence import mainloop
 
@@ -1476,6 +1484,8 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
     mamba_ssm's selective_scan_fn takes them, which the call lays them in (each transpose XLA fuses into the
     pass producing or consuming it). `priced` traces the forward a derivation prices (`Scan.priced`), its
     primal alone (`_scan_primal`, the program its declared derivative's forward runs)."""
+    from dew.nn.kernels.templates import report
+
     # The backward's plan its caller derived (`Selective.derived`), else this device's, interpreted the
     # interpreted target's (`generation.interpreted_target`).
     target = generation.interpreted_target() if interpret else generation.gpu_target()
@@ -1636,6 +1646,8 @@ def _scan_backward(scan: Scan, residuals, grads):
     """The scan's gradients from either forward's residuals: the blocked backward's (`_blocked_back`) or the
     channel walk's (`walked_backward`, `Scan.walks_back`), the parameters' summed over the rows, and none for
     a zero state the call entered (`Scan.entering`)."""
+    from dew.nn.kernels.templates import report
+
     x, dt, A, B, C, D, bias, entered, resets, table, stored = residuals
     dy, dfinal = grads
     dy, dfinal = dy.astype(x.dtype), dfinal.astype(jnp.float32)
@@ -1662,6 +1674,8 @@ def _blocked_back(scan: Scan, x, dt, B, C, bias, parameters, entered, resets, ta
     adjoint with different layouts and checkpoints, a split forward's operands channels leading already, a
     channel walk's laid so and padded to whole blocks here. Returns `backward`'s gradients and the step's
     bias's."""
+    from dew.nn.kernels.templates import report
+
     if scan.blocked:
         # Native IO takes the repair flags from the forward, other scans pass them as operands.
         tabled = (stored,) if scan.native_io else table
@@ -1727,7 +1741,7 @@ class Tiles:
 class Selective(base.Template[Tiles]):
     """Mamba's selective scan on the recurrence template (`selective_scan`), its config derived from the
     device's facts (`derived`), its launches named for the compile's reports (`report.launching`), so a launch
-    whose kernels spilled steps its backward's tokens down (`report.refused_at`). Its operands are
+    whose kernels spilled steps its backward's tokens down (`refusals.refused_at`). Its operands are
     `dew.nn.mixers.mamba.selective_scan`'s: `x`, `dt` `[B, S, D]`, `A` `[D, N]`, `B`, `C` `[B, S, N]`, `D`
     `[D]`, the entering state `[B, D, N]` or None and documents' first tokens `[B, S]` or None; with `dt_bias`
     `[D]`, `dt` the step's pre-activation (`selective_scan`'s, `Scan.stepped`); `training` where reverse mode
@@ -1768,9 +1782,9 @@ class Selective(base.Template[Tiles]):
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """The call's config on `target`: the backward's tokens a thread and residency, its register model's
-        fastest plan a compile has not found spilling (`backward_plans`, `report.refused_at`; None where none
-        holds), stepped down by its plans' order, not halved, or a training step's channel walk's backward
-        where it prices below that plan's (`_walked_back`); and the forward's chunk (`_chunk`)."""
+        fastest plan a compile has not found spilling (`backward_plans`, `refusals.refused_at`; None where
+        none holds), stepped down by its plans' order, not halved, or a training step's channel walk's
+        backward where it prices below that plan's (`_walked_back`); and the forward's chunk (`_chunk`)."""
         facts, forked = self._facts(ba, target), ba.arguments.get("forked") is not None
         plans = backward_plans(facts, forked=forked)
         chunk = self._chunk(ba, facts, plans[0])
@@ -1782,7 +1796,7 @@ class Selective(base.Template[Tiles]):
         split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=training, walks=walks)
         if training and walks and not (split or forked):
             walked = self._walked_back(ba, facts, Tiles(chunk, *plans[0]))
-            if walked is not None and not report.refused_at(self, ba, walked, target):
+            if walked is not None and not refusals.refused_at(self, ba, walked, target):
                 return walked
         for positions, resident in plans:
             # A plan whose split blocks lower nowhere walks its channels (`SplitBlocks.lowers`, which `legal`
@@ -1792,7 +1806,7 @@ class Selective(base.Template[Tiles]):
             if not (blocked or walks):
                 continue
             tiles = Tiles(chunk, positions, resident, blocked=blocked, affine=blocked)
-            spilled = report.refused_at(self, ba, tiles, target)
+            spilled = refusals.refused_at(self, ba, tiles, target)
             if not spilled:
                 return tiles
             if not all(name.startswith("selective_scan_backward") for name in spilled):
@@ -1890,7 +1904,7 @@ class Selective(base.Template[Tiles]):
         walk's the programs its shared memory holds (`_forward_held`), the split's its compile's
         (`emission.resident_of`), and the passes XLA lays its operands and output by at the device's rates
         (`_laid`). None where its emission counts a launch's work in none."""
-        from dew.nn.kernels.templates import bundles
+        from dew.nn.kernels.templates import bundles, report
 
         arguments = ba.arguments
         names = ("x", "dt", "A", "B", "C", "D", "state", "starts")
@@ -1942,7 +1956,7 @@ class Selective(base.Template[Tiles]):
         launch, the blocked one's or the channel walk's (`Tiles.walks_back`), by the work its emission counts
         at its residency, traced at the operands the training forward leaves it (`_backward_operands`), and
         the passes XLA lays them and its gradients by (`_laid_back`). None where its emission counts none."""
-        from dew.nn.kernels.templates import bundles
+        from dew.nn.kernels.templates import bundles, report
 
         arguments = ba.arguments
         x, dt, b, c = (arguments[name] for name in ("x", "dt", "B", "C"))

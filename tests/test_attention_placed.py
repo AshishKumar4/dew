@@ -25,7 +25,14 @@ from test_attention_mosaic import (
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections, placed
+from dew.nn.kernels.templates import (
+    assembled,
+    attention as template,
+    attention_mosaic,
+    corrections,
+    placed,
+    refusals,
+)
 from dew.nn.kernels.templates.attention_mosaic_program import dq_joined
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -273,7 +280,6 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     short-circuiting `proposes`."""
     from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
 
-    from dew.nn.kernels.templates import report
 
     def has_tmem_copy(jaxpr) -> bool:
         return any(eq.primitive is gpu_primitives.async_copy_smem_to_tmem_p
@@ -285,7 +291,7 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
             name = eq.params.get("name")
             if isinstance(name, str):
                 kernel, launch, _ = assembled.kernel_of(name)
-                if (launch is not None and (record := report.traced(launch)) is not None
+                if (launch is not None and (record := refusals.traced(launch)) is not None
                         and getattr(record.config, "family", None) == "tcgen05.rows"
                         and kernel in record.kernels):
                     found.append(record.kernels[kernel])
@@ -320,7 +326,7 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
             for eq in programs.equations(jaxpr)
             if (isinstance(name := eq.params.get("name"), str)
                 and (launch := assembled.kernel_of(name)[1]) is not None
-                and (record := report.traced(launch)) is not None
+                and (record := refusals.traced(launch)) is not None
                 and getattr(record.config, "family", None) == "tcgen05.rows")}
 
     q64, k64 = jnp.ones((1, 128, 1, 64), jnp.float16), jnp.ones((1, 256, 1, 64), jnp.float16)
@@ -778,11 +784,10 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
     reader rung (`MosaicBackward.rungs`), as its certification climbed to it, again and again past each
     refused rung. Re-derived past the refusal alone, the step took the pair's walk and then two launches,
     1.488 ms against the 1.152 its one-CTA walk ran with no reader."""
-    from dew.nn.kernels.templates import report
 
     spans = template.spans(4096, 4096, 1, causal=True)
     query, key = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
-    with generation.assumed("sm100"), report.refusals():
+    with generation.assumed("sm100"), refusals.scope():
         target = generation.gpu_target()
         op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
         derived = op.derived(ba, target)
@@ -790,7 +795,7 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
         assert derived.fused and derived.dkv_family == "tcgen05.keys" and rungs, (derived, rungs)
         offered = []
         for refused in (derived, *rungs[:-1]):
-            report.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
+            refusals.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
             offered.append(op.derived(ba, target))
     assert offered == rungs, (offered, rungs)
 
@@ -1009,7 +1014,7 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
     launches a walk that spills none; no width refuses the rows walk ahead of its compile."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     q, k = (jax.ShapeDtypeStruct((2, 12288, heads, 256), jnp.bfloat16) for heads in (16, 4))
 
@@ -1017,7 +1022,7 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
         spans = template.spans(12288, 12288, 2, causal=True, segment_ids=segments)
         return attention_mosaic.forward(query, key, key, spans, None, residuals=kept)
 
-    with generation.assumed("sm103"), report.refusals():
+    with generation.assumed("sm103"), refusals.scope():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
             q, k, jax.ShapeDtypeStruct((2, 12288), jnp.int32)), "sm103"), None)
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
@@ -1032,7 +1037,7 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
     refused at each of its five rungs) and every kernel it launches is unspilled."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     tokens = 8192
     q, k = (jax.ShapeDtypeStruct((1, tokens, heads, 128), jnp.bfloat16) for heads in (16, 4))
@@ -1044,10 +1049,10 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
                                           accurate=False)
         return grads.query, grads.key, grads.value
 
-    with generation.assumed("sm103"), report.refusals():
+    with generation.assumed("sm103"), refusals.scope():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
             q, k, q, jax.ShapeDtypeStruct((1, tokens), jnp.int32)), "sm103"), None)
-        refused = report.refused_launches()
+        refused = refusals.refused_launches()
     assert refused == (), refused
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
@@ -1076,7 +1081,7 @@ def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwe
     from kernel_compile import lowered_for
     from test_attention_mosaic_compile import _gated_hooks
 
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     tokens = 4096
     q, k = (jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16) for heads in (4, 2))
@@ -1089,9 +1094,9 @@ def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwe
                                           accurate=False)
         return grads.query, grads.key, grads.value, grads.score_params
 
-    with generation.assumed(target), report.refusals(), tuning.seen() as seen:
+    with generation.assumed(target), refusals.scope(), tuning.seen() as seen:
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (q, k, q), target), None)
-        refused = report.refused_launches()
+        refused = refusals.refused_launches()
     assert refused == (), refused
     taken = [each.config for each in seen if isinstance(each.config, attention_mosaic.BackwardTiles)]
     assert taken and all(config.dkv.family.startswith("tcgen05.keys")

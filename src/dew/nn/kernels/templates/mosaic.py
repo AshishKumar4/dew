@@ -38,7 +38,7 @@ from dew.nn.kernels.templates import (
     inline_forms,
     outputs,
     product,
-    report,
+    refusals,
     resources,
     sass,
     swizzling,
@@ -87,13 +87,15 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     its body's exponentials over the special-function units and lanes (`exponentials.Emulation`).
     `settled`, the places among its call's operands of those it reads ahead of its wait
     (`compiling.settled_declared`)."""
+    from dew.nn.kernels.templates import report
+
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
     if not interpret:
         _cache.keep_lowerings()
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
-    took = report.named(name, model=model, carried=report.launch_tracing())
+    took = report.named(name, model=model, carried=refusals.launch_tracing())
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
@@ -119,6 +121,8 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
     schedule moves registers for (`bodies.MOVED`) are its kernel's, by its traced name `took`
     (`sass.moved_roles`). The operands it reads ahead of its wait are declared on its call
     (`compiling.settled_declared`)."""
+    from dew.nn.kernels.templates import report
+
     declared = {**model_declared(model_flops), **compiling.settled_declared(settled)}
 
     def launch(*operands):

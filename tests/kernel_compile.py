@@ -48,7 +48,7 @@ from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
+from dew.nn.kernels.templates import assembled, compiling, refusals, report, resources, sass
 
 LOSSES = assembled.SERIALIZED | {assembled.IGNORED_RAISE}
 """ptxas's notes of a performance loss the gate fails a kernel for, as assembled.py states them: its
@@ -304,8 +304,8 @@ def compiling_for(generation: str, mesh: Mesh) -> Iterator[None]:
 
 @contextlib.contextmanager
 def certifying_aside_afresh(device) -> Iterator[Counter]:
-    """Within the block, launches certify beside its trace on `device` (`report.certifying`,
-    `report.certifying_aside`, settled as it ends) past the verdicts any earlier run kept, each kept in a
+    """Within the block, launches certify beside its trace on `device` (`refusals.certifying`,
+    `refusals.certifying_aside`, settled as it ends) past the verdicts any earlier run kept, each kept in a
     directory of the block's own (`verdict_store.verdicts_kept_in`); and the lowering workers' and the
     lowerings' events told meanwhile, counted by name (`workers/shipped`, `lowerings/unshared`, ...). Read
     from the host's store, an earlier run's verdicts (a CI host's run over main's tree, a test's earlier run)
@@ -319,7 +319,8 @@ def certifying_aside_afresh(device) -> Iterator[Counter]:
     jax.monitoring.register_event_listener(heard)
     try:
         with (tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
-              verdict_store.verdicts_kept_in(verdicts), report.certifying(device), report.certifying_aside()):
+              verdict_store.verdicts_kept_in(verdicts), refusals.certifying(device),
+              refusals.certifying_aside()):
             yield told
     finally:
         jax.monitoring.unregister_event_listener(heard)
@@ -414,7 +415,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     uncertified = report.uncertified()
     certifying = len(report.certifications())
     try:
-        with dumping, report.certifying(compile_only_gpus(generation)[0]):
+        with dumping, refusals.certifying(compile_only_gpus(generation)[0]):
             evidence = getattr(case, "trace_evidence", None)
             kept = [] if evidence is not None else None
             lowered = lowered_for(fn, args, generation, expected, kept=kept)
@@ -427,7 +428,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             record["shared"] = refused
         # A derivation the assembler exhausted refuses at trace: preserve typed exhaustion, uncertified
         # failures and certifications so unrelated lowering failures cannot masquerade as exhaustion (6730).
-        record["exhausted"] = isinstance(error, report.Exhausted)
+        record["exhausted"] = isinstance(error, refusals.Exhausted)
         return None
     finally:
         record["uncertified"] = _uncertified_since(uncertified)
@@ -1055,7 +1056,7 @@ def _header(case, generation: str) -> dict:
 def _compiling_case(build: str, generation: str, judge: report.Judge) -> Iterator[str]:
     """A real compile. JAX's persistent cache would load an executable without printing its PTX."""
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
-          verdict_store.verdicts_kept_in(directory), report.refusals(), report.judging(build, judge),
+          verdict_store.verdicts_kept_in(directory), refusals.scope(), report.judging(build, judge),
           _certifications_kept(generation)):
         yield directory
 
@@ -1077,7 +1078,7 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
                 kernel["launched"] = callers[0] if len(callers) == 1 else None
                 stated = models[entry.traced] = []
                 for caller in callers:
-                    launch = report.traced(caller) if caller else None
+                    launch = refusals.traced(caller) if caller else None
                     model = None if launch is None else launch.kernels.get(entry.kernel)
                     stated.append(None if model is None else model.record())
             kernel["dumped"] = bool(ptx) or not entry.planned
@@ -1090,11 +1091,11 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
 
 def each_build(generation: str) -> Iterator[str]:
     """Each CUDA build `generation`'s GPUs run here (`judged_builds`, this process's compiler's first), its
-    block within refusals of its own (`report.refusals`): a gate that steps launches down by their spills
+    block within refusals of its own (`refusals.scope`): a gate that steps launches down by their spills
     steps each build's by that build's alone (`compile_mosaic_kernels`' `builds`), so a build that holds keeps
     the tiles it derived where another steps down."""
     for build in _ordered_builds(generation):
-        with report.refusals():
+        with refusals.scope():
             yield build
 
 
@@ -1302,7 +1303,7 @@ def spills(found: list[dict]) -> dict[str, set[str]]:
 
 def spill_roles(found: list[dict]) -> dict[str, tuple[str, ...] | None]:
     """A repeated kernel's roles joined across all entries and builds, as certification joins them."""
-    return dict(report._joined((kernel["kernel"], kernel["spilled_in"])
+    return dict(refusals._joined((kernel["kernel"], kernel["spilled_in"])
                                for run in runs(found) for kernel in run.get("kernels", ())
                                if kernel.get("spilled")))
 
@@ -1466,7 +1467,7 @@ class Uncounted(grouped_matmul.MosaicGmm):
     or more, which spill in every compile whatever its walk's addresses take (the paired 128 x 128 tile this
     launch took first spilled 16 bytes in the process's own compile only while its walk held a stage's
     addresses in registers, and none since the walk forms them where it uses them: `rings.opaque`); past
-    them (`report.refused_launches`, the relowering's proposals included), any tile, its registers counted
+    them (`refusals.refused_launches`, the relowering's proposals included), any tile, its registers counted
     as the launch's own model counts them, so the tile it steps to holds them (a derivation pricing the
     uncounted tiles alone took a 128 x 128 tile of four stages there, which spilled too)."""
 
@@ -1474,10 +1475,10 @@ class Uncounted(grouped_matmul.MosaicGmm):
     """The refusals its model misses until."""
 
     def _registers(self, ba, config, *, merging, target):
-        if len(report.refused_launches()) < self.misses:
+        if len(refusals.refused_launches()) < self.misses:
             return 0
         return super()._registers(ba, config, merging=merging, target=target)
 
     def candidate(self, ba, config, target):
         return super().candidate(ba, config, target) and (
-            config.block_n == 256 or len(report.refused_launches()) >= self.misses)
+            config.block_n == 256 or len(refusals.refused_launches()) >= self.misses)

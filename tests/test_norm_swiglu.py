@@ -19,7 +19,7 @@ from tuned import each_config
 
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
-from dew.nn.kernels import generation, norm_swiglu, tuning
+from dew.nn.kernels import generation, norm_swiglu, tuning, tuning_run
 from dew.nn.norms import gated_rms_normalized, rms_normalized, stream_rms_normalized
 
 pytestmark = pytest.mark.kernel
@@ -556,7 +556,7 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     # Timed at its key's shapes: its sides' rows bucketed as every row operand's, so the launch the tuner
     # measures reads them as the call does.
     (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
-    arrays, fill = tuning.materialized(launch.op, launch.arguments)
+    arrays, fill = tuning_run.materialized(launch.op, launch.arguments)
     args, kwargs = fill(arrays)
     jax.block_until_ready(launch.op(*args, **kwargs))
     with pytest.raises(KernelRefused):
@@ -586,7 +586,7 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
     assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
     (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
-    arrays, fill = tuning.materialized(launch.op, launch.arguments)
+    arrays, fill = tuning_run.materialized(launch.op, launch.arguments)
     args, kwargs = fill(arrays)
     jax.block_until_ready(launch.op(*args, **kwargs))
     with pytest.raises(KernelRefused):

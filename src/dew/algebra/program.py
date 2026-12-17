@@ -3,7 +3,7 @@ admitted rule sets run to their fixpoint or the region's limits, and its roots' 
 model extracted together and evaluated in place of the program's own. The bodies of its nested programs,
 scans, loops, conditionals, checkpoints and custom derivatives' primal calls are rewritten in place, each a
 region of its own, and kept bodies, never unrolled. Each rewrite is recorded in the one kernel report
-(`dew.nn.kernels.templates.report.rewrites`)."""
+(`dew.algebra.records.rewrites`)."""
 
 from __future__ import annotations
 

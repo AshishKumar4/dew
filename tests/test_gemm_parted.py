@@ -387,7 +387,7 @@ def _gathered_case(tokens: int, slots: int, depth: int, width: int, groups: int,
 def test_gathered_rows_ranges_launches_lower_reading_each_range_where_its_table_says(name):
     """An expert projection of 4096 tokens' four streams of 1024 summed, each token at eight rows of a sort's
     order (`Combined.rows`), into eight banks of 1024, and its kernel gradient by a 128-wide cotangent,
-    compiled for a compile-only `name`: no compile refuses either (a spill, `report.refused`: a producer
+    compiled for a compile-only `name`: no compile refuses either (a spill, `refusals.refused`: a producer
     gathering the rows and their three further ranges, `allocations.gathered_streams`), each reading every
     range where its table says (`mosaic_gpu.GatheredRange`), no operand formed apart, nor the tokens copied
     to the routed rows' extent (eight times theirs) for their further ranges' reads."""
@@ -418,7 +418,7 @@ def test_a_parted_projections_launches_lower_reading_each_range_where_it_lies(na
     """A step of a projection of four weighted streams of 1024 summed (8192 rows, 1024 columns), and a kernel
     gradient of four streams by 128 columns (on sm90 a step of eight streams of 512 too, each range's tile
     read at its first use, `hooks.lazily_called`), compiled for a compile-only `name`: no compile refuses a
-    launch of ranges (a spill, `report.refused`), the forward's and the kernel gradient's each reading its
+    launch of ranges (a spill, `refusals.refused`), the forward's and the kernel gradient's each reading its
     ranges where they lie (on sm100 and sm103 the kernel gradient's prologue its rewriting role's,
     `mosaic_tgmm._role_prologue`)."""
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:

@@ -36,7 +36,16 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
-from dew.nn.kernels.templates import assembled, bundles, compiling, copies, report, resources, swizzling
+from dew.nn.kernels.templates import (
+    assembled,
+    bundles,
+    compiling,
+    copies,
+    refusals,
+    report,
+    resources,
+    swizzling,
+)
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 
@@ -146,7 +155,7 @@ def _spilling_forward(rows: int, devices):
 @lowers("sm90")
 def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kernels():
     """A run compiles its programs from several threads at once (scoring's pass shapes, row 2790). A compile
-    through `report.compiled` beside a thread compiling other spilling Mosaic programs throughout finishes,
+    through `compiling.compiled` beside a thread compiling other spilling Mosaic programs throughout finishes,
     refuses its own launch alone and steps it down: a scoring run crashed here, the compile's dump directory
     removed under the other thread's writes, and the other thread's kernels read as the compile's own."""
     from concurrent.futures import ThreadPoolExecutor
@@ -185,9 +194,9 @@ def test_a_compile_beside_other_threads_mosaic_compiles_reads_only_its_own_kerne
         other = pool.submit(others)
         started.wait()
         try:
-            with (report.refusals(), generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh)):
-                report.compiled(lowered(), relower=lowered)
-                refused = report.refused_launches()
+            with (refusals.scope(), generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh)):
+                compiling.compiled(lowered(), relower=lowered)
+                refused = refusals.refused_launches()
         finally:
             stop.set()
         other.result()
@@ -605,8 +614,8 @@ def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(gen
     assert forms, generation_name
     for form in sorted(forms):
         # The gate's certifications refuse within its own refusals, none of them read by another test's
-        # derivation, nor by another form's (`report.refusals`).
-        with report.refusals():
+        # derivation, nor by another form's (`refusals.scope`).
+        with refusals.scope():
             cases = list(_gate_cases(generation_name, form))
             # A plain form's every consumer count (the family's contract): a crossed form's code its plain
             # form's crossed with a dtype, hook, pair or sum, which a consumer count crosses as it does the
@@ -632,7 +641,7 @@ GATE_CASE = """
 import dataclasses, json, sys
 import kernel_compile as kc
 import test_kernel_configs as configs
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals, report
 
 def forward():
     return next(configs._gate_cases("sm90", "forward"))
@@ -673,7 +682,7 @@ for mode in sys.argv[1:]:
     records = results[mode] = []
     refused.clear()
     if mode == "together":
-        with report.refusals():
+        with refusals.scope():
             for arm in ("traced", "alike", "planted"):
                 calls.clear()
                 plant = arm == "planted"
@@ -794,7 +803,7 @@ KEPT_COMPILES = STORED_COMPILE + """
 if mode == "ptxas":
     stated = compile_evidence.version
     compile_evidence.version = lambda tool: stated(tool) + " (another build)"
-with report.refusals():
+with refusals.scope():
     case = forward()
     with Compiles(None) as compiled:
         [found] = kc._compiled_here([case], "sm90")
@@ -963,7 +972,7 @@ def test_a_b200s_gathered_launch_fits_its_derived_resources(name):
     (`mosaic_failures`): the shared memory the planner sized, its gathered stream's barriers among it (row
     5358: planned as plain ones, 976 bytes short), and the producer registers its schedule lowers to."""
     launch, arguments = _gathered_on_a_b200(name)
-    with report.refusals(), generation.assumed("sm100"):
+    with refusals.scope(), generation.assumed("sm100"):
         tile = launch.derived(arguments, generation.gpu_target())
         assert tile is not None
         _compile_tiles("sm100", launch, arguments, [(name, tile)])
@@ -980,7 +989,7 @@ def test_an_h100s_gathered_launch_certifies_its_tile_at_its_first_compile(name):
 
     launch, arguments = _gathered_on_a_b200(name)
     [device] = compile_only_gpus("sm90", 1)
-    with report.refusals(), generation.assumed("sm90"), report.certifying(device):
+    with refusals.scope(), generation.assumed("sm90"), refusals.certifying(device):
         before = len(report.certifications())
         tile = launch.taken(arguments)
         certified = report.certifications()[before:]
@@ -1322,7 +1331,7 @@ def test_an_amperes_gemm_copies_its_blocks_promised_in_bounds():
     from dew.nn.kernels.lowered import kernel_calls
 
     uncopied, bounded = [], []
-    with report.refusals():
+    with refusals.scope():
         for form in ("forward", "input gradient", "kernel gradient"):
             cases = list(_gate_cases("sm80", form))
             assert any(case.required for case in cases), form
@@ -1981,12 +1990,12 @@ def test_a_derivation_for_a_target_reads_that_targets_refusals():
     launch = grouped_matmul.MosaicGmm()
     arguments = _grouped_call(launch)
     b200 = targets.TARGETS["sm100"]
-    with report.refusals():
+    with refusals.scope():
         with generation.assumed(b200):
-            identity, *_ = report.derivation_inputs(launch, arguments, b200)
+            identity, *_ = refusals.derivation_inputs(launch, arguments, b200)
         with generation.assumed(targets.TARGETS["sm90"]):
             tile = launch.derived(arguments, b200)
-            report.refuse([(identity, tile, {"dew_gmm"})])
+            refusals.refuse([(identity, tile, {"dew_gmm"})])
             assert launch.derived(arguments, b200) != tile, tile
 
 
@@ -2002,7 +2011,7 @@ def test_a_grouped_calls_walk_takes_every_column_tile_and_a_dense_ones_a_power_o
     arguments = launch.bind(shaped((4096, 1024)), shaped((groups, 1024, 768)),
                             jax.ShapeDtypeStruct((groups,), jnp.int32), out_dtype="bfloat16", trans_rhs=False,
                             interpret=False, dense=dense)
-    with report.refusals(), generation.assumed("sm90"):
+    with refusals.scope(), generation.assumed("sm90"):
         tile = launch.derived(arguments, generation.gpu_target())
     columns = 768 // tile.block_n  # three or six: no power of two, so the two bands differ
     assert (tile.grid_block_n & (tile.grid_block_n - 1) == 0) if dense else tile.grid_block_n == columns, tile

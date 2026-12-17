@@ -17,7 +17,6 @@ from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation
 from .grouped_launch import _GroupedLaunch
-from .templates import report
 from .templates.axes import GROUPS
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -31,7 +30,9 @@ def _cutlass_call(target: int, out: jax.ShapeDtypeStruct, *operands, **attribute
     `sharding.computed_from`): an FFI call requires the first and states its result's type as given, so a
     layer's matrices sliced at each device's own layer (`CutlassGmm._fwd`) were typed the same on every
     device. It carries the digest of the launch tracing it (`instrumentation.LAUNCH`),
-    which a tuning run reads its reach by (`tuning.reach`)."""
+    which a tuning run reads its reach by (`tuning_run.reach`)."""
+    from dew.nn.kernels.templates import report
+
     name = importlib.import_module('dew_cutlass').TARGETS[target]
     call = jax.ffi.ffi_call(name, sharding.computed_from(out, *operands), vmap_method='sequential')
     # Its launch's digest a frontend attribute (`instrumentation.LAUNCH`): its target names no launch.

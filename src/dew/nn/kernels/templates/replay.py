@@ -11,7 +11,7 @@ import numpy as np
 from jax._src import config as jax_config
 from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.lowering_workers import Certifying
@@ -38,7 +38,7 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     if len(shapes) > 1:
         return None
     (shape,), abstract = shapes, meshes[0]
-    held = (mesh_lib.get_concrete_mesh(), report._TARGETED.get())
+    held = (mesh_lib.get_concrete_mesh(), refusals._TARGETED.get())
     found = next((mesh for mesh in held if mesh is not None and not mesh.empty
                   and tuple(mesh.shape.items()) == shape), None)
     # A shard_map's axes are manual within it alone: the replay's own shard_map makes them so again, over
@@ -136,6 +136,7 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
     from jax.extend import core as jax_core
 
     from dew.nn.kernels.options import owned_program
+    from dew.nn.kernels.templates import report
     from dew.nn.programs import meshless
 
     # Its constants (a hook's closed-over operand) its arguments, a closed program of none (`type(closed)`).

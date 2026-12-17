@@ -153,7 +153,7 @@ class Binary:
     modelled: int | None = None
     """Registers a consumer thread holds per the model of the launch that traced it
     (`report.RegisterModel.registers`), read at certification so a refusal read back from a stored verdict
-    states it as the certification's own (`report.Miss.modelled`); None where the launch stated none or no
+    states it as the certification's own (`refusals.Miss.modelled`); None where the launch stated none or no
     certification read it."""
 
     spills = property(lambda self: spilled_bytes(self.frame, self.spilled))
@@ -182,7 +182,7 @@ class Binary:
 
     def with_model(self, traced: "Callable[[str], Launch | None]") -> "Binary":
         """This binary with the registers its launch's model stated for its kernel (`modelled`), where
-        `traced` (`report.traced`) knows the launch, else as its record kept them: certification keeps them
+        `traced` (`refusals.traced`) knows the launch, else as its record kept them: certification keeps them
         in the verdict it stores, so a refusal read from a warm store states what a cold one's does."""
         stated = None if (owner := self.launched) is None else traced(owner)
         model = None if stated is None else stated.kernels.get(self.kernel)

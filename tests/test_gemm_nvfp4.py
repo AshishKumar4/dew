@@ -24,7 +24,7 @@ from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
 from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quantize, projections, tuning
-from dew.nn.kernels.templates import axes, bundles, report
+from dew.nn.kernels.templates import axes, bundles, refusals
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
@@ -604,7 +604,7 @@ def test_a_packed_nvfp4_pin_its_finish_cannot_take_keeps_the_plain_launch(interp
     spec, matrix, sizes = _columned_case(256, grouped=True)
     launch = grouped_quantized.MosaicPackedGmm()
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with report.refusals(), jax.sharding.use_abstract_mesh(mesh):
+    with refusals.scope(), jax.sharding.use_abstract_mesh(mesh):
         [(config, hooked)] = [(config, ba) for config, ba in _packed_launches(matrix, spec, sizes,
                                                                              interpret=interpret)
                               if ba.arguments["hooks"].epilogue is not None]
@@ -613,7 +613,7 @@ def test_a_packed_nvfp4_pin_its_finish_cannot_take_keeps_the_plain_launch(interp
                                if name not in ("hooks", "epilogue_operands")})
         with generation.assumed("sm90"):
             assert launch.pinnable(plain, launch.completed(plain, config))
-            report.refuse_launch(launch, hooked, launch.completed(hooked, config), {launch.KERNEL})
+            refusals.refuse_launch(launch, hooked, launch.completed(hooked, config), {launch.KERNEL})
             assert launch.derived(hooked, generation.gpu_target()) not in (None, config)
         after = _packed_launches(matrix, spec, sizes, {grouped_quantized.MosaicPackedGmm: config},
                                  interpret=interpret)

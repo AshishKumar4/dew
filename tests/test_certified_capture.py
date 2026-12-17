@@ -52,7 +52,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import gpu_target
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.options import owned_program
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, refusals
 from dew.nn.rope import rotation_prologue
 from dew.training.ahead import lowering_for
 
@@ -64,7 +64,7 @@ def loss(query, key, value, cos, sin):
     return attended.astype(jnp.float32).sum()
 
 step = owned_program(jax.value_and_grad(loss, argnums=(0, 1, 2)))
-mode = report.certifying_aside() if sys.argv[1] == "captured" else contextlib.nullcontext()
+mode = refusals.certifying_aside() if sys.argv[1] == "captured" else contextlib.nullcontext()
 with (lowering_for("sm90"), mgpu_core.artificial_shared_memory_limit(gpu_target("sm90").shared_limit),
       lowering_events() as (_, _, events)):
     placed = NamedSharding(jax.sharding.get_mesh(), PartitionSpec())
@@ -74,7 +74,7 @@ with (lowering_for("sm90"), mgpu_core.artificial_shared_memory_limit(gpu_target(
         traced = step.trace(*shapes)
     replayed = Counter(events)
     lowered = traced.lower()
-    assert not report.refused_in(lowered), report.refused_launches()
+    assert not refusals.refused_in(lowered), refusals.refused_launches()
     found = sorted([each.op, each.pulled, sorted((name, b.registers, b.frame, b.threads, b.spills, b.refused)
                                                  for name, (_, b) in each.kernels.items())]
                    for each in report.certifications())
@@ -133,4 +133,20 @@ def test_a_launchs_trace_reads_the_gpu_it_lowers_for_inside_a_lowering():
         detached = func.FuncOp("detached", ir.FunctionType.get([], []))
         with ir.InsertionPoint(detached.add_entry_block()):
             assert report._traced_for(sm90) and not report._traced_for(sm100)
+
+
+def test_a_program_launching_no_kernel_runs_without_loading_certification():
+    """Kernel certification (`report`: a launch's kernels compiled alone, their binaries read, a spilling
+    config refused) loads where a launch traces: a dense layer's program on a CPU, which launches no
+    template's kernel, traces, compiles and runs with it never imported (its refusals and blocks read in
+    `refusals` alone), so certification's code is none of such a run's inputs."""
+    loaded = fresh("import json, sys\n"
+                   "import jax, jax.numpy as jnp\n"
+                   "from dew.nn.dense import Dense\n"
+                   "from dew.nn.kernels.options import program\n"
+                   "layer = Dense(16)\n"
+                   "params = layer.init(jax.random.key(0), jnp.ones((4, 8)))\n"
+                   "program(layer.apply)(params, jnp.ones((4, 8))).block_until_ready()\n"
+                   "print(json.dumps('dew.nn.kernels.templates.report' in sys.modules))\n")
+    assert loaded is False
 

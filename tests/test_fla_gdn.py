@@ -24,7 +24,7 @@ from sharded import assert_runs_per_shard
 
 from dew.nn.kernels import fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import fla_rule
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
 
@@ -141,16 +141,16 @@ def test_dews_fla_rule_takes_wide_keys_up_to_fla_s_256_in_bf16(width):
 def test_each_of_a_ports_launches_steps_past_each_config_a_compile_refused_then_keeps_its_last(module):
     """Each launch a port's training step makes (`support.rule_launches`), refused at each config its
     derivation offers in turn as a compile finding a kernel of it spilling refuses one
-    (`report.refuse_launch`): it offers each of its relief in turn (`tuning.Relieved.relief`) and, every one
+    (`refusals.refuse_launch`): it offers each of its relief in turn (`tuning.Relieved.relief`) and, every one
     refused, its last again, kept (`keeps`), so no program is relowered to launch a refused config again (row
     16594: the ports' launches read no refusal, each compile relowering the whole step past a spill it
     launched again)."""
-    with report.refusals():
+    with refusals.scope():
         for ba in support.rule_launches(module):
             op, offered = ba.op, []
             while (config := op.remaining(ba)) not in offered:
                 offered.append(config)
-                report.refuse_launch(op, ba, config, {op.NAME})
+                refusals.refuse_launch(op, ba, config, {op.NAME})
             assert op.keeps(ba, config), (op, offered)
             assert len(offered) == len(op.relief(ba, offered[0])) and config == offered[-1], (op, offered)
 
@@ -158,15 +158,15 @@ def test_each_of_a_ports_launches_steps_past_each_config_a_compile_refused_then_
 @lowers("sm90")
 def test_an_fp32_gated_delta_rules_training_on_the_port_compiles_for_an_h100_taking_each_refusal(caplog):
     """A gated delta rule's fp32 training step on the port, compiled for a compile-only H100 through the
-    compile that refuses a launch whose kernel spills (`report.compiled`): each refusal is taken, the
+    compile that refuses a launch whose kernel spills (`compiling.compiled`): each refusal is taken, the
     program relowered past it launching another config, none again (row 16594: its fp32 launches spilled at
     their picks and a relowering launched them again, "did not take", at every compile of a step)."""
     both, operands = support.port_training(fla_gdn, jnp.float32, interpret=False)
     lower = functools.partial(lowered_for, both, operands, "sm90")
     caplog.set_level(logging.WARNING)
-    with report.refusals():
-        report.compiled(lower(), relower=lower)
-        misses = report.misses()
+    with refusals.scope():
+        compiling.compiled(lower(), relower=lower)
+        misses = refusals.misses()
     untaken = [record.getMessage() for record in caplog.records if "did not take" in record.getMessage()]
     assert misses and not untaken, (misses, untaken)
 

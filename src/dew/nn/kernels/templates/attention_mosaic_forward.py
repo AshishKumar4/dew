@@ -25,7 +25,7 @@ from dew.nn.kernels.templates import (
     operands,
     outputs,
     product,
-    report,
+    refusals,
     rings,
     stores,
     swizzling,
@@ -440,7 +440,7 @@ def scaled_forward(scaled_op, scaled_ba, arguments: tuple, *, residuals: Kept, i
                 return out_of_place()
             try:
                 return taken.run_bound(in_place_ba)
-            except report.Exhausted:
+            except refusals.Exhausted:
                 return out_of_place()
 
     def rare():

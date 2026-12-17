@@ -378,7 +378,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, refusals
 from dew.nn.mixers.lightning import LIGHTNING
 
 shapes = [jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)] * 3
@@ -391,7 +391,7 @@ def loss(q, k, v):
 
 
 with (generation.chosen(gated_delta_rule="mosaic_gpu"),
-      report.certifying(compile_only_gpus("sm80")[0]), report.certifying_aside()):
+      refusals.certifying(compile_only_gpus("sm80")[0]), refusals.certifying_aside()):
     lowered = lowered_for(jax.value_and_grad(loss, argnums=(0, 1, 2)), shapes, "sm80")
 pulled = [each for each in report.certifications() if each.pulled and not each.refused]
 certified = sorted({module for each in pulled for module, _ in each.kernels.values()})

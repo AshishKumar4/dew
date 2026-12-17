@@ -36,6 +36,7 @@ from dew.nn.kernels.templates import (
     attention_mosaic_program,
     attention_route,
     mosaic_sm90,
+    refusals,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.numerics import Numerics
@@ -1063,9 +1064,9 @@ def test_a_run_refuses_a_kernel_whose_warpgroup_products_ptxas_serialized_as_a_s
     note = (assembled.AssemblerNote("C7512", "wgmma.mma_async instructions are serialized"),)
     noted = [assembled.Binary(assembled.kernel_of(c.name)[0], c.launch, 168, 0, kind="mosaic_gpu",
                               caller=c.caller, notes=note) for c in calls]
-    with generation.assumed("sm90"), report.refusals():
+    with generation.assumed("sm90"), refusals.scope():
         report.kept(first, relower=lambda: first, read=lambda executable: noted)
-        misses = report.misses()
+        misses = refusals.misses()
     assert misses and all(miss.serialized == ("C7512",) and not miss.spilled for miss in misses), misses
 
 
@@ -1195,7 +1196,7 @@ def _gated_output(gate):
 
 
 def _check_mixed_width_and_into_raw_scaled_guards():
-    from dew.nn.kernels.templates import attention_mosaic_forward as mosaic_forward, report
+    from dew.nn.kernels.templates import attention_mosaic_forward as mosaic_forward
 
     sm90 = targets.TARGETS["sm90"]
     spans = template.spans(4096, 4096, 2)
@@ -1230,13 +1231,13 @@ def _check_mixed_width_and_into_raw_scaled_guards():
         assert op_sc.legal(ba192, c1, sm90) and not op_sc.legal(ba192, c2, sm90)
         assert not op_sc.legal(ba192, main_mixed, sm90) and not op_sc.legal(ba192, relaunch_mixed, sm90)
         offered = []
-        with report.refusals():
+        with refusals.scope():
             while (cfg := op_sc.remaining(ba192)) is not None and len(offered) < 3:
                 assert mosaic_forward.scales_into(
                     op_sc, cfg, q130, k128, k128, sp130, template.Hooks(), None, raw192,
                     rows=False, target=sm90)
                 offered.append(cfg)
-                report.refuse_launch(op_sc, ba192, cfg, {"attention_forward"})
+                refusals.refuse_launch(op_sc, ba192, cfg, {"attention_forward"})
         assert offered
         scaled_ba = op_sc.bind(*args_sc, residuals=template.Kept.NONE, interpret=False)
         exact_cfg = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=64)

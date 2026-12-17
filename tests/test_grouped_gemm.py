@@ -27,6 +27,7 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
+from dew.nn.kernels.templates import refusals
 from dew.nn.kernels.templates.gemm import allocations, mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.moe import expert_projection
@@ -205,7 +206,6 @@ def test_a_launchs_identity_is_described_once_a_call_under_every_weighing():
     derivations 1.1M arguments (23 s of its 194 s)."""
     import collections
 
-    from dew.nn.kernels.templates import report
 
     described: collections.Counter[str] = collections.Counter()
 
@@ -223,7 +223,7 @@ def test_a_launchs_identity_is_described_once_a_call_under_every_weighing():
         identities = set()
         for _ in range(3):
             with grouped_matmul.weighed():
-                identities.add(report._identity(launch, bound, target))
+                identities.add(refusals._identity(launch, bound, target))
         return identities
 
     with generation.assumed("sm90"):

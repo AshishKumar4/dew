@@ -14,7 +14,7 @@ from jax.sharding import Mesh
 from test_attention_mosaic_compile import _gated_backward
 
 from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_mosaic, refusals
 
 pytestmark = pytest.mark.kernel
 BUILDS = ("Build cuda_12.9.r12.9/compiler.00000001_0", "Build cuda_12.9.r12.9/compiler.00000002_0")
@@ -22,7 +22,7 @@ BUILDS = ("Build cuda_12.9.r12.9/compiler.00000001_0", "Build cuda_12.9.r12.9/co
 EDITED_FORWARD = """
 import json, jax, jax.numpy as jnp
 from kernel_compile import lowered_for
-from dew.nn.kernels.templates import attention as template, attention_mosaic, hooks, report
+from dew.nn.kernels.templates import attention as template, attention_mosaic, hooks, report, refusals
 from dew.nn.kernels.generation import compile_only_gpus
 
 lowered, compiled = [], []
@@ -38,7 +38,7 @@ tokens, heads, kv_heads, width = 640, 4, 2, 128
 spans = template.spans(tokens, tokens, 1, causal=True)
 query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
 key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
-with report.certifying(compile_only_gpus("sm90")[0]):
+with refusals.certifying(compile_only_gpus("sm90")[0]):
     lowered_for(lambda q, k, v: attention_mosaic.forward(q, k, v, spans, None), (query, key, key), "sm90")
 print(json.dumps([lowered, compiled, *[[found.op, found.stored,
       {name: module for name, (module, _) in found.kernels.items()}] for found in report.certifications()]]))
@@ -59,7 +59,7 @@ JUDGED_AND_TREE = """
 import contextlib, dataclasses, json, tempfile, jax, jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from dew.nn.kernels import generation, tuning, verdict_store
-from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
+from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report, refusals
 
 class Judged:
     def __init__(self, *, refusing):
@@ -81,7 +81,7 @@ device = generation.compile_only_gpus("sm90")[0]
 placed = NamedSharding(Mesh([device], ("x",)), PartitionSpec())
 q, k = [jax.ShapeDtypeStruct((1, 640, heads, 128), jnp.bfloat16, sharding=placed) for heads in (4, 2)]
 verdicts, counts = [], []
-with generation.assumed("sm90"), report.certifying(device):
+with generation.assumed("sm90"), refusals.certifying(device):
     op, args = am._forward_call(q, k, k, a.spans(640, 640, 1, causal=True), None, scale=None,
                                 natural=am.NATURAL, bounded=True)
     ba = op.bind(*args, interpret=False, residuals=a.Kept.NONE)
@@ -90,7 +90,7 @@ with generation.assumed("sm90"), report.certifying(device):
         for build, judge in (("cuda13", Judged(refusing=True)), ("cuda12", Judged(refusing=False))):
             before = len(compiles)
             with (tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept),
-                  report.refusals(), report.judging(build, judge)):
+                  refusals.scope(), report.judging(build, judge)):
                 refused = report.certified(op, ba, config)
             verdicts.append([binary.blocked for binary in refused])
             counts.append(len(compiles) - before)
@@ -144,10 +144,11 @@ with generation.assumed("sm90"), report.certifying(device):
         return storing(target, key, verdict)
     verdict_store.store_verdict = recorded
     target = report.verdict_target(device)
-    identity = report._identity(op, ba, generation.gpu_target())
-    tree = report._verdict_key(identity, config, report._reversed(op), report.op_provenance(op, ba.arguments),
+    identity = refusals._identity(op, ba, generation.gpu_target())
+    tree = report._verdict_key(identity, config, refusals._reversed(op), report.op_provenance(op,
+    ba.arguments),
                                target)
-    with tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), report.refusals():
+    with tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), refusals.scope():
         report.certified(op, ba, config)
         accepted = verdict_store.stored_verdict(target, tree)
     refusal = {name: (m, dataclasses.replace(b, blocked=1)) for name, (m, b) in accepted.items()}
@@ -156,7 +157,7 @@ with generation.assumed("sm90"), report.certifying(device):
         return compiled(lowered)
     report._CERTIFIED.clear()
     written.clear()
-    with (tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), report.refusals(),
+    with (tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), refusals.scope(),
           report.compiling_alone(alone)):
         taken = report.certified(op, ba, config)
         (own,) = {key for key in written if key != tree}
@@ -176,7 +177,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.options import owned_program
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, refusals
 
 tokens, heads, kv_heads, width = 1600, 4, 2, 128
 device = compile_only_gpus("sm90")[0]
@@ -192,7 +193,7 @@ def heard(event, seconds, **_):
         compiled_on.append(threading.current_thread().name)
 jax.monitoring.register_event_duration_secs_listener(heard)
 try:
-    with generation.assumed("sm90"), report.certifying(device), report.refusals():
+    with generation.assumed("sm90"), refusals.certifying(device), refusals.scope():
         owned_program(jax.grad(loss, argnums=(0, 1, 2))).compiled(query, key, key)
 finally:
     jax.monitoring.unregister_event_duration_listener(heard)
@@ -205,14 +206,14 @@ import dataclasses, json
 from test_attention_mosaic_compile import _gated_backward
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, refusals
 
 op, arguments, derived = _gated_backward("sm90", 64, accurate=True)
 config = dataclasses.replace(derived, block_q=128)
-with generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]), report.refusals():
+with generation.assumed("sm90"), refusals.certifying(compile_only_gpus("sm90")[0]), refusals.scope():
     refused = report.certified(op, arguments, config)
     report.missed(op, arguments, config, refused, stepped=True)
-    missed = [m for m in report.misses() if m.op == type(op).__name__ and m.config == config]
+    missed = [m for m in refusals.misses() if m.op == type(op).__name__ and m.config == config]
 print(json.dumps({"stored": [f.stored for f in report.certifications()],
                   "misses": sorted(repr(m) for m in missed)}))
 """
@@ -405,43 +406,45 @@ def test_a_launch_fits_past_the_refusal_its_store_holds_of_its_derived_config(tm
     op, arguments, _ = _gated_backward("sm90", 64, accurate=True)
     refused = {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=64))}
     device = generation.compile_only_gpus("sm90")[0]
-    with verdict_store.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
+    with (verdict_store.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"),
+          refusals.certifying(device)):
         target = generation.gpu_target()
-        with report.refusals():
+        with refusals.scope():
             (derived,) = op.fits(arguments, target)
             # Kept under the key its certification reads it by (`report.certified`).
-            identity, kept = report._identity(op, arguments, target), report.verdict_target(device)
-            stored = report._verdict_key(identity, derived, report._reversed(op),
+            identity, kept = refusals._identity(op, arguments, target), report.verdict_target(device)
+            stored = report._verdict_key(identity, derived, refusals._reversed(op),
                                          report.op_provenance(op, arguments.arguments), kept)
             verdict_store.store_verdict(kept, stored, refused)
-        with report.refusals():
+        with refusals.scope():
             stepped = op.fits(arguments, target)
-            refusals = {config for config, _ in report.refusals_of(identity)}
+            refused = {config for config, _ in refusals.refusals_of(identity)}
     assert stepped and stepped != (derived,), (stepped, derived)
-    assert refusals == {derived}, refusals
+    assert refused == {derived}, refused
     assert not [each for each in report.certifications() if each.config == derived and not each.stored]
 
 
 def test_a_launch_whose_store_refuses_its_last_config_records_no_step_down(tmp_path, monkeypatch):
     """A refusal the store holds of a launch's derived config, past which its derivation offers nothing
-    (`fits` empty), is recorded a miss with no step-down (`report.misses`), as a certification that refused a
-    launch's last config records it; one the launch steps past to a config of its own is a step-down."""
+    (`fits` empty), is recorded a miss with no step-down (`refusals.misses`), as a certification that refused
+    a launch's last config records it; one the launch steps past to a config of its own is a step-down."""
     from dew.nn.kernels.templates import assembled, report
 
     op, arguments, _ = _gated_backward("sm90", 64, accurate=True)
     refused = {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=64))}
     device = generation.compile_only_gpus("sm90")[0]
-    with verdict_store.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
+    with (verdict_store.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"),
+          refusals.certifying(device)):
         target = generation.gpu_target()
-        with report.refusals():
+        with refusals.scope():
             (derived,) = op.fits(arguments, target)
-            identity, kept = report._identity(op, arguments, target), report.verdict_target(device)
-            stored = report._verdict_key(identity, derived, report._reversed(op),
+            identity, kept = refusals._identity(op, arguments, target), report.verdict_target(device)
+            stored = report._verdict_key(identity, derived, refusals._reversed(op),
                                          report.op_provenance(op, arguments.arguments), kept)
             verdict_store.store_verdict(kept, stored, refused)
         offered = iter((derived,))
         monkeypatch.setattr(type(op), "derived", lambda self, ba, target: next(offered, None))
-        with report.refusals():
+        with refusals.scope():
             assert op.fits(arguments, target) == ()
-            missed = [miss for miss in report.misses() if miss.config == derived]
+            missed = [miss for miss in refusals.misses() if miss.config == derived]
     assert missed and not any(miss.stepped for miss in missed), missed

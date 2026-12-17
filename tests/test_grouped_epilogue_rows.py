@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from dew.nn.kernels import gemm, generation
+from dew.nn.kernels.templates import refusals
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 OPERANDS = ("accumulator", "expanded group side", "shared side", "unrouted tail", "tail reads first")
@@ -118,10 +119,9 @@ def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
 
 def test_two_hooks_of_one_call_shape_derive_apart():
     """Two grouped calls of the same operands, their epilogues `a + 1` and `2 a`: each launch's derivation
-    reads its own restricted epilogue (`report.derivation_inputs`' identity), never one shared by their
+    reads its own restricted epilogue (`refusals.derivation_inputs`' identity), never one shared by their
     shapes (row 15311: an unbound hook's key shared a derivation, its scratch or tile the first hook's)."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.templates import report
 
     x = jnp.ones((128, 128), jnp.bfloat16)
     w = jnp.ones((2, 128, 64), x.dtype)
@@ -135,7 +135,7 @@ def test_two_hooks_of_one_call_shape_derive_apart():
             jax.jit(run)(x, w)
         call, name = calls[0]
         op, bound = call.bound[name]
-        return report.derivation_inputs(op, bound, call.target)[0]
+        return refusals.derivation_inputs(op, bound, call.target)[0]
 
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         added, doubled = identity_of(lambda a: a + 1), identity_of(lambda a: 2 * a)

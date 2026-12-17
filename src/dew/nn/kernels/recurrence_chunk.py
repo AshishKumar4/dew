@@ -78,7 +78,7 @@ from .ssd import (
     ssd_kernel_runs,
     unrated_tpu_scan,
 )
-from .templates import base, report as launch_report, scan as block_scan
+from .templates import base, refusals, scan as block_scan
 
 
 def held_chunk(chunk_size: int, key_width: int) -> int:
@@ -1628,13 +1628,13 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     operands = jax.tree.unflatten(structure, varied_alike(leaves))
 
     def training(*operands, **held):
-        # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
+        # Selected and certified as reverse mode runs it, its forward and pullback (`refusals.pulled`),
         # which only a gradient calls, so a trace no gradient reaches (a prefill, a generation) certifies no
         # training launch; selected outside it, eligibility would certify the forward alone and a training
         # step could raise inside its trace. The call's numbers and named kernel are its own (`kernel_of`'s,
         # read at the call): a remat's pullback runs here under its caller's precision and choices. A kernel
         # the call names that refuses it refuses here, where a gradient is traced, not in a forward alone.
-        with launch_report.pulled():
+        with refusals.pulled():
             return run(kernel_of('training', **held), *operands, **held)
 
     primal = functools.partial(run, forward)

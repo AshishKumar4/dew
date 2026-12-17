@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 
 from dew._rime.op_work import eight
-from dew.nn.kernels.templates import axes
+from dew.nn.kernels.templates import axes, refusals
 
 from . import generation, targets, tuning
 from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides, walked_rows
@@ -361,7 +361,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         # Consumer live set (`resources.tile_registers`) beside max non-overlapping phase (staged/prologue/
-        # merge/epilogue); compile gate tests actual launch/residency caps (`report.compiled`).
+        # merge/epilogue); compile gate tests actual launch/residency caps (`compiling.compiled`).
         from .templates import across, resources, stores, swizzling
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import column_local
@@ -859,9 +859,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return producers.rungs(self, ba, config) if isinstance(config, tiling.Tiles) else iter(())
 
     def pinnable(self, ba, config) -> bool:
-        from .templates import report
 
-        return super().pinnable(ba, config) and not report.refused(self, ba, config, self.launch_target())
+        return super().pinnable(ba, config) and not refusals.refused(self, ba, config, self.launch_target())
 
     def _refused(self, ba, config: tiling.Tiles, target) -> bool:
         # Refused on `target` past its producer's ladder: spilling at the rung it settles on
@@ -869,15 +868,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # its start onto a rung the launch does not take (`legal`), which no offer of it can hold: a refused
         # paired tile's rungs each modelled past their consumers' budget left it offered, its offer refused,
         # and the call Exhausted (row 12972).
-        from .templates import report
         from .templates.gemm import producers
-        if not report.refusals_at(self, ba, target):
+        if not refusals.refusals_at(self, ba, target):
             # A launch no compile refused at any config settles where it starts, unrefused: its ladder not
             # walked (a derivation weighs each of thousands of candidates so).
             return False
         with generation.as_target(target):
             settled = producers.settled(self, ba, config, target)
-            if report.refused(self, ba, settled, target):
+            if refusals.refused(self, ba, settled, target):
                 return True
             return (settled != producers.started(self, ba, config, target)
                     and not self.legal(ba, settled, target))
@@ -900,11 +898,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by `walk` where given, else, for one
         dense product walked alone (`_walks_alone`: the walk its launch prices, no second product a step), its
         own (`_walk_seconds`: its waves and epilogue, `derivation.derived`'s `walk`)."""
-        from .templates import report
         from .templates.gemm import derivation, hooks
 
         candidate = self._admits if candidate is None else candidate
-        # A compile's refusals are the call's own (`report.refuse_launch` of its bound arguments), read so
+        # A compile's refusals are the call's own (`refusals.refuse_launch` of its bound arguments), read so
         # beside the padded call's sizing and legality (row 12972: a gathered depth of 511, padded to 512).
         call, ba = ba, self._aligned(ba, target, config=None)
         rows, depth, width = self._generated_extents(ba)
@@ -914,8 +911,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
         # Each tile's verdict, launch and placed rows (`derivation.derived`'s) once a call (`once_a_call`) by
         # its identity, no tracer of its arguments held, where no compile refused the call.
-        held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
-        identity = report._identity(self, call, target)
+        held = not refusals.refusals_at(self, call, target) and not refusals.refusals_at(self, ba, target)
+        identity = refusals._identity(self, call, target)
         placed = (tuning.once_a_call(self, ("placed", identity, candidate, target), dict)
                   if held and admits is None and operands is None and walk is None else None)
 
@@ -1174,7 +1171,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         loads fill another), its blocks dividing the call's extents, its cluster at most the family's
         (`mosaic.Family.cluster`), and a one-dimensional side operand's block, copied untiled, at most one
         copy's extent along its axis (`mosaic.Family.copy_extent`); none a compile of this process found
-        spilling (`report.refused`), so the derivation takes the next tile by its own rule."""
+        spilling (`refusals.refused`), so the derivation takes the next tile by its own rule."""
         from .templates.axes import held as held_axes
         from .templates.gemm import mosaic_gpu, pricing, quantized, sides as hook_sides
         named = next((bundle for group in self._groups(ba, target) for bundle in group

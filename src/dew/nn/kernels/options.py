@@ -37,6 +37,7 @@ from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
+from dew.nn.kernels.templates import refusals
 from dew.nn.nested import staged
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, measured, spanning
@@ -44,7 +45,7 @@ from dew.telemetry.compiles import Span, measured, spanning
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
-    from dew.nn.kernels.templates.report import ReadingRefused
+    from dew.nn.kernels.templates.refusals import ReadingRefused
 
 
 type Option = bool | int | str
@@ -416,7 +417,7 @@ class Compiling:
     policy: tuple
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
-    """The launches refused as its trace traced (`report.refusal_snapshot`), a Dew program's; None for
+    """The launches refused as its trace traced (`refusals.refusal_snapshot`), a Dew program's; None for
     another's."""
     reads: Facts = dataclasses.field(default_factory=dict)
     """The facts its trace read (`_facts.recording`), a Dew program's."""
@@ -489,7 +490,7 @@ _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
 def attempting(begun: Compiling | None) -> Iterator[None]:
     """Within the block, a program compiled through Dew's compile point whose lowering is `begun`'s takes
     its first compile from that thread (`compiling`), waiting for it there, and keeps it as one it compiled
-    itself (`report.compiled`'s `first`): the same program over the same abstract inputs takes the begun
+    itself (`compiling.compiled`'s `first`): the same program over the same abstract inputs takes the begun
     lowering too, tracing nothing again; any other compiles as it would. None begins nothing."""
     with _records.scoped(_ATTEMPTING, begun):
         yield
@@ -627,7 +628,7 @@ def running(around: Around) -> Iterator[None]:
 
 type Relowered = list[tuple[jax.stages.Wrapped, jax.stages.Lowered, tuple, Facts]]
 """The relowerings a spill made of a call (`OuterProgram.compiled`'s), each with the jit it traced by, the
-launches refused when it traced (`report.refusal_snapshot`) and the facts its trace read
+launches refused when it traced (`refusals.refusal_snapshot`) and the facts its trace read
 (`_facts.recording`)."""
 
 @dataclasses.dataclass
@@ -643,13 +644,13 @@ class _Lowering:
     args: tuple
     kwargs: dict
     refused: tuple
-    """The launches refused as its lowering traced (`report.refusal_snapshot`)."""
+    """The launches refused as its lowering traced (`refusals.refusal_snapshot`)."""
     reads: Facts
     """The facts its lowering's trace read (`_facts.recording`)."""
     enter: Callable[[], contextlib.AbstractContextManager[None]]
     relowered: Relowered = dataclasses.field(default_factory=list)
     kept_from: list[jax.stages.Lowered] = dataclasses.field(default_factory=list)
-    """The lowering its compile kept (`report.compiled`'s `kept_from`)."""
+    """The lowering its compile kept (`compiling.compiled`'s `kept_from`)."""
     ahead: Callable[[], jax.stages.Compiled] | None = None
 
 
@@ -708,7 +709,7 @@ def compiled_together() -> Iterator[None]:
 def _batched(publishing: Callable) -> Iterator[None]:
     """Keep all owned reservations pending until compilation, loads and any pool vote succeed.
     Foreign reservations stay with their owners, and are only read once our own are published."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     lowerings: _Batch = {}
 
@@ -721,7 +722,7 @@ def _batched(publishing: Callable) -> Iterator[None]:
             yield
         with publishing():
             held = [call for call in staged_calls() if call.ahead is None]
-            executables = report.compiled_at_once([
+            executables = compiling.compiled_at_once([
                 (call.lowered, None, functools.partial(call.program._relowered, call.args, call.kwargs,
                                                        call.relowered))
                 for call in held], [call.kept_from for call in held], contexts=[call.enter for call in held])
@@ -769,38 +770,34 @@ class _Kept:
 
 
 def _apart(reads: Facts) -> tuple[Facts, Facts]:
-    from dew.nn.kernels.templates import report
-
-    refused = _facts.of(report.refusals_of, reads) | _facts.of(report.refusal_snapshot, reads)
+    refused = _facts.of(refusals.refusals_of, reads) | _facts.of(refusals.refusal_snapshot, reads)
     return refused, {key: fact for key, fact in reads.items() if key not in refused}
 
 
-def _holds(reads: Facts, refusals: tuple) -> bool:
-    return _current(_apart(reads), refusals)
+def _holds(reads: Facts, snapshot: tuple) -> bool:
+    return _current(_apart(reads), snapshot)
 
 
-def _current(checked: tuple[Facts, Facts], refusals: tuple) -> bool:
+def _current(checked: tuple[Facts, Facts], snapshot: tuple) -> bool:
     """Check refusal facts against the call's snapshot, other facts in the calling context."""
-    from dew.nn.kernels.templates import report
-
     refused, others = checked
     if refused:
-        with report.reading(refusals):
+        with refusals.reading(snapshot):
             if not _facts.still(refused):
                 return False
     return _facts.still(others)
 
 
-def _holding(kept: Sequence[_Kept], refusals: tuple) -> _Kept | None:
+def _holding(kept: Sequence[_Kept], snapshot: tuple) -> _Kept | None:
     """Prefer exact snapshots before considering variants from other refusal scopes."""
     for each in kept:
-        if each.under == refusals and _facts.still(each.checked[1]):
+        if each.under == snapshot and _facts.still(each.checked[1]):
             return each
     # A peer can update the last matching snapshot between passes. Check the
     # immutable facts of every candidate here, regardless of that hint.
     for each in kept:
-        if _current(each.checked, refusals):
-            each.under = refusals
+        if _current(each.checked, snapshot):
+            each.under = snapshot
             return each
     return None
 
@@ -885,7 +882,7 @@ def release() -> None:
 
 class OuterProgram:
     """`function` jitted (`jax.jit`, under `arguments`), every compile read through the kernel templates'
-    reports (`dew.nn.kernels.templates.report.compiled`): where a launch's kernel spills, its config is
+    reports (`dew.nn.kernels.templates.compiling.compiled`): where a launch's kernel spills, its config is
     refused and the function traced afresh (a new jit of a new callable, past JAX's trace cache) and
     compiled again, the launch's derivation taking the next config. Called as its jit is, it runs the
     executable `CACHED` latest compiled under what jit keys its own on (`key_of`: static arguments, the
@@ -983,26 +980,24 @@ class OuterProgram:
                     ReadingRefused):
         """Give an outer trace one refusal snapshot and settle its launches before rewriting.
         A retrace after a spill owns a fresh jit. Nested programs settle with their caller."""
-        from dew.nn.kernels.templates import report
-
         made = held
-        reads: list[report.Reading] = []
+        reads: list[refusals.Reading] = []
 
         def traced_by(*, fresh: bool = False):
             nonlocal made
             if fresh:
-                made = self._jitted(), report._snapshot()
-            with report.reading(made[1], frozen=frozen and not fresh) as read:
+                made = self._jitted(), refusals._snapshot()
+            with refusals.reading(made[1], frozen=frozen and not fresh) as read:
                 reads.append(read)
                 return made[0].trace(*args, **kwargs)
 
         outermost = not _PASSING.get()
         try:
             with _records.scoped(_PASSING, value=True):
-                traced = (report.settled_trace(traced_by, functools.partial(traced_by, fresh=True))
+                traced = (refusals.settled_trace(traced_by, functools.partial(traced_by, fresh=True))
                           if outermost else traced_by())
                 program = traced.jaxpr
-                if (after := report.refusals_held(made[1], reads[-1], program)) is not None:
+                if (after := refusals.refusals_held(made[1], reads[-1], program)) is not None:
                     made = made[0], after
                 # Lowered without the work none of its outputs reads: a derivation's probe of a launch it
                 # never takes binds such work (a candidate's operands padded), as much as the verdicts a
@@ -1013,7 +1008,7 @@ class OuterProgram:
                 if rewritten is not program:
                     traced = algebra.program.traced_as(traced, rewritten)
                 return traced, made, program
-        except report.ReadingRefused as refused:
+        except refusals.ReadingRefused as refused:
             # Only the reader owning a frozen snapshot can retry past its refusal.
             if not frozen:
                 raise
@@ -1072,8 +1067,6 @@ class OuterProgram:
         return traced.call(*dynamic, **named)
 
     def __call__(self, *args, **kwargs):
-        from dew.nn.kernels.templates import report
-
         # Within a staging trace the enclosing program compiles this one as part of its own, under its
         # own options (`_nested`); under an eager transformation alone, or `jax.disable_jit`, its jit
         # compiles itself with its options, or runs the function as Python.
@@ -1098,13 +1091,13 @@ class OuterProgram:
             lowerings.append((self.called, lowered))
             return shapes_of(_visible_outputs(lowered))
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
-        refusals = report._snapshot()
+        snapshot = refusals._snapshot()
         if (collected := _COLLECTED.get()) is not None:
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
-            kept = (_holding(self._kept.get(shapes, ()), refusals)
-                    or self._kept_for(shapes, args, kwargs, refusals))
+            kept = (_holding(self._kept.get(shapes, ()), snapshot)
+                    or self._kept_for(shapes, args, kwargs, snapshot))
             _facts.replay(kept.reads)
             collected.add(kept.digest, kept.executable)
             return shapes_of(_visible_outputs(kept.executable))
@@ -1112,7 +1105,7 @@ class OuterProgram:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
             shapes = _Shapes(abstract)
             enter = _cache.carried()
-            outputs, pending, joined = self._together(together, (shapes, refusals), args, kwargs, enter)
+            outputs, pending, joined = self._together(together, (shapes, snapshot), args, kwargs, enter)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
             values = shapes_of(outputs, inferred=inferred)
@@ -1136,15 +1129,13 @@ class OuterProgram:
                 requested.append(resolved)
             return values
         key, dynamic, named = self.key_of(args, kwargs)
-        return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
+        return self.invoked(self._resolved(key, args, kwargs, snapshot), args, kwargs, *dynamic, **named)
 
     def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Trace, args: tuple, kwargs: dict):
         """A foreign owner may have staged several variants in one slot. Use the one matching the
         joining trace, or compile that trace itself. A fresh trace could read different facts."""
-        from dew.nn.kernels.templates import report
-
         _, refused, reads = joined
-        if refused != report._snapshot() and not _facts.still(_apart(reads)[0]):
+        if refused != refusals._snapshot() and not _facts.still(_apart(reads)[0]):
             return self.resolved(*args, **kwargs)[0]
         for kept in (answer, *self._kept.get(shapes, ())):
             if kept is None or kept.reads.keys() != reads.keys():
@@ -1158,22 +1149,20 @@ class OuterProgram:
         (`key_of`), both what an ordinary call takes (`_resolved`): a caller running it on its own
         (`invoked`, `dew.telemetry.benchmark`) runs the program a call would, one a compile within
         `collecting` kept (row 14273: fetched by its key alone, it compiles again)."""
-        from dew.nn.kernels.templates import report
-
-        refusals = report._snapshot()
+        snapshot = refusals._snapshot()
         key, dynamic, named = self.key_of(args, kwargs)
-        return self._resolved(key, args, kwargs, refusals), dynamic, named
+        return self._resolved(key, args, kwargs, snapshot), dynamic, named
 
-    def _resolved(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> jax.stages.Compiled:
+    def _resolved(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> jax.stages.Compiled:
         """The executable a call runs. On a dispatch miss join its shape's compilation, whichever
         caller reserved it first. The executable and its dispatch aliases share one lifetime."""
-        kept = _holding(self._kept.get(key, ()), refusals)
+        kept = _holding(self._kept.get(key, ()), snapshot)
         if kept is None:
             abstract = self.abstract_of(args, kwargs)
             shapes = _Shapes(abstract)
-            kept = (_holding(self._kept.get(_Shapes(abstract, collected=True), ()), refusals)
-                    or _holding(self._kept.get(shapes, ()), refusals)
-                    or self._kept_for(shapes, args, kwargs, refusals))
+            kept = (_holding(self._kept.get(_Shapes(abstract, collected=True), ()), snapshot)
+                    or _holding(self._kept.get(shapes, ()), snapshot)
+                    or self._kept_for(shapes, args, kwargs, snapshot))
             with self._compiling:
                 if kept in self._kept.get(kept.reserved[0], ()):
                     self._compiles.move_to_end(kept.reserved)
@@ -1257,13 +1246,11 @@ class OuterProgram:
                     self._compiles.pop(key)
                     self._let_go(key)
 
-    def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> _Kept:
-        """What a call of `key` under `refusals` runs, compiled where nothing is (`compiled`), by the caller
+    def _kept_for(self, key: Hashable, args: tuple, kwargs: dict, snapshot: tuple) -> _Kept:
+        """What a call of `key` under `snapshot` runs, compiled where nothing is (`compiled`), by the caller
         owning its reservation (`_reserved`, of the key and the refusals)."""
-        from dew.nn.kernels.templates import report
-
         while True:
-            reserved = key, refusals
+            reserved = key, snapshot
             pending, owner = self._reserved(reserved)
             if owner:
                 try:
@@ -1273,20 +1260,18 @@ class OuterProgram:
                     raise
                 return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
             if (kept := pending.result()) is None:
-                refusals = report._snapshot()
-            elif _current(kept.checked, refusals):
+                snapshot = refusals._snapshot()
+            elif _current(kept.checked, snapshot):
                 return kept
 
     def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered
                        ) -> tuple[jax.stages.Lowered, tuple, Facts]:
         """The call's program lowered, its launches certified aside while it traces
-        (`report.certifying_aside`), and lowered afresh (`_relowered`) while it launches a refused config
-        (`report.refused_in`), each refused launch's derivation stepping past its config to certify the next:
-        its own certifications' refusals or another caller's committed after its trace took the config
+        (`refusals.certifying_aside`), and lowered afresh (`_relowered`) while it launches a refused config
+        (`refusals.refused_in`), each refused launch's derivation stepping past its config to certify the
+        next: its own certifications' refusals or another caller's committed after its trace took the config
         (row 8603). A relowering launching a refused config again (a derivation reading no refusal, a pin's)
         is its compile's to read (`report.settled`). Keep the refusal snapshot and facts of that program."""
-        from dew.nn.kernels.templates import report
-
         traces: list[_Trace] = []
 
         def lowered() -> jax.stages.Lowered:
@@ -1294,13 +1279,13 @@ class OuterProgram:
             return traces[-1][0].lower()
 
         retry = functools.partial(self._relowered, args, kwargs, relowered)
-        program = report.lowered_aside(lowered, retry, lambda lowered: lowered)
+        program = refusals.lowered_aside(lowered, retry, lambda lowered: lowered)
         under, reads = next(((refused, reads) for _, relowering, refused, reads in relowered
                              if relowering is program), traces[-1][1:])
         return program, under, reads
 
     def _relowered(self, args: tuple, kwargs: dict, relowered: Relowered) -> jax.stages.Lowered:
-        """A call's program traced afresh past a spill's refused config (`report.compiled`'s `relower`), on
+        """A call's program traced afresh past a spill's refused config (`compiling.compiled`'s `relower`), on
         the thread that keeps it, each relowering with its jit and the launches refused as it traced kept in
         `relowered`."""
         traced, refused, fresh, reads = self._stable_trace(args, kwargs, fresh=True)
@@ -1445,7 +1430,7 @@ class OuterProgram:
     def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None
                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
-        from dew.nn.kernels.templates import compiling, report
+        from dew.nn.kernels.templates import compiling
 
         relowered: Relowered = []
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
@@ -1455,9 +1440,9 @@ class OuterProgram:
             traced, refused, reads = joined
             lowered = traced.lower()
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
-              and _holds(begun.reads, report._snapshot())):
+              and _holds(begun.reads, refusals._snapshot())):
             lowered = begun.lowered
-            refused = report._snapshot() if begun.refused is None else begun.refused
+            refused = refusals._snapshot() if begun.refused is None else begun.refused
             reads = begun.reads
             begun.taken.set()
         else:
@@ -1473,7 +1458,7 @@ class OuterProgram:
                      == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
         kept_from: list[jax.stages.Lowered] = []
-        executable = report.compiled(lowered,
+        executable = compiling.compiled(lowered,
                                      relower=functools.partial(self._relowered, args, kwargs, relowered),
                                      first=first, kept_from=kept_from)
         span.built = True
@@ -1499,7 +1484,7 @@ class OuterProgram:
         return self._snapshot_trace(args, kwargs)[0]
 
     def _snapshot_trace(self, args: tuple, kwargs: dict) -> _Trace:
-        """A call's trace, the launches refused as it traced (`report.refusal_snapshot`) and the facts it
+        """A call's trace, the launches refused as it traced (`refusals.refusal_snapshot`) and the facts it
         read, its jit their own call's (`_held_jit`), as JAX's trace cache keys on none of them: a trace
         after a seeded refusal derives past it (row 12165)."""
         traced, refused, made, reads = self._stable_trace(args, kwargs, fresh=False)
@@ -1516,20 +1501,19 @@ class OuterProgram:
         retrace's (`_traced`) its own. The jit the one validated for this call under the snapshot
         (`_held_jit`), else its own, always under `fresh` (past JAX's trace cache). A raced trace's routes
         are withdrawn (`withdrawn`), a validated jit whose trace read other refusals let go (`_invalidated`);
-        a held jit's trace recording a refusal takes nothing (`report.ReadingRefused`), likewise retraced."""
-        from dew.nn.kernels.templates import report
-
+        a held jit's trace recording a refusal takes nothing (`refusals.ReadingRefused`), likewise
+        retraced."""
         # Past a held jit's trace that refused, a jit of its own each time, so its retrying ends.
         unheld = fresh
         while True:
-            refusals = report._snapshot()
+            snapshot = refusals._snapshot()
             key = None if unheld else self._held_key(args, kwargs)
             held = None if key is None else self._held_jit(key)
             marks = route_marks()
             outcome, reads = _read_by(functools.partial(
-                self._traced, (self._jitted() if held is None else held, refusals), args, kwargs,
+                self._traced, (self._jitted() if held is None else held, snapshot), args, kwargs,
                 frozen=held is not None))
-            if isinstance(outcome, report.ReadingRefused):
+            if isinstance(outcome, refusals.ReadingRefused):
                 # A held jit's trace recorded a refusal (its cached program dropped): it took nothing, and
                 # the next trace, under the refusals with it, takes a jit of its own.
                 withdrawn(marks)
@@ -1543,8 +1527,8 @@ class OuterProgram:
                 withdrawn(marks)
                 unheld = True
                 continue
-            raced = report._snapshot() != under
-            if held is not None and (raced or under != refusals):
+            raced = refusals._snapshot() != under
+            if held is not None and (raced or under != snapshot):
                 self._invalidated(key, held)
             if not raced:
                 return traced, under, made, reads
@@ -1659,7 +1643,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
 def launch_context() -> TraceContext:
     """This thread's context (`trace_context`) as a launch's held trace reads it (`tuning.lowered_once`): the
     program making it (`OuterProgram.trace`) traces it inside a program (`_PASSING`, which `_traced` sets)
-    wherever it is asked, within a launch's held body, where it settles nothing (`report.settled_trace`), so
+    wherever it is asked, within a launch's held body, where it settles nothing (`refusals.settled_trace`), so
     whether a program encloses the asking reaches nothing it makes; nor does where a module's parameters
     are stored (`sharding.STORING`: a decoder's scanned run), which an outer trace reads and no launch's
     trace does, so a launch traced in a scanned run's layer and outside it takes one trace."""
@@ -1699,9 +1683,9 @@ def kernel_context() -> PriceContext | None:
     kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
-    on no device, for no run's devices, read for no binaries (`report.certifying`, `report.targeting`,
+    on no device, for no run's devices, read for no binaries (`refusals.certifying`, `refusals.targeting`,
     `compiling.for_devices`, `compiling.kernels_read`), which pick the device a launch's configs are
-    certified and compiled on, whose capacities its launch's identity holds (`report._identity`), never what
+    certified and compiled on, whose capacities its launch's identity holds (`refusals._identity`), never what
     a kernel's body is (a kernel named while a compile-only GPU certified it and again in a program on no
     certifying device was two contexts, which no store keyed from then on); and its devices stated as a
     lowering worker rebuilds its parent's (`lowering_workers.Placement.mesh`), by their kind and ids, never
@@ -1710,15 +1694,15 @@ def kernel_context() -> PriceContext | None:
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
-    # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
-    with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
+    # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
+    with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
           _records.scoped(tuning._READING, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
-          _cache.KERNEL_WEIGHED(None), _records.scoped(report._CERTIFYING, None),
-          _records.scoped(report._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
+          _cache.KERNEL_WEIGHED(None), _records.scoped(refusals._CERTIFYING, None),
+          _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
         return price_context(provenance=False)
 
@@ -1742,15 +1726,15 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """The context variables a price states by their values (its `selector`): whether a program lowers as
     rewritten, its compile's options, whether a program's pass traces, whether its launches read stored
     picks (`tuning.price_settings`: a tuned server's calls, whose every kernel was named by no price and kept
-    by no lowering store or worker, row 17283), and certification's (`report.price_settings`). Any other set
+    by no lowering store or worker, row 17283), and certification's (`refusals.price_settings`). Any other set
     where a price is read is one it leaves out (`_cache.outside_pricing`), or it states no price there
     (`price_context`'s None)."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *tuning.price_settings(),
-            *report.price_settings())
+            *refusals.price_settings(), *compiling.price_settings())
 
 
 @functools.lru_cache(maxsize=64)
@@ -1884,9 +1868,7 @@ def _price_device(device, provenance: bool = True) -> tuple:
 def held_context() -> Hashable:
     """A whole program's state, including its refusal snapshot. A span held with
     recorded facts can instead check just the launch identities it queried."""
-    from dew.nn.kernels.templates import report
-
-    return trace_context(), report.refusal_snapshot()
+    return trace_context(), refusals.refusal_snapshot()
 
 
 def _signature(leaf) -> Hashable:

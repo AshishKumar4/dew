@@ -39,7 +39,7 @@ from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, recurrence_algebra, recurrence_selective, targets
 from dew.nn.kernels.chunked_launch import Forked
-from dew.nn.kernels.templates import base, bundles, mosaic_sm90, report
+from dew.nn.kernels.templates import base, bundles, mosaic_sm90, refusals
 from dew.nn.kernels.templates.recurrence import selective
 from dew.nn.mixers.mamba import Mamba, selective_scan as portable
 from dew.parity import MOST_SEEDS
@@ -944,8 +944,8 @@ def _call(length: int, states: int = 16, *, training: bool = False) -> base.Call
 
 
 def test_a_spill_steps_the_kernel_that_spilled():
-    """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): a backward kernel that
-    spilled gives the call another config, legal and not the one refused; a forward kernel's spill, whose
+    """`Selective.derived` past a compile's spill (`refusals.refuse`, a refusals scope): a backward kernel
+    that spilled gives the call another config, legal and not the one refused; a forward kernel's spill, whose
     registers no tile sets, leaves the call no config (rows 3851, 3861). Interpreted, the stepped config
     lowers to the default's programs, so its output and gradients on par from float64 are
     `test_the_template_is_as_exact_as_its_reference_interpreted[None]`'s check 1, the same programs on the
@@ -954,12 +954,12 @@ def test_a_spill_steps_the_kernel_that_spilled():
     target = generation.gpu_target('sm90')
     with generation.assumed(target):
         derived = selective.SELECTIVE.derived(bound, target)
-        identity = report._identity(selective.SELECTIVE, bound, generation.gpu_target())
-        with report.refusals():
-            report.refuse([(identity, derived, {'selective_scan_backward'})])
+        identity = refusals._identity(selective.SELECTIVE, bound, generation.gpu_target())
+        with refusals.scope():
+            refusals.refuse([(identity, derived, {'selective_scan_backward'})])
             stepped = selective.SELECTIVE.derived(bound, target)
-        with report.refusals():
-            report.refuse([(identity, derived, {'selective_scan'})])
+        with refusals.scope():
+            refusals.refuse([(identity, derived, {'selective_scan'})])
             assert selective.SELECTIVE.derived(bound, target) is None
         assert stepped is not None and stepped != derived
         assert selective.SELECTIVE.legal(bound, stepped, target)

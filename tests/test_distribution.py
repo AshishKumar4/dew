@@ -163,7 +163,7 @@ prepare_process()
 import jax, jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 from dew import _cache
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, compiling
 from dew.telemetry.compiles import Compiles
 rank, mesh = jax.process_index(), jax.make_mesh((jax.device_count(),), ('data',))
 ROWS = {'a': 2, 'b': 3}
@@ -177,7 +177,7 @@ def lowered(name):
 
 def compiled(names):
     programs = [(lowered(n), None, functools.partial(lowered, n)) for n in names]
-    return dict(zip(names, report.compiled_at_once(programs)))
+    return dict(zip(names, compiling.compiled_at_once(programs)))
 
 def files(directory):
     return {path.name for path in directory.iterdir() if path.is_file()}
@@ -208,7 +208,7 @@ else:
         'read': sorted(str(program.cache) for program in compiles.programs if program.kind == 'compiled')}))
 """
 """Two specializations of one program, `jit_step` at two shapes, compiled at once through Dew's compile
-point (`report.compiled_at_once`) on each process of a pool: warmed into one cache (`warm`, every process
+point (`compiling.compiled_at_once`) on each process of a pool: warmed into one cache (`warm`, every process
 compiling both, process 0 writing them), then run from caches of their own (`run`), a held by both and b
 by process 1 alone, process 0 asking a then b and process 1 b then a, each compiling one at a time."""
 
@@ -225,7 +225,7 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
     compiled on both, as each compile's ledger says (`Program.cache`), and both processes step them (row
     16011: one process read its step from its cache while the other compiled it, its autotuning spread over
     the hosts, and the pool stood with every GPU idle). Each compiling one at a time, a pool's processes take
-    their programs in one order (`report._pool_order`): in orders of their own each would wait on a program
+    their programs in one order (`compiling._pool_order`): in orders of their own each would wait on a program
     the other had not begun."""
     program = (
         "import json, os, sys\n"

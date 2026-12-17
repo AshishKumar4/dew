@@ -12,7 +12,7 @@ from test_kernel_configs import _gathered_on_a_b200
 from dew import _cache
 from dew._devices import cuda_builds
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import assembled, report
+from dew.nn.kernels.templates import assembled, refusals
 
 
 def qualify():
@@ -20,7 +20,7 @@ def qualify():
         raise RuntimeError('this qualification requires the installed CUDA 13 plugin alone')
     assembler = gate.ptxas_of('cuda13')
     launch, args = _gathered_on_a_b200('input gradient, its rows gathered')
-    with tempfile.TemporaryDirectory() as directory, report.refusals(), generation.assumed('sm100'):
+    with tempfile.TemporaryDirectory() as directory, refusals.scope(), generation.assumed('sm100'):
         tile = launch.derived(args, generation.gpu_target())
         if tile is None:
             raise RuntimeError('no gathered input-gradient tile on the B200')

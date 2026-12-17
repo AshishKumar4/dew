@@ -13,7 +13,7 @@ from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from test_mamba_ssd import seeded_case
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 from dew.nn.kernels.templates.recurrence import mainloop, template
 
 QUERY_KEY = "recurrence_query_key"
@@ -46,7 +46,7 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
     sm80 = generation.gpu_target("sm80")
     shape, _, dtype, documents = seeded_case("bf16")
     bound = _ssd_bound(*shape, dtype=dtype, documents=documents)
-    with report.refusals(), generation.assumed(sm80):
+    with refusals.scope(), generation.assumed(sm80):
         tiles = template.MOSAIC.derived(bound, sm80)
         assert tiles is not None and tiles.keys == mainloop.Keys()
         base_launches = template.MOSAIC.launches(bound, tiles, sm80, backward=True)
@@ -57,7 +57,7 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
         assert base.block is not None and base.block // 2 >= narrowest
         expected = base.block // 2
         assert base.block % expected == 0
-        report.refuse_launch(template.MOSAIC, bound, tiles, {QUERY_KEY})
+        refusals.refuse_launch(template.MOSAIC, bound, tiles, {QUERY_KEY})
         narrowed = template.MOSAIC.derived(bound, sm80)
         assert narrowed is not None and narrowed.keys.of(QUERY_KEY) == expected
         assert narrowed.forward == tiles.forward
@@ -68,12 +68,12 @@ def test_a_spilled_query_key_narrows_its_value_block_on_register_families():
                 == [launch for launch in base_launches if launch.name != QUERY_KEY])
         rung = narrowed
         while rung is not None and rung.keys.of(QUERY_KEY):
-            report.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
+            refusals.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
             rung = template.MOSAIC.derived(bound, sm80)
         assert rung is None or rung.chunk != tiles.chunk, rung
 
     sm90 = generation.gpu_target("sm90")
-    with report.refusals(), generation.assumed(sm90):
+    with refusals.scope(), generation.assumed(sm90):
         hopper = template.MOSAIC.derived(bound, sm90)
         assert hopper is not None and _launch(bound, hopper, sm90, QUERY_KEY).block is None
 
@@ -98,7 +98,7 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
     bound = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.bfloat16, documents=False)
     fast = dataclasses.replace(generation.numerics(), forms="fast")
     fsdp = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
-    with report.refusals(), generation.assumed(sm80), generation.run_precision(fast):
+    with refusals.scope(), generation.assumed(sm80), generation.run_precision(fast):
         with jax.sharding.use_abstract_mesh(fsdp):
             split = template.MOSAIC.derived(bound, sm80)
         assert split is not None and split.split_keys, split
@@ -115,9 +115,9 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
         while offered is not None and offered.chunk == split.chunk:
             assert offered not in seen, offered
             seen.add(offered)
-            report.refuse_launch(template.MOSAIC, bound, offered, {QUERY_KEY})
+            refusals.refuse_launch(template.MOSAIC, bound, offered, {QUERY_KEY})
             for rung in template.MOSAIC.rungs(bound, offered):
-                report.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
+                refusals.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
             offered = template.MOSAIC.derived(bound, sm80)
         assert offered is not None and offered.chunk > split.chunk, seen
 

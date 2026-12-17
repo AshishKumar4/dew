@@ -97,7 +97,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
-from dew.nn.kernels.templates import assembled, compiling, report
+from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.sharding import Link
 from dew.telemetry.compiles import Ledger, measured
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
@@ -1021,7 +1021,7 @@ def lowering_for(generation: str, multiprocessors: int | None = None,
                  devices: Sequence | None = None) -> Iterator[None]:
     """Within the block, programs trace and lower as `compile_programs` lowers them for one GPU of the CUDA
     `generation`: over `devices` where given, else the generation's compile-only GPUs, on their first's
-    mesh, certified on that device (`report.certifying`), their launches derived for its facts
+    mesh, certified on that device (`refusals.certifying`), their launches derived for its facts
     (`assumed`): a host's own topology's (`host_gpus`) its kind's own (`built_target`), its programs for that
     GPU alone, a cuDNN plan among them (row 13275); a canonical GPU's any of the generation's (`portable`).
     A program traced in it holds the arrays a compile of it ahead holds (a prepare's,
@@ -1031,7 +1031,7 @@ def lowering_for(generation: str, multiprocessors: int | None = None,
     host = set(gpus) <= _HOSTS_GPUS
     target = built_target(generation, multiprocessors, device_kind=host_kind(gpus) if host else None)
     # Match the one-device certification replay so both lower the same Mosaic kernel on the same mesh.
-    with assumed(target, portable=not host), jax.set_mesh(mesh), report.certifying(mesh.devices.flat[0]):
+    with assumed(target, portable=not host), jax.set_mesh(mesh), refusals.certifying(mesh.devices.flat[0]):
         yield
 
 
@@ -1049,7 +1049,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     over its residuals); one whose program holds arrays it closed over is refused, named, as no executable
     serializes them, as is one holding a kernel this host cannot lower for any GPU of the generation
     (`selection.Unlowerable`: cuDNN's, whose plan holds to its GPU's model). Each is lowered in turn and all
-    compile at once (`report.compiled_at_once`). `compiled(function, out_shardings=)` makes each program
+    compile at once (`compiling.compiled_at_once`). `compiled(function, out_shardings=)` makes each program
     lowered: Dew's compile point (`owned_program`), or the compile the program's run takes where that is
     another (check 1's arms, `jax.jit`). Over a node's own `topology` (`host_gpus`, a job's prepare) the
     compile takes every tuned choice the GPU kind's runs left beside the compilation cache
@@ -1082,7 +1082,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
             except Unlowerable as refused:
                 raise refused.refusing(name) from refused
         lowerings.append((lowered(), None, lowered))
-    # Through Dew's compile point, as a run compiles them, at once (`report.compiled_at_once`): a launch
+    # Through Dew's compile point, as a run compiles them, at once (`compiling.compiled_at_once`): a launch
     # whose kernel spills there is derived again at its next config; for a node, tuned or refused.
     at_run = tuple(name for name, (lowered, _, _) in zip(programs, lowerings, strict=True)
                    if compiling.at_run_time(lowered))
@@ -1093,7 +1093,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
           else contextlib.nullcontext()):
         tuned = compiling.autotuned(gpus[:1])
         try:
-            executables = report.compiled_at_once(lowerings)
+            executables = compiling.compiled_at_once(lowerings)
         except compiling.Untuned as untuned:
             raise ValueError("a program is not preparable for this node until a run on its GPU has tuned "
                              f"it, leaving its choices beside the compilation cache: {untuned}") from untuned
@@ -1152,15 +1152,15 @@ def compiled_in(directory: Path) -> list[Path]:
 def handed(ahead: AheadOfTime | None) -> Iterator[None]:
     """Within the block, a run reproduces the step compiled ahead (`ahead`) as its compile made it: the
     kernel launch configs refused are its compiles' alone (`AheadOfTime.refusals`), in a scope of their
-    own (`report.refusals`), whatever this process or its cache refused of other programs, each launch
+    own (`refusals.scope`), whatever this process or its cache refused of other programs, each launch
     derives for the GPU it was compiled for (`AheadOfTime.derived_for`), whatever this GPU's own facts,
     and its window commits in its step's program (`stepping_whole`). Without one, the process's own
     refusals and facts."""
     if ahead is None:
         yield
         return
-    with report.refusals(), assumed(ahead.derived_for(gpu_target())), stepping_whole():
-        report.refuse(ahead.refusals)
+    with refusals.scope(), assumed(ahead.derived_for(gpu_target())), stepping_whole():
+        refusals.refuse(ahead.refusals)
         yield
 
 
@@ -1732,7 +1732,7 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
-    with report.recording() as recorded, Ledger(None) as work, stepping_whole():
+    with refusals.recording() as recorded, Ledger(None) as work, stepping_whole():
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known)
     parts = {"start": 0., "algebra": sum(recorded.passes)}
     for event in work.programs:
@@ -1785,7 +1785,7 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     portable = not on_tpus and not set(devices) <= _HOSTS_GPUS
     # Each launch's derived config certified on one of the compile-only devices it compiles for
     # (`report.certified`), as a run on that GPU certifies it: the cache it prepares holds that run's.
-    certifying = contextlib.nullcontext() if on_tpus else report.certifying(devices[0])
+    certifying = contextlib.nullcontext() if on_tpus else refusals.certifying(devices[0])
     # A library that reads the GPU it is traced for (JAX's cuDNN attention gates, row 5894) reads the
     # target's from the concrete mesh the step traces on (`Trainer._traced_on`); made the process's default
     # device besides, the compile-only GPU changed the program a run on that GPU compiles first, which then
@@ -1866,7 +1866,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         planned_seconds=seconds,
         capacity=capacity, links=dict(trainer.links), target=target,
         built=dataclasses.replace(built, memory=need),
-        refusals=report.refused_launches(), sampled=sampled,
+        refusals=refusals.refused_launches(), sampled=sampled,
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()})
 

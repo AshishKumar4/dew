@@ -13,7 +13,7 @@ from test_attention_mosaic import WGMMA, _abstract_residuals, _bound_backward, _
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_mosaic, refusals
 from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
@@ -665,10 +665,10 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
 def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole_walk():
     """A B200's gated inference of a 9B-shaped layer's packed batch (16 heads over 4 at width 256, 12288
     tokens in six documents) whose `tcgen05.rows` walk a compile refuses whole (its kernel spilling,
-    `report.refuse_launch`, as an sm100's ptxas does): its derivation weighs each family's offer by price
+    `refusals.refuse_launch`, as an sm100's ptxas does): its derivation weighs each family's offer by price
     (`MosaicForward._tiles`), so it takes another family's whole walk, one launch, over a column split of
     rows, a launch a column block, each walking every score again."""
-    from dew.nn.kernels.templates import attention_route, report
+    from dew.nn.kernels.templates import attention_route
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.mixers.attention import gated
 
@@ -692,7 +692,7 @@ def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole
         whole = op.remaining(ba)
         assert isinstance(whole, attention_mosaic.Tiles)
         assert whole.family == "tcgen05.rows" and whole.columns is None, whole
-        report.refuse_launch(op, ba, whole, {"attention_forward"})
+        refusals.refuse_launch(op, ba, whole, {"attention_forward"})
         taken = op.remaining(ba)
     assert isinstance(taken, attention_mosaic.Tiles)
     assert taken.columns is None and taken.family != "tcgen05.rows", taken
@@ -719,10 +719,9 @@ def test_a_b200_gated_d256_forward_walks_in_one_launch_its_assembler_holds():
 
 def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_offer():
     """A B200's training forward (32 heads over 8 at width 64, causal, its residuals kept for the backward)
-    whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `report.refuse_launch`, as an sm100's
+    whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `refusals.refuse_launch`, as an sm100's
     ptxas may): its derivation prices the family's next offers, each traced with the peaks launch its walk
     takes at its relaunch's tiles on another family (`peaks_tiles`), and steps down to one."""
-    from dew.nn.kernels.templates import report
 
     q, k = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
     with generation.assumed("sm100"):
@@ -733,7 +732,7 @@ def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_o
         assert isinstance(first, attention_mosaic.Tiles) and first.family == "tcgen05.rows", first
         # The derivation's offer as it launches (its mode resolved) is what a compile refuses.
         for _ in range(2):
-            report.refuse_launch(op, ba, taken, {"attention_forward"})
+            refusals.refuse_launch(op, ba, taken, {"attention_forward"})
             taken = op.remaining(ba)
     assert isinstance(taken, attention_mosaic.Tiles), taken
     assert taken.main_walk() != first.main_walk() and (

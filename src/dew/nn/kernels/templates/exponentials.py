@@ -21,7 +21,7 @@ from jax.extend import core as jcore
 from dew._rime import facts as cost, op_work as operation_work
 from dew.nn import programs
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import emission, report
+from dew.nn.kernels.templates import emission
 
 POLY_EX2 = (1.0, 0.695146143436431884765625, 0.227564394474029541015625, 0.077119089663028717041015625)
 """2^f on [0, 1] as a cubic in f, lowest power first: Sollya's `fpminimax(2^x, 3, [|single...|], [0;1],
@@ -147,6 +147,8 @@ def split_launch(launch, unit: int, alike: tuple[tuple[int, ...], ...] | None = 
     rewritten, no part of it traced again (a body's products and arrivals issued once, its Python state
     touched once); `launch` itself where `unit` is 0. `mosaic.kernel` builds every launch through it, so a
     derived form's own exponential splits where no call site reaches it."""
+    from dew.nn.kernels.templates import report
+
     if unit <= 0:
         return launch
 

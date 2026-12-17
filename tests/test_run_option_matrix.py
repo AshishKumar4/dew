@@ -255,7 +255,7 @@ def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
 def an_lm_run_whose_launches_are_tokamaxs_refuses_to_tune(tmp_path):
     """An LM run whose attention takes tokamax's Triton kernel (`diagnostics.kernels`' attention), no launch
     of Dew's in its step, that asks to measure its launches (`tune_kernels`) is refused before it trains,
-    naming the kernels it cannot measure (`tuning.Untunable`): the tuner measures Dew's own launches alone
+    naming the kernels it cannot measure (`tuning_run.Untunable`): the tuner measures Dew's own launches alone
     (row 2661), and a run that asked for measured configs gets none silently no longer."""
     import subprocess
     import sys

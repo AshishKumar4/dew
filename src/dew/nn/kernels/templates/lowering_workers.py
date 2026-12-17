@@ -561,9 +561,9 @@ def _pickled(value, named: tuple) -> bytes:
 
 @dataclasses.dataclass(frozen=True)
 class _Placed:
-    """A device a launch's state holds (the device it certifies on, `report.certifying`) as its recipe carries
-    it, which no pickle does: by its id among its placement's devices, its worker's compile-only device of
-    that id in its place (`_unplaced`)."""
+    """A device a launch's state holds (the device it certifies on, `refusals.certifying`) as its recipe
+    carries it, which no pickle does: by its id among its placement's devices, its worker's compile-only
+    device of that id in its place (`_unplaced`)."""
 
     id: int
 

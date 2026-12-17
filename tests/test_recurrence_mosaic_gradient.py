@@ -37,7 +37,7 @@ from test_recurrence_mosaic import (
 from dew.nn.backbones.decoder_block import RematPolicy
 from dew.nn.kernels import generation, recurrence, targets
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import bundles
+from dew.nn.kernels.templates import bundles, refusals
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
 from dew.nn.residuals import DELTA_RULE_RESIDUALS, recomputing
@@ -564,7 +564,7 @@ def test_an_fp32_turned_training_step_certifies_on_h100():
     (operands,) = hooked_draw(TURNED, packed=False, seed=0)
     shaped = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), operands)
     before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), report.certifying(compile_only_gpus("sm90")[0]):
+    with refusals.scope(), refusals.certifying(compile_only_gpus("sm90")[0]):
         lowered_for(jax.grad(lambda given: jnp.sum(chunk_on("mosaic_gpu", TURNED, given)[0])),
                     (shaped,), "sm90")
     found = [each for each in report.certifications()
@@ -582,16 +582,15 @@ def test_one_products_spent_ladder_leaves_the_others_launches(kernel):
     call's where a forward alone spent its output launch, the forward alone's where the training forward
     spent its states. Named alike, a forward alone's spill refused the training call's candidates too (row
     10559)."""
-    from dew.nn.kernels.templates import report
 
     operands = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
     bound = template.MOSAIC.bind(*operands, None, bound=1.0)
     alone = mainloop.ran_alone(kernel)
-    with report.refusals(), generation.assumed('sm90'):
+    with refusals.scope(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
         first = template.MOSAIC.derived(bound, target)
         base = template._base(first)
-        identity = report._identity(template.MOSAIC, bound, generation.gpu_target())
+        identity = refusals._identity(template.MOSAIC, bound, generation.gpu_target())
         # The base refused first, whose ladder its rungs then are (`rungs` walks a refused config's).
         rungs = refused_ladder(identity, bound, base, {kernel})
         stepped = template.MOSAIC.derived(bound, target)

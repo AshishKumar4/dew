@@ -24,9 +24,10 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _cache, _records, _rime
+from dew import _cache, _records, _rime, communicators
 from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
+from dew.nn.kernels.templates import refusals
 from dew.telemetry import hlo
 
 _log = logging.getLogger("dew.kernels")
@@ -787,3 +788,93 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
                 how = "computes" if source is None else f"writes over (parameter {source})"
                 raise SettledWritten(f"{each.name} reads its operand {place} ahead of its wait, which "
                                      f"the program {how}")
+
+
+def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
+             relower: Callable[[], jax.stages.Lowered], first: Attempt | None = None,
+             kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
+    """`lowered` compiled and kept, its communicators admitted against the room the process's pool left
+    them before it runs (`dew.communicators.admit`): every program Dew compiles passes here. One running a
+    template's kernels (`reads_binaries`) is kept as certification keeps it (`report.kept`: a launch whose
+    kernel spills refused, the program `relower`ed past it); any other is its first compile, certification
+    neither loaded nor read. `first` is its first compile where another thread made it (`attempts`);
+    `kept_from` given, the lowering the kept executable was compiled from is appended to it."""
+    if reads_binaries(lowered):
+        from dew.nn.kernels.templates import report
+
+        executable = report.kept(lowered, options, relower=relower, first=first, kept_from=kept_from)
+    else:
+        first = attempted(lowered, options) if first is None else first
+        if first.error is not None:
+            raise first.error
+        executable = first.executable
+        assert executable is not None
+        if kept_from is not None:
+            kept_from.append(lowered)
+    communicators.admit(executable)
+    return executable
+
+
+def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None,
+                                             Callable[[], jax.stages.Lowered]]],
+                     kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
+                     contexts: Sequence[Enter] | None = None) -> list[jax.stages.Compiled]:
+    """Each of `programs`, a lowering, its options and its `relower`, compiled as `compiled` compiles it:
+    first compiles each in its own thread (`attempted`), at most `compile_threads()` at once, as XLA's compile
+    releases the GIL and runs one program on only part of a host's cores; then kept (`settled`) and admitted
+    in this thread in the order given, under whose contexts a spill's refusal commits and its program
+    relowers, so one lowered before an earlier one's refusals committed is relowered past them and compiled
+    in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
+    take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
+    autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
+    inputs = [(lowered, options) for lowered, options, _ in programs]
+    if contexts is None:
+        contexts = (_cache.carried(),) * len(inputs)
+    order = _pool_order(inputs, contexts)
+    firsts = attempts([inputs[index] for index in order], contexts=[contexts[i] for i in order])
+    held = refusals._snapshot()
+    kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
+    for index, first in zip(order, firsts, strict=True):
+        lowered, options, relower = programs[index]
+        # A program launching a config an earlier one's compile refused after its trace took it, each program
+        # by what it launches (row 8603); refusals held before every trace, its derivations read.
+        with contexts[index]():
+            if refusals._snapshot() != held and refusals.refused_in(lowered):
+                lowered, first = relower(), None
+            kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
+                                            kept_from=None if kept_from is None else kept_from[index])
+    return [program for program in kept_programs if program is not None]
+
+
+def _pool_order(programs: Sequence[tuple], contexts: Sequence[Enter]) -> list[int]:
+    """The order a process takes `programs` (each a lowering and its options) in: as given alone; in a pool by
+    the identity its cache read is agreed under (`_program_identity`), then its options, so every process
+    votes in one order (two sets of options vote under two keys, an order apart a compile, never a wait)."""
+    if jax.process_count() == 1:
+        return list(range(len(programs)))
+    keys = []
+    for (lowered, options), enter in zip(programs, contexts, strict=True):
+        with enter():
+            keys.append((_program_identity(lowered), option_key(lowered, options)))
+    return sorted(range(len(programs)), key=lambda index: (*keys[index], index))
+
+
+def _program_identity(lowered: jax.stages.Lowered) -> str:
+    """The identity a pool's processes agree `lowered`'s cache read under (the vote of
+    `jax_agree_cache_reads_between_hosts`, `jax._src.compiler.program_identity`): its IR as its cache key
+    hashes it, its devices' ids, placement and the processes taking part; empty for a lowering of no devices
+    of its own, which no vote reads."""
+    from jax._src import compiler
+
+    devices = devices_of(lowered)
+    return "" if devices is None else compiler.program_identity(lowered._lowering.stablehlo(), devices)
+
+
+def reads_binaries(lowered: jax.stages.Lowered) -> bool:
+    """Whether a compile of `lowered` reads its kernels' binaries: where it runs a Mosaic GPU or a
+    Pallas-Triton launch. A program of Pallas-Triton launches alone spills as a Mosaic one does
+    (`binaries` reads a Triton launch's by its custom kernel's tag), so a launch's feedback is the same
+    whatever kernels share its program."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    return any(call.kind in ("mosaic_gpu", "triton") for call in kernel_calls(lowered))

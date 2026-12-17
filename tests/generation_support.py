@@ -193,7 +193,7 @@ Dew's production cells (tests/test_recurrence_mosaic.py's `production_refusals`)
 class Refusal(NamedTuple):
     """A declared refusal of a production geometry's 16-bit training (`FAST_BACKWARD_REFUSED`): the open row
     tracking it, and the launches whose spill it covers (`spills`: a derivation refused when every config's
-    compile spilled one of them, `report.refused_at`), or none for its fast backward refused by its model
+    compile spilled one of them, `refusals.refused_at`), or none for its fast backward refused by its model
     (`template.backward_holds`)."""
 
     row: int

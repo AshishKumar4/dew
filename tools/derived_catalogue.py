@@ -33,6 +33,7 @@ from derived_weight import LIMIT_MIB, weight, within
 
 from dew import _files
 from dew.nn.kernels import targets
+from dew.nn.kernels.templates import refusals
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -49,7 +50,6 @@ def lowered(step: str, generation: str) -> dict:
     from benchmark_models import build_trainer, global_batch
 
     from dew.nn.kernels.selection import Unlowerable
-    from dew.nn.kernels.templates import report
     from dew.training._lowering import Lowered
     from dew.training.ahead import step_batch
 
@@ -57,7 +57,7 @@ def lowered(step: str, generation: str) -> dict:
     trainer = build_trainer(case)
     trainer.lower_for = generation
     state = jax.eval_shape(trainer.initial_state, trainer.objective.initializer, trainer.key)
-    with report.recording() as recorded:
+    with refusals.recording() as recorded:
         try:
             trainer.compile(state, step_batch(trainer, global_batch(case)))
         except Lowered as lowered:

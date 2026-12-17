@@ -22,11 +22,11 @@ count_compilation_cache()
 from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, compiling, refusals
 # Compiled at once through the real compile pool, so misses overlap across its threads.
 lowered = [jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')) for k in range(1, 17)]
 with Costs() as cost:
-    compiled = report.compiled_at_once([(low, None, lambda low=low: low) for low in lowered])
+    compiled = compiling.compiled_at_once([(low, None, lambda low=low: low) for low in lowered])
 if Path(sys.argv[1]).name == "warm":
     assert cost.hits >= len(compiled) and cost.totals['loaded_seconds'] > 0 and not cost.misses
 else:
@@ -55,7 +55,7 @@ declaration = derive.Reduction(lambda values: jnp.sum(jnp.exp(values), axis=0), 
 tile = {"values": jnp.ones((4, 3), jnp.float32)}
 before = observer.sample()
 # Inside a refusals scope, whose own view keeps its lookups from the registry's: the process counts them.
-with report.refusals():
+with refusals.scope():
     forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
     forms.step(forms.init(shaped(tile)), tile)
 print("sampled", *before, *observer.sample())
@@ -312,7 +312,7 @@ CACHED = """
 import concurrent.futures, json, sys, threading
 import fsspec, jax
 from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
-from dew.nn.kernels import tuning, verdict_store
+from dew.nn.kernels import tuning, tuning_run, verdict_store
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
@@ -325,7 +325,7 @@ print(on_the_host, records_root().startswith(sys.argv[1]))
 # Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
 verdict_store.store_choice("sm90", "a launch", (64, 128))
 verdict_store.store_verdict("sm90", "a launch", {})
-tuning._store("NVIDIA H100", {})
+tuning_run._store("NVIDIA H100", {})
 print(verdict_store.stored_choice("sm90", "a launch") == (64, 128))
 verdict_store.choices_written()
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
@@ -352,8 +352,8 @@ def outdated(path):
     tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found[1])
     return found
 tuning._versioned = outdated
-tuning._store("NVIDIA H100", {})
-print(tuning._stored(picks, tuning._contents(picks)))
+tuning_run._store("NVIDIA H100", {})
+print(tuning_run._stored(picks, tuning._contents(picks)))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
 JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing

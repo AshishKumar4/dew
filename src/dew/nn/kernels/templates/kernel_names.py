@@ -20,10 +20,10 @@ _STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
 """Each kernel name `report.named` gave in this process, by that name: the full digest of all its body is
 traced from (its launch's identity, the part of its config its emission reads, its form, its own name and the
 portable state its launch was entered in, `report._Pending.context`) and the modules of Dew's whose code it
-runs (`report.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of
-`report._digest` a name holds being shared), or one traced in a state no process can state: no lowering or
+runs (`refusals.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of
+`refusals._digest` a name holds being shared), or one traced in a state no process can state: no lowering or
 count of a kernel of that name is served or kept (`report.kernel_identity`). Read and written under
-`report._GUARD`."""
+`refusals._GUARD`."""
 
 _PRICED: set[str] = set()
 """The names of `_STATED` whose identity a pricing trace stated (`pricing`), which a run's naming replaces."""
@@ -46,7 +46,7 @@ def pricing() -> contextlib.AbstractContextManager[None]:
 
 
 def stated(name: str) -> tuple[str, frozenset[str] | None] | None:
-    """The identity `name` states (`_STATED`), None where none does. Read under `report._GUARD`."""
+    """The identity `name` states (`_STATED`), None where none does. Read under `refusals._GUARD`."""
     return _STATED.get(name)
 
 
@@ -54,7 +54,7 @@ def state(took: str, identity: tuple[str, frozenset[str] | None] | None,
           context: "PriceContext | None") -> None:
     """`took`'s `identity` (`_STATED`; None where no process can state it), named in `context`: a pricing
     trace's where no run's is (`pricing`), a run's replacing a pricing trace's; given from two contexts of
-    runs, or of pricing traces, kept by none (`_said_twice`). Written under `report._GUARD`."""
+    runs, or of pricing traces, kept by none (`_said_twice`). Written under `refusals._GUARD`."""
     priced = _PRICING.get()
     if took in _STATED and priced != (took in _PRICED):
         if priced:

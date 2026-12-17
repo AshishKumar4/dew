@@ -90,7 +90,7 @@ sys.path[:0] = ["tests"]
 import jax, jax.numpy as jnp
 from kernel_compile import lowered_for
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates import assembled, compiling, mosaic_sm90, report, sass
+from dew.nn.kernels.templates import assembled, compiling, mosaic_sm90, report, sass, refusals
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 mosaic_sm90.Wgmma.rewrite_producer = 120
@@ -110,7 +110,7 @@ def call(x, w, ms, g):
                          prologue=Hook(normed, (Side(ms, ("rows",)), Side(g, ("depth",)))))
 
 
-with generation.assumed("sm90"), report.refusals():
+with generation.assumed("sm90"), refusals.scope():
     compiled = compiling.xla_compiled(lowered_for(jax.jit(call), specs, "sm90"), None)
 found = []
 for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled)):

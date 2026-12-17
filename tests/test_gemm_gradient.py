@@ -15,6 +15,7 @@ from reference_error import assert_as_exact
 from test_gemm_template import normed
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
+from dew.nn.kernels.templates import refusals
 from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -127,10 +128,9 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
     # balanced, its swapped tile (`MosaicTgmm._swapped`, nvjet's 128 x 160 over the 1024 x 2560 swapped, one
     # wave, its cotangent in parts) weighed beside it and priced below it; refused on the call, another; a
     # grouped call swaps none, its swapped pin refused, not raised.
-    from dew.nn.kernels.templates import report
 
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    with report.refusals(), generation.assumed(gh200):
+    with refusals.scope(), generation.assumed(gh200):
         key = launch.bind(spec((12288, 2560)), spec((12288, 1024)), groups, out_dtype="float32",
                           interpret=False, dense=True)
         swapped = launch.derived(key, gh200)
@@ -138,7 +138,7 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
         unswapped = dataclasses.replace(swapped, swapped=False)
         family = pricing.family_of(unswapped, jnp.bfloat16, gh200)
         assert allocations.parts_staged(family, unswapped, jnp.bfloat16, plain=True) is not None, swapped
-        report.refuse_launch(launch, key, swapped, {launch.KERNEL})
+        refusals.refuse_launch(launch, key, swapped, {launch.KERNEL})
         assert launch.derived(key, gh200) not in (None, swapped)
         four = jax.ShapeDtypeStruct((4,), jnp.int32)
         grouped = launch.bind(spec((12288, 2560)), spec((12288, 1024)), four, out_dtype="float32",

@@ -22,7 +22,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
-    report,
+    refusals,
     resources,
     rings,
     stacked,
@@ -475,10 +475,10 @@ def dq_reader_climbed(op, ba, config: BackwardTiles, target: targets.GpuTarget) 
     (`dq_reader_rungs`), the one its certification climbed to (`tuning.KernelOp._certified`): a derivation
     reading its refusals (`MosaicBackward.walked`) offers that walk again at that rung, not another in its
     stead (a B200's d128 causal step, its one-CTA walk's reader refused, took the pair, then two launches)."""
-    if not report.refused(op, ba, config, target):
+    if not refusals.refused(op, ba, config, target):
         return config
     return next((rung for rung in dq_reader_rungs(config, ba.arguments["query"], target)
-                 if not report.refused(op, ba, rung, target)), config)
+                 if not refusals.refused(op, ba, rung, target)), config)
 
 
 def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype, halves: tuple[int, ...],
