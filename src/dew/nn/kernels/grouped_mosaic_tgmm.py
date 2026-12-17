@@ -483,6 +483,7 @@ class MosaicTgmm(_Mosaic):
         return beside.refusal(config, family, widths, parts=parts) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
+    EPILOGUE_BLOCKS: ClassVar[dict[str, str] | None] = {'rows': 'block_m', 'columns': 'block_n'}
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (),

@@ -403,7 +403,7 @@ def test_a_grouped_products_row_sums_are_its_blocks_wherever_its_groups_start(ge
     against float64, and capable at either sizes (`gemm.epilogue_capable`'s `group_sizes`)."""
     rows, depth, width, groups = 384, 128, 256, 3
     sizes = np.asarray(sizes, np.int32)
-    owner = np.repeat(np.arange(groups), sizes)  # each row's group
+    owner = np.repeat(np.arange(groups, dtype=np.int32), sizes)  # each row's group, indexed as the arms index
 
     def draw(seed):
         rng = np.random.default_rng(seed)

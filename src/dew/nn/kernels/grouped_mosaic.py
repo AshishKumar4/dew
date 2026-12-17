@@ -1079,11 +1079,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tiles in (`derivation.derived`'s `units`)."""
         from .templates.axes import held as held_axes
 
-        by_axis = self.BLOCKS
         units = {'block_m': 1, 'block_n': 1, 'block_k': 1}
         hooks = ba.arguments['hooks']
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
         for name, axes_of in sides:
+            by_axis = self.side_blocks(name)
             for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True):
                 if len(held_axes(side_axes)) == 1 and held_axes(side_axes)[0] in by_axis:
                     block = by_axis[held_axes(side_axes)[0]]
@@ -1305,15 +1305,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                    family):
             return False
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
-        vectors = {(axis, jnp.dtype(side.dtype)) for name, axes_of in sides
+        vectors = {(self.extents(config, name)[axis], jnp.dtype(side.dtype)) for name, axes_of in sides
                    for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)
                    if len(held_axes(side_axes)) == 1 for axis in held_axes(side_axes)}
         # A vector's block along its axis is at most one copy's and whole units of its family's
         # (`mosaic.Transport.vector_unit`).
         extent = family.copy_extent
-        return all((extent is None or self.extents(config)[axis] <= extent)
-                   and self.extents(config)[axis] % family.vector_unit(dtype) == 0
-                   for axis, dtype in vectors)
+        return all((extent is None or block <= extent) and block % family.vector_unit(dtype) == 0
+                   for block, dtype in vectors)
 
     def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
         """The rows of the call's outputs a tile's transposed output stores its shares over
@@ -1592,10 +1591,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     BLOCKS: ClassVar[dict[str, str]]
     """Each launch axis's block field of a tile (`extents`, `_vector_units`)."""
 
+    EPILOGUE_BLOCKS: ClassVar[dict[str, str] | None] = None
+    """Its epilogue sides' axes' block fields (a kernel gradient's, `sides.GRADIENT_AXES`), or `BLOCKS`."""
+
     @classmethod
-    def extents(cls, tile: tiling.Tiles) -> dict:
-        """The block each launch axis takes at `tile`."""
-        return {axis: getattr(tile, block) for axis, block in cls.BLOCKS.items()}
+    def side_blocks(cls, operands: str) -> dict[str, str]:
+        """Each axis's block field of a tile as the side operands of `operands` (`prologue_operands`,
+        `epilogue_operands`) lie on them: its epilogue's `EPILOGUE_BLOCKS` where stated, else `BLOCKS`."""
+        return (cls.EPILOGUE_BLOCKS if operands == 'epilogue_operands' else None) or cls.BLOCKS
+
+    @classmethod
+    def extents(cls, tile: tiling.Tiles, operands: str = 'prologue_operands') -> dict:
+        """The block each axis of `operands`' sides takes at `tile` (`side_blocks`)."""
+        return {axis: getattr(tile, block) for axis, block in cls.side_blocks(operands).items()}
 
     def _programs(self, config: tiling.Tiles, target) -> int:
         """The programs the persistent kernel's schedule spreads its tiles over: the tile's programs on each
