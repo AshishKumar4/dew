@@ -25,26 +25,39 @@ use ffi::{
     K_HIGHS_OPTION_TYPE_INT, K_HIGHS_OPTION_TYPE_STRING, K_HIGHS_STATUS_ERROR, K_HIGHS_STATUS_OK,
     K_HIGHS_STATUS_WARNING, K_HIGHS_VAR_TYPE_CONTINUOUS, K_HIGHS_VAR_TYPE_INTEGER,
 };
+use rime_algebra::extract::FEASIBLE_SLACK;
 use rime_algebra::milp::{
     MilpError, MilpOptionValue, MilpOracle, MilpProblem, MilpProposal, MilpSolverIdentity,
 };
 
 /// Default HiGHS options whose values affect solver trajectories when not explicitly overridden
-/// by `Passes.oracle` (mirrors `dew.algebra.extract.HIGHS_DEFAULTS`).
-const HIGHS_DEFAULT_OPTIONS: [&str; 7] = [
+/// by caller options (`Passes.oracle`).
+const HIGHS_DEFAULT_OPTIONS: [&str; 13] = [
     "random_seed",
     "parallel",
     "threads",
     "time_limit",
+    "presolve",
     "mip_max_nodes",
+    "mip_rel_gap",
+    "mip_abs_gap",
+    "mip_feasibility_tolerance",
+    "primal_feasibility_tolerance",
+    "dual_feasibility_tolerance",
     "simplex_iteration_limit",
     "ipm_iteration_limit",
 ];
 
-/// Relative feasibility slack matching `dew.algebra.extract.FEASIBLE`.
-const FEASIBLE_SLACK: f64 = 1e-6;
 /// Bump whenever `Feasible` / `ExactSum` verdict-replay semantics change.
 const CHECKER_VERSION: u32 = 1;
+
+fn canonical_option_name(name: &str) -> &str {
+    match name {
+        "disp" => "output_flag",
+        "node_limit" => "mip_max_nodes",
+        other => other,
+    }
+}
 
 /// RAII wrapper owning one `Highs*` handle; destroys it deterministically on drop.
 struct HighsHandle {
@@ -72,14 +85,12 @@ impl HighsHandle {
         // - `disp` (bool) -> HiGHS `output_flag` (bool)
         // - `presolve` (bool) -> HiGHS `presolve` ("on" / "off")
         // - `node_limit` -> HiGHS `mip_max_nodes`
-        let (canonical_name, canonical_val) = match (name, value) {
-            ("disp", MilpOptionValue::Bool(b)) => ("output_flag", MilpOptionValue::Bool(*b)),
-            ("presolve", MilpOptionValue::Bool(b)) => (
-                "presolve",
-                MilpOptionValue::Str(if *b { "on" } else { "off" }.to_owned()),
-            ),
-            ("node_limit", val) => ("mip_max_nodes", val.clone()),
-            (other, val) => (other, val.clone()),
+        let canonical_name = canonical_option_name(name);
+        let canonical_val = match (name, value) {
+            ("presolve", MilpOptionValue::Bool(b)) => {
+                MilpOptionValue::Str(if *b { "on" } else { "off" }.to_owned())
+            }
+            (_, val) => val.clone(),
         };
         let cname = CString::new(canonical_name).map_err(|_| MilpError::InvalidOption {
             name: name.to_owned(),
@@ -341,7 +352,7 @@ impl MilpOracle for HighsOracle {
         let handle = HighsHandle::new()?;
         let mut defaults = Vec::with_capacity(HIGHS_DEFAULT_OPTIONS.len());
         for &name in &HIGHS_DEFAULT_OPTIONS {
-            if options.iter().any(|(k, _)| k == name) {
+            if options.iter().any(|(k, _)| canonical_option_name(k) == name) {
                 continue;
             }
             defaults.push((name.to_owned(), handle.read_option(name)?));
@@ -623,5 +634,64 @@ mod tests {
         assert_eq!(id1, id2);
         assert_eq!(id1.solver_name, "highs");
         assert!(id1.major >= 1);
+        for key in [
+            "presolve",
+            "mip_rel_gap",
+            "mip_abs_gap",
+            "mip_feasibility_tolerance",
+            "primal_feasibility_tolerance",
+            "dual_feasibility_tolerance",
+        ] {
+            assert!(
+                id1.defaults.iter().any(|(k, _)| k == key),
+                "expected {key} in default solver identity"
+            );
+        }
+        let one_opt = vec![("presolve".to_owned(), MilpOptionValue::Bool(false))];
+        let id_one = HighsOracle::global()
+            .identity(&one_opt)
+            .expect("single-option identity");
+        assert_ne!(id1, id_one);
+        assert!(!id_one.defaults.iter().any(|(k, _)| k == "presolve"));
+        assert!(id_one.defaults.iter().any(|(k, _)| k == "mip_rel_gap"));
+
+        let alias_opt = vec![("node_limit".to_owned(), MilpOptionValue::Int(10))];
+        let id_alias = HighsOracle::global()
+            .identity(&alias_opt)
+            .expect("alias-option identity");
+        assert!(!id_alias.defaults.iter().any(|(k, _)| k == "mip_max_nodes"));
+
+        let tight = vec![
+            ("mip_rel_gap".to_owned(), MilpOptionValue::Float(0.0)),
+            ("mip_abs_gap".to_owned(), MilpOptionValue::Float(0.0)),
+            ("mip_feasibility_tolerance".to_owned(), MilpOptionValue::Float(1e-8)),
+            ("presolve".to_owned(), MilpOptionValue::Bool(false)),
+        ];
+        let id_tight = HighsOracle::global().identity(&tight).expect("tight identity");
+        assert_ne!(id1, id_tight);
+        for key in ["presolve", "mip_rel_gap", "mip_abs_gap", "mip_feasibility_tolerance"] {
+            assert!(
+                !id_tight.defaults.iter().any(|(k, _)| k == key),
+                "overridden option {key} must not also appear in defaults"
+            );
+        }
+
+        let tight_prob = MilpProblem {
+            width: 2,
+            cost_vec: vec![2.0, 5.0],
+            row_data: vec![1.0, 1.0],
+            row_indices: vec![0, 1],
+            row_indptr: vec![0, 2],
+            row_lower: vec![1.0],
+            row_upper: vec![f64::INFINITY],
+            integrality: vec![1, 1],
+            var_lower: vec![0.0, 0.0],
+            var_upper: vec![1.0, 1.0],
+        };
+        let prop = HighsOracle::global()
+            .solve(&tight_prob, &tight)
+            .expect("tight solve optimal");
+        assert!((prop.objective - 2.0).abs() < 1e-9);
+        assert!((prop.dual_bound.expect("dual bound") - 2.0).abs() < 1e-8);
     }
 }
