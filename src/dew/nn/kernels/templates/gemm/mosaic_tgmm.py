@@ -84,7 +84,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
 )
 from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
-from dew.nn.kernels.templates.gemm.sides import gradient_whole
+from dew.nn.kernels.templates.gemm.sides import gradient_tiled
 from dew.nn.kernels.templates.gemm.tiling import TGMM, Tiles
 from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS, block_scale_views
 from dew.nn.kernels.templates.product import SCALE_DEPTH
@@ -314,10 +314,9 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     assert not isinstance(partials, tuple)  # one gradient, no cotangents side by side
     summed = partials.reshape(g, tiles.splits, m, n).sum(axis=1)
     # The epilogue on its groups' rows one tile of the output's columns, as a launch's tiles run it, its
-    # side operands laid across the whole gradient.
-    stored = summed if finish is None else finish(summed.reshape(g * m, n), *(
-        side.reshape(g * m, n) for side in gradient_whole(epilogue_operands, epilogue_axes, (g, m, n)))
-    ).reshape(g, m, n)
+    # side operands laid across the whole gradient as its hook takes a tile's (`sides.gradient_tiled`).
+    stored = summed if finish is None else finish(summed.reshape(g * m, n), *gradient_tiled(
+        epilogue_operands, epilogue_axes, (g, m, n))).reshape(g, m, n)
     return stored.astype(out_dtype)
 
 

@@ -160,6 +160,21 @@ def gradient_whole(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -
         for array, axes in zip(arrays, axes_of, strict=True))
 
 
+def gradient_tiled(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -> tuple:
+    """A kernel gradient's epilogue's side operands as its bound hook takes them over the whole gradient of
+    `shape` read as one tile `[groups * depth, width]` (a split's runs' sum's epilogue): each broadcast across
+    the gradient (`gradient_whole`), then as its hook holds it (`axes.hook_axes`): a tile, a row's value a
+    row `[groups * depth]`, or a column's a column `[width]`, as a launch hands its tiles."""
+    groups, depth, width = shape
+    laid = []
+    for whole, held in zip(gradient_whole(arrays, axes_of, shape),
+                           (side_axes_of.hook_axes(each) for each in axes_of), strict=True):
+        tile = whole.reshape(groups * depth, width)
+        rowed, columned = bool({'rows', GROUPS} & set(held)), 'columns' in held
+        laid.append(tile if rowed and columned else tile[:, 0] if rowed else tile[0])
+    return tuple(laid)
+
+
 def matrix_sides(sides: tuple[Side, ...], shape: tuple[int, ...]) -> tuple[tuple, tuple] | None:
     """A matrix's cotangent's sides (`Side(array, dims)`, `dims` the dimensions of the matrix of `shape`,
     `[depth, width]` or `[groups, depth, width]`, it spans in order; none, a scalar's) as its kernel
