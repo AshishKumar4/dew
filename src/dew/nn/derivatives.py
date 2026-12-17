@@ -63,7 +63,6 @@ from dew.nn.derivative_kinds import (
     marked_call_p,
     undeclared,
 )
-from dew.nn.kernels.templates import refusals
 
 if TYPE_CHECKING:
     from dew.algebra.fusion import Recorded
@@ -1182,6 +1181,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
     from dew.nn.kernels import options
+    from dew.nn.kernels.templates import refusals
 
     if refusals.launch_tracing() or any(variable.get() is not None for variable in _UNHELD_WHILE):
         # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds

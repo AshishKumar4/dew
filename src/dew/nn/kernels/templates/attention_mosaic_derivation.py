@@ -19,11 +19,11 @@ from dew._facts import Held
 from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
-    kernel_names,
     attention_algebra as algebra,
     axes,
     band,
     emission,
+    kernel_names,
     mosaic,
     mosaic_sm80,
     refusals,
