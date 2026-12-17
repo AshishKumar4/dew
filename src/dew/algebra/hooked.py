@@ -378,8 +378,10 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
     # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
     bounded = (*read, *(side.read for side in sided), *leaves)
+    # Each formed value by its place among the region's (`structure`'s order), so alike layers share a trace.
     key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.spans) for side in sided),
-           tuple((each.read, each.rows) for each in (*forming, *(() if operand is None else (operand,)))),
+           tuple((places.index(index.producer[each.read]), each.rows)
+                 for each in (*forming, *(() if operand is None else (operand,)))),
            index.structure(bounded, places, (*outputs, *pullback.rest)))
     return Written(places, inputs, (*outputs, *pullback.rest), at, call, key)
 

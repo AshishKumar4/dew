@@ -759,8 +759,9 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         for found in mapped:
             assert_fp32_reduction_bound(found, products, bounds, terms=parts * width)
     none = Hook(mixed, tuple(Side(side.value[:0], side.axes) for side in formed.sides))
-    written, summed = norm_swiglu.formed_statistics(none, dtype=bf16)
-    assert (written.shape, summed.shape) == ((0, *lead[1:], parts, width), (0, *lead[1:]))
+    written, summed, mapped = norm_swiglu.formed_statistics(none, dtype=bf16, table=table)
+    assert (written.shape, summed.shape, mapped.shape) == (
+        (0, *lead[1:], parts, width), (0, *lead[1:]), (0, *lead[1:], table.shape[0]))
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():

@@ -1534,7 +1534,8 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("mix", ["given comb", "comb of the streams", "bf16 product", "tf32 product"])
+@pytest.mark.parametrize("mix", ["given comb", "comb of the streams", "bf16 product", "tf32 product",
+                                 "read raw and rounded"])
 @pytest.mark.parametrize("placed", ["one device", "tokens split"])
 def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams(placed, mix):
     """A hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`, interpreted as an H100 runs it)
@@ -1550,7 +1551,9 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
     digits); one stating TF32's products stays XLA's (`precision.exact_products`). A comb of the streams
     zeroes most rows of the mix, where the step stores the reverse's own cotangent, whose row sums a hooked
     launch's narrower tiles order apart from a plain one's: that step holds check 1 against the step as
-    written."""
+    written. A mix in fp32 its consumers read both as it is and rounded to bf16 is a side of the hook as
+    XLA writes it, its rounding formed in the hook from it: the mix's product kept, never a side whose
+    making the hook's region took."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from reference_error import assert_as_exact
@@ -1570,6 +1573,11 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
                 mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=wide)
             outputs, pull = jax.vjp(lambda each: read(each, pre, scale), streams)
             (dstreams,) = pull(outputs)
+            if mix == "read raw and rounded":
+                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
+                                      preferred_element_type=wide)
+                rounded = residual.astype(narrow).astype(wide)
+                return (dstreams.astype(wide) + residual + rounded).astype(narrow)
             if mix == "tf32 product":
                 residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
                                       preferred_element_type=wide,
@@ -1617,10 +1625,12 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
         elif mix != "tf32 product":
             assert_equal(dew.jit(step)(*drawn(0)), jax.jit(step)(*drawn(0)))
     # Where its hook forms the mix, the reverse reads the comb a pair of streams at a time and the next
-    # streams' cotangent a row's streams (`norm_swiglu`'s parted roles), never the mix; a TF32 mix, the mix.
+    # streams' cotangent a row's streams (`norm_swiglu`'s parted roles), never the mix; a TF32 mix, the mix;
+    # a mix read raw and rounded, the mix twice: as it is, and to form its rounding from.
     sides = {tuple(sorted(each.arguments.arguments["side_parts"])) for each in launches
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
-    assert sides == {("rows",) if mix == "tf32 product" else ("rows", *("values",) * 4)}, sides
+    expected = {"tf32 product": ("rows",), "read raw and rounded": ("rows", "rows")}
+    assert sides == {expected.get(mix, ("rows", *("values",) * 4))}, sides
 
 
 @pytest.mark.mesh(devices=2)
@@ -1740,6 +1750,65 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
           jax.default_matmul_precision(FP32_SUMS),
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         assert_as_exact(dew.jit(step), jax.jit(step), drawn, "the next site's map's reverse", seeds=8)
+
+
+@pytest.mark.parametrize("mapped", ["tf32 map", "per-stream map"])
+def test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_otherwise(mapped):
+    """A hyper-connection's write whose rows' squares are summed beside a product of the widened streams the
+    statistic launch would compute otherwise than the program states: the next site's map stating TF32's
+    products (its fp32 table rounded first, which the launch multiplies whole), or a map of each stream's
+    own columns (`[width, mixes]`, no product of the row flattened): on an H100 (compile-only) its statistic
+    one launch with no table (`statistics._tabled`), the product as written; on a CPU the step as written
+    (`jax.jit`), bit for bit."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.precision import FP32_SUMS, float32_matmul
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(streams, comb, post, output, fn):
+        written = hyper_connections.mix_streams(post, comb, output, streams)
+        if mapped == "tf32 map":
+            # The row flattened and widened, as the next site's mapping reads it.
+            flat = written.reshape(*written.shape[:2], -1).astype(f32)
+            product = float32_matmul(flat, fn.T, precision=jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
+            return written, jnp.sum(jnp.square(flat), axis=-1), product
+        # The streams widened as they are, each stream's own columns mapped.
+        wide = written.astype(f32)
+        product = jnp.einsum("bshw,wm->bshm", wide, fn, preferred_element_type=f32)
+        return written, jnp.sum(jnp.square(wide), axis=(-2, -1)), product
+
+    def quarters(key, shape, low, high):
+        # Quarters: each product, sum and square of the step exact in bf16 or fp32 in any order of its sums.
+        return jax.random.randint(key, shape, low, high).astype(f32) / 4
+
+    streamed = (2, 8, 4, 64)
+    table = (24, math.prod(streamed[2:])) if mapped == "tf32 map" else (streamed[3], 24)
+    keys = jax.random.split(jax.random.key(17599), 5)
+    # A table of fp32 mantissas past TF32's ten bits: its products rounded where TF32 states them.
+    operands = (quarters(keys[0], streamed, -8, 8).astype(bf16), quarters(keys[1], (*streamed[:3], 4), 0, 4),
+                quarters(keys[2], streamed[:3], 0, 8),
+                quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16),
+                quarters(keys[4], table, -4, 4) * (1 + 2.0 ** -20))
+    hopper = MeshSpec().build(compile_only_gpus("sm90", 1))
+    typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
+                  for each in operands)
+    with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS), tuning.seen() as launches):
+        dew.jit(step).trace(*typed)
+    statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
+    assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is None, launches
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS)):
+        assert_equal(dew.jit(step)(*operands), jax.jit(step)(*operands))
 
 
 def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_statistic_launch():
