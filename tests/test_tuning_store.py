@@ -21,16 +21,16 @@ from reference_error import assert_computes_the_oracle
 from tuned import recorded
 
 from dew import _cache
-from dew.nn.kernels import generation, launches, norm_swiglu, tuning, tuning_run
+from dew.nn.kernels import generation, launches, norm_swiglu, pick_store, tuning, tuning_run
 from dew.nn.kernels.templates import attention, launch_names, refusals
 from dew.nn.numerics import Numerics
 from dew.telemetry import compiles
 
 
 def stored(launches: list) -> list:
-    """`launches` written as JSON as the picks store writes each (`tuning_run._launch_json`), and read
+    """`launches` written as JSON as the picks store writes each (`pick_store._launch_json`), and read
     back."""
-    return [tuning_run._launch(json.loads(json.dumps(tuning_run._launch_json(ba)))) for ba in launches]
+    return [pick_store._launch(json.loads(json.dumps(pick_store._launch_json(ba)))) for ba in launches]
 
 
 def _step_launches():
@@ -58,12 +58,12 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_pat
     path = tmp_path / "picks"
     # A superseded derivation can no longer be compared, but its measured configs are still usable.
     kind = jax.devices()[0].device_kind
-    store = json.loads(tuning_run.dumps_picks(kind, picks))
+    store = json.loads(pick_store.dumps_picks(kind, picks))
     store["data"][0]["derived"] = {"dataclass": f"{__name__}:_Removed", "fields": {}}
     path.write_text(json.dumps(store))
     monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(path))
     assert not tuning_run.gaps(kind)
-    read, foreign = tuning_run._read(str(path))
+    read, foreign = pick_store._read(str(path))
     assert not foreign and set(read) == set(expected)
     for (op, _), (ba, _, timings) in read.items():
         [config] = timings
@@ -93,15 +93,15 @@ def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
     ba, derived, other, times = _choice()
 
     def store(timings):
-        tuning_run._store("gpu", {tuning._launch_key(ba): (tuning_run._described(ba), timings)})
+        pick_store._store("gpu", {tuning._launch_key(ba): (pick_store._described(ba), timings)})
         return _cache.kernel_picks_path("gpu")
 
     with monkeypatch.context() as patched:
         patched.setattr(jax, "__version__", "0.0.0.other")
         theirs = store(times)
-    assert tuning_run._read(_cache.kernel_picks_path("gpu")) == ({}, [])
+    assert pick_store._read(_cache.kernel_picks_path("gpu")) == ({}, [])
     path = Path(store(times))
-    assert len(tuning_run._read(theirs)[0]) == 1
+    assert len(pick_store._read(theirs)[0]) == 1
     # A config with a field this checkout rebuilds as a list cannot key a timing.
     data = json.loads(path.read_text())
     foreign = json.loads(path.read_text())["data"][0]
@@ -109,7 +109,7 @@ def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
     data["data"].insert(0, foreign)
     path.write_text(json.dumps(data))
     store(tuning.Timings({derived: ValueError(), other: _timed(0.5)}))
-    read, kept = tuning_run._read(str(path))
+    read, kept = pick_store._read(str(path))
     assert len(read) == 1 and kept == [foreign]
     [gap] = tuning_run.gaps("gpu")
     assert (gap.derived, gap.picked, gap.derived_ms, gap.picked_ms) == (derived, other, 2.0, 0.5)
@@ -382,7 +382,7 @@ def test_a_hook_is_traced_once_while_it_lives_under_one_configuration():
     # launch's hooks).
     launch = hooked.keyed(hooked.bind(TILE, _Hooks(shared, (0,))))
     with compiles.Compiles(None) as again:
-        read = (tuning._identity(hooked), launch.autotuning_cache_key, tuning_run._launch_json(launch))
+        read = (tuning._identity(hooked), launch.autotuning_cache_key, pick_store._launch_json(launch))
     assert _traced(again) == 0 and read[0] == tuning._identity(hooked)
 
     def drawing(tile):

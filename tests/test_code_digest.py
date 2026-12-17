@@ -124,9 +124,10 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     family's template (`mosaic_sm90`) the certification's, and one of the rules or the cost model a stored
     derivation's, which a kernel's dispatch or a scan's derivation leaves (row 16118), as do Dew's products
     (`dew.nn.precision`), which a derivation reads only as the traced programs its key holds apart. An edit
-    of certification's code (`report`, the binaries it reads, the workers only it runs) keeps a launch's
-    stored derivation, its kernel's stored count and the identity its kept lowerings key on, which read its
-    verdicts only as the refused configs their keys hold; one of the launch's code moves its derivation and
+    of certification's code (`report`, the binaries it reads, the workers only it runs) or of the opt-in
+    tuner's measuring (`tuning_run`) keeps a launch's stored derivation, its kernel's stored count and the
+    identity its kept lowerings key on, which read its verdicts only as the refused configs their keys hold
+    and its picks through their store alone (`pick_store`); one of the launch's code moves its derivation and
     lowerings, one of the counting its count. No
     store's code holds an unreviewed dynamic import (none is the whole package's; nothing logged); a module
     importing by a computed name, through an alias of `import_module`, is the whole package's, its site
@@ -165,8 +166,8 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     kernels = package / "nn" / "kernels"
     (kernels / "witnessed.py").write_text(WITNESSED)
     stores = _edited_run(STORES, tree, tmp_path, ())
-    certified = _edited_run(STORES, tree, tmp_path, tuple(kernels / "templates" / name for name in (
-        "report.py", "assembled.py", "lowering_workers.py")))
+    certified = _edited_run(STORES, tree, tmp_path, (kernels / "tuning_run.py", *(
+        kernels / "templates" / name for name in ("report.py", "assembled.py", "lowering_workers.py"))))
     assert certified.pop("certification") != stores.pop("certification")
     assert certified == stores
     launched = _edited_run(STORES, tree, tmp_path, (kernels / "tuning.py",))
