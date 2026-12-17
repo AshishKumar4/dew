@@ -1372,7 +1372,7 @@ class Server:
         pass, the loop's own count among them, which every model and cache runs; refused for a model that
         loops none of its layers, a count outside one to the loop's, and a fewer one its decode runs none of
         (`dew.sampling.text.passes_floor`); over a pool of pages too, whose slots of a row's tokens keep its
-        last pass's entries where the loop's passes share a cache (`kv_cache.kept_rows`, row 17480)."""
+        last pass's entries where the loop's passes share a cache (`kv_retention.kept_rows`, row 17480)."""
         if passes is None:
             return None
         loop = self.model.loop if isinstance(self.model, Looped) else None

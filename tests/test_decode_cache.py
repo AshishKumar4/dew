@@ -418,7 +418,7 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     token and the prompts in one row, each token at its row's count, and over a pool of pages; a later
     round at other counts on the one program its first count compiled (row 17291). Over one cache its
     passes share too, each row's last pass's entries kept at its tokens' slots, through the pages its table
-    names over a pool (`kv_cache.kept_rows`; row 17480: a pool of pages kept no row's own, and a fewer count
+    names over a pool (`kv_retention.kept_rows`; row 17480: a pool of pages kept no row's own, and a fewer count
     was refused at the request)."""
     from steady_state import steady_state
 
@@ -456,7 +456,7 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
     """A looped decoder whose passes share one cache (`Loop.shared_cache`), generating each prompt at its own
     count of passes (`generate`'s `loop_passes`) over a pool of pages (`KVCache(page_size=...)`), draws the
     tokens it draws over a dense cache: each row's last pass's keys and values kept at its tokens' slots,
-    through the pages its table names (`kv_cache.kept_rows`), which a later pass entering the cache as the
+    through the pages its table names (`kv_retention.kept_rows`), which a later pass entering the cache as the
     first pass found it writes no row past its count of (row 17480: a pool of pages kept no row's own, and
     the count was refused over one); and so does one over a pool in host memory under a scan of its layers
     (`KVCache.offloaded`), each token's page moved alone (its review: every pool crossed whole)."""

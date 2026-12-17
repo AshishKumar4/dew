@@ -305,12 +305,13 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
 
 
 def test_a_retention_restores_each_exited_rows_written_slots_where_its_table_places_them():
-    """A retention of each row's last pass over a pool of pages (`kv_cache.kept_rows`, a stopping or counted
+    """A retention of each row's last pass over a pool of pages (`kv_retention.kept_rows`, a stopping or counted
     loop's over a cache its passes share): the slots a call's tokens of an exited row took, after its cursor
     as the call found it, read back from the held pool through the pages its table names, a token crossing
     into its next page among them; every other slot, a row still running's and the pool's rest, as the
     latest pass left it (row 17480's review: an exit's witness left the pooled retention unread)."""
-    from dew.nn.kv_cache import CURSOR, TABLE, CallTokens, kept_rows
+    from dew.nn.kv_cache import CURSOR, TABLE
+    from dew.nn.kv_retention import CallTokens, kept_rows
 
     heads, pages, size, dim = 2, 4, 4, 3
     held_pool = jnp.arange(heads * pages * size * dim, dtype=jnp.float32).reshape(heads, pages, size, dim) + 1
@@ -333,7 +334,7 @@ def test_a_retention_restores_each_exited_rows_written_slots_where_its_table_pla
 
 def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     """A retention of each exited row's last pass in a pool a run's bank keeps in host memory
-    (`kv_cache.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
+    (`kv_retention.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
     compile-only H100, moves a slot at a time between host and device memory: every value it places in either
     memory (`device_put`) is a slot of one layer's page, `[1, heads, 1, 1, head_dim]`, none a page or a
     layer's pool (row 17480's review: each token read its page twice and wrote it back whole)."""
@@ -342,7 +343,8 @@ def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():
     from kernel_compile import compiling_for
 
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kv_cache import CURSOR, TABLE, CallTokens, kept_rows
+    from dew.nn.kv_cache import CURSOR, TABLE
+    from dew.nn.kv_retention import CallTokens, kept_rows
     from dew.nn.programs import equations
 
     layers, heads, pages, size, dim, rows = 2, 2, 8, 4, 16, 2

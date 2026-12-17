@@ -62,7 +62,7 @@ from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, Span
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
-from ..kv_cache import CallTokens, kept_rows
+from ..kv_retention import CallTokens, kept_rows
 from ..moe import pass_weighed, passed_with
 from ..pass_rules import (
     MemoryBank,
@@ -2126,7 +2126,7 @@ class _Passes:
         under `exit_by='row'`; the last its count reaches over a cache its passes share,
         `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
         already `exited` (or past their count), `latest`'s, this pass's, for the rest, a pool of pages at the
-        slots the call's `tokens` `[B, S]` of those rows took (`kv_cache.kept_rows`); a later call's tokens
+        slots the call's `tokens` `[B, S]` of those rows took (`kv_retention.kept_rows`); a later call's tokens
         read each earlier row's last pass's keys, values and states. One cache beside the working one, never
         one a pass (row 13059)."""
         metadata = self.inputs.get('attention_metadata')
