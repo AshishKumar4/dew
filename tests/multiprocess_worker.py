@@ -711,7 +711,9 @@ def mode_legacy_clocks(args) -> dict:
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
                       checkpoints=Checkpoints(str(checkpoint_dir(args.run_dir, args.name)),
                                               local_directory=args.local_dir, local_every=1))
-    state, _, _ = trainer.place()
+    placed, _, _ = trainer.place()
+    # The state the step it is saved as records (`Checkpoints.restore` holds the two alike).
+    state = dataclasses.replace(placed, step=placed.step + 1)
     earlier = jax.jit(functools.partial(_every_knot, held=spec.clock_rows, knots=18, renamed=True))(state)
 
     def split(leaf):
