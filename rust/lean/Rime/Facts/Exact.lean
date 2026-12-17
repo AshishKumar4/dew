@@ -488,15 +488,13 @@ theorem exact_add_spec (s : exact.ExactSum) (x : F64) :
   rintro t ⟨ht, -⟩
   have htv : t.val = 2 ^ 63 := by
     rw [ht, i32_63, u64size, Nat.shiftLeft_eq]; simp
-  step as ⟨z, hzr⟩
-  have hzv : z.val = x.repr.toNat % 2 ^ 63 := by rw [hzr, htv]; rfl
+  apply WP.spec_bind (core.num.U64.is_multiple_of.spec ⟨x.repr⟩ t)
+  intro z hz
   by_cases hz0 : x.repr.toNat % 2 ^ 63 = 0
-  · have hz : z = 0#u64 := u64_eq_lit.mpr (by rw [hzv, hz0]; rfl)
-    rw [if_pos' hz]
+  · rw [if_pos' (show z = true by rw [hz, htv]; exact hz0)]
     simp only [WP.spec_ok, true_and]
     rw [count_zero x hz0, add_zero, emod_limbs]
-  have hz : ¬ z = 0#u64 := fun e => hz0 (by rw [← hzv, u64_eq_lit.mp e]; rfl)
-  rw [if_neg' hz]
+  rw [if_neg' (show ¬ z = true by rw [hz, htv]; exact hz0)]
   apply WP.spec_bind (U64.ShiftRight_IScalar_spec ⟨x.repr⟩ 52#i32 (by decide) (by decide))
   rintro i ⟨hi, -⟩
   step as ⟨biased, hbiased⟩

@@ -20,7 +20,7 @@ const INFINITY_BITS: u64 = 0x7ff0_0000_0000_0000;
 /// in IEEE arithmetic beside it (`non_finite`, `0.0` until one arrives), and once there is one it is
 /// the result: `+inf` and `-inf` make NaN, and NaN stays. The order of the summands never changes
 /// the result, and for non-negative summands a subset never sums to more. Allocation-free.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExactSum {
     limbs: [u64; SUM_LIMBS],
     non_finite: f64,
@@ -32,6 +32,22 @@ impl Default for ExactSum {
             limbs: [0; SUM_LIMBS],
             non_finite: 0.0,
         }
+    }
+}
+
+/// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
+/// counts the summands and `limbs[1..]` keep their bits in order, so a harness compares the
+/// summands two accumulators were fed without the model checker reasoning about the sum.
+#[cfg(kani)]
+impl ExactSum {
+    pub fn kani_record(&mut self, x: f64) {
+        let n = self.limbs[0] as usize;
+        self.limbs[1 + n] = x.to_bits();
+        self.limbs[0] += 1;
+    }
+
+    pub fn kani_unfinished(&self) -> f64 {
+        0.0
     }
 }
 
@@ -55,7 +71,7 @@ impl ExactSum {
         }
         let bits = x.to_bits();
         // A zero of either sign adds nothing (pricing adds every field of a sparse `Work`).
-        if bits % (1 << 63) == 0 {
+        if bits.is_multiple_of(1 << 63) {
             return;
         }
         let biased = (bits >> 52) % 0x800;

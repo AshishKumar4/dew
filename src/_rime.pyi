@@ -1074,6 +1074,8 @@ class RimeEGraph:
         checked: bool = False,
         exact_step_budget: int = ...,
         literals: Sequence[tuple[Sequence[int], str]] | None = None,
+        states: Sequence[tuple[Sequence[int], str]] | None = None,
+        rescaled_ops: Sequence[str] | None = None,
     ) -> DerivationPlanDict: ...
     def extract_priced(
         self,
