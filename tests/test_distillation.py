@@ -506,7 +506,9 @@ def test_a_tiled_distillation_gathers_its_tied_students_table_as_its_products_re
             spec[leaf.shape.index(64)] = "fsdp"
         return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
 
-    with jax.set_mesh(mesh):
+    # At the default precision, a bf16 product's own, where its head reads its table narrowed (the suite's
+    # "highest" reads it whole).
+    with jax.set_mesh(mesh), jax.default_matmul_precision("default"):
         traced = jax.make_jaxpr(functools.partial(student_gradient, objective))(
             jax.tree.map(placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp"))))
     # The student's 64 x 32 embedding, half of it on each device.
