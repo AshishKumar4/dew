@@ -14,7 +14,13 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew._model_types import wrapper
 from dew.batch import POSITIONS_FIELD
-from dew.layout import Coordinates, coordinates as build_coordinates, prefix_sum, token_coordinates
+from dew.layout import (
+    Coordinates,
+    cached_coordinates,
+    coordinates as build_coordinates,
+    prefix_sum,
+    token_coordinates,
+)
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.flops import MissingFlopsCount, counted_flops, parameter_flops
 from dew.nn.inputs import CrossContext, next_position
@@ -513,6 +519,9 @@ class MultimodalTransformer(DecoderWrapper):
         fused as without.
         """
         if decode:
+            # Its real tokens as the language model's cache keeps them (`cached_coordinates`): a laid-out
+            # row's padding places no next token.
+            coordinates = cached_coordinates(coordinates, tokens.shape[:2])
             cursor = cache_variables(self, self._position(tokens.shape[0]))[POSITION]
             valid = (jnp.ones(tokens.shape, bool) if coordinates is None or coordinates.valid is None
                      else coordinates.valid)
