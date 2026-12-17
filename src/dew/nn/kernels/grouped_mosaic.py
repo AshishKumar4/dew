@@ -973,8 +973,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
                                       turns_walk=turned, fits=fits, placed=placed)
 
-        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
-        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken; a gathered
+        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
+        # CTA's 64-row layouts first where they fill no 128-row one (`derivation.paired_first`), each its own
+        # derivation, the first that holds a tile taken; a gathered
         # call's pair's and one CTA's tiles each, its pair's products' too (a fused gate and up's), the one
         # its walk prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most
         # 256 columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection
@@ -984,7 +985,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                   if self._gathered(ba) is not None and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
-            for tried in derivation.paired_first(layouts, rows):
+            for tried in derivation.paired_first(layouts, rows, narrower=True):
                 if (tile := derive(tried)) is not None:
                     tiles.append(tile)
                     if ranked is None:
