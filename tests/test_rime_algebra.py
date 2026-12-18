@@ -324,7 +324,8 @@ def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
     # Observing `0 < c < total_verdicts` is impossible unless this single native call released
     # the GIL between publishing earlier and later verdicts inside the extraction.
     assert any(0 < c < total_verdicts for c in observed_counts), (
-        f"foreground thread never ran mid-extraction: observed={sorted(observed_counts)}, total={total_verdicts}"
+        f"foreground thread never ran mid-extraction: "
+        f"observed={sorted(observed_counts)}, total={total_verdicts}"
     )
 
 

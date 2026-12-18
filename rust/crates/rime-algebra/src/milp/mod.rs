@@ -420,7 +420,7 @@ impl MilpSession {
 
             let fresh = {
                 let Some(problem) = self.pending_step() else {
-                    return Err(AlgebraError::InvalidConfig(
+                    return Err(AlgebraError::ExtractionFailed(
                         "MILP session missing pending step after cache miss/refusal".to_owned(),
                     ));
                 };
