@@ -92,6 +92,12 @@ def scratch():
     return plgpu.SMEM((2, THREADS // WARP), jnp.float32)
 
 
+def together_scratch(count: int):
+    """The shared memory `summed_together`'s warps exchange `count` sums' aggregates through, a warp's
+    each."""
+    return plgpu.SMEM((count, THREADS // WARP), jnp.float32)
+
+
 def ranked_scratch(bits: int):
     """The shared memory `ranked`'s warps exchange their counts through: a decision's `2^bits - 1`
     candidates' counts two to a word (`_count_words`) a warp, two decisions' apart (`Ranked.parity`), so one
@@ -523,6 +529,57 @@ class Summed:
     def __call__(self, ctx, x, ref):
         del ctx
         return _summed(x, ref)
+
+
+def summed_together(values: tuple[jax.Array, ...], exchanged, *, interpret: bool = False
+                    ) -> tuple[jax.Array, ...]:
+    """The sums of each of `values` (fp32 `[T]`s in `blocked(T)`'s layout), scalars, through one exchange:
+    each warp's sum of each staged at its row of `exchanged` (`together_scratch`), one warpgroup barrier, each
+    sum its warps' aggregates `(w0 + w1) + (w2 + w3)`, and one barrier more before `exchanged` is written
+    again. `summed` takes a barrier pair a sum: a row's every sum (an anchored read's two a source) one pair
+    together. Interpreted, each in `summed`'s order (`_tree_summed`), the order the kernel sums in."""
+    if interpret:
+        return tuple(_tree_summed(each) for each in values)
+    scalar = plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=plgpu.Layout.WG_SPLAT(()))
+    together: Callable[..., tuple[jax.Array, ...]] = plgpu.inline_mgpu(
+        arg_types=(*(blocked(each.shape[0]) for each in values), plgpu.RefType()),
+        return_type=tuple(scalar for _ in values),
+    )(SummedTogether(len(values)))
+    return together(*values, exchanged)
+
+
+@dataclasses.dataclass(frozen=True)
+class SummedTogether:
+    """`summed_together`'s body (`plgpu.inline_mgpu`'s, `_summed_together`), keyed by its sums' count."""
+
+    count: int
+
+    def __call__(self, ctx, *arguments):
+        del ctx
+        *arrays, exchanged = arguments
+        return _summed_together(arrays, exchanged)
+
+
+def _summed_together(arrays, exchanged) -> tuple[fa.FragmentedArray, ...]:
+    """`summed_together` in Mosaic GPU's terms: each thread's positions summed in turn, each warp's lanes by
+    their butterfly (`utils.warp_tree_reduce`), each warp's sum stored at its slot with no barrier, then one
+    barrier for them all."""
+    warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
+    for slot, array in enumerate(arrays):
+        [held] = array.registers.flat
+        own = vector.extract(held, [], [0])
+        for position in range(1, ir.VectorType(held.type).shape[0]):
+            own = arith.addf(own, vector.extract(held, [], [position]))
+        memref.store(utils.warp_tree_reduce(own, arith.addf, WARP), exchanged, native.indexed(slot, warp))
+    utils.warpgroup_barrier()
+    totals = []
+    for slot in range(len(arrays)):
+        warps = [memref.load(exchanged, native.indexed(slot, each)) for each in range(THREADS // WARP)]
+        total = arith.addf(arith.addf(warps[0], warps[1]), arith.addf(warps[2], warps[3]))
+        totals.append(fa.FragmentedArray.splat(total, (), is_signed=None))
+    # Every warp's reads before the next sums' writes.
+    utils.warpgroup_barrier()
+    return tuple(totals)
 
 
 def grouped_summed(values: jax.Array, group: int, *, interpret: bool = False) -> jax.Array:

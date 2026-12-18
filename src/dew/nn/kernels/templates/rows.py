@@ -1333,11 +1333,14 @@ class _Columns:
             place = row[:, None], (shift + self.cols)[None, :]
             triton.store(ref.at[place], value.astype(ref.dtype), mask=self._mask(row))
 
-    def total(self, ref, row, tile, k: int, summand) -> None:
-        """A row's summand summed along the tile, written at its tile's sum `k`."""
+    def totals(self, ref, row, tile, summands, exchanged, *, interpret: bool) -> None:
+        """A row's summands each summed along the tile, written at its tile's sums: on the warpgroups all
+        through one exchange (`scan.summed_together`, `exchanged`), one barrier pair a row."""
         if self.direct:
-            ref[row, tile, k] = jnp.sum(summand)
-        else:
+            for k, total in enumerate(scan.summed_together(tuple(summands), exchanged, interpret=interpret)):
+                ref[row, tile, k] = total
+            return
+        for k, summand in enumerate(summands):
             summed = jnp.sum(jnp.where((self.cols < self.width)[None, :], summand, 0), axis=1)
             triton.store(ref.at[row, tile, k], summed, mask=row < self.size)
 
@@ -1384,6 +1387,8 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     tiles = pl.cdiv(width, columns)
     wanted = max(1, (target.multiprocessors or 1) * 4 // tiles)
     direct = warpgroups(target, mosaic) and width % columns == 0 and size > 0
+    # A row's sums on the warpgroups exchanged together (`scan.summed_together`), one barrier pair a row.
+    scratch = (scan.together_scratch(walk.sums),) if direct and walk.sums else ()
     height = 1 if direct else max(1, min(32, capacity // columns))
     blocks = pl.cdiv(size, height)
     programs = min(wanted, blocks)
@@ -1402,7 +1407,8 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         written = refs[given:given + len(walk.outputs)]
         summing = given + len(walk.outputs)
         sums_ref = refs[summing] if walk.sums else None
-        accumulators = refs[summing + bool(walk.sums):]
+        accumulators = refs[summing + bool(walk.sums):len(refs) - len(scratch)]
+        exchanged = refs[-1] if scratch else None
         program = lax.axis_index("rows") if direct else pl.program_id(0)
         tile = lax.axis_index("columns") if direct else pl.program_id(1)
         at = _Columns(direct, size, width, columns, tile * columns)
@@ -1421,8 +1427,8 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
             for ref, (parts, _), tiles_out in zip(written, walk.outputs, outs, strict=True):
                 for part, value in zip(range(parts), tiles_out, strict=True):
                     at.store(ref, row, part * width, value)
-            for k, summand in enumerate(summands):
-                at.total(sums_ref, row, tile, k, summand)
+            if walk.sums:
+                at.totals(sums_ref, row, tile, summands, exchanged, interpret=bool(interpret))
             return tuple(a + at.down(row, c) for a, c in zip(accumulated, contributions, strict=True))
 
         zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
@@ -1464,7 +1470,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         stated = walked_rows(size * tiles, pl.cdiv(size, programs))
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
                               vectors=walk.vectors, scalars=walk.registers, interpret=interpret,
-                              stated=stated)
+                              stated=stated, scratch=scratch)
     else:
         launched = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
                            interpret=interpret)

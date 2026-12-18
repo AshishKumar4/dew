@@ -330,6 +330,31 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
                          "partial offset", scaled=8e-3)
 
 
+def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count():
+    """An anchored read's sums launch (`mixed_anchored_sums`: each source's square and query dot a row)
+    compiled for a compile-only B300: a row's sums exchanged together (`scan.summed_together`), so its
+    warpgroup barriers (`BAR.SYNC`) are as many over four sources as over two, where a barrier pair a sum
+    grew with them (row 17647)."""
+    from dew.nn.kernels.templates import sass
+
+    def barriers(sources: int) -> int:
+        values, at, operands = _operands("anchored", lead=(64,), width=WIDTH, sources=sources, shared=True)
+        specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
+        read = _read("anchored", at, operands, stream=False, interpret=None)
+
+        def step(*sources):
+            return read(sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
+
+        with generation.assumed("sm103"), refusals.scope():
+            executable = lowered_for(step, specs, "sm103").compile()
+        listings = [sass.sass_listing(elf) for binary, elf in assembled.carried_entries(
+            assembled.executable_thunks(executable)) if binary.kernel.startswith("mixed_anchored_sums")]
+        assert len(listings) == 1 and listings[0] is not None, len(listings)
+        return listings[0].count("BAR.SYNC")
+
+    assert barriers(4) == barriers(2), (barriers(2), barriers(4))
+
+
 def test_a_mixed_reads_walk_counts_every_row_it_walks():
     """An anchored read's column walks on an H100, its programs walking many rows each: emission counts each
     walk's work over every row it walks (its row steps marked, its launch stating them), so each 4096 rows
