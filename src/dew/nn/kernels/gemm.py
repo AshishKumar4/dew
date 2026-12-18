@@ -273,8 +273,8 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     names (`generation.chosen`) refuses the product or its hooked call (`selection.KernelRefused`: CUTLASS
     takes no epilogue), where a layer runs its product and its own epilogue apart. Read as a probe,
     reporting, recording and binding nothing (`generation.probing`): the rows, the matrix and the epilogue's
-    side values eval_shape's arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL route the call
-    records. Decided once a key of the operands' and sides' abstract values, the sizes, the sides' axes, the
+    side values eval_shape's arguments, so the hook is called at its own signature alone. Credited by the
+    GROUPED_MATMUL route the call records. Decided once a key of the operands' and sides' abstract values, the sizes, the sides' axes, the
     output's dtype, the precision and the context a kernel is chosen in, where the hook's function is a
     module's own, closure-free (no captured value or user's equality held); probed afresh otherwise."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
