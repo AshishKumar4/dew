@@ -1115,6 +1115,36 @@ def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_nam
     _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
 
 
+def test_an_adapted_mixtures_read_by_each_tokens_time_shifts_on_a_tpus_launch_as_one_group():
+    """An adapted mixture read (no bias: `ResidualReads.anchored` False) whose time rows weigh each token its
+    own (a packed refinement's `[B, S, knots]`), its stream handed in, on a v5e with the grouped launches
+    named: its shift is its adapters' second product's launch, every token one group (`adapted_read.shifted`
+    takes no bias's weights), its epilogue reading the stream it shifts and storing it in the stream's dtype,
+    where no row walk mixes the tokens' rows (a TPU's) and the read once fell to XLA's arithmetic (row
+    17822)."""
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    batch, length, width, knots, rank = 2, 8, 128, 3, 128
+    values = tuple(jax.ShapeDtypeStruct((batch, length, width), jnp.bfloat16) for _ in range(3))
+    at = jax.ShapeDtypeStruct((batch, length, knots), jnp.float32)
+    tables = ReadTables(jax.ShapeDtypeStruct((knots, width), jnp.float32), None,
+                        jax.ShapeDtypeStruct((knots, width, rank), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, rank, width), jnp.float32))
+
+    def read(values, at, tables, state):
+        return anchored_departure(values, (1.0, 0.5, 0.5), at, tables, norm_eps=1e-6, state=state)
+
+    with generation.assumed("v5e"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        jax.eval_shape(read, values, at, tables, values[0])
+    shifts = [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+              and each.arguments.arguments["tokens"].shape == (batch * length, knots * rank)]
+    assert shifts, launched
+    for call in shifts:
+        state, *_ = call["epilogue_operands"]
+        assert state.shape == (batch * length, width) and state.dtype == jnp.bfloat16, call
+        assert call["sizes"].shape == (1,), call
+
+
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     """An adapted residual-read loop's step (`ResidualReads(adapter_rank=8)`, its time rows a batch row's),

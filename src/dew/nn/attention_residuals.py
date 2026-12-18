@@ -813,8 +813,12 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     batch_rows = _batch_rows(at, _leaf(values[0])) if adapted else None
-    batch_routed = batch_rows is not None and _shift_launches(values)
     packed_routed = adapted and batch_rows is None and mixed_sources.walks(values)
+    # A batch row's time rows its product's groups; a mixture's every token's own (a packed refinement's
+    # `[B, S, knots]`) its one group, its shift taking no bias's weights (`adapted_read.shifted`'s `betas`):
+    # where no row walk mixes them per token (a TPU's), its launch's epilogue shifts it (row 17822).
+    grouped = batch_rows is not None or tables.bias is None
+    batch_routed = adapted and grouped and not packed_routed and _shift_launches(values)
     if batch_routed or packed_routed:
         sources = tuple(_formed(value) for value in values) if batch_routed else values
         shifted_partial = (packed_routed and state is not None and _is_partial(values[-1])
@@ -859,8 +863,8 @@ def _formed(source):
 def _batch_rows(at, value) -> int | None:
     """The batch rows an adapted read's time rows `at` weigh alike, each its tokens' (`TimeReads`: `[B, 1,
     rows]`, or a scalar time's `[rows]`, one), as its one product's groups take them (`_adapted_shift`);
-    None where they weigh each token its own (`[B, S, rows]`), which `_adapted_packed_shift` reads on GPUs
-    and XLA's arithmetic otherwise."""
+    None where they weigh each token its own (`[B, S, rows]`), which `_adapted_packed_shift` reads on GPUs,
+    a mixture's shift launch as its one group elsewhere (`anchored_departure`), XLA's arithmetic otherwise."""
     weights = jnp.shape(at)
     if len(weights) == 1:
         return 1
