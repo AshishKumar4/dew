@@ -1553,7 +1553,9 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     # (`_cache.holding`), not its key (row 12296). Not fusion's whole choice context: its trace context holds
     # every context variable set, a call's arrays among them, which this cache, held as long as the body is,
     # would keep alive.
-    key = (scope.deriving, kernels, scope.kernels_key, _cleaned)
+    # The collections around it too (`_cache.collectors_key`): a rewrite made where none collected replays no
+    # weighing's facts.
+    key = (scope.deriving, kernels, scope.kernels_key, _cleaned, _cache.collectors_key())
     fresh = False
 
     def rewrite() -> _Body:
@@ -1600,8 +1602,9 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
             return hit.stamped(closed, prov)
         except _Unstamped:
             return rewrite()
-    # Held with the facts its rewrite read while each answers alike (`_cache.holding`).
-    body = _cache.holding(rewrites, key, resolve, fusion.DECISIONS_HELD)
+    # Held with the facts its rewrite read while each answers alike (`_cache.holding`); made afresh where a
+    # block collects the calls it binds (`_cache.binding`).
+    body = rewrite() if _cache.binding() else _cache.holding(rewrites, key, resolve, fusion.DECISIONS_HELD)
     reused = not fresh
     # Reported where it is written, as its rewrite reported it, and on a reuse its regions' reports too, so a
     # report around the program holds the body's however often it is written (`fusion._traced`'s, a

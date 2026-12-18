@@ -780,6 +780,22 @@ def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     found.extend((context, tuple(_listed(context, made))) for context, made in fresh)
 
 
+def collectors_key() -> tuple:
+    """The collections around a held trace as its key states them, read where it is asked for (a region's
+    written trace, a nested body's rewrite, a marked span's: `dew.algebra.fusion.recorded`'s three): each
+    context collecting replayable facts that holds a collection (`COLLECTING`: what the trace collected is
+    collected again wherever it is taken, `collect_again`), so a trace made where none collected is no
+    weighing's."""
+    return tuple(context for context in COLLECTING if _held_by(context) is not None)
+
+
+def binding() -> bool:
+    """Whether a block around this trace collects the calls its traces bind (`KERNEL_BOUND`'s live bindings,
+    values of the trace that makes them, which no held trace replays): each of `collectors_key`'s held
+    traces is then made afresh, held by none, so every call of it binds where it is made."""
+    return _held_by(KERNEL_BOUND) is not None
+
+
 def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:
     """What a held trace collected apart (`collected_apart`) collected into each context collecting here."""
     for context, made in collected:
