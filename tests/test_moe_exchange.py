@@ -670,16 +670,15 @@ def test_an_exchange_that_may_overflow_holds_across_its_layers_what_one_that_can
 
 
 @pytest.mark.parametrize("dispatch", ["rows", "combined"])
-def test_an_exchange_compiled_for_eight_b300s_that_may_overflow_holds_what_one_that_cannot_holds(dispatch):
+def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_may_take(dispatch):
     """Four layers of an expert exchange (`moe._exchange_shard`, or `moe._exchange_combined`) over eight B300s
     (sm103, compile-only), each layer's experts a grouped product up and down (`jax.lax.ragged_dot`, 64
-    experts of 512 to 256, bf16 banks), 128 tokens a device of 8 routes, its step's gradient compiled: where
-    the routing may overflow (no capacity: up to eight rounds a layer; one program whatever rounds a routing
-    takes, balanced or skewed) its temporaries are within a quarter of the same exchange's whose capacity
-    keeps it to one round. The rounds past the first are one bound loop of the rounds the routing takes
+    experts of 512 to 256, bf16 banks), 128 tokens a device of 8 routes, its step's gradient compiled: its
+    temporaries the same whatever count of rounds its routing may take, two (a capacity of 32 slots an
+    expert) or eight (none). The rounds past the first are one bound loop of the rounds the routing takes
     (`expert_exchange.overflow_rounds`), whose reverse rebuilds the rows it sends and recomputes each round,
-    so no layer holds a round's sent rows, a master or a round's values past its forward (row 17642: a loop
-    over every round a routing may take held each one's reverse's values, and every layer's sent rows)."""
+    so no step holds a round's values past its forward, its working set one round's and its parameters'
+    sums (row 17642: a loop over every round a routing may take held each one's reverse's values)."""
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
 
@@ -716,9 +715,9 @@ def test_an_exchange_compiled_for_eight_b300s_that_may_overflow_holds_what_one_t
         lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3, 4)), shapes, "sm103", placed)
         return lowered.compile().memory_analysis().temp_size_in_bytes
 
-    # A capacity of sixteen slots an expert keeps a pair of devices to its share, 128 slots: one round.
-    overflowing, bounded = temporaries(None), temporaries(16)
-    assert overflowing < 1.25 * bounded, (overflowing, bounded)
+    # A capacity of 32 slots an expert keeps a pair of devices to two shares of 128 slots: two rounds at most.
+    every, two = temporaries(None), temporaries(32)
+    assert every <= 1.02 * two, (every, two)
 
 
 def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
