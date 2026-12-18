@@ -301,16 +301,12 @@ class GRPOObjective(TokenScorer):
         terms = k3_kl(policy, reference) if self.kl_term == "k3" else delta * (0.5 * delta)
         return Ratio(weighted_total(terms, weights)[0], mass)
 
-    # A packed rollout batch's geometry, which the host counts its work by (`real_lengths`, `scored_tokens`,
-    # `model_flops`, `training_flops`): it holds no text field (a PPO actor's count read one, row 17565).
+    # A packed rollout batch's geometry, which the host counts its tokens by (`real_lengths`,
+    # `scored_tokens`): it holds no text field (a PPO actor's count read one, row 17565).
     def _token_geometry(self, batch) -> tuple[np.ndarray, dict]:
         """Its ids (`IDS_KEY`) and its layout as the scorer reads it, on the host (`packed_coordinates`:
         its documents, positions and the shared prompts its chains continue)."""
         return np.asarray(batch[IDS_KEY]), {COORDINATES_FIELD: packed_coordinates(batch, xp=np)}
-
-    def _batch_conditioning(self, batch) -> dict:
-        """None: its rows are conditioned on nothing but their prompts."""
-        return {}
 
     def _prediction_lengths(self, batch, depth: int = 0) -> np.ndarray:
         """Each row's targets the loss scores: its sampled ids (`RESPONSE_MASK_KEY`), no prompt's; it
