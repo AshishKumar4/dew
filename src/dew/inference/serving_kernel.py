@@ -777,7 +777,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                  transforms, stopping, grammar, progress)
     # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
     # its compile finds by its fingerprint and runs, compiling nothing.
-    tune(lambda: program.lower(*arguments, True))
+    stated = (*arguments, True)  # `_stepped`'s last static argument: its weights stated settled
+    tune(lambda: program.lower(*stated))
     compiled, settled = settled_executable(program.compiled, arguments)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats)
@@ -830,12 +831,14 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none. The executable and whether it states
     them."""
-    compiled = compiled_by(*arguments, True)
+    # `_stepped`'s last static argument, whether its weights are stated settled.
+    stated, unstated = (*arguments, True), (*arguments, False)
+    compiled = compiled_by(*stated)
     try:
         compiling.settled_reads(compiled)
     except compiling.SettledWritten as written:
         _log.warning("a serving step reads its weights after each launch's wait: %s", written)
-        return compiled_by(*arguments, False), False
+        return compiled_by(*unstated), False
     return compiled, True
 
 
