@@ -1387,7 +1387,7 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
             # One tile's summands each staged as it is made; several tiles' summed into their accumulators.
             accumulated = (summed(single, values) if single is not None
                            else lax.fori_loop(0, tiles, summing_tile, (zero,) * walk.sums))
-            totals = scan.summed_together(accumulated, exchanged, interpret=bool(interpret))
+            totals = tuple(scan.summed_together(accumulated, exchanged, interpret=bool(interpret)))
             # Its kept values from the row's sums alone, summed in registers.
             kept_sums = (() if keeping is None
                          else tuple(s + k for s, k in zip(sums, keeping[1](totals, values), strict=True)))
