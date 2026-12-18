@@ -491,7 +491,9 @@ def test_an_expert_layer_moves_its_rows_wired_in_a_decode_alone():
         return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
 
     def trained(params):
-        return jnp.sum(layer.apply(params, x, weights, indices).astype(jnp.float32))
+        out = layer.apply(params, x, weights, indices)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(out.astype(jnp.float32))
 
     def decoded(params):
         return layer.apply(params, x, weights, indices, mutable=["cache"])[0]
