@@ -2084,14 +2084,14 @@ class StepPhases(Forwarding):
                  batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
                  opened: Callable[[int], None] = lambda phase: None,
                  shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
-                 staging: PhaseStaging | None):
+                 staging: PhaseStaging | None, shares: int):
         if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
             raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
                              f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
         if tokens is not None and (len(tokens) != len(ends) or any(end is not None for end in ends)):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
-        self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
+        self._make, self._ends, self._opened, self._shares = list(readers), list(ends[:-1]), opened, shares
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
         self._stated: dict[tuple[int, int, bool, str | None], tuple[str, Ends]] = {}
@@ -2258,8 +2258,10 @@ class StepPhases(Forwarding):
         # Its phases named by the rule its phase's reader writes its plan by (`Plan.record`), this Dew's.
         with described_under(PLAN_VERSIONS[-1]):
             identities = [self._identity(index) for index in range(phase + (not unread))]
+        # The count of shares it is read over (`_position.Phased.shares`), which its checkpoint states too.
         return json.dumps({_position.STEP_PHASES: {
             "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
+            "shares": self._shares,
             "identities": identities,
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),

@@ -361,8 +361,9 @@ def shares_proven(position: bytes, count: int) -> bytes:
     """`position`, a read of phases' (`STEP_PHASES`), holding `count`, the shares the checkpoint holding it
     was read over (`Phased.shares`), which its finished phases' identities an earlier Dew saved without it
     are read by (`dew.data.dataset.StepPhases`); whatever reader's position it holds, none on a token
-    clock's boundary among them. A position of any other kind as it is."""
-    if (held := _enveloped(position, STEP_PHASES)) is None:
+    clock's boundary among them. A position of any other kind, or one stating the count it was read over, as
+    it is."""
+    if (held := _enveloped(position, STEP_PHASES)) is None or "shares" in held:
         return position
     return json.dumps({STEP_PHASES: {**held, "shares": count}}).encode()
 
@@ -467,23 +468,28 @@ def replanned(position: bytes, rewrite: Callable[[Mapping[str, object]], Mapping
     """`position` with each data plan's record it holds (`dew.data.plan.Plan.record`) rewritten by `rewrite`,
     through every envelope a Dew read writes, as `place` reads them: a read of phases' own reader's
     (`phased`), a global position's (`decode`; a read of phases' plans each, `_replanned`), a ramp's read's
-    (`ramped`), an elastic or per-share read's (`PLAN`, `per_share_read`); one that holds none as it is."""
+    (`ramped`), an elastic or per-share read's (`PLAN`, `per_share_read`); one that holds none, or whose
+    plans `rewrite` leaves as they are, as it is, byte for byte (row 17627: a share's own position read back
+    from its checkpoint was another's bytes)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
         own = phased(held).position
-        if own is None:
+        moved = own if own is None else replanned(own, rewrite)
+        if moved == own:
             return position
-        moved = base64.b64encode(replanned(own, rewrite)).decode()
-        return json.dumps({STEP_PHASES: {**held, "position": moved}}).encode()
+        return json.dumps({STEP_PHASES: {**held, "position": base64.b64encode(moved).decode()}}).encode()
     if (globally := decode(position)) is not None:
-        if globally.plan is None:
-            return position
-        return encode(dataclasses.replace(globally, plan=_replanned(globally.plan, rewrite)))
+        plan = globally.plan if globally.plan is None else _replanned(globally.plan, rewrite)
+        return position if plan == globally.plan else encode(dataclasses.replace(globally, plan=plan))
     if (read := ramped(position)) is not None:
-        return encode_ramped(dataclasses.replace(read, source=replanned(read.source, rewrite)))
+        source = replanned(read.source, rewrite)
+        return position if source == read.source else encode_ramped(dataclasses.replace(read, source=source))
     if not _dew_read(position) or (shared := per_share_read(position)) is None or PLAN not in shared[1]:
         return position
     elastic, state = shared
-    state = {**state, PLAN: rewrite(record(state[PLAN], "saved data plan"))}
+    plan = record(state[PLAN], "saved data plan")
+    if (rewritten := rewrite(plan)) == plan:
+        return position
+    state = {**state, PLAN: rewritten}
     return json.dumps({REPLICATED: state} if elastic else state).encode()
 
 

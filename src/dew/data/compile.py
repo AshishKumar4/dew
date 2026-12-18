@@ -1654,7 +1654,7 @@ def _compile_phases(
             readers = [functools.partial(loaded.train, partition) for loaded in loaders]
             stated = [functools.partial(_read_stated, loaded, partition) for loaded in loaders]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
-                              stated=stated,
+                              stated=stated, shares=partition.count,
                               opened=lambda index: reading.counted(loaders[index]) and None, shared=shared,
                               tokens=source.ends if tokens else None, staging=staging)
 
