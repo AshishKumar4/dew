@@ -469,10 +469,16 @@ def _varying[Tree](tree: Tree, like: jax.Array) -> Tree:
     """`tree`'s arrays varying over every manual axis `like` varies over (`jax.lax.pcast`), as a loop's
     carry is typed where its body returns it from `like`'s rows; as they are where a map checks no such
     type."""
-    axes = jax.typeof(like).vma
+    axes = _varying_axes(like)
 
     def varied(leaf):
-        missing = tuple(sorted(axes - jax.typeof(leaf).vma))
+        missing = tuple(sorted(axes - _varying_axes(leaf)))
         return jax.lax.pcast(leaf, missing, to="varying") if missing else leaf
 
     return jax.tree.map(varied, tree)
+
+
+def _varying_axes(value: jax.Array) -> frozenset:
+    """The manual axes `value` varies over (its type's `manual_axis_type`), none outside a map."""
+    manual = jax.typeof(value).manual_axis_type
+    return frozenset(() if manual is None else manual.varying)
