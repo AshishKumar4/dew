@@ -783,14 +783,15 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
                    epilogue_sides=hook_sides.gradient_sides(sides))
 
 
-def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = ()):
+def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = (), axes_of: tuple = ()):
     """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
-    follow as a narrow output's do: `grouped_matmul._summed`), given its `sides`' tiles, else its output's
-    `dtype`."""
+    follow as a narrow output's do: `grouped_matmul._summed`), at an `[8, 8]` tile and each of its `sides`'
+    tiles on its axes as every route hands them (`sides.gradient_tile`), else its output's `dtype`."""
     if epilogue is None:
         return dtype
-    return jax.eval_shape(epilogue, *(jax.ShapeDtypeStruct((8, 8), each) for each in (
-        jnp.float32, *(side.dtype for side in sides)))).dtype
+    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct((8, 8), jnp.float32), *(
+        jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, (8, 8)), side.dtype)
+        for side, axes in zip(sides, axes_of, strict=True))).dtype
 
 
 def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
@@ -835,7 +836,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                    else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
         hooks = Hooks(rewrite, axes, epilogue, epilogue_axes, prologue_broadcast=broadcast, ranges=parts)
         # Promoted and summed as a rounding epilogue stores.
-        summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays)
+        summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense,
                                    epilogue_operands=epilogue_arrays)
@@ -888,10 +889,11 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     call = batched.batched_gemm_t(
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pa, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
-                                                     out_dtype=out_dtype, precision=precision,
-                                                     interpret_on_cpu=interpret_on_cpu, epilogue=epilogue),
-        portable, dense=dense, prologue=(prologue, prologue_axes))
+        lambda lf, rf, s, pa, ep, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
+                                                    out_dtype=out_dtype, precision=precision,
+                                                    interpret_on_cpu=interpret_on_cpu, epilogue=epilogue,
+                                                    epilogue_sides=ep),
+        portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes)
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
     # without linearizing `custom_vmap_p` (row 6104).
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable),

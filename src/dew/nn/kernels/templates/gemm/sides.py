@@ -167,12 +167,26 @@ def gradient_tiled(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -
     row `[groups * depth]`, or a column's a column `[width]`, as a launch hands its tiles."""
     groups, depth, width = shape
     laid = []
-    for whole, held in zip(gradient_whole(arrays, axes_of, shape),
-                           (side_axes_of.hook_axes(each) for each in axes_of), strict=True):
+    for whole, axes in zip(gradient_whole(arrays, axes_of, shape), axes_of, strict=True):
         tile = whole.reshape(groups * depth, width)
-        rowed, columned = bool({'rows', GROUPS} & set(held)), 'columns' in held
+        rowed, columned = _held(axes)
         laid.append(tile if rowed and columned else tile[:, 0] if rowed else tile[0])
     return tuple(laid)
+
+
+def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
+    """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
+    gradient, as every launch and XLA's program hand it (`gradient_tiled`): a tile, a row's value a row, or a
+    column's a column (row 17735)."""
+    rowed, columned = _held(axes)
+    return tile if rowed and columned else (tile[0],) if rowed else (tile[1],)
+
+
+def _held(axes: tuple) -> tuple[bool, bool]:
+    """Whether a kernel gradient's epilogue side on `axes` holds a value a row and a value a column of its
+    hook's tile (`axes.hook_axes`)."""
+    held = side_axes_of.hook_axes(axes)
+    return bool({'rows', GROUPS} & set(held)), 'columns' in held
 
 
 def matrix_sides(sides: tuple[Side, ...], shape: tuple[int, ...]) -> tuple[tuple, tuple] | None:
