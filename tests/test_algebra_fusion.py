@@ -661,6 +661,32 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
     assert list(leaf_launches(program.jaxpr)) == [(devices > 1, 6)], program
 
 
+@lowers("sm90")
+def test_an_updates_leaves_past_one_launchs_parameters_run_as_the_fewest_launches_holding_them():
+    """An update over more leaves than one launch's parameters hold (`leaves.LAUNCH_PARAMETER_BYTES`, CUDA's
+    kernel parameter space, which ptxas enforces: a step's update of a 40-layer MoE's leaves under expert and
+    data parallelism) runs on H100s as the fewest launches of as many leaves each whose pointers it holds,
+    no map left to XLA: the program the pass writes, which ptxas compiles where it holds no launch past
+    them (the update's arithmetic each leaf's own, held by check 1 in its one-launch witness,
+    `test_an_updates_maps_alike_over_its_leaves_run_as_one_launch`; a CPU's interpreter compiles a launch of
+    hundreds of leaves past a task's half hour: 60 leaves in 10 s, 829 in none of 1,700)."""
+    from dew.nn.programs import NATIVE_KERNELS, entrywise, equations
+
+    # CUDA's kernel parameter space (12.1 on: 32,764 bytes) of eight-byte pointers, each leaf's three arrays
+    # and two outputs a pointer each: ten leaves past what one launch holds, its own pointers aside.
+    bound = 32764 // 8
+    sizes = ((), *[(16,)] * 3 * (bound // 5 + 10))
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(momentum_updates, kernels=True)
+        program = jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
+    assert not [each for each in program.jaxpr.eqns if entrywise(each.primitive)]
+    # Each launch's pointers its arrays and outputs and Triton's two: two launches, a leaf apart at most.
+    pointers = [len(each.invars) + len(each.outvars) + 2 for each in equations(program.jaxpr)
+                if each.primitive in NATIVE_KERNELS
+                and "leaf_maps" in str(each.params.get("name_and_src_info", each.params.get("name", "")))]
+    assert len(pointers) == 2 and max(pointers) - min(pointers) <= 5 and max(pointers) <= bound, pointers
+
+
 def guarded_momentum_updates(rate, finite, *leaves, chosen=None):
     """`momentum_updates` each of whose new parameters and moments a step keeps only where it was `finite`,
     else the old one, leaf by leaf (`jnp.where`, a jit of JAX's own, as `transaction` keeps a step's
