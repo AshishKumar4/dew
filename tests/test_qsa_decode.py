@@ -804,6 +804,24 @@ def test_a_qsa_selection_walks_each_shards_own_rows_back_along_their_keys():
     assert walks and all(eq.params["in_specs"][0][0] == "fsdp" for eq in walks), walks
 
 
+@pytest.mark.parametrize("field", ["pairwise_mask", "key_runs"])
+def test_a_qsa_layer_called_alone_refuses_a_calls_pairwise_mask_or_key_runs(field):
+    """Row 17778: a QSA layer as its mixer builds it, called alone (not through its decoder block, which
+    refuses a field its layer reads not), refuses a call's pairwise mask or key runs, which may hide a key
+    from one query that sees the keys after it from another (`CausalSelfAttention.reads`), where it ran a
+    pairwise mask as its keys' validity within its documents and read none of the keys it named in another."""
+    from dew.nn.inputs import AttentionMetadata, MixerCall
+    from dew.nn.mixers import MixerContext
+
+    context = MixerContext(emb_features=32, num_heads=2, num_kv_heads=1, head_dim=16, max_seq_len=16)
+    layer = mixers.build("qsa_attention", **QSA_FIELDS).build(context)()
+    x = jax.random.normal(jax.random.key(17778), (1, 4, 32))
+    variables = layer.init(jax.random.key(0), x)
+    stated = {"pairwise_mask": jnp.ones((1, 4, 4), bool), "key_runs": jnp.zeros((1, 4, 1, 2), jnp.int32)}
+    with pytest.raises(ValueError, match=f"does not read the call's {field}"):
+        layer.apply(variables, x, MixerCall(AttentionMetadata(**{field: stated[field]})))
+
+
 def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close():
     """A QSA decoder keeping one window of four, prefilled with two tokens, then a cached call over forks
     (`dew.batch.Forks`): a root token at slot 2 continuing the row's document and a child of four tokens over
