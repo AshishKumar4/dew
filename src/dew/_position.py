@@ -522,29 +522,43 @@ def _held(position: bytes, key: str) -> dict:
     return held
 
 
+def _json_object(position: bytes) -> dict | None:
+    """The JSON object `position` holds, None where its bytes are no JSON or JSON of anything else: what each
+    reading of a position by the envelopes it names reads (`_dew_read`, `dew_owned`, `_enveloped`)."""
+    try:
+        stored = json.loads(position)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return stored if isinstance(stored, dict) else None
+
+
 def _dew_read(position: bytes) -> bool:
     """Whether `position` is a per-share or elastic read's of Dew's own (an object naming its plan, `PLAN`, or
     an elastic read's envelope, `REPLICATED`), which its parser reads strictly (`per_share_read`); not a
     reader's own cursor of another format, a handed batch's count of steps or a custom reader's, which holds
     no plan of Dew's and is its reader's to read (row 17627's review: a share's own cursor was refused)."""
-    try:
-        stored = json.loads(position)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return isinstance(stored, dict) and (PLAN in stored or REPLICATED in stored)
+    stored = _json_object(position)
+    return stored is not None and (PLAN in stored or REPLICATED in stored)
+
+
+def dew_owned(position: bytes) -> bool:
+    """Whether `position` is any Dew read's, an object naming one of its envelopes (a global order's, a
+    ramp's, a phases' or a per-share or elastic read's, `_dew_read`), which its own parser reads strictly,
+    a damaged one refused (`reader_position`); not a reader's own cursor of another format (a handed batch's
+    count of steps, a custom reader's), which another read takes for another lowering's (row 17579's review:
+    a handed batch's count resumed under a ramp was read as a damaged share's)."""
+    stored = _json_object(position)
+    return stored is not None and (_dew_read(position) or not stored.keys().isdisjoint(
+        (ENVELOPE, RAMPED, STEP_PHASES)))
 
 
 def _enveloped(position: bytes, key: str) -> dict | None:
-    """The object `position` holds under dew's `key`, None where it is not JSON or holds no such key; a key
-    it holds of anything but an object refused, a damaged position of that kind, never another kind's (row
-    17501's review: `{"dew_step_phases": null}` was taken for one share's own offset)."""
-    try:
-        stored = json.loads(position)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        # Bytes that are not JSON take the same path as JSON that is not this
-        # envelope, which is the one `decode` promises.
-        stored = None
-    if not isinstance(stored, dict) or key not in stored:
+    """The object `position` holds under dew's `key`, None where it is not JSON or holds no such key (the
+    path bytes that are not JSON take too, the one `decode` promises); a key it holds of anything but an
+    object refused, a damaged position of that kind, never another kind's (row 17501's review:
+    `{"dew_step_phases": null}` was taken for one share's own offset)."""
+    stored = _json_object(position)
+    if stored is None or key not in stored:
         return None
     return dict(record(stored[key], f"the saved data position's {key}"))
 

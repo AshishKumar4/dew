@@ -98,6 +98,37 @@ def test_a_resume_into_phases_that_moved_an_end_the_run_passed_is_refused():
     moved.close()
 
 
+def test_a_finished_phase_saved_before_plans_stated_a_ramps_steps_resumes_as_read(monkeypatch):
+    """A streamed read of two phases, saved in its second, its finished phase identified as a Dew stated it
+    before plans stated a ramp's steps (`dew.data.plan.RAMP_STEPS`), resumed on the same loader, reads what
+    the read never stopped reads: a read of no ramp states none, its phases' identities as they were (row
+    17581's review: every read stated an empty ramp, and a finished phase saved before was refused)."""
+    import importlib
+
+    from dew.data.plan import RAMP_STEPS
+
+    compiled = importlib.import_module("dew.data.compile")
+    made = compiled._training_plan
+
+    def earlier(*args, **kwargs):
+        plan = made(*args, **kwargs)
+        return dataclasses.replace(plan, derived={name: fact for name, fact in plan.derived.items()
+                                                  if name != RAMP_STEPS})
+
+    whole, unstopped = read(compile(chain(3), read="streamed", loading=READ), 7)
+    unstopped.close()
+    with monkeypatch.context() as patched:
+        patched.setattr(compiled, "_training_plan", earlier)
+        first, stopped = read(compile(chain(3), read="streamed", loading=READ), 5)
+        saved = stopped.get_state()
+        stopped.close()
+    resumed = compile(chain(3), read="streamed", loading=READ).train(DataPartition())
+    resumed.set_state(saved)
+    rest, _ = read(None, 2, resumed)
+    resumed.close()
+    assert [phase for _, phase in first] == [Phase(0)] * 3 + [Phase(1)] * 2 and first + rest == whole
+
+
 def member(tag: int, endless: bool = False, rows: int = 48):
     """A corpus of `rows` rows whose ids say they are the `tag`th source's, in id order, of uneven lengths,
     some dropped as too long: a mix's member, which its mix reads again from its start where it runs out,

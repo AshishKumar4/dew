@@ -103,6 +103,43 @@ def every(row) -> bool:
     return True
 
 
+def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_refused(tmp_path, monkeypatch):
+    """A run of batches of 32 ramping from 8 records a step to 32 at once, checkpointed at its first step's 8
+    records by a Dew before plans stated a ramp's steps (`RAMP_STEPS`), resumed under a ramp from 8 by 8, a
+    step of which ends there, its next another: nothing the position holds states the ramp that saved it, so
+    an exact resume is refused, under its own ramp too, and a relaxed one starts its data again and trains on
+    to its steps (row 17581's review: it resumed into the other ramp's steps, on a warning)."""
+    import importlib
+
+    from dew.data.compile import compile
+    from dew.data.dataset import Ramp
+    from dew.data.plan import RAMP_STEPS, PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+    compiled = importlib.import_module("dew.data.compile")
+    made = compiled._training_plan
+
+    def earlier(*args, **kwargs):
+        plan = made(*args, **kwargs)
+        return dataclasses.replace(plan, derived={name: fact for name, fact in plan.derived.items()
+                                                  if name != RAMP_STEPS})
+
+    def fit(ramp: tuple[int, int, int], steps: int, data_resume: str):
+        read = compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32), resume=data_resume)
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
+                          advanced=TrainerAdvanced(data_resume=data_resume))
+        return trainer.fit(ramped(read, Ramp(*ramp)), steps=steps, log_every=1, checkpoint_every=1)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(compiled, "_training_plan", earlier)
+        fit((8, 24, 8), 1, "relaxed")
+    for ramp in ((8, 8, 24), (8, 24, 8)):
+        with pytest.raises(PlanChanged):
+            fit(ramp, 3, "exact")
+    assert int(fit((8, 8, 24), 3, "relaxed").step) == 3
+
+
 def test_a_run_over_a_global_order_resumed_over_an_elastic_read_restarts_or_is_refused(tmp_path):
     """A run over a corpus's global order, checkpointed at its first step, resumed over the same corpus read
     elastically (`Pipeline.elastic`), with no ramp: its position is another lowering's, which a relaxed
@@ -125,14 +162,15 @@ def test_a_run_over_a_global_order_resumed_over_an_elastic_read_restarts_or_is_r
     assert int(fit(elastic, 3, "relaxed").step) == 3
 
 
-@pytest.mark.parametrize("saved", ["a ramp over an elastic read", "a per-share read"])
+@pytest.mark.parametrize("saved", ["a ramp over an elastic read", "a per-share read", "arrays handed whole"])
 def test_a_ramped_run_over_another_read_resumed_over_a_global_order_restarts_or_is_refused(tmp_path, saved):
     """A run whose position is another read's, checkpointed at its first step: its ramp's over an elastic read
-    (`Pipeline.elastic`), or a per-share read's own, its bare cursor (`read="streamed"`), resumed with a ramp
-    over the corpus's global order: its position is another lowering's, which a relaxed resume starts the
-    data again past, training on to its steps, and an exact one refuses (`PlanChanged`, row 17437: the global
-    ramp read the elastic one's position as a global count and refused it plainly; row 17579: it took a
-    per-share read's for damaged bytes, a hard error a relaxed resume ended at too)."""
+    (`Pipeline.elastic`), a per-share read's own, its bare cursor (`read="streamed"`), or a run's handed its
+    arrays whole, its count of steps (`dew.data.handed`), resumed with a ramp over the corpus's global order:
+    its position is another lowering's, which a relaxed resume starts the data again past, training on to
+    its steps, and an exact one refuses (`PlanChanged`, row 17437: the global ramp read the elastic one's
+    position as a global count and refused it plainly; row 17579 and its review: it took a per-share read's,
+    and a handed batch's count, for damaged bytes, a hard error a relaxed resume ended at too)."""
     from dew.data.compile import compile
     from dew.data.dataset import Ramp
     from dew.data.plan import PlanChanged
@@ -148,6 +186,8 @@ def test_a_ramped_run_over_another_read_resumed_over_a_global_order_restarts_or_
 
     if saved == "a per-share read":
         fit(compile(Pipeline(Memory({"x": x})).repeat().batch(32), read="streamed"), 1, "relaxed")
+    elif saved == "arrays handed whole":
+        fit({"x": x[:32]}, 1, "relaxed")
     else:
         elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
         fit(ramped(compile(elastic, resume="relaxed"), ramp), 1, "relaxed")

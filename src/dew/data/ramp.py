@@ -239,16 +239,16 @@ class RampedStream(Forwarding, Cursored):
         reads = "an elastic read" if self._elastic else "a global order"
         place = elastic if self._elastic else counted
         if place is None:
-            # Another read's position, read whole by its own parser (`_position.reader_position`): bytes no
-            # Dew read writes (a stream's own offset into its shard, or damaged ones) a hard error; any other
-            # read's, a per-share read's bare cursor among them, the plan's change, which a relaxed resume
-            # starts the data again past (row 17437: a ramp's over an elastic read resumed over a global order
-            # was read as a global count and refused plainly; row 17579: a per-share read's was taken for
-            # damaged bytes).
-            if elastic is None and counted is None:
+            # Another read's position: a Dew read's read whole by its own parser, a damaged one a hard error
+            # (`_position.reader_position`); it, or a reader's own cursor of another format (a handed batch's
+            # count of steps), the plan's change, which a relaxed resume starts the data again past (row
+            # 17437: a ramp's over an elastic read resumed over a global order was read as a global count and
+            # refused plainly; row 17579 and its review: a per-share read's, and a handed batch's count, were
+            # taken for damaged bytes).
+            if elastic is None and counted is None and _position.dew_owned(state):
                 _position.reader_position(state)
             saved = ("a ramp's over an elastic read" if elastic is not None else "a global record count"
-                     if counted is not None else "a per-share or an elastic read's that no ramp read")
+                     if counted is not None else "another read's, which no ramp read")
             differs = ("ramp",) if self._elastic and counted is None else ("lowering",)
             raise _position.PlanChanged(differs, f"this batch ramp reads {reads}, and the saved position is "
                                         f"{saved}; resume it with the chain and ramp that saved it")

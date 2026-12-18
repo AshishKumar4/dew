@@ -559,9 +559,11 @@ a plan states it since; a position a Dew saved before states it where the checkp
 
 RAMP_STEPS = "ramp_steps"
 """The derived fact a training read whose balance deals by no rule states the steps its batch ramp takes by,
-each its batch from a record, none where it reads no ramp (`dew.data.compile._training_plan`; row 17581): a
-plan states it since, and a position a Dew saved before, which states none, is no evidence of another ramp,
-so it is compared only where the saved plan states one (`Plan.check`)."""
+each its batch from a record (`dew.data.compile._training_plan`; row 17581); a read of no ramp states none. A
+position saved under no ramp resumes under one only as the plan's change, and one a Dew saved before plans
+stated it, whose ramp nothing it holds states, alike: its steps unproven, a relaxed resume starts the data
+again and an exact one is refused (`Plan.check`; row 17581's review: an 8-to-32 ramp's position at record 8
+resumed under 8, 16, 24 and 32)."""
 
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
@@ -1497,10 +1499,6 @@ class Plan:
                         "among microbatches over (WorkBalance.split), and nothing it was read from states "
                         "one: resume it from the checkpoint holding it, or relaxed, which starts the data "
                         "again"))
-            elif name == RAMP_STEPS and name not in previous:
-                # Saved before it was stated: nothing to hold this read's to, which it resumes as.
-                _log.warning("the saved data position states no ramp's steps (one saved before they were "
-                             "stated); it resumes as this read steps, %s", self.derived.get(name))
             elif previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":

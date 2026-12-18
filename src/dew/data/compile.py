@@ -1903,10 +1903,10 @@ def _training_plan(
         # A balance dealing among microbatches deals by the read's shares (`WorkBalance.split`): a position
         # resumed over another count of them would read other rows.
         plan = dataclasses.replace(plan, derived={**plan.derived, BALANCE_SHARES: str(partition.count)})
-    # The steps a ramp takes, each its batch from a record (`DataPartition.ramp`): a balance's dealt by its
-    # rule (`balance_steps`, `dew.data.balance.delivered`), any other read's, none unramped (`RAMP_STEPS`).
+    # The steps a ramp takes (`DataPartition.ramp`): a balance's dealt by its rule (`balance_steps`), any
+    # other read's its own (`RAMP_STEPS`); none unramped, its plan and phases' identities an earlier Dew's.
     dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
-    if "balance" not in plan.rules:
+    if partition.ramp and "balance" not in plan.rules:
         plan = dataclasses.replace(plan, derived={**plan.derived, RAMP_STEPS: dealt})
     elif partition.ramp:
         from dew.data.balance import DELIVERED, delivers
