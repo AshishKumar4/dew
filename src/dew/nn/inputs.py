@@ -466,17 +466,20 @@ def numbered_blocks(tokens: Coordinates, shape: tuple[int, int], block: int) -> 
     """Each token's block of `block` places, counted over its document's real tokens
     (`counted_places`), numbered along its row from 0, a padding slot -1 `[B, S]`: the tokens a block
     router chooses its experts for together (`dew.nn.moe.Router.block_mask`), each row's and each
-    document's own, so a request routes as it does alone and padding votes for none."""
-    counted = counted_places(tokens.segments, tokens.valid, tokens.positions)
+    document's own, so a request routes as it does alone and padding votes for none. The fields are
+    read whole along the sequence for the whole count (`rows_like`), as `counted_places` reads them."""
+    segments, valid = (None if x is None else rows_like(jnp.asarray(x), jnp.asarray(x))
+                       for x in (tokens.segments, tokens.valid))
+    counted = counted_places(segments, valid, tokens.positions)
     cut = jnp.broadcast_to(jnp.arange(shape[1]) if counted is None else counted, shape) // block
     opens = jnp.concatenate([jnp.ones((shape[0], 1), bool), cut[:, 1:] != cut[:, :-1]], axis=1)
-    if tokens.segments is not None:
-        real = jnp.ones(shape, bool) if tokens.valid is None else jnp.broadcast_to(tokens.valid, shape)
-        opens = opens | document_starts(jnp.broadcast_to(jnp.asarray(tokens.segments), shape), real)
+    if segments is not None:
+        real = jnp.ones(shape, bool) if valid is None else jnp.broadcast_to(valid, shape)
+        opens = opens | document_starts(jnp.broadcast_to(segments, shape), real)
     numbered = prefix_sum(opens, dtype=jnp.int32) - 1
-    if tokens.valid is None:
+    if valid is None:
         return numbered
-    return jnp.where(jnp.broadcast_to(tokens.valid, shape), numbered, -1)
+    return jnp.where(jnp.broadcast_to(valid, shape), numbered, -1)
 
 
 def document_reach(segments, valid, places) -> jax.Array:
