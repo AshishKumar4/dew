@@ -642,7 +642,7 @@ def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_sa
 
 def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices_own():
     """`recipe_chain`'s `group_sizes` on rows an Explicit data axis splits: each device's chain over its
-    share of each group (`projections._local_sizes`), value and row gradients its own, the banks' gradients
+    share of each group (`projections.local_sizes`), value and row gradients its own, the banks' gradients
     summed over the devices. Integers: every product and every sum the devices' gradients add exact."""
     rng = np.random.default_rng(37)
     sizes = np.asarray([300, 0, 450, 150])
