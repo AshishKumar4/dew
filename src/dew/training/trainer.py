@@ -2190,13 +2190,13 @@ class Trainer(Generic[Loss, Effects]):
         persistent = unsaved and (run.checkpoint_due or candidate or full
                                   or (final and plan.checkpoint_final))
         # A step whose local copy another save wrote (a resume's from that copy alone, the step's local
-        # cadence's before its evaluation compiled on the live path) saved persistently writes that copy again
-        # as one save with it, the scores published for it either tier's (rows 16520, 17772): whole, a best's
-        # of weights alone too, which the copy it replaces resumes from (its review).
+        # cadence's before its evaluation) saved persistently is one save with that copy, under its save id,
+        # the scores published for it either tier's, the copy as it stands and the persistent write as its
+        # own policy writes it (`Checkpoints.local_save`; rows 16520, 17772).
         held = run.last_local_saved == current or (interval.resumable == current
                                                    and interval.last_saved != current)
-        promoted = persistent and checkpoints.local_directory is not None and held
-        local = promoted or (run.local_due and run.last_local_saved != current)
+        linked = checkpoints.local_save(current) if persistent and held else None
+        local = linked is None and run.local_due and run.last_local_saved != current
         if not persistent and scores and not skipped and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
@@ -2205,10 +2205,10 @@ class Trainer(Generic[Loss, Effects]):
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
-                local=local, persistent=persistent, promoted=promoted,
+                local=local, persistent=persistent, linked=linked,
                 provisional=not final and plan.evaluates,
-                weights_only=persistent and not promoted and not run.checkpoint_due and not run.stopped
-                and not full and not (final and plan.checkpoint_final) and bool(winners)
+                weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
+                and not (final and plan.checkpoint_final) and bool(winners)
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
         if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))

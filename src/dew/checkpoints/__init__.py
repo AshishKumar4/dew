@@ -992,6 +992,8 @@ class Checkpoints:
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, _StepFacts] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
+        # The step and save id of the local copy this process last wrote (`save_local`, `local_save`).
+        self._local_written: tuple[int, str] | None = None
         self._recovery: _Recovery | None = None
         # The digests the save still in flight records, which no kept step lists yet.
         self._frozen_pending: set[str] = set()
@@ -1149,6 +1151,21 @@ class Checkpoints:
         if self._recovering(step) is not None:
             return self._step_metadata(step, local=True).custom_metadata or {}
         return self._header(step, local=True).custom_metadata or {}
+
+    def local_save(self, step: int) -> str | None:
+        """The save id of the local tier's copy of `step`: the one this process wrote (`save_local`), else the
+        copy a resume found there, as its record states it; None where the tier holds none of `step`. A
+        persistent save of the step under it is one save with the copy, the scores published for either the
+        other's too (`dew.training._written`; rows 16520, 17772: a local copy and a later persistent save of
+        its step were two, and a resume from the copy read none of the other's scores)."""
+        if self.local_directory is None:
+            return None
+        if self._local_written is not None and self._local_written[0] == step:
+            return self._local_written[1]
+        if step != self._local_latest():
+            return None
+        held = self._custom_of(step).get("save")
+        return held if isinstance(held, str) else None
 
     def _best_step(self, name: str | None) -> int | None:
         retained = self.kept()
@@ -1854,6 +1871,7 @@ class Checkpoints:
         local = self._open_local()
         for stale in [held for held in local.all_steps() if held >= step]:
             local.delete(stale)
+        self._local_written = (step, identity)
         self._metadata = None
         with region("checkpoint.submit_local"):
             local.save(

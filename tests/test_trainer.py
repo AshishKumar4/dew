@@ -371,24 +371,27 @@ def test_a_local_copy_before_a_live_compile_is_one_save_with_the_steps_persisten
     assert "plateau:val/loss" in published and copied == published, (copied, published)
 
 
-def test_a_best_step_its_local_cadence_copied_first_is_saved_whole_with_its_copy(tmp_path):
+def test_a_best_step_its_local_cadence_copied_first_is_kept_as_its_policy_says_with_its_copy(tmp_path):
     """A run whose warm compiled its validation, its local cadence copying a step its evaluation then ranks
-    best (`Best`, whose winners are kept as weights alone): the step's persistent save is whole, a step a
-    resume continues from, and its local copy is written again with it, one save, read with its late scores
-    (row 17772's review: a save of weights alone replaced the step's only resumable local copy)."""
-    from dew.training import Best
+    best (`Best`, whose winners are kept as weights alone): the step's persistent save keeps its weights
+    alone, as its policy says, one save with the local copy, under that copy's id, so a resume from the copy
+    reads the late scores published for it (row 17772's review: a save of weights alone replaced the step's
+    only resumable local copy, and then it was written whole against its policy)."""
+    from dew.training import Best, Plateau
 
     local = str(tmp_path / "local")
     trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0),
                       checkpoints=Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=2),
                       advanced=LOOSE)
-    trainer.fit(dataset(val=val_batches(3)), steps=3, eval_every=2,
-                best=Best("val/loss", mode="min", weights_only=True), checkpoint_final=False)
+    trainer.fit(dataset(val=val_batches(3)), steps=3, eval_every=2, checkpoint_final=False,
+                best=Best("val/loss", mode="min", weights_only=True),
+                stop=Plateau("loss", evals=10, split="val"))
     with Checkpoints(str(tmp_path / "run")) as persistent, Checkpoints(
             str(tmp_path / "run"), local_directory=local, local_every=2) as both:
         kept = {record.step: record.kind for record in persistent.kept()}
         published, copied = persistent.control(2), both.control(2)
-    assert (kept.get(2), copied) == ("state", published), (kept, copied, published)
+    assert (kept.get(2), "plateau:val/loss" in published, copied) == ("weights", True, published), (
+        kept, copied, published)
 
 
 def test_a_local_copy_before_a_live_compile_whose_persistent_save_lands_short_stands(tmp_path):
