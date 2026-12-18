@@ -325,23 +325,36 @@ def _closed_blocks(visible, keys, *, ratio: int) -> tuple[jax.Array, jax.Array]:
     """`qsa_selection`'s blocks of rows whose queries' visible keys `visible` `[B, S, T]` and raw keys `keys`
     `[B, T, width]` are their own, each named by the key closing it: its first key's slot `[B, T]` and its
     keys' mean `[B, T, width]` (read for keys closing one alone), the `ratio` keys its queries see up to it,
-    each read back from the one after it as the key before that one the last query seeing it sees."""
-    batch, length, total = visible.shape
+    along each key's previous one as the last query seeing it sees it. Summed by doubling: each key's
+    jump `2^j` keys back and the sum of the `2^j` keys from it, its block's `ratio` (and its first key's
+    `ratio - 1` back) taken by their binary digits, `log2(ratio)` passes over the row however wide its
+    blocks, where a walk a key back a pass took `ratio - 1` (127 at a ratio of 128)."""
+    total = visible.shape[2]
     slots = jnp.arange(total, dtype=jnp.int32)
-    last = (length - 1) - jnp.argmax(visible[:, ::-1, :], axis=1)  # the last query that sees each key
+    last = (visible.shape[1] - 1) - jnp.argmax(visible[:, ::-1, :], axis=1)  # the last query seeing each
     upto = jax.lax.cummax(jnp.where(visible, slots, -1), axis=2)
     before = jnp.pad(upto[..., :-1], ((0, 0), (0, 0), (1, 0)), constant_values=-1)
     previous = jnp.take_along_axis(before, last[:, None, :], axis=1)[:, 0]  # [B, T], -1 at the first
-    wide = jnp.promote_types(keys.dtype, jnp.float32)
 
-    def back(_, carried):
-        member, summed = carried
-        member = jnp.take_along_axis(previous, jnp.maximum(member, 0), axis=1)
-        at = jnp.take_along_axis(keys, jnp.maximum(member, 0)[..., None], axis=1)
-        return member, summed + at.astype(wide)
+    def taken(values, at):
+        # A key's entry at its slot `at` `[B, T]` (-1 none: a chain's start, read past by no closing key).
+        at = jnp.maximum(at, 0)
+        return jnp.take_along_axis(values, at[..., None] if values.ndim == 3 else at, axis=1)
 
-    first, summed = jax.lax.fori_loop(0, ratio - 1, back,
-                                      (jnp.broadcast_to(slots, (batch, total)), keys.astype(wide)))
+    # None where the walk stands at each key itself.
+    jump, spans = previous, keys.astype(jnp.promote_types(keys.dtype, jnp.float32))
+    summed, at, first = None, None, None
+    for level in range(ratio.bit_length()):
+        if ratio >> level & 1:
+            part = spans if at is None else taken(spans, at)
+            summed = part if summed is None else summed + part
+            if ratio >> (level + 1):
+                at = jump if at is None else taken(jump, at)
+        if (ratio - 1) >> level & 1:
+            first = jump if first is None else taken(jump, first)
+        if ratio >> (level + 1):
+            spans, jump = spans + taken(spans, jump), taken(jump, jump)
+    first = jnp.broadcast_to(slots, previous.shape) if first is None else first
     return first, (summed / ratio).astype(keys.dtype)
 
 
