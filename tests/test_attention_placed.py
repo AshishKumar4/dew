@@ -683,10 +683,11 @@ def test_a_folded_placed_walk_reads_its_rows_statistics_from_its_rings_alone(fam
         traced = jax.make_jaxpr(backward)(query, key, key, query, _abstract_residuals(query.shape))
     loads = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive.name in ("load", "get")]
     assert loads, "the backward's kernels read their refs"
-    # A row statistic's array, `[batch, heads, queries]` in fp32 (its folded rows stacked, `[batch, heads, 2,
+    # A row statistic's array in fp32, `[batch, heads, queries]` (its folded rows stacked, `[batch, heads, 2,
     # queries]`), where its rings' slots hold a query tile's rows.
+    arrays = {(1, 4, tokens), (1, 4, 2, tokens)}
     read = [eq.invars[0].aval for eq in loads if getattr(eq.invars[0].aval, "dtype", None) == jnp.float32
-            and getattr(eq.invars[0].aval, "shape", (0,))[-1:] == (tokens,)]
+            and tuple(getattr(eq.invars[0].aval, "shape", ())) in arrays]
     assert not read, read
 
 
