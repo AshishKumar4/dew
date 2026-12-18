@@ -1727,18 +1727,19 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
     takes the streams' rows (`WRITTEN`; `implementation` as a norm's), the streams neither formed by a mix
     product and an add apart nor read back for their statistics or the map's product, else XLA's program
     of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a shard each
-    (`_per_shard`), the table whole on each, XLA's program over the mesh as it is. Forward alone: the
-    algebra pass's form of a differentiated step's write."""
+    (`_per_shard`), the table whole on each, XLA's program over the mesh as it is (a shard's rows too where an
+    Explicit axis splits them). Forward alone: the algebra pass's form of a differentiated step's write."""
     at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
     kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
                        implementation)
-    if kernel == 'xla':
-        # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
-        # which a mesh's split of no stated axes leaves none of.
-        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
     order = formed_rows.ordered(at, len(formed.sides))
     count = len(order)
+    if kernel == 'xla' and explicit_spec(formed.sides[at].value) is None:
+        # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
+        # which a mesh's split of no stated axes leaves none of. It lays the rows flat, which JAX refuses of
+        # a row an Explicit axis splits: there each shard's own rows, as the launch's.
+        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
 
     def local(*values):
         given = dict(zip(order, values[:count], strict=True))
