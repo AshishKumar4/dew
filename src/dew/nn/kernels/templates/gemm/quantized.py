@@ -121,17 +121,14 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.m
         yield reduce(span, axis=1)
 
 
-def written_registers(forms: tuple, share: int, chunk: int, sliced: int) -> int:
-    """The fp32 registers a consumer thread holds past its chunk's values while a reduced or summed output's
-    write reads its blocks (`BlockRows`, of `forms`), at a `share` of rows by `chunk` columns staged at once:
-    a block filling no whole slices of its accumulator (`block_spans`) masks the slices its columns touch, a
-    tile of their columns the writer forms, where a block of whole slices reads its registers as they are."""
-    from dew.nn.kernels.templates import resources
+def written_registers(outputs: tuple, share: int, chunk: int) -> int:
+    """The fp32 registers a consumer thread holds past its chunk's values while its staged `outputs`
+    (`outputs`'s) are written, at a `share` of rows by `chunk` columns staged at once: the most any block
+    rows' writer forms (`BlockRows.registers`), none for another output."""
+    from dew.nn.kernels.templates import stores
 
-    masked = [high - low for form in _formed(forms) if form is not None and not (form.packed or form.narrowed)
-              for start, stop, low, high in block_spans(chunk, form.divisor, sliced)
-              if (low, high) != (start, stop)]
-    return -(-share * max(masked, default=0) // resources.THREADS)
+    return max((output.write.registers(share, chunk, output.divisor) for output in outputs
+                if isinstance(output, stores.Output) and isinstance(output.write, BlockRows)), default=0)
 
 
 def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
@@ -317,7 +314,7 @@ class QuantizedRows:
         if self.activation is None or column_local(self.activation):
             # A declared column-local activation (a gated MLP's SwiGLU) computes any fragment of its own
             # tiles as it is, so the codec stays column-local through its binding (`hooks.column_local`): a
-            # tcgen05 launch reads it out a narrower chunk (`pricing.hook_staging`, the pin's 32 columns).
+            # tcgen05 launch reads it out a narrower chunk (`pricing.hook_stagings`, the pin's 32 columns).
             return self
         n = len(inputs)-1 if self.scale_vectors_after is None else self.scale_vectors_after
         sides = inputs[1:1+n]
@@ -533,6 +530,17 @@ class BlockRows:
     summed: bool
     sliced: int
 
+    def registers(self, share: int, chunk: int, block: int) -> int:
+        """The fp32 registers a consumer thread holds past its chunk's values as it writes a `share` of rows
+        by `chunk` columns of `block`-column blocks: a block filling no whole slices (`block_spans`) masks
+        the slices its columns touch, a tile of their columns formed, where a block of whole slices reads
+        its registers as they are."""
+        from dew.nn.kernels.templates import resources
+
+        masked = [high - low for start, stop, low, high in block_spans(chunk, block, self.sliced)
+                  if (low, high) != (start, stop)]
+        return -(-share * max(masked, default=0) // resources.THREADS)
+
     def __call__(self, buffer, piece: jax.Array) -> None:
         fill, reduce = (jnp.float32(0), jnp.sum) if self.summed else (jnp.float32(-jnp.inf), jnp.max)
         rows = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // buffer.shape[0], fill, reduce,
@@ -634,15 +642,16 @@ def _block_chunk(issued: tuple[int, int], unit: int, sliced: int) -> int:
     return piece if piece < columns and piece % unit == 0 else math.lcm(unit, sliced)
 
 
-def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None:
+def forms_refusal(out_forms: tuple | None, config, *, whole: bool, scattered: bool = False) -> str | None:
     """Why a GEMM launch at `config` stores no output in its form (`Hooks.out_forms`), None where it does or
     the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `BlockRows`
     and `paired` write), each reduced output transposed (`BlockRows` writes a block's maxima or sums as its
-    buffer's row, no strided column), and its tiles' shares stored `whole`
-    (a transposed store takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a
-    share's from its first, `stores._aligned_ladder`): a dense call's, or a grouped one's whose groups are
-    whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), not one whose
-    tile's share starts mid-tile; a narrowed output (`Form.narrowed`) where the tile's family stores one
+    buffer's row, no strided column), its rows landing where they are walked (not `scattered`: a scattered
+    output's rows land a row at a time as computed), and a packed row-major output's tiles' shares stored
+    `whole` (its store starts at a share's first row, `stores.staged`): a dense call's, or a grouped
+    one's whose groups are whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's
+    length), not one whose tile's share starts mid-tile, whose transposed outputs store the share's own rows
+    by its threads (`stores.staged`); a narrowed output (`Form.narrowed`) where the tile's family stores one
     (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
     from dew.nn.kernels.templates import bundles
 
@@ -670,8 +679,10 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None
     if any(form is not None and not (form.packed or form.transposed or form.narrowed)
            for form in _formed(out_forms)):
         return "a launch stores a reduced output transposed, a buffer row a block"
-    if not whole:
-        return "an output in a form is a call's whose tiles store whole shares (dense, or whole-tile groups)"
+    if scattered:
+        return "a scattered output's rows land a row at a time as computed, none in a form"
+    if not whole and any(form is not None and not form.transposed for form in _formed(out_forms)):
+        return "a packed output is a call's whose tiles store whole shares (dense, or whole-tile groups)"
     return None
 
 
@@ -708,12 +719,13 @@ def trimmed(outs: tuple, forms: tuple, rows: int | None, columns: int | None = N
     return tuple(one(out, form) for out, form in zip(outs, held, strict=True))
 
 
-def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool) -> tuple[tuple, tuple]:
+def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool,
+                  scattered: bool = False) -> tuple[tuple, tuple]:
     """A `gmm` call's outputs' dtypes and forms (`forms_of`), refused where its tile stores none of them
     (`forms_refusal`): a direct call's as a launch's planning refuses it."""
     typed = tuple(jnp.dtype(dtype) for dtype in dtypes)
     forms = forms_of(out_forms, typed)
-    if (refusal := forms_refusal(forms, config, whole=whole)) is not None:
+    if (refusal := forms_refusal(forms, config, whole=whole, scattered=scattered)) is not None:
         raise ValueError(f"{config}: {refusal}")
     return typed, forms
 

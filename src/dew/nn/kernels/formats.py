@@ -677,16 +677,19 @@ def _mxfp8_decoded(dtype, codes, exponents, invalid):
 def _decode_mxfp8(dtype, codes, exponents, invalid):
     """The codes decoded at their blocks' scales (`_mxfp8_decoded`), linear in the codes
     (`generation.linear_map`): its tangent the same decode at the codes' direction, its transpose the
-    arithmetic narrowed only to the stored code type, at every order."""
+    arithmetic narrowed only to the stored code type, at every order. Its functions close over no traced
+    value (the codes' type read before them), so a launch's body holding the map keys its kernel across
+    processes (`kept_lowerings._hook_key`)."""
     if not jnp.issubdtype(dtype, jnp.inexact):
         return _mxfp8_decoded(dtype, codes, exponents, invalid)
+    stored = codes.dtype
 
     def applied(scales, direction):
         return _mxfp8_decoded(dtype, direction, *scales)
 
     def pulled(scales, cotangent):
         wide = at_least_fp32(dtype)
-        return _mxfp8_scale_arithmetic(wide, cotangent, *scales).astype(codes.dtype)
+        return _mxfp8_scale_arithmetic(wide, cotangent, *scales).astype(stored)
 
     return generation.linear_map(applied, pulled, (exponents, invalid), codes)
 

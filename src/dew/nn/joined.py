@@ -503,8 +503,8 @@ class BesidePlan:
     launches the template's where legal, whatever a receipt measured (`_launching`; base review 760be77fe
     F2)."""
     forward: generation.Route | None = None
-    """The forward's route the selector admitted them by (`gemm.side_by_side`'s, `BesideCase.route`), which
-    their product runs and reports (`gemm`'s `selected`; base review b68fc2382 F5)."""
+    """The forward's route the selector admitted them by (`gemm_route.side_by_side`'s, `BesideCase.route`),
+    which their product runs and reports (`gemm`'s `selected`; base review b68fc2382 F5)."""
 
     def __call__(self) -> tuple[jax.Array, ...]:
         return beside_dense(self)
@@ -522,14 +522,14 @@ def _launching(named: bool):
 
 class BesideCase:
     """The projections of one input `x` as the side-by-side selector reads them (`side_by_side`), each fact
-    formed where a requirement first reads it, in the requirements' order (`BESIDE_SUPPORTS`), so a
-    structural handoff refuses them before their operands are prepared, and every requirement before a
-    launch is asked: their `Projections` (`found`); whether their calls agree in all their columns share but
-    their widths and promote by dtype alone (`agreed`); whether they give one input and kernels of its one
-    dtype (`uniform`); whether any one's 16-bit product rounds once with its fp32 bias (`widened`: XLA's
-    widened product, `dense._rounds_once`, which no launch takes); and whether a launch takes their product
-    side by side (`route`: `gemm.side_by_side`'s forward route, of a device's own rows where a mesh splits
-    them alone, `plan`), its forward and its input gradient independent choices (`gemm.side_by_side`). Its
+    formed where a requirement first reads it, in the requirements' order (`BESIDE_SUPPORTS`), so a structural
+    handoff refuses them before their operands are prepared, and every requirement before a launch is asked:
+    their `Projections` (`found`); whether their calls agree in all their columns share but their widths and
+    promote by dtype alone (`agreed`); whether they give one input and kernels of its one dtype (`uniform`);
+    whether any one's 16-bit product rounds once with its fp32 bias (`widened`: XLA's widened product,
+    `dense._rounds_once`, which no launch takes); and whether a launch takes their product side by side
+    (`route`: `gemm_route.side_by_side`'s forward route, of a device's own rows where a mesh splits them
+    alone, `plan`), its forward and its input gradient independent choices (`gemm_route.side_by_side`). Its
     `choice` the one a call may name them by, None where none does (`concatenated_dense`'s)."""
 
     def __init__(self, projections: Sequence[Dense], x: jax.Array, choice: Choice | None):
@@ -578,6 +578,9 @@ class BesideCase:
 
     @functools.cached_property
     def route(self) -> generation.Route | None:
+        # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
+        from .kernels import gemm_route
+
         inputs, kernels = self.plan.operands.inputs[0], self.plan.operands.kernels
         placement = self.plan.placement
         rows = (placement[2] if placement is not None
@@ -589,7 +592,8 @@ class BesideCase:
         whole = placement is not None or launched_whole(inputs, kernels)
         with _launching(self.plan.named):
             try:
-                return gemm.side_by_side(rows, matrices, inputs.dtype, self.plan.precision, whole=whole)
+                return gemm_route.side_by_side(rows, matrices, inputs.dtype, self.plan.precision,
+                                               whole=whole)
             except KernelRefused as refused:
                 # A kernel the call names refusing their forward side by side: they run apart, the refusal
                 # the selector's reason (`BESIDE_SUPPORTS`' `launched`).
@@ -622,7 +626,7 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
                 row=INHERENT),
     Requirement('launched', lambda case: case.found.recipe or case.route is not None,
                 lambda case: ("no launch takes the projections' product side by side, its forward or its "
-                              "input gradient (`gemm.side_by_side`)"
+                              "input gradient (`gemm_route.side_by_side`)"
                               + ("" if case.refused is None else f": {case.refused}")), row=INHERENT),
 )
 """What one side-by-side product needs to stand in for the projections' own calls

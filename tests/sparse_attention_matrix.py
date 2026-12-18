@@ -11,13 +11,18 @@ from reference_error import assert_as_exact
 from dew.nn import sparse_selection
 from dew.nn.kernels import generation, selection
 
-CHOICES = frozenset({"sparse_attention", "attention_mainloop", "top_k"})
+CHOICES = frozenset({"sparse_attention", "attention_mainloop", "top_k", "indexer_scores", "selected_bits"})
 """The `generation.CHOICES` entries the family runs, which the matrices' own test reads with every other
-family's: the top-k mask that selects a sparse layer's keys (`sparse_selection.TOP_K`) beside its step."""
-KERNELS = {"sparse_attention": frozenset({"template"}), "top_k": frozenset({"mosaic"})}
-"""The non-generic kernels run under test: `sparse_attention`'s template by the cells, and
-`top_k`'s Mosaic GPU kernel by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted
-selection's mask interpreted as an H100's, and compiled for one as a single launch without a spill."""
+family's: the indexer's scores, the top-k mask and the keys' bits that select a sparse layer's keys
+(`sparse_selection.INDEXER_SCORES`, `TOP_K`, `SELECTED_BITS`) beside its step."""
+KERNELS = {"sparse_attention": frozenset({"template"}), "top_k": frozenset({"mosaic"}),
+           "indexer_scores": frozenset({"triton"}), "selected_bits": frozenset({"triton"})}
+"""The non-generic kernels run under test: `sparse_attention`'s template by the cells; `top_k`'s Mosaic GPU
+kernel by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted selection's mask
+interpreted as an H100's, and compiled for one as a single launch without a spill; `indexer_scores`'
+Pallas Triton launch by its interpreted parity with the written scores and its single query's tile; and
+`selected_bits`' Pallas Triton packer by the top-k checks' keys' bits, its own launch on a B300 and its
+placement on an Explicit mesh."""
 
 BATCH, LENGTH, HEADS, RANK, ROPE, TOP_K = 2, 4, 4, 32, 32, 4
 SCALE = (RANK + ROPE) ** -0.5

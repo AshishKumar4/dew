@@ -25,6 +25,7 @@ import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -52,6 +53,7 @@ from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, _Mosaic
 from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates import base
+from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
 
@@ -502,8 +504,17 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
-    if (collected := _cache.KERNEL_WEIGHED.value) is not None:
-        collected.found.append((case.call, route.kernel))
+    collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
+    if collected is not None or bare is not None:
+        # A Mosaic launch's derived tile is its binding's: derived once for both collections.
+        weighed = _weighed(case.call, route.kernel)
+        if collected is not None:
+            collected.facts.append(weighed)
+        if bare is not None:
+            bare.facts.append(weighed if route.kernel == MosaicGmm.name
+                              else _weighed(case.call, route.kernel, bare=True))
+    if (bound := _cache.KERNEL_BOUND.value) is not None:
+        bound.found.append((case.call, route.kernel))
     if finish is not None:
         return finish
     if route.kernel == APART.name:
@@ -516,29 +527,87 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     return functools.partial(implementation, *bound.args, **bound.kwargs)
 
 
+class Weighed(NamedTuple):
+    """A call a weighing collected (`weighed_facts`) as a pass weighing a region reads it
+    (`fused_gemm.hooked_resident`, `fused_gemm.special_forms`): the launch it selected (a template's name,
+    'xla' or `APART`'s), the tile its Mosaic binding derives on the target it was traced for
+    (`Template.derived`; None where it binds none or derives none) and its tokens' dtype. Data alone, taken
+    while the call is bound: no binding, hook or closure of the trace that made it, so a held trace keeps it
+    as it is (`_cache.collecting`)."""
+
+    kernel: str
+    mosaic: tiling.Tiles | None
+    tokens: jnp.dtype | None
+
+
 class _Weighed:
-    """The calls a `weighed` block collected; hashed by identity, as `dew._cache.KERNEL_WEIGHED` keys on
-    it."""
+    """The calls a weighing block collected as data (`facts`, `Weighed`), a held trace's too; hashed by
+    identity, as `dew._cache.KERNEL_WEIGHED` keys on it."""
+
+    def __init__(self) -> None:
+        self.facts: list[Weighed] = []
+
+
+class _Bound:
+    """The calls a `weighed` block's traces bound (`found`); hashed by identity, as `dew._cache.KERNEL_BOUND`
+    keys on it, so the block traces afresh."""
 
     def __init__(self) -> None:
         self.found: list[tuple[base.Call, str]] = []
 
 
+def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
+    """`call`, which selected `kernel`, as a weighing reads it (`Weighed`): its derived tile where its launch
+    is the Mosaic template's, the one a weighing reads (`fused_gemm._mosaic_launch`); with `bare`, its Mosaic
+    binding's whatever its launch, what a hooked launch's residency is judged against (`bare_facts`)."""
+    if (kernel != MosaicGmm.name and not bare) or (bound := call.bound.get(MosaicGmm.name)) is None:
+        return Weighed(kernel, None, None)
+    template, ba = bound
+    return Weighed(kernel, template.derived(ba, generation.gpu_target()),
+                   jnp.dtype(ba.arguments["tokens"].dtype))
+
+
+_cache.collecting(_cache.KERNEL_WEIGHED, "facts")
+_cache.collecting(_cache.KERNEL_BARE, "facts")
+
+
+@contextlib.contextmanager
+def weighed_facts() -> Iterator[list[Weighed]]:
+    """Each call traced in the block that `launched` selects for, in order, as data (`Weighed`), a held
+    trace's too (`_cache.collect_again`): what a pass weighing a region reads of the launches it would make
+    (`fused_gemm.analysis`), whether or not they are built. A fresh collection JAX keys its traces on
+    (`dew._cache.KERNEL_WEIGHED`), so a product traced before traces, and is weighed, again: under JAX
+    0.12.1.post8 a fusion pass's bare product, cached from its first trace, weighed nothing, its residency
+    left unjudged (test_algebra_fusion's neighbour costing a program)."""
+    collected = _Weighed()
+    with _cache.KERNEL_WEIGHED(collected):
+        yield collected.facts
+
+
+@contextlib.contextmanager
+def bare_facts() -> Iterator[list[Weighed]]:
+    """Each call traced in the block that `launched` selects for, in order, its Mosaic binding's tile whatever
+    launch it selects (`Weighed`, `_weighed`'s `bare`), a held trace's too: the bare product a hooked launch's
+    residency is judged against (`fused_gemm.hooked_resident`), on the same bundle whichever launch the bare
+    call takes (`dew._cache.KERNEL_BARE`)."""
+    collected = _Weighed()
+    with _cache.KERNEL_BARE(collected):
+        yield collected.facts
+
+
 @contextlib.contextmanager
 def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     """Each call traced in the block that `launched` selects for, in order, as its templates' bindings
-    (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s): what a pass weighing a
-    region reads of the launches it would make (`fused_gemm.analysis`), whether or not they are built. A
-    fresh collection JAX keys its traces on (`dew._cache.KERNEL_WEIGHED`), so a product traced before traces,
-    and is weighed, again: under JAX 0.12.1.post8 a fusion pass's bare product, cached from its first trace,
-    weighed nothing, its residency left unjudged (test_algebra_fusion's neighbour costing a program)."""
-    collected = _Weighed()
-    try:
-        with _cache.KERNEL_WEIGHED(collected):
-            yield collected.found
-    finally:
-        # The collection a cached trace's key keeps past the block holds none of its calls' operands.
-        collected.found = []
+    (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
+    built: a collection JAX keys every trace on by its identity (`dew._cache.KERNEL_BOUND`), a held one's too,
+    so the block traces each afresh and reads its own trace's calls."""
+    bound = _Bound()
+    with _cache.KERNEL_BOUND(bound):
+        try:
+            yield bound.found
+        finally:
+            # The collection a cached trace's key keeps past the block holds none of its calls' operands.
+            bound.found = []
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
@@ -586,7 +655,8 @@ def _summed(promoted: bool, tokens, out_dtype) -> bool | None:
 
 def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: tuple | None = None, *,
               out_dtype, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
-              dense: bool = False, beside: tuple = (), summed_as=None) -> tuple:
+              dense: bool = False, beside: tuple = (), summed_as=None,
+              epilogue_operands: tuple = ()) -> tuple:
     """The launches, arguments and options of each group's rows of `tokens` transposed times its rows of
     `cotangent`, both of one dtype, with the template's prologue
     (`gemm.gemm_t`); `promoted` and `dense` as `gmm_call`'s; `gather`, a table for either operand
@@ -597,10 +667,14 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     with `cotangent`, each one's gradient an output of the one launch (`mosaic_tgmm.tgmm`'s `beside`: a gated
     MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone; `summed_as`, the
     dtype its sums are stored as where an epilogue rounds them before `out_dtype` (`gemm.gemm_t`'s), which
-    its exact sums follow (`_summed`)."""
+    its exact sums follow (`_summed`); `epilogue_operands`, its epilogue's side operands (`hooks`' axes over
+    the gradient's `groups`, depth `rows` and width `columns`), Mosaic GPU's launch's alone."""
     gather = tgmm_gather(gather)
+    # Positional as the launch binds them: each past the last one given, the ones before it given as none.
+    later = (*((tuple(beside),) if beside or epilogue_operands else ()),
+            *((tuple(epilogue_operands),) if epilogue_operands else ()))
     arguments = (tokens, cotangent, sizes, tuple(prologue_operands),
-                 *(() if gather is None and not beside else (gather,)), *((tuple(beside),) if beside else ()))
+                 *(() if gather is None and not later else (gather,)), *later)
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,
                'exact_sums': _summed(promoted, tokens, summed_as or out_dtype), 'dense': dense}
     return _TGMMS, arguments, options

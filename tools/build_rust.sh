@@ -37,6 +37,12 @@ fi
 key=$({
   described
   cat rust-toolchain.toml 2>/dev/null || true
+  if [ -f licenses/highs-LICENSE ]; then
+    printf 'highs-license='
+    sha256sum licenses/highs-LICENSE
+  else
+    echo 'highs-license=MISSING'
+  fi
   printf 'RUSTFLAGS=%s\nCARGO_ENCODED_RUSTFLAGS=%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
   uname -m
   echo abi3-py312
@@ -71,6 +77,15 @@ if [ ! -f "$kept/$extension" ]; then
       python3 "$tools/sync_tree.py" rust "$home/src/rust" --except target
       if [ -f rust-toolchain.toml ]; then
         cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
+      fi
+      if [ -f licenses/highs-LICENSE ]; then
+        mkdir -p "$home/src/licenses"
+        if [ ! -f "$home/src/licenses/highs-LICENSE" ] || ! cmp -s licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"; then
+          rm -f "$home/src/licenses/highs-LICENSE"
+          cp licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"
+        fi
+      else
+        rm -f "$home/src/licenses/highs-LICENSE"
       fi
       set -- -q --release --locked --manifest-path rust/Cargo.toml -p "$crate"
       if [ -n "${DEW_RUST_GLIBC:-}" ]; then

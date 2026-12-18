@@ -51,6 +51,10 @@ class MixerContext:
     num_kv_heads: int
     head_dim: int
     max_seq_len: int
+    resident_seq_len: int | None = None
+    """The capacity of the cache a narrower clone's cache merges into (a server's prompt prefilled at its
+    width into its resident rows, `CausalTransformer.with_merged_capacity`), whose geometry
+    a layer's leaves that depend on the capacity follow; None where `max_seq_len` is the cache's own."""
     value_head_dim: int | None = None
     """The value heads' width; None is `head_dim`. A narrower value is cached
     at its own width and widened only inside the kernel."""

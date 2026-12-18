@@ -151,24 +151,33 @@ _WHOLE_TEMPLATED: contextvars.ContextVar[list[bool] | None] = _cache.untraced(
     contextvars.ContextVar("whole_templated", default=None))
 
 
-def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None, bool]:
-    """`trace()`'s result, the product the head it scored took (`_head_product` over the states its
+def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
+    """`trace()`'s result and the product the head it scored took (`_head_product` over the states its
     table reads, where `chunked_cross_entropy` or `fused_head_loss` decides it): None where it scored none
     through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
-    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed; and whether
-    each head it scored whole would take the template's gradients tiled (`_noted_template`), none whole
-    reading False."""
+    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
     observed: list[jax.lax.PrecisionLike | None] = []
-    templated: list[bool] = []
-    tokens = _HEAD_PRODUCTS.set(observed), _WHOLE_TEMPLATED.set(templated)
+    token = _HEAD_PRODUCTS.set(observed)
     try:
         traced = trace()
     finally:
-        _HEAD_PRODUCTS.reset(tokens[0])
-        _WHOLE_TEMPLATED.reset(tokens[1])
+        _HEAD_PRODUCTS.reset(token)
     # A head scored through its exact logits notes None, which leaves no one product either way.
     taken = set(observed)
-    return traced, next(iter(taken)) if len(taken) == 1 else None, bool(templated) and all(templated)
+    return traced, next(iter(taken)) if len(taken) == 1 else None
+
+
+def templated_heads[T](trace: Callable[[], T]) -> tuple[T, bool]:
+    """`trace()`'s result and whether each head it scored whole would take the template's gradients tiled
+    (`_noted_template`), none whole or none traced anew (JAX's trace cache) reading False: what a cold fit
+    search reads off its start's loss trace before it lowers any step (`dew.training.memory.tiled_start`)."""
+    templated: list[bool] = []
+    token = _WHOLE_TEMPLATED.set(templated)
+    try:
+        traced = trace()
+    finally:
+        _WHOLE_TEMPLATED.reset(token)
+    return traced, bool(templated) and all(templated)
 
 
 
@@ -758,14 +767,17 @@ def _fused_gradients(states, table, labels, operands, excluded, softcap, columns
 
 def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns, precision,
                     temperature: float, picked: bool, group: tuple[str, ...]) -> None:
-    """Note, where a trace observes its heads (`head_products`), whether this head scored whole would take
+    """Note, where a trace observes its heads (`templated_heads`), whether this head scored whole would take
     the template's gradients tiled (`_fused_gradients`, its tiled backward's own selector, on the operands
-    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`)."""
+    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`). Asked as the
+    step's trace selects, which draws nothing: the loss's shape-only trace it is read off draws
+    (`dew.training.trainer.Trainer._loss_shape`), where every selector takes its generic program."""
     if (held := _WHOLE_TEMPLATED.get()) is not None:
         operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
-        held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
-                                     operands, excluded, softcap, columns, precision, temperature, picked,
-                                     group))
+        with _cache.DRAWING(0):
+            held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
+                                         operands, excluded, softcap, columns, precision, temperature, picked,
+                                         group))
 
 
 def _live(cotangents, live: tuple[int, ...]) -> tuple:
@@ -1392,9 +1404,12 @@ class _Table(NamedTuple):
 def _read_table(head: OutputTable, states: jax.Array) -> _Table:
     """`head`'s table as its products over `states` read it (`_Table`): every head's one read of its table
     (row 17397: a distillation read the stored fp32 matrix past the narrow read and gathered it whole; its
-    review: the narrow read gathered, its ranks' cotangents rounded before they met)."""
+    review: the narrow read gathered, its ranks' cotangents rounded before they met), gathered in the dtype
+    its product takes its operands in (`_operand_dtype`), an untied fp32 table's under the bf16 algorithm
+    bf16 (row 17558: it read no narrow copy, and was gathered in fp32, twice the bytes its product reads)."""
     read, stored = head.product_matrix(states), head.scored_matrix()
-    narrow = read.dtype if narrower(read.dtype, stored.dtype) else None
+    gathered = jnp.dtype(_operand_dtype(_head_product(head, states), read.dtype))
+    narrow = gathered if narrower(gathered, stored.dtype) else None
     if not head.vocab_major:
         read, stored = read.T, stored.T
     return _Table(read, stored, narrow)
@@ -1423,7 +1438,12 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
     if hidden.shape[:-1] != targets.shape or reference.shape[:-1] != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {targets.shape} targets")
-    held, other = _read_table(head, hidden), _read_table(reference_head, reference).read
+    held, reference_read = _read_table(head, hidden), _read_table(reference_head, reference)
+    # The frozen reference's table in the dtype its product reads it in, before a mesh's map gathers it: it
+    # takes no gradient, so no adjoint reads it wider (row 17558's review: an untied fp32 teacher gathered
+    # fp32 to be read in bf16).
+    other = (reference_read.read if reference_read.narrow is None
+             else reference_read.read.astype(reference_read.narrow))
     if held.read.shape[0] != other.shape[0]:
         raise ValueError(f"the KL compares two distributions column by column, and the head scores "
                          f"{held.read.shape[0]} ids where the reference's scores {other.shape[0]}")
@@ -1763,6 +1783,25 @@ def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher
     `[B, S, vocab]` logits, nor a `[B, S, K, features]` gather across blocks. Returns the loss and, over the
     tokens it moves, the share whose ascent agrees with the descent (`oprd/agree_frac`) and the mean
     projection (`oprd/proj_mean`)."""
+    def descent(z, ids, labels, teacher, ascent):
+        return _projected_descent(z, labels, ids, teacher, ascent)
+
+    pieces = ((targets, -1), (teacher_log_probs, 0), (ascent_weights, 0))
+    sums = support_sums(hidden, head, support_ids, pieces, descent, count=4, temperature=temperature)
+    return _projected_result(*sums)
+
+
+def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, count: int,
+                 temperature: float = 1.0) -> tuple[jax.Array, ...]:
+    """`count` sums over each token's support logits: `per_block(z, ids, *pieces)` of a block of tokens'
+    tempered logits `z` `[B, b, K]` of the head's rows for their `support_ids` `[B, S, K]` (-1 on padding),
+    each of `pieces` `(value [B, S, ...], fill)` the block's rows of it, summed over the blocks at the logits'
+    width, at least float32. Only the support's head rows are scored, through the head's own product
+    (`head_product`), a block of tokens at a time within `SUPPORT_BLOCK` entries and rematerialized in the
+    backward pass: no `[B, S, vocab]` logits, nor a `[B, S, K, features]` gather across blocks. The one
+    scan
+    on-policy reverse distillation (`oprd_surrogate_loss`) and score centering (`centered_score_loss`) sum
+    their terms by."""
     hidden = head.states(hidden)
     held = jnp.asarray(head.scored_matrix())
     table = held if head.vocab_major else held.T
@@ -1771,26 +1810,83 @@ def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher
     blocks = -(-width // block)
     pad = blocks * block - width
 
-    def pieces(value, fill):
+    def pieced(value, fill):
         padded = jnp.pad(value, [(0, 0), (0, pad)] + [(0, 0)] * (value.ndim - 2), constant_values=fill)
         return padded.reshape(rows, blocks, block, *value.shape[2:]).swapaxes(0, 1)
 
     @jax.checkpoint
     def chunk(carried, piece):
-        states, labels, ids, teacher, ascent = piece
+        states, ids, *given = piece
         chosen = jnp.maximum(ids, 0)
         logits = head_product('btd,btkd->btk', states, table[chosen], head.precision, compute=head.compute)
         scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
         z = capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
-        sums = _projected_descent(z, labels, ids, teacher, ascent)
+        sums = per_block(z, ids, *given)
         return tuple(each + value.astype(each.dtype) for each, value in zip(carried, sums, strict=True)), None
 
     # The sums carried at the logits' width, at least float32 (a float64 twin's in float64).
     zero = jnp.zeros((), at_least_fp32(jnp.result_type(hidden, table)))
-    read = (pieces(hidden, 0), pieces(targets, -1), pieces(support_ids, -1), pieces(teacher_log_probs, 0),
-            pieces(ascent_weights, 0))
-    sums, _ = jax.lax.scan(chunk, (zero,) * 4, read)
-    return _projected_result(*sums)
+    read = (pieced(hidden, 0), pieced(support_ids, -1), *(pieced(value, fill) for value, fill in pieces))
+    return jax.lax.scan(chunk, (zero,) * count, read)[0]
+
+
+def centered_score_loss(hidden, head: OutputTable, targets, head_ids, head_log_probs, log_probs,
+                        ascent_weights, *, temperature: float = 1.0
+                        ) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Score centering's correction to a policy gradient (Marek and Ryabinin, "Score Centering Stabilizes
+    Off-policy Reinforcement Learning", eq. 8), summed over the tokens: `sum_t c_t sum_{v in H_t} sg(q_v - rho
+    p_v) log p_v`, `H_t` the sampler's head at token `t` (`head_ids` `[B, S, K]`, -1 past it), `q` its
+    probabilities (`head_log_probs`), `p` the policy's, `rho` the sampler's tail mass over the policy's
+    held still, and `c_t` the token's `ascent_weights`, the policy loss's `-d total / d log p_y`: the
+    score's expectation under the sampler subtracted from the policy's ascent `c_t grad log p_y`, so a
+    sampler that drifts from the policy moves it by no constant. Each head entry's log-probability is read
+    as `z_v - z_y + log p_y` from the token's own (`log_probs` `[B, S]`, the policy's likelihood of its
+    `targets`, a negative id ignored), so it is normalized as the policy's likelihood is, derivative and all;
+    the logits `z` of the head and the target scored blockwise as `support_sums` scores them. Returns the
+    correction and the mean of the sampler's tail mass over the tokens it moves (`centering/tail`)."""
+    ids = jnp.concatenate([head_ids, jnp.where(targets >= 0, targets, -1)[..., None]], axis=-1)
+    pieces = ((head_log_probs, -jnp.inf), (log_probs, 0), (ascent_weights, 0))
+    sums = support_sums(hidden, head, ids, pieces, _centered, count=3, temperature=temperature)
+    return _centered_result(*sums)
+
+
+def logits_centered_score_loss(logits, targets, head_ids, head_log_probs, log_probs, ascent_weights, *,
+                               temperature: float = 1.0) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """`centered_score_loss` over a head no matrix gives: `[B, S, vocab]` logits, whose head and target
+    entries are read and tempered in at least float32."""
+    ids = jnp.concatenate([head_ids, jnp.where(targets >= 0, targets, -1)[..., None]], axis=-1)
+    z = jnp.take_along_axis(logits, jnp.maximum(ids, 0), axis=-1)
+    return _centered_result(*_centered(z.astype(at_least_fp32(z.dtype)) / temperature, ids, head_log_probs,
+                                       log_probs, ascent_weights))
+
+
+def _centered(z, ids, sampler, log_probs, ascent):
+    """Score centering's sums over `[..., K + 1]` logits `z` of the head's `K` ids and the target last
+    (`centered_score_loss`): its correction, the sampler's tail mass summed over the tokens it moves, and
+    their count."""
+    wide = at_least_fp32(z.dtype)
+    head, target = ids[..., :-1], ids[..., -1]
+    moving = (target >= 0) & (ascent != 0)
+    valid = (head >= 0) & moving[..., None]
+    gaps = jnp.where(valid, z[..., :-1].astype(wide) - z[..., -1:].astype(wide), 0.0)
+    own = jnp.where(moving, log_probs, 0.0).astype(wide)
+    p = jax.lax.stop_gradient(jnp.where(valid, jnp.exp(gaps + own[..., None]), 0.0))
+    q = jnp.where(valid, jnp.exp(sampler), 0.0)
+    q_tail = jnp.maximum(1.0 - jnp.sum(q, axis=-1), 0.0)
+    p_tail = jnp.maximum(1.0 - jnp.sum(p, axis=-1), 0.0)
+    rho = jnp.where(p_tail > 0, q_tail / jnp.where(p_tail > 0, p_tail, 1.0), 0.0)
+    weights = jax.lax.stop_gradient(jnp.where(moving, ascent.astype(wide), 0.0)[..., None]
+                                    * jnp.where(valid, q - rho[..., None] * p, 0.0))
+    # Each entry's `sg(c (q_v - rho p_v)) log p_v` with `log p_v = (z_v - z_y) + log p_y`, the token's own
+    # log-probability, which every entry shares, added once a token.
+    correction = jnp.sum(weights * gaps) + jnp.sum(jnp.sum(weights, axis=-1) * own)
+    return correction, jnp.sum(jnp.where(moving, q_tail, 0.0)), jnp.sum(moving)
+
+
+def _centered_result(correction, tail, moving) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Score centering's correction and the sampler's mean tail mass over the tokens it moves."""
+    moved = jnp.maximum(moving, 1).astype(correction.dtype)
+    return correction, {"centering/tail": tail.astype(correction.dtype) / moved}
 
 
 def logits_oprd_surrogate_loss(logits, targets, support_ids, teacher_log_probs, ascent_weights, *,

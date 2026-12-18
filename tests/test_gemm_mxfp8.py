@@ -355,14 +355,16 @@ def test_a_pinned_scale_span_its_launch_refuses_is_refused_as_a_pin():
 
 @INTERPRETS
 @pytest.mark.parametrize(("blocks", "span"), [((4,), 1), ((4,), 2), ((4,), 3), ((3, 1, 0, 2), 2),
-                                              ((3, 1, 0, 2), 4)])
+                                              ((3, 1, 0, 2), 4), ((2, 2), None), ((3, 3), None)])
 def test_an_mx_kernel_gradients_scale_rings_hold_a_span_of_its_walks_steps_a_slot(blocks, span):
-    """Row 16429: an MXFP8 kernel gradient, dense (one group of every row, `mosaic_tgmm.tgmm`'s `dense`) or
-    grouped (its group sizes read as it runs, `blocks` 128-row steps each, an empty group among them), pinned
-    on tcgen05 at a tile whose scale rings hold `span` steps a slot, each walk's slots its own
+    """Rows 16429, 17457: an MXFP8 kernel gradient, dense (one group of every row, `mosaic_tgmm.tgmm`'s
+    `dense`) or grouped (its group sizes read as it runs, `blocks` 128-row steps each, an empty group among
+    them), pinned on tcgen05 at a tile whose scale rings hold `span` steps a slot, each walk's slots its own
     (`mosaic.ScaleSpans.ragged`: a walk of fewer steps than a span, or not whole spans, its last slot cut at
-    its last step), interpreted as a B200's, each 32-row block's and each 128-feature tile's scale one or two
-    independently: bitwise the decoded operands' product in XLA, every sum exact."""
+    its last step); or (no `span`) its sizes stated (host constants, walks of two or three steps, which its
+    span's candidates read) at the tile it derives, whichever legal span that holds. Interpreted as a B200's,
+    each 32-row block's and each 128-feature tile's scale one or two independently: bitwise the decoded
+    operands' product in XLA, every sum exact."""
     rng = np.random.default_rng(16430)
     rows = 128 * sum(blocks)
 
@@ -373,19 +375,20 @@ def test_an_mx_kernel_gradients_scale_rings_hold_a_span_of_its_walks_steps_a_slo
 
     lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True)
                 for each in (operand(256), operand(128)))
-    tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)
-    sizes = jnp.asarray([128 * each for each in blocks], jnp.int32)
-    with (generation.assumed("sm100"), tuning.pinned({grouped_quantized.MosaicMxTgmm: tile}),
-          tuning.seen() as launched):
+    pinned = {} if span is None else {
+        grouped_quantized.MosaicMxTgmm: tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)}
+    stated = np.asarray([128 * each for each in blocks], np.int32)
+    with generation.assumed("sm100"), tuning.pinned(pinned), tuning.seen() as launched:
         native = jax.jit(lambda sizes: grouped_quantized.MosaicMxTgmm()(
-            lhs.codes.T, rhs.codes.T, sizes, out_dtype="float32", interpret=True, dense=len(blocks) == 1,
-            mx_scales=(lhs.scales, rhs.scales)))(sizes)
+            lhs.codes.T, rhs.codes.T, stated if span is None else sizes, out_dtype="float32", interpret=True,
+            dense=len(blocks) == 1, mx_scales=(lhs.scales, rhs.scales)))(jnp.asarray(stated))
     with generation.assumed("sm100"), generation.chosen(**{gemm.MXFP8.choice: "xla"}):
         decoded = jax.jit(lambda: gemm.block_scaled_gradient(
             lhs, rhs, jnp.asarray(blocks, jnp.int32), gemm.MXFP8, out_dtype=jnp.float32,
             interpret_on_cpu=True))()
     configs = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-    assert [config.scale_span for config in configs if isinstance(config, tiling.Tiles)] == [span], configs
+    spans = [config.scale_span for config in configs if isinstance(config, tiling.Tiles)]
+    assert len(spans) == 1 and span in (None, *spans), configs
     np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
 
 
@@ -642,7 +645,7 @@ def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_sa
 
 def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices_own():
     """`recipe_chain`'s `group_sizes` on rows an Explicit data axis splits: each device's chain over its
-    share of each group (`projections._local_sizes`), value and row gradients its own, the banks' gradients
+    share of each group (`projections.local_sizes`), value and row gradients its own, the banks' gradients
     summed over the devices. Integers: every product and every sum the devices' gradients add exact."""
     rng = np.random.default_rng(37)
     sizes = np.asarray([300, 0, 450, 150])
@@ -817,3 +820,24 @@ def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage(
         assert stage(functools.partial(fn, live=jnp.int32(32))) is None
         assert stage(functools.partial(fn, tiled=True)) is None
     assert stage(formats.NvFp4Block.quantized) is None
+
+
+def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():
+    """`formats.MxFp8.decoded` (a linear map of its codes, `generation.linear_map`), as a launch's prologue
+    traces it into its body: the body keys its kernel across processes (`kept_lowerings.hooked_program`), the
+    map by the program it lowers as, so two traces of one decode digest alike and a decode to another dtype
+    apart. The map's operation was no key's, and its pullback read the codes' tracer for their dtype: each
+    such kernel was keyed to its process alone (row 17655)."""
+    from dew.nn.kernels.templates import kept_lowerings
+
+    operand = formats.MxFp8.quantized(jax.random.normal(jax.random.key(17655), (128, 64), jnp.bfloat16))
+
+    def keyed(dtype):
+        body = jax.make_jaxpr(lambda codes, scales: formats.MxFp8(codes, scales).decoded(dtype))(
+            operand.codes, operand.scales).jaxpr
+        return kept_lowerings.hooked_program(body)
+
+    (digest, portable), (again, _), (wide, _) = keyed(jnp.bfloat16), keyed(jnp.bfloat16), keyed(jnp.float32)
+    assert portable
+    assert digest == again != wide
+

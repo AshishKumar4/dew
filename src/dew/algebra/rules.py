@@ -123,7 +123,7 @@ class Rules:
     families: tuple[RuleFamily, ...] = ()
     dev: bool = False
     aid: bool = False
-    egglog_source: str | None = None
+    compiled: _rime.RimeCompiledRuleset | None = None
     _rust_depth: int | None = None
     _rust_roots: frozenset[str] | None = None
     _rust_patterns: Mapping[str, frozenset[tuple[tuple[str, int], ...]]] | None = None
@@ -168,7 +168,7 @@ class Rules:
             families,
             dev=dev,
             aid=aid,
-            egglog_source=str(compiled["egglog_source"]),
+            compiled=compiled["compiled"],
             _rust_depth=int(compiled["max_lhs_depth"]),
             _rust_roots=frozenset(str(root) for root in compiled["root_primitives"]),
             _rust_patterns=patterns,
@@ -531,7 +531,6 @@ def _load_sourced_rulesets() -> Rules:
             families=families,
             dev=bool(spec["dev"]),
             aid=bool(spec["aid"]),
-            egglog_source=None,
             _rust_depth=int(spec["max_lhs_depth"]),
             _rust_roots=frozenset(str(root) for root in spec["root_primitives"]),
         )

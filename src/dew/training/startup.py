@@ -323,6 +323,13 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             # record as it reads.
             saved: JSON = {name: value for name, value in training.items()
                            if name not in ("numerics", "products")}
+            # A distillation's frozen teacher computed in the run's recipe before its record named the
+            # recipe it computes in (`teacher_recipe`, row 17561): a record naming none read as the recipe its
+            # numerics state, so a recipe's run resumed with its teacher's targets moved is another
+            # computation.
+            if ("teacher_recipe" in now and "teacher_recipe" not in training
+                    and isinstance(numerics := training.get("numerics"), dict)):
+                saved = {**saved, "teacher_recipe": numerics.get("low_precision")}
         case _:
             dropped, saved = [], training
     return (differing_records(None, None, saved, now) + dropped

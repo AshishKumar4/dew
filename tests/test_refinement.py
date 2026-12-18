@@ -308,7 +308,7 @@ def test_the_term_costs_one_query_of_the_field():
     from dew.batch import FROZEN, freeze, unboxed
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
-    from dew.nn.backbones.looping import handed_copies
+    from dew.nn.backbones.loop_gathering import handed_copies
     from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import placing
     from dew.training import MeshSpec

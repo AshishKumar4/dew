@@ -195,8 +195,20 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                                 itemsize=jnp.dtype(dtype).itemsize, candidate=candidate, launch_of=launch_of,
                                 layouts=layouts, target=target, programs=programs, price_of=price_of,
                                 outputs=outputs, hooked=hooked)
-        held_tile = functools.partial(_held_tile, role=role, row=row, fits=fits, placed=placed.setdefault(
-            (facts, layouts, consumers, programs, sharing), {}))
+        def bound(block_m: int, block_n: int) -> tuple[float, float] | None:
+            # The least price of a row's tiles at every step on every layout, its placement's none: a tile's
+            # price reads its shape (`_tile_cost`), never its ring or its staging. None where the launch's
+            # walk ranks the tiles (its waves read the ring), or the target states no rate.
+            if ranked is not None:
+                return None
+            prices = [price_of(shaped(layout, block_m, block_n, step))
+                      for layout in layouts for step in steps]
+            priced = [each for each in prices if each is not None]
+            return min(priced) if len(priced) == len(prices) else None
+
+        held_tile = functools.partial(_held_tile, role=role, row=row, fits=fits, bound=bound,
+                                      placed=placed.setdefault((facts, layouts, consumers, programs, sharing),
+                                                               {}))
         # Qwen3-8B's gate/up so takes 128 x 128, its 192-wide tile's rows shortened to 64 by its stages
         # (64 x 192 ran slower than 128 x 128). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
@@ -307,7 +319,7 @@ def _scheduled(tiled: Callable, layouts: tuple, consumers: int, programs: int, *
     return min(prices, key=lambda priced_tile: priced_tile[0])[1]
 
 
-def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
+def paired_first(layouts: tuple, rows: int, *, narrower: bool = False) -> tuple[tuple, ...]:
     """Dew: `derived`'s layouts in the order it tries them: those whose products span a pair
     (`mosaic.Transport.pairs_product`, tcgen05's 2-SM MMA) apart and first, where the call's rows hold a
     pair's two row tiles (each CTA's role), then the rest; each its own derivation, the first that holds a
@@ -315,9 +327,17 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
     its columns a CTA. Measured: the 4B's dense products on a B200 ran well below the MMA's rate on one
     CTA's 128 x 128 and 128 x 192 tiles. A hypothesis, not yet measured (rows 5671 and 5363): that one CTA's
     step is shared memory's, its operands passing it twice (staged, then read) at 128 bytes a clock, which
-    the pair halves for the right operand."""
+    the pair halves for the right operand. Where its launch runs them (`narrower`: a GEMM's), one CTA's
+    layouts of a narrower role (`Issuer.role_rows`: tcgen05's 64-row tiles, `mosaic_sm100.RINGS_64`) apart
+    and first where the call's rows fill none of the others' roles (a decode step's experts' few rows a
+    group, which a 128-row tile issues twice the products of), none elsewhere (row 17329)."""
     paired = tuple(layout for layout in layouts if layout.pairs_product)
     alone = tuple(layout for layout in layouts if not layout.pairs_product)
+    widest = max((layout.role_rows for layout in alone), default=0)
+    narrow = tuple(layout for layout in alone if narrower and layout.role_rows < widest)
+    alone = tuple(layout for layout in alone if layout not in narrow)
+    if narrow and rows < widest:
+        return narrow, alone
     if not paired or rows < 2 * paired[0].role_rows:
         return (alone,) if alone else ()
     return (paired, alone) if alone else (paired,)
@@ -404,15 +424,24 @@ def _tile_cost(tile: Tiles, *, family: mosaic.Family, rows: int, width: int, pad
 
 
 def _held_tile(block_n: int, held_rows: int, *, role: int, row: Callable, placed: dict,
-               fits: Callable[[int, int], bool] | None = None) -> tuple["Tiles | None", bool]:
+               fits: Callable[[int, int], bool] | None = None, bound: Callable | None = None,
+               ceiling: tuple[float, float] | None = None) -> tuple["Tiles | None", bool]:
     """`derived`'s tile at a width: of the rows its registers or VMEM hold there (`held_rows`) and each
     shorter by a role, those of a shape `fits` takes where given, the least-priced busy tile their rows place
     (`row`, `_held_row`, each placed once into `placed`) under the shared cost model (`_tile_cost`), and
-    whether it stages deep enough to stay busy; else the first tile a row places short of busy."""
+    whether it stages deep enough to stay busy; else the first tile a row places short of busy. A row whose
+    every tile prices at least the least found (`bound(block_m, block_n)`, its price before any placement:
+    a tile's price reads its shape, never its ring), here or across the widths before (`ceiling`), is
+    placed never: no tile of it is taken, so the planner's placements a derivation spends on its rows
+    (`resources.placed`: 18 of a decode's 22 compile-ahead seconds) go to rows that can win alone."""
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
         if fits is not None and not fits(block_m, block_n):
+            continue
+        least = best[0] if best is not None else ceiling
+        if least is not None and bound is not None and (low := bound(block_m, block_n)) is not None \
+                and low >= least:
             continue
         if (block_m, block_n) not in placed:
             placed[block_m, block_n] = row(block_m, block_n)
@@ -548,7 +577,8 @@ def _best_width(widths: list[tuple[int, int]], held_tile: Callable, side: int, *
     best: tuple[tuple[float, float], Tiles] | None = None
     balanced_price, widest = None, None
     for block_n, held_rows in widths:
-        tile, staged = held_tile(block_n, held_rows)
+        # A width's rows that price no less than the least already found are never placed (`_held_tile`).
+        tile, staged = held_tile(block_n, held_rows, ceiling=None if best is None else best[0])
         widest = block_n if widest is None and tile is not None else widest
         if tile is not None and staged:
             price = price_of(tile)

@@ -310,22 +310,33 @@ def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
     assert kernel["shared"] < (4 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize, kernel
 
 
-@pytest.mark.parametrize("target, length", [("sm103", 4096), ("sm90", 4096), ("sm103", 49)])
-def test_a_training_rows_forward_holds_two_stages_of_its_inputs_in_flight(target, length):
-    """A conv forward over packed documents (Qwen3.5's pieces: a training row's 4,096 tokens, and a 49-token
-    prefill's three whole stages and a token) copies its inputs into shared memory a stage ahead of its walk
-    (`conv._forward_planned`): compiled for a B300 and an H100, its program holds two stages' inputs (each 16
-    tokens and the 3 before them, 512 channels of bf16) and runs unspilled at five programs a multiprocessor.
-    Reading global memory a turn ahead, its loads in flight its registers' few words, a B300 ran a 32k-token
-    row of it at a third of HBM's bandwidth."""
+@pytest.mark.parametrize("target, length, stage",
+                         [("sm103", 4096, 32), ("sm90", 4096, 32), ("sm103", 49, 24)])
+def test_a_training_rows_forward_holds_two_stages_of_its_inputs_in_flight(target, length, stage):
+    """A conv forward over packed documents (Qwen3.5's pieces: a training row's 4,096 tokens, 64 a program,
+    and a 49-token prefill's) copies its inputs into shared memory a stage ahead of its walk
+    (`conv._forward_planned`), its stage the one of its tokens halved that holds the most input bytes in
+    flight (`conv._forward_stages`): compiled for a B300 and an H100, its program holds two slots of `stage`
+    tokens and the 3 before them (512 channels of bf16) and runs unspilled. A 64-token program's 32-token
+    stage holds three programs' 35 KiB slots in flight against five of a 16-token stage's 19 KiB: as compiled,
+    the programs a multiprocessor holds by its registers and its shared memory hold more input bytes in
+    flight than a 16-token stage's five. Reading global memory a turn ahead, its loads in flight its
+    registers' few words, a B300 ran a 32k-token row of it at a third of HBM's bandwidth."""
+    from dew.nn.kernels import targets
     from dew.nn.kernels.targets import TARGETS
-    from dew.nn.kernels.templates import scan
+    from dew.nn.kernels.templates import resources
 
     kernel = _forward_compiled(length, target, packed=True)
-    held = TARGETS[target].multiprocessor.registers
-    staged = 2 * (16 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
-    assert kernel["shared"] >= staged and kernel["spilled"] == 0, kernel
-    assert kernel["cap"] * scan.THREADS * 5 <= held, kernel
+    slot = (stage + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
+    assert kernel["shared"] >= 2 * slot and kernel["spilled"] == 0, kernel
+    device = TARGETS[target]
+    with generation.assumed(target):
+        budget = targets.shared_budget(device)
+        by_shared = max(programs for programs in range(1, device.multiprocessor.resident_blocks + 1)
+                        if kernel["shared"] <= resources.program_shared(budget, programs))
+    resident = min(by_shared, resources.thread_programs(device, kernel["threads"], kernel["registers"]))
+    sixteen = 5 * (16 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
+    assert resident * slot > sixteen, (resident, kernel)
 
 
 def test_a_forward_whose_stages_pass_its_block_walks_at_its_own_registers_share():

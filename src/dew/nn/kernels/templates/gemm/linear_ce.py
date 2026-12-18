@@ -147,12 +147,13 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
     (`Family.persist`'s). `masked`, where the vocabulary is padded to whole tiles, its columns past `vocab`
     left out of the row's sums.
 
-    A tile in tensor memory (`mosaic_sm100.Tcgen05Issuer`) is reduced as tensor memory lays it out natively
-    (`mosaic_sm100.TMEM`: a thread a row, its columns its own registers), read again for its logits' store
-    in the epilogue's layout: no lane exchanges a row's reductions, so a B200's 248320-word head forming its
-    rows' predictions kept its pair tile at 248 registers (its epilogue's layout spilled every tcgen05 tile
-    and stepped the launch down to mma.sync, 4.3x slower). Elsewhere it is reduced as its chunks read out
-    (`Family.chunks`), each stored as it is reduced."""
+    A tile in full-lane tensor memory (`mosaic_sm100.Tcgen05Issuer.native_reads`) is reduced as tensor memory
+    lays it out natively (`mosaic_sm100.TMEM`: a thread a row, its columns its own registers), read again for
+    its logits' store in the epilogue's layout: no lane exchanges a row's reductions, so a B200's 248320-word
+    head forming its rows' predictions kept its pair tile at 248 registers (its epilogue's layout spilled
+    every tcgen05 tile and stepped the launch down to mma.sync, 4.3x slower). Elsewhere (a 64-row tcgen05
+    tile's half-lane accumulators among them) it is reduced as its chunks read out (`Family.chunks`), each
+    stored as it is reduced."""
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
@@ -170,12 +171,15 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
             store(0, chunk.astype(out.dtype), out, (part_row, 0, tiles.share, col_tile + start, tiles.share,
                                                     TMA_ROWS), within=(start, columns))
 
-    native = isinstance(family, mosaic_sm100.Tcgen05Issuer)
-    if isinstance(family, mosaic_sm100.Tcgen05Issuer):
-        for start, (chunk,) in family.chunks(accs):
+    # Full-lane tensor memory's rows reduced in its own layout; any other tile's as its chunks give it (a
+    # 64-row tcgen05 tile's whole, in the WGMMA layout: `Tcgen05Issuer.native_reads`).
+    tensor = family if isinstance(family, mosaic_sm100.Tcgen05Issuer) and family.native_reads else None
+    native = tensor is not None
+    if tensor is not None:
+        for start, (chunk,) in tensor.chunks(accs):
             stored(start, chunk)
-        targets_row = family.rows_of(side_smems[0].at[wg], layout=family.native_row)
-        pieces = _native_pieces(family, accs[0], columns, bias_smem)
+        targets_row = tensor.rows_of(side_smems[0].at[wg], layout=tensor.native_row)
+        pieces = _native_pieces(tensor, accs[0], columns, bias_smem)
     else:
         targets_row = family.side_tile(side_smems[0].at[wg], ("rows",))
         pieces = _read_pieces(family, accs, bias_smem, stored)

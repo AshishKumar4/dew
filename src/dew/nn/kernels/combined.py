@@ -139,8 +139,15 @@ def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[
     weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform."""
     wide = at_least_fp32(product.dtype, operand.dtype, combined.weights.dtype)
     (per_slot,) = widened_reduction(_slot_sums, product.astype(wide), operand.astype(wide))
-    weights = per_slot[combined.table.ravel()].reshape(combined.table.shape).astype(combined.weights.dtype)
-    return scaled(product, combined.scales), weights
+    return scaled(product, combined.scales), routed_weights(per_slot, combined)
+
+
+def routed_weights(per_slot: jax.Array, combined: Combined) -> jax.Array:
+    """Each route's weight's cotangent (`[tokens, top_k]`) from its slot's (`per_slot`, `[slots]` in the
+    product's row order: its row of the input gradient's product against the operand's, summed at the
+    working width), at its token's place (`Combined.table`), rounded once to the weights' dtype: `pulled`'s,
+    and an input gradient's epilogue's summed by its blocks (`gemm_route.combined_pulled`)."""
+    return per_slot[combined.table.ravel()].reshape(combined.table.shape).astype(combined.weights.dtype)
 
 
 def _slot_sums(product: jax.Array, operand: jax.Array) -> tuple[jax.Array]:

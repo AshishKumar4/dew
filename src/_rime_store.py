@@ -15,17 +15,22 @@ from pathlib import Path
 
 import _rime
 
-_VERDICT_STEM_RE = re.compile(r"[0-9a-f]{40}")
+_JSON_VERDICT_STEM_RE = re.compile(r"[0-9a-f]{40}")
+_BIN_VERDICT_STEM_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def verify_verdict_path(raw_path: str) -> tuple[bool, str | None]:
-    """Validates one candidate verdict path (`verdicts/<40-hex>.json`) via `_rime`."""
+    """Validates one verdict path (`verdicts/<64-hex>.bin` or `verdicts/<40-hex>.json`) via `_rime`."""
     path = Path(raw_path)
-    if (
-        path.parent.name != "verdicts"
-        or path.suffix != ".json"
-        or _VERDICT_STEM_RE.fullmatch(path.stem) is None
-    ):
+    if path.parent.name != "verdicts":
+        return False, "not a verdict"
+    if path.suffix == ".bin":
+        if _BIN_VERDICT_STEM_RE.fullmatch(path.stem) is None:
+            return False, "not a verdict"
+    elif path.suffix == ".json":
+        if _JSON_VERDICT_STEM_RE.fullmatch(path.stem) is None:
+            return False, "not a verdict"
+    else:
         return False, "not a verdict"
     if _rime.algebra_store_verify_verdict_file(path.stem, raw_path):
         return True, None

@@ -855,12 +855,19 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent
     The warp's lanes are its one program: the body's warp syncs, which make a lane's fill seen by the
     others, are its own statement, not an event."""
     del extent_of
-    _, _, slot, barrier, _, _, *ahead = located
+    _, _, slot, barrier, _, _, *rest = located
+    live, ahead = (rest[0], rest[1:]) if body.bounded else (None, rest)
     # The slot's tiles: its leading axis as its allocation stages it (`swizzling.swizzle_transforms`'
-    # `TILE_ROWS`-row tiles), the memref's the body reads.
+    # `TILE_ROWS`-row tiles), the memref's the body reads; a bounded step's those holding its live rows.
     tiles = values[2].shape[1]
+    if live is not None:
+        rows = int(np.asarray(_governing(live, "a step's live rows")))
+        tiles = min(tiles, -(-rows // values[2].shape[3]))
+    # Every load warp arrives a step, the first expecting its tiles' copies.
     if body.expects:
         self.emit("expect", barrier, tiles)
+    else:
+        self.emit("arrive", barrier)
     if body.ahead:
         entries, parity = ahead
         parity = int(np.asarray(_governing(parity, "an entry's parity")))
@@ -892,7 +899,8 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
     """Read each parity from the lowered load address, including reads ahead. A body's actual
     address can disagree with its input parity. The TMA copies are counted separately."""
-    source, rows, slot, barrier, _, _, entries, _ = avals
+    source, rows, slot, barrier, _, _, *rest = avals
+    entries = rest[-2]
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
     slot = jax.core.ShapedArray(slot.shape[1:], slot.dtype)
@@ -906,8 +914,9 @@ def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str
 
     def lowered(memories, constants):
         entries_, source_, rows_, slot_, barrier_ = memories
+        live = (_Splat(constants["remaining"]),) if body.bounded else ()
         reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]),
-                _Splat(constants["remaining"]), entries_, _Splat(constants["parity"]))
+                _Splat(constants["remaining"]), *live, entries_, _Splat(constants["parity"]))
 
     # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
     return _lowering([entries, source, rows, slot, barrier],
@@ -1410,6 +1419,20 @@ class _Protocol:
         self.initial = _Barriers(tuple(_Barrier(0, arrivals[slot[0]], 0, 0) for slot in self.slots))
         self.vectors = {self.initial.slots: self.initial}
         self.end = tuple(program.end for program in self.programs)
+        self.touched = _Touched(self)
+
+    def ample(self, state, moves: list) -> list:
+        """`moves` (`moves`' every enabled one, its checks made) narrowed to a stubborn set's (`_Touched`):
+        the fewest any enabled move's closure holds."""
+        if len(moves) < 2:
+            return moves
+        units = [self.touched.unit(state, move) for move in moves]
+        best = moves
+        for seed in dict.fromkeys(units):
+            held = self.touched.closure(state, seed)
+            chosen = [move for move, unit in zip(moves, units, strict=True) if unit in held]
+            best = chosen if len(chosen) < len(best) else best
+        return best
 
     def arrive(self, before: _Barriers, arrival, trace):
         """Share a slot transition across schedules. Merge vectors only when all their fields agree."""
@@ -1487,9 +1510,76 @@ class _Protocol:
                                 trace)
 
 
+class _Touched:
+    """Each unit's slots (a thread's next action's and its whole future's, a flight's landing's), and a
+    state's stubborn set of units (`closure`): a thread's own pseudo-slot past the barriers' stands for its
+    drains, which its unlanded fills enable. Two units no slot joins commute: a thread's move changes only
+    its position, the flights it issues and the slots it touches; a landing its bit and its slot."""
+
+    def __init__(self, protocol: "_Protocol"):
+        # A thread's drains' pseudo-slot, past the barriers'.
+        pseudo = 1 << len(protocol.slots)
+        # A flight's slot: its landing's barrier, or its thread's drains' pseudo-slot for a fill's; what it
+        # adds to a closure: its barrier alone (a fill's landing only enables its thread's drain).
+        self.flights = [(1 << landing[0], 1 << landing[0]) if landing is not None else
+                        (pseudo << event[1][0], 0) for event, landing in protocol.flights]
+        self.next: list[dict[int, int]] = []
+        self.future: list[dict[int, int]] = []
+        for thread, program in enumerate(protocol.programs):
+            nexts, futures, ahead = {program.end: 0}, {program.end: 0}, 0
+            for position in sorted(program.actions, reverse=True):
+                action = program.actions[position]
+                touched = 0 if action.at is None or (action.wait is None and action.arrival is None) else (
+                    1 << action.at)
+                touched |= pseudo << thread if action.drain else 0
+                issued = self.flights[action.issue.bit_length() - 1][0] if action.issue else 0
+                ahead |= touched | issued
+                nexts[position], futures[position] = touched, ahead
+            self.next.append(nexts)
+            self.future.append(futures)
+
+    @staticmethod
+    def unit(state, move) -> tuple[str, int]:
+        """A move's unit: its thread's, or the flight its landing clears."""
+        _, flight, event, _ = move
+        return ("landed", state[2] ^ flight) if event[0] == "landed" else ("thread", event[0])
+
+    def closure(self, state, seed: tuple[str, int]) -> set:
+        """The units of a stubborn set holding `seed`: every unit whose future touches a slot an included
+        unit's next move or landing touches, each such unit's next move's slots added in turn (a disabled
+        wait's enablers among the units touching its slot, a disabled drain's its pseudo-slot's fills).
+        Every move outside it touches no slot of the set's on any path avoiding the set, so each of the set's
+        moves commutes with it and stays enabled (a persistent set: every deadlock and terminal state is
+        reached), and a violation of a slot outside it is reached past the set's moves alike."""
+        positions, _, flight = state
+        bits = [1 << index for index in range(flight.bit_length()) if flight >> index & 1]
+        futures = [self.future[thread][position] for thread, position in enumerate(positions)]
+        kind, which = seed
+        held = {seed}
+        touched = (self.next[which][positions[which]] if kind == "thread"
+                   else self.flights[which.bit_length() - 1][1])
+        while True:
+            more = touched
+            for thread, future in enumerate(futures):
+                if future & touched:
+                    held.add(("thread", thread))
+            for bit in bits:
+                if self.flights[bit.bit_length() - 1][0] & touched:
+                    held.add(("landed", bit))
+            for unit_kind, unit in held:
+                more |= (self.next[unit][positions[unit]] if unit_kind == "thread"
+                         else self.flights[unit.bit_length() - 1][1])
+            if more == touched:
+                return held
+            touched = more
+
+
 def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int = 2_000_000) -> int:
     """Check every reachable state of the programs and independent landings, then check races
-    in the happens-before order of one completed execution. Keep a trace for every violation."""
+    in the happens-before order of one completed execution. Keep a trace for every violation. Each state's
+    every enabled move is checked, and its successors through a stubborn set of them (`_Protocol.ample`):
+    moves on slots apart from the set's, which commute with its moves, are taken past them, so every
+    deadlock, terminal state and violation reachable is reached; the states counted are those explored."""
     protocol = _Protocol(threads, arrivals)
     start = tuple(program.start for program in protocol.programs)
     first = None
@@ -1504,9 +1594,9 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
         before = state[1]
         if len(seen) > limit:
             raise Violation("bounds", f"more than {limit} states: the bounds are past the checker's", trace)
-        moved = False
-        for positions, flight, event, arrival in protocol.moves(state, trace):
-            moved = True
+        moves = list(protocol.moves(state, trace))
+        moved = bool(moves)
+        for positions, flight, event, arrival in protocol.ample(state, moves):
             if arrival is None:
                 after, changed = before, None
             else:

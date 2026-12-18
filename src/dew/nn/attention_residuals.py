@@ -800,6 +800,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     from .kernels.mixed_sources import mixed_sources
 
     values = tuple(values)
+    # The sources it reads a mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent of it.
+    valid = None if valid is None else (jnp.asarray(valid) > 0).astype(jnp.float32)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     if adapted and _batch_rows(at, values[0]) is not None:
         formed = tuple(_formed(value) for value in values)
@@ -877,7 +879,8 @@ def _formed_shares(values, at, tables: ReadTables, *, norm_eps: float, scaled: b
         return shares / jnp.sum(shares, axis=-1, keepdims=True)
     if valid is None:
         return shares / jnp.mean(shares, axis=-1, keepdims=True)
-    read = jnp.sum(valid.astype(wide))
+    # The sources it reads counted as its scores mask them (`valid > 0`): no cotangent of the mask.
+    read = jnp.sum((valid > 0).astype(wide))
     return shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
 
 

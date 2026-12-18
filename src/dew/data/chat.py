@@ -77,6 +77,11 @@ class Role(int, Enum):
     TOOL = 4
     DEVELOPER = 5
 
+    def setting_record(self) -> int:
+        """The role as an objective's training record states it (`dew._records.RecordedSetting`): the value
+        its `text_roles` column stores."""
+        return int(self)
+
 
 def _role(raw: object, where: str) -> Role:
     if not isinstance(raw, str):

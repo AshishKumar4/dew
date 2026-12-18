@@ -120,7 +120,17 @@ is written."""
 PER_TOKEN_HEAD = frozenset({*SCALES, BOUND})
 """The leaves holding one float32 a token and key head (`scale_shape`): a quantized pool's scales and every
 cache's value bound."""
-POOLED = frozenset({"cached_key", "cached_value", *SCALES, BOUND, PLACES, DOCUMENTS, *GROUPS.values()})
+INDEX_KEYS, INDEX_PLACES, INDEX_STARTS = "qsa_index_keys", "qsa_index_places", "qsa_index_starts"
+INDEX_WINDOWS, INDEX_FIRSTS = "qsa_windows", "qsa_window_firsts"
+"""A QSA layer's slot leaves (`SlotLeaf`): its indexer's raw keys and their rotary places and each slot's
+document's first slot, a slot's each, and its windows' keys and their first slots, a window's each
+(`dew.nn.mixers.attention`, `dew.nn.qsa`)."""
+SLOT_LEAVES = frozenset({INDEX_KEYS, INDEX_PLACES, INDEX_STARTS, INDEX_WINDOWS, INDEX_FIRSTS})
+"""The leaves a module may keep beside its store's keys (`KVSpec.slot_leaves`), each pooled as the keys are
+(`POOLED`): a slot leaf of another name is refused (`KVSpec.leaves`), so a paged pool's every leaf moves with
+its pages through admission, a prefix's pages, regrouping, a bank and a host tier."""
+POOLED = frozenset({"cached_key", "cached_value", *SCALES, BOUND, PLACES, DOCUMENTS, *GROUPS.values(),
+                    *SLOT_LEAVES})
 """The leaves a paged cache keeps in its shared pool rather than per row."""
 ROUNDING_KEYS = "rounding_keys"
 """A per-row cache leaf, each row's key data of its stochastic-rounding stream `[rows, words]`, which a
@@ -131,6 +141,13 @@ it from the request's key (`with_rounding_keys`), zeros where none does."""
 _LIMITS = {"int8": 127.0, "float8_e4m3fn": E4M3_MAX}
 
 
+def _typed(leaf) -> None:
+    """A frozen leaf spec's `shape` as a tuple of ints and its `dtype` a NumPy dtype (`Opened`,
+    `SlotLeaf`)."""
+    object.__setattr__(leaf, "shape", tuple(int(size) for size in leaf.shape))
+    object.__setattr__(leaf, "dtype", jnp.dtype(leaf.dtype))
+
+
 @dataclasses.dataclass(frozen=True)
 class Opened:
     """One decode-cache leaf as its holder opens it: its shape, its dtype, and what it holds before any
@@ -138,15 +155,16 @@ class Opened:
     paged cache's page table). Each holder states its leaves so, its `cache_spec`, and both its decode's
     first write and `init_cache` open them from that statement (`cache_variables`, `materialized`), so
     neither can open a leaf the other does not. The dtype is the one the holder's writes carry, which
-    `kept` holds them to."""
+    `kept` holds them to. A slot leaf's entry holds a run of `per` slots (`SlotLeaf.per`), written where
+    its run's last slot is (`paged_places`); 1 for every other leaf."""
 
     shape: tuple[int, ...]
     dtype: jax.typing.DTypeLike
     fill: float | int | bool | Callable[[], jax.Array] = 0
+    per: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "shape", tuple(int(size) for size in self.shape))
-        object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
+        _typed(self)
 
     def __call__(self) -> jax.Array:
         if callable(self.fill):
@@ -206,13 +224,14 @@ def stacked_spec(specs: Sequence[CacheSpec]) -> CacheSpec:
     axis as a scanned run's bank keeps it (`dew.nn.backbones.decoder_stack.StackView`)."""
     def stacked(*leaves: Opened) -> Opened:
         first = leaves[0]
-        if any(leaf.shape != first.shape or leaf.dtype != first.dtype for leaf in leaves):
+        if any(leaf.shape != first.shape or leaf.dtype != first.dtype or leaf.per != first.per
+               for leaf in leaves):
             raise ValueError(f"a run's layers keep alike caches, got {leaves}")
         fill = first.fill
         if callable(fill) or any(leaf.fill != fill for leaf in leaves):
             # Each layer's own fill, a page table's among them, stacked.
             fill = functools.partial(lambda held: jnp.stack([leaf() for leaf in held]), leaves)
-        return Opened((len(leaves), *first.shape), first.dtype, fill)
+        return Opened((len(leaves), *first.shape), first.dtype, fill, first.per)
 
     return jax.tree.map(stacked, *specs)
 
@@ -253,6 +272,7 @@ def stated(spec: Mapping[str, object], name: str, shape: tuple[int, ...],
 
 
 _STAGED: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_staged_decode", default=False)
+_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_held_rows", default=None)
 """Whether a decode call keeps each state it overwrites after every token it feeds (`staged`)."""
 
 STAGED = "staged_cache"
@@ -275,6 +295,37 @@ def staged() -> Iterator[None]:
         yield
     finally:
         _STAGED.reset(token)
+
+
+@contextlib.contextmanager
+def holding(rows: jax.Array | None) -> Iterator[None]:
+    """Within the block, every write of a cache's stores (`KVStore`: its keys and values, their scales, its
+    slot leaves, a mixed call's tokens) drops each token of a row `rows` holds (`[rows]` bool, the cache's
+    rows; none held where None): a looped call's passes after a row's last, over one cache its passes share,
+    write none of its entries, so the cache holds each row's last pass's as that pass wrote them, wherever
+    its writer placed them (row 17667: a retention after the passes restored a compressed window at a slot
+    its writer placed none at; row 17668: it moved an offloaded pool's every entry a token).
+    `kv_retention.kept_rows` keeps the rows' leaves a store writes none of."""
+    token = _HELD.set(rows)
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
+
+
+def pooled_as(entering: Mapping, current: Mapping | None) -> dict:
+    """`entering`, a layer's (or a run's) cache entries, with every paged store's pool (`POOLED`, a store's
+    leaves beside its `TABLE`) as `current` holds it: a later pass over one cache its passes share starts
+    from its entries as the step entered them (`decoder_stack.SharedPassView`), its pool as the pass before
+    left it, whose writes lie at the step's own slots alone, which the pass writes again, so each row the
+    pass holds (`holding`) keeps its last pass's (row 17667)."""
+    if not isinstance(current, Mapping):
+        return dict(entering)
+    if TABLE in entering:
+        return {name: current[name] if name in POOLED and name in current else value
+                for name, value in entering.items()}
+    return {name: pooled_as(value, current.get(name)) if isinstance(value, Mapping) else value
+            for name, value in entering.items()}
 
 
 def is_staged() -> bool:
@@ -578,6 +629,18 @@ def scale_shape(shape: tuple[int, ...], layout: KVCache) -> tuple[int, ...]:
     return rows, heads, capacity
 
 
+def _row_index(at: jax.Array, rows: jax.Array | None) -> jax.Array:
+    """The row of each of `at`'s `[R, K]` entries `[R, 1]`: `rows`' `[R]` where given, else row `r` its
+    own."""
+    return (jnp.arange(at.shape[0]) if rows is None else rows)[:, None]
+
+
+def _at_rows(held: jax.Array, at: jax.Array, rows: jax.Array | None) -> jax.Array:
+    """`held` `[rows, entries, ...]` at each of `rows`' `[R]` (every row in order where None) entries `at`
+    `[R, K]`, `[R, K, ...]`: a gather of those entries alone, no row copied whole."""
+    return held[_row_index(at, rows), at]
+
+
 def write_cache(buffer: jax.Array, values: jax.Array, positions: jax.Array,
                 layer: jax.Array | int | None = None) -> jax.Array:
     """`values` `[rows, tokens, ...]` written at per-row slots `positions`; a slot of -1 drops. With
@@ -660,6 +723,13 @@ def from_words(words: jax.Array, dtype: jnp.dtype) -> jax.Array:
     return unpacked.reshape(*words.shape[:-1], words.shape[-1] * unpacked.shape[-1])
 
 
+def _entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Array]:
+    """The page column and in-page offset of each entry (a run of `per` slots) of a paged slot leaf in pages
+    of `size` slots: its owning slot's, the run's last (`SlotLeaf`)."""
+    owning = entries * per + per - 1
+    return owning // size, (owning % size) // per
+
+
 def filled_slots(cursor: jax.Array, capacity: int) -> jax.Array:
     """Which of `capacity` slots hold a token, `[rows, capacity]`, for per-row cursors `[rows]`."""
     return jnp.arange(capacity)[None, :] < cursor[:, None]
@@ -699,6 +769,30 @@ def default_page_table(rows: int, per_row: int, pages: int, groups: int) -> jax.
 def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
     """`array` with `axis` split in two, `[groups, size // groups]`, the group outer."""
     return array.reshape(*array.shape[:axis], groups, array.shape[axis] // groups, *array.shape[axis + 1:])
+
+
+def paged_places(table: jax.Array, rows: jax.Array, positions: jax.Array, size: int, *, per: int = 1
+                 ) -> tuple[jax.Array, jax.Array]:
+    """Each token's page and its offset in the page of a paged pool of pages `size` slots long, at its row
+    `rows` and slot `positions` (alike): the page its row's `table` names, `table[row, slot // size]`, in
+    its group's part (`in_groups`), `DROPPED` for a slot at -1, past the row's pages, or a row past the
+    table's, whose write drops; `slot % size`, or for an entry of a run of `per` slots, the run's last slot
+    its `positions`, `slot % size // per`. Where every write of a token to a pool goes (`KVStore._paged`)."""
+    safe = jnp.maximum(positions, 0)
+    inside = (positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
+    column = jnp.where(inside, safe // size, 0)
+    return jnp.where(inside, table[jnp.where(inside, rows, 0), column], DROPPED), safe % size // per
+
+
+def in_groups(fn: Callable[..., jax.Array], pools: tuple[jax.Array, ...], tokens: tuple[jax.Array, ...],
+              groups: int, axis: int) -> jax.Array:
+    """`fn(*parts, *held)` over each of `groups` parts of `pools` (alike, their pages on `axis`), each with
+    the tokens its group holds (`tokens`, split evenly along their first axis, `grouped`), the first pool's
+    parts it writes joined: a grouped pool's tables index their group's part (`paged_places`), which a mesh
+    sharding the pages by row group holds where its rows are."""
+    return jax.vmap(fn, in_axes=(axis,) * len(pools) + (0,) * len(tokens), out_axes=axis)(
+        *(grouped(pool, axis, groups) for pool in pools),
+        *(grouped(held, 0, groups) for held in tokens)).reshape(pools[0].shape)
 
 
 class Banked(struct.PyTreeNode):
@@ -890,14 +984,34 @@ def cache_leaf(module: nn.Module, name: str) -> jax.Array:
 
 
 @dataclasses.dataclass(frozen=True)
+class SlotLeaf:
+    """A leaf a module keeps beside a store's keys (`KVSpec.slot_leaves`, a name of `SLOT_LEAVES`), an entry
+    for each slot or for each run of `per` slots (entry `slot // per`): each entry `shape` in `dtype`, `fill`
+    before any write, stored as the keys are, a dense cache's `[rows, capacity // per, *shape]` (the runs its
+    capacity holds whole) and a paged pool's `[1, pages, ceil(page_size / per), *shape]` on the rows' own
+    tables, each entry in the page of its run's last slot, which closes it (`_entry_at`), whatever
+    pages a run spans: a page's entries are of runs its own tokens close, so a prefix's shared pages hold
+    those of its runs alone, and a paged store's entries take its live pages alone. Read and written by
+    entry (`KVStore.put_entries`, `KVStore.entries`)."""
+
+    shape: tuple[int, ...]
+    dtype: jax.typing.DTypeLike
+    fill: int | float = 0
+    per: int = 1
+
+    def __post_init__(self) -> None:
+        _typed(self)
+
+
+@dataclasses.dataclass(frozen=True)
 class KVSpec:
     """One attention module's key and value storage as the module states it (`KVStore`): `rows` rows of
     `capacity` slots of `kv_heads` heads, keys `head_dim` wide and values `value_dim` wide (None for the
     keys' width) in `dtype`, the dtype the module's keys and values carry, stored in `layout`. Values are
     the keys themselves where `keys_as_values` and the layout stores keys as given (no rotation), which
-    keeps no storage of their own. `places` keeps each token's place beside its key (`Append.places`), and
+    keeps no storage of their own. `places` keeps each token's place beside its key (`Append.places`),
     `groups` each token's group of the fields it names (`GROUPS`, `Append.groups`), -1 where none has been
-    written."""
+    written, and `slot_leaves` the module's own leaves of its slots, by name (`SlotLeaf`)."""
 
     layout: KVCache
     rows: int
@@ -909,6 +1023,7 @@ class KVSpec:
     keys_as_values: bool = False
     places: bool = False
     groups: tuple[str, ...] = ()
+    slot_leaves: tuple[tuple[str, SlotLeaf], ...] = ()
 
     @property
     def once(self) -> bool:
@@ -955,6 +1070,15 @@ class KVSpec:
         leaves[DOCUMENTS] = Opened(held, jnp.int32)
         for name in self.groups:
             leaves[GROUPS[name]] = Opened(held, jnp.int32, -1)
+        for name, leaf in self.slot_leaves:
+            if name not in SLOT_LEAVES:
+                raise ValueError(f"the slot leaf {name!r} is none `SLOT_LEAVES` names, which a paged pool "
+                                 "moves with its pages")
+            # A dense row's entries the runs its capacity holds whole (a run past its last whole one an
+            # unfinished tail, which takes none); a page's those whose last slots it holds (`_entry_at`).
+            entries = ((self.rows, self.capacity // leaf.per) if layout.page_size is None
+                       else (1, shape[1], -(-layout.page_size // leaf.per)))
+            leaves[name] = Opened((*entries, *leaf.shape), leaf.dtype, leaf.fill, leaf.per)
         return leaves
 
 
@@ -985,6 +1109,8 @@ class KVStore:
     keys_as_values: bool = False
     opening: bool = False
     """Whether the call opened the storage, which then takes no write (`Opening`)."""
+    slot_leaves: tuple[tuple[str, SlotLeaf], ...] = ()
+    """The module's own leaves of its slots (`KVSpec.slot_leaves`)."""
 
     @classmethod
     def open(cls, module: nn.Module, spec: KVSpec) -> KVStore:
@@ -993,7 +1119,7 @@ class KVStore:
         held = cache_variables(module, spec.leaves())
         opening = any(isinstance(leaf, Opening) for leaf in held.values())
         return cls(module, spec.layout, spec.rows, spec.kv_heads, spec.head_dim, jnp.dtype(spec.dtype),
-                   spec.once, opening)
+                   spec.once, opening, spec.slot_leaves)
 
     @property
     def payloads(self) -> tuple[tuple[str, str], ...]:
@@ -1014,6 +1140,20 @@ class KVStore:
         if not self.opening:
             self.module.put_variable("cache", name, value)
 
+    def _unheld(self, positions: jax.Array, rows: jax.Array | None = None) -> jax.Array:
+        """`positions` with each token of a row the scope holds (`holding`) at -1, which every write drops:
+        `rows` each row of `positions`' (`[R]`, a mixed call's group's) or each token's (`[tokens]`, its
+        mixed write's), else `positions`' leading axis the store's rows in order. A hold over other rows
+        than the store's is refused."""
+        held = _HELD.get()
+        if held is None:
+            return positions
+        if held.shape != (self.rows,):
+            raise ValueError(f"a write held for the rows of a cache of {self.rows} rows holds them all, "
+                             f"got a hold of shape {held.shape}")
+        owners = held if rows is None else held[jnp.clip(rows, 0, self.rows - 1)] & (rows < self.rows)
+        return jnp.where(owners.reshape(*owners.shape, *(1,) * (positions.ndim - owners.ndim)), -1, positions)
+
     def _write(self, name: str, write) -> None:
         """The leaf `name` rewritten by `write(buffer, layer)`: the layer's own buffer with `layer` None,
         or its run's bank and the layer (`Banked`), which `write` writes at the layer in place, so a
@@ -1028,7 +1168,9 @@ class KVStore:
             self._put(name, placed_like(held, write(fetched(held) if on_host(held) else held, None)))
 
     def write(self, key: jax.Array, value: jax.Array, positions: jax.Array) -> None:
-        """Store `key` and `value` at `positions`, `value` once where it is the keys (`payloads`)."""
+        """Store `key` and `value` at `positions`, `value` once where it is the keys (`payloads`), a held
+        row's none (`holding`)."""
+        positions = self._unheld(positions)
         encoded = self._encoded(key, value)
         for (name, scale_name), stored, scale in encoded:
             self._write(name, functools.partial(self._written, values=stored, positions=positions))
@@ -1082,19 +1224,16 @@ class KVStore:
         return self._paged(buffer, values, rows, positions, self.layout.page_size, self.layout.groups, layer)
 
     def _paged(self, pool: jax.Array, values: jax.Array, rows: jax.Array, positions: jax.Array,
-               size: int, groups: int, layer: jax.Array | int | None = None) -> jax.Array:
+               size: int, groups: int, layer: jax.Array | int | None = None, *, per: int = 1) -> jax.Array:
         """The paged `pool` `[heads, pages, page_size, ...]` with each token's `values` `[..., heads,
         ...]` at its row's slot: `rows` and `positions` index the tokens alike, `[rows, tokens]` for a
         rectangular append or `[tokens]` for a mixed one. A slot at -1, past the row's pages
         (`overflowed`), or a row past the table's, drops. The tokens split into `groups` along their
         first axis, each group scattered into its part of the pool; `size` is the layout's page size.
         With `layer`, `pool` is the run's bank `[layers, heads, pages, ...]`, written at the layer in
-        place."""
-        table = self._get(TABLE)
-        safe = jnp.maximum(positions, 0)
-        inside = (positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
-        column = jnp.where(inside, safe // size, 0)
-        page = jnp.where(inside, table[jnp.where(inside, rows, 0), column], DROPPED)
+        place. A slot leaf's entry of `per` slots goes where its run's last slot `positions` names, at its
+        run's offset in that page (`_entry_at`, `paged_places`)."""
+        page, offset = paged_places(self._get(TABLE), rows, positions, size, per=per)
         heads = positions.ndim
 
         def stored(pool: jax.Array, page: jax.Array, offset: jax.Array, incoming: jax.Array) -> jax.Array:
@@ -1105,10 +1244,8 @@ class KVStore:
             # axes first, as NumPy places indices a slice parts: the values as they come.
             return pool.at[layer, :, page, offset].set(incoming, mode="drop")
 
-        pages = 1 if layer is None else 2
-        return jax.vmap(stored, in_axes=(pages, 0, 0, 0), out_axes=pages)(
-            grouped(pool, pages, groups), grouped(page, 0, groups), grouped(safe % size, 0, groups),
-            grouped(values.astype(pool.dtype), 0, groups)).reshape(pool.shape)
+        return in_groups(stored, (pool,), (page, offset, values.astype(pool.dtype)), groups,
+                         1 if layer is None else 2)
 
     def plain(self, keys: jax.Array) -> jax.Array:
         """Return keys read back in the store's rotation `[..., head_dim]` in their own basis: for keys a
@@ -1122,9 +1259,9 @@ class KVStore:
 
     def write_slots(self, name: str, values: jax.Array, positions: jax.Array) -> None:
         """Keep the tokens' `values` `[rows, tokens]` of the one-head leaf `name` (`PLACES`, `DOCUMENTS`,
-        a `GROUPS` field's) at their slots `positions`, where their keys go."""
+        a `GROUPS` field's) at their slots `positions`, where their keys go, a held row's none (`holding`)."""
         self._write(name, functools.partial(self._written, values=values[..., None].astype(jnp.int32),
-                                            positions=positions))
+                                            positions=self._unheld(positions)))
 
     def read_places(self) -> jax.Array:
         """Every slot's kept place, `[rows, capacity]`."""
@@ -1139,6 +1276,100 @@ class KVStore:
         held = self._get(name)
         return (held if self.layout.page_size is None else self._gathered(held))[..., 0]
 
+    def read_slots_at(self, name: str, at: jax.Array, rows: jax.Array | None = None) -> jax.Array:
+        """The one-head leaf `name`'s entries at each row's slots `at` `[rows, K]` alone (`read_slots`'s), of
+        `rows` `[rows]` where given (a mixed call's, `write_tokens`), else of every row in order, read
+        through its pages where it is paged."""
+        held = self._get(name)
+        if self.layout.page_size is None:
+            return _at_rows(held, at, rows)[..., 0]
+        size = self.layout.page_size
+        return held[0, jnp.take_along_axis(self._tables(rows), at // size, axis=1), at % size]
+
+    def put_entries(self, name: str, values: jax.Array, entries: jax.Array, rows: jax.Array | None = None
+                    ) -> None:
+        """Keep `values` `[rows, tokens, *shape]` of the slot leaf `name` (`SlotLeaf`) at each row's
+        `entries` `[rows, tokens]` (a slot's, or its run's: `slot // per`), of `rows` `[rows]` where given (a
+        mixed call's, one group of pages), else of every row in order; -1 drops, as does a held row's
+        (`holding`). A dense leaf's by the rows' own scatter (`write_cache`), a paged one's in its row's
+        pages."""
+        entries = self._unheld(entries, rows)
+        if self.layout.page_size is None:
+            if rows is None:
+                self._write(name, lambda buffer, layer: write_cache(buffer, values, entries, layer))
+                return
+            index = (rows[:, None], jnp.where(entries >= 0, entries, DROPPED))
+
+            def put(buffer, layer):
+                at = index if layer is None else (layer, *index)
+                return buffer.at[at].set(values.astype(buffer.dtype), mode="drop")
+
+            self._write(name, put)
+            return
+        ids = jnp.arange(entries.shape[0]) if rows is None else rows
+        ids = jnp.broadcast_to(ids[:, None], entries.shape)
+        per, size = dict(self.slot_leaves)[name].per, self.layout.page_size
+        assert size is not None
+        groups = self.layout.groups if rows is None else 1
+        owning = jnp.where(entries >= 0, entries * per + per - 1, -1)
+        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, owning, size, groups,
+                                                         layer, per=per))
+
+    def entries(self, name: str, at: jax.Array | None = None, rows: jax.Array | None = None
+                ) -> jax.Array:
+        """The slot leaf `name`'s entries (`SlotLeaf`), of `rows` `[rows]` where given (a mixed call's), else
+        of every row in order: each row's whole, `[rows, capacity // per, *shape]`, or its entries at `at`
+        `[rows, K]` alone, `[rows, K, *shape]`, read through its pages where it is paged (no read of its
+        other entries)."""
+        held = self._get(name)
+        if self.layout.page_size is None:
+            if at is None:
+                return held if rows is None else held[rows]
+            return _at_rows(held, at, rows)
+        per, size = dict(self.slot_leaves)[name].per, self.layout.page_size
+        if at is None:
+            if size % per == 0:
+                return _gather_pages(held, self._tables(rows), 1)[:, :, 0]
+            # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
+            count = self._get(TABLE).shape[1] * size // per
+            at = jnp.broadcast_to(jnp.arange(count, dtype=jnp.int32),
+                                  (self.rows if rows is None else rows.shape[0], count))
+        page, offset = _entry_at(at, per, size)
+        return held[0, jnp.take_along_axis(self._tables(rows), page, axis=1), offset]
+
+    def gather(self, slots: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+        """The keys and values at each row's `slots` `[rows, K]`, of `rows` `[rows]` where given, else of
+        every row in order, `[rows, K, kv_heads, head_dim]` (and the values' width), as `read` returns them
+        (dequantized, the keys in the store's rotation), read where they lie: a dense cache's at their
+        slots, a paged pool's through its rows' tables, no other slot read (a sparse decode's keys,
+        `dew.nn.qsa.decode_slots`)."""
+        read = [self._gathered_slots(name, scale, slots, rows) for name, scale in self.payloads]
+        return read[0], read[-1]
+
+    def _tables(self, rows: jax.Array | None) -> jax.Array:
+        """The rows' tables `[rows, pages a row]` indexing the whole pool (`_absolute`), of `rows` where
+        given."""
+        table = self._absolute(self._get(TABLE))
+        return table if rows is None else table[rows]
+
+    def _gathered_slots(self, name: str, scale_name: str, slots: jax.Array, rows: jax.Array | None
+                        ) -> jax.Array:
+        """Payload `name` at each row's `slots`, `[rows, K, heads, dim]` in the cache's dtype (`gather`)."""
+        stored = self._get(name)
+        scale = None if self.layout.quantized is None else self._get(scale_name)
+        if self.layout.page_size is None:
+            stored = _at_rows(stored, slots, rows)
+            # Head-major, `[rows, heads, capacity]` (`scale_shape`): each row's heads at the slots, the
+            # indexed axes leading (`[rows, K, heads]`).
+            scale = None if scale is None else scale[_row_index(slots, rows), :, slots]
+        else:
+            size = self.layout.page_size
+            page = jnp.take_along_axis(self._tables(rows), slots // size, axis=1)
+            # The pool's heads lead (`[heads, pages, page_size, dim]`): each row's slots' heads.
+            stored = jnp.moveaxis(stored[:, page, slots % size], 0, 2)
+            scale = None if scale is None else jnp.moveaxis(scale[:, page, slots % size], 0, 2)
+        return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
+
     def write_tokens(self, key: jax.Array, value: jax.Array, rows: jax.Array, positions: jax.Array,
                      groups: Mapping[str, jax.Array] | None = None) -> None:
         """Write keys and values `[tokens, kv_heads, head_dim]`, each at its own row and slot, and the
@@ -1148,18 +1379,24 @@ class KVStore:
         (`dew.nn.inputs.Admitted`). A token whose row is past the cache's rows,
         or whose slot is -1, is dropped. Keys take the cache's rotation and a
         quantized cache's codes and scales, as `write` stores them; a paged
-        pool must have one group, as the mixed call requires.
+        pool must have one group, as the mixed call requires. A held row's tokens write none (`holding`).
         """
+        positions = self._unheld(positions, rows)
         encoded = self._encoded(key, value)
         leaves = [(name, stored) for (name, _), stored, _ in encoded]
         scales = [(scale_name, scale) for (_, scale_name), _, scale in encoded if scale is not None]
         # The last payload serves as the values (`payloads`): its bound laid out as a scale is.
         scales.append((BOUND, value_bound(*encoded[-1][1:])))
         leaves += [(GROUPS[field], held[:, None].astype(jnp.int32)) for field, held in (groups or {}).items()]
-        # Each token continues its row's last document (`Append.documents`; a serving row holds one), its
-        # row's largest kept, the row's first 1: a reduction a row, no slot of it a token.
-        last = jnp.max(self.read_slots(DOCUMENTS), axis=-1)
-        leaves.append((DOCUMENTS, jnp.maximum(last[jnp.clip(rows, 0, last.shape[0] - 1)], 1)[:, None]))
+        # Each token continues its row's last document (`Append.documents`; a serving row holds one): the
+        # document of the slot before its row's first in the call, a row's documents ascending over the slots
+        # it fills in order, the row's first 1 (none before slot 0): one read a token, no pass over a row.
+        owner, none = jnp.clip(rows, 0, self.rows - 1), jnp.iinfo(jnp.int32).max
+        first = jax.ops.segment_min(jnp.where(positions >= 0, positions, none), owner,
+                                    num_segments=self.rows)[owner]
+        first = jnp.where(first == none, 0, first)
+        before = self.read_slots_at(DOCUMENTS, jnp.maximum(first - 1, 0)[:, None], owner)[:, 0]
+        leaves.append((DOCUMENTS, jnp.maximum(jnp.where(first > 0, before, 0), 1)[:, None]))
         size = self.layout.page_size
         # A paged pool's scales `[heads, pages, page]` written as its groups are, a dense cache's head-major
         # `[rows, heads, capacity]` at each token's row and slot (`scale_shape`).
@@ -1998,10 +2235,15 @@ def cache_positions(module: nn.Module, batch: int, length: int, valid) -> jax.Ar
     if valid.shape != (batch, length):
         raise ValueError(f"cache validity must be {(batch, length)}, got {valid.shape}")
     index = cache_variables(module, cursor(batch))[CURSOR]
-    positions = index.value[:, None] + prefix_sum(valid, dtype=jnp.int32) - 1
-    positions = jnp.where(valid, positions, -1)
+    positions = appended_slots(index.value, valid)
     kept(index, index.value + jnp.sum(valid, axis=1, dtype=jnp.int32), CURSOR)
     return positions
+
+
+def appended_slots(index: jax.Array, valid: jax.Array) -> jax.Array:
+    """Each real token's (`valid`, `[rows, tokens]`) slot after its row's cursor `index` `[rows]`, its row's
+    tokens in order, -1 for padding (`cache_positions`)."""
+    return jnp.where(valid, index[:, None] + prefix_sum(valid, dtype=jnp.int32) - 1, -1)
 
 
 def mixed_positions(index: jax.Array, admitted: Admitted, valid) -> jax.Array:
@@ -2058,6 +2300,11 @@ class AdmittedRows:
     def pieces(self) -> int:
         """The admitted pieces, a row each."""
         return self.admitted.slots.shape[0]
+
+    def token_rows(self) -> jax.Array:
+        """Each of the call's tokens' cache row `[rows + A * W]`: a decoding row's own, a piece's its slot
+        (`Admitted.slots`), where its writes go (`KVStore.write_tokens`)."""
+        return jnp.concatenate([jnp.arange(self.rows), jnp.repeat(self.admitted.slots, self.width)])
 
     def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
         """`x` `[1, rows + A * W, ...]`, a token's each, as the decoding rows' `[rows, 1, ...]` and the

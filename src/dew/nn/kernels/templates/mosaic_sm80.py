@@ -896,12 +896,12 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # `n_warps * 8` (`MMALayouts`' accumulator tiling).
         return 6 | 8 * (4 // self.m_warps - 1)
 
-    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True, ordered: bool = False) -> None:
         del optimized  # its every store is unoptimized
         # Its accumulator's layout at one or two row warps takes no optimized register-to-shared transfer
         # (a tile on TMA rings found no layout, "Failed to infer a possible set of layouts"; written
         # unoptimized it lowers), as its own stores take it.
-        plgpu.store(smem, value.astype(smem.dtype), optimized=False)
+        plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=ordered)
 
 
     @property
@@ -1007,7 +1007,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         (`rows_whole`); fewer row warps read element-wise, as the relay path does."""
         return self._matrix_loads and self.rows_whole
 
-    def _store_staged(self, value: jax.Array, buffer) -> None:
+    def _store_staged(self, value: jax.Array, buffer, *, rewritten: bool = False) -> None:
+        del rewritten  # every store of its own bracketed by the warpgroup's barriers
         cast = value.astype(buffer.dtype)
         if self.rows_whole or launches.interpreting():
             buffer[...] = cast
@@ -1434,9 +1435,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             raise ValueError("a pipelined family's streams take their views where they open (its walk loads)")
         return Streams(allocated, views)
 
-    def stream(self, streams, views, lo, hi, *, again=None) -> None:
+    def stream(self, streams, views, lo, hi, *, again=None, counted=0) -> None:
         # No producer role: a decided walk's consumers feed their second pass themselves.
-        del streams, views, lo, hi, again
+        del streams, views, lo, hi, again, counted
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
@@ -1657,7 +1658,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             layout = self.lhs if len(ref.shape) > 1 else self.row if follows == ('rows',) else self.column
             ref[...] = plgpu.load(view, layout=layout, optimized=False)
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # Through `smem` where given, copied out in row blocks as `persist`'s stores are (`store_rows`): an
         # MMA-layout tile stored from registers writes partial 32-byte sectors, which JAX 0.12's global
         # transfers refuse, and its row-sliced copies lay out whole ones. Its copies go through registers,
@@ -1665,7 +1666,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         # A vector (a row's per-row statistics, attention's `[bq]` and `[bk]`) is stored whole from its
         # registers: reloaded from shared memory it takes no layout Mosaic GPU's inference finds (a 64-entry
         # one has no strided layout, which wants a multiple of 128), where its registers keep their own.
-        del wait
+        del pending  # nothing it stores stays in flight
+        if isinstance(smem, tuple):
+            self.stored_apart(parts, views, smem, wait=wait)
+            return
         for part, view in zip(parts, views, strict=True):
             if smem is None or len(smem.shape) == 1:
                 if isinstance(part, stores.StagedWriter):
@@ -1688,7 +1692,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                               copy=swizzling.narrowed if wider else swizzling.coalesced,
                               widest=resources.copied_rows(smem.shape[1], smem.dtype))
 
-    def stage_output(self, value: jax.Array, smem) -> None:
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
+        # Its copies read the tile through its threads' loads, so its write keeps its barriers.
+        del ordered
         if launches.interpreting():
             smem[...] = value.astype(smem.dtype)
         else:
