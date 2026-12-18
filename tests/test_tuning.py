@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import pytest
 import tokamax
 from lane_environment import DETERMINISTIC_OPS
+from generation_support import lowers
 from process_support import READ_ONLY, fresh, keeping_picks
 from reference_error import equations
 from tuned import recorded
@@ -25,6 +26,7 @@ from dew.nn.activations import gated_product
 from dew.nn.kernels import generation, norm_swiglu, options, pick_store, tuning, tuning_run, verdict_store
 from dew.nn.kernels.templates import assembled, kernel_names, refusals
 from dew.nn.norms import stream_rms_normalized
+from dew.telemetry.benchmark import CuptiHeld
 
 
 def seam(x, branch, scale):
@@ -777,3 +779,127 @@ def test_a_candidate_whose_block_no_multiprocessor_launches_is_named_before_it_r
             assembled.Binary("fits", None, 128, 0, "triton", threads=512),
             assembled.Binary("unstated", None, 255, 0, "triton")]
     assert tuning_run.past_block(made, generation.gpu_target("sm90").multiprocessor) == ["wide", "many"]
+
+
+PRICES = dict(enumerate((1.00, 1.01, 1.60, 2.40, 1.02, 3.00)))
+"""Six configs' prices: three within 2% of the cheapest, three 60% to 200% dearer."""
+
+
+@pytest.mark.parametrize("measured", [0, tuning_run.CALIBRATED - 1, tuning_run.CALIBRATED],
+                         ids=["uncalibrated", "one short", "calibrated"])
+def test_a_sweep_ranks_first_the_configs_its_calibrated_prices_leave_a_chance(measured):
+    """A tuning sweep's order over six priced configs (`_ranked`): with its GPU model's family calibrated
+    (`CALIBRATED` configs measured beside their prices), it measures the three within 2% of the cheapest, its
+    derived config always (a dear one too), the three dearer held in reserve, cheapest first; a family a
+    measurement short of it, each in its own order until the sweep's next measurement joins its calibration
+    (`_Calibration.measured`); an empty space, none (row 17604)."""
+    def rows(first: int, last: int) -> list[tuple[str, str, float, float]]:
+        # Measured within 5% of their prices, as a calibrated family's spread holds them.
+        return [("GPU", "rows", 1.0, 1.0 + 0.05 * (k % 3 - 1)) for k in range(first, last)]
+
+    calibration = tuning_run._Calibration(rows(0, measured))
+    ranked, wanted = tuning_run._ranked(list(PRICES), PRICES, 0, calibration, "GPU", "rows")
+    if measured < tuning_run.CALIBRATED:
+        assert (ranked, wanted) == (list(PRICES), 6)
+        calibration.measured(rows(measured, tuning_run.CALIBRATED))
+        ranked, wanted = tuning_run._ranked(list(PRICES), PRICES, 0, calibration, "GPU", "rows")
+    assert (sorted(ranked[:wanted]), ranked[wanted:]) == ([0, 1, 4], [2, 3, 5]), ranked
+    assert tuning_run._ranked(list(PRICES), PRICES, 5, calibration, "GPU", "rows")[1] == 4
+    assert tuning_run._ranked([], {}, 0, calibration, "GPU", "rows") == ([], 0)
+
+
+def test_a_sweep_whose_ranked_picks_are_refused_measures_the_next_ranked_configs():
+    """A sweep (`_swept`) wanting two configs of a launch whose first-ranked its call refuses at its placement
+    (`_Facted`'s pin at 76 multiprocessors, certification's `_timeable_at`) and whose next its measurement
+    refuses: it compiles and measures the next ones in rank order until it holds two, so a refused shortlist
+    and derived config never leave it measuring nothing while a viable config remains (row 17604)."""
+    catalog, own = _rtx_4080_placements()
+    _, call = _facted_calls(catalog, own)
+    viable = tuning_run._space(call.op, call.keyed, [call])
+    assert _Facted.REFUSED not in viable and len(viable) >= 3
+    compiled, measured = [], []
+
+    def measure(candidates):
+        compiled.append(list(candidates))
+        kept = [config for config in candidates if config != viable[0]]
+        measured.extend(kept)
+        return len(kept)
+
+    tuning_run._swept(call.op, call.keyed, [call], lambda config: config, [_Facted.REFUSED, *viable], 2,
+                      measure)
+    assert compiled == [[viable[0]], viable[1:3]] and measured == viable[1:3], compiled
+
+
+
+def test_a_held_profiler_stops_a_sweep_keeping_what_it_read():
+    """A sweep (`_swept`) measuring through `_measured`'s batch measurement (`_measuring`) whose first batch
+    reads one of its two configs (the other refused as it runs) and whose second session finds a profile
+    capture holding CUPTI (`CuptiHeld`): the sweep stops there, its error the held batch's config's, the
+    config read before it kept, and no config past it compiled (row 17604)."""
+    catalog, own = _rtx_4080_placements()
+    _, call = _facted_calls(catalog, own)
+    viable = tuning_run._space(call.op, call.keyed, [call])
+    assert len(viable) >= 4
+    read, timings, compiled, sessions = {}, {}, [], iter([False, True])
+
+    @contextlib.contextmanager
+    def timing():
+        if next(sessions):
+            raise CuptiHeld("a profile capture holds CUPTI")
+        yield "a session"
+
+    def timed_on(timer, candidates):
+        read[viable[0]] = timer
+
+    def compiling(config):
+        compiled.append(config)
+        return config
+
+    measure = tuning_run._measuring(read, timings, timed_on, timing)
+    with pytest.raises(CuptiHeld):
+        tuning_run._swept(call.op, call.keyed, [call], compiling, viable, 2, measure)
+    assert sorted(compiled, key=viable.index) == viable[:3], compiled
+    assert read == {viable[0]: "a session"} and isinstance(timings[viable[2]], CuptiHeld), timings
+
+
+def test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alone():
+    """A sweep in a process ignoring tokamax's cache (`--tokamax_ignore_autotuning_cache`, whose stored picks
+    `_timings_of` reads none of) calibrates its prices on none of the measurements its GPU model's other
+    sweeps hold, its own alone, which join it as they are measured (row 17604)."""
+    from tokamax._src import config as tokamax_config
+
+    kind, row = "an ignoring GPU", ("an ignoring GPU", "rows", 1.0, 1.0)
+    try:
+        tuning_run._calibration(kind).measured([row] * tuning_run.CALIBRATED)
+        with tokamax_config.ignore_autotuning_cache(value=True):
+            ignoring = tuning_run._calibration(kind)
+            assert ignoring.counted("rows") == 0
+            ignoring.measured([row])
+            assert tuning_run._calibration(kind).counted("rows") == 1
+        assert tuning_run._calibration(kind).counted("rows") == tuning_run.CALIBRATED
+    finally:
+        for ignored in (False, True):
+            tuning_run._CALIBRATIONS.pop((kind, ignored), None)
+
+
+@lowers("sm90")
+def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
+    """A pulled launch's price in a sweep (`_timed`, `_price`) is that of the program the sweep times, its
+    forward and pullback together (`report.reversed_run`): a gated delta net's recurrence at its derived tiles
+    on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
+    from test_recurrence_mosaic import resource_operands
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates.recurrence import template as recurrence
+
+    def described(leaf) -> bool:
+        return isinstance(leaf, jax.ShapeDtypeStruct)
+
+    bound = recurrence.MOSAIC.bind(*resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256), None,
+                                   bound=1.0)
+    specs, fill = programs.holes((bound.args, bound.kwargs), described, is_leaf=described)
+    with generation.assumed("sm90"):
+        tiles = recurrence.MOSAIC.derived(bound, generation.gpu_target())
+        alone, pulled = (tuning_run._price(tuning_run._timed(op, fill, tiles, None), specs)
+                         for op in (recurrence.MOSAIC, dataclasses.replace(recurrence.MOSAIC, pulled=True)))
+    assert alone is not None and pulled is not None and pulled > alone, (alone, pulled)
