@@ -930,6 +930,30 @@ def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell
 
 
 @COMPILES_ON_CPU
+def test_mamba3s_forward_on_a_consumer_blackwell_certifies_on_the_template():
+    """Mamba-3 SISO's forward (the benchmark's `mamba3-siso`: 64 heads of 64, a state of 128) on a
+    compile-only RTX PRO 6000 (sm120, mma.sync on consumer-fed rings): its output launch states its scores
+    as mma.sync's products hold them (`output._output_held`, no lag tile), so the derivation takes a config,
+    which certifies unspilled. Stated at 268 registers at every output block, past a thread's 255, the call
+    went to XLA where ptxas held its output launch at 218."""
+    from tool_support import load
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    bench = load("benchmark_recurrence")
+    arms, _, inputs, _ = bench.jax_parts(bench.SHAPES['mamba3-siso'], host=True)
+    structs = tuple(jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), a.dtype), inputs))
+    before = {id(each) for each in report.certifications()}
+    with (refusals.scope(), generation.assumed('sm120'), generation.routes() as routes,
+          refusals.certifying(compile_only_gpus('sm120')[0])):
+        jax.jit(arms["template"]).trace(*structs).lower(lowering_platforms=('cuda',))
+    assert {route.kernel for route in routes} == {'mosaic_gpu'}, routes
+    binaries = [binary for each in report.certifications() if id(each) not in before
+                for _, binary in each.kernels.values()]
+    assert binaries and not any(binary.refused for binary in binaries), binaries
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
                                     pytest.param('sm103', marks=lowers('sm103')),
                                     'sm120'])
@@ -2137,6 +2161,30 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
     (`resources.Producers.stepped`)."""
     bodies = _certified_bodies(certified)
     assert bodies and all(len(found) <= 2 and not found[-1].refused for found in bodies.values()), bodies
+
+
+@pytest.mark.parametrize('target', ['sm103', 'sm90'])
+def test_a_packed_rows_walks_fill_the_device_whatever_its_documents_bound(target):
+    """A gated delta net's training call over a packed 32,768-token row (16 key and 32 value heads of 128),
+    its documents unbounded (`max_segments` None: a sequence a chunk laid, 512): its states and reverse
+    walks each launch one wave of programs at most, at least half of one (`mainloop.walk_lanes`), each
+    walking its lane's live sequences in turn (`mainloop.lane_walks`): not a program a laid sequence, head
+    and value block, which launched 65,536 programs to walk a few dozen documents' few thousand tiles."""
+    shape = jax.ShapeDtypeStruct
+    length = 32768
+    keyed = shape((1, length, 16, 128), jnp.bfloat16)
+    with refusals.scope(), generation.assumed(target):
+        facts = template.Mosaic.launched()
+        gates = shape((1, length, 32), jnp.float32), shape((1, length, 32), jnp.bfloat16)
+        bound = template.MOSAIC.bind(keyed, keyed, shape((1, length, 32, 128), jnp.bfloat16), *gates, None,
+                                     shape((1, length), jnp.bool_), max_segments=None, bound=1.0,
+                                     rounded=True)
+        tiles = template.MOSAIC.derived(bound, facts)
+        walks = {launch.name.split("__")[0]: (launch.programs, launch.resident * facts.multiprocessors)
+                 for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
+                 if launch.name.split("__")[0] in mainloop.WALKS}
+    assert set(walks) == set(mainloop.WALKS), walks
+    assert all(wave <= 2 * programs <= 2 * wave for programs, wave in walks.values()), walks
 
 
 @lowers('sm100')

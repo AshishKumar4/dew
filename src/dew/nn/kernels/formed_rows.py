@@ -1,0 +1,324 @@
+"""The sides a row launch reads by their kinds across a row's parts (`rows.reduce_rows`' `parted`): each
+side's kind by the named axes it follows (`KINDS`), its laid operands (`laid`) and their roles (`roles`), its
+reads regrouped as a hook takes them (`grouped`) and their shapes as its picks key them (`reads`); and a
+launch's operand formed from such sides, never read whole (`reduce_rows`' `formed`, `Formed`,
+`formed_sides`). A collapsed norm's launches, its reverse's hooked consumers and a hyper-connection's
+written streams' statistics read them alike (`norm_swiglu`); and a norm reverse's consumers of its
+cotangent fused in its launch (`Cotangent`), their outputs stored a part each or reduced over the parts or
+along the rows (`Stored`: a hyper-connection write's transpose)."""
+
+import dataclasses
+import functools
+import itertools
+import math
+from collections.abc import Callable, Sequence
+
+import jax
+import jax.numpy as jnp
+
+from . import tuning
+from .templates.hooks import Hook
+
+KINDS = {("rows", "parts", "columns"): "rows", ("rows", "parts"): "values",
+         ("rows", "parts", "parts"): "pairs", ("rows", "columns"): "tile", ("rows",): "value"}
+"""A side's kind by the named axes it follows (`Side.axes`; 'rows' every leading dimension of the streams
+`[..., parts, columns]`): a stream's parts side by side, a value a row a part, a value a row a pair of parts
+(a mix's weights, `[..., parts, parts]`), a row's own columns, a value a row."""
+
+ROLES = {"rows": "rows", "values": "values", "pairs": "values", "tile": None, "value": None}
+"""Each kind's laid operands' role among a row's parts (`rows.PARTED`): a pair's `parts` operands, its `j`th
+part's values a part `k` each."""
+
+
+def operands(kind: str, parts: int) -> int:
+    """The laid operands a side of `kind` takes: a pair's `parts`, its `j`th part's values one each."""
+    return parts if kind == "pairs" else 1
+
+
+def roles(kinds: Sequence[str], parts: int) -> tuple[str | None, ...]:
+    """Each laid operand's role among a row's parts (`ROLES`) of sides of `kinds`, in their order."""
+    return tuple(ROLES[kind] for kind in kinds for _ in range(operands(kind, parts)))
+
+
+def kinds_of(hook: Hook, refused: Callable[[str], Exception]) -> tuple[str, ...]:
+    """Each of `hook`'s sides' kind (`KINDS`), `refused(why)` raised where a side follows no kind's axes."""
+    kinds = []
+    for side in hook.sides:
+        kind = KINDS.get(tuple(side.axes))
+        if kind is None:
+            raise refused(f"a side follows {side.axes}, none of {tuple(KINDS)}")
+        kinds.append(kind)
+    return tuple(kinds)
+
+
+def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, width: int,
+         refused: Callable[[str], Exception]) -> tuple[tuple[jax.Array, ...], ...]:
+    """Each of `hook`'s sides of `kinds` laid on the rows `lead` of `parts` streams `width` wide, a tuple of
+    laid operands a side: a stream's parts side by side `[rows, parts * width]`, a value a row a part `[rows,
+    parts]` (a pair's `parts` such, its `j`th part's values one), a row's columns `[rows, width]`, a value a
+    row `[rows]`; `refused(why)` raised where a side lies on none of the rows at its kind's extents."""
+    extents = {"rows": (parts, width), "values": (parts,), "pairs": (parts, parts), "tile": (width,),
+               "value": ()}
+    rows, groups = math.prod(lead), []
+    for side, kind in zip(hook.sides, kinds, strict=True):
+        value = side.value
+        if tuple(value.shape) != (*lead, *extents[kind]):
+            raise refused(f"a {kind} side of shape {value.shape} lies on none of the rows {lead} of {parts} "
+                          f"streams {width} wide")
+        groups.append(tuple(value[..., j, :].reshape(rows, parts) for j in range(parts)) if kind == "pairs"
+                      else (value.reshape(rows, math.prod(extents[kind])) if extents[kind] else
+                            value.reshape(rows),))
+    return tuple(groups)
+
+
+def grouped(kinds: Sequence[str], parts: int, reads: Sequence) -> tuple:
+    """A launch's `reads` of sides of `kinds` (its laid operands', in their order) a side each, as a hook
+    takes them: a pair's `parts` operands one side (`tiles[j][k]`), the rest each its own."""
+    given = iter(reads)
+    return tuple(tuple(itertools.islice(given, parts)) if kind == "pairs" else next(given) for kind in kinds)
+
+
+def reads(kinds: Sequence[str], parts: int, tile: tuple[int, int], dtypes: Sequence) -> tuple:
+    """A launch's reads of laid operands of sides of `kinds` in `dtypes` (one an operand) at a `tile` of rows
+    and columns, as `jax.ShapeDtypeStruct`s, what its picks key a hook at: a parted role's a tuple a part
+    (`rows.PARTED`), a value a row `[rows, 1]`."""
+    laid_kinds = tuple(kind for kind in kinds for _ in range(operands(kind, parts)))
+
+    def read(kind: str, dtype):
+        each = jax.ShapeDtypeStruct((tile[0], 1) if kind in ("values", "pairs", "value") else tile, dtype)
+        return (each,) * parts if ROLES[kind] is not None else each
+
+    return tuple(read(kind, dtype) for kind, dtype in zip(laid_kinds, dtypes, strict=True))
+
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    """A hooked row launch's output summed over a row's parts (a write's input cotangent, its streams'
+    cotangents times their weights): the hook's tiles a part summed in fp32, rounded once to `dtype` as the
+    launch stores it, one tile a row."""
+
+    dtype: str
+
+
+@dataclasses.dataclass(frozen=True)
+class RowSums:
+    """A hooked row launch's output summed along each part's row (a write's weights' cotangents, each
+    stream's cotangent against its branch): the hook's tiles a part, each summed in fp32 as the launch walks
+    the row (`rows.reduce_rows`' `along`), rounded once to `dtype`, a value a row a part."""
+
+    dtype: str
+
+
+type Stored = str | Row | RowSums
+"""How a hooked row launch stores one of its consumers' outputs: a dtype's tile a part, or a `Row`'s or
+a `RowSums`' reduction of the hook's tiles a part."""
+
+
+def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
+    """A hooked row launch's stored outputs as it writes them: their dtypes (`rows.reduce_rows`' `dtypes`), a
+    dtype's tile a part (`rows.Parted`) where its rows are `parted`, a `Row`'s one tile, none of a
+    `RowSums`'; and each `RowSums`' sums along the row (its `along`, `rows.Along`), its `parts` a row side by
+    side in its own dtype, as the launch writes them."""
+    from .templates import rows
+
+    dtypes = tuple(jnp.dtype(layout.dtype) if isinstance(layout, Row)
+                   else rows.Parted(jnp.dtype(layout)) if parted else jnp.dtype(layout)
+                   for layout in stored_as if not isinstance(layout, RowSums))
+    return dtypes, tuple(rows.Along(jnp.dtype(layout.dtype), parts) for layout in stored_as
+                         if isinstance(layout, RowSums))
+
+
+def laid_outputs(made: tuple, stored_as: Sequence[Stored]) -> tuple[list, list]:
+    """A hook's outputs at a tile (`made`, each a tuple of its tiles a part) as the launch writes them: those
+    it stores (a part's tiles, or a `Row`'s summed over the parts in fp32) and the summands it sums along
+    the row (each `RowSums`' tiles), in their order."""
+    stored = [functools.reduce(jnp.add, (tile.astype(jnp.float32) for tile in tiles))
+              if isinstance(layout, Row) else tiles
+              for tiles, layout in zip(made, stored_as, strict=True) if not isinstance(layout, RowSums)]
+    summed = [tile for tiles, layout in zip(made, stored_as, strict=True) if isinstance(layout, RowSums)
+              for tile in tiles]
+    return stored, summed
+
+
+def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stored]) -> tuple:
+    """A hooked launch's outputs in `stored_as`' order: each written one (`written`) and each `RowSums`' (its
+    parts' sums along the row, `[rows, parts]` in its dtype, `summed`), each as the launch wrote it."""
+    outputs, sums = iter(written), iter(summed)
+    return tuple(next(sums) if isinstance(layout, RowSums) else next(outputs) for layout in stored_as)
+
+
+@dataclasses.dataclass(frozen=True)
+class Cotangent:
+    """A norm reverse's fused consumers of its input's cotangent (`RmsBackward`'s `cotangent`): `fn(dx,
+    *sides) -> outputs`, `dx` a tile of the cotangent as its consumers read it, rounded to its stored
+    `dtype`, each side tile in its own (`sides`, one a laid operand) at the tile's shape; the algebra pass's
+    fill of a norm's hooked reverse (`Realization.hooked`). With `kinds` (a collapsed read's sides following
+    named axes, `KINDS`), its streams' consumers at once: `fn(dx, *sides)` with `dx` every
+    stream's tile (a tuple a part) and each side read as its kind across the `parts` (`laid`),
+    giving each output's tiles a part: a mix's sides formed in the launch (row 15739)."""
+
+    fn: Callable
+    dtype: str
+    sides: tuple[str, ...]
+    kinds: tuple[str, ...] = ()
+    parts: int = 1
+
+    def __call__(self, dx, *sides):
+        if not self.kinds:
+            return self.fn(dx, *sides)
+        # Each side's reads as `fn` takes them: a pair's `parts` laid operands one side, `tiles[j][k]`.
+        return self.fn(dx, *grouped(self.kinds, self.parts, sides))
+
+    def reads(self, tile: tuple[int, int]) -> tuple:
+        """The cotangent's and its sides' reads at a `tile` of rows and columns as the launch reads them
+        (`jax.ShapeDtypeStruct`s; with `kinds`, a parted role's a tuple a part, `rows.PARTED`, and a value a
+        row `[rows, 1]`): what its picks key it at (`traced_cotangent`)."""
+        if not self.kinds:
+            return tuple(jax.ShapeDtypeStruct(tile, dtype) for dtype in (self.dtype, *self.sides))
+        return ((jax.ShapeDtypeStruct(tile, self.dtype),) * self.parts,
+                *reads(self.kinds, self.parts, tile, self.sides))
+
+
+def traced_cotangent(value) -> str | None:
+    """A norm reverse's fused consumers as its picks key them: what they compute (`tuning.program`) at a
+    `[2, 3]` tile of the cotangent's dtype and of each side's (`Cotangent.reads`); a key already as it is."""
+    if value is None or isinstance(value, str):
+        return value
+    hook = value.source if isinstance(value, tuning.Prepared) else value
+    if not isinstance(hook, Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a Cotangent, not {hook!r}")
+    return "cotangent:" + tuning.program(hook, *hook.reads((2, 3)))
+
+
+def streams_consumed(cotangent, parted: bool, dstreams: tuple, held: tuple, dtype) -> tuple:
+    """A collapsed reverse's hook's outputs at a tile (`_reverse_rows`' `finish`), each a tuple of tiles a
+    stream, `dstreams` read in `dtype`: every stream's tile at once where it reads its sides across the parts
+    (`parted`, `Cotangent.kinds`: a mix's weights and the cotangents it mixes), else each stream's on its
+    own tile, a side its stream's part where it holds the streams' parts."""
+    if parted:
+        return tuple(map(tuple, cotangent(tuple(dstream.astype(dtype) for dstream in dstreams), *held)))
+    each_stream = [cotangent(dstream.astype(dtype), *(
+        jnp.broadcast_to(side[part] if isinstance(side, tuple) else side, dstream.shape) for side in held))
+        for part, dstream in enumerate(dstreams)]
+    return tuple(tuple(made) for made in zip(*each_stream, strict=True))
+
+
+def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Stored, ...], side_parts: tuple[str | None, ...], *,
+                collapsed: bool) -> tuple[tuple[str, ...], str | None, bool]:
+    """A norm reverse's cotangent hook's side dtypes, the dtype its consumers read the cotangent in
+    (`Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`) and whether it takes every
+    stream's tile at once (`Cotangent.kinds`), `((), None, False)` for none. Refused (ValueError) where its
+    `sides`, their roles on collapsed rows (`side_parts`) or its outputs (`stored_as`) are not its own, or it
+    takes every stream's tile on rows not collapsed, or reduces an output over the parts or along the rows
+    (`Row`, `RowSums`) taking a stream's tile alone."""
+    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
+    if stated is not None and not isinstance(stated, Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a Cotangent, not {stated!r}")
+    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
+    parted = stated is not None and bool(stated.kinds)
+    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
+            len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0) or (
+            parted and not collapsed) or not (parted or all(isinstance(each, str) for each in stored_as)):
+        raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
+                         f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
+                         f"hook {cotangent}")
+    return side_dtypes, dx_dtype, parted
+
+
+@dataclasses.dataclass(frozen=True)
+class Formed:
+    """Streams formed in a row launch from their sides (`rows.reduce_rows`' `formed`: a collapsed norm's,
+    `norm_swiglu._collapsed_backward_call`'s, and a hyper-connection's written streams',
+    `norm_swiglu.formed_statistics`): `fn(*sides)` gives the streams' `parts` tiles in `dtype`, each side
+    read as its kind (`grouped`) in its own of `dtypes`, as the region it stands for reads it (the row
+    engine reads every source in fp32). The launch reads the side at `first` (a stream's parts side by
+    side, whose rows and width it lays its rows by) first and the rest after in their order (`roles`)."""
+
+    fn: Callable
+    kinds: tuple[str, ...]
+    dtypes: tuple[str, ...]
+    dtype: str
+    parts: int
+    first: int
+
+    @property
+    def order(self) -> tuple[int, ...]:
+        """The sides in the launch's order: the one it lays its rows by, then the rest (`ordered`)."""
+        return ordered(self.first, len(self.kinds))
+
+    @property
+    def roles(self) -> tuple[str | None, ...]:
+        """Each of the launch's operands' role among a row's parts (`rows.PARTED`), in its order."""
+        return roles([self.kinds[at] for at in self.order], self.parts)
+
+    def __call__(self, *tiles):
+        # Each side's reads regrouped as `fn` takes them, in its dtype, then in the hook's order.
+        given = dict(zip(self.order, grouped([self.kinds[at] for at in self.order], self.parts, tiles),
+                         strict=True))
+        return tuple(self.fn(*(jax.tree.map(lambda leaf, dtype=self.dtypes[at]: leaf.astype(dtype), given[at])
+                               for at in range(len(self.kinds)))))
+
+    def whole(self, *arrays):
+        """The streams `[rows, parts, width]` the launch forms of its laid operands `arrays` (`formed_sides`),
+        each read whole as the launch reads its tiles: a part's columns, a value a row `[rows, 1]`."""
+        def read(array, role):
+            if role == "rows":
+                return tuple(jnp.split(array, self.parts, axis=1))
+            if role == "values":
+                return tuple(array[:, part, None] for part in range(self.parts))
+            return array[:, None] if array.ndim == 1 else array
+        return jnp.stack(self(*map(read, arrays, self.roles)), axis=1)
+
+
+def taken(formed) -> Formed:
+    """The `Formed` a launch takes as `formed`, itself or the source of its prepared form
+    (`tuning.Prepared`)."""
+    made = formed.source if isinstance(formed, tuning.Prepared) else formed
+    if not isinstance(made, Formed):
+        raise TypeError(f"a launch forms its operand by a formed_rows.Formed, not {made!r}")
+    return made
+
+
+def traced(value) -> str | None:
+    """A launch's formed operand as its picks key it: what it computes (`tuning.program`) at a `[2, 3]` tile
+    of fp32 reads, as the row engine reads its sources; a key already as it is."""
+    if value is None or isinstance(value, str):
+        return value
+    made = taken(value)
+    kinds = [made.kinds[at] for at in made.order]
+    count = sum(operands(kind, made.parts) for kind in kinds)
+    return "formed:" + tuning.program(made, *reads(kinds, made.parts, (2, 3), (jnp.float32,) * count))
+
+
+def anchor(hook: Hook, refused: Callable[[str], Exception]) -> int:
+    """The side of `hook` (streams formed from its sides) a launch lays its rows by: the one holding a
+    stream's parts side by side (`KINDS`' 'rows', `[..., parts, width]`), whose leading dimensions are the
+    rows and whose last two the streams' shape; `refused(why)` raised where a side follows no kind's axes
+    (`kinds_of`) or none holds a stream's parts."""
+    kinds = kinds_of(hook, refused)
+    first = next((at for at, kind in enumerate(kinds) if kind == "rows"), None)
+    if first is None:
+        raise refused(f"none of a formed operand's sides ({kinds}) holds a stream's parts side by side")
+    return first
+
+
+def ordered(first: int, count: int) -> tuple[int, ...]:
+    """`count` sides in a launch's order: the one it lays its rows by (`anchor`), then the rest in theirs."""
+    return (first, *(at for at in range(count) if at != first))
+
+
+def formed_sides(hook: Hook, lead: tuple[int, ...], parts: int,
+                 refused: Callable[[str], Exception]) -> tuple[Formed, tuple]:
+    """`hook` (a `Hook` forming streams `[*lead, parts, width]` from its sides) as a launch takes it: its
+    `Formed` and its sides' laid operands (`laid`) in the launch's order (`Formed.order`), `refused(why)`
+    raised where a side follows no kind's axes (`kinds_of`), lies on no row of `lead` at its kind's extents,
+    or none holds a stream's parts side by side, which the launch lays its rows by."""
+    if hook.fn is None:
+        raise refused("streams formed by no function")
+    kinds, first = kinds_of(hook, refused), anchor(hook, refused)
+    groups = laid(hook, kinds, lead, parts, hook.sides[first].value.shape[-1], refused)
+    formed = Formed(hook.fn, kinds, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides), "float32",
+                    parts, first)
+    operands_laid = tuple(each for at in formed.order for each in groups[at])
+    dtype = jax.eval_shape(formed.whole, *operands_laid).dtype
+    return dataclasses.replace(formed, dtype=jnp.dtype(dtype).name), operands_laid

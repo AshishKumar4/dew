@@ -170,6 +170,7 @@ from dew.data.pipeline import (
 )
 from dew.data.plan import (
     ASKED,
+    BALANCE_SHARES,
     DataResume,
     Plan,
     StepIdentity,
@@ -1464,7 +1465,7 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
         # Each window of the order as its batch balances it, by the work of the rows the read holds there
         # (`WorkBalancedRows`): a step's set of rows is one at any count of readers, and a phase ends at a
         # step, so the rows it trained are the twin's whatever readers dealt them.
-        from dew.data.balance import Dealing, WorkBalancedRows, delivered, work_field
+        from dew.data.balance import WorkBalancedRows, dealing, delivered, work_field
 
         rows = build.records(pipeline, DataPartition())
         if not isinstance(rows, pygrain.MapDataset):
@@ -1477,7 +1478,7 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
         places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False,
                                   repeats="untrained")
         rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
-        places = WorkBalancedRows(places, rows, stage.balance, Dealing(stage.balance.steps, stage.size, ramp),
+        places = WorkBalancedRows(places, rows, stage.balance, dealing(stage.balance, stage.size, ramp),
                                   field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,
                            counted=False)
@@ -1895,6 +1896,12 @@ def _training_plan(
                          "read differently in each; persist its bytes first (`Pipeline.cache`), or read it "
                          "with Loading(workers=0)")
     _one_shape(host, partition)
+    batching = pipeline.batching
+    balance = batching.balance if isinstance(batching, BatchStage) else None
+    if balance is not None and balance.split is not None:
+        # A balance dealing among microbatches deals by the read's shares (`WorkBalance.split`): a position
+        # resumed over another count of them would read other rows.
+        plan = dataclasses.replace(plan, derived={**plan.derived, BALANCE_SHARES: str(partition.count)})
     if "balance" in plan.rules and partition.ramp:
         from dew.data.balance import DELIVERED, delivers
 

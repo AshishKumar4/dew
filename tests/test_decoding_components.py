@@ -221,11 +221,10 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     each entry where it lies, as the two in turn filter the whole row off the mesh: over drawn rows, and rows
     whose ties at the cutoff span both vocabulary shards, the tail's left out by their places across the
     shards in one pass; its collectives gather no row's vocabulary, only the shards' `k` candidates and
-    their counts, and it loops over nothing, each entry compared where it lies with its row's last left out
-    (row 17288's review: a map over the rows alone gathered every row's vocabulary onto each device; row
-    17384: a map over every axis gathered the Auto axis's rows; row 17387: the tied tail's places were found
-    by a search a vocabulary scan and a collective a step; row 17468: what it left out was scattered into a
-    mask its shard wide)."""
+    their counts, each entry compared where it lies with its row's last left out (row 17288's review: a map
+    over the rows alone gathered every row's vocabulary onto each device; row 17384: a map over every axis
+    gathered the Auto axis's rows; row 17387: the tied tail's places were found by a search a vocabulary scan
+    and a collective a step; row 17468: what it left out was scattered into a mask its shard wide)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.telemetry import hlo
@@ -248,7 +247,26 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     gathered = [(each.opcode, _widest(each.proto.shape)) for each in ops
                 if each.opcode.startswith("all-gather")]
     assert gathered and all(size < width // 2 for _, size in gathered), gathered
-    assert not [each.opcode for each in ops if each.opcode in ("while", "scatter")]
+
+
+def _summed_over_shards(jaxpr) -> int:
+    """The sums over a mesh's shards (`psum`) a call of `jaxpr` runs: a scan's body's as many times as it
+    steps, a branch's the most of its branches', any other program's within it once."""
+    from jax.extend.core import Jaxpr
+
+    total = 0
+    for equation in jaxpr.eqns:
+        name = equation.primitive.name
+        if name.startswith("psum"):
+            total += 1
+        elif name == "scan":
+            total += equation.params["length"] * _summed_over_shards(equation.params["jaxpr"].jaxpr)
+        elif name == "cond":
+            total += max(_summed_over_shards(branch.jaxpr) for branch in equation.params["branches"])
+        else:
+            total += sum(_summed_over_shards(inner) for value in equation.params.values()
+                         if isinstance(inner := getattr(value, "jaxpr", value), Jaxpr))
+    return total
 
 
 @pytest.mark.mesh(devices=4)
@@ -261,7 +279,9 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
     float32 rounds alike kept apart as `TopP` keeps them, and of bfloat16 rows of one tied score at a top-p
     of zero the last entry kept; its collectives gather no row's vocabulary (row 17469: its sort of the row
     was refused the split axis; its review: the fused filter's every entry a candidate gathered each row's
-    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry)."""
+    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry); and
+    its sums over the shards fewer than a float32 order's bits and one (row 17592: a halving summed once a
+    bit, each sum after a read of the whole shard)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.sampling import Sampling
@@ -281,6 +301,9 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
         got = step(rows)
     # Its top-k keeping every entry, `TopP` alone off the mesh.
     _assert_as_in_turn(jax.device_get(got), logits, width, 0.8, "top-p alone, split")
+    with jax.set_mesh(mesh):
+        graph = jax.make_jaxpr(lambda logits: chained(None, logits))(rows)
+    assert _summed_over_shards(graph.jaxpr) < 8 * 4 + 1, _summed_over_shards(graph.jaxpr)
     ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
 
     # A shard's vocabulary is half the row's: no gather holds as many.

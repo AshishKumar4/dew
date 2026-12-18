@@ -149,6 +149,9 @@ class Choice(enum.StrEnum):
     GEMM_EPILOGUE = 'gemm_epilogue'
     GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
+    INDEXER_SCORES = 'indexer_scores'
+    """A lightning indexer's heads' relus of a query's agreements with every key its queries share, summed
+    over its heads, in a launch of their own (`dew.nn.sparse_selection.INDEXER_SCORES`)."""
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
     "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain", the
@@ -182,6 +185,9 @@ class Choice(enum.StrEnum):
     """A token's routes' rows read at their slots and summed in route order, weighed or not: an expert
     dispatch's combine and its routes' reverse (`dew.nn.kernels.routed.ROUTED`)."""
     ROUTER = 'router'
+    SELECTED_BITS = 'selected_bits'
+    """A selection of a row's entries packed as each query's keys' bits, the words the attention's walks read
+    (`dew.nn.sparse_selection.SELECTED_BITS`)."""
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
     SINKHORN = 'sinkhorn'
@@ -1094,9 +1100,8 @@ def _linear_primitive() -> type:
         residual_tangent: Callable | None
         carried: Callable | None
         """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
-        tangent in its residuals (`residual_tangent`) and the trace context it was called in (`carried`,
-        `_cache.Carried`, entered as each rule traces; None within a launch's body), `params` that `HiPrim`
-        makes attributes."""
+        tangent in its residuals (`residual_tangent`) and the context it was called in (`carried`, entered as
+        each rule traces; None within a launch's body), `params` that `HiPrim` makes attributes."""
 
         def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
                      traced_tangent=False, summed_first=False, residual_tangent=None):

@@ -4,6 +4,7 @@ sequences. A call's own documents are one `[B, S]` array of segment ids,
 another sequence's keys numbered apart from its queries a `CrossDocuments`.
 """
 
+import functools
 from typing import NamedTuple
 
 import jax
@@ -12,7 +13,7 @@ import jax.numpy as jnp
 from dew.layout import document_firsts
 
 from .scatter import gather_positions
-from .sharding import rows_put
+from .sharding import row_shards, rows_put
 from .visibility import visible
 
 
@@ -93,9 +94,9 @@ def own_runs(segment_ids: jax.Array, runs: int) -> tuple[jax.Array, jax.Array]:
     them, whatever their ids: whether each token begins one `[B, S]`, and each run's first token `[B, runs]`
     (`document_firsts`: `S` past a row's last), at most `runs` a row. The packed sequences FlashAttention and
     cuDNN run a call's own documents as (`attention.flash_attention`, `packed_runs`)."""
-    rows = segment_ids.shape[0]
     changes = segment_ids[:, 1:] != segment_ids[:, :-1]
-    begins = jnp.concatenate([jnp.ones((rows, 1), bool), changes], axis=1)
+    # Each row's first token, placed as its ids lie (an Explicit axis splitting the rows splits it alike).
+    begins = jnp.concatenate([jnp.ones_like(segment_ids[:, :1], dtype=bool), changes], axis=1)
     return begins, document_firsts(begins, runs)
 
 
@@ -105,7 +106,7 @@ def packed_runs(segment_ids: jax.Array, runs: int) -> tuple[jax.Array, jax.Array
     `[B, runs + 1]` and its length `[B, runs]`, in order, -1 past a row's last."""
     length = segment_ids.shape[1]
     firsts = own_runs(segment_ids, runs)[1]
-    ends = jnp.concatenate([firsts[:, 1:], jnp.full((firsts.shape[0], 1), length, firsts.dtype)], axis=1)
+    ends = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
     held = firsts < length
     offsets = jnp.pad(jnp.where(held, firsts, -1), ((0, 0), (0, 1)), constant_values=-1)
     return offsets, jnp.where(held, ends - firsts, -1)
@@ -159,9 +160,9 @@ def aligned_places(segment_ids: CrossDocuments) -> jax.Array:
     ordered = jnp.take_along_axis(_padding_last(queries), order, axis=-1)
     first = _searched(ordered, ordered, "left")
     count = _searched(ordered, ordered, "right") - first
-    rows = jnp.arange(queries.shape[0])[:, None]
     # A query's rank among its document's queries and their count, put back in the queries' order.
-    placed = jnp.zeros_like(order).at[rows, order].set(jnp.arange(queries.shape[-1])[None, :] - first - count)
+    placed = rows_put(jnp.zeros_like(order), (jnp.arange(queries.shape[0])[:, None], order),
+                      jnp.arange(queries.shape[-1])[None, :] - first - count)
     return held_keys(segment_ids) + placed
 
 
@@ -238,8 +239,15 @@ def document_windows(segments, valid, rate: int) -> DocumentWindows:
     its document's and closed by a real token of it `rate - 1` later; a document's partial last window
     pools nothing, as the stateless path drops a row's."""
     segments = jnp.asarray(segments)
+    real = jnp.ones_like(segments, dtype=bool) if valid is None else jnp.broadcast_to(
+        jnp.asarray(valid, bool), segments.shape)
+    # Each row's sorts, searches and gathers its own: on each shard of rows an Explicit axis splits.
+    return row_shards(functools.partial(_document_windows, rate=rate), segments, real)
+
+
+def _document_windows(segments, real, *, rate: int) -> DocumentWindows:
+    """`document_windows` of the rows `segments` `[B, S]` and their real tokens `real` alike."""
     batch, length = segments.shape
-    real = jnp.ones(segments.shape, bool) if valid is None else jnp.asarray(valid, bool)
     held = jnp.where(real, segments, jnp.iinfo(segments.dtype).max)
     order = jnp.argsort(held, axis=1, stable=True)
     held, kept = (jnp.take_along_axis(field, order, axis=1) for field in (held, real))

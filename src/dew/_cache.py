@@ -600,15 +600,22 @@ class Passes:
     `dew.algebra.program.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), any
     cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
     options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
-    optimum (no relative gap) and no presolve, whose tightened rows refused a feasible program (a level held
-    within its slack over pieces a millionth of its unit, a decode merge's priced by issue, FS-4132-ILP1)."""
+    optimum (zero relative and absolute gap), MIP feasibility tolerance `1e-8` (strictly below `FEASIBLE`
+    so continuous level bounds cannot undercut directed-downward lower bounds past the slack), and no
+    presolve, whose tightened rows refused a feasible program (a level held within its slack over pieces a
+    millionth of its unit, a decode merge's priced by issue)."""
 
     on: bool = True
     target: str | None = None
     checked: bool = False
     without: frozenset[str] = frozenset()
     dev: frozenset[str] = frozenset()
-    oracle: tuple[tuple[str, float | bool], ...] = (("mip_rel_gap", 0.0), ("presolve", False))
+    oracle: tuple[tuple[str, float | bool], ...] = (
+        ("mip_rel_gap", 0.0),
+        ("mip_abs_gap", 0.0),
+        ("mip_feasibility_tolerance", 1e-8),
+        ("presolve", False),
+    )
 
 ALGEBRA = _context(Passes())
 """The algebra pass's switch (`Passes`), keyed on as `KERNEL_TUNES` is: a program a switch traced is never run
@@ -659,8 +666,8 @@ traces, leaving out its own tie, so a program traced under a stack's tie is neve
 
 LOOP_GATHERED = _context(default_value=False, priced=False)
 """Whether the step traced reads a looped decoder's block gathered once by its plan's choice
-(`dew.nn.backbones.looping.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its loop
-reads it as it traces, so a program traced reading the block where it lies is never run where the plan
+(`dew.nn.backbones.loop_gathering.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its
+loop reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
 REPLICAS_APART = _context(default_value=(), priced=False)

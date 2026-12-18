@@ -137,9 +137,8 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
 
     # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
     # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
-    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`).
-    # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
-    # leaf's, is no update of leaves, and a launch inside it maps no shards.
+    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`), never within a launch's own body
+    # (`launches.interpreting`: a leaf map's transform, a tile one leaf's, updates none, maps no shards).
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
@@ -157,11 +156,13 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
-    # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
-    dots = xla_dots.written(index, held) if launches.interpreting() is None else []
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`): first each forming
+    # a side from a product XLA would write (`xla_dots.written`), then, after XLA's products, every other.
+    outside = launches.interpreting() is None
+    hooks = hooked.written(index, held, base, products=True) if outside else []
+    dots = xla_dots.written(index, held) if outside else []
     held.update(place for region in dots for place in region.places)
-    # A launch's pullback and its first result's consumers in its hook (`hooked.written`).
-    hooks = hooked.written(index, held, base) if launches.interpreting() is None else []
+    hooks += hooked.written(index, held, base) if outside else []
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
@@ -1867,8 +1868,7 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
     """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
     (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
     the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the
-    launch."""
+    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the launch."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -2410,26 +2410,26 @@ def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) 
 
 
 def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Trace:
-    """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for
-    its identity (`Written.key`) in the context a kernel is chosen in (`choice_context`), held with the
-    facts its trace read while each answers alike, those read again wherever it is taken
+    """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for its
+    identity (`Written.key`), its context (`choice_context`) and the mesh and placements it traces at, held
+    with the facts its trace read while each answers alike, read again wherever it is taken
     (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
-    # A family's call (a recognized attention's) places its own values on the mesh they are typed on, its
-    # shard map's specs read from the mesh's rules, so it traces at them as typed: unplaced under that mesh
-    # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`), but
-    # one on each device's rows (`shards`), whose map reads its inputs' placements.
+    # A family's call places its values as typed (its shard map's specs read from the mesh's rules); a
+    # product's replay places none (`_shapes`), its map on each device's rows reads theirs (`shards`).
     product = isinstance(region.key, tuple) and region.key[0] == "product"
     placed = not product and forms.mesh_named(region.inputs) is not None
+    with forms.meshed(region.inputs):
+        mesh, shapes = jax.sharding.get_abstract_mesh(), _shapes(region.inputs, placed=placed)
 
     def traced_once() -> _Trace:
         with forms.meshed(region.inputs):
-            shapes = _shapes(region.inputs, placed=placed)
             traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*shapes))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    # A trial's trace held apart (`_cache.trial`): its launches certified nothing, which a program's must.
-    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value)
+    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others'.
+    placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement)
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 
