@@ -39,6 +39,9 @@ KINDS = ("anchored", "mixture")
 """The reads a call takes (`mixed_sources`' `kind`)."""
 
 
+_FLOAT32 = jnp.dtype(jnp.float32)
+
+
 class Partial(NamedTuple):
     """A read's source formed where its walks read it, `state - anchor` (a stream less the one its sub-block
     opened at, `attention_residuals.PeriodReads`), in float32 a tile at a time: never a whole array."""
@@ -95,7 +98,7 @@ class _Read:
     interpret: object = None
     shifted: bool = False
     """Whether the read hands on its last source's (a `Partial`'s) state shifted by the departure."""
-    dtype: jnp.dtype = jnp.dtype(jnp.float32)
+    dtype: jnp.dtype = _FLOAT32
     """Its outputs' dtype: the partial source's state's where it hands on the stream or the adapters read
     its stream, else float32."""
 
@@ -421,7 +424,8 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
     # A mixture's walk reads no table: its one share of the rows, the first.
     tiles = [tile for tile in _tiles(read, walk_of) if tile.first or read.anchored]
     last_stream = max((k for k, tile in enumerate(tiles) if tile.first), default=-1) if read.stream else -1
-    mixed = streamed = None
+    mixed: jax.Array | None = None
+    streamed: jax.Array | None = None
     for k, tile in enumerate(tiles):
         # Each tile adds its share to the fp32 sum of the tiles before it; the last rounds it once (and, with
         # `shifted`, adds the partial source's state first).
@@ -433,8 +437,9 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
                    *((streamed,) if streams and streamed is not None else ()),
                    *((partial.state,) if state_read and partial is not None else ()))
 
-        def body(parts_read, scalars, table_tiles, tile=tile, last=last, streams=streams,
-                 state_read=state_read, prior=prior, prior_stream=prior_stream):
+        def body(parts_read, scalars, table_tiles, tile: _Tile = tile, last: bool = last,
+                 streams: bool = streams, state_read: bool = state_read, prior: bool = prior,
+                 prior_stream: bool = prior_stream) -> tuple:
             count = len(tile.sources)
             values, rest, state = _taken(sources[tile.span], parts_read)
             rest = [operand[0] for operand in rest]
