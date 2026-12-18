@@ -394,14 +394,16 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
         total, observed, rounds, send, leaves, wide, _, runs_held, projected_held, _ = operands
 
         def round_at(index, carry):
+            # Its rounds counted in 32 bits, as the staged runs read a round's start (`_staged`), x64 or not.
+            index = jnp.asarray(index, jnp.int32)
+
             def taken(carry):
                 total, observed = carry
                 return folded(None, index, total, observed, send, leaves, wide, runs_held, projected_held)
 
             return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
 
-        # Its rounds counted in 32 bits, as the staged runs read a round's start (`_staged`), x64 or not.
-        return jax.lax.fori_loop(jnp.int32(1), jnp.int32(most_rounds), round_at,
+        return jax.lax.fori_loop(1, most_rounds, round_at,
                                  jax.tree.map(lambda leaf: varying_like(leaf, send), (total, observed)))
 
     total, observed = first
@@ -437,7 +439,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     _, _, rounds, _, leaves, wide, _, runs_held, projected_held, rebuilt_held = operands
     send = rebuilt(rebuilt_held)
     # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
-    unread = jax.tree.map(lambda master: jnp.zeros(master.shape, master.dtype), wide)
+    unread = jax.tree.map(lambda master: varying_like(jnp.zeros(master.shape, master.dtype), master), wide)
     given = (leaves, unread, projected_held)
     copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
               for leaf, master in zip(leaves, wide, strict=True)]
