@@ -2094,7 +2094,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int, bool, str | None], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):

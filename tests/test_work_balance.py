@@ -458,7 +458,8 @@ def split_read(kind: str):
     if kind == "a global order's":
         return compile(Memory(rows(48)).batch(8, balance=balance), read="indexed", loading=READ).train
     if kind in ("a read of phases' in one order", ON_THEIR_OWN):
-        phased = tuple(Pipeline(Memory(rows(48)), name="docs").repeat() for _ in range(2))
+        # Shards of 8 rows, so a stream read over two shares holds one for each.
+        phased = tuple(Pipeline(Memory(rows(48), shard_rows=8), name="docs").repeat() for _ in range(2))
         return compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=balance),
                        read="streamed" if kind == ON_THEIR_OWN else "memory", loading=READ).train
     records = [{"index": np.asarray(index), "length": np.asarray(index % 5 + 1)} for index in range(48)]
