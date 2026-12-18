@@ -79,6 +79,7 @@ from ..pass_rules import (
     plan_steps,
     refuse_refined,
     relay,
+    residual_reads,
     scan_left,
     state_times,
     taps_read,
@@ -130,7 +131,7 @@ def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=
     x = _stopped(x, stop)
     if loop.reinject:
         x = model.norm(x + injected)
-    if theta is not None and loop.rule is not None and not isinstance(loop.rule, ResidualReads):
+    if theta is not None and loop.rule is not None and residual_reads(loop) is None:
         # A rule's input (`Loop.rule`): the pass's θ and its own parameters (`_theta`).
         theta, own = theta
         x = loop.rule.entered(injected, x, theta, own)
@@ -352,11 +353,6 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
             return module.stack(x, span=span, train=train, decode=decode, prior_bank=read, kv_store=store,
                                 **inputs)
         return (*message_pass(module, x, bank, block or (0, module.num_layers), stacked), store)
-
-
-def residual_reads(loop: Loop | None) -> ResidualReads | None:
-    """`loop`'s residual reads (`Loop.rule`), None where it moves its later passes some other way."""
-    return loop.rule if loop is not None and isinstance(loop.rule, ResidualReads) else None
 
 
 def _forms_offsets(module) -> bool:

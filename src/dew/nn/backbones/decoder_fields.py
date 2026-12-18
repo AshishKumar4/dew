@@ -18,7 +18,7 @@ from ..dex import HeadOutputs
 from ..mixers import AttentionMixer, MixerBase
 from ..mixers.mlp import MLPMixer
 from ..norms import NormSite
-from ..pass_rules import ResidualReads
+from ..pass_rules import residual_reads
 from ..rope import rope_scaling_from_record
 from .decoder_block import remat_policy
 
@@ -249,7 +249,8 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     # so every state of the block holds them (an array, not Single-Pass's carried collapse beside them); a
     # range of layers enters and leaves them at its ends, which `_plain_between_passes` admits within a phase.
     hc = model.hyper_connections
-    looped = model.loop is not None and (isinstance(model.loop.rule, ResidualReads) or messages is not None)
+    reads = residual_reads(model.loop)
+    looped = model.loop is not None and (reads is not None or messages is not None)
     streamed = looped and hc is not None and hc.hc_layers is None and not hc.single_pass
     carried = [name for name in ("altup", "hyper_connections", "attention_residuals", "dspark")
                if getattr(model, name) is not None and not _plain_between_passes(model, name)
@@ -262,9 +263,9 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
                          "others beside it; a model with them runs its stack once (loop=None)")
     if messages is not None:
         _messaged_blocks(model, messages)
-    if model.loop is not None and isinstance(model.loop.rule, ResidualReads):
+    if reads is not None:
         # Its sub-blocks cut the block evenly (`ResidualReads.sub_blocks`, which refuses another cut).
-        model.loop.rule.sub_blocks(model.loop.span(model.num_layers))
+        reads.sub_blocks(model.loop.span(model.num_layers))
     if model.loop is not None and model.loop.schedule(model.num_layers)[-1][1] > model.num_layers:
         raise ValueError(f"the loop's block {model.loop.schedule(model.num_layers)[-1]} ends past layer "
                          f"{model.num_layers}")
