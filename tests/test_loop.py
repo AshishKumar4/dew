@@ -2093,13 +2093,13 @@ def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it(
     assert jnp.isfinite(jax.jit(model.apply)(variables, ids)).all()
 
 
-@pytest.mark.mesh(devices=8)
 EXCHANGE_SEEDS = 128
 """Check 1's draws for a gathered loop whose experts an exchange moves: its combined partial sums round on the
 wire, as DeepEP's combine's do, a step's error about 1.2 times one device's, within the bar but undecided over
 a layout's declared draws."""
 
 
+@pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize(("axes", "seeds"), [({"fsdp": 8}, None), ({"expert": 2, "fsdp": 4}, EXCHANGE_SEEDS)],
                          ids=["fsdp", "expert exchange"])
 def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes, seeds):
