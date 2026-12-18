@@ -37,8 +37,7 @@ def _held_tiles(hooks: Hooks) -> int | None:
     def counted() -> int:
         hook = hooks.before()
         with programs.meshless():
-            return held_tiles(hook, hook_operands(hook, hooks.prologue_axes, hooks.prologue_dtypes, 1,
-                                                  TRACED_TILE))
+            return held_tiles(hook, hook_operands(hooks, 'prologue', 1, TRACED_TILE))
 
     return tuning.once_a_call(hooks, ('held tiles',), counted)
 

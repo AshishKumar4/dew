@@ -1221,15 +1221,17 @@ def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix
 
 
 @INTERPRETS
+@pytest.mark.parametrize("named", [True, False], ids=["the template named", "by default"])
 @pytest.mark.parametrize("column", [False, True], ids=["mapped rows", "a matrix's own column"])
-def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(column):
+def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(column, named):
     """A batch of dense kernel gradients (`jax.vmap` of `gemm.gemm_t`), each updating its own matrix's
-    momentum (a mapped tile) and its own depth rows' scale (mapped rows), its decay and scale shared: one
-    grouped launch of an sm90's template, its batch the launch's groups and each mapped side its group's
-    (`batched._folded_sides`), not XLA's program a matrix (row 17738). Its decay its own matrix's instead (a
-    mapped column, its epilogue indexing it `[None, :]`): each matrix its own launch, its hook handed the
-    column at the rank the matrix's own call hands it, which a folded launch would hand a group's tile. Each
-    bitwise each matrix's update."""
+    momentum (a mapped tile) and its own depth rows' scale (mapped rows), its decay a value a column, shared
+    or its own matrix's (a mapped column, its epilogue indexing it `[None, :]`), its scale shared: one
+    grouped launch of an sm90's template, the template named or chosen by default, its batch the launch's
+    groups and each mapped side its group's (`batched._folded_sides`), its kernel gradient's every tile one
+    group's, so a mapped column reaches its hook a column at its tile's group (`Hooks.group_tiles`), not a
+    tile of the group's rows alike (row 17738): no matrix's own launch emitted, and bitwise each matrix's
+    update."""
     batch, rng = 3, np.random.default_rng(17738)
     x = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, DEPTH)), jnp.bfloat16)
     dy = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, WIDTH)), jnp.bfloat16)
@@ -1242,20 +1244,33 @@ def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(c
     def ranked(dw, momentum, decay, scale, rows):
         return _momentum(dw, momentum, decay[None, :], scale, rows)
 
-    def one(x, dy, momentum, decay, rows):
+    def one(x, dy, momentum, decay, rows, *, interpret=True):
         epilogue = Hook(ranked, (Side(momentum, ("rows", "columns")), Side(decay, ("columns",)),
                                  Side(scale, ("columns",)), Side(rows, ("rows",))))
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue, interpret_on_cpu=True)
+        chosen = generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext()
+        with generation.assumed("sm90"), chosen:
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue,
+                               interpret_on_cpu=interpret)
 
     arguments = (x, dy, momentum, decay, rows)
+    # Its native launches as an sm90 runs them (no interpreter's loops): one, over the batch's rows, and no
+    # loop over the matrices around it (each native kernel's own body opaque, `programs.opaque`).
     with tuning.seen() as launched:
-        jax.eval_shape(jax.vmap(one, in_axes=mapped), *arguments)
-    templated = {each.arguments.arguments["tokens"].shape[0] for each in launched
-                 if isinstance(each.op, grouped_matmul.MosaicTgmm)
-                 and each.arguments.arguments.get("epilogue_operands")}
-    # Folded, its batch's rows one launch's; else each matrix's own launch alone.
-    assert (templated == {ROWS}) if column else (batch * ROWS in templated), launched
+        program = jax.make_jaxpr(jax.vmap(functools.partial(one, interpret=False), in_axes=mapped))(
+            *arguments)
+    folded = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
+              and each.arguments.arguments.get("epilogue_operands")
+              and each.arguments.arguments["tokens"].shape[0] == batch * ROWS]
+
+    def native(jaxpr):
+        for eqn in jaxpr.eqns:
+            if programs.opaque(eqn) or eqn.primitive.name == "scan":
+                yield "launch" if programs.opaque(eqn) else "scan"
+            for body in programs.bodies(eqn):
+                yield from native(body)
+
+    assert len(folded) == 1 and list(native(program.jaxpr)) == ["launch"], (folded, list(native(
+        program.jaxpr)))
 
     def truth(x, dy, momentum, decay, rows):
         return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)

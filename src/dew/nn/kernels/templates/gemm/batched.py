@@ -142,20 +142,16 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     return lambda *args: _with_committed(dispatched, *args)
 
 
-def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, tuple] | None:
+def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, tuple]:
     """A vmapped dense kernel gradient's epilogue's side operands as the grouped launch its fold runs takes
-    them (`batched_gemm_t`), its hook handed each at the rank the matrix's own call hands it: each a mapped
-    matrix's (`mapped`, its batch axis leading) on the folded gradient's groups, its axes led by 'groups'
-    (its own one group, where it states it, its batch's); each shared one whole, as it is. None where a
-    mapped side holds no rows (a matrix's own column vector), whose group a grouped launch would hand a tile
-    of, its rows alike (`axes.by_rows`), not the column its hook reads (row 17738): its matrices then run
-    unfolded, each its own call."""
+    them (`batched_gemm_t`): each a mapped matrix's (`mapped`, its batch axis leading) on the folded
+    gradient's groups, its axes led by 'groups' (its own one group, where it states it, its batch's), which
+    its launch reads at each tile's one group (`Hooks.group_tiles`), so its hook takes it at the rank the
+    matrix's own call hands it (a column a column, row 17738); each shared one whole, as it is."""
     folded, laid = [], []
     for array, axes, held in zip(arrays, axes_of, mapped, strict=True):
         if held and 'groups' in axes:
             array = array.reshape(-1, *array.shape[2:])
-        elif held and 'rows' not in axes:
-            return None
         folded.append(array)
         laid.append(('groups', *axes) if held and 'groups' not in axes else tuple(axes))
     return tuple(folded), tuple(laid)
@@ -182,11 +178,11 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
         if dense and not sizes_b and all(table is None for table in tables):
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each)
-            after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
-            if before is not None and after is not None:
+            if before is not None:
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
                 sizes_in = np.full((axis_size,), rows_each, np.int32)
+                after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
                 return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, after,
                                   dense=False)[:, None, :, :], True
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, dense=dense)

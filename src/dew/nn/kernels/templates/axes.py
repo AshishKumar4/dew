@@ -193,19 +193,23 @@ def _rows_groups(sizes: jax.Array, rows: int) -> jax.Array:
     return jnp.cumsum(marks) - 1
 
 
-def hook_axes(axes: Sequence[str]) -> tuple[str, ...]:
+def hook_axes(axes: Sequence[str], *, selected: bool = False) -> tuple[str, ...]:
     """A side's axes as its hook takes its tile: along `GROUPS` each of the tile's rows (a product's side by
     group, its value at each of its rows, `by_rows`), or, a side spanning rows of its own beside its groups (a
     kernel gradient's, `gemm.sides.GRADIENT_AXES`: the gradient's groups and depth rows, a tile at its
-    group), the groups indexed away as the launch holds it."""
-    return tuple(axis for axis in axes if axis != GROUPS) if 'rows' in axes else tuple(axes)
+    group), the groups indexed away as the launch holds it. `selected`, each tile one group's (a kernel
+    gradient's, `gemm.hooks.Hooks.group_tiles`): the group indexed away wherever the side spans more than
+    its groups (a matrix's own column read at its group a column, row 17738)."""
+    if 'rows' in axes or (selected and any(axis != GROUPS for axis in axes)):
+        return tuple(axis for axis in axes if axis != GROUPS)
+    return tuple(axes)
 
 
-def by_rows(tile: jax.Array, axes: Sequence[str], rows: int) -> jax.Array:
-    """A side tile read at one group (`held`) as the hook takes it (`hook_axes`): along `GROUPS`, each of
-    `rows` rows the group's value, a broadcast of the held tile (a vector's, as every launch's lowering
-    takes one); a side spanning rows of its own, as held."""
-    if GROUPS not in axes or 'rows' in axes:
+def by_rows(tile: jax.Array, axes: Sequence[str], rows: int, *, selected: bool = False) -> jax.Array:
+    """A side tile read at one group (`held`) as the hook takes it (`hook_axes`, its tile one group's where
+    `selected`): along `GROUPS`, each of `rows` rows the group's value, a broadcast of the held tile (a
+    vector's, as every launch's lowering takes one); a side its hook takes at its group, as held."""
+    if GROUPS not in hook_axes(axes, selected=selected):
         return tile
     kept = tuple(i for i, axis in enumerate(axes) if axis != GROUPS)
     shape = tuple(rows if axis == GROUPS else tile.shape[kept.index(i)] for i, axis in enumerate(axes))

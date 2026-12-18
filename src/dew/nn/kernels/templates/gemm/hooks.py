@@ -54,6 +54,10 @@ class Hooks:
     """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
     depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
     `('rows', 'depth')`, read at that range's columns, `mosaic_gpu.gmm`'s `ranges`)."""
+    group_tiles: bool = False
+    """Whether each tile of the launch is one group's (a kernel gradient's `[depth, width]` matrix): a side
+    by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
+    `selected`, row 17738). A launch's binding states it (`_GroupedLaunch.GROUP_TILES`), never a caller."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
@@ -68,6 +72,27 @@ class Hooks:
 
         return (all(in_launch_order(axes, 'prologue') for axes in self.prologue_axes)
                 and all(in_launch_order(axes, 'epilogue') for axes in self.epilogue_axes))
+
+    def side_axes(self, name: str) -> tuple[tuple[str, ...], ...]:
+        """Each side of its `name` hook's ('prologue', 'epilogue') axes as the hook takes its tile
+        (`axes.hook_axes`): a kernel gradient's epilogue's at its tile's one group (`group_tiles`), a side by
+        group otherwise over the tile's rows: the one rule every reader of a hook's side tiles takes (its
+        lowering's, its key's, its cost's, its traced epilogue's, its locality's and its launch's)."""
+        from dew.nn.kernels.templates import axes
+
+        selected = self.group_tiles and name == 'epilogue'
+        return tuple(axes.hook_axes(each, selected=selected) for each in getattr(self, name + '_axes'))
+
+    def side_tiles(self, name: str, extents: dict, dtypes) -> tuple[jax.ShapeDtypeStruct, ...]:
+        """Its `name` hook's side tiles at a tile of `extents` (by launch axis, 'groups' at each row), in
+        `dtypes`, each laid as the hook takes it (`side_axes`; a run's its rows by the narrowed output's
+        columns, `axes.run_columns`)."""
+        from dew.nn.kernels.templates import axes
+
+        return tuple(jax.ShapeDtypeStruct(tuple(
+            axes.run_columns(extents, stored)['columns' if axes.run_of(axis) is not None else axis]
+            for axis in held), dtype) for stored, held, dtype in zip(
+                getattr(self, name + '_axes'), self.side_axes(name), dtypes, strict=True))
 
     def before(self):
         """The prologue as a kernel traces it: on the squeezed side tiles."""
@@ -535,17 +560,6 @@ def column_local(hook) -> bool:
     return True
 
 
-def side_shape(axes_of: tuple, extents: dict) -> tuple[int, ...]:
-    """The shape of the tile a hook takes of a side on `axes_of` where its accumulator's extents are
-    `extents` (by launch axis, 'groups' at each row): a run's (`templates.axes.run_axis`) its rows by the
-    narrowed output's columns (`axes.run_columns`); any other side's along each axis."""
-    from dew.nn.kernels.templates import axes
-
-    by_axis = axes.run_columns(extents, axes_of)
-    return tuple(by_axis['columns' if axes.run_of(axis) is not None else axis]
-                 for axis in axes.hook_axes(axes_of))
-
-
 class ReadOut(NamedTuple):
     """How a launch's epilogue reads its tile out (`read_out`): each output's divisor where its form narrows
     it, 1 elsewhere (`narrowed`; a tile's own columns by `mosaic_gpu._gmm_finished`), and the columns its
@@ -599,8 +613,7 @@ def traced_epilogue(hooks: Hooks, family, tile, dtypes: tuple, target) -> Traced
     shape = (rows, columns or family.chunk_columns(width))
     extents = {"rows": rows, "groups": rows, "columns": shape[1]}
     acc = jax.ShapeDtypeStruct(shape, jnp.float32)
-    sides = tuple(jax.ShapeDtypeStruct(side_shape(axes, extents), dtype)
-                  for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
+    sides = hooks.side_tiles('epilogue', extents, hooks.epilogue_dtypes[1:])
     arguments = (acc,) * hooks.accumulators + sides
     layout = family.layout
 
@@ -694,8 +707,7 @@ def hooks_lower(ba, dtype, target) -> bool:
         shape = dense_hook_shape(fn, (128, 128))
         args = (jax.ShapeDtypeStruct(shape, kind),) * count
         dims = {'rows': shape[0], 'groups': shape[0], 'depth': shape[1], 'columns': shape[1]}
-        sides = [jax.ShapeDtypeStruct(side_shape(axes, dims), side.dtype) for axes, side in zip(
-            getattr(hooks, name + '_axes'), ba.arguments.get(operands, ()), strict=True)]
+        sides = hooks.side_tiles(name, dims, [side.dtype for side in ba.arguments.get(operands, ())])
         tile_hook = hooks.after() if epilogue else hooks.before()
         return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)
     from .locality import effective_hooks, epilogue_restriction

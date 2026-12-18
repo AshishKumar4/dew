@@ -41,7 +41,7 @@ class MosaicTgmm(_Mosaic):
     `block_m` x `block_n` tiles of each group's gradient, its rows `block_k` at a time."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')
-    TOKEN_SIDES: ClassVar[tuple[str, ...]] = ('prologue_operands',)
+    GROUP_TILES: ClassVar[bool] = True
     KERNEL: ClassVar[str] = tiling.TGMM
 
     def output_sides(self, ba) -> tuple[int, int]:

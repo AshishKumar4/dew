@@ -189,9 +189,10 @@ def tile_dims(axes: tuple) -> tuple[int, ...]:
 
 def _held(axes: tuple) -> tuple[bool, bool]:
     """Whether a kernel gradient's epilogue side on `axes` holds a value a row and a value a column of its
-    hook's tile (`axes.hook_axes`)."""
-    held = side_axes_of.hook_axes(axes)
-    return bool({'rows', GROUPS} & set(held)), 'columns' in held
+    hook's tile (`axes.hook_axes`, its tile one group's: a matrix's own column a column at its group; a
+    side of its groups alone its group's value over the tile's rows)."""
+    held = side_axes_of.hook_axes(axes, selected=True)
+    return 'rows' in held or held == (GROUPS,), 'columns' in held
 
 
 def matrix_sides(sides: tuple[Side, ...], shape: tuple[int, ...]) -> tuple[tuple, tuple] | None:
