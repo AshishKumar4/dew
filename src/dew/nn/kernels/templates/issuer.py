@@ -1028,8 +1028,8 @@ class Issuer[Accumulator](abc.ABC):
     def looped_product(self, lhs, rhs, shape: tuple[int, int]) -> jax.Array:
         """`looped_products` into a fresh accumulator, returned as a value (`product`'s)."""
         return self.product(lhs, rhs, shape)
-    def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0
-             ) -> jax.Array:
+    def read(self, acc: Accumulator, *, first: int | jax.Array = 0, columns: int | None = None,
+             pending: int = 0) -> jax.Array:
         """The accumulator's columns `first` to `first + columns` (all of them where None), once at most
         `pending` of the program's product groups are still in flight: a register home's value sliced, its
         products done as they are issued."""

@@ -805,8 +805,8 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         hook's where fewer."""
         return self.chunk_columns(width) if columns is None else min(columns, self.chunk_columns(width))
 
-    def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
-             layout: plgpu_core.SomeLayout = STORED) -> jax.Array:
+    def read(self, acc: Accumulator, *, first: int | jax.Array = 0, columns: int | None = None,
+             pending: int = 0, layout: plgpu_core.SomeLayout = STORED) -> jax.Array:
         # Its columns out of tensor memory in `layout` (an epilogue's, `STORED`, or tensor memory's own,
         # `TMEM`), the load in flight until `wait_load_tmem` (`write` before overwriting tensor memory,
         # `Tensor.release` before releasing an accumulator); zeros for a tile that multiplies nothing. Its
@@ -1608,8 +1608,8 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
         del columns
         yield 0, tuple(self.read(acc) for acc in accumulators)
 
-    def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
-             layout: plgpu_core.SomeLayout | None = None) -> jax.Array:
+    def read(self, acc: Accumulator, *, first: int | jax.Array = 0, columns: int | None = None,
+             pending: int = 0, layout: plgpu_core.SomeLayout | None = None) -> jax.Array:
         # The whole tile out of half-lane tensor memory in the WGMMA layout, its load in flight until
         # `wait_load_tmem` (`Tensor.release`); zeros for a tile that multiplies nothing.
         del pending, layout
@@ -1885,7 +1885,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         self._updated(acc, lambda whole: _spliced(whole, fn(*_columns(whole, first, first + count)), first),
                       interpret=False)
 
-    def read(self, acc: Accumulator | jax.Array, *, first: int = 0, columns: int | None = None,
+    def read(self, acc: Accumulator | jax.Array, *, first: int | jax.Array = 0, columns: int | None = None,
              pending: int = 0) -> jax.Array:
         # Sums kept in tensor memory read once their products are done (`_awaited`).
         if not isinstance(acc, Accumulator):
