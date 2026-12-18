@@ -429,14 +429,16 @@ def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(h
                      for name, student in (("plain", plain), ("weighed", weighed))}
         joint = widened(nn.unbox(distilled["weighed"].init(jax.random.key(0))))
 
+        def loss(name: str, params):
+            return distilled[name].scalar_loss(params, {TEXT_KEY: tokens}, step_at())[0]
+
         def moved(params):
-            losses = {name: objective.scalar_loss(params, {TEXT_KEY: tokens}, step_at())[0]
-                      for name, objective in distilled.items()}
-            return losses["weighed"] - losses["plain"]
+            # Normalized, all of the share on the teacher: the weighed distillation's loss, the plain one's.
+            return loss("weighed", params) - (0 if weighting.normalized else loss("plain", params))
 
         def student_moved(params):
             if weighting.normalized:
-                return jnp.zeros(())
+                return loss("plain", params)
             student = distilled["weighed"].student_variables(params)
             return (1 - alpha) * (weighed.scalar_loss(student, {TEXT_KEY: tokens}, step_at())[0]
                                   - plain.scalar_loss(student, {TEXT_KEY: tokens}, step_at())[0])

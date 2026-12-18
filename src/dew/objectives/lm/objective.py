@@ -2002,7 +2002,7 @@ class LMObjective(TokenScorer):
             counted = jnp.where(counts > 0, values.astype(width), 0) * counts.astype(width)
             return jnp.pad(counted, ((0, 0), (0, length - counted.shape[1])))
 
-        held, counted, mass_of = self._targets_weighed(weights, batch, width)
+        held, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
         units = shares(held(losses), weights)
         mass = mass_of(lambda weigh: weigh(losses))
@@ -2062,11 +2062,8 @@ class LMObjective(TokenScorer):
             total, queries = self._indexer_term(kls, prepared, batch)
             reported["indexer_kl"] = Ratio(total, queries)
             indexed = Ratio(self.indexer.weight * total, queries)
-        statistics: Ratio | RoutedStatistics = prediction
-        if self.token_weights is not None and self.token_weights.normalized:
-            # Its prediction over its targets' probability weights, apart from any term its holder adds over
-            # their count (a distillation's teacher's, `RoutedStatistics.auxiliary`).
-            statistics = RoutedStatistics(prediction)
+        # A normalized prediction held apart (`_targets_weighed`).
+        statistics: Ratio | RoutedStatistics = RoutedStatistics(prediction) if normalized else prediction
         effects = None
         if balance is not None:
             queries = (self._query_weights(prepared, bool)
@@ -2089,12 +2086,14 @@ class LMObjective(TokenScorer):
                                        amax=scores.amax), scores, units)
 
     def _targets_weighed(self, weights: jax.Array, batch: Batch, width) -> tuple[
-            Callable[[jax.Array], jax.Array], jax.Array, Callable[[Weighs], jax.Array]]:
+            Callable[[jax.Array], jax.Array], jax.Array, Callable[[Weighs], jax.Array], bool]:
         """How its loss weighs its targets' cross entropies (`token_weights`): a cross entropy's weighing, at
         its probability's weight where it weighs them so (`ProbabilityWeights`), read from that cross entropy
-        alone; the targets' count; and the loss's one mass, from how its term combines its cross entropies
-        (each pass's at its share or its exit's chance, a weighing given each): that count, or where it
-        normalizes them their probability weights combined so, summed, held still."""
+        alone; the targets' count; the loss's one mass, from how its term combines its cross entropies (each
+        pass's at its share or its exit's chance, a weighing given each): that count, or where it normalizes
+        them their probability weights combined so, summed, held still; and whether it normalizes them, its
+        prediction then a term of that mass apart from any its holder adds over their count (a distillation's
+        teacher's terms, `RoutedStatistics`)."""
         probability = self.token_weights
 
         def held(values: jax.Array) -> jax.Array:
@@ -2110,7 +2109,7 @@ class LMObjective(TokenScorer):
             chances = combined(lambda values: weighing.held(values.astype(width)))
             return jax.lax.stop_gradient(self.row_mean(weights * chances, batch).total)
 
-        return held, counted, mass_of
+        return held, counted, mass_of, probability is not None and probability.normalized
 
     def _query(self, params, prepared: ModelInputs, batch: Batch, step: Step):
         """Draw one time per document. Defer the query only if it depends on the

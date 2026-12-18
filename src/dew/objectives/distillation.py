@@ -563,7 +563,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
         if isinstance(routed, RoutedStatistics):
             # The teacher's terms a term of their own over the student's targets' count, beside its loss of
-            # its own mass, whatever that is (its targets' probability weights, `ProbabilityWeights.normalized`).
+            # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
             own = replace(statistics, total=(1 - alpha) * statistics.total)
             mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
         else:
