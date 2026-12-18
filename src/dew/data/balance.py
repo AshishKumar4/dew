@@ -27,7 +27,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, integer, json_value
+from dew._records import JSON, integer
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -90,12 +90,11 @@ def shares_held(position: bytes, count: int) -> bytes:
     any other plan as it is."""
     from dew import _position
     from dew._records import record
-    from dew.data.plan import BALANCE_SHARES
+    from dew.data.plan import BALANCE_SHARES, described_order
 
     def stated(plan: Mapping[str, object]) -> Mapping[str, object]:
         derived = record(plan.get("derived", {}), "saved derived order")
-        # Its stages' configurations where its manifest describes them, its order naming them by place.
-        if BALANCE_SHARES in derived or not _splits(json_value(dict(plan), "saved data plan")):
+        if BALANCE_SHARES in derived or not _splits(described_order(record(plan, "saved data plan"))):
             return plan
         return {**plan, "derived": {**derived, BALANCE_SHARES: str(count)}}
 
@@ -103,9 +102,8 @@ def shares_held(position: bytes, count: int) -> bytes:
 
 
 def _splits(order: JSON) -> bool:
-    """Whether a saved order's description (`dew.data.plan.Plan.order`), or a plan's record holding its
-    stages' (`dew.data.plan.Plan.record`'s manifest), balances its batch among microbatches
-    (`WorkBalance.split`)."""
+    """Whether a saved order's description (`dew.data.plan.Plan.order`, `dew.data.plan.described_order`)
+    balances its batch among microbatches (`WorkBalance.split`)."""
     match order:
         case {"balance": {"split": int()}}:
             return True
