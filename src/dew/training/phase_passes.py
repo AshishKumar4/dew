@@ -128,13 +128,13 @@ class DrawBindings:
     def __init__(self) -> None:
         self._held: dict[int, tuple[int, ...]] = {}
 
-    def bind(self, state: "TrainState", words: tuple[int, ...]) -> None:
+    def bind(self, state: TrainState, words: tuple[int, ...]) -> None:
         """`state` drawing under `words` while it lives: its id, which no other object takes meanwhile, kept
         until it is collected."""
         self._held[id(state)] = words
         weakref.finalize(state, self._held.pop, id(state), None)
 
-    def words(self, state: "TrainState") -> tuple[int, ...] | None:
+    def words(self, state: TrainState) -> tuple[int, ...] | None:
         """The words `state` was bound to (`bind`), None for a state no placement or step made."""
         return self._held.get(id(state))
 

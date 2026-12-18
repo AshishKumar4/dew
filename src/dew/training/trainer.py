@@ -420,7 +420,7 @@ class Trainer(Generic[Loss, Effects]):
         self.phase_passes = PhasePasses.of(objective, advanced.phase_passes, sampled_passes)
         # The key each state a placement or a compiled step made draws its pass counts under (`passes_words`):
         # each placement binds its own lineage, never the last one's (row 17806).
-        self._draws = DrawBindings()
+        self._pass_draws = DrawBindings()
         # The later data phases' steps of the fit in progress, planned off its loop (`LaterPlans`).
         self._later: LaterPlans | None = None
         if diloco is not None:
@@ -845,7 +845,7 @@ class Trainer(Generic[Loss, Effects]):
         one its checkpoint's training record states (`training`, `recorded_words`), else this trainer's own
         key's at its placement (a fresh state's, a handed one's, an earlier Dew's checkpoint's)."""
         if self.phase_passes.sampled is not None:
-            self._draws.bind(state, self._placed_words(training))
+            self._pass_draws.bind(state, self._placed_words(training))
         return state
 
     def _placed_words(self, training: JSON) -> tuple[int, ...]:
@@ -863,7 +863,7 @@ class Trainer(Generic[Loss, Effects]):
         no count."""
         if self.phase_passes.sampled is None:
             return ()
-        return self._draws.words(state) or key_words(self.key)
+        return self._pass_draws.words(state) or key_words(self.key)
 
     def _taking(self) -> contextlib.AbstractContextManager[None]:
         """The block a run builds its start and its first step's copies in: a run handed a step compiled
@@ -1106,10 +1106,10 @@ class Trainer(Generic[Loss, Effects]):
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
         at the pass count of the phase its batch was read in (`PhasePasses.scoped`)."""
-        return self._compiled(state, batch, trials, self.passes_words(state))
+        return self._compiled_step(state, batch, trials, self.passes_words(state))
 
-    def _compiled(self, state: TrainState, batch: Batch, trials: Trials | None,
-                  words: tuple[int, ...]) -> CompiledStep:
+    def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None,
+                       words: tuple[int, ...]) -> CompiledStep:
         """`compile`'s step, its pass counts drawn under `words` (`passes_words`, a fit's own), each state it
         returns bound to them (`DrawBindings`)."""
         refuse_unreplayed(state, "step")
@@ -1118,7 +1118,7 @@ class Trainer(Generic[Loss, Effects]):
         with self.phase_passes.scoped(self, self._compiler):
             compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
         assert compiled.step is not None
-        return self._compiler.drawing(compiled, words, functools.partial(self._draws.bind, words=words))
+        return self._compiler.drawing(compiled, words, functools.partial(self._pass_draws.bind, words=words))
 
     @ruled
     def _planned_unplaced(self, run: FitRun, start: Start, batch: Batch) -> None:
@@ -1336,7 +1336,7 @@ class Trainer(Generic[Loss, Effects]):
             returned = trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
         # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
         if self.phase_passes.sampled is not None:
-            self._draws.bind(returned, run.passes_words)
+            self._pass_draws.bind(returned, run.passes_words)
         return returned
 
     def _fit_plan(
@@ -2440,7 +2440,7 @@ class Trainer(Generic[Loss, Effects]):
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
             with region("compile"), run.held():
-                step = self._compiled(state, batch, trials, run.passes_words)
+                step = self._compiled_step(state, batch, trials, run.passes_words)
             planned = None if self._compiled is None else self._compiled.planned
             run.hold_step(signature, (step, self.step_flops), self.executable, planned,
                           self.phase_passes.program)

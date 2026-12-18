@@ -347,13 +347,12 @@ def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkey
         return trainer.fit(data, steps=4, log_every=100, checkpoint_every=1, eval_every=100,
                            cooldowns=Cooldowns(at=(2,), length=2))
 
-    asked = [0]
+    checks = itertools.count(1)
 
     class Noticed(PreemptionNotice):
         def reached(self) -> bool:
             # Steps 1 and 2 check first; the third check is the branch's after its first step.
-            asked[0] += 1
-            if asked[0] == 3:
+            if next(checks) == 3:
                 signal.raise_signal(signal.SIGTERM)
             return super().reached()
 
