@@ -2062,8 +2062,7 @@ class LMObjective(TokenScorer):
             total, queries = self._indexer_term(kls, prepared, batch)
             reported["indexer_kl"] = Ratio(total, queries)
             indexed = Ratio(self.indexer.weight * total, queries)
-        # A normalized prediction held apart (`_targets_weighed`).
-        statistics: Ratio | RoutedStatistics = RoutedStatistics(prediction) if normalized else prediction
+        statistics: Ratio | RoutedStatistics = prediction
         effects = None
         if balance is not None:
             queries = (self._query_weights(prepared, bool)
@@ -2071,9 +2070,10 @@ class LMObjective(TokenScorer):
             statistics, effects, metrics = balance.compose(
                 params, prediction, routing or {}, batch, queries, prepared.token_fields)
             reported.update(metrics)
-        if indexed is not None:
-            statistics = (RoutedStatistics(statistics, auxiliary=(indexed,)) if isinstance(statistics, Ratio)
-                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, indexed)))
+        if indexed is not None or normalized:  # each its own mass: an indexer's KL, a normalized prediction
+            apart = () if indexed is None else (indexed,)
+            statistics = (RoutedStatistics(statistics, auxiliary=apart) if isinstance(statistics, Ratio)
+                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, *apart)))
         if scores.moved is not None:
             # What a carried level moved (a run that carries it, `Adapted.moved`), beside the router counts,
             # which an update sums and carries on.
