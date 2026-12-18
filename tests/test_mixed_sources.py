@@ -238,6 +238,36 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
     assert len(spilled) >= len(LAUNCHES) and not any(frame for _, _, frame in spilled), spilled
 
 
+@pytest.mark.parametrize("adapters", [0, 4], ids=["its reads", "its adapted reads"])
+def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(adapters):
+    """A looped model's training step, its later evaluations' reads each over its sources and the stream's
+    partial offset (`looping._evaluation`, `attention_residuals.partial_offset`), lowered for a compile-only
+    B300 at 256-wide streams: its unadapted reads walk the offset where they read it (the anchored read's
+    launches, forward and reverse); adapted, no read is a walk, each XLA's arithmetic, which fuses the offset
+    and the adapters' products into the read where a walk's operands and fp32 departure would be formed
+    around it (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
+    from flax import linen as nn
+    from test_loop import tiny
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    rule = ResidualReads(3, TimeReads(3), adapter_rank=adapters)
+    model = tiny(num_layers=6, emb_features=256, num_heads=2, mlp_features=512, dtype="bfloat16",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
+    ids = jnp.zeros((2, 8), jnp.int32)
+    params = jax.eval_shape(lambda: nn.unbox(model.init(jax.random.key(0), ids)))["params"]
+
+    def step(params):
+        return jnp.sum(model.apply({"params": params}, ids, train=True).astype(jnp.float32))
+
+    with generation.assumed("sm103"), refusals.scope():
+        lowered = lowered_for(jax.grad(step), (params,), "sm103")
+    walked = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
+              if call.name.startswith("mixed_")}
+    assert walked == (set() if adapters else LAUNCHES), walked
+
+
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():
     """A looped model's anchored read compiled for a 2 x 2 data and fsdp mesh of compile-only B300s, its
     sources placed as a run places its residual stream (`sharding.residual_axes`: the batch over both axes,
@@ -278,7 +308,7 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
     values, at, operands = _operands("anchored", partial=True)
     *given, partial = (jax.tree.map(lambda x: jnp.asarray(x, jnp.bfloat16), value) for value in values)
 
-    def read(given, state, anchor, whole: bool):
+    def read(given, state, anchor, *, whole: bool):
         last = (state - anchor) if whole else mixed_sources.Partial(state, anchor)
         out = mixed_sources.mixed_sources((*given, last), at, kind="anchored", norm_eps=1e-6, scaled=True,
                                           stream=not shifted, shifted=shifted and not whole,
@@ -289,26 +319,26 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
 
     with generation.assumed("sm90", interpreted=True) if interpret else contextlib.nullcontext():
         (_, banked), grads = jax.value_and_grad(read, argnums=(0, 1, 2), has_aux=True)(
-            tuple(given), *partial, False)
+            tuple(given), *partial, whole=False)
         (_, watched), truth = jax.value_and_grad(read, argnums=(0, 1, 2), has_aux=True)(
-            tuple(given), *partial, True)
+            tuple(given), *partial, whole=True)
     for got, want in zip(jax.tree.leaves((banked, grads)), jax.tree.leaves((watched, truth)), strict=True):
         assert got.dtype == want.dtype
-        np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), rtol=8e-3,
-                                   atol=2e-3)
+        assert_rows_near(np.reshape(got, (-1, got.shape[-1])), np.reshape(want, (-1, want.shape[-1])),
+                         "partial offset", scaled=8e-3)
 
 
 def test_a_mixed_reads_walk_counts_every_row_it_walks():
     """An anchored read's column walks on an H100, its programs walking many rows each: emission counts each
-    walk's work over every row it walks (its row steps marked, its launch stating them), so doubling the rows
-    doubles the work it counts, never a row a program (row 17623's undercount, the column walk's too)."""
+    walk's work over every row it walks (its row steps marked, its launch stating them), so each 4096 rows
+    more add the same work, never a row a program (row 17623's undercount, the column walk's too)."""
     from dew.nn import programs as dew_programs
     from dew.nn.kernels import launches
     from dew.nn.kernels.templates import emission
 
     def counted(rows: int) -> float:
         values, at, operands = _operands("anchored", lead=(rows,), width=2048, shared=True)
-        specs = tuple(jax.ShapeDtypeStruct(v.shape, jnp.bfloat16) for v in values)
+        specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
         read = _read("anchored", at, operands, stream=False, interpret=None)
 
         def step(*sources):
@@ -320,4 +350,5 @@ def test_a_mixed_reads_walk_counts_every_row_it_walks():
         assert found and all(eqn.primitive in dew_programs.NATIVE_KERNELS for eqn, _ in found)
         return sum(launched.work.operations + launched.work.flops for _, launched in found)
 
-    assert counted(8192) == pytest.approx(2 * counted(4096), rel=0.05)
+    fewest, more, most = (counted(rows) for rows in (4096, 8192, 12288))
+    assert most - more == more - fewest > 0, (fewest, more, most)
