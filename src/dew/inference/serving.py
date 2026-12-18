@@ -1487,10 +1487,9 @@ class Server:
             self._settle()
             self._retiring.clear()
             if holding:
-                finished = self._agreed("serving captures", lambda: [list(pair) for pair in self._finished],
-                                        lambda held: held)[1]
+                finished = self._agreed("serving captures", self._finished_said, lambda held: held)[1]
                 with self._context():
-                    self._kept_states([tuple(pair) for held in finished for pair in held])
+                    self._kept_states([(slot, entry) for held in finished for slot, entry in held])
         restores = [tuple(pair) for held in said for pair in held["restores"]]
 
         def admitted() -> tuple[Admission | None, dict]:
@@ -1545,6 +1544,11 @@ class Server:
         # been read: the slot is free for the next seating.
         self._retiring.clear()
         self._pending = (error, draws)
+
+    def _finished_said(self) -> JSON:
+        """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)` each, as
+        every process agrees on them (`_agreed`)."""
+        return [[slot, entry] for slot, entry in self._finished]
 
     def _kept_states(self, finished: list[tuple[int, int]]) -> None:
         """Keep each finished row's state at the entry its history names (`finished`, every process's `(slot,
