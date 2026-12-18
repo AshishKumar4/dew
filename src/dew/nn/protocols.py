@@ -812,7 +812,10 @@ class CacheCapacity(Protocol):
     """A decoder at another decode-cache capacity: the same variables, and
     the same draws for a request that fits."""
 
-    def with_cache_capacity(self, capacity: int) -> Self: ...
+    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
+        """This model with a decode cache of `capacity` slots a row; `merging`, a cache whose rows merge into
+        this model's own (a server's prompt prefilled at its width), its leaves as that cache holds them."""
+        ...
 
 
 @runtime_checkable

@@ -204,7 +204,8 @@ def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: 
     width, and their real slots: a dense admission's prefill (`Dense.rows_prefilled`), each row's keys
     of `prng`'s implementation, its prediction depths' where `plan` drafts, each row at its own count of
     a looped model's passes where `counted` (`Dense.counted`)."""
-    narrow = cache_sized(model, admission.prompts.tokens.shape[1])
+    # Its rows merge into the resident cache `model` opens (`_placed`): their leaves as that cache holds them.
+    narrow = cache_sized(model, admission.prompts.tokens.shape[1], merging=True)
     ops = decode_ops(narrow, params, pad_id, drafting_depths(model, plan), progress)
     rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=prng))
     return prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,

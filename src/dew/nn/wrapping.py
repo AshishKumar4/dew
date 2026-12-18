@@ -101,8 +101,8 @@ class DecoderHooks(nn.Module):
         return self._hooked.kv_cache
 
     @nn.nowrap
-    def with_cache_capacity(self, capacity: int) -> Self:
-        return self._over(self._hooked.with_cache_capacity(capacity))
+    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
+        return self._over(self._hooked.with_cache_capacity(capacity, merging=merging))
 
     @nn.nowrap
     def with_kv_cache(self, layout: KVCache) -> Self:
