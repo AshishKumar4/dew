@@ -476,7 +476,8 @@ class _Mosaic(_Registers, tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 and (not tabled or (family.gathers_rows and family.gathers_alone))
                 and (family.issues_in_consumers or not prepared)
                 and (family.takes_prologue_tiles or not _prologue_tiled(ba))
-                and (family.takes_pairs or ba.arguments.get('paired') is None))
+                and (family.takes_pairs or ba.arguments.get('paired') is None)
+                and (family.takes_exact_sums or not ba.arguments.get('exact_sums')))
 
     @abc.abstractmethod
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
@@ -849,18 +850,19 @@ class _Mosaic(_Registers, tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
                                       turns_walk=turned, fits=fits, placed=placed)
 
-        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
-        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken; a gathered
-        # call's pair's and one CTA's tiles each, its pair's products' too (a fused gate and up's), the one
-        # its walk prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most
-        # 256 columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection
-        # priced 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie.
+        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
+        # CTA's 64-row layouts first where they fill no 128-row one (`derivation.paired_first`), each its own
+        # derivation, the first that holds a tile taken; a gathered call's pair's and one CTA's tiles each,
+        # its pair's products' too (a fused gate and up's), the one its walk prices less (a pair's CTA gathers
+        # its rows once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512
+        # at one turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128,
+        # 317 on one CTA's 128 x 512), the pair's of a tie.
         apart = call.arguments.get('beside') or call.arguments.get('chained')
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
                   if self._gathered(ba) is not None and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
-            for tried in derivation.paired_first(layouts, rows):
+            for tried in derivation.paired_first(layouts, rows, narrower=True):
                 if (tile := derive(tried)) is not None:
                     tiles.append(tile)
                     if ranked is None:
@@ -1806,6 +1808,7 @@ class MosaicGmm(_Mosaic):
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
         (`_operand_bytes`)."""
+        from .templates import rings
         from .templates.gemm import mosaic_gpu, pricing, row_tiles
 
         _, depth, width = self._generated_extents(ba)
@@ -1842,7 +1845,12 @@ class MosaicGmm(_Mosaic):
                 held = rows
             else:
                 active = min(groups, rows)
-                operand_bytes = depth * active * (tile.block_m * itemsizes[0] + width * itemsizes[1])
+                # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
+                flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
+                live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
+                                                  rows=rows, groups=groups, **flags)
+                read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
+                operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width

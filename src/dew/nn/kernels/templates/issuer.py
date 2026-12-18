@@ -418,6 +418,14 @@ class Issuer[Accumulator](abc.ABC):
     are at most; None where a tile's columns are many products' (mma.sync's 8 each), held by its
     registers alone (`resources.tile_registers`)."""
 
+    def holds_columns(self, columns: int) -> bool:
+        """Whether a tile `columns` wide is one this family issues: any width its products and accumulator
+        turns take; a family issuing its whole tile as one product, none past that product
+        (`mosaic_sm100.Tcgen05Rings64`). The one width rule every tile meets as it is made
+        (`gemm.tiling.Tiles`): a derived one, a pinned or stored one, and a direct product's or gradient's."""
+        del columns
+        return True
+
     takes_tf32: bool = False
     """Whether its products take fp32 operands, as TF32 (warpgroup MMA's kind::tf32: Mosaic's wgmma issues
     fp32 shared-memory operands so; mma.sync's m16n8k8.tf32, the fork's from 0.12.0.1.post42); where not, a
@@ -533,6 +541,10 @@ class Issuer[Accumulator](abc.ABC):
     """Whether its persistent walk sums an exactly summed launch's steps a window at a time itself
     (`persist`'s `summed`), each window's products in an accumulator of their own promoted into the running
     sum by an IEEE add: a step then needs no consumer issuing its products (`summed_apart`)."""
+
+    takes_exact_sums: bool = True
+    """Whether it sums an exactly summed launch's steps exactly at all (in its persist or its walk): a 64-row
+    tcgen05 tile's half-lane accumulators hold no running sums (`mosaic_sm100.Tcgen05Rings64`)."""
 
     serial_sums: bool = False
     """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's products

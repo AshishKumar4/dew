@@ -307,7 +307,7 @@ def _scheduled(tiled: Callable, layouts: tuple, consumers: int, programs: int, *
     return min(prices, key=lambda priced_tile: priced_tile[0])[1]
 
 
-def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
+def paired_first(layouts: tuple, rows: int, *, narrower: bool = False) -> tuple[tuple, ...]:
     """Dew: `derived`'s layouts in the order it tries them: those whose products span a pair
     (`mosaic.Transport.pairs_product`, tcgen05's 2-SM MMA) apart and first, where the call's rows hold a
     pair's two row tiles (each CTA's role), then the rest; each its own derivation, the first that holds a
@@ -315,9 +315,17 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
     its columns a CTA. Measured: the 4B's dense products on a B200 ran well below the MMA's rate on one
     CTA's 128 x 128 and 128 x 192 tiles. A hypothesis, not yet measured (rows 5671 and 5363): that one CTA's
     step is shared memory's, its operands passing it twice (staged, then read) at 128 bytes a clock, which
-    the pair halves for the right operand."""
+    the pair halves for the right operand. Where its launch runs them (`narrower`: a GEMM's), one CTA's
+    layouts of a narrower role (`Issuer.role_rows`: tcgen05's 64-row tiles, `mosaic_sm100.RINGS_64`) apart
+    and first where the call's rows fill none of the others' roles (a decode step's experts' few rows a
+    group, which a 128-row tile issues twice the products of), none elsewhere (row 17329)."""
     paired = tuple(layout for layout in layouts if layout.pairs_product)
     alone = tuple(layout for layout in layouts if not layout.pairs_product)
+    widest = max((layout.role_rows for layout in alone), default=0)
+    narrow = tuple(layout for layout in alone if narrower and layout.role_rows < widest)
+    alone = tuple(layout for layout in alone if layout not in narrow)
+    if narrow and rows < widest:
+        return narrow, alone
     if not paired or rows < 2 * paired[0].role_rows:
         return (alone,) if alone else ()
     return (paired, alone) if alone else (paired,)
