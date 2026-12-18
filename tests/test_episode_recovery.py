@@ -45,3 +45,88 @@ def test_a_journaled_cohort_asked_at_another_count_of_its_policys_passes_is_refu
     with pytest.raises(ValueError):
         collector.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
     assert collect(collector, state) == episodes
+
+
+def test_a_journal_an_earlier_dew_wrote_recovers_its_cohort_as_collected(tmp_path):
+    """A journal a Dew wrote before a cohort's count of a looped policy's passes named it (its one cohort of
+    four turns, `fixtures/episode_journal`), collected at every pass: the same cohort asked again recovers
+    under the signature it recorded, a default cohort's controls stating no count, and reads back the
+    episodes it recorded, adding no cohort (row 17568: a signature naming the unset count refused every
+    journal written before it)."""
+    import contextlib
+    import json
+    import shutil
+    import sqlite3
+    from pathlib import Path
+
+    from dew.objectives.rl.records import episode_from_record
+
+    journal = tmp_path / "journal"
+    shutil.copytree(Path(__file__).with_name("fixtures") / "episode_journal", journal)
+
+    def read(query: str) -> list:
+        with contextlib.closing(sqlite3.connect(journal / "rank-0.sqlite")) as connection:
+            return connection.execute(query).fetchall()
+
+    recorded = tuple(episode_from_record(json.loads(episode))
+                     for (episode,) in read("SELECT episode FROM turns ORDER BY sample"))
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(journal)))
+    assert collect(collector, trainer.initial_state()) == recorded
+    assert read("SELECT COUNT(*) FROM cohorts") == [(1,)]
+
+
+class _Drawn:
+    """A policy's draws as the protocol before a looped model's counts stated them (`EpisodeInference`, no
+    `loop_passes`), each call the bound policy's own."""
+
+    def __init__(self, bound):
+        self.bound = bound
+
+    def __call__(self, inputs, max_new_tokens, /, *, key, sampling):
+        return self.bound(inputs, max_new_tokens, key=key, sampling=sampling)
+
+    def __getattr__(self, name):
+        return getattr(self.bound, name)
+
+
+class _Policy:
+    """A policy whose draws are the protocol's before counts (`_Drawn`)."""
+
+    def __init__(self, policy):
+        self.policy = policy
+
+    def bind(self, variables, progress):
+        return _Drawn(self.policy.bind(variables, progress))
+
+    def __getattr__(self, name):
+        return getattr(self.policy, name)
+
+
+def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_refused_a_counted_one():
+    """A policy whose draws take no `loop_passes` (the `EpisodeInference` protocol before a looped model's
+    counts) draws a cohort at no count as Dew's own policy draws it (each episode's draws; its environment's
+    observations are its own process's), each draw called as the protocol states it, and a cohort asked at a
+    count of passes is refused before any environment opens
+    (`rollouts.counted`, row 17569: every draw was passed `loop_passes=None` and refused); a count is
+    asked of a call that takes it, by name or by its keywords, alone."""
+    from dew.inference.rollouts import counted
+
+    def draws(episodes) -> tuple:
+        return tuple(tuple(transition.action for transition in episode.transitions) for episode in episodes)
+
+    trainer, collector = build(environment())
+    state = trainer.initial_state()
+    episodes = collect(collector, state)
+    before = replace(collector, policy=_Policy(collector.policy))
+    assert draws(collect(before, state)) == draws(episodes)
+    with pytest.raises(TypeError):
+        before.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
+
+    def named(*, key, loop_passes=None):
+        del key, loop_passes
+
+    def keywords(**given):
+        del given
+
+    assert counted(_Drawn.__call__, None, "a policy") == {}
+    assert counted(named, 2, "a policy") == counted(keywords, 2, "a policy") == {"loop_passes": 2}

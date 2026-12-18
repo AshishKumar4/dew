@@ -24,6 +24,7 @@ likelihood, which only the trainer's rescoring has.
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -343,6 +344,27 @@ def check_ending(tokens: Sequence[int], terminated: bool, sampling: Sampling) ->
     if terminated and not on_eos and not sampling.stop:
         raise ValueError("a terminated draw ends on one of its policy's EOS ids or completes one of its "
                          "stop strings, and this policy has no stop strings")
+
+
+def counted(call: Callable, passes: int | None, what: str) -> dict[str, int]:
+    """The keywords a call into `what` (a policy's draws, a session source's or a rollout server's `submit`,
+    each a protocol an implementation written before a looped model's counts may hold without
+    `loop_passes`) takes for a looped model's count of `passes`: none where no count is set, so such an
+    implementation takes the call as it always did; `loop_passes` where one is, refused (`TypeError`, at the
+    call admitting the counted request) where `call` takes no such keyword: it names `loop_passes` as a
+    keyword, or names none and takes any keywords; a positional-only `loop_passes` takes none, the keyword
+    passing it by into the others (row 17569: a default rollout passed `loop_passes=None` to every one and
+    failed on such an implementation)."""
+    if passes is None:
+        return {}
+    parameters = inspect.signature(call).parameters
+    named = parameters.get("loop_passes")
+    keyword = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    if not (named.kind in keyword if named is not None
+            else any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
+        raise TypeError(f"a request at {passes} passes of a looped model needs {what} that takes "
+                        f"loop_passes by keyword; {call!r} takes none")
+    return {"loop_passes": passes}
 
 
 class RolloutServer(Protocol):

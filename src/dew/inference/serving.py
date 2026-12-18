@@ -1947,7 +1947,10 @@ class Server:
             # Each drawn slot's head, a slot past the row's draws none (`strategies.Head`).
             ids = np.full((1, budget, self.sampling.head), -1, np.int32)
             log_probs = np.full((1, budget, self.sampling.head), -np.inf, np.float32)
-            ids[0, :count], log_probs[0, :count] = row.head_ids, row.head_log_probs
+            # As arrays of the head's width: a row of no draws (a zero budget) holds none, its slots -1, -inf.
+            shape = (count, self.sampling.head)
+            ids[0, :count] = np.asarray(row.head_ids, np.int32).reshape(shape)
+            log_probs[0, :count] = np.asarray(row.head_log_probs, np.float32).reshape(shape)
             heads = {"head_ids": ids, "head_log_probs": log_probs}
         generation = Generation(np.concatenate([row.prompt[None], drawn], axis=1),
                                 np.array([count], np.int32), np.array([terminated]), behavior, raw, rows=1,
