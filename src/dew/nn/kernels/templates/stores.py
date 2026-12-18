@@ -395,6 +395,9 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     waits = buffer_waits(total, buffers)[offset:] if waits is None else waits
     threaded = (not isinstance(ref, Scattered) and not narrowed and not transposed and registers is None
                 and _unaligned(width * jax.dtypes.itemsize_bits(smem.dtype) // 8, first, stored, ladder))
+    if threaded and divisor > 1:
+        raise ValueError("a packed output's rows land from a share's first row alone (whole shares, "
+                         "`quantized.forms_refusal`), its copies starting at aligned addresses")
     for chunk, (start, piece) in enumerate(chunks):
         if registers is None:
             plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
@@ -411,7 +414,7 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
             _transposed_whole(buffer, piece, ref, row_start, at, write=write, registers=registers)
             continue
         if threaded:
-            _rows_share(buffer, piece, ref, row_start, first, stored, at, write=write)
+            _rows_share(buffer, piece, ref, row_start, first, stored, at)
             continue
         staged_rows(buffer, piece, ref, row_start, first, stored, at, *ladder, write=write,
                     registers=registers)
@@ -435,14 +438,14 @@ def _unaligned(row_bytes: int, first, stored, ladder: list) -> bool:
         stored if isinstance(stored, int) else None)
 
 
-def _rows_share(buffer, piece: jax.Array, ref, row_start, first, stored, column, *, write: Callable) -> None:
+def _rows_share(buffer, piece: jax.Array, ref, row_start, first, stored, column) -> None:
     """A chunk `piece` of a share whose row ladder may start a copy off an aligned address (`_unaligned`),
-    written to `buffer` and its rows `first` to `first + stored` stored to `ref` at `column` and row
-    `row_start + first`: by one tensor copy from the buffer's first row where the share stores its every
-    row, else by the warpgroup's threads, whose stores start anywhere (`swizzled_rows_out`, a share of a
-    grouped tile beside another group's)."""
+    written to `buffer` as it lies (no optimized transfer: the threads read its plain addresses) and its
+    rows `first` to `first + stored` stored to `ref` at `column` and row `row_start + first`: by one tensor
+    copy from the buffer's first row where the share stores its every row, else by the warpgroup's threads,
+    whose stores start anywhere (`swizzled_rows_out`, a share of a grouped tile beside another group's)."""
     rows = buffer.shape[0]
-    write(buffer, piece)
+    plgpu.store(buffer, piece.astype(buffer.dtype), optimized=False)
     whole = jnp.logical_and(first == 0, stored == rows)
 
     @pl.when(whole)
