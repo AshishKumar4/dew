@@ -277,7 +277,9 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     hopper = spec.build(compile_only_gpus("sm90", count))
     typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
                   for each in drawn(0))
-    with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
+    # Lowered on the compile-only GPUs' own mesh: an Explicit mesh's types name it, the abstract one alone
+    # leaving the lowering a platform of no backend.
+    with (compiling_for("sm90", hopper), jax.set_mesh(hopper), nn.logical_axis_rules(DEFAULT_RULES),
           jax.default_matmul_precision(FP32_SUMS)):
         lowered, alone = (dew.jit(each).trace(*typed).lower() for each in (step, streams_step))
     calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
