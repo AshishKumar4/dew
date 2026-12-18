@@ -57,16 +57,20 @@ impl PersistentCacheLocation {
     }
 }
 
-static CUBINS: OnceLock<RwLock<HashMap<[u8; 32], Arc<[u8]>>>> = OnceLock::new();
-static REGISTRY: OnceLock<RwLock<HashMap<[u8; 32], Arc<ImageEntry>>>> = OnceLock::new();
-static SCHEDULE_REFS: OnceLock<RwLock<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
+type CubinMap = HashMap<[u8; 32], Arc<[u8]>>;
+type RegistryMap = HashMap<[u8; 32], Arc<ImageEntry>>;
+type ScheduleRefMap = HashMap<[u8; 32], [u8; 32]>;
+
+static CUBINS: OnceLock<RwLock<CubinMap>> = OnceLock::new();
+static REGISTRY: OnceLock<RwLock<RegistryMap>> = OnceLock::new();
+static SCHEDULE_REFS: OnceLock<RwLock<ScheduleRefMap>> = OnceLock::new();
 static PERSISTENT_DIR: OnceLock<RwLock<Option<PersistentCacheLocation>>> = OnceLock::new();
 
-fn cubin_table() -> &'static RwLock<HashMap<[u8; 32], Arc<[u8]>>> {
+fn cubin_table() -> &'static RwLock<CubinMap> {
     CUBINS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn table() -> &'static RwLock<HashMap<[u8; 32], Arc<ImageEntry>>> {
+fn table() -> &'static RwLock<RegistryMap> {
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -81,7 +85,7 @@ fn intern_cubin(cubin_digest: [u8; 32], cubin: Arc<[u8]>) -> Arc<[u8]> {
     Arc::clone(guard.entry(cubin_digest).or_insert(cubin))
 }
 
-fn schedule_ref_table() -> &'static RwLock<HashMap<[u8; 32], [u8; 32]>> {
+fn schedule_ref_table() -> &'static RwLock<ScheduleRefMap> {
     SCHEDULE_REFS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 

@@ -13,6 +13,7 @@
 //!   digests before any image enters `ImageRegistry`.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -592,9 +593,9 @@ impl KernelBundle {
                         "bundle entry CUBIN bytes disagree with deduplicated cubins table",
                     )));
                 }
-            } else if !verified_cubins.contains_key(&entry.cubin_digest) {
+            } else if let Entry::Vacant(slot) = verified_cubins.entry(entry.cubin_digest) {
                 let info = ImageEntry::verify_cubin_bytes(&entry.cubin, &entry.cubin_digest)?;
-                verified_cubins.insert(entry.cubin_digest, info);
+                slot.insert(info);
             }
             let info = &verified_cubins[&entry.cubin_digest];
             ImageEntry::verify_entry_symbol(info, &entry.entry_symbol)?;
