@@ -265,7 +265,8 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     (`sharded.layer_scope`: a run's layout, which maps the projection per shard, `projections.mapped_shards`,
     its weight gathered in the map, the kernel the selector's), its input's cotangent read through the
     reverse tying it to its weight's (`derivatives.formed_together`, `hooked._tied`), the weight's gradient
-    too where the step trains it: bitwise the step as written (`jax.jit`)."""
+    too where the step trains it, the hook's read fenced with it as the cotangent was: bitwise the step as
+    written (`jax.jit`)."""
     import contextlib
 
     from sharded import layer_scope
@@ -285,10 +286,14 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
                 jax.random.normal(keys[4], (batch, sequence), f32))
 
     def step(x, w, dy, residual, scale):
-        _, pull = jax.vjp(lambda x, w: layer.apply({"params": {"kernel": w}}, x), x, w)
-        dx, dw = pull(dy)
+        if trained:
+            _, pull = jax.vjp(lambda x, w: layer.apply({"params": {"kernel": w}}, x), x, w)
+            dx, dw = pull(dy)
+        else:
+            _, pull = jax.vjp(lambda x: layer.apply({"params": {"kernel": w}}, x), x)
+            (dx,), dw = pull(dy), None
         read = ((dx.astype(f32) + residual.astype(f32)) * scale[..., None]).astype(bf16)
-        return (read, dw) if trained else read
+        return read if dw is None else (read, dw)
 
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]), ("data",),
                              axis_types=(jax.sharding.AxisType.Auto,))
@@ -303,6 +308,7 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
             if trained:
                 # The weight's gradient summed on each device's rows, then over the devices: as written there.
                 written = jax.jit(step)(*placed)
+                lowered = dew.jit(step).trace(*placed).lower()
     # The hooked launches: those reading the consumers' two sides (the residual's, the row scale) in the rows'
     # view, a device's rows each.
     epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
@@ -311,3 +317,11 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     assert epilogues == {batch * sequence // devices}, launches
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    if trained:
+        # What the hook makes leaves its launch fenced with the weight's gradient, as the input's cotangent
+        # left the input's gradient (`derivatives.formed_together`): one barrier holding both.
+        from test_lowering import _operations
+
+        fences = [op[2] for op in _operations(lowered) if op[0] == "stablehlo.optimization_barrier"]
+        assert any(((depth, width), "bf16") in held and ((batch, sequence, depth), "bf16") in held
+                   for held in fences), fences

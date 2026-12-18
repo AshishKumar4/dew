@@ -347,15 +347,16 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
     # The rows' view laid by no equation of the hook, which reads each value of it as its rows' tile; the
     # program's reshape laying it (`_row_view`) lays each output of the view the launch stores as its rows.
     # A call of the identity (`_tied`) none either: each of its results of a value the region makes that
-    # value, made past it (`after`); its others its other operands (`tied`), past the launch.
+    # value, those it fences and what is made of them past it (`fenced`); its others its other operands
+    # (`tied`), past the launch.
     made = {first, *(out for at, _ in chain for out in jaxpr.eqns[at].outvars)}
     viewed: dict[jcore.Var, jcore.Var] = {}
-    hooked, laying, tie, after = [], None, None, set()
+    hooked, laying, tie, fenced = [], None, None, set()
     for at, _ in chain:
         equation = jaxpr.eqns[at]
         invars = [viewed.get(var, var) if isinstance(var, jcore.Var) else var for var in equation.invars]
-        if tie is not None:
-            after.update(equation.outvars)
+        if any(isinstance(var, jcore.Var) and var in fenced for var in equation.invars):
+            fenced.update(equation.outvars)
         if equation.primitive is jax.lax.reshape_p and isinstance(invars[0], jcore.Var):
             viewed[equation.outvars[0]], laying = invars[0], equation
         elif (found := _tied(equation)) is not None:
@@ -363,7 +364,7 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
             passed = _passed_through(found, made)
             viewed.update((var, operand) for var, source in passed.items()
                           if isinstance(operand := invars[source], jcore.Var))
-            after.update(passed)
+            fenced.update(var for var in passed if found.fenced_at(var))
         else:
             hooked.append(equation.replace(invars=invars))
     if not hooked:
@@ -373,8 +374,12 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
     tied = () if tie is None else tuple(var for var in outputs if var in tie.equation.outvars
                                         and var not in viewed)
     kept = tuple(var for var in outputs if var not in tied)
+    # The barrier's every operand the region makes none of, read or not, as the call fences them all.
+    fence = () if tie is None else tuple(
+        operand for place in tie.held
+        if not (isinstance(operand := tie.equation.invars[place], jcore.Var) and operand in made))
     operands = () if tie is None else tuple(tie.operand(var) for var in tied)
-    extra = tuple(dict.fromkeys(var for var in operands
+    extra = tuple(dict.fromkeys(var for var in (*fence, *operands)
                                 if isinstance(var, jcore.Var) and var not in pullback.rest))
     inputs = (*pullback.inputs, *(side.value for side in sided), *leaves, *extra)
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
@@ -386,11 +391,10 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
                                                         formed),
                              len(pullback.inputs), tuple(side.merged for side in sided), laid)
     if tie is not None:
-        holding = any(tie.held_at(var) for var in tie.equation.outvars if var in after)
         call = functools.partial(
             _formed_after, call, pullback.rest, extra, len(kept),
-            tuple(place for place, var in enumerate(kept) if holding and var in after), operands,
-            tuple(tie.held_at(var) for var in tied))
+            tuple(place for place, var in enumerate(kept) if var in fenced), fence,
+            tuple((tie.operand(var), tie.fenced_at(var)) for var in tied))
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
     # broadcast's result), each side's array, the dimensions of the result it spans and the rows it merges,
     # and its pullback's.
@@ -404,44 +408,49 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
 
 class _Tie(NamedTuple):
     """A call of the identity a hooked result's consumers read it through (`_tied`): the equation, each
-    result's operand place (`places`), and those its barrier holds together (`held`: an input's cotangent
-    leaving only with its parameters' formed, `derivatives.formed_together`'s reverse), none where it holds
-    none."""
+    result's operand place (`places`) and whether it leaves through the call's barrier (`fenced`, by the
+    result's position: a result forwarding its operand as it is beside a fenced one of the same is not), and
+    the places of every operand the barrier fences, in its order (`held`: an input's cotangent leaving only
+    with its parameters' formed, `derivatives.formed_together`'s reverse), none where it fences none."""
 
     equation: jcore.JaxprEqn
     places: tuple[int, ...]
-    held: frozenset[int]
+    fenced: tuple[bool, ...]
+    held: tuple[int, ...]
 
     def operand(self, var: jcore.Var):
         """The operand the call returns as its result `var`."""
         return self.equation.invars[self.places[self.equation.outvars.index(var)]]
 
-    def held_at(self, var: jcore.Var) -> bool:
-        """Whether the call holds its result `var` with the others its barrier holds."""
-        return self.places[self.equation.outvars.index(var)] in self.held
+    def fenced_at(self, var: jcore.Var) -> bool:
+        """Whether the call's result `var` leaves through its barrier."""
+        return self.fenced[self.equation.outvars.index(var)]
 
 
 def _tied(equation: jcore.JaxprEqn) -> _Tie | None:
     """`equation` as a call of the identity (`_Tie`): a marked span whose body returns each result an operand
-    as it is or through one `jax.lax.optimization_barrier` (`derivatives.formed_together`'s reverse, its
-    kind's statement dropped, `derivative_kinds.undeclared`); None for any other."""
+    as it is or through one `jax.lax.optimization_barrier` over its operands (`derivatives.formed_together`'s
+    reverse, its kind's statement dropped, `derivative_kinds.undeclared`); None for any other."""
     from dew.algebra import fusion
 
     body = fusion.called(equation) if equation.primitive is marked_call_p else None
     if body is None or body.constvars or len(body.eqns) > 1 or len(body.invars) != len(equation.invars):
         return None
+    operands = {var: place for place, var in enumerate(body.invars)}
     barrier = body.eqns[0] if body.eqns else None
-    if barrier is not None and barrier.primitive is not jax.lax.optimization_barrier_p:
+    if barrier is not None and (barrier.primitive is not jax.lax.optimization_barrier_p or not all(
+            isinstance(var, jcore.Var) and var in operands for var in barrier.invars)):
         return None
     pairs = () if barrier is None else zip(barrier.outvars, barrier.invars, strict=True)
     through = {out: operand for out, operand in pairs if isinstance(operand, jcore.Var)}
-    operands = {var: place for place, var in enumerate(body.invars)}
     places = [operands.get(through.get(var, var)) if isinstance(var, jcore.Var) else None
               for var in body.outvars]
     if any(place is None for place in places):
         return None
-    held = frozenset(place for place, var in zip(places, body.outvars, strict=True) if var in through)
-    return _Tie(equation, tuple(place for place in places if place is not None), held)
+    held = () if barrier is None else tuple(operands[var] for var in barrier.invars
+                                            if isinstance(var, jcore.Var))
+    return _Tie(equation, tuple(place for place in places if place is not None),
+                tuple(var in through for var in body.outvars), held)
 
 
 def _passed_through(tie: _Tie, made: set) -> dict[jcore.Var, int]:
@@ -452,25 +461,28 @@ def _passed_through(tie: _Tie, made: set) -> dict[jcore.Var, int]:
 
 
 def _formed_after(call: Callable, rest: Sequence[jcore.Var], extra: Sequence[jcore.Var], kept: int,
-                  held: Sequence[int], operands: Sequence, holds: Sequence[bool], *values):
+                  held: Sequence[int], fence: Sequence, tied: Sequence[tuple], *values):
     """`call` (a region's, `_viewed`) over `values`, the `extra` operands of the call of the identity its
-    consumers read the result through (`_tied`) last and none of its; its `kept` stored results, then that
-    call's other results, its `operands` (each one of `extra`, one of the pullback's other results `rest`,
-    or a literal), then the pullback's. Those `holds` marks leave through one barrier with the stored
-    results at `held`, as that call holds them (`derivatives.held_together`)."""
+    consumers read the result through (`_tied`) last and none of its: its `kept` stored results, those at
+    `held` (made of what the call fenced) leaving through one barrier with every other operand it fenced
+    (`fence`: each one of `extra`, one of the pullback's other results `rest`, or a literal), as the call's
+    barrier holds them (`derivatives.held_together`); then that call's other results (`tied`: each its
+    operand, fenced or as it is), then the pullback's."""
     from dew.nn.derivatives import held_together
 
     count = len(values) - len(extra)
     made = call(*values[:count])
     known = dict(zip(extra, values[count:], strict=True)) | dict(zip(rest, made[kept:], strict=True))
-    others = [operand.val if isinstance(operand, jcore.Literal) else known[operand] for operand in operands]
-    tied, formed = held_together(tuple(made[place] for place in held),
-                                 tuple(value for value, hold in zip(others, holds, strict=True) if hold))
+
+    def value_of(atom):
+        return atom.val if isinstance(atom, jcore.Literal) else known[atom]
+
+    through, fenced = held_together(tuple(made[place] for place in held), tuple(map(value_of, fence)))
     stored = list(made[:kept])
-    for place, value in zip(held, tied, strict=True):
+    for place, value in zip(held, through, strict=True):
         stored[place] = value
-    leaving = iter(formed)
-    return (*stored, *(next(leaving) if hold else value for value, hold in zip(others, holds, strict=True)),
+    leaving = dict(zip(map(id, fence), fenced, strict=True))
+    return (*stored, *(leaving[id(atom)] if fenced_at else value_of(atom) for atom, fenced_at in tied),
             *made[kept:])
 
 
