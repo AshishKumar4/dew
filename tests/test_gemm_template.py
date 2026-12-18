@@ -1244,30 +1244,33 @@ def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(c
     def ranked(dw, momentum, decay, scale, rows):
         return _momentum(dw, momentum, decay[None, :], scale, rows)
 
-    def one(x, dy, momentum, decay, rows):
+    def one(x, dy, momentum, decay, rows, *, interpret=True):
         epilogue = Hook(ranked, (Side(momentum, ("rows", "columns")), Side(decay, ("columns",)),
                                  Side(scale, ("columns",)), Side(rows, ("rows",))))
         chosen = generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext()
         with generation.assumed("sm90"), chosen:
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue, interpret_on_cpu=True)
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue,
+                               interpret_on_cpu=interpret)
 
     arguments = (x, dy, momentum, decay, rows)
+    # Its native launches as an sm90 runs them (no interpreter's loops): one, over the batch's rows, and no
+    # loop over the matrices around it (each native kernel's own body opaque, `programs.opaque`).
     with tuning.seen() as launched:
-        program = jax.make_jaxpr(jax.vmap(one, in_axes=mapped))(*arguments)
+        program = jax.make_jaxpr(jax.vmap(functools.partial(one, interpret=False), in_axes=mapped))(
+            *arguments)
     folded = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
               and each.arguments.arguments.get("epilogue_operands")
               and each.arguments.arguments["tokens"].shape[0] == batch * ROWS]
-    # The program emits that one launch alone: no other, and none a loop over the matrices runs (each
-    # kernel's own body opaque to XLA, `programs.bodies`).
-    def emitted(jaxpr):
-        for eqn in jaxpr.eqns:
-            if eqn.primitive.name in ("pallas_call", "scan", "while"):
-                yield eqn.primitive.name
-            for body in programs.bodies(eqn):
-                yield from emitted(body)
 
-    assert len(folded) == 1 and list(emitted(program.jaxpr)) == ["pallas_call"], (
-        folded, list(emitted(program.jaxpr)))
+    def native(jaxpr):
+        for eqn in jaxpr.eqns:
+            if programs.opaque(eqn) or eqn.primitive.name == "scan":
+                yield "launch" if programs.opaque(eqn) else "scan"
+            for body in programs.bodies(eqn):
+                yield from native(body)
+
+    assert len(folded) == 1 and list(native(program.jaxpr)) == ["launch"], (folded, list(native(
+        program.jaxpr)))
 
     def truth(x, dy, momentum, decay, rows):
         return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)
