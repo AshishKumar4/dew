@@ -980,6 +980,8 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     layout or fork table split beside whole activations was read as unsplit)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
+    from reference_error import assert_fp32_reduction_bound
+
     from dew.layout import Coordinates, Forks
     from dew.nn.linear import forked_conv
 
@@ -997,11 +999,11 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     def convolved(x, segments, valid, parents):
         laid = Coordinates(segments=segments, valid=valid, forks=Forks(parents, depth=depth, held=held),
                            max_segments=2, right_padded=padded)
-
-        def loss(x):
-            return jnp.sum(forked_conv(x, kernel, laid) ** 2)
-
-        return forked_conv(x, kernel, laid), jax.grad(loss)(x)
+        # Linear taps, so each input's gradient is one sum of tap-by-cotangent products, its magnitudes the
+        # same sum's of their absolute values (`assert_fp32_reduction_bound`).
+        out, pulled = jax.vjp(lambda x: forked_conv(x, kernel, laid, activation=False), x)
+        _, sized = jax.vjp(lambda x: forked_conv(x, jnp.abs(kernel), laid, activation=False), x)
+        return out, pulled(2 * out)[0], sized(jnp.abs(2 * out))[0]
 
     whole = jax.jit(convolved)(x, segments, valid, parents)
     mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
@@ -1014,8 +1016,10 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
         given = jax.device_put(x, laid[0])
         fields = (jax.device_put(field, laid[1]) for field in (segments, valid))
         taken = jax.jit(convolved)(given, *fields, jax.device_put(parents, laid[2]))
-    for name, one, other in zip(("outputs", "gradient"), taken, whole, strict=True):
-        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
+    np.testing.assert_array_equal(np.asarray(taken[0]), np.asarray(whole[0]))
+    # The partitioner sums a gradient's products in its own order: within two fp32 reductions' bound, each
+    # input read by its own document's taps and its child's history's.
+    assert_fp32_reduction_bound(taken[1], whole[1], whole[2], terms=2 * kernel.shape[1])
     assert taken[0].sharding.is_equivalent_to(given.sharding, 3), (taken[0].sharding, given.sharding)
 
 
