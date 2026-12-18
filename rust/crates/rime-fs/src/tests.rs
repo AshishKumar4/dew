@@ -10,8 +10,8 @@ use crate::{
 };
 #[cfg(not(miri))]
 use crate::{
-    exists_regular_under, matches_regular_under, read_regular_nofollow, read_regular_under,
-    write_atomic_nofollow, write_atomic_under,
+    ensure_regular_durable_under, exists_regular_under, matches_regular_under,
+    read_regular_nofollow, read_regular_under, write_atomic_nofollow, write_atomic_under,
 };
 
 pub(crate) fn test_root(tag: &str) -> PathBuf {
