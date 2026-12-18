@@ -1,7 +1,7 @@
 //! Unix descriptor-relative (`openat`/`mkdirat`/`fstatat`/`fchmod`/`renameat`/`unlinkat`)
 //! confined filesystem adapter.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -68,6 +68,17 @@ fn open_root_nofollow(root: &Path, missing_display: &Path) -> Result<PinnedDir, 
     }
 }
 
+fn open_existing_ancestor(dir: &Path) -> Result<PinnedDir, FsError> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+    {
+        Ok(file) => Ok(PinnedDir { file }),
+        Err(err) => Err(FsError::Io(err.to_string())),
+    }
+}
+
 pub(crate) fn pin_dir_root(
     root: &Path,
     create: bool,
@@ -79,17 +90,51 @@ pub(crate) fn pin_dir_root(
         Err(FsError::NotFound(_)) if create => {}
         Err(err) => return Err(err),
     }
-    if let Some(above) = root.parent()
-        && !above.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(above).map_err(|err| FsError::Io(err.to_string()))?;
+    // Walk up to the deepest established ancestor (legitimate host symlinks above `root` are
+    // permitted), then create and fsync each missing directory component down to `root` so a
+    // power loss after the first publish cannot drop a newly created directory entry.
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut base = root;
+    loop {
+        match std::fs::metadata(base) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = base.file_name() else {
+                    break;
+                };
+                missing.push(name.to_os_string());
+                match base.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => base = parent,
+                    _ => {
+                        base = Path::new(".");
+                        break;
+                    }
+                }
+            }
+            Err(err) => return Err(FsError::Io(err.to_string())),
+        }
     }
-    match std::fs::create_dir(root) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(FsError::Io(err.to_string())),
+    if missing.is_empty() {
+        return open_root_nofollow(root, missing_display);
     }
-    open_root_nofollow(root, missing_display)
+    missing.reverse();
+    let mut cur = open_existing_ancestor(base)?;
+    for seg in &missing {
+        let c_seg = c_component(seg)?;
+        // SAFETY: `cur.file` is an open directory fd and `c_seg` is a valid C string.
+        let rc = unsafe { libc::mkdirat(cur.file.as_raw_fd(), c_seg.as_ptr(), 0o777) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(FsError::Io(err.to_string()));
+            }
+        }
+        cur.file
+            .sync_all()
+            .map_err(|err| FsError::Io(err.to_string()))?;
+        cur = cur.open_child_dir_raw(&c_seg, missing_display)?;
+    }
+    Ok(cur)
 }
 
 impl PinnedDir {
@@ -145,6 +190,11 @@ impl PinnedDir {
                 return Err(FsError::Io(err.to_string()));
             }
         }
+        // Sync the parent directory so the newly created managed child directory entry is durable
+        // before any file is published inside it (including on an EEXIST creation race).
+        self.file
+            .sync_all()
+            .map_err(|err| FsError::Io(err.to_string()))?;
         self.open_child_dir_raw(&c_name, missing_display)
     }
 

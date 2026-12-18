@@ -320,10 +320,14 @@ impl ProvenanceKind {
 pub enum UnitKind {
     Count,
     Bytes,
+    BytesPerCycle,
     Hertz,
+    Megahertz,
     Seconds,
+    Picoseconds,
     BytesPerSecond,
     OpsPerSecond,
+    FmaPerCyclePerSm,
     Cycles,
     Ratio,
 }
@@ -333,10 +337,14 @@ impl UnitKind {
         match self {
             Self::Count => "count",
             Self::Bytes => "bytes",
+            Self::BytesPerCycle => "bytes_per_cycle",
             Self::Hertz => "hz",
+            Self::Megahertz => "mhz",
             Self::Seconds => "seconds",
+            Self::Picoseconds => "picoseconds",
             Self::BytesPerSecond => "bytes_per_second",
             Self::OpsPerSecond => "ops_per_second",
+            Self::FmaPerCyclePerSm => "fma_per_cycle_per_sm",
             Self::Cycles => "cycles",
             Self::Ratio => "ratio",
         }
@@ -416,3 +424,5 @@ mod tests {
         assert!(TargetSm::parse_exact("sm_150").is_err());
     }
 }
+
+pub mod gbdt;

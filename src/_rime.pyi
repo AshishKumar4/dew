@@ -27,6 +27,7 @@ INTEGER_PER_CLOCK: float
 SHARED_BUDGET: int
 SUMMED_UNITS: list[str]
 ISSUED_UNITS: list[str]
+RESIDUAL_FEATURE_NAMES: list[str]
 
 class PtxasProbe(TypedDict):
     version: tuple[int, int, int]
@@ -560,12 +561,48 @@ class CandidateSelection:
     best_regret_index: int
     shortlist: list[int]
 
+class GbdtMemberDict(TypedDict):
+    base_score: float
+    trees: list[list[tuple[int, int, int, float]]]
+
+class GbdtDict(TypedDict):
+    feature_dim: int
+    oob_var: float
+    min_target: float
+    max_target: float
+    members: list[GbdtMemberDict]
+
+class ResidualCalibratorDict(TypedDict):
+    global_bias: float
+    global_var: float
+    global_count: int
+    min_log_residual: float
+    max_log_residual: float
+    sku_cells: dict[str, tuple[float, float, int]]
+    family_cells: dict[str, tuple[float, float, int]]
+    pair_cells: list[tuple[str, str, float, float, int]]
+    feature_cell_counts: list[tuple[str, str, int]]
+    min_gbdt_cell_rows: int
+    gbdt: GbdtDict | None
+
+class LaunchFeatureDict(TypedDict, total=False):
+    work: Work
+    programs: int
+    resident: int
+    warps: float
+    live_regs: float
+    shared_bytes_cta: int
+
 class ResidualCalibrator:
     global_bias: float
     global_var: float
     global_count: int
     min_log_residual: float
     max_log_residual: float
+    has_gbdt: bool
+    feature_dim: int | None
+    min_gbdt_cell_rows: int
+    feature_cell_counts: dict[tuple[str, str], int]
     sku_cells: dict[str, tuple[float, float, int]]
     family_cells: dict[str, tuple[float, float, int]]
     pair_cells: dict[tuple[str, str], tuple[float, float, int]]
@@ -579,24 +616,47 @@ class ResidualCalibrator:
         sku_cells: Sequence[tuple[str, float, float, int]] = (),
         family_cells: Sequence[tuple[str, float, float, int]] = (),
         pair_cells: Sequence[tuple[str, str, float, float, int]] = (),
+        feature_cell_counts: Sequence[tuple[str, str, int]] = (),
+        min_gbdt_cell_rows: int = 8,
+        gbdt: GbdtDict | None = None,
     ) -> None: ...
     @staticmethod
     def pure_physics() -> ResidualCalibrator: ...
     @staticmethod
     def fit(
-        observations: Sequence[tuple[str, str, float, float]],
+        observations: Sequence[
+            tuple[str, str, float, float]
+            | tuple[str, str, float, float, Sequence[float] | None]
+        ],
         prior_weight: float = 1.0,
         family_shrinkage: float = 3.0,
         sku_shrinkage: float = 3.0,
         cell_shrinkage: float = 5.0,
         var_prior_weight: float = 4.0,
+        min_gbdt_cell_rows: int = 8,
+        gbdt_members: int = 16,
+        gbdt_max_trees: int = 120,
+        gbdt_learning_rate: float = 0.05,
+        gbdt_max_leaf_nodes: int = 15,
+        gbdt_max_depth: int = 4,
+        gbdt_min_samples_leaf: int = 8,
+        gbdt_l2: float = 1.0,
+        gbdt_max_bins: int = 32,
+        gbdt_seed: int = 0,
     ) -> ResidualCalibrator: ...
+    def gbdt_active_for(
+        self, sku: str | None = None, family: str | None = None
+    ) -> bool: ...
     def predict(
         self,
         physics_seconds: float,
         sku: str | None = None,
         family: str | None = None,
+        features: Sequence[float] | None = None,
     ) -> ResidualEstimate: ...
+    def to_dict(self) -> ResidualCalibratorDict: ...
+    @staticmethod
+    def from_dict(data: Mapping[str, object]) -> ResidualCalibrator: ...
 
 class TargetHandle:
     generation: str
@@ -823,6 +883,12 @@ def facts_select_candidates(
     num_draws: int = 256,
     seed: int = 0,
 ) -> CandidateSelection: ...
+def facts_extract_residual_features(
+    sku: str,
+    launches: Sequence[LaunchFeatureDict],
+    rime_seconds: float | None = None,
+    sm_clock_mhz: float | None = None,
+) -> tuple[float, list[float]]: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
 def facts_reduction_prim_names() -> list[str]: ...

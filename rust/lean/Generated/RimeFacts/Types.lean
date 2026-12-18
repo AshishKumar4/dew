@@ -152,16 +152,20 @@ structure catalog.Clocked where
   gather : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 320:0-329:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 320:0-333:1
     Visibility: public -/
 @[discriminant isize]
 inductive UnitKind where
 | Count : UnitKind
 | Bytes : UnitKind
+| BytesPerCycle : UnitKind
 | Hertz : UnitKind
+| Megahertz : UnitKind
 | Seconds : UnitKind
+| Picoseconds : UnitKind
 | BytesPerSecond : UnitKind
 | OpsPerSecond : UnitKind
+| FmaPerCyclePerSm : UnitKind
 | Cycles : UnitKind
 | Ratio : UnitKind
 
@@ -178,7 +182,7 @@ inductive ProvenanceKind where
 | Simulator : ProvenanceKind
 
 /-- [rime_facts::Provenance]
-    Source: 'crates/rime-facts/src/lib.rs', lines 348:0-354:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 356:0-362:1
     Visibility: public -/
 structure Provenance where
   kind : ProvenanceKind

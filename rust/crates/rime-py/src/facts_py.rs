@@ -18,6 +18,9 @@ use rime_facts::catalog::{
     self, Architecture, ArchitectureRates, Clocked, Control, IsaLegality, Measured, Multiprocessor,
     RegisterRaises, SETMAXNREG, TargetSpec,
 };
+use rime_facts::gbdt::{
+    self, GbdtConfig, GbdtEnsemble, GbdtMember, LaunchFeatureInput, RegressionTree, TreeNode,
+};
 use rime_facts::nvgpu_lean;
 use rime_facts::op_work::{self, DotArithmeticSpec, FormsTable, OpWorkRequest};
 use rime_facts::work::{
@@ -158,87 +161,59 @@ fn extract_named_map<T>(
     Ok(out)
 }
 
-const MEASURED_FIELDS: &[&str] = &[
-    "fixed",
-    "bytes_per_second",
-    "launch",
-    "handoff",
-    "loaded_clock",
-    "l2_bytes_per_second",
-    "copy",
-    "summed_walks",
-];
+macro_rules! define_named_py_codec {
+    ($ty:ident, $label:expr, $to_dict:ident, $extract:ident, [ $($field:ident),+ $(,)? ]) => {
+        fn $to_dict<'py>(py: Python<'py>, value: &$ty) -> PyResult<Bound<'py, PyDict>> {
+            let d = PyDict::new(py);
+            $( d.set_item(stringify!($field), value.$field)?; )+
+            Ok(d)
+        }
 
-fn measured_to_pydict<'py>(py: Python<'py>, m: &Measured) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("fixed", m.fixed)?;
-    d.set_item("bytes_per_second", m.bytes_per_second)?;
-    d.set_item("launch", m.launch)?;
-    d.set_item("handoff", m.handoff)?;
-    d.set_item("loaded_clock", m.loaded_clock)?;
-    d.set_item("l2_bytes_per_second", m.l2_bytes_per_second)?;
-    d.set_item("copy", m.copy)?;
-    d.set_item("summed_walks", m.summed_walks)?;
-    Ok(d)
+        fn $extract(obj: &Bound<'_, PyAny>) -> PyResult<$ty> {
+            const ALLOWED: &[&str] = &[ $( stringify!($field) ),+ ];
+            check_allowed_dict_keys(obj, ALLOWED, $label)?;
+            Ok($ty {
+                $( $field: read_named_field(obj, stringify!($field))?, )+
+            })
+        }
+    };
 }
 
-fn extract_measured(obj: &Bound<'_, PyAny>) -> PyResult<Measured> {
-    check_allowed_dict_keys(obj, MEASURED_FIELDS, "Measured")?;
-    Ok(Measured {
-        fixed: read_named_field(obj, "fixed")?,
-        bytes_per_second: read_named_field(obj, "bytes_per_second")?,
-        launch: read_named_field(obj, "launch")?,
-        handoff: read_named_field(obj, "handoff")?,
-        loaded_clock: read_named_field(obj, "loaded_clock")?,
-        l2_bytes_per_second: read_named_field(obj, "l2_bytes_per_second")?,
-        copy: read_named_field(obj, "copy")?,
-        summed_walks: read_named_field(obj, "summed_walks")?,
-    })
-}
+define_named_py_codec!(
+    Measured,
+    "Measured",
+    measured_to_pydict,
+    extract_measured,
+    [
+        fixed,
+        bytes_per_second,
+        launch,
+        handoff,
+        loaded_clock,
+        l2_bytes_per_second,
+        copy,
+        summed_walks,
+    ]
+);
 
-const CLOCKED_FIELDS: &[&str] = &[
-    "step",
-    "kernel_step",
-    "product",
-    "barrier",
-    "copy",
-    "mma",
-    "fence",
-    "store",
-    "store_reduce",
-    "gather",
-];
-
-fn clocked_to_pydict<'py>(py: Python<'py>, c: &Clocked) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("step", c.step)?;
-    d.set_item("kernel_step", c.kernel_step)?;
-    d.set_item("product", c.product)?;
-    d.set_item("barrier", c.barrier)?;
-    d.set_item("copy", c.copy)?;
-    d.set_item("mma", c.mma)?;
-    d.set_item("fence", c.fence)?;
-    d.set_item("store", c.store)?;
-    d.set_item("store_reduce", c.store_reduce)?;
-    d.set_item("gather", c.gather)?;
-    Ok(d)
-}
-
-fn extract_clocked(obj: &Bound<'_, PyAny>) -> PyResult<Clocked> {
-    check_allowed_dict_keys(obj, CLOCKED_FIELDS, "Clocked")?;
-    Ok(Clocked {
-        step: read_named_field(obj, "step")?,
-        kernel_step: read_named_field(obj, "kernel_step")?,
-        product: read_named_field(obj, "product")?,
-        barrier: read_named_field(obj, "barrier")?,
-        copy: read_named_field(obj, "copy")?,
-        mma: read_named_field(obj, "mma")?,
-        fence: read_named_field(obj, "fence")?,
-        store: read_named_field(obj, "store")?,
-        store_reduce: read_named_field(obj, "store_reduce")?,
-        gather: read_named_field(obj, "gather")?,
-    })
-}
+define_named_py_codec!(
+    Clocked,
+    "Clocked",
+    clocked_to_pydict,
+    extract_clocked,
+    [
+        step,
+        kernel_step,
+        product,
+        barrier,
+        copy,
+        mma,
+        fence,
+        store,
+        store_reduce,
+        gather,
+    ]
+);
 
 fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
@@ -1837,6 +1812,116 @@ pub struct PyResidualCalibrator {
     pub inner: ResidualCalibrator,
 }
 
+fn gbdt_to_pydict<'py>(py: Python<'py>, g: &GbdtEnsemble) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("feature_dim", g.feature_dim)?;
+    d.set_item("oob_var", g.oob_var)?;
+    d.set_item("min_target", g.min_target)?;
+    d.set_item("max_target", g.max_target)?;
+    let members = PyList::empty(py);
+    for m in &g.members {
+        let md = PyDict::new(py);
+        md.set_item("base_score", m.base_score)?;
+        let trees = PyList::empty(py);
+        for t in &m.trees {
+            let nodes: Vec<(u16, u16, u16, f64)> = t
+                .nodes
+                .iter()
+                .map(|n| (n.feature, n.left, n.right, n.value))
+                .collect();
+            trees.append(nodes)?;
+        }
+        md.set_item("trees", trees)?;
+        members.append(md)?;
+    }
+    d.set_item("members", members)?;
+    Ok(d)
+}
+
+fn extract_gbdt(obj: &Bound<'_, PyAny>) -> PyResult<GbdtEnsemble> {
+    let d = obj.cast::<PyDict>()?;
+    let feature_dim: usize = d
+        .get_item("feature_dim")?
+        .ok_or_else(|| val_err("gbdt dict missing 'feature_dim'"))?
+        .extract()?;
+    let oob_var: f64 = d
+        .get_item("oob_var")?
+        .ok_or_else(|| val_err("gbdt dict missing 'oob_var'"))?
+        .extract()?;
+    let min_target: f64 = d
+        .get_item("min_target")?
+        .ok_or_else(|| val_err("gbdt dict missing 'min_target'"))?
+        .extract()?;
+    let max_target: f64 = d
+        .get_item("max_target")?
+        .ok_or_else(|| val_err("gbdt dict missing 'max_target'"))?
+        .extract()?;
+    let members_any = d
+        .get_item("members")?
+        .ok_or_else(|| val_err("gbdt dict missing 'members'"))?;
+    let mut members = Vec::new();
+    for item in members_any.try_iter()? {
+        let item = item?;
+        let md = item.cast::<PyDict>()?;
+        let base_score: f64 = md
+            .get_item("base_score")?
+            .ok_or_else(|| val_err("gbdt member missing 'base_score'"))?
+            .extract()?;
+        let trees_any = md
+            .get_item("trees")?
+            .ok_or_else(|| val_err("gbdt member missing 'trees'"))?;
+        let mut trees = Vec::new();
+        for t_item in trees_any.try_iter()? {
+            let raw_nodes: Vec<(u16, u16, u16, f64)> = t_item?.extract()?;
+            let nodes = raw_nodes
+                .into_iter()
+                .map(|(feature, left, right, value)| TreeNode {
+                    feature,
+                    left,
+                    right,
+                    value,
+                })
+                .collect();
+            trees.push(RegressionTree { nodes });
+        }
+        members.push(GbdtMember { base_score, trees });
+    }
+    GbdtEnsemble::from_parts(feature_dim, oob_var, min_target, max_target, members).map_err(val_err)
+}
+
+fn parse_residual_observations(
+    observations: &Bound<'_, PyAny>,
+) -> PyResult<Vec<ResidualObservation>> {
+    let mut parsed = Vec::new();
+    for item in observations.try_iter()? {
+        let item = item?;
+        let tup = item.cast::<PyTuple>()?;
+        let len = tup.len();
+        if len != 4 && len != 5 {
+            return Err(PyValueError::new_err(format!(
+                "each observation must be a 4-tuple (sku, family, physics_s, observed_s) or 5-tuple with features; got length {len}"
+            )));
+        }
+        let sku: String = tup.get_item(0)?.extract()?;
+        let family: String = tup.get_item(1)?.extract()?;
+        let physics_seconds: f64 = tup.get_item(2)?.extract()?;
+        let observed_seconds: f64 = tup.get_item(3)?.extract()?;
+        let features: Option<Vec<f64>> = if len == 5 {
+            tup.get_item(4)?.extract()?
+        } else {
+            None
+        };
+        parsed.push(ResidualObservation {
+            sku,
+            family,
+            physics_seconds,
+            observed_seconds,
+            features,
+        });
+    }
+    Ok(parsed)
+}
+
 #[pymethods]
 impl PyResidualCalibrator {
     #[new]
@@ -1849,7 +1934,10 @@ impl PyResidualCalibrator {
         max_log_residual=0.0,
         sku_cells=vec![],
         family_cells=vec![],
-        pair_cells=vec![]
+        pair_cells=vec![],
+        feature_cell_counts=vec![],
+        min_gbdt_cell_rows=8,
+        gbdt=None
     ))]
     fn new(
         global_bias: f64,
@@ -1860,6 +1948,9 @@ impl PyResidualCalibrator {
         sku_cells: Vec<(String, f64, f64, u64)>,
         family_cells: Vec<(String, f64, f64, u64)>,
         pair_cells: Vec<(String, String, f64, f64, u64)>,
+        feature_cell_counts: Vec<(String, String, u64)>,
+        min_gbdt_cell_rows: u64,
+        gbdt: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let skus = sku_cells
             .into_iter()
@@ -1873,7 +1964,12 @@ impl PyResidualCalibrator {
             .into_iter()
             .map(|(s, f, bias, variance, count)| ((s, f), ResidualCell { bias, variance, count }))
             .collect();
-        let inner = ResidualCalibrator::from_cells(
+        let feat_counts = feature_cell_counts
+            .into_iter()
+            .map(|(s, f, cnt)| ((s, f), cnt))
+            .collect();
+        let gbdt_model = gbdt.map(extract_gbdt).transpose()?;
+        let inner = ResidualCalibrator::from_cells_with_gbdt(
             global_bias,
             global_var,
             global_count,
@@ -1882,6 +1978,9 @@ impl PyResidualCalibrator {
             skus,
             families,
             pairs,
+            feat_counts,
+            min_gbdt_cell_rows,
+            gbdt_model,
         )
         .map_err(val_err)?;
         Ok(Self { inner })
@@ -1895,38 +1994,64 @@ impl PyResidualCalibrator {
     }
 
     #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         observations,
         prior_weight=1.0,
         family_shrinkage=3.0,
         sku_shrinkage=3.0,
         cell_shrinkage=5.0,
-        var_prior_weight=4.0
+        var_prior_weight=4.0,
+        min_gbdt_cell_rows=8,
+        gbdt_members=16,
+        gbdt_max_trees=120,
+        gbdt_learning_rate=0.05,
+        gbdt_max_leaf_nodes=15,
+        gbdt_max_depth=4,
+        gbdt_min_samples_leaf=8,
+        gbdt_l2=1.0,
+        gbdt_max_bins=32,
+        gbdt_seed=0
     ))]
     fn fit(
-        observations: Vec<(String, String, f64, f64)>,
+        observations: &Bound<'_, PyAny>,
         prior_weight: f64,
         family_shrinkage: f64,
         sku_shrinkage: f64,
         cell_shrinkage: f64,
         var_prior_weight: f64,
+        min_gbdt_cell_rows: u64,
+        gbdt_members: usize,
+        gbdt_max_trees: usize,
+        gbdt_learning_rate: f64,
+        gbdt_max_leaf_nodes: usize,
+        gbdt_max_depth: usize,
+        gbdt_min_samples_leaf: usize,
+        gbdt_l2: f64,
+        gbdt_max_bins: usize,
+        gbdt_seed: u64,
     ) -> PyResult<Self> {
-        let parsed: Vec<ResidualObservation> = observations
-            .into_iter()
-            .map(|(sku, family, physics_seconds, observed_seconds)| ResidualObservation {
-                sku,
-                family,
-                physics_seconds,
-                observed_seconds,
-            })
-            .collect();
-        let inner = ResidualCalibrator::fit(
+        let parsed = parse_residual_observations(observations)?;
+        let cfg = GbdtConfig {
+            num_members: gbdt_members,
+            max_trees: gbdt_max_trees,
+            learning_rate: gbdt_learning_rate,
+            max_leaf_nodes: gbdt_max_leaf_nodes,
+            max_depth: gbdt_max_depth,
+            min_samples_leaf: gbdt_min_samples_leaf,
+            l2_regularization: gbdt_l2,
+            max_bins: gbdt_max_bins,
+            min_cell_rows: min_gbdt_cell_rows,
+            seed: gbdt_seed,
+        };
+        let inner = ResidualCalibrator::fit_with_gbdt(
             &parsed,
             prior_weight,
             family_shrinkage,
             sku_shrinkage,
             cell_shrinkage,
             var_prior_weight,
+            &cfg,
         )
         .map_err(val_err)?;
         Ok(Self { inner })
@@ -1937,6 +2062,13 @@ impl PyResidualCalibrator {
     #[getter] fn global_count(&self) -> u64 { self.inner.global_count }
     #[getter] fn min_log_residual(&self) -> f64 { self.inner.min_log_residual }
     #[getter] fn max_log_residual(&self) -> f64 { self.inner.max_log_residual }
+    #[getter] fn has_gbdt(&self) -> bool { self.inner.gbdt.is_some() }
+    #[getter] fn feature_dim(&self) -> Option<usize> { self.inner.gbdt.as_ref().map(|g| g.feature_dim) }
+    #[getter] fn min_gbdt_cell_rows(&self) -> u64 { self.inner.min_gbdt_cell_rows }
+    #[getter]
+    fn feature_cell_counts(&self) -> BTreeMap<(String, String), u64> {
+        self.inner.feature_cell_counts.clone()
+    }
     #[getter]
     fn sku_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
         self.inner
@@ -1962,18 +2094,128 @@ impl PyResidualCalibrator {
             .collect()
     }
 
-    #[pyo3(signature = (physics_seconds, sku=None, family=None))]
+    #[pyo3(signature = (sku=None, family=None))]
+    fn gbdt_active_for(&self, sku: Option<&str>, family: Option<&str>) -> bool {
+        self.inner.gbdt_active_for(sku, family)
+    }
+
+    #[pyo3(signature = (physics_seconds, sku=None, family=None, features=None))]
     fn predict(
         &self,
         physics_seconds: f64,
         sku: Option<&str>,
         family: Option<&str>,
+        features: Option<Vec<f64>>,
     ) -> PyResult<PyResidualEstimate> {
         let est = self
             .inner
-            .predict(physics_seconds, sku, family)
+            .predict_with_features(physics_seconds, sku, family, features.as_deref())
             .map_err(val_err)?;
         Ok(PyResidualEstimate { inner: est })
+    }
+
+    /// Exports the full Layer 1 + Layer 2 fitted state as a JSON-serializable Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("global_bias", self.inner.global_bias)?;
+        d.set_item("global_var", self.inner.global_var)?;
+        d.set_item("global_count", self.inner.global_count)?;
+        d.set_item("min_log_residual", self.inner.min_log_residual)?;
+        d.set_item("max_log_residual", self.inner.max_log_residual)?;
+        let skus: BTreeMap<String, (f64, f64, u64)> = self
+            .inner
+            .sku_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect();
+        let fams: BTreeMap<String, (f64, f64, u64)> = self
+            .inner
+            .family_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect();
+        let pairs: Vec<(String, String, f64, f64, u64)> = self
+            .inner
+            .pair_cells
+            .iter()
+            .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let fcounts: Vec<(String, String, u64)> = self
+            .inner
+            .feature_cell_counts
+            .iter()
+            .map(|((s, f), &cnt)| (s.clone(), f.clone(), cnt))
+            .collect();
+        d.set_item("sku_cells", skus)?;
+        d.set_item("family_cells", fams)?;
+        d.set_item("pair_cells", pairs)?;
+        d.set_item("feature_cell_counts", fcounts)?;
+        d.set_item("min_gbdt_cell_rows", self.inner.min_gbdt_cell_rows)?;
+        match &self.inner.gbdt {
+            Some(g) => d.set_item("gbdt", gbdt_to_pydict(py, g)?)?,
+            None => d.set_item("gbdt", py.None())?,
+        }
+        Ok(d)
+    }
+
+    /// Reconstructs and validates a `ResidualCalibrator` from a `to_dict()` / JSON payload.
+    #[staticmethod]
+    fn from_dict(data: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let req = |k: &str| {
+            data.get_item(k)?
+                .ok_or_else(|| val_err(format!("calibrator dict missing '{k}'")))
+        };
+        let global_bias: f64 = req("global_bias")?.extract()?;
+        let global_var: f64 = req("global_var")?.extract()?;
+        let global_count: u64 = req("global_count")?.extract()?;
+        let min_log_residual: f64 = req("min_log_residual")?.extract()?;
+        let max_log_residual: f64 = req("max_log_residual")?.extract()?;
+        let skus_raw: BTreeMap<String, (f64, f64, u64)> = req("sku_cells")?.extract()?;
+        let fams_raw: BTreeMap<String, (f64, f64, u64)> = req("family_cells")?.extract()?;
+        let pairs_raw: Vec<(String, String, f64, f64, u64)> = req("pair_cells")?.extract()?;
+        let fcounts_raw: Vec<(String, String, u64)> = match data.get_item("feature_cell_counts")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let min_gbdt_cell_rows: u64 = match data.get_item("min_gbdt_cell_rows")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => GbdtConfig::default().min_cell_rows,
+        };
+        let gbdt_model = match data.get_item("gbdt")? {
+            Some(v) if !v.is_none() => Some(extract_gbdt(&v)?),
+            _ => None,
+        };
+        let skus = skus_raw
+            .into_iter()
+            .map(|(k, (bias, variance, count))| (k, ResidualCell { bias, variance, count }))
+            .collect();
+        let fams = fams_raw
+            .into_iter()
+            .map(|(k, (bias, variance, count))| (k, ResidualCell { bias, variance, count }))
+            .collect();
+        let pairs = pairs_raw
+            .into_iter()
+            .map(|(s, f, bias, variance, count)| ((s, f), ResidualCell { bias, variance, count }))
+            .collect();
+        let fcounts = fcounts_raw
+            .into_iter()
+            .map(|(s, f, cnt)| ((s, f), cnt))
+            .collect();
+        let inner = ResidualCalibrator::from_cells_with_gbdt(
+            global_bias,
+            global_var,
+            global_count,
+            min_log_residual,
+            max_log_residual,
+            skus,
+            fams,
+            pairs,
+            fcounts,
+            min_gbdt_cell_rows,
+            gbdt_model,
+        )
+        .map_err(val_err)?;
+        Ok(Self { inner })
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -2006,6 +2248,16 @@ impl PyResidualCalibrator {
             .iter()
             .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
             .collect();
+        let fcounts: Vec<(String, String, u64)> = self
+            .inner
+            .feature_cell_counts
+            .iter()
+            .map(|((s, f), &cnt)| (s.clone(), f.clone(), cnt))
+            .collect();
+        let gbdt_py: Py<PyAny> = match &self.inner.gbdt {
+            Some(g) => gbdt_to_pydict(py, g)?.into_any().unbind(),
+            None => py.None(),
+        };
         let args = (
             self.inner.global_bias,
             self.inner.global_var,
@@ -2015,9 +2267,68 @@ impl PyResidualCalibrator {
             skus,
             fams,
             pairs,
+            fcounts,
+            self.inner.min_gbdt_cell_rows,
+            gbdt_py,
         );
         (cls, args).into_pyobject(py)
     }
+}
+
+#[pyfunction]
+#[pyo3(signature = (sku, launches, rime_seconds=None, sm_clock_mhz=None))]
+fn facts_extract_residual_features(
+    sku: &str,
+    launches: &Bound<'_, PyAny>,
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+) -> PyResult<(f64, Vec<f64>)> {
+    let mut parsed = Vec::new();
+    for item in launches.try_iter()? {
+        let item = item?;
+        let work: PyRef<'_, PyWork> = read_named_field(&item, "work")?;
+        let programs: u64 = read_named_field(&item, "programs")?;
+        let resident: u64 = read_named_field(&item, "resident")?;
+        let warps: f64 = read_named_field(&item, "warps")?;
+        let live_regs: f64 = if let Ok(d) = item.cast::<PyDict>() {
+            match d.get_item("live_regs")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0.0,
+            }
+        } else {
+            item.getattr("live_regs")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or(0.0)
+        };
+        let shared_bytes_cta: u64 = if let Ok(d) = item.cast::<PyDict>() {
+            match d.get_item("shared_bytes_cta")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0,
+            }
+        } else {
+            item.getattr("shared_bytes_cta")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or(0)
+        };
+        parsed.push(LaunchFeatureInput {
+            work: work.inner.clone(),
+            programs,
+            resident,
+            warps,
+            live_regs,
+            shared_bytes_cta,
+        });
+    }
+    let (lean_s, feats) =
+        gbdt::extract_residual_features(sku, &parsed, rime_seconds, sm_clock_mhz)
+            .map_err(val_err)?;
+    Ok((lean_s, feats.to_vec()))
 }
 
 /// Native Rust handle holding a target prepared for pricing (`PricedTarget`): its facts, read in
@@ -2985,6 +3296,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SETMAXNREG", PyRegisterRaises { inner: SETMAXNREG })?;
     m.add("SUMMED_UNITS", work::SUMMED_UNITS.to_vec())?;
     m.add("ISSUED_UNITS", work::ISSUED_UNITS.to_vec())?;
+    m.add("RESIDUAL_FEATURE_NAMES", gbdt::RESIDUAL_FEATURE_NAMES.to_vec())?;
 
     m.add_class::<PyRegisterRaises>()?;
     m.add_class::<PyControl>()?;
@@ -3009,6 +3321,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
     m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
     m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
     m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import pickle
 from pathlib import Path
 
@@ -177,6 +178,15 @@ def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
     borrowed = dict(report["borrowed_rows"])
     assert borrowed.get("clockMHz") == "B200" and borrowed.get("tma.issueBytesPerSec") == "H200"
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+    prov_units = {
+        field: units
+        for field, _kind, _sku, units, _src in targets.TARGETS["sm103"]._rime_handle.provenance
+    }
+    assert prov_units["clockMHz"] == "mhz"
+    assert prov_units["mem.l1BytesPerCycle"] == "bytes_per_cycle"
+    assert prov_units["tensor.fmaPerCycleF64"] == "fma_per_cycle_per_sm"
+    assert prov_units["sync.flagHopPs"] == "picoseconds"
+    assert prov_units["launch.kernelGapPs"] == "picoseconds"
     with pytest.raises(ValueError):
         facts.reconcile_nvgpu_lean_facts(
             json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
@@ -267,6 +277,44 @@ def test_nvgpu_lean_rtx_operating_point_and_h100_pcie_reconciliation() -> None:
         facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90")
 
 
+def _assert_gated_gbdt_calibrator() -> None:
+    assert len(facts.RESIDUAL_FEATURE_NAMES) == 23
+    launch = {
+        "work": facts.Work(flops=1.0e12, device_bytes=3.2e8, l2_bytes=6.4e8, shared_bytes=1.6e9),
+        "programs": 512,
+        "resident": 2,
+        "warps": 8.0,
+        "live_regs": 128.0,
+        "shared_bytes_cta": 65_536,
+    }
+    lean_s, feat_vec = facts.extract_residual_features("b300", [launch], rime_seconds=1.2e-4)
+    assert lean_s > 0.0 and len(feat_vec) == 23 and all(math.isfinite(v) for v in feat_vec)
+    low_f = [0.0] * 23
+    low_f[13] = 0.18
+    high_f = [0.0] * 23
+    high_f[13] = 0.92
+    gbdt_obs: list[tuple[str, str, float, float, list[float]]] = (
+        [("b200", "gemm", 1.0e-4, 0.85e-4, low_f) for _ in range(10)]
+        + [("b200", "gemm", 1.0e-4, 1.65e-4, high_f) for _ in range(10)]
+        + [("b200", "recurrence", 1.0e-4, 1.2e-4, low_f) for _ in range(3)]
+    )
+    gated = facts.ResidualCalibrator.fit(gbdt_obs)
+    assert gated.has_gbdt and gated.feature_dim == 23
+    assert gated.gbdt_active_for("b200", "gemm")
+    assert not gated.gbdt_active_for("b200", "recurrence")
+    assert not gated.gbdt_active_for("b300", "gemm")
+    g_low = gated.predict(1.0e-4, "b200", "gemm", low_f)
+    g_high = gated.predict(1.0e-4, "b200", "gemm", high_f)
+    assert g_high.mu_seconds > g_low.mu_seconds * 1.4
+    assert gated.predict(1.0e-4, "b200", "recurrence", high_f) == gated.predict(
+        1.0e-4, "b200", "recurrence"
+    )
+    assert gated.predict(1.0e-4, "b300", "gemm", high_f) == gated.predict(1.0e-4, "b300", "gemm")
+    roundtrip = facts.ResidualCalibrator.from_dict(json.loads(json.dumps(gated.to_dict())))
+    assert roundtrip == gated
+    assert pickle.loads(pickle.dumps(gated)) == gated
+
+
 def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     cal = facts.ResidualCalibrator.fit(
         [
@@ -297,6 +345,15 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     assert sel.best_regret_index == 2
     assert 2 in sel.shortlist and 1 in sel.shortlist and 0 not in sel.shortlist
 
+    det_a = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.0)
+    det_b = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.0)
+    tied = facts.select_candidates([det_a, det_b], min_prob_best=0.05, num_draws=64, seed=0)
+    assert tied.prob_best == [1.0, 1.0] and tied.shortlist == [0, 1] and tied.best_regret_index == 0
+    stoch = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.25)
+    mixed = facts.select_candidates([det_a, det_b, stoch], min_prob_best=0.05, num_draws=256, seed=11)
+    assert mixed.prob_best[0] == mixed.prob_best[1] and 0 in mixed.shortlist and 1 in mixed.shortlist
+
+    _assert_gated_gbdt_calibrator()
     b300_summary = facts.sku_bounds_summary("b300")
     assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148
     assert b300_summary["pipes"]["MUFU.EX2"] == (148 * 4, 4)

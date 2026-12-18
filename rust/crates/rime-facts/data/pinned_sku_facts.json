@@ -4,6 +4,9 @@
     "sms": 108,
     "smsps": 4,
     "clockMHz": 1410,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 36, "cycles": 1}
+    ],
     "facts": [
       {
         "name": "target",
@@ -568,6 +571,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
       }
     ]
   },
@@ -576,6 +621,9 @@
     "sms": 108,
     "smsps": 4,
     "clockMHz": 1410,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 36, "cycles": 1}
+    ],
     "facts": [
       {
         "name": "target",
@@ -1140,6 +1188,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
       }
     ]
   },
@@ -1148,6 +1238,9 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1980,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 1586, "cycles": 33}
+    ],
     "facts": [
       {
         "name": "target",
@@ -1712,6 +1805,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
       }
     ]
   },
@@ -1720,6 +1855,9 @@
     "sms": 114,
     "smsps": 4,
     "clockMHz": 1755,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 488, "cycles": 9}
+    ],
     "facts": [
       {
         "name": "target",
@@ -2284,6 +2422,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
       }
     ]
   },
@@ -2292,6 +2472,9 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1785,
+    "resources": [
+      {"name": "L2 slices", "instances": 96, "units": 6344, "cycles": 119}
+    ],
     "facts": [
       {
         "name": "target",
@@ -2856,6 +3039,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
       }
     ]
   },
@@ -2864,6 +3089,9 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1980,
+    "resources": [
+      {"name": "L2 slices", "instances": 96, "units": 1586, "cycles": 33}
+    ],
     "facts": [
       {
         "name": "target",
@@ -3428,6 +3656,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
       }
     ]
   },
@@ -3436,6 +3706,9 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1980,
+    "resources": [
+      {"name": "L2 slices", "instances": 96, "units": 1586, "cycles": 33}
+    ],
     "facts": [
       {
         "name": "target",
@@ -4000,6 +4273,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
       }
     ]
   },
@@ -4008,6 +4323,9 @@
     "sms": 148,
     "smsps": 4,
     "clockMHz": 1965,
+    "resources": [
+      {"name": "L2 slices", "instances": 192, "units": 7320, "cycles": 131}
+    ],
     "facts": [
       {
         "name": "target",
@@ -4572,6 +4890,48 @@
         },
         "note": "",
         "number": 793000
+      },
+      {
+        "value": "1220000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 1220000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
       }
     ]
   },
@@ -4580,6 +4940,9 @@
     "sms": 148,
     "smsps": 4,
     "clockMHz": 2032,
+    "resources": [
+      {"name": "L2 slices", "instances": 192, "units": 13725, "cycles": 254}
+    ],
     "facts": [
       {
         "name": "target",
@@ -5168,6 +5531,48 @@
         },
         "note": "",
         "number": 471000
+      },
+      {
+        "value": "1220000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 1220000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
       }
     ]
   },
@@ -5176,6 +5581,9 @@
     "sms": 188,
     "smsps": 4,
     "clockMHz": 2377,
+    "resources": [
+      {"name": "L2 slices", "instances": 128, "units": 49723, "cycles": 2377}
+    ],
     "facts": [
       {
         "name": "target",
@@ -5740,6 +6148,48 @@
         },
         "note": "",
         "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
       }
     ]
   }

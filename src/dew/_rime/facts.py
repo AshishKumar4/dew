@@ -26,6 +26,7 @@ SHARED_BUDGET: int = _rime.SHARED_BUDGET
 SETMAXNREG: _rime.RegisterRaises = _rime.SETMAXNREG
 SUMMED_UNITS: tuple[str, ...] = tuple(_rime.SUMMED_UNITS)
 ISSUED_UNITS: tuple[str, ...] = tuple(_rime.ISSUED_UNITS)
+RESIDUAL_FEATURE_NAMES: tuple[str, ...] = tuple(_rime.RESIDUAL_FEATURE_NAMES)
 
 RegisterRaises = _rime.RegisterRaises
 Control = _rime.Control
@@ -64,6 +65,7 @@ target_by_sku = _rime.facts_target_by_sku
 sku_bounds_summary = _rime.facts_sku_bounds_summary
 sku_roofline_bound = _rime.facts_sku_roofline_bound
 select_candidates = _rime.facts_select_candidates
+extract_residual_features = _rime.facts_extract_residual_features
 is_free_primitive_name = _rime.facts_is_free_primitive
 reconcile_nvgpu_lean_facts = _rime.reconcile_nvgpu_lean_facts
 

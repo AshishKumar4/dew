@@ -803,6 +803,40 @@ fn links_map(entries: &[(&str, f64)]) -> BTreeMap<String, f64> {
     entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()
 }
 
+fn b200_clocked() -> Clocked {
+    Clocked {
+        step: Some(5.41e-6),
+        kernel_step: Some(144.0e-9),
+        product: Some((131.3e-9, 1.042e-9)),
+        barrier: Some(63e-9),
+        copy: Some((204.1e-9, 4.118e-12)),
+        mma: Some((0.0, 2.397e-9)),
+        fence: Some((82.3e-9, 9.50e-12)),
+        store: None,
+        store_reduce: None,
+        // gather4 into a ring (148 CTAs, 128-byte rows, stages 2 and 4): the L2 latency the
+        // ring's stages overlap, then issue-bound seconds a gather4 from an L2-resident
+        // table (an HBM-resident one takes 7.21 ns).
+        gather: Some((130e-9, 4.82e-9)),
+    }
+}
+
+fn scale_clocked_for_b300(base: &Clocked, clock_scale: f64) -> Clocked {
+    let scale_pair = |pair: Option<(f64, f64)>| pair.map(|(a, b)| (a * clock_scale, b * clock_scale));
+    Clocked {
+        step: base.step,
+        kernel_step: base.kernel_step.map(|v| v * clock_scale),
+        product: scale_pair(base.product),
+        barrier: base.barrier.map(|v| v * clock_scale),
+        copy: scale_pair(base.copy),
+        mma: scale_pair(base.mma),
+        fence: scale_pair(base.fence),
+        store: scale_pair(base.store),
+        store_reduce: scale_pair(base.store_reduce),
+        gather: None,
+    }
+}
+
 fn prov(field: &str, kind: ProvenanceKind, subject_sku: &str, units: UnitKind, source: &str) -> FactProvenance {
     FactProvenance {
         field: field.to_string(),
@@ -855,17 +889,17 @@ fn provenance_from_facts(facts: &NvgpuLeanFacts, subject: &str) -> Vec<FactProve
     let mut out = Vec::new();
     for row in &facts.rows {
         let units = match row.name.as_str() {
-            "clockMHz" => UnitKind::Hertz,
+            "clockMHz" => UnitKind::Megahertz,
             "sms" | "smsps" | "maxClusterCtas" | "maxCtasPerSM" | "maxThreadsPerSM"
             | "maxWarpsPerSM" | "regsPerSM" | "mem.l2Partitions" => UnitKind::Count,
-            "smemPerSM" | "smemPerCtaMax" | "smemReservedPerCta" | "mem.l2Bytes"
-            | "mem.l1BytesPerCycle" | "mem.l2SliceBytesPerCycle" | "mem.xbarBytesPerCycle"
-            | "mem.gpcLinkBytesPerCycle" => UnitKind::Bytes,
+            "smemPerSM" | "smemPerCtaMax" | "smemReservedPerCta" | "mem.l2Bytes" => UnitKind::Bytes,
+            "mem.l1BytesPerCycle" | "mem.l2SliceBytesPerCycle" | "mem.xbarBytesPerCycle"
+            | "mem.gpcLinkBytesPerCycle" => UnitKind::BytesPerCycle,
             "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
                 UnitKind::BytesPerSecond
             }
             "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8"
-            | "tensor.fmaPerCycleF64" => UnitKind::OpsPerSecond,
+            | "tensor.fmaPerCycleF64" => UnitKind::FmaPerCyclePerSm,
             "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
             | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
             | "sync.namedBarrierLatency" | "sync.fenceAcqRelSys" | "sync.atomAcqRelGpu"
@@ -873,7 +907,8 @@ fn provenance_from_facts(facts: &NvgpuLeanFacts, subject: &str) -> Vec<FactProve
             | "FFMA" | "MUFU" | "MUFU.EX2" | "MUFU.EX2.F16x2" | "IMAD" | "IADD3" | "SHFL" => {
                 UnitKind::Cycles
             }
-            "sync.flagHopPs" => UnitKind::Seconds,
+            "sync.flagHopPs" | "launch.emptyGraphPs" | "launch.kernelGapPs"
+            | "launch.kernelGapPdlPs" => UnitKind::Picoseconds,
             _ => continue,
         };
         let sku = row
@@ -1213,24 +1248,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     summed_walks: false,
                 },
             )]);
-            spec.clocked = BTreeMap::from([(
-                "NVIDIA B200".into(),
-                Clocked {
-                    step: Some(5.41e-6),
-                    kernel_step: Some(144.0e-9),
-                    product: Some((131.3e-9, 1.042e-9)),
-                    barrier: Some(63e-9),
-                    copy: Some((204.1e-9, 4.118e-12)),
-                    mma: Some((0.0, 2.397e-9)),
-                    fence: Some((82.3e-9, 9.50e-12)),
-                    store: None,
-                    store_reduce: None,
-                    // gather4 into a ring (148 CTAs, 128-byte rows, stages 2 and 4): the L2 latency the
-                    // ring's stages overlap, then issue-bound seconds a gather4 from an L2-resident
-                    // table (an HBM-resident one takes 7.21 ns).
-                    gather: Some((130e-9, 4.82e-9)),
-                },
-            )]);
+            spec.clocked = BTreeMap::from([("NVIDIA B200".into(), b200_clocked())]);
         }
         "b300" => {
             let b200_clocks = b200_to_b300_clock_scale();
@@ -1244,18 +1262,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             spec.host_links = links_map(&[("NVIDIA B300", 64e9)]);
             spec.clocked = BTreeMap::from([(
                 "NVIDIA B300".into(),
-                Clocked {
-                    step: Some(5.41e-6),
-                    kernel_step: Some(144.0e-9 * b200_clocks),
-                    product: Some((131.3e-9 * b200_clocks, 1.042e-9 * b200_clocks)),
-                    barrier: Some(63e-9 * b200_clocks),
-                    copy: Some((204.1e-9 * b200_clocks, 4.118e-12 * b200_clocks)),
-                    mma: Some((0.0, 2.397e-9 * b200_clocks)),
-                    fence: Some((82.3e-9 * b200_clocks, 9.50e-12 * b200_clocks)),
-                    store: None,
-                    store_reduce: None,
-                    gather: None,
-                },
+                scale_clocked_for_b300(&b200_clocked(), b200_clocks),
             )]);
         }
         "rtxpro6000" => {
@@ -1725,6 +1732,17 @@ mod tests {
         assert_eq!(b300.clock_hz, Some(2032e6));
         assert_eq!(b300.multiprocessors, NonZeroU32::new(148));
         assert_eq!(b300.memory, Some(287_428_640_768));
+        let unit_for = |field: &str| {
+            b300.provenance
+                .iter()
+                .find(|p| p.field == field)
+                .map(|p| p.provenance.units)
+        };
+        assert_eq!(unit_for("clockMHz"), Some(UnitKind::Megahertz));
+        assert_eq!(unit_for("mem.l1BytesPerCycle"), Some(UnitKind::BytesPerCycle));
+        assert_eq!(unit_for("tensor.fmaPerCycleF64"), Some(UnitKind::FmaPerCyclePerSm));
+        assert_eq!(unit_for("sync.flagHopPs"), Some(UnitKind::Picoseconds));
+        assert_eq!(unit_for("launch.kernelGapPs"), Some(UnitKind::Picoseconds));
         let arch = b300.architecture();
         assert_eq!(arch.legality.portable_max_cluster_ctas, 8);
         assert_eq!(arch.legality.nonportable_max_cluster_ctas, 16);

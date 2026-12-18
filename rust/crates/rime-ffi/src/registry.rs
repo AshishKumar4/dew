@@ -114,21 +114,32 @@ fn schedule_ref_filename(schedule_key: &[u8; 32]) -> String {
     format!("{}.rimeref", to_hex(schedule_key))
 }
 
-fn persist_entry_if_configured(entry: &ImageEntry) -> Result<(), FfiError> {
-    let Some(loc) = persistent_location() else {
-        return Ok(());
-    };
+fn encode_single_entry(entry: &ImageEntry) -> Vec<u8> {
+    let mut single = KernelBundle::new();
+    single.entries.insert(entry.image_digest, entry.clone());
+    single.encode()
+}
+
+fn persist_entry_in(entry: &ImageEntry, loc: &PersistentCacheLocation) -> Result<(), FfiError> {
     let fname = cache_entry_filename(&entry.image_digest);
     let rel = loc.entry_rel(&fname);
     let display = loc.entry_display(&fname);
-    match rime_fs::read_regular_under(&loc.root, &rel, None) {
-        Ok(bytes) => {
-            if let Ok(bundle) = KernelBundle::decode_and_verify(&bytes)
-                && bundle.entries.contains_key(&entry.image_digest)
-            {
-                return Ok(());
+    let encoded = encode_single_entry(entry);
+    match rime_fs::open_regular_under(&loc.root, &rel) {
+        Ok(file) => match rime_fs::read_regular_file(file, Some(encoded.len())) {
+            Ok(existing) if existing == encoded => return Ok(()),
+            Ok(_) | Err(FsError::Refused(_)) => {
+                // Regular file already passed no-follow open; mismatched bytes (torn file or
+                // stale launch metadata such as wrong `target_sm`) or oversized corrupt payload
+                // are atomically repaired below.
             }
-        }
+            Err(err) => {
+                return Err(FfiError::CachePersist(format!(
+                    "{}: {err}",
+                    display.display()
+                )));
+            }
+        },
         Err(FsError::NotFound(_)) => {}
         Err(err) => {
             return Err(FfiError::CachePersist(format!(
@@ -137,9 +148,6 @@ fn persist_entry_if_configured(entry: &ImageEntry) -> Result<(), FfiError> {
             )));
         }
     }
-    let mut single = KernelBundle::new();
-    single.entries.insert(entry.image_digest, entry.clone());
-    let encoded = single.encode();
     rime_fs::write_atomic_under(&loc.root, &rel, &encoded)
         .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))
 }
@@ -182,13 +190,11 @@ fn decode_schedule_ref(expected_schedule_key: &[u8; 32], bytes: &[u8]) -> Result
     Ok(digest)
 }
 
-fn persist_schedule_ref_if_configured(
+fn persist_schedule_ref_in(
     schedule_key: &[u8; 32],
     image_digest: &[u8; 32],
+    loc: &PersistentCacheLocation,
 ) -> Result<(), FfiError> {
-    let Some(loc) = persistent_location() else {
-        return Ok(());
-    };
     let fname = schedule_ref_filename(schedule_key);
     let rel = loc.entry_rel(&fname);
     let display = loc.entry_display(&fname);
@@ -227,7 +233,9 @@ fn persist_schedule_ref_if_configured(
 /// the content-addressed persistent image cache if configured, propagating any IO error).
 pub fn install_entry(entry: ImageEntry) -> Result<[u8; 32], FfiError> {
     entry.verify()?;
-    persist_entry_if_configured(&entry)?;
+    if let Some(loc) = persistent_location() {
+        persist_entry_in(&entry, &loc)?;
+    }
     let digest = entry.image_digest;
     let mut guard = table().write().expect("image registry lock poisoned");
     guard.insert(digest, Arc::new(entry));
@@ -236,15 +244,17 @@ pub fn install_entry(entry: ImageEntry) -> Result<[u8; 32], FfiError> {
 
 /// Records an authenticated mapping from a compiler-free `schedule_key` to a verified
 /// `image_digest`, persisting both `<dir>/<digest>.rimekb` and `<dir>/<schedule_key>.rimeref`
-/// atomically into the active persistent cache directory when configured.
+/// atomically into one pinned persistent cache location snapshot when configured.
 pub fn install_schedule_ref(
     schedule_key: &[u8; 32],
     image_digest: &[u8; 32],
 ) -> Result<(), FfiError> {
-    // Ensure the referenced image is installed, verified, and present in the active cache dir.
-    let entry = get_verified(image_digest)?;
-    persist_entry_if_configured(&entry)?;
-    persist_schedule_ref_if_configured(schedule_key, image_digest)?;
+    let loc = persistent_location();
+    let entry = get_verified_in(image_digest, loc.as_ref())?;
+    if let Some(ref loc) = loc {
+        persist_entry_in(&entry, loc)?;
+        persist_schedule_ref_in(schedule_key, image_digest, loc)?;
+    }
     let mut guard = schedule_ref_table()
         .write()
         .expect("schedule ref lock poisoned");
@@ -254,9 +264,9 @@ pub fn install_schedule_ref(
 
 /// Resolves a verified `ImageEntry` from a compiler-free `schedule_key` without invoking `ptxas`.
 ///
-/// On an in-memory hit, writes through both `<digest>.rimekb` and `<schedule_key>.rimeref` to the
-/// currently active persistent cache directory if not already present there, so switching cache
-/// directories `A -> B` in one process never leaves `B` missing its image/ref for a fresh consumer.
+/// Pins one `persistent_location()` snapshot for the entire logical lookup/write-through so a
+/// concurrent cache-directory switch `A -> B` never splits `.rimekb` and `.rimeref` across
+/// different directories.
 ///
 /// Returns `Ok(None)` on a clean cache miss (no `.rimeref` recorded).
 /// Returns `Err(...)` loudly if a recorded `.rimeref` is corrupted or its referenced `.rimekb`
@@ -264,19 +274,22 @@ pub fn install_schedule_ref(
 pub fn lookup_schedule_ref_verified(
     schedule_key: &[u8; 32],
 ) -> Result<Option<Arc<ImageEntry>>, FfiError> {
+    let loc = persistent_location();
     {
         let guard = schedule_ref_table()
             .read()
             .expect("schedule ref lock poisoned");
         if let Some(digest) = guard.get(schedule_key).copied() {
             drop(guard);
-            let entry = get_verified(&digest)?;
-            persist_entry_if_configured(&entry)?;
-            persist_schedule_ref_if_configured(schedule_key, &digest)?;
+            let entry = get_verified_in(&digest, loc.as_ref())?;
+            if let Some(ref loc) = loc {
+                persist_entry_in(&entry, loc)?;
+                persist_schedule_ref_in(schedule_key, &digest, loc)?;
+            }
             return Ok(Some(entry));
         }
     }
-    let Some(loc) = persistent_location() else {
+    let Some(loc) = loc else {
         return Ok(None);
     };
     let fname = schedule_ref_filename(schedule_key);
@@ -293,7 +306,7 @@ pub fn lookup_schedule_ref_verified(
         }
     };
     let digest = decode_schedule_ref(schedule_key, &bytes)?;
-    let entry = get_verified(&digest)?;
+    let entry = get_verified_in(&digest, Some(&loc))?;
     let mut guard = schedule_ref_table()
         .write()
         .expect("schedule ref lock poisoned");
@@ -324,17 +337,17 @@ pub fn install_bundle_bytes(bytes: &[u8]) -> Result<usize, FfiError> {
     Ok(insert_verified_bundle(bundle))
 }
 
-/// Looks up a previously verified kernel image by full 32-byte digest.
-/// If absent from in-memory `ImageRegistry` and a persistent image cache dir is configured,
-/// automatically loads, verifies (full BLAKE3 + ELF64), and installs `<dir>/<digest>.rimekb` once.
-pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
+fn get_verified_in(
+    digest: &[u8; 32],
+    loc: Option<&PersistentCacheLocation>,
+) -> Result<Arc<ImageEntry>, FfiError> {
     {
         let guard = table().read().expect("image registry lock poisoned");
         if let Some(found) = guard.get(digest) {
             return Ok(Arc::clone(found));
         }
     }
-    if let Some(loc) = persistent_location() {
+    if let Some(loc) = loc {
         let fname = cache_entry_filename(digest);
         let rel = loc.entry_rel(&fname);
         let display = loc.entry_display(&fname);
@@ -363,6 +376,14 @@ pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
         }
     }
     Err(FfiError::MissingImage(to_hex(digest)))
+}
+
+/// Looks up a previously verified kernel image by full 32-byte digest.
+/// If absent from in-memory `ImageRegistry` and a persistent image cache dir is configured,
+/// automatically loads, verifies (full BLAKE3 + ELF64), and installs `<dir>/<digest>.rimekb` once.
+pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
+    let loc = persistent_location();
+    get_verified_in(digest, loc.as_ref())
 }
 
 /// Builds a deduplicated `KernelBundle` (exact multiplicity == 1 per unique digest) for the
@@ -565,11 +586,32 @@ mod tests {
         assert!(lookup_schedule_ref_verified(&sched).is_err());
 
         // Republishing atomically repairs both torn regular files so a fresh cold reader succeeds.
-        install_entry(entry).unwrap();
+        install_entry(entry.clone()).unwrap();
         install_schedule_ref(&sched, &digest).unwrap();
         clear();
         let recovered = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
         assert_eq!(recovered.image_digest, digest);
+        assert_eq!(recovered.target_sm, TargetSm::Sm90a);
+
+        // Stale launch metadata (intact CUBIN digest, wrong `target_sm`) is detected by exact
+        // canonical comparison and repaired atomically on republish.
+        let mut stale_entry = entry.clone();
+        stale_entry.target_sm = TargetSm::Sm100a;
+        std::fs::write(&kb_path, encode_single_entry(&stale_entry)).unwrap();
+        install_entry(entry.clone()).unwrap();
+        clear();
+        let cold_repaired_meta = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(cold_repaired_meta.target_sm, TargetSm::Sm90a);
+
+        // Oversized regular `.rimekb` (> authoritative encoded length) is caught by bounded read
+        // and repaired atomically on republish.
+        let oversized_len = encode_single_entry(&entry).len() + 4096;
+        std::fs::write(&kb_path, vec![0xCDu8; oversized_len]).unwrap();
+        install_entry(entry).unwrap();
+        clear();
+        let cold_repaired_size = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(cold_repaired_size.image_digest, digest);
+        assert_eq!(cold_repaired_size.target_sm, TargetSm::Sm90a);
 
         clear();
         *persistent_slot().write().unwrap() = prev;

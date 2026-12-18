@@ -308,7 +308,10 @@ pub struct NvgpuLeanFacts {
     pub l1_bytes_per_cycle: Option<i64>,
     pub l2_bytes: Option<i64>,
     pub l2_partitions: Option<i64>,
+    pub l2_slices: Option<i64>,
     pub l2_slice_bytes_per_cycle: Option<i64>,
+    /// Exact `(instances, units, cycles)` for the `NV.Bounds` `"L2 slices"` resource when present.
+    pub l2_resource: Option<(u64, u64, u64)>,
     pub dram_bytes_per_sec: Option<f64>,
     pub dram_stream_bytes_per_sec: Option<f64>,
     pub xbar_bytes_per_cycle: Option<i64>,
@@ -333,6 +336,9 @@ pub struct NvgpuLeanFacts {
     pub sync_ld_acquire_gpu: Option<u32>,
     pub sync_red_release_gpu: Option<u32>,
     pub sync_flag_hop_ps: Option<u64>,
+    pub launch_empty_graph_ps: Option<u64>,
+    pub launch_kernel_gap_ps: Option<u64>,
+    pub launch_kernel_gap_pdl_ps: Option<u64>,
     pub rows: Vec<NvgpuFactRow>,
 }
 
@@ -468,7 +474,28 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let mut l1_bytes_per_cycle: Option<i64> = None;
     let mut l2_bytes: Option<i64> = None;
     let mut l2_partitions: Option<i64> = None;
+    let mut l2_slices: Option<i64> = None;
     let mut l2_slice_bytes_per_cycle: Option<i64> = None;
+    let mut l2_resource: Option<(u64, u64, u64)> = None;
+    if let Some(res_arr) = obj.get("resources").and_then(JsonVal::as_arr) {
+        for item in res_arr {
+            let Some(ro) = item.as_obj() else {
+                continue;
+            };
+            if ro.get("name").and_then(JsonVal::as_str) == Some("L2 slices") {
+                let instances = as_u64(ro.get("instances").and_then(JsonVal::as_f64));
+                let units = as_u64(ro.get("units").and_then(JsonVal::as_f64));
+                let cycles = as_u64(ro.get("cycles").and_then(JsonVal::as_f64));
+                if let (Some(i), Some(u), Some(c)) = (instances, units, cycles)
+                    && i > 0
+                    && u > 0
+                    && c > 0
+                {
+                    l2_resource = Some((i, u, c));
+                }
+            }
+        }
+    }
     let mut dram_bytes_per_sec: Option<f64> = None;
     let mut dram_stream_bytes_per_sec: Option<f64> = None;
     let mut xbar_bytes_per_cycle: Option<i64> = None;
@@ -493,6 +520,9 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let mut sync_ld_acquire_gpu: Option<u32> = None;
     let mut sync_red_release_gpu: Option<u32> = None;
     let mut sync_flag_hop_ps: Option<u64> = None;
+    let mut launch_empty_graph_ps: Option<u64> = None;
+    let mut launch_kernel_gap_ps: Option<u64> = None;
+    let mut launch_kernel_gap_pdl_ps: Option<u64> = None;
 
     let mut rows = Vec::new();
     if let Some(arr) = obj.get("facts").and_then(JsonVal::as_arr) {
@@ -563,6 +593,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                 "mem.l1BytesPerCycle" => l1_bytes_per_cycle = number.map(|v| v as i64),
                 "mem.l2Bytes" => l2_bytes = number.map(|v| v as i64),
                 "mem.l2Partitions" => l2_partitions = number.map(|v| v as i64),
+                "mem.l2Slices" => l2_slices = number.map(|v| v as i64),
                 "mem.l2SliceBytesPerCycle" => l2_slice_bytes_per_cycle = number.map(|v| v as i64),
                 "mem.dramBytesPerSec" => dram_bytes_per_sec = number,
                 "mem.dramStreamBytesPerSec" => dram_stream_bytes_per_sec = number,
@@ -587,6 +618,9 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                 "sync.ldAcquireGpu" => sync_ld_acquire_gpu = as_u32(number),
                 "sync.redReleaseGpu" => sync_red_release_gpu = as_u32(number),
                 "sync.flagHopPs" => sync_flag_hop_ps = as_u64(number),
+                "launch.emptyGraphPs" => launch_empty_graph_ps = as_u64(number),
+                "launch.kernelGapPs" => launch_kernel_gap_ps = as_u64(number),
+                "launch.kernelGapPdlPs" => launch_kernel_gap_pdl_ps = as_u64(number),
                 _ => {
                     if let Some(ref v) = value
                         && let Some(spec) = parse_pipe_spec(v)
@@ -625,7 +659,9 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         l1_bytes_per_cycle,
         l2_bytes,
         l2_partitions,
+        l2_slices,
         l2_slice_bytes_per_cycle,
+        l2_resource,
         dram_bytes_per_sec,
         dram_stream_bytes_per_sec,
         xbar_bytes_per_cycle,
@@ -650,6 +686,9 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         sync_ld_acquire_gpu,
         sync_red_release_gpu,
         sync_flag_hop_ps,
+        launch_empty_graph_ps,
+        launch_kernel_gap_ps,
+        launch_kernel_gap_pdl_ps,
         rows,
     })
 }

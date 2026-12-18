@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use crate::catalog::pinned_facts_for;
+use crate::gbdt::{GbdtConfig, GbdtEnsemble};
 use crate::nvgpu_lean::NvgpuLeanFacts;
 use crate::FactsError;
 
@@ -335,6 +336,7 @@ pub struct SkuBounds {
     pub clock_mhz: u64,
     pub dram: Option<RatedResource>,
     pub dram_stream: Option<RatedResource>,
+    pub l2: Option<RatedResource>,
     pub l1: Option<RatedResource>,
     pub sm_in: Option<RatedResource>,
     pub tma_issue: Option<RatedResource>,
@@ -404,6 +406,31 @@ impl SkuBounds {
                 })
             })
             .transpose()?;
+
+        let l2 = if let Some((instances, units, cycles)) = facts.l2_resource {
+            Some(RatedResource {
+                name: "L2 slices".into(),
+                unit: "bytes".into(),
+                capacity: Capacity {
+                    instances: u128::from(instances),
+                    rate: ExactRate::new(u128::from(units), u128::from(cycles))?,
+                },
+            })
+        } else {
+            positive_i64_u128(facts.l2_slices)
+                .zip(positive_i64_u128(facts.l2_slice_bytes_per_cycle))
+                .map(|(slices, bpc)| RatedResource {
+                    name: "L2 slices".into(),
+                    unit: "bytes".into(),
+                    capacity: Capacity {
+                        instances: slices,
+                        rate: ExactRate {
+                            units: bpc,
+                            cycles: 1,
+                        },
+                    },
+                })
+        };
 
         let l1 = positive_i64_u128(facts.l1_bytes_per_cycle).map(|bpc| RatedResource {
             name: "L1/shared data".into(),
@@ -486,6 +513,7 @@ impl SkuBounds {
             clock_mhz,
             dram,
             dram_stream,
+            l2,
             l1,
             sm_in,
             tma_issue,
@@ -592,14 +620,15 @@ pub struct ResidualEstimate {
     pub log_sigma: f64,
 }
 
-/// One labeled timing observation `(sku, family, physics_seconds, observed_seconds)` used to fit
-/// `ResidualCalibrator::fit`.
+/// One labeled timing observation `(sku, family, physics_seconds, observed_seconds, features)`
+/// used to fit `ResidualCalibrator::fit`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidualObservation {
     pub sku: String,
     pub family: String,
     pub physics_seconds: f64,
     pub observed_seconds: f64,
+    pub features: Option<Vec<f64>>,
 }
 
 /// Shrunk log-residual mean, calibrated variance, and observation count for one hierarchy cell.
@@ -610,13 +639,28 @@ pub struct ResidualCell {
     pub count: u64,
 }
 
+/// Precomputed between-cell bias variances derived once at calibration/deserialization so
+/// `ResidualCalibrator::predict` performs zero heap allocations on exact pair hits or backoffs.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct BackoffVariances {
+    tau_sku_sq: f64,
+    tau_fam_sq: f64,
+    tau_pair_sq: f64,
+    tau_pair_resid_sq: f64,
+    mean_pair_var: f64,
+}
+
 /// Hierarchical empirical-Bayes log-residual calibrator over `(sku, family)` cells hosting
-/// `(mu_seconds, sigma_seconds)` on top of `rime-facts` physics runtime estimates.
+/// `(mu_seconds, sigma_seconds)` on top of `rime-facts` physics runtime estimates, with an
+/// optional Layer 2 pure-Rust histogram GBDT residual gated strictly to `(sku, family)` cells
+/// with at least `min_gbdt_cell_rows` feature-bearing observations (default `8`).
 ///
-/// Shrunk per-SKU, per-family, and per-`(sku, family)` log-biases stay strictly bounded within the
-/// observed log-residual support so unseen SKUs or kernel families never suffer linear/MLP
-/// extrapolation blowups. With zero observations (`ResidualCalibrator::pure_physics`), `predict`
-/// reduces identically to exact physics (`mu_seconds == physics_seconds`, `sigma_seconds == 0.0`).
+/// Layer 1 shrinks every cell and backoff bias toward the zero-residual physics prior (`0.0`),
+/// so every Layer 1 bias stays strictly within the prior-inclusive support
+/// `[min(0.0, min_log_residual), max(0.0, max_log_residual)]`. On unseen or sparse cells, the
+/// Layer 2 GBDT gate stays OFF and prediction falls back identically to Layer 1 plus precomputed
+/// between-cell bias variance. With zero observations (`ResidualCalibrator::pure_physics`),
+/// `predict` reduces identically to exact physics (`mu_seconds == physics_seconds`, `sigma == 0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidualCalibrator {
     pub global_bias: f64,
@@ -627,6 +671,10 @@ pub struct ResidualCalibrator {
     pub sku_cells: BTreeMap<String, ResidualCell>,
     pub family_cells: BTreeMap<String, ResidualCell>,
     pub pair_cells: BTreeMap<(String, String), ResidualCell>,
+    pub feature_cell_counts: BTreeMap<(String, String), u64>,
+    pub min_gbdt_cell_rows: u64,
+    pub gbdt: Option<GbdtEnsemble>,
+    backoff: BackoffVariances,
 }
 
 fn validate_cell(label: &str, cell: ResidualCell) -> Result<(), BoundsError> {
@@ -638,7 +686,7 @@ fn validate_cell(label: &str, cell: ResidualCell) -> Result<(), BoundsError> {
     Ok(())
 }
 
-fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
     let vals: Vec<f64> = values.collect();
     if vals.len() < 2 {
         return 0.0;
@@ -647,6 +695,34 @@ fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
     let mean = vals.iter().sum::<f64>() / n;
     let ss: f64 = vals.iter().map(|&v| (v - mean) * (v - mean)).sum();
     (ss / (vals.len() - 1) as f64).max(0.0)
+}
+
+fn compute_backoff_variances(
+    global_bias: f64,
+    sku_cells: &BTreeMap<String, ResidualCell>,
+    family_cells: &BTreeMap<String, ResidualCell>,
+    pair_cells: &BTreeMap<(String, String), ResidualCell>,
+) -> BackoffVariances {
+    let tau_sku_sq = sample_variance(sku_cells.values().map(|c| c.bias));
+    let tau_fam_sq = sample_variance(family_cells.values().map(|c| c.bias));
+    let tau_pair_sq = sample_variance(pair_cells.values().map(|c| c.bias));
+    let tau_pair_resid_sq = sample_variance(pair_cells.iter().filter_map(|((s, f), cell)| {
+        let sc = sku_cells.get(s)?;
+        let fc = family_cells.get(f)?;
+        Some(cell.bias - (sc.bias + fc.bias - global_bias))
+    }));
+    let mean_pair_var = if pair_cells.is_empty() {
+        0.0
+    } else {
+        pair_cells.values().map(|c| c.variance).sum::<f64>() / pair_cells.len() as f64
+    };
+    BackoffVariances {
+        tau_sku_sq,
+        tau_fam_sq,
+        tau_pair_sq,
+        tau_pair_resid_sq,
+        mean_pair_var,
+    }
 }
 
 fn shrunk_cell(
@@ -680,12 +756,22 @@ impl ResidualCalibrator {
             sku_cells: BTreeMap::new(),
             family_cells: BTreeMap::new(),
             pair_cells: BTreeMap::new(),
+            feature_cell_counts: BTreeMap::new(),
+            min_gbdt_cell_rows: GbdtConfig::default().min_cell_rows,
+            gbdt: None,
+            backoff: BackoffVariances::default(),
         }
     }
 
-    /// Constructs a validated hierarchical calibrator from explicit fitted cells.
+    /// Lower and upper bounds of the zero-residual-prior-inclusive log-residual support.
+    pub fn prior_support(&self) -> (f64, f64) {
+        (self.min_log_residual.min(0.0), self.max_log_residual.max(0.0))
+    }
+
+    /// Constructs a validated Layer 1 + optional Layer 2 calibrator from explicit fitted state,
+    /// precomputing between-cell backoff variances once.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_cells(
+    pub fn from_cells_with_gbdt(
         global_bias: f64,
         global_var: f64,
         global_count: u64,
@@ -694,6 +780,9 @@ impl ResidualCalibrator {
         sku_cells: BTreeMap<String, ResidualCell>,
         family_cells: BTreeMap<String, ResidualCell>,
         pair_cells: BTreeMap<(String, String), ResidualCell>,
+        feature_cell_counts: BTreeMap<(String, String), u64>,
+        min_gbdt_cell_rows: u64,
+        gbdt: Option<GbdtEnsemble>,
     ) -> Result<Self, BoundsError> {
         if !global_bias.is_finite()
             || !global_var.is_finite()
@@ -706,6 +795,11 @@ impl ResidualCalibrator {
                 "residual calibrator global parameters must be finite with non-negative variance and ordered residual bounds".into(),
             ));
         }
+        if min_gbdt_cell_rows == 0 {
+            return Err(BoundsError::InvalidModel(
+                "min_gbdt_cell_rows must be positive".into(),
+            ));
+        }
         for (k, &cell) in &sku_cells {
             validate_cell(k, cell)?;
         }
@@ -715,6 +809,16 @@ impl ResidualCalibrator {
         for ((s, f), &cell) in &pair_cells {
             validate_cell(&format!("{s}/{f}"), cell)?;
         }
+        if let Some(ref ensemble) = gbdt {
+            GbdtEnsemble::from_parts(
+                ensemble.feature_dim,
+                ensemble.oob_var,
+                ensemble.min_target,
+                ensemble.max_target,
+                ensemble.members.clone(),
+            )?;
+        }
+        let backoff = compute_backoff_variances(global_bias, &sku_cells, &family_cells, &pair_cells);
         Ok(Self {
             global_bias,
             global_var,
@@ -724,19 +828,53 @@ impl ResidualCalibrator {
             sku_cells,
             family_cells,
             pair_cells,
+            feature_cell_counts,
+            min_gbdt_cell_rows,
+            gbdt,
+            backoff,
         })
     }
 
-    /// Fits a hierarchical empirical-Bayes shrunk per-`(sku, family)` log-bias and calibrated
-    /// log-spread model on observed kernel timings.
-    pub fn fit(
+    /// Constructs a validated Layer 1 hierarchical calibrator from explicit fitted cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cells(
+        global_bias: f64,
+        global_var: f64,
+        global_count: u64,
+        min_log_residual: f64,
+        max_log_residual: f64,
+        sku_cells: BTreeMap<String, ResidualCell>,
+        family_cells: BTreeMap<String, ResidualCell>,
+        pair_cells: BTreeMap<(String, String), ResidualCell>,
+    ) -> Result<Self, BoundsError> {
+        Self::from_cells_with_gbdt(
+            global_bias,
+            global_var,
+            global_count,
+            min_log_residual,
+            max_log_residual,
+            sku_cells,
+            family_cells,
+            pair_cells,
+            BTreeMap::new(),
+            GbdtConfig::default().min_cell_rows,
+            None,
+        )
+    }
+
+    /// Fits Layer 1 hierarchical shrunk `(sku, family)` bias + spread and (when observations carry
+    /// feature vectors and at least one cell reaches `gbdt_config.min_cell_rows`) Layer 2 pure-Rust
+    /// gated in-cell histogram GBDT residual.
+    pub fn fit_with_gbdt(
         observations: &[ResidualObservation],
         prior_weight: f64,
         family_shrinkage: f64,
         sku_shrinkage: f64,
         cell_shrinkage: f64,
         var_prior_weight: f64,
+        gbdt_config: &GbdtConfig,
     ) -> Result<Self, BoundsError> {
+        gbdt_config.validate()?;
         if observations.is_empty() {
             return Err(BoundsError::InvalidModel(
                 "residual calibration requires at least one observation".into(),
@@ -760,6 +898,8 @@ impl ResidualCalibrator {
         let mut by_sku: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut by_family: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut by_pair: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+        let mut feature_cell_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
+        let mut expected_dim: Option<usize> = None;
         let mut min_r = f64::INFINITY;
         let mut max_r = f64::NEG_INFINITY;
 
@@ -772,6 +912,26 @@ impl ResidualCalibrator {
                 return Err(BoundsError::InvalidModel(format!(
                     "observation {idx} must have strictly positive finite timings"
                 )));
+            }
+            if let Some(ref feats) = obs.features {
+                if feats.is_empty() || feats.iter().any(|v| !v.is_finite()) {
+                    return Err(BoundsError::InvalidModel(format!(
+                        "observation {idx} features must be non-empty and finite"
+                    )));
+                }
+                match expected_dim {
+                    Some(d) if d != feats.len() => {
+                        return Err(BoundsError::InvalidModel(format!(
+                            "observation {idx} feature length {} does not match expected {d}",
+                            feats.len()
+                        )));
+                    }
+                    None => expected_dim = Some(feats.len()),
+                    _ => {}
+                }
+                *feature_cell_counts
+                    .entry((obs.sku.clone(), obs.family.clone()))
+                    .or_insert(0) += 1;
             }
             let r = (obs.observed_seconds / obs.physics_seconds).ln();
             min_r = min_r.min(r);
@@ -794,6 +954,8 @@ impl ResidualCalibrator {
         } else {
             0.0
         };
+        let support_lo = min_r.min(0.0);
+        let support_hi = max_r.max(0.0);
 
         let sku_cells: BTreeMap<String, ResidualCell> = by_sku
             .into_iter()
@@ -818,14 +980,39 @@ impl ResidualCalibrator {
             .map(|((sku, fam), rs)| {
                 let s_cell = sku_cells[&sku];
                 let f_cell = family_cells[&fam];
-                let prior_bias = (s_cell.bias + f_cell.bias - global_bias).clamp(min_r, max_r);
+                let prior_bias =
+                    (s_cell.bias + f_cell.bias - global_bias).clamp(support_lo, support_hi);
                 let prior_var = 0.5 * (s_cell.variance + f_cell.variance);
                 let cell = shrunk_cell(&rs, prior_bias, cell_shrinkage, prior_var, var_prior_weight);
                 ((sku, fam), cell)
             })
             .collect();
 
-        Self::from_cells(
+        let has_eligible_cell = feature_cell_counts
+            .values()
+            .any(|&cnt| cnt >= gbdt_config.min_cell_rows);
+        let gbdt = if has_eligible_cell {
+            let mut feat_rows = Vec::new();
+            let mut deltas = Vec::new();
+            for (obs, &r) in observations.iter().zip(all_r.iter()) {
+                if let Some(ref feats) = obs.features {
+                    let cell_bias = pair_cells
+                        .get(&(obs.sku.clone(), obs.family.clone()))
+                        .map_or(global_bias, |c| c.bias);
+                    feat_rows.push(feats.clone());
+                    deltas.push(r - cell_bias);
+                }
+            }
+            if feat_rows.len() as u64 >= gbdt_config.min_cell_rows {
+                Some(GbdtEnsemble::fit(&feat_rows, &deltas, gbdt_config)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Self::from_cells_with_gbdt(
             global_bias,
             global_var,
             n as u64,
@@ -834,23 +1021,66 @@ impl ResidualCalibrator {
             sku_cells,
             family_cells,
             pair_cells,
+            feature_cell_counts,
+            gbdt_config.min_cell_rows,
+            gbdt,
         )
     }
 
-    /// Evaluates calibrated `(mu_seconds, sigma_seconds)` for a physics runtime estimate and
-    /// optional `(sku, family)` context using hierarchical backoff.
-    pub fn predict(
+    /// Fits a hierarchical empirical-Bayes shrunk per-`(sku, family)` log-bias and calibrated
+    /// log-spread model (plus gated Layer 2 GBDT when feature vectors are provided).
+    pub fn fit(
+        observations: &[ResidualObservation],
+        prior_weight: f64,
+        family_shrinkage: f64,
+        sku_shrinkage: f64,
+        cell_shrinkage: f64,
+        var_prior_weight: f64,
+    ) -> Result<Self, BoundsError> {
+        Self::fit_with_gbdt(
+            observations,
+            prior_weight,
+            family_shrinkage,
+            sku_shrinkage,
+            cell_shrinkage,
+            var_prior_weight,
+            &GbdtConfig::default(),
+        )
+    }
+
+    /// Returns whether Layer 2 GBDT activates for `(sku, family)`.
+    pub fn gbdt_active_for(&self, sku: Option<&str>, family: Option<&str>) -> bool {
+        if self.gbdt.is_none() {
+            return false;
+        }
+        let (Some(s), Some(f)) = (sku, family) else {
+            return false;
+        };
+        self.feature_cell_counts
+            .iter()
+            .find(|((ks, kf), _)| ks.as_str() == s && kf.as_str() == f)
+            .is_some_and(|(_, &cnt)| cnt >= self.min_gbdt_cell_rows)
+    }
+
+    /// Evaluates calibrated `(mu_seconds, sigma_seconds)` for a physics runtime estimate, optional
+    /// `(sku, family)` context, and optional dimensionless feature vector.
+    ///
+    /// Layer 2 GBDT activates strictly when `features` is `Some`, a fitted `gbdt` exists, and
+    /// `(sku, family)` has `>= min_gbdt_cell_rows` feature-bearing observations; all sparse and
+    /// unseen cells use Layer 1 hierarchical backoff with precomputed between-cell bias variance.
+    pub fn predict_with_features(
         &self,
         physics_seconds: f64,
         sku: Option<&str>,
         family: Option<&str>,
+        features: Option<&[f64]>,
     ) -> Result<ResidualEstimate, BoundsError> {
         if !physics_seconds.is_finite() || physics_seconds <= 0.0 {
             return Err(BoundsError::InvalidModel(
                 "physics_seconds must be strictly positive and finite".into(),
             ));
         }
-        let (bias, pred_var) = if self.global_count == 0
+        let (l1_bias, l1_var) = if self.global_count == 0
             && self.sku_cells.is_empty()
             && self.family_cells.is_empty()
             && self.pair_cells.is_empty()
@@ -858,55 +1088,53 @@ impl ResidualCalibrator {
             (self.global_bias, self.global_var)
         } else {
             let pair_hit = match (sku, family) {
-                (Some(s), Some(f)) => self.pair_cells.get(&(s.to_string(), f.to_string())).copied(),
+                (Some(s), Some(f)) => self
+                    .pair_cells
+                    .iter()
+                    .find(|((ks, kf), _)| ks.as_str() == s && kf.as_str() == f)
+                    .map(|(_, &c)| c),
                 _ => None,
             };
             let sku_hit = sku.and_then(|s| self.sku_cells.get(s).copied());
             let fam_hit = family.and_then(|f| self.family_cells.get(f).copied());
-
-            let tau_sku_sq = sample_variance(self.sku_cells.values().map(|c| c.bias));
-            let tau_fam_sq = sample_variance(self.family_cells.values().map(|c| c.bias));
-            let tau_pair_sq = sample_variance(self.pair_cells.values().map(|c| c.bias));
-            let tau_pair_resid_sq = sample_variance(self.pair_cells.iter().filter_map(
-                |((s, f), cell)| {
-                    let sc = self.sku_cells.get(s)?;
-                    let fc = self.family_cells.get(f)?;
-                    Some(cell.bias - (sc.bias + fc.bias - self.global_bias))
-                },
-            ));
-            let mean_pair_var = if self.pair_cells.is_empty() {
-                0.0
-            } else {
-                self.pair_cells.values().map(|c| c.variance).sum::<f64>()
-                    / self.pair_cells.len() as f64
-            };
+            let (support_lo, support_hi) = self.prior_support();
+            let b = self.backoff;
 
             let (raw_bias, raw_var, n_eff) = match (pair_hit, sku_hit, fam_hit) {
                 (Some(cell), _, _) => (cell.bias, cell.variance, cell.count),
                 (None, Some(sc), Some(fc)) => (
-                    (sc.bias + fc.bias - self.global_bias)
-                        .clamp(self.min_log_residual, self.max_log_residual),
-                    0.5 * (sc.variance + fc.variance) + tau_pair_resid_sq,
+                    (sc.bias + fc.bias - self.global_bias).clamp(support_lo, support_hi),
+                    0.5 * (sc.variance + fc.variance) + b.tau_pair_resid_sq,
                     sc.count.min(fc.count),
                 ),
                 (None, None, Some(fc)) => (
                     fc.bias,
-                    fc.variance + tau_sku_sq + tau_pair_resid_sq,
+                    fc.variance + b.tau_sku_sq + b.tau_pair_resid_sq,
                     fc.count,
                 ),
                 (None, Some(sc), None) => (
                     sc.bias,
-                    sc.variance + tau_fam_sq + tau_pair_resid_sq,
+                    sc.variance + b.tau_fam_sq + b.tau_pair_resid_sq,
                     sc.count,
                 ),
                 (None, None, None) => (
                     self.global_bias,
-                    self.global_var.max(mean_pair_var + tau_pair_sq),
+                    self.global_var.max(b.mean_pair_var + b.tau_pair_sq),
                     self.global_count,
                 ),
             };
             let scale = 1.0 + 1.0 / (n_eff as f64 + 1.0);
             (raw_bias, (raw_var * scale).max(0.0))
+        };
+
+        let (bias, pred_var) = match (self.gbdt.as_ref(), features) {
+            (Some(ensemble), Some(x)) if self.gbdt_active_for(sku, family) => {
+                let (delta_mu, gbdt_var) = ensemble.predict_mean_and_var(x)?;
+                let (support_lo, support_hi) = self.prior_support();
+                let total_bias = (l1_bias + delta_mu).clamp(support_lo - 0.5, support_hi + 0.5);
+                (total_bias, gbdt_var.max(0.0))
+            }
+            _ => (l1_bias, l1_var),
         };
 
         let log_sigma = pred_var.sqrt();
@@ -925,6 +1153,16 @@ impl ResidualCalibrator {
             log_sigma,
         })
     }
+
+    /// Evaluates calibrated `(mu_seconds, sigma_seconds)` using Layer 1 hierarchical backoff.
+    pub fn predict(
+        &self,
+        physics_seconds: f64,
+        sku: Option<&str>,
+        family: Option<&str>,
+    ) -> Result<ResidualEstimate, BoundsError> {
+        self.predict_with_features(physics_seconds, sku, family, None)
+    }
 }
 
 /// Candidate ranking and pruning summary under lognormal runtime uncertainty.
@@ -941,10 +1179,14 @@ pub struct CandidateSelection {
     pub shortlist: Vec<usize>,
 }
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(u64);
 
 impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1001,16 +1243,14 @@ pub fn select_candidates(
     let k = estimates.len();
     let all_deterministic = estimates.iter().all(|e| e.log_sigma == 0.0);
     let (prob_best, expected_regret) = if all_deterministic {
-        let mut best_idx = 0usize;
-        let mut best_log = estimates[0].log_mu;
-        for (j, e) in estimates.iter().enumerate().skip(1) {
-            if e.log_mu < best_log {
-                best_log = e.log_mu;
-                best_idx = j;
-            }
-        }
-        let mut probs = vec![0.0; k];
-        probs[best_idx] = 1.0;
+        let best_log = estimates
+            .iter()
+            .map(|e| e.log_mu)
+            .fold(f64::INFINITY, f64::min);
+        let probs: Vec<f64> = estimates
+            .iter()
+            .map(|e| if e.log_mu == best_log { 1.0 } else { 0.0 })
+            .collect();
         let regrets: Vec<f64> = estimates
             .iter()
             .map(|e| (e.log_mu - best_log).exp_m1().max(0.0))
@@ -1024,7 +1264,6 @@ pub fn select_candidates(
         let mut spare: Option<f64> = None;
 
         for _ in 0..num_draws {
-            let mut best_idx = 0usize;
             let mut best_log = f64::INFINITY;
             for (j, e) in estimates.iter().enumerate() {
                 let z = if e.log_sigma == 0.0 {
@@ -1040,11 +1279,12 @@ pub fn select_candidates(
                 sampled[j] = t_log;
                 if t_log < best_log {
                     best_log = t_log;
-                    best_idx = j;
                 }
             }
-            wins[best_idx] += 1;
             for j in 0..k {
+                if sampled[j] == best_log {
+                    wins[j] += 1;
+                }
                 regret_sum[j] += (sampled[j] - best_log).exp_m1().max(0.0);
             }
         }
@@ -1168,36 +1408,42 @@ mod tests {
                 family: "gemm".into(),
                 physics_seconds: 1.0e-4,
                 observed_seconds: 1.24e-4,
+                features: None,
             },
             ResidualObservation {
                 sku: "b200".into(),
                 family: "gemm".into(),
                 physics_seconds: 2.0e-4,
                 observed_seconds: 2.50e-4,
+                features: None,
             },
             ResidualObservation {
                 sku: "b200".into(),
                 family: "gemm".into(),
                 physics_seconds: 4.0e-4,
                 observed_seconds: 4.92e-4,
+                features: None,
             },
             ResidualObservation {
                 sku: "gh200".into(),
                 family: "gemm".into(),
                 physics_seconds: 1.0e-4,
                 observed_seconds: 0.76e-4,
+                features: None,
             },
             ResidualObservation {
                 sku: "gh200".into(),
                 family: "gemm".into(),
                 physics_seconds: 2.0e-4,
                 observed_seconds: 1.54e-4,
+                features: None,
             },
             ResidualObservation {
                 sku: "b200".into(),
                 family: "recurrence".into(),
                 physics_seconds: 1.0e-4,
                 observed_seconds: 1.45e-4,
+                features: None,
             },
         ];
         let cal = ResidualCalibrator::fit(&obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
@@ -1214,10 +1460,33 @@ mod tests {
         assert!(unseen_sku.log_sigma > b200_gemm.log_sigma);
         assert!(unseen_fam.log_sigma > b200_gemm.log_sigma);
         assert!(unseen.log_sigma > b200_gemm.log_sigma);
-        // Unseen (sku, family) stays bounded within observed log-residual support without blowup.
-        assert!(unseen.log_mu >= (1.0e-4f64).ln() + cal.min_log_residual - 1e-12);
-        assert!(unseen.log_mu <= (1.0e-4f64).ln() + cal.max_log_residual + 1e-12);
+        // Unseen (sku, family) stays strictly inside the zero-residual-prior-inclusive support.
+        let (sup_lo, sup_hi) = cal.prior_support();
+        assert!(unseen.log_mu >= (1.0e-4f64).ln() + sup_lo - 1e-12);
+        assert!(unseen.log_mu <= (1.0e-4f64).ln() + sup_hi + 1e-12);
         assert!(cal.predict(0.0, Some("b200"), Some("gemm")).is_err());
+
+        // One-sided single observation (physics=1, observed=2) stays strictly inside prior_support.
+        let one_sided = ResidualCalibrator::fit(
+            &[ResidualObservation {
+                sku: "b200".into(),
+                family: "gemm".into(),
+                physics_seconds: 1.0,
+                observed_seconds: 2.0,
+                features: None,
+            }],
+            1.0,
+            3.0,
+            3.0,
+            5.0,
+            4.0,
+        )
+        .unwrap();
+        let (os_lo, os_hi) = one_sided.prior_support();
+        assert_eq!(os_lo, 0.0);
+        assert!((os_hi - 2.0f64.ln()).abs() < 1e-12);
+        let os_unseen = one_sided.predict(1.0, Some("b300"), Some("attention")).unwrap();
+        assert!(os_unseen.log_mu >= os_lo - 1e-12 && os_unseen.log_mu <= os_hi + 1e-12);
 
         // Candidate selection: clear fast pair stays in shortlist, slow candidate gets pruned.
         let fast = cal.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap();
@@ -1229,5 +1498,89 @@ mod tests {
         assert!(sel.shortlist.contains(&1));
         assert!(!sel.shortlist.contains(&0));
         assert_eq!(sel, select_candidates(&[slow, close, fast], 0.05, 512, 7).unwrap());
+
+        // Equal deterministic fastest candidates both get credit and stay in the shortlist.
+        let det_a = ResidualEstimate::from_lognormal(1.0e-4, (1.0e-4f64).ln(), 0.0).unwrap();
+        let det_b = ResidualEstimate::from_lognormal(1.0e-4, (1.0e-4f64).ln(), 0.0).unwrap();
+        let det_slow = ResidualEstimate::from_lognormal(2.0e-4, (2.0e-4f64).ln(), 0.0).unwrap();
+        let tied = select_candidates(&[det_a, det_b, det_slow], 0.05, 256, 0).unwrap();
+        assert_eq!(tied.prob_best, vec![1.0, 1.0, 0.0]);
+        assert_eq!(tied.best_regret_index, 0);
+        assert_eq!(tied.shortlist, vec![0, 1]);
+
+        // Equal deterministic candidates alongside a stochastic candidate receive identical P(best).
+        let stoch = ResidualEstimate::from_lognormal(1.0e-4, (1.0e-4f64).ln(), 0.25).unwrap();
+        let mixed = select_candidates(&[det_a, det_b, stoch], 0.05, 512, 11).unwrap();
+        assert_eq!(mixed.prob_best[0], mixed.prob_best[1]);
+        assert!(mixed.prob_best[0] > 0.2 && mixed.prob_best[2] > 0.2);
+        assert!(mixed.shortlist.contains(&0) && mixed.shortlist.contains(&1));
+        assert!(mixed.shortlist.contains(&2));
+
+        // Layer 2 GBDT distinguishes equal-physics candidates inside a >= 8-row cell while
+        // keeping the gate strictly OFF on sparse (< 8) and unseen cells.
+        let mut feat_obs = Vec::new();
+        for i in 0..24 {
+            let high_pressure = i >= 12;
+            let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+            f[13] = if high_pressure { 0.92 } else { 0.18 };
+            f[10] = if high_pressure { 1.45 } else { 1.02 };
+            let mult = if high_pressure { 1.65 } else { 0.85 };
+            feat_obs.push(ResidualObservation {
+                sku: "b200".into(),
+                family: "gemm".into(),
+                physics_seconds: 1.0e-4,
+                observed_seconds: 1.0e-4 * mult,
+                features: Some(f),
+            });
+        }
+        // Sparse cell (< 8 rows) on ("b200", "recurrence").
+        for i in 0..3 {
+            let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+            f[13] = 0.2 * (i as f64 + 1.0);
+            feat_obs.push(ResidualObservation {
+                sku: "b200".into(),
+                family: "recurrence".into(),
+                physics_seconds: 1.0e-4,
+                observed_seconds: 1.2e-4,
+                features: Some(f),
+            });
+        }
+        let gated_cal = ResidualCalibrator::fit(&feat_obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
+        assert!(gated_cal.gbdt.is_some());
+        assert!(gated_cal.gbdt_active_for(Some("b200"), Some("gemm")));
+        assert!(!gated_cal.gbdt_active_for(Some("b200"), Some("recurrence")));
+        assert!(!gated_cal.gbdt_active_for(Some("b300"), Some("gemm")));
+
+        let mut low_f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+        low_f[13] = 0.15;
+        low_f[10] = 1.0;
+        let mut high_f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+        high_f[13] = 0.95;
+        high_f[10] = 1.5;
+
+        // Inside the >= 8-row cell: identical physics_seconds yields distinct distributions.
+        let est_low = gated_cal
+            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&low_f))
+            .unwrap();
+        let est_high = gated_cal
+            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f))
+            .unwrap();
+        assert!(est_high.mu_seconds > est_low.mu_seconds * 1.4);
+
+        // Sparse cell (< 8 rows) and unseen SKU: gate is strictly OFF -> identical to Layer 1.
+        let sparse_l1 = gated_cal.predict(1.0e-4, Some("b200"), Some("recurrence")).unwrap();
+        let sparse_low = gated_cal
+            .predict_with_features(1.0e-4, Some("b200"), Some("recurrence"), Some(&low_f))
+            .unwrap();
+        let sparse_high = gated_cal
+            .predict_with_features(1.0e-4, Some("b200"), Some("recurrence"), Some(&high_f))
+            .unwrap();
+        assert_eq!(sparse_low, sparse_l1);
+        assert_eq!(sparse_high, sparse_l1);
+        let unseen_l1 = gated_cal.predict(1.0e-4, Some("b300"), Some("gemm")).unwrap();
+        let unseen_high = gated_cal
+            .predict_with_features(1.0e-4, Some("b300"), Some("gemm"), Some(&high_f))
+            .unwrap();
+        assert_eq!(unseen_high, unseen_l1);
     }
 }
