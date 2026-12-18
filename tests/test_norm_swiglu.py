@@ -658,6 +658,7 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
     assert_fp32_reduction_bound(dpost, exact, magnitudes, terms=branch.shape[-1])
 
 
+@pytest.mark.mesh(devices=4)
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
     """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a
     hyper-connection's mix (`_collapsed_with_mean_square`'s and `_collapsed_backward_call`'s `formed`,
@@ -778,8 +779,8 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
 def _split_statistics(formed, table) -> list:
     """`formed`'s streams, squares and product with the next site's map `table` on XLA's arm over a mesh
     splitting the tokens (Auto, no axes stated), as chosen and as named, and over an Explicit mesh splitting
-    the features (each side's where it holds a row's columns, replicated elsewhere) or the tokens (each
-    side's first row axis), named."""
+    the features (each side's where it holds a row's columns, replicated elsewhere), the tokens (each side's
+    first row axis) or the streams' parts (each side's first parts axis, row 17677), named."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -799,15 +800,80 @@ def _split_statistics(formed, table) -> list:
             return Side(jax.device_put(side.value, NamedSharding(features, PartitionSpec(*spec))), side.axes)
 
         featured_sides = tuple(map(featured, formed.sides))
-        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16, table=table,
-                                                   implementation="xla"))
+        featured_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16,
+                                                            table=table, implementation="xla")
+        split.append(featured_statistics)
     batch = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
     with jax.set_mesh(batch):
         rowed = tuple(Side(jax.device_put(side.value, NamedSharding(batch, PartitionSpec("data"))), side.axes)
                       for side in formed.sides)
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, rowed), dtype=bf16, table=table,
                                                    implementation="xla"))
+
+        # Each side its streams' parts split where it holds them (row 17677), its features whole.
+        def parted(side):
+            if "parts" not in side.axes:
+                return side
+            at = side.value.ndim - len(side.axes) + side.axes.index("parts")
+            placed = NamedSharding(features, PartitionSpec(*(None,) * at, "model"))
+            return Side(jax.device_put(side.value, placed), side.axes)
+
+        parted_sides = tuple(map(parted, formed.sides))
+        parted_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
+                                                          table=table, implementation="xla")
+        split.append(parted_statistics)
+        # The streams placed replicated, a branch of a row's columns alone feature-split: the streams formed
+        # keep the branch's split.
+        held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
+        replicated = Side(jax.device_put(held.value, NamedSharding(features, PartitionSpec())), held.axes)
+        branched_sides = tuple(replicated if side is held else featured(side) for side in formed.sides)
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
+                                                   implementation="xla"))
+    # The streams placed as the side holding their parts lies, each split as it was split; a branch's split
+    # features kept where the streams' own are whole.
+    at = formed.sides.index(held)
+    for sides, (written, *_) in ((featured_sides, featured_statistics), (parted_sides, parted_statistics)):
+        assert _spec(written) == _spec(sides[at].value), (_spec(written), sides)
+    branch = any(side.axes == ("rows", "columns") for side in formed.sides)
+    branched = split[-1][0]
+    assert _spec(branched)[-1] == ("model" if branch else None), _spec(branched)
+    split.append(_overlapped_statistics(formed, held, branch))
     return split
+
+
+def _overlapped_statistics(formed, held, branch: bool) -> tuple:
+    """`formed`'s streams and squares on XLA's arm over a 2 x 2 Explicit mesh, its parts split over both
+    axes and a branch of a row's columns its features over one: the streams' parts split again over the
+    other alone, their features the branch's (row 17677)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "tensor"),
+                axis_types=(AxisType.Explicit,) * 2)
+    with jax.set_mesh(mesh):
+        def overlapped(side):
+            if side is held:
+                at = side.value.ndim - len(side.axes) + side.axes.index("parts")
+                spec = PartitionSpec(*(None,) * at, ("fsdp", "tensor"))
+            elif side.axes == ("rows", "columns"):
+                spec = PartitionSpec(*(None,) * (side.value.ndim - 1), "tensor")
+            else:
+                return side
+            return Side(jax.device_put(side.value, NamedSharding(mesh, spec)), side.axes)
+
+        sides = tuple(map(overlapped, formed.sides))
+        written, summed = norm_swiglu.formed_statistics(Hook(formed.fn, sides), dtype=jnp.bfloat16,
+                                                        implementation="xla")
+    want = ("fsdp", "tensor") if branch else (("fsdp", "tensor"), None)
+    assert _spec(written)[-2:] == want, _spec(written)
+    return written, summed
+
+
+def _spec(x) -> tuple:
+    """`x`'s placement's partitions, one a dimension."""
+    spec = tuple(jax.typeof(x).sharding.spec)
+    return (*spec, *(None,) * (x.ndim - len(spec)))
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():

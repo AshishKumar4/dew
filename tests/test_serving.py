@@ -825,7 +825,9 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     request withdrawn as it waits never seats, and a wait on every ticket ends (its review: a cancelled
     future's waiters were never told). A request of two continuations withdrawn with one seated retires both;
     a failure after it settles every other request and leaves the withdrawn one's outcome (its review: the
-    waiting continuation's ticket was settled twice, the sweep raising). A one-slot server's only request
+    waiting continuation's ticket was settled twice, the sweep raising); the step retiring them seats the
+    request waiting behind in the slot they left, its call driving it (row 17684: a call that drove no row
+    ran first, the slot held until it was read). A one-slot server's only request
     withdrawn and the server run to its end: the next request seats at its first step and draws there (row
     17650: the slot stayed held until a step ran, an empty call the next request waited through)."""
     from concurrent.futures import CancelledError, wait
@@ -856,8 +858,8 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     assert both.running() and (paired.occupancy, paired.queued) == (1, 3)
     paired.cancel(both)
     paired.step()
-    # Both of the first's retired, the second's two waiting for the slot its row left.
-    assert (paired.occupancy, paired.queued) == (0, 2)
+    # Both of the first's retired, and one of the second's seated in the slot its row left, the other waiting.
+    assert behind.running() and (paired.occupancy, paired.queued) == (1, 1)
     failure = RuntimeError("a device check failed")
     paired.fail(failure)
     with pytest.raises(CancelledError):
