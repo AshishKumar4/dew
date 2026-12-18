@@ -882,9 +882,7 @@ def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch
 
 @pytest.mark.parametrize(("tokens", "sizes"), [(64, COMBINED_SIZES), (8, (5, 6, 5))],
                          ids=["128 slots", "16 slots"])
-@pytest.mark.parametrize("generation_name", ["sm90", "sm80"])
-def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogue(generation_name, tokens,
-                                                                                    sizes):
+def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogue(tokens, sizes):
     """A mixture's down projection of a gated product its prologue (`activations.gated_hook`, the up its
     side), its rows weighed and summed into their tokens (`combined.Combined`), its groups starting mid-tile,
     differentiated: its input gradient's epilogue (`gemm_route.combined_pulled`, `hooks.PulledCombined`)
@@ -892,11 +890,10 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     sums each weight's partials over blocks of a chunk's columns, a row's stored by its own group's walk
     (`stores.staged`), so no `[slots, hidden]` wide product is stored: the gate's, the up's and the
     matrices' gradients bitwise those of the pullback run apart (a block naming the prologue's pullback,
-    `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs. An sm90's launch and an
-    sm80's copying its stores through its registers (`stores.Registers`), over 128 slots and over a small
-    batch's 16, fewer than a share's rows, its shares' rows within them stored by the warpgroup's threads
-    (`stores.clipped_rows`), the launch taken all the same: the template's named, whose selector takes
-    CUTLASS's launch on an sm80."""
+    `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs. An sm90's launch, over
+    128 slots and over a small batch's 16, fewer than a share's rows, its shares' rows within them stored by
+    the warpgroup's threads (`stores.clipped_rows`), the launch taken all the same. (An sm80's launches read
+    and write no rows through a table, so its combined products and their reverse run apart.)"""
     from reference_error import assert_fp32_reduction_bound
 
     from dew.nn.activations import gated_hook
@@ -904,7 +901,7 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     order, table, gate, up, down, weights, cotangent = _combined_down(16796, tokens)
     loss = _combined_loss(order, table, cotangent, sizes)
 
-    with generation.assumed(generation_name, interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+    with generation.assumed("sm90", interpreted=True):
         with tuning.seen() as launches:
             fused = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
         with generation.chosen(prologue_pullback="xla"):
