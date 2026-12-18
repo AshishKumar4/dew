@@ -429,12 +429,12 @@ hold."""
 
 
 @functools.cache
-def gathered_walk(stages: int, tiles: tuple, streams: int = 1, tiled: bool = False):
+def gathered_walk(stages: int, tiles: tuple, streams: int = 1, tiled: bool = False, live: int | None = None):
     """The tcgen05 family's persistent walk over `streams` gathered streams and a plain one the first load
     warp copies whole (`gathered_walks.gathered_kernel`, unstored), its tiles' rows `tiles`: each program,
     the epilogue warpgroup's and each of the issuing warpgroup's warps' (`ring_protocol.programs`), and the
     barriers' arrivals; its rows the tile's at every step where `tiled` (`rings.Rows.tiled`, a gathered
-    product's)."""
+    product's); `live`, its steps' live rows where given (`rings.Rows.live`, a grouped tile's)."""
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     height, width = GATHERED
     names = tuple(f"x{index}" for index in range(streams))
@@ -443,7 +443,8 @@ def gathered_walk(stages: int, tiles: tuple, streams: int = 1, tiled: bool = Fal
         x_gmem, table_gmem, w_gmem, _ = operands
 
         def rows(step):
-            return rings.Rows(table_gmem, tile * height, (step,), 1, tiled=tiled)
+            return rings.Rows(table_gmem, tile * height, (step,), 1, tiled=tiled,
+                              live=None if live is None else jnp.int32(live))
 
         start = tile_value(tile, starts)
         return {**dict.fromkeys(names, (x_gmem, rows)), "w": (w_gmem, lambda step: (start + step, 0))}
@@ -474,6 +475,20 @@ def test_a_gathered_walk_over_the_load_warps_holds_every_property_in_every_inter
     copy into a slot a product still reads."""
     threads, arrivals = gathered_walk(stages, tiles)
     assert explore(threads, arrivals) > 0
+
+
+def test_a_bounded_gathered_walk_gathers_its_live_tiles_alone_in_every_interleaving():
+    """Row 17329: a gathered walk whose steps hold 12 live rows of 32 (`rings.Rows.live`, a grouped decode
+    tile's): its load warps gather the two tiles holding them alone (tile t warp t mod three's: the first
+    and the second), the first arriving expecting those two, the third issuing none; every interleaving
+    explored, each property held as the whole step's."""
+    steps = 3
+    threads, arrivals = gathered_walk(2, (steps,), live=12)
+    assert explore(threads, arrivals) > 0
+    loaders = [program for program in threads if any(event.kind in ("copy", "expect") for event in program)]
+    assert [sum(event.kind == "copy" for event in program) for program in loaders] == [steps, steps]
+    assert [[event.argument for event in program if event.kind == "expect"]
+            for program in loaders] == [[2] * steps, []]
 
 
 def test_the_gathered_programs_are_the_load_warps_own_gathers():

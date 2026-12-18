@@ -224,6 +224,54 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
+def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_each_wait():
+    """A server's decode step compiled for an H100 (sm90, compile-only), its weights its entry parameters
+    stated settled (`serving_kernel.settled_executable`, `bodies.settled`): its projections' launches read
+    their matrices ahead of their waits (`compiling.SETTLED`, programmatic dependent launch: a launch's weight
+    stream beside the one before it), and the compiled step writes none of them first
+    (`compiling.settled_reads`); compiled stating none, none reads ahead (row 17550: the engine stated none,
+    so no launch read ahead)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import compiling
+    from dew.telemetry import hlo
+
+    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
+                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
+    # Its weights held in the dtype its projections read, each read as it is held.
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
+    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
+                              capacity=64)
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+
+    def placed(tree):
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), tree)
+
+    arguments = (server.model, placed(server.variables), server.pad_id, server.rows.placement, 1,
+                 placed(server._resident), placed(server._carried), None, server.transforms, server.stopping,
+                 server.grammar, server.progress, server.sampling.head)
+    step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4, 12, 13))
+
+    def settled_reads(*, settled: bool) -> int:
+        # The launches the compiled step declares reading an operand ahead of their waits, each checked, its
+        # kernels lowered as on the compile-only GPU (`compiling_for`).
+        with compiling_for("sm90", mesh):
+            compiled = step.trace(*arguments, settled).lower().compile()
+        compiling.settled_reads(compiled)
+        (module,) = hlo.compiled_modules(compiled)
+        return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
+                   for computation in hlo.walk(module).computations for each in computation.instructions
+                   if each.opcode == "custom-call")
+
+    assert settled_reads(settled=True) > 0
+    assert settled_reads(settled=False) == 0
+
+
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
     """Qwen3.5's stack at toy size: two gated-delta-net layers (`delta_net`'s fields), whose recurrent
     memory and conv tail are each row's own state, and one full-attention layer, whose keys a paged server
@@ -552,22 +600,32 @@ def test_a_server_that_prefills_on_a_mesh_of_its_own_scores_its_draws_as_a_full_
                            seeds=(PREFILL_MESH_SEEDS,) * 2)
 
 
-@pytest.mark.parametrize("temperature, decode_steps, keys", [(0.0, 1, None), (1.0, 4, None), (1.0, 4, "rbg")],
-                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg"])
-def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys):
+@pytest.mark.parametrize("temperature, decode_steps, keys, drafter",
+                         [(0.0, 1, None, "depth"), (1.0, 4, None, "depth"), (1.0, 4, "rbg", "depth"),
+                          (0.0, 1, None, "loop")],
+                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg", "greedy-loop"])
+def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys, drafter):
     """A task whose strategy is speculative blocks (`Speculative`) serves them: each iteration every row
-    drafts with the model's prediction depth, verifies and emits a block, rows of different widths and
-    budgets beside one another, seated mid-flight, ending inside a call, and every request draws what its
-    lone task call draws, greedy or sampled, the sampled ones under counter-based row keys too, as the
-    RBG implementation keys them (3617: every row's own stream, whatever slot it sits in, where vmap would
-    draw them all from the first), served outside the context that made RBG the default, as an engine's
-    thread serves it (3943). Speculation over paged or chunked rows is refused by name, and so is a
-    reload with a row running, whose next block would open on the old weights' logits."""
-    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1)
+    drafts with the model's prediction depth, or a looped model's first passes (`draft_passes`), verifies and
+    emits a block, rows of different widths and budgets beside one another, seated mid-flight, ending inside
+    a call, and every request draws what its lone task call draws, greedy or sampled, the sampled ones under
+    counter-based row keys too, as the RBG implementation keys them (3617: every row's own stream, whatever
+    slot it sits in, where vmap would draw them all from the first), served outside the context that made
+    RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
+    seated beside drafted ones, held no pending token's leaf). Speculation over paged or chunked rows is
+    refused by name, and so is a reload with a row running, whose next block would open on the old
+    weights' logits."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    if drafter == "depth":
+        model, plan = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1), Speculative(block=3)
+    else:
+        model = decoder().clone(max_seq_len=128, loop=Loop(3, step_norm=False))
+        plan = Speculative(block=3, draft_passes=2)
     # Drawn under one compile: op by op, the draw was 22 s of the greedy case's 122 (row 12454).
     params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     bound = TextGeneration(model, params, RunProcessor(Digits()),
-                           sampling=Sampling(temperature=temperature, strategy=Speculative(block=3)))
+                           sampling=Sampling(temperature=temperature, strategy=plan))
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         alone = workload(bound)
         server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
@@ -879,6 +937,39 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     single.run()
     assert_same_draws(after.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
 
+    # Its running request withdrawn and the one queued behind it cancelled, the step runs no call (row
+    # 17725: the queue read before the seating dropped the cancelled request launched a call of no row).
+    emptied = Server.from_task(lone, slots=1, capacity=128)
+    running = emptied.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
+    emptied.step()
+    emptied.step()
+    queued = emptied.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
+    emptied.cancel(running)
+    queued.cancel()
+    steps = emptied.steps
+    emptied.step()
+    assert emptied.steps == steps and (emptied.occupancy, emptied.queued) == (0, 0), emptied.steps
+
+
+def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
+    """A one-slot server of a hybrid decoder keeping prefix states (`PagedKV(prefix_states=)`): its request of
+    one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
+    after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
+    ran first with no row, the request seated a step later)."""
+    from dew.inference.serving import PagedKV, Server
+
+    server = Server.from_task(hybrid_task(), slots=1, capacity=64,
+                              cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
+    first = server.submit((1, 2, 3, 4), 1, key=0)
+    second = server.submit((5, 6, 7), 4, key=1)
+    server.step()
+    server.step()
+    assert first.done() and not second.running()
+    server.step()
+    assert second.running() and server.occupancy == 1
+    server.run()
+    assert second.result() is not None
+
 
 def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
     """A prompt rollout its scheduler cancels (`PromptSource.cancel`, as a lookahead batch drawn again at
@@ -917,19 +1008,28 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
 def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
     """A greedy request (temperature 0) takes its argmax, which no top-k or min-p truncation moves, so an
     OpenAI completion takes a policy naming them and sends neither; a sampled request, which they would
-    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax."""
+    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax. A policy recording
+    its sampler's head (`Sampling.head`), which no remote engine or transformers generation config records,
+    is refused by an OpenAI-compatible completion, an Ollama one and the config's export alike, before any
+    request (row 17695: each dropped it)."""
     from openai import OpenAI
 
-    from dew.inference.clients import OpenAICompletion
+    from dew.inference.clients import OpenAICompletion, _ollama_budget
+    from dew.interop.generation_config import generation_config_of
 
+    headed = Sampling(temperature=0.0, head=4)
     with OpenAI(api_key="test") as client:
         completion = OpenAICompletion("a-model", client=client, provider="openai")
         fields = completion._parameters({"sampling": Sampling(temperature=0.0, top_k=5, min_p=0.1)})
         assert fields["temperature"] == 0.0 and not {"top_k", "min_p", "extra_body"} & fields.keys()
         for refused in (Sampling(temperature=1.0, top_k=5),
-                        Sampling(temperature=0.0, repetition_penalty=1.2)):
+                        Sampling(temperature=0.0, repetition_penalty=1.2), headed):
             with pytest.raises(ValueError):
                 completion._parameters({"sampling": refused})
+    with pytest.raises(ValueError):
+        _ollama_budget(None, 4, None, headed)
+    with pytest.raises(ValueError):
+        generation_config_of(headed)
 
 
 def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():

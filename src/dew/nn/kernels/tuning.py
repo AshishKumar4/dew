@@ -606,7 +606,7 @@ class KernelOp(tokamax.Op):
                   walk: Callable | None, awaiting: tuple | None = None):
         """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
         alone. A certification captures the actual call unless the op states a narrower walk."""
-        from dew.nn.kernels.templates import launch_names, report
+        from dew.nn.kernels.templates import bodies, launch_names, report
 
         if awaiting is None and not hooked:
             return walk(args, kwargs) if walk is not None else self._fwd(*args, config=config, **kwargs)[0]
@@ -619,7 +619,9 @@ class KernelOp(tokamax.Op):
                     return only(args, kwargs)
                 return self._fwd(*args, config=config, **kwargs)[0]
 
-            closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
+            # Its settled arrays settled again as the trace's fresh tracers (`bodies.settled_through`).
+            traced = bodies.settled_through(call, arrays)
+            closed, shapes = jax.make_jaxpr(traced, return_shape=True)(*arrays)
             return closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr)), shapes
 
         closed, shapes = renamed(walk)
@@ -905,7 +907,7 @@ class KernelOp(tokamax.Op):
         their abstract values, each of its array's manual axis type in its call's map
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
-        from dew.nn.kernels.templates import launch_names
+        from dew.nn.kernels.templates import bodies, launch_names
 
         dynamic, fill = programs.holes((ba.args, ba.kwargs), traced_operand)
         walk = None if config is None else self.certified_walk(ba, config)
@@ -922,8 +924,11 @@ class KernelOp(tokamax.Op):
                 return self._captured(config, args, kwargs, hooks, walk)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
-        return fn, tuple(programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
-                         for leaf, each in zip(dynamic, typed, strict=True))
+        # Lowered with its settled arrays settled again as the lowering's fresh tracers of them, as the call
+        # reads them (`bodies.settled_through`).
+        return bodies.settled_through(fn, dynamic), tuple(
+            programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
+            for leaf, each in zip(dynamic, typed, strict=True))
 
     def drawn(self, ba: tokamax.BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:
         """The arrays the tuner times `ba`'s launch on, `operands` of its traced operands' stand-ins

@@ -297,3 +297,16 @@ def test_a_release_is_one_generation_whatever_file_its_save_fails_at(tmp_path):
         with pytest.raises(FileExistsError):
             parted.write(tmp_path / name)
     assert (tmp_path / 'a-file').read_text() == 'mine' and (tmp_path / 'a-link').resolve() == fresh
+
+
+def test_a_block_drafter_of_no_loop_drafts_its_blocks_and_records_no_visits():
+    """A decoder whose block drafter reads no loop's visits (DSpark's: it states `drafts_blocks` alone) is a
+    block drafter (`BlockDrafting`), whose decode drafts its blocks, and no visit drafter (`VisitDrafting`),
+    whose count of passes a decode reads apart (row 17708: required beside it, the count refused every such
+    drafter)."""
+    from dew.nn.protocols import BlockDrafting, VisitDrafting
+
+    class Drafting:
+        drafts_blocks = True
+
+    assert isinstance(Drafting(), BlockDrafting) and not isinstance(Drafting(), VisitDrafting)

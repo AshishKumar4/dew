@@ -855,12 +855,19 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent
     The warp's lanes are its one program: the body's warp syncs, which make a lane's fill seen by the
     others, are its own statement, not an event."""
     del extent_of
-    _, _, slot, barrier, _, _, *ahead = located
+    _, _, slot, barrier, _, _, *rest = located
+    live, ahead = (rest[0], rest[1:]) if body.bounded else (None, rest)
     # The slot's tiles: its leading axis as its allocation stages it (`swizzling.swizzle_transforms`'
-    # `TILE_ROWS`-row tiles), the memref's the body reads.
+    # `TILE_ROWS`-row tiles), the memref's the body reads; a bounded step's those holding its live rows.
     tiles = values[2].shape[1]
+    if live is not None:
+        rows = int(np.asarray(_governing(live, "a step's live rows")))
+        tiles = min(tiles, -(-rows // values[2].shape[3]))
+    # Every load warp arrives a step, the first expecting its tiles' copies.
     if body.expects:
         self.emit("expect", barrier, tiles)
+    else:
+        self.emit("arrive", barrier)
     if body.ahead:
         entries, parity = ahead
         parity = int(np.asarray(_governing(parity, "an entry's parity")))
@@ -892,7 +899,8 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
     """Read each parity from the lowered load address, including reads ahead. A body's actual
     address can disagree with its input parity. The TMA copies are counted separately."""
-    source, rows, slot, barrier, _, _, entries, _ = avals
+    source, rows, slot, barrier, _, _, *rest = avals
+    entries = rest[-2]
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
     slot = jax.core.ShapedArray(slot.shape[1:], slot.dtype)
@@ -906,8 +914,9 @@ def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str
 
     def lowered(memories, constants):
         entries_, source_, rows_, slot_, barrier_ = memories
+        live = (_Splat(constants["remaining"]),) if body.bounded else ()
         reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]),
-                _Splat(constants["remaining"]), entries_, _Splat(constants["parity"]))
+                _Splat(constants["remaining"]), *live, entries_, _Splat(constants["parity"]))
 
     # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
     return _lowering([entries, source, rows, slot, barrier],
@@ -1418,11 +1427,15 @@ class _Protocol:
         if len(moves) < 2:
             return moves
         units = [self.touched.unit(state, move) for move in moves]
+        held = self.touched.held(state)
         best = moves
         for seed in dict.fromkeys(units):
-            held = self.touched.closure(state, seed)
-            chosen = [move for move, unit in zip(moves, units, strict=True) if unit in held]
-            best = chosen if len(chosen) < len(best) else best
+            closed = held.closure(seed)
+            chosen = [move for move, unit in zip(moves, units, strict=True) if unit in closed]
+            if len(chosen) < len(best):
+                best = chosen
+                if len(best) == 1:
+                    break
         return best
 
     def arrive(self, before: _Barriers, arrival, trace):
@@ -1535,31 +1548,39 @@ class _Touched:
         _, flight, event, _ = move
         return ("landed", state[2] ^ flight) if event[0] == "landed" else ("thread", event[0])
 
-    def closure(self, state, seed: tuple[str, int]) -> set:
+    def held(self, state) -> "_Held":
+        """A state's units' slots (`_Held`), read once for every seed's closure."""
+        positions, _, flight = state
+        bits = [1 << index for index in range(flight.bit_length()) if flight >> index & 1]
+        return _Held([self.next[thread][position] for thread, position in enumerate(positions)],
+                     [self.future[thread][position] for thread, position in enumerate(positions)],
+                     {bit: self.flights[bit.bit_length() - 1] for bit in bits})
+
+
+class _Held(NamedTuple):
+    """A state's units' slots (`_Touched.held`): each thread's next move's and its future's, each pending
+    flight's (its slot, what it adds to a closure)."""
+
+    next: list[int]
+    future: list[int]
+    flights: dict[int, tuple[int, int]]
+
+    def closure(self, seed: tuple[str, int]) -> set:
         """The units of a stubborn set holding `seed`: every unit whose future touches a slot an included
         unit's next move or landing touches, each such unit's next move's slots added in turn (a disabled
         wait's enablers among the units touching its slot, a disabled drain's its pseudo-slot's fills).
         Every move outside it touches no slot of the set's on any path avoiding the set, so each of the set's
         moves commutes with it and stays enabled (a persistent set: every deadlock and terminal state is
         reached), and a violation of a slot outside it is reached past the set's moves alike."""
-        positions, _, flight = state
-        bits = [1 << index for index in range(flight.bit_length()) if flight >> index & 1]
-        futures = [self.future[thread][position] for thread, position in enumerate(positions)]
         kind, which = seed
         held = {seed}
-        touched = (self.next[which][positions[which]] if kind == "thread"
-                   else self.flights[which.bit_length() - 1][1])
+        touched = self.next[which] if kind == "thread" else self.flights[which][1]
         while True:
             more = touched
-            for thread, future in enumerate(futures):
-                if future & touched:
-                    held.add(("thread", thread))
-            for bit in bits:
-                if self.flights[bit.bit_length() - 1][0] & touched:
-                    held.add(("landed", bit))
+            held.update(("thread", thread) for thread, future in enumerate(self.future) if future & touched)
+            held.update(("landed", bit) for bit, (slot, _) in self.flights.items() if slot & touched)
             for unit_kind, unit in held:
-                more |= (self.next[unit][positions[unit]] if unit_kind == "thread"
-                         else self.flights[unit.bit_length() - 1][1])
+                more |= self.next[unit] if unit_kind == "thread" else self.flights[unit][1]
             if more == touched:
                 return held
             touched = more

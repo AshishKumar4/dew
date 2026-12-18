@@ -335,13 +335,16 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                      step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
                      whole: bool = False, parts: tuple[int, int] | None = None,
-                     formed: int | None = None, ranges: int = 1,
+                     formed: int | None = None, ranges: int = 1, epilogue_axes: tuple = (),
+                     epilogue_dtypes: tuple = (),
                      scale_loads: scales_of.ScaleLoads | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
     prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
-    staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
-    its output's share of the tile; a cluster's depth tiles reading the cotangent's blocks alike, which they
-    load once between them (`Allocations.shared`), but where its rows are gathered; the rings a producer
+    staging, each epilogue side operand's staging at a consumer's share of the tile (`epilogue_axes` its
+    axes over the gradient's depth rows and width columns, `epilogue_dtypes` theirs), the consumers' meeting
+    where they prepare their stages (not `unstaged`, `rows_unstaged`), and its output's share of the tile; a
+    cluster's depth tiles reading the cotangent's blocks alike, which they load once between them
+    (`Allocations.shared`), but where its rows are gathered; the rings a producer
     gathers compiled (`gathered`: whether the rows' and the cotangent's are a table's, `gathered_rings`); its
     one fp32 accumulator a consumer's share of the tile, held apart from a step's product where its stages
     are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
@@ -380,9 +383,13 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     parted = () if formed is None else tuple(
         family.staged_memory((tiles.warpgroups, formed, block_k, columns), jnp.bfloat16)
         for columns in (tiles.share, block_n))
+    sides = family.staging('side', [(axes.named(axes.held(side_axes), {'rows': part[0], 'columns': part[1]}),
+                                     typed(side)) for side_axes, side in zip(epilogue_axes, epilogue_dtypes,
+                                                                             strict=True)], tiles.warpgroups)
     windows = [] if scale_loads is None else scales_of.window_buffers(family, tiles, part[1], scale_loads)
-    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], list(parted), windows,
-                                *meeting), ((part, jnp.dtype(out_dtype)),),
+    return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
+                                held['fixed_barriers'], list(parted), windows, *meeting),
+                       ((part, jnp.dtype(out_dtype)),),
                        tuple(((tiles.share, width), jnp.float32) for width in columns),
                        shared, () if interpret else gathered_rings(gathered, ranges),
                        summed=True, copied=(((block_m, block_k), lhs_dtype),), whole=whole,

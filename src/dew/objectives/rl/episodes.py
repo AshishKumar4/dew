@@ -14,7 +14,7 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
@@ -348,6 +348,15 @@ class EpisodeProgress:
                        self.status, self.detail, self.reward, _binding_id=binding_id)
 
 
+def _counted(draw: Draw, loop_passes: int | None) -> Draw:
+    """`draw`, recovered from a cohort's journal, at the count of passes the cohort was verified to draw at
+    (`loop_passes`) where it states none: a journal written before draws stated their count holds them at
+    none (row 17699's review); a cohort at every pass keeps them so."""
+    if loop_passes is None or draw.loop_passes is not None:
+        return draw
+    return replace(draw, loop_passes=loop_passes)
+
+
 def _halted(slot: EpisodeProgress) -> None:
     """Abort the cohort at an explicit error or cancellation, instead of sampling another turn."""
     if slot.status in (EpisodeStatus.ERROR, EpisodeStatus.CANCELLED):
@@ -454,11 +463,13 @@ class EpisodeCollector:
             slot.invoke(run.save, slot.episode(policy_step, binding), slot.pending, snapshot)
 
     def _open(self, slots: list[EpisodeProgress], stack: ExitStack, run: JournalRun | None,
-              policy_step: int, binding: str) -> None:
+              policy_step: int, binding: str, loop_passes: int | None) -> None:
         """Enter every slot's environment and put it at its starting observation.
 
         A journalled slot with a saved turn restores that snapshot instead
-        of resetting, so a resumed cohort never repeats a completed call.
+        of resetting, so a resumed cohort never repeats a completed call; its
+        draws at the count of passes the cohort was verified to draw at
+        (`loop_passes`) where they state none (`_counted`).
         """
         for slot in slots:
             slot.environment = slot.invoke(
@@ -475,8 +486,11 @@ class EpisodeCollector:
                     raise TypeError("EpisodeJournal requires get_state/set_state on the environment")
                 slot.invoke(slot.environment.set_state, saved.snapshot)
                 episode = saved.episode
-                slot.initial, slot.transitions = episode.initial, list(episode.transitions)
-                slot.pending, slot.reward = saved.pending, episode.reward
+                slot.initial = episode.initial
+                slot.transitions = [replace(transition, action=_counted(transition.action, loop_passes))
+                                    for transition in episode.transitions]
+                slot.pending = None if saved.pending is None else _counted(saved.pending, loop_passes)
+                slot.reward = episode.reward
                 slot.observation = (
                     episode.transitions[-1].observation if episode.transitions else episode.initial
                 )
@@ -502,8 +516,10 @@ class EpisodeCollector:
         return ModelInputs(jnp.asarray(tokens), {name: jnp.asarray(value) for name, value in fields.items()})
 
     def _advance(self, slots: list[EpisodeProgress], generation: Generation, policy_step: int,
-                 binding_id: str, turn: int, run: JournalRun | None, sampling: Sampling) -> None:
-        """Record this turn's draws, then step each slot's environment with them.
+                 binding_id: str, turn: int, run: JournalRun | None, sampling: Sampling,
+                 loop_passes: int | None) -> None:
+        """Record this turn's draws, each at the count of a looped policy's passes it was drawn at
+        (`loop_passes`, None for every pass), then step each slot's environment with them.
 
         A model turn that stopped on its token limit instead of EOS or a stop
         string truncates the episode rather than calling the environment.
@@ -524,7 +540,7 @@ class EpisodeCollector:
                 observation = slot.observation
                 assert observation is not None
                 slot.pending = slot.invoke(self._action, rows, row, observation.context, policy_step,
-                                           sampling)
+                                           sampling, loop_passes)
                 self._persist(slot, run, policy_step, binding_id)
         for slot in slots:
             action = slot.pending
@@ -588,9 +604,11 @@ class EpisodeCollector:
         context: tuple[int, ...],
         policy_step: int,
         sampling: Sampling,
+        loop_passes: int | None,
     ) -> Draw:
         """Read one cohort row as a `Draw`, validating its provenance first, against `sampling`, the policy
-        the cohort drew under (`_effective`).
+        the cohort drew under (`_effective`), at the count of passes it was drawn at (`loop_passes`; row
+        17699: every action stated every pass).
 
         The environment acts on this record, so the row has to carry back
         the exact context that was requested.
@@ -615,7 +633,7 @@ class EpisodeCollector:
             raise ValueError("inference must record raw and behavior likelihoods for every output slot")
         if ended.shape != lengths.shape or ended.dtype != np.bool_:
             raise ValueError("inference must record a boolean EOS termination flag")
-        return Draw.generated(context, generation, row, policy_step).checked(sampling)
+        return Draw.generated(context, generation, row, policy_step, loop_passes).checked(sampling)
 
     def _effective(self, policy: EpisodeInference) -> Sampling:
         """The policy the cohort draws under and its draws are checked against: the collector's sampling over
@@ -684,7 +702,8 @@ class EpisodeCollector:
         the slots are verified once the loop ends.
         """
         with ExitStack() as stack:
-            agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id))
+            agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id,
+                                                      counted_by.get("loop_passes")))
             for turn in range(self.max_turns):
                 inputs = agreed("episode context preparation",
                                 lambda turn=turn: self._inputs(slots, turn, sampling.pad))
@@ -695,7 +714,8 @@ class EpisodeCollector:
                     inputs, self.max_new_tokens,
                     key=jax.random.fold_in(key, turn), sampling=sampling, **counted_by))
                 agreed("episode tool step", lambda generation=generation, turn=turn: self._advance(
-                    slots, generation, policy_step, binding_id, turn, run, sampling))
+                    slots, generation, policy_step, binding_id, turn, run, sampling,
+                    counted_by.get("loop_passes")))
             agreed("episode verification", lambda: self._verify(slots, policy_step, binding_id, run))
 
     def collect(self, snapshot: Snapshot, tasks: Sequence[Task], samples: int) -> list[list[Session]]:

@@ -29,9 +29,9 @@ from dew.decision.model import DecisionModel, ScoringCarry
 from dew.decision.questions import KINDS
 from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
-from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import calls_staged, compiling_together, program
+from dew.nn.pass_rules import residual_reads
 from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
@@ -267,7 +267,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     answered = program(type(model).scoring_answered, static_argnums=(0,))
     # Only the first pass needs the raw media.
     fields = None if media is None else dataclasses.replace(media, conditioning={})
-    offsets = looping.residual_reads(loop) is not None
+    offsets = residual_reads(loop) is not None
     # Auto partitioning chooses each piece's output layout only at compile time. Give the next
     # piece the row plan's placement in both warm-up and execution, including after compaction.
     sharding = inputs.tokens.sharding

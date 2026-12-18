@@ -47,10 +47,14 @@ def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array,
         product = run(moving.astype(jnp.bfloat16), *ran)
         return owed_product(product, per_row(scale, sizes, product.shape[0]), owed)
 
+    # The rows' type read before the map's functions, which close over no traced value: a launch's body
+    # holding the map keys its kernel across processes (`kept_lowerings._hook_key`).
+    stored = rows.dtype
+
     def pullback(residuals, cotangent):
         scale, sizes, ran, anchor = residuals
         scale = per_row(scale, sizes, cotangent.shape[0]).astype(jnp.float32)
-        return transpose.paired(ran, anchor, (cotangent.astype(jnp.float32),), (scale,)).astype(rows.dtype)
+        return transpose.paired(ran, anchor, (cotangent.astype(jnp.float32),), (scale,)).astype(stored)
 
     # An Explicit placement of the rows kept as a residual of no rows (`rows[:0]`, no memory): an eager
     # pullback's allocations and transfers take its concrete devices (`sharding.placed_zeros`, `_placed`).

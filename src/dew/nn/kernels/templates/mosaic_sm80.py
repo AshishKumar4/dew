@@ -901,7 +901,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # Its accumulator's layout at one or two row warps takes no optimized register-to-shared transfer
         # (a tile on TMA rings found no layout, "Failed to infer a possible set of layouts"; written
         # unoptimized it lowers), as its own stores take it.
-        plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=ordered)
+        stores.written(smem, value, ordered=ordered, optimized=False)
 
 
     @property
@@ -1692,9 +1692,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                               copy=swizzling.narrowed if wider else swizzling.coalesced,
                               widest=resources.copied_rows(smem.shape[1], smem.dtype))
 
-    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
-        # Its copies read the tile through its threads' loads, so its write keeps its barriers.
-        del ordered
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False, optimized: bool = True) -> None:
+        # Its copies read the tile through its threads' loads, so its write keeps its barriers; every write
+        # unoptimized (`MmaIssuer.written`'s).
+        del ordered, optimized
         if launches.interpreting():
             smem[...] = value.astype(smem.dtype)
         else:

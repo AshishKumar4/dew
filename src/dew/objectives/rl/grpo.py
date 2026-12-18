@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.artifacts import TokenScores
 from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, thaw
@@ -299,6 +300,18 @@ class GRPOObjective(TokenScorer):
         # Halved before it is squared out: k2 is representable wherever its log-ratio's square halved is.
         terms = k3_kl(policy, reference) if self.kl_term == "k3" else delta * (0.5 * delta)
         return Ratio(weighted_total(terms, weights)[0], mass)
+
+    # A packed rollout batch's geometry, which the host counts its tokens by (`real_lengths`,
+    # `scored_tokens`): it holds no text field (a PPO actor's count read one, row 17565).
+    def _token_geometry(self, batch) -> tuple[np.ndarray, dict]:
+        """Its ids (`IDS_KEY`) and each slot's chain (`SEGMENT_IDS_KEY`, 0 a padding slot's), on the host."""
+        return np.asarray(batch[IDS_KEY]), {SEGMENTS_FIELD: np.asarray(batch[SEGMENT_IDS_KEY])}
+
+    def _prediction_lengths(self, batch, depth: int = 0) -> np.ndarray:
+        """Each row's targets the loss scores: its sampled ids (`RESPONSE_MASK_KEY`), no prompt's; it
+        scores no prediction depth (`mtp_weight`), whose rows a count reads apart (`_prediction_rows`)."""
+        del depth
+        return np.sum(np.asarray(batch[RESPONSE_MASK_KEY]) != 0, axis=-1, dtype=np.int64)
 
     def packed_log_probs(self, params: Variables, batch, *, progress: Progress = END) -> jax.Array:
         """Return each packed id's log-probability given its own chain's prefix, placed by `onto_ids`, the

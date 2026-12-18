@@ -536,7 +536,7 @@ class ResidualReads:
     identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
     """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
     `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
-    beside its content (`attention_residuals.source_scores`)."""
+    beside its content (`attention_residuals.anchored_departure`'s scores)."""
     scaled: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
     """Whether a read's content score is over the root of the width; unscaled, a unit-RMS source's score is
     its query's dot with it, as a softmax over normalized sources reads it."""
@@ -706,12 +706,20 @@ def initial_bank(reads: ResidualReads, point: jax.Array, stream):
     return MemoryBank(point, lanes, pending)
 
 
+def residual_reads(loop) -> ResidualReads | None:
+    """`loop`'s residual reads (`Loop.rule`; `loop` a `Loop`, or None), None where it moves its later passes
+    some other way: the one reading of it every reader takes, the loop's execution (`looping`), its work
+    (`decoder_counts`), its fields (`decoder_fields`) and its gathered region's planning
+    (`loop_gathering`) alike."""
+    return loop.rule if loop is not None and isinstance(loop.rule, ResidualReads) else None
+
+
 def answers_refined(loop) -> bool:
     """Whether `loop` (a `Loop`, or None) answers a refined query (`looping.refined`): residual reads by time
     (`TimeReads`), whose field a time between its knots reads. A loop by pass runs its forward alike, and
     answers none."""
-    return (loop is not None and isinstance(loop.rule, ResidualReads)
-            and isinstance(loop.rule.read_at, TimeReads))
+    reads = residual_reads(loop)
+    return reads is not None and isinstance(reads.read_at, TimeReads)
 
 
 def refuse_refined(loop) -> None:

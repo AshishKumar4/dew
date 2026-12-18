@@ -12,6 +12,7 @@ scheduler in `serving` only feeds and reads them.
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Callable, Hashable, Mapping
 
 import jax
@@ -40,6 +41,7 @@ from dew.nn.kernels.options import (
     compiler_options,
     program as outer_program,
 )
+from dew.nn.kernels.templates import bodies, compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
     PER_TOKEN_HEAD,
@@ -63,7 +65,7 @@ from dew.nn.scatter import DROPPED
 from dew.sampling import decoding
 from dew.sampling.decoding import LogitsTransform, StepState
 from dew.sampling.guided import Grammar
-from dew.sampling.strategies import DecoderState, Speculative, block_step, row_step
+from dew.sampling.strategies import DecoderState, Speculative, block_step, drafting_state, row_step
 from dew.sampling.text import (
     adapter_field,
     counted,
@@ -74,6 +76,8 @@ from dew.sampling.text import (
     prefill_state,
     rounding_keys,
 )
+
+_log = logging.getLogger(__name__)
 
 
 @struct.dataclass
@@ -208,9 +212,10 @@ def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: 
     narrow = merge_sized(model, admission.prompts.tokens.shape[1])
     ops = decode_ops(narrow, params, pad_id, drafting_depths(model, plan), progress)
     rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=prng))
-    return prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
-                         adapters=_rows_of(model, admission),
-                         passes=_checked(model, plan, admission.passes) if counted else None)
+    state, real = prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
+                                adapters=_rows_of(model, admission),
+                                passes=_checked(model, plan, admission.passes) if counted else None)
+    return drafting_state(state, plan), real
 
 
 def _checked(model: nn.Module, plan: Speculative | None, counts: jax.Array) -> CheckedPasses:
@@ -236,8 +241,9 @@ def admitted_types(model: nn.Module, params: Variables, pad_id: int, admission: 
                                   progress)[0]
         ops = decode_ops(model, params, pad_id, drafting_depths(model, placement.plan), progress)
         rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng))
-        return prefill_state(model, params, admission.prompts, ops, rounding=rounding, progress=progress,
-                             adapters=_rows_of(model, admission))[0]
+        return drafting_state(prefill_state(model, params, admission.prompts, ops, rounding=rounding,
+                                            progress=progress, adapters=_rows_of(model, admission))[0],
+                              placement.plan)
 
     _, state = jax.eval_shape(checkify.checkify(prefilled, errors=checkify.user_checks), params, admission)
     return StateTypes.of(state)
@@ -447,6 +453,7 @@ class Paged:
         counts = _checked(model, self.plan, admission.passes) if self.counted else None
         fresh, real = prefill_state(model, params, admission.prompts, ops, cache=cache, progress=progress,
                                     adapters=adapters, passes=counts)
+        fresh = drafting_state(fresh, self.plan)
 
         def merged(path: tuple[jax.tree_util.KeyEntry, ...], resident: jax.Array,
                    updated: jax.Array) -> jax.Array:
@@ -656,8 +663,8 @@ def joined(resident: Slots, carried: Slots) -> Slots:
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0
-             ) -> tuple[checkify.Error, tuple[Slots, Slots, Draws]]:
+             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0,
+             settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Draws]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
     own without a compile of its own.
@@ -670,34 +677,39 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     Each iteration checks its own draws; the iterations' errors come out of
     the loop as values and meet in one after it, the first iteration's ahead
     of the rest, so the host reads the earliest failure.
+
+    With `settled` the step states its weights settled (`bodies.settled`): no launch of it or of the
+    step before it writes them, so a dependent launch reads its matrix ahead of its wait
+    (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     """
+    with bodies.settled(*(jax.tree.leaves(params) if settled else ())):
 
-    def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
-        def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
-            # Each row's count on its decoder state for the iteration's forwards where they run it
-            # (`DecoderState.passes`), its slot's (`Slots.passes`) between iterations.
-            counts = _checked(model, placement.plan, state.passes) if placement.counted else None
-            state, draws = _advanced(model, params, pad_id, placement, _with_counts(state, counts), admission,
-                                     transforms, stopping, grammar, progress, head)
-            return _with_counts(state, None), draws
-        return checkify.checkify(iterated, errors=checkify.user_checks)(state, admission)
+        def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
+            def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
+                # Each row's count on its decoder state for the iteration's forwards where they run it
+                # (`DecoderState.passes`), its slot's (`Slots.passes`) between iterations.
+                counts = _checked(model, placement.plan, state.passes) if placement.counted else None
+                state, draws = _advanced(model, params, pad_id, placement, _with_counts(state, counts),
+                                         admission, transforms, stopping, grammar, progress, head)
+                return _with_counts(state, None), draws
+            return checkify.checkify(iterated, errors=checkify.user_checks)(state, admission)
 
-    error, (state, draws) = advanced(joined(resident, carried), admission)
-    draws = jax.tree.map(lambda leaf: leaf[None], draws)
-    if steps > 1:
-        def following(state: Slots, _: None) -> tuple[Slots, tuple[checkify.Error, Draws]]:
-            error, (state, draws) = advanced(state, None)
-            return state, (error, draws)
+        error, (state, draws) = advanced(joined(resident, carried), admission)
+        draws = jax.tree.map(lambda leaf: leaf[None], draws)
+        if steps > 1:
+            def following(state: Slots, _: None) -> tuple[Slots, tuple[checkify.Error, Draws]]:
+                error, (state, draws) = advanced(state, None)
+                return state, (error, draws)
 
-        state, (later, more) = jax.lax.scan(following, state, length=steps - 1)
-        draws = jax.tree.map(lambda first, rest: jnp.concatenate([first, rest]), draws, more)
+            state, (later, more) = jax.lax.scan(following, state, length=steps - 1)
+            draws = jax.tree.map(lambda first, rest: jnp.concatenate([first, rest]), draws, more)
 
-        def raised(first: checkify.Error, later: checkify.Error) -> None:
-            checkify.check_error(first)
-            checkify.check_error(later)
+            def raised(first: checkify.Error, later: checkify.Error) -> None:
+                checkify.check_error(first)
+                checkify.check_error(later)
 
-        error, _ = checkify.checkify(raised, errors=checkify.user_checks)(error, later)
-    return error, (*split_donated(state), draws)
+            error, _ = checkify.checkify(raised, errors=checkify.user_checks)(error, later)
+        return error, (*split_donated(state), draws)
 
 
 Formats = Slots
@@ -776,7 +788,7 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
-    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12), donate_argnums=(5,),
+    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
                          in_shardings=(None, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
@@ -818,22 +830,25 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                  transforms, stopping, grammar, progress, head)
     # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
     # its compile finds by its fingerprint and runs, compiling nothing.
-    tune(lambda: program.lower(*arguments))
-    compiled = program.compiled(*arguments)
+    stated = (*arguments, True)  # `_stepped`'s last static argument: its weights stated settled
+    tune(lambda: program.lower(*stated))
+    compiled, settled = settled_executable(program.compiled, arguments)
     formats = joined(*compiled.output_formats[1][:2])
-    return formats, _reusable(program, compiled, formats)
+    return formats, _reusable(program, compiled, settled, formats)
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Draws]]]
 """A step program as a server calls it: `_stepped`'s arguments, the static ones among them."""
 
 
-def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, formats: Formats) -> Step | None:
+def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats
+              ) -> Step | None:
     """`compiled`, `program`'s layout-choosing decode step, as a `Step`, where it reads every leaf of the
     state in `formats` (an input left at the default layout reads a row-major leaf as one), so it takes the
     state its own outputs leave; else None. An executable takes its jit's dynamic arguments alone, so
     the static ones, the same every call of one server, are dropped; each call runs inside the `running`
-    blocks it runs in, as `dispatched`'s (`OuterProgram.ran`)."""
+    blocks it runs in, as `dispatched`'s (`OuterProgram.ran`), `settled` whether it states its weights
+    settled (`settled_executable`)."""
     resident, carried = compiled.input_formats[0][1:3]
 
     def read_as_left(taken: Format | None, left: Format | None) -> bool:
@@ -855,9 +870,29 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, formats: For
              grammar, progress, head=0):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress, head)
-        return program.invoked(compiled, arguments, {}, params, resident, carried, admission, transforms,
-                               stopping, grammar, progress)
+        return program.invoked(compiled, (*arguments, settled), {}, params, resident, carried,
+                               admission, transforms, stopping, grammar, progress)
     return step
+
+
+def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple
+                       ) -> tuple[jax.stages.Compiled, bool]:
+    """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
+    `arguments` (`_stepped`'s), stating its weights settled
+    (`bodies.settled`: each kernel reading one as its matrix copies its first stages before its launch's
+    wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
+    writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
+    weight); else, the refusal logged, its executable stating none. The executable and whether it states
+    them."""
+    # `_stepped`'s last static argument, whether its weights are stated settled.
+    stated, unstated = (*arguments, True), (*arguments, False)
+    compiled = compiled_by(*stated)
+    try:
+        compiling.settled_reads(compiled)
+    except compiling.SettledWritten as written:
+        _log.warning("a serving step reads its weights after each launch's wait: %s", written)
+        return compiled_by(*unstated), False
+    return compiled, True
 
 
 def row_state(path) -> bool:
@@ -1019,11 +1054,11 @@ def opened_in(formats: Formats) -> OuterProgram:
 
 
 def dispatched(program: OuterProgram) -> Step:
-    """`program`, a server's step, as a `Step` that runs its executables (`OuterProgram.executable`), one
+    """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
     from call to call, so no step's Python walks them to build jit's dispatch key."""
-    executables: dict[Hashable, jax.stages.Compiled] = {}
+    executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
              grammar, progress, head=0):
@@ -1032,11 +1067,12 @@ def dispatched(program: OuterProgram) -> Step:
         key = (size, jax_config.trace_context(), head)
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress, head)
-        executable = executables.get(key)
-        if executable is None:
-            executable = executables[key] = program.executable(*arguments)
-        return program.invoked(executable, arguments, {}, params, resident, carried, admission, transforms,
-                               stopping, grammar, progress)
+        held = executables.get(key)
+        if held is None:
+            held = executables[key] = settled_executable(program.executable, arguments)
+        executable, settled = held
+        return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
+                               admission, transforms, stopping, grammar, progress)
     return step
 
 

@@ -54,6 +54,11 @@ class Hooks:
     """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
     depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
     `('rows', 'depth')`, read at that range's columns, `mosaic_gpu.gmm`'s `ranges`)."""
+    group_tiles: bool = False
+    """Whether each tile of the launch is one group's (a kernel gradient's `[depth, width]` matrix): a side
+    by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
+    `selected`, row 17738). A launch's binding states it of an epilogue (`_GroupedLaunch.GROUP_TILES`), never
+    a caller, so a call of no hooks keeps `NO_HOOKS`."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
@@ -68,6 +73,27 @@ class Hooks:
 
         return (all(in_launch_order(axes, 'prologue') for axes in self.prologue_axes)
                 and all(in_launch_order(axes, 'epilogue') for axes in self.epilogue_axes))
+
+    def side_axes(self, name: str) -> tuple[tuple[str, ...], ...]:
+        """Each side of its `name` hook's ('prologue', 'epilogue') axes as the hook takes its tile
+        (`axes.hook_axes`): a kernel gradient's epilogue's at its tile's one group (`group_tiles`), a side by
+        group otherwise over the tile's rows: the one rule every reader of a hook's side tiles takes (its
+        lowering's, its key's, its cost's, its traced epilogue's, its locality's and its launch's)."""
+        from dew.nn.kernels.templates import axes
+
+        selected = self.group_tiles and name == 'epilogue'
+        return tuple(axes.hook_axes(each, selected=selected) for each in getattr(self, name + '_axes'))
+
+    def side_tiles(self, name: str, extents: dict, dtypes) -> tuple[jax.ShapeDtypeStruct, ...]:
+        """Its `name` hook's side tiles at a tile of `extents` (by launch axis, 'groups' at each row), in
+        `dtypes`, each laid as the hook takes it (`side_axes`; a run's its rows by the narrowed output's
+        columns, `axes.run_columns`)."""
+        from dew.nn.kernels.templates import axes
+
+        return tuple(jax.ShapeDtypeStruct(tuple(
+            axes.run_columns(extents, stored)['columns' if axes.run_of(axis) is not None else axis]
+            for axis in held), dtype) for stored, held, dtype in zip(
+                getattr(self, name + '_axes'), self.side_axes(name), dtypes, strict=True))
 
     def before(self):
         """The prologue as a kernel traces it: on the squeezed side tiles."""
@@ -253,9 +279,10 @@ class Formed(Protocol):
 
 def stated_forms(hook) -> tuple | None:
     """How `hook`'s several outputs store (`Formed.out_forms`) as a launch holds it, through the form every
-    launch takes it in (`given_hook`), which its launch's stores and XLA's whole program (`gemm_xla`) both
-    read; None where it states none."""
+    launch takes it in (`given_hook`) and its declared locality (`ColumnLocal`'s hook's), which its launch's
+    stores and XLA's whole program (`gemm_xla`) both read; None where it states none."""
     given = given_hook(hook)
+    given = given.hook if isinstance(given, ColumnLocal) else given
     return given.out_forms if isinstance(given, Formed) else None
 
 
@@ -364,10 +391,10 @@ def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool
 class ColumnLocal:
     """An epilogue or prologue `hook` its caller declares column-local: evaluated on any slice of its tile's
     columns (and its side tiles' same columns) it computes that slice of its result, its extents read
-    nowhere, and so does its pullback where a reverse pass forms it (`gemm._prologue_pulled`, which declares
-    its prologue's VJP only where the prologue is declared; `activations.gated_hook`, entrywise). A launch
-    reads such an epilogue's tile out a chunk of columns at a time (`read_out`, `pricing.hook_chunk`); any
-    other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
+    nowhere, and so does its pullback where a reverse pass forms it (`gemm_route.prologue_pulled`, which
+    declares its prologue's VJP only where the prologue is declared; `activations.gated_hook`, entrywise). A
+    launch reads such an epilogue's tile out a chunk of columns at a time (`read_out`, `pricing.hook_chunk`);
+    any other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
 
     hook: Callable
     rows_local: bool = False
@@ -379,8 +406,8 @@ class ColumnLocal:
 
 @dataclasses.dataclass(frozen=True)
 class PulledPrologue:
-    """`gemm._prologue_pulled`'s epilogue: the accumulator (plus a paired product's prior, the first tile,
-    where `prior`) pulled back through the prologue's `meaning` at its tiles of the rows and the sides,
+    """`gemm_route.prologue_pulled`'s epilogue: the accumulator (plus a paired product's prior, the first
+    tile, where `prior`) pulled back through the prologue's `meaning` at its tiles of the rows and the sides,
     rounded to `dtype`, one output each, and the operand it formed where `emit_operand`; a grouped call's
     unrouted rows (`grouped`: its last tile, each row's mask) zeros, since no prologue formed them even where
     their sides hold NaN. A value, not a closure: a lowering keyed by it holds, and a worker process takes it
@@ -410,6 +437,41 @@ class PulledPrologue:
 
 
 @dataclasses.dataclass(frozen=True)
+class PulledCombined(PulledPrologue):
+    """`gemm_route.combined_pulled`'s epilogue: a combined product's input gradient (`combined.Combined`'s,
+    each slot's token's cotangent through the matrix, its accumulator `combined.pulled`'s `product`), its
+    sides the prologue's tiles, then the slots' weights (`[rows]`, `Combined.scales`), then a grouped call's
+    row mask: the accumulator times its slot's weight pulled back through the prologue (`PulledPrologue`'s,
+    `gradients` outputs: the rows' and each side's), the operand it formed times the weight (the kernel
+    gradient's rows, `combined.scaled_operand`'s), and each `block`-column block's sum of the accumulator
+    against the operand (fp32, one a block a row, transposed: `out_forms`), the partial sums of each slot's
+    weight's cotangent (`combined.routed_weights`), each at the working width `combined.pulled` sums at."""
+
+    gradients: int
+    block: int
+
+    @property
+    def out_forms(self) -> tuple:
+        from dew.nn.kernels.templates.gemm.quantized import Form
+
+        return (None,) * (self.gradients + 1) + (Form(self.block, transposed=True, summed=True),)
+
+    def __call__(self, acc, *sides):
+        tiles, scales, active = ((sides[:-2], sides[-2], sides[-1]) if self.grouped
+                                 else (sides[:-1], sides[-1], None))
+        weight = jnp.reshape(scales, (scales.shape[0], 1))
+        wide = jnp.result_type(acc.dtype, weight.dtype)
+        product, weighed = acc.astype(wide), weight.astype(wide)
+        operand, pull = jax.vjp(self._formed, *tiles)
+        outputs = (*pull((product * weighed).astype(acc.dtype).astype(self.dtype)),
+                   (operand.astype(wide) * weighed).astype(self.dtype), product * operand.astype(wide))
+        if active is None:
+            return outputs
+        live = jnp.reshape(active, (active.shape[0], 1)) != 0
+        return tuple(jnp.where(live, each, 0) for each in outputs)
+
+
+@dataclasses.dataclass(frozen=True)
 class RowsCotangent:
     """A pullback's hook on its rows' cotangent as its input gradient's epilogue (`gemm`'s
     `Realization.hooked`, the algebra pass's fill of the cotangent's consumers): `fn(dx, *sides)` given the
@@ -424,11 +486,38 @@ class RowsCotangent:
     several: bool = True
 
     def __call__(self, acc, *sides):
-        spread = tuple(jax.lax.broadcast_in_dim(side, acc.shape, dims)
-                       for side, dims in zip(sides, self.dims, strict=True))
-        made = self.fn(acc.astype(self.dtype), *spread)
+        made = self.fn(acc.astype(self.dtype), *spread(sides, self.dims, acc.shape))
         made = made if isinstance(made, tuple) else (made,)
         return made if self.several else made[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class MatrixCotangent:
+    """A pullback's hook on its matrix's cotangent as its kernel gradient's epilogue (`gemm`'s
+    `Realization.hooked` at its matrix: an optimizer's state of the matrix updated from its gradient as it is
+    stored): `fn(dw, *sides)` given the sums rounded to `dtype` (the kernel gradient the pullback stores
+    without it, the matrix's), each side laid by the matrix's dimensions it spans (`sides.matrix_sides`) in
+    its own dtype (`side_dtypes`: a scalar's a launch stages wider, a predicate's as an int32), spread over
+    the tile from the tile's dimensions the launch hands it on (`dims`, `sides.tile_dims`: a row's value over
+    its row, as `RowsCotangent`'s), its one result stored in its own dtype."""
+
+    fn: Callable
+    dtype: str
+    side_dtypes: tuple[str, ...] = ()
+    dims: tuple[tuple[int, ...], ...] = ()
+
+    def __call__(self, acc, *sides):
+        sides = tuple(side.astype(dtype) for side, dtype in zip(sides, self.side_dtypes, strict=True))
+        made = self.fn(acc.astype(self.dtype), *spread(sides, self.dims, acc.shape))
+        (made,) = made if isinstance(made, tuple) else (made,)
+        return made
+
+
+def spread(sides: tuple, dims: tuple[tuple[int, ...], ...], shape: tuple[int, ...]) -> tuple:
+    """A pullback's hook's sides over its tile of `shape`, each from the tile's dimensions it spans (`dims`):
+    a row's value over its row, a column's over its column, a tile as it is (`RowsCotangent`,
+    `MatrixCotangent`), so the algebra's hook reads each as the program it rebinds formed it."""
+    return tuple(jax.lax.broadcast_in_dim(side, shape, held) for side, held in zip(sides, dims, strict=True))
 
 
 PULLED_SIDE_AXES = {(0, 1): ("rows", "columns"), (0,): ("rows",), (1,): ("columns",)}
@@ -470,16 +559,6 @@ def column_local(hook) -> bool:
         else:
             return False
     return True
-
-
-def side_shape(axes_of: tuple, extents: dict) -> tuple[int, ...]:
-    """The shape of the tile a hook takes of a side on `axes_of` where its accumulator's extents are
-    `extents` (by launch axis, 'groups' at each row): a run's (`templates.axes.run_axis`) its rows by the
-    narrowed output's columns (`axes.run_columns`); any other side's along each axis."""
-    from dew.nn.kernels.templates import axes
-
-    by_axis = axes.run_columns(extents, axes_of)
-    return tuple(by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in axes_of)
 
 
 class ReadOut(NamedTuple):
@@ -535,8 +614,7 @@ def traced_epilogue(hooks: Hooks, family, tile, dtypes: tuple, target) -> Traced
     shape = (rows, columns or family.chunk_columns(width))
     extents = {"rows": rows, "groups": rows, "columns": shape[1]}
     acc = jax.ShapeDtypeStruct(shape, jnp.float32)
-    sides = tuple(jax.ShapeDtypeStruct(side_shape(axes, extents), dtype)
-                  for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
+    sides = hooks.side_tiles('epilogue', extents, hooks.epilogue_dtypes[1:])
     arguments = (acc,) * hooks.accumulators + sides
     layout = family.layout
 
@@ -630,8 +708,7 @@ def hooks_lower(ba, dtype, target) -> bool:
         shape = dense_hook_shape(fn, (128, 128))
         args = (jax.ShapeDtypeStruct(shape, kind),) * count
         dims = {'rows': shape[0], 'groups': shape[0], 'depth': shape[1], 'columns': shape[1]}
-        sides = [jax.ShapeDtypeStruct(side_shape(axes, dims), side.dtype) for axes, side in zip(
-            getattr(hooks, name + '_axes'), ba.arguments.get(operands, ()), strict=True)]
+        sides = hooks.side_tiles(name, dims, [side.dtype for side in ba.arguments.get(operands, ())])
         tile_hook = hooks.after() if epilogue else hooks.before()
         return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)
     from .locality import effective_hooks, epilogue_restriction

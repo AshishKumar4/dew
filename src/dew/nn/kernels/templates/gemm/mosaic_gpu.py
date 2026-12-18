@@ -64,6 +64,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     mosaic_sm100,
     outputs,
+    ring_family,
     rings,
     stores,
     swizzling,
@@ -531,13 +532,12 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
                   settled: bool = False, packed_format: str | None = None, forms: tuple = (),
                   rows: int | None = None, aligned: bool = False, scale_loads=None) -> tuple:
-    """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
-    stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
-    one MMA a step, its prologue rewriting its share of the rows' slot, its epilogue its share of each side
-    tile (and of a window's scales, `step_scales.persisted`). `lhs` is padded; `table` is `tile_groups`' at
-    the pair's rows. A pair of multiprocessors shares its matrix block (`Family.streams`' multicast) or its
-    products (`_gmm_views`). A `paired` matrix (or `joined` rows) streams into a second accumulator; `formed`
-    bf16 parts into the first (`formed_count`); a balanced `tail` its last wave; `chained`, a replay's."""
+    """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, staging and stores
+    (`Family.persist`): `tiles.warpgroups` consumers, each its rows' share, one MMA a step, its prologue its
+    share of the rows' slot, its epilogue its share of each side tile and window's scales
+    (`step_scales.persisted`). `lhs` padded, `table` `tile_groups`' at the pair's rows; a pair shares its
+    matrix block or products (`_gmm_views`); a `paired` matrix (or `joined` rows) a second accumulator;
+    `formed` parts into the first; a balanced `tail` its last wave; `chained`, a replay's."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -603,7 +603,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 finished = functools.partial(
                     _gmm_finished, accs, wg=wg, store=store, family=family, part=part,
                     share_row=tiles.share_row(wg), m=m, g=g, dense=dense, row_tile=block_m * pair,
-                    whole=allocations.whole or any(form is not None and form.transposed for form in forms),
+                    whole=allocations.whole or (dense and any(form is not None and form.transposed
+                                                              for form in forms)),
                     reading=reading, epilogue=epilogue, flags=(flags_gmem, pair, tiles.sharing, tiles.splits),
                     sides=sides, awaited=awaits.awaited(active),
                     partials=None if tail is None else (workspace, ready, pairs), parts=allocations.parts)
@@ -648,7 +649,8 @@ def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bo
     (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), its outputs in forms too."""
     row_tile = tiles.block_m * tiles.cluster
     aligned = not dense and scatter is None and row_tiles.whole_tiles(group_sizes, row_tile)
-    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned), aligned)
+    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned,
+                                     scattered=scatter is not None), aligned)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:
@@ -1184,6 +1186,15 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
                        transpose_lhs=transpose_lhs, scale_gmems=scale_gmems, scale_per=scale_per,
                        mx_gmems=mx_gmems, gather_gmem=gather_gmem, gather_slots=gather_slots,
                        packed_rows=packed_rows, chained_gmems=chained_gmems, packed_format=packed_format)
+    if reads_live_rows(family_of(tiles, dtype), tiles, dense=dense, transpose_lhs=transpose_lhs,
+                       packed_rows=packed_rows, chained=chained_gmems is not None, rows=m, groups=groups):
+        live = jnp.clip(group.actual_end - row_start, 0, tiles.block_m).astype(jnp.int32)
+        # The rows' view and each side's whose tile leads with the rows, a rung its tile's first rows
+        # (`rings.Live`); a side whose tile holds another axis first reads its whole tile.
+        views = _live_views(views, live, gathered={'rows': gather_gmem is not None, **{
+            f'side_{i}': isinstance(prologue_gmems[i], GatheredRange) for i, side in axes_of.items()
+            if 'rows' in side and (isinstance(prologue_gmems[i], GatheredRange)
+                                   or axes.held(side)[:1] == ('rows',))}})
     if parts is not None:
         # The matrix's columns in parts, each its own stream's view (`MATRIX_TAIL` the rest's).
         (matrix, step), (widest, rest) = views['matrix'], parts
@@ -1201,6 +1212,34 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         # no tile walked (row 15428: a replay had stated a chained product's whole work).
         active = after_walk.rare(active & (functools.reduce(jnp.maximum, flagged) > 0))
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
+
+
+def reads_live_rows(family: mosaic.Family, tiles: Tiles, *, dense: bool, transpose_lhs: bool = False,
+                    packed_rows: bool = False, chained: bool = False, rows: int = 0, groups: int = 0) -> bool:
+    """Dew: whether a `gmm` launch's tiles load their group's live rows alone (`_live_views`): a decode
+    step's, its `rows` no more than its `groups`' row tiles (a group's few rows of its tile, where every tile
+    read its rows, mostly other groups', over each of its column tiles: as many bytes as the matrix's from
+    L2, row 17329), its rows read as they lie or gathered, untransposed and unpacked and of no chained
+    products, on one CTA (a pair's rows its two CTAs' tiles, `Family.pairs_product`), on a family loading by
+    TMA or a gathering producer (`Family.bounded_loads`); a call of whole tiles (a prefill's, a training
+    step's) loads as it did, taking no rung choice a step. The one rule its launch's views and its planner's
+    price read (`grouped_mosaic._Mosaic._priced`)."""
+    return (not dense and not transpose_lhs and not packed_rows and not chained and family.bounded_loads
+            and not family.pairs_product and rows <= groups * tiles.block_m)
+
+
+def _live_views(views: dict, live, *, gathered: dict[str, bool]) -> dict:
+    """Dew: `views` with each stream `gathered` names (the rows' and every prologue side stepped over the
+    tile's rows: a parted prologue's further column ranges) reading the tile's `live` rows alone
+    (`reads_live_rows`): a plain view's steps `rings.Bounded` tiles (`rings.Live`), a gathered one's runs
+    `rings.Rows.live` (gathered, a range's `GatheredRange`)."""
+    def bounded(view, rows_gathered: bool):
+        ref, index_map = view
+        if rows_gathered:
+            return ref, lambda j: dataclasses.replace(index_map(j), live=live)
+        return rings.Live(view, live)
+
+    return {**views, **{name: bounded(views[name], held) for name, held in gathered.items()}}
 
 
 def _gmm_split_refused(tiles: Tiles, k: int, n: int, step_scales, *, exact_sums: bool, hooked: bool,
@@ -1687,14 +1726,25 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     # its partial depth's untiled view is no whole tile of the half (an H100's 64 x 32 pair over a 200-deep
     # dense forward failed to lower: "a multiple of its tiling 32, but got 200"), so it is padded.
     paired = tiles.cluster > 1
-    # The products' two staged operands take one swizzle (`swizzling.swizzle_for`): a matrix lying `[depth,
-    # width]` stages rows its tile's columns wide, so where they are narrower than the widest swizzle's the
-    # rows' block is staged narrower too, a step two of its tiles deep, whose partial last step no copy's
-    # untiled view takes (an H100's one-warpgroup 64 x 32 tile over a 200-deep dense forward: "a multiple of
-    # its tiling 32, but got 200"), so it is padded.
-    narrow = not transpose_rhs and tile_columns(tiles, family) < one
+    # The products' two staged operands take one swizzle (`swizzling.swizzle_for`): the matrix's block
+    # (`[depth, width]`, or `[width, depth]` where it lies so) at its rings' swizzle where its rows are no
+    # whole widest swizzles (`ring_family.staged_swizzle`: 96 bf16 columns at 64 bytes), else the one its
+    # products read its rows at (`Issuer.right_swizzle`: a 64-row tcgen05 product's halves', 64 bytes, a
+    # row a step deep where the matrix lies `[width, depth]`). Where that
+    # is narrower than the widest swizzle's, a step is two of its tiles deep in the rows' block, and in the
+    # matrix's where it lies `[width, depth]`, and a matrix lying `[depth, width]` copies two tiles wide:
+    # their partial last step or column tile no copy's untiled view takes (an H100's one-warpgroup 64 x 32
+    # tile over a 200-deep dense forward; a B200's 64 x 64 tcgen05 tile over a frontier step's reverse, 144
+    # deep: "a multiple of its tiling 32"), so each is padded; a matrix's block narrower than a step stages
+    # its columns narrower still.
+    columns = tile_columns(tiles, family)
+    block = (columns, tiles.block_k) if transpose_rhs else (tiles.block_k, columns)
+    stated = ring_family.staged_swizzle(block, dtype, tiles.sharing)
+    swizzle = family.right_swizzle(dtype, block[-1]) if stated is None else stated
+    staged = swizzling.swizzle_columns(dtype, swizzle)
+    narrow = staged < one or (not transpose_rhs and columns < one)
     return (bounded and not gathered and tiles.block_k == one and not tall and not paired and not narrow,
-            bounded and not scattered and (transpose_rhs or tile_columns(tiles, family) == one))
+            bounded and not scattered and (transpose_rhs or (columns == one and staged == one)))
 
 
 def _unrolled(prologue, packed_rows: bool, exact_sums: bool) -> bool:

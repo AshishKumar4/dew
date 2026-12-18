@@ -1,40 +1,54 @@
-"""A grouped GEMM's output stores from each group's first row, known only as it runs: which tiles its
-derivation may take where a tensor copy's shared source must start on a 128-byte unit (row 14182)."""
+"""A grouped GEMM's output stores from each group's first row, known only as it runs: a tensor copy's shared
+source must start on a 128-byte unit (row 14182), which a share's rows of narrower staged rows meet only
+from the tile's first row."""
 
+import re
+
+import fla_gdn_support as support
 import jax
 import jax.numpy as jnp
+from generation_support import COMPILES_ON_CPU
 
-from dew.nn.kernels import generation, grouped_matmul
+from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import tiling
 
 
-def test_a_grouped_tile_whose_staged_rows_start_off_a_tensor_copys_unit_is_never_a_candidate():
-    """A grouped forward's tile stores each group's rows by TMA from its group's first row, known only as it
-    runs: on an RTX PRO 6000 a tile whose bf16 output stages in 32-column chunks (64-byte rows: block_n 160
-    and 224) faults at an odd group start (CUDA_ERROR_MISALIGNED_ADDRESS), so it is no candidate of
-    the grouped call and its derivation takes none, where 128 and 192 (64-column chunks, 128-byte rows) are.
-    The same 160 columns stay a candidate where nothing so stores them: a depth split's tile (its fp32
-    partial's 32 columns, 128 bytes a row), a scattered output's (its rows landing a lane at a time), an
-    A100's (through registers), and a dense call's, from row 0 (row 14182)."""
+@COMPILES_ON_CPU
+def test_a_grouped_tile_whose_staged_rows_start_off_a_tensor_copys_unit_stores_its_shares_by_its_threads():
+    """A grouped forward's tile stores each group's rows from its group's first row, known only as it runs:
+    on an RTX PRO 6000 a tensor copy of a bf16 output staged in 32-column chunks (64-byte rows: block_n 160
+    and 224) faulted at an odd group start (CUDA_ERROR_MISALIGNED_ADDRESS), so such a share's rows are stored
+    by the warpgroup's threads, a share of every row by one copy from its first (`stores._rows_share`):
+    every width a candidate, as a depth split's, a scattered output's, an A100's and a dense call's are,
+    and the grouped launch at 160 columns lowers through ptxas for a compile-only sm120."""
+    from kernel_compile import PTX, compile_mosaic_kernels, mosaic_failures
+
     gmm = grouped_matmul.MosaicGmm()
     x = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((8, 4096, 13440), jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((8,), jnp.int32)
     forward = {"interpret": False, "out_dtype": "bfloat16", "trans_rhs": False}
 
-    def taken(ba, block_n: int, family: str = "mma.sync.fed", **tile) -> bool:
-        return gmm.candidate(ba, tiling.Tiles(128, block_n, 32, 3, 1, **{"warpgroups": 2, **tile},
-                                              family=family), generation.gpu_target())
+    def tile(block_n: int, family: str = "mma.sync.fed", **stated) -> tiling.Tiles:
+        return tiling.Tiles(128, block_n, 32, 3, 1, **{"warpgroups": 2, **stated}, family=family)
 
     with generation.assumed("sm120"):
         grouped = gmm.bind(x, w, sizes, **forward)
-        assert {block_n: taken(grouped, block_n) for block_n in (128, 160, 192, 224)} == {
-            128: True, 160: False, 192: True, 224: False}
-        assert gmm.derived(grouped, generation.gpu_target()).block_n not in (160, 224)
-        assert taken(grouped, 160, splits=2)
-        assert taken(gmm.bind(x, w, sizes, scatter=jax.ShapeDtypeStruct((4096,), jnp.int32), **forward), 160)
-        dense = gmm.bind(x, jax.ShapeDtypeStruct((1, 4096, 13440), jnp.bfloat16),
-                         jax.ShapeDtypeStruct((1,), jnp.int32), dense=True, **forward)
-        assert taken(dense, 160) and taken(dense, 224)
-    with generation.assumed("sm80"):
-        assert taken(gmm.bind(x, w, sizes, **forward), 160, "mma.sync", warpgroups=1)
+        assert all(gmm.candidate(grouped, tile(block_n), generation.gpu_target())
+                   for block_n in (128, 160, 192, 224))
+
+    def launched(x, w, sizes):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile(160)}):
+            return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16)
+
+    found = compile_mosaic_kernels([support.KernelCase("grouped forward at 160 columns",
+                                                       lambda: (launched, (x, w, sizes)))], "sm120")
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+    assert found and all(record.get("kernels") for record in found), found
+    # Its tiles' shares copied whole by one tensor copy on some tiles and stored by the threads on others, so
+    # a chunk's buffer waits for every TMA store before it, not a count of groups that one tile's threaded
+    # share issued none of (row 17739: a full share's two groups, then a partial share's second chunk
+    # waiting for one outstanding, wrote the buffer the first tile's last copy was still reading).
+    waits = [int(count) for text in PTX.values() if tiling.GMM in text
+             for count in re.findall(r"cp\.async\.bulk\.wait_group\.read\s+(\d+)", text)]
+    assert waits and set(waits) == {0}, waits

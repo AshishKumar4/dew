@@ -337,8 +337,8 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh
-    `spec` places them (`_shard_spec` or `_packed_specs`), each map's shard its
-    whole rows however the mesh splits them (`_whole_rows`). In a `shard_map`
+    `spec` places them (`shard_spec` or `_packed_specs`), each map's shard its
+    whole rows however the mesh splits them (`whole_rows`). In a `shard_map`
     checking varying axes, each shard its own, the launch states its outputs'
     varying type (`sharding.varied_alike`) where a GPU compiles it; Pallas's
     interpreter evaluates the kernel's body on the shards' varying values, whose
@@ -350,7 +350,7 @@ def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     return not automatic_axes() or spec is not None
 
 
-def _shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
+def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
     """How a split mesh places the `first` operand: as its own type states where every axis splitting it is
     explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, None where no
     mesh splits it or an automatic axis XLA's partitioner places leaves it unplaced."""
@@ -365,7 +365,7 @@ def _shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
     """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
-    `gate_up`'s explicit sharding or logical `axes` (`_shard_spec`), or None if unplaced, rank < 2, or an
+    `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), or None if unplaced, rank < 2, or an
     Explicit axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis
     splits, as the gated product makes it whole before either product reads it
     (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes` names none
@@ -376,14 +376,14 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     if placed is not None and placed.spec[-2] is not None:
         return None
     packed_axes = _parted_axes(axes)
-    in_spec = _shard_spec(packed_axes, gate_up)
+    in_spec = shard_spec(packed_axes, gate_up)
     if in_spec is None:
         return None
     entries = (*in_spec, *(None,) * (gate_up.ndim - len(in_spec)))
     return in_spec, jax.sharding.PartitionSpec(*entries[:-2], entries[-1])
 
 
-def _whole_rows(first, axes, whole: int) -> tuple:
+def whole_rows(first, axes, whole: int) -> tuple:
     """`(first, entries, placed)`: `first` with its last `whole` dimensions whole on every device (a row's
     features its mean square reads, a token's streams, a matrix of Sinkhorn's), the spec entries of its
     leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no
@@ -394,7 +394,7 @@ def _whole_rows(first, axes, whole: int) -> tuple:
     another's). Refused (ValueError) where an automatic axis splits `first` that no logical `axes` or
     Explicit placement states."""
     lead, placed = first.ndim - whole, explicit_spec(first)
-    spec = _shard_spec(axes, first)
+    spec = shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
@@ -436,7 +436,7 @@ def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, .
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
     """`local(*operands)` as it runs: whole where no mesh axis splits, else on
     each shard (`on_shards`) of whole rows, the first operand's last `whole`
-    dimensions whole on every device (`_whole_rows`), the others placed as its
+    dimensions whole on every device (`whole_rows`), the others placed as its
     rows and those marked `replicated` (a norm's weight) whole on every shard,
     widened (`_widened`), so the weight's gradient sums over the shards before
     it is rounded to its own dtype. Every output takes the first operand's
@@ -446,7 +446,7 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
     value a row: `formed_statistics`)."""
     if not automatic_axes():
         return local(*operands)
-    first, entries, placed = _whole_rows(operands[0], axes, whole)
+    first, entries, placed = whole_rows(operands[0], axes, whole)
     kept = whole if kept is None else kept
     weights = {index for index, replicated in enumerate(replicated) if replicated}
 
@@ -532,7 +532,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
             x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
-        placed=_placed((x, scale, branch, gate, inject), _shard_spec(axes, x)),
+        placed=_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation)
 
@@ -676,7 +676,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=_placed((gate, up), _shard_spec(axes, gate)))
+                      placed=_placed((gate, up), shard_spec(axes, gate)))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -867,7 +867,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
                   formed_sides: tuple = (), *, row_block: int, programs: int, warps: int, offset: bool,
                   stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
                   epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False, cotangent=None,
-                  stored_as: tuple[formed_rows.Stored, ...] = (), side_parts: tuple[str | None, ...] = (),
+                  stored_as: tuple[formed_rows.Tile, ...] = (), side_parts: tuple[str | None, ...] = (),
                   formed: formed_rows.Formed | None = None) -> tuple:
     """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's mean
     squares): each row's reduction for its input's cotangent, then the input's cotangent with the stream's own
@@ -1167,6 +1167,13 @@ class RmsBackward(_Relieved):
 
     HOOKS: ClassVar[tuple[str, ...]] = ('epilogue', 'cotangent', 'formed')
 
+    def bind(self, *args, **kwargs):
+        # Its outputs' layouts stated once, before its launch is keyed (`formed_rows.layouts`): a dtype and
+        # its `Tile` one launch, which every reader past the binding takes as stated (rows 17678, 17728).
+        bound = super().bind(*args, **kwargs)
+        stored = formed_rows.layouts(bound.arguments.get('stored_as') or ())
+        return type(bound)(bound.op, {**bound.arguments, 'stored_as': stored}) if stored else bound
+
     def traced(self, name: str, value) -> str | None:
         return (formed_rows.traced_cotangent(value) if name == 'cotangent'
                 else formed_rows.traced(value) if name == 'formed' else _traced_epilogue(value))
@@ -1213,16 +1220,17 @@ class RmsBackward(_Relieved):
                 # The walk's one wave, which it derives from the registers and shared memory it holds
                 # (`rows._wave`); a pinned or measured count it launches as stated.
                 return ReverseConfig(1, None, 4)
-        # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
-        # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
-        # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count). A gated one's twice as many: its
-        # gate's input and cotangent held beside the norm's, four warps' threads held a linear attention's
-        # 128-wide gated rows' reverse, sixteen a program, past 128 registers on an H100 and a B300 (two CTAs
-        # of four warps a multiprocessor, an eighth of its warps), eight's within them (two of eight). An
-        # ungated one-row launch's programs those its multiprocessors hold (`_resident`), whatever width the
-        # walk refuses.
-        share = (4 if ungated else 8) * block * width / ROW_ELEMENTS
+        # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of the elements its tile holds (a row
+        # padded to a power of two, every element of which a thread holds whatever the mask: a 2560-wide
+        # row's tile a 4096-wide one's, a gated 80-wide one's a 128-wide one's), the nearest power of two,
+        # from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at 255 registers,
+        # eight held it in 165 (row 16057); four a narrow one's, whose share is a fraction of four (no shift
+        # by a negative count). A gated one's twice as many: its gate's input and cotangent held beside the
+        # norm's, four warps' threads held a linear attention's 128-wide gated rows' reverse, sixteen a
+        # program, past 128 registers on an H100 and a B300 (two CTAs of four warps a multiprocessor, an
+        # eighth of its warps), eight's within them (two of eight). An ungated one-row launch's programs those
+        # its multiprocessors hold (`_resident`), whatever width the walk refuses.
+        share = (4 if ungated else 8) * block * pl.next_power_of_2(width) / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         if block == 1 and ungated:
             programs = _resident(programs, warps, period, target)
@@ -1324,8 +1332,7 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, br
         None, sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, stream.shape).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent,
-        stored_as=formed_rows.layouts(stored_as))
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as))
     # The programs' sums summed over programs, a periodic weight's each of its rows'.
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale,
@@ -1406,18 +1413,23 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
     cotangent = None if hook is None or hook.fn is None else formed_rows.Cotangent(
         hook.fn, dtype.name, tuple(jnp.dtype(side.dtype).name for side in sides), kinds,
         parts if kinds else 1)
-    dstreams, _, dpre, partial, *fused = _RMS_BACKWARD(
+    # Bound once (`RmsBackward.bind` states its outputs' layouts), its launch and its outputs' logical shapes
+    # reading the one tuple it states (row 17736).
+    op = _RMS_BACKWARD.moded()
+    bound = op.bind(
         x, scale, None, mean_square, dy.reshape(rows, width),
         None if dread is None else dread.reshape(rows, width), None, pre.reshape(rows, parts), sides,
         formed_sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, (*lead, width)).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent,
-        stored_as=formed_rows.layouts(stored_as), side_parts=roles, formed=made)
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as),
+        side_parts=roles, formed=made)
+    stored = bound.arguments.get('stored_as') or ()
+    dstreams, _, dpre, partial, *fused = op.run_bound(bound)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
-            tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
-                  for out, each in zip(fused[0], stored_as, strict=True)) if fused else ())
+            tuple(out.reshape(each.logical(tuple(lead), parts, width))
+                  for out, each in zip(fused[0], stored, strict=True)) if fused else ())
 
 
 def _cotangent(value):
@@ -1659,9 +1671,11 @@ def _written_statistics(formed: Hook, at: int, out, *, kernel: str, interpret: b
     out = jnp.dtype(out)
     if kernel == 'xla':
         # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
-        # which a launch's operands merge with their parts (row 17621).
+        # which a launch's operands merge with their parts (row 17621). The squares summed over each token's
+        # parts where they are whole, the streams' parts split again after (row 17727).
         streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
-        return streams, jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
+        squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
+        return formed_rows.parts_placed(streams, formed.sides[at]), squares
     *lead, parts, width = formed.sides[at].value.shape
     made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
     streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
@@ -1988,7 +2002,7 @@ def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> st
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
                         size_fits=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
                         and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
-                        placed=_placed((logits,), _shard_spec(axes, logits)))
+                        placed=_placed((logits,), shard_spec(axes, logits)))
     return _selected(SINKHORN, case, implementation)
 
 
@@ -2277,7 +2291,7 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
                      shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
-                     placed=_placed((total, mixing, rate), _shard_spec(axes, total)))
+                     placed=_placed((total, mixing, rate), shard_spec(axes, total)))
     return _selected(MEMORY_BLEND, case, implementation)
 
 
@@ -2434,9 +2448,9 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
                  _realized(forward, _typed(backward)))
     if not automatic_axes():
         return local(lanes, mixing, rate, total)
-    # Each operand placed by the total's rows (`_whole_rows`: a split of its features moved onto them), the
+    # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them), the
     # lanes' own axis and the features whole; the blend placed back as its lanes were given.
-    total, leading, _ = _whole_rows(total, axes, 1)
+    total, leading, _ = whole_rows(total, axes, 1)
     P = jax.sharding.PartitionSpec
     specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
     blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
