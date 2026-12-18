@@ -305,6 +305,30 @@ def test_a_program_rewritten_where_none_weighs_collects_its_regions_calls_into_a
     assert all(isinstance(each, grouped_matmul.Weighed) for each in first), first
 
 
+def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_its_alike_regions():
+    """A program holding `chained`'s regions twice over other rows (alike regions, one held trace's key),
+    rewritten at its compile point within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`: their templates' bindings, values of the trace that made them, which no held
+    trace replays), binds each region's calls: twice the calls of the program holding them once, each held
+    trace made afresh there (`_cache.binding`), where the second region took the first's held trace and
+    bound nothing."""
+    from dew.nn.kernels import grouped_matmul
+
+    types = _chained_types(1152)
+
+    def twice(x, w, bias, other, rows):
+        return chained(x, w, bias, other), chained(rows, w, bias, other)
+
+    counted = []
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for program, operands in ((chained, types), (twice, (*types, types[0]))):
+            closed = jax.make_jaxpr(program)(*operands)
+            with grouped_matmul.weighed() as calls:
+                algebra.rewritten_program(closed)
+                counted.append(len(calls))
+    assert counted[0] and counted[1] == 2 * counted[0], counted
+
+
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to
