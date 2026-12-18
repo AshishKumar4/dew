@@ -283,6 +283,28 @@ def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of
     assert all(taken[key] is held[key] for key in held), (held, taken)
 
 
+def test_a_program_rewritten_where_none_weighs_collects_its_regions_calls_into_a_later_weighing():
+    """One program's trace (`chained`'s, the template named on an assumed H100) rewritten at its compile point
+    (`algebra.rewritten_program`) where no weighing collects, then within one (`grouped_matmul.weighed_facts`)
+    and within another: each rewrite within a weighing collects the calls its regions' written traces
+    select into it, alike in both, as data (`grouped_matmul.Weighed`), never replaying the rewrite made where
+    none collected, which collected none (each held trace keyed by the collections around it,
+    `_cache.collectors_key`: the body's rewrite, a region's written trace, a marked span's)."""
+    from dew.nn.kernels import grouped_matmul
+
+    def weighed(closed) -> list:
+        with grouped_matmul.weighed_facts() as found:
+            algebra.rewritten_program(closed)
+        return list(found)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        closed = jax.make_jaxpr(chained)(*_chained_types(896))
+        algebra.rewritten_program(closed)
+        first, second = weighed(closed), weighed(closed)
+    assert first and first == second, (first, second)
+    assert all(isinstance(each, grouped_matmul.Weighed) for each in first), first
+
+
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to

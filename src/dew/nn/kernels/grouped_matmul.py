@@ -602,7 +602,7 @@ def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     built: a collection JAX keys every trace on by its identity (`dew._cache.KERNEL_BOUND`), a held one's too,
     so the block traces each afresh and reads its own trace's calls."""
     bound = _Bound()
-    with weighed_facts(), _cache.KERNEL_BOUND(bound):
+    with _cache.KERNEL_BOUND(bound):
         try:
             yield bound.found
         finally:

@@ -1408,7 +1408,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
     with _cache.collecting_as_stated():
         context = options.trace_context(facts_apart=True)
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
-            tuple(sorted(np.geterr().items())), pullbacks, settled)
+            _cache.collectors_key(), tuple(sorted(np.geterr().items())), pullbacks, settled)
 
 
 def _pullbacks(*held) -> tuple[Callable, ...]:
