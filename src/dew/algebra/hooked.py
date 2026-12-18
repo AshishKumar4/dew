@@ -94,13 +94,16 @@ class _Reached(NamedTuple):
     """A pullback stating its call with a hook as an equation of a body runs it (`_reached`): the equation's
     result that is its first, its other results in their order (`rest`), the values the equation reads
     (`inputs`), its call with a hook (`call(chain, first, sides, outputs, *inputs, *side values)`: the
-    hook's outputs, then `rest`'s), and what keys that call beside the region's structure (`identity`)."""
+    hook's outputs, then `rest`'s), and what keys that call beside the region's structure (`identity`);
+    `viewed` where the call returns its rank-2 result through its rows' view (`_row_view`: a projection's
+    rows flattened in a manual mesh's map and laid back in it), its consumers that view's."""
 
     first: jcore.Var
     rest: tuple[jcore.Var, ...]
     inputs: tuple[jcore.Var, ...]
     call: Callable
     identity: Hashable
+    viewed: bool = False
 
 
 def _reached(equation: jcore.JaxprEqn) -> _Reached | None:
@@ -192,32 +195,57 @@ def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> _Reached | No
     out = [index for index, var in enumerate(body.outvars) if var is last]
     if len(out) != 1 or any(last in each.invars for each in body.eqns):
         return None
+    viewed = any(step.primitive is jax.lax.reshape_p for step in path)
+    if viewed and _rows_split(equation, out[0], len(shape_of(last))) is None:
+        return None
     rest = tuple(var for index, var in enumerate(equation.outvars) if index != out[0])
     call = functools.partial(_held_call, equation, body, place, inner, path, out[0])
-    return _Reached(equation.outvars[out[0]], rest, inputs, call, ("held", inner.identity, out[0]))
+    return _Reached(equation.outvars[out[0]], rest, inputs, call, ("held", inner.identity, out[0]), viewed)
 
 
 def _passed(equation: jcore.JaxprEqn, body: jcore.Jaxpr, first: jcore.Var
             ) -> tuple[tuple[jcore.JaxprEqn, ...], jcore.Var] | None:
     """The equations of `body` (`equation`'s) carrying the pullback's `first` result on unchanged to the
     value they end in, each its one reader: a sum over a manual mesh's axes that hold one device each (a
-    replicated operand's cotangent summed over the map's unsplit axes, `pvary`'s transpose), the value
-    itself; None where another reads it."""
+    replicated operand's cotangent summed over the map's unsplit axes, `pvary`'s transpose), or once its
+    rows' view (`_row_view`: a projection's rows flattened in the map laid back), the value itself; None
+    where another reads it."""
     from jax._src import shard_map
     from jax._src.lax import parallel
 
     mesh = equation.params["mesh"] if equation.primitive is shard_map.shard_map_p else None
     sums = (jax.lax.psum_p, parallel.psum_invariant_p)
-    path, current = [], first
+    path, current, viewed = [], first, False
     while (readers := [each for each in body.eqns if current in each.invars]):
         reader = readers[0]
-        if mesh is None or len(readers) != 1 or reader.primitive not in sums or len(reader.invars) != 1:
+        if len(readers) != 1:
             return None
-        if not all(isinstance(axis, str) and mesh.shape[axis] == 1 for axis in reader.params["axes"]):
+        if not viewed and reader.primitive is jax.lax.reshape_p:
+            if _row_view(reader, shape_of(current), {current}) is None:
+                return None
+            viewed = True
+        elif mesh is None or reader.primitive not in sums or len(reader.invars) != 1 or not all(
+                isinstance(axis, str) and mesh.shape[axis] == 1 for axis in reader.params["axes"]):
             return None
         path.append(reader)
         current = reader.outvars[0]
     return tuple(path), current
+
+
+def _rows_split(equation: jcore.JaxprEqn, out: int, rank: int) -> PartitionSpec | None:
+    """How a manual mesh's map (`equation`) splits its result `out`'s rows' view laid as the launch's rows
+    (`[rows, columns]`, `_viewed`): its first row dimension's split as the rows', its columns' as theirs;
+    the empty split for a call of no map; None where it splits a later row dimension (a device's rows then
+    no one block of the launch's)."""
+    from jax._src import shard_map
+
+    if equation.primitive is not shard_map.shard_map_p:
+        return PartitionSpec()
+    spec = equation.params["out_specs"][out]
+    entries = (*spec, *(None,) * (rank - len(spec)))
+    if any(entries[1:-1]):
+        return None
+    return PartitionSpec(entries[0], entries[-1])
 
 
 def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
@@ -233,6 +261,9 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     first = pullback.first
     shape, view = shape_of(first), None
+    if pullback.viewed:
+        # The call laid its rank-2 result as its rows' view itself: the consumers its view's.
+        view, shape = shape, (math.prod(shape[:-1]), shape[-1])
     # The pullback's other results, which its launch makes only as it stores the hook's: none a side of it.
     others = set(pullback.rest)
     made, chain = {first}, []
@@ -448,6 +479,9 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     params = equation.params
     spec = params["out_specs"][out]
     entries = (*spec, *(None,) * (len(shape_of(first)) - len(spec)))
+    if any(step.primitive is jax.lax.reshape_p for step in path):
+        # Each side merged as the launch's rows (`_viewed`), split as they are (`_rows_split`).
+        entries = tuple(_rows_split(equation, out, len(entries)) or ())
     others = tuple(each for index, each in enumerate(params["out_specs"]) if index != out)
     split = tuple(PartitionSpec(*(None if dim is None else entries[dim] for dim in side.spans))
                   for side in sides)
