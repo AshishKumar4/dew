@@ -59,6 +59,7 @@ from dew.nn.inspection import INSPECTED
 
 from .. import programs
 from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
+from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
@@ -126,16 +127,20 @@ from .loop_stopping import (
     RowStop,
     Stopped,
     Stopping,
+    call_units,
     compactable,
     compacted,
+    device_groups,
     exit_choice,
     exit_log_distribution,
+    gate_logit,
     gate_stop,
+    packs_documents,
     sown_switch,
     stopped_on,
     traced_once,
 )
-from .loop_window import counted_branch, cut_window, window_taken
+from .loop_window import counted_branch, counted_passes, cut_window, window_taken
 from .spanned import recomputed_pass
 
 
@@ -813,7 +818,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
-        _refuse_count(model, passes, decode=decode)
+        passes = _refuse_count(model, passes, decode=decode)
     if loop.blocks is not None and (decode or driven is not None):
         raise ValueError("a loop over several blocks runs uncached and its blocks' own passes: a decode "
                          "cache keeps one block's passes (`pass_entries`), and a caller drives one block's")
@@ -822,7 +827,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         raise ValueError("a gate on the block's output runs the coda once over its tokens' exiting states, "
                          "each exiting pass's publications its own: a coda reading the block's exits at the "
                          "coda (Loop.exit_at='coda')")
-    valid = None if (metadata := inputs.get('attention_metadata')) is None else metadata.valid
+    valid, heads, *_ = units = call_units(inputs)
     layers, gathered = model.num_layers, _block_reader(model, decode=decode)
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
@@ -839,7 +844,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             # where the passes stopped, what the stop left; each block's later passes keep their collections
             # apart from every other's (`pass_offset`).
             run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, driven=driven,
-                          refining=refining, repeated=span, block=index)
+                          refining=refining, repeated=span, block=index, units=units)
             x = run.ran(module, x, passes)
             return x, run.exited, run.left, run.stopped, run.first_exit
 
@@ -855,7 +860,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             x = model.norm(x)
     if loop.exit_gate and loop.exit_at == "block":
         # The last pass's gate reads its block output as every earlier pass's does (`gate_logit`).
-        _final_gate(model, model.exit_states(x), valid)
+        _final_gate(model, model.exit_states(x), valid, heads)
     # A collecting call runs every pass, whatever its threshold.
     threshold = None if model.is_mutable_collection(EXITS) else loop.exit_threshold
 
@@ -878,7 +883,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         x = _part(model, x, span=(end, layers), train=train, decode=decode,
                   kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
-        _final_gate(model, model.exit_states(x), valid)
+        _final_gate(model, model.exit_states(x), valid, heads)
     relay(model, taps)
     return handed_on(x) if handing and not at_block else x
 
@@ -973,38 +978,42 @@ def _integrates(plan) -> bool:
     return any(evaluation.moves != "estimate" for evaluation in plan)
 
 
-def _refuse_count(model, passes, *, decode: bool) -> None:
-    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
-    run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
-    loop = model.loop
-    known = decode and type(passes) is int
+def count_refusal(loop: Loop, *, known: bool = False) -> str | None:
+    """Why a count of passes given per call cannot run `loop`'s (`run_loop`'s `passes`, a served request's
+    `loop_passes`), a cached call's count `known` as it traces (a draft's) among them; else None."""
+    if loop.euler and not known:
+        return ("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), which "
+                "fewer passes leave short of the block's output: only a cached call's first (a draft's) do")
+    if loop.exit_threshold is not None or loop.blocks is not None:
+        return ("a count of passes given per call runs that many of one block's passes: not under an exit "
+                "threshold, which chooses each token's, or over several blocks")
+    return None
+
+
+def _refuse_count(model, passes, *, decode: bool):
+    """A count of passes given per call (`run_loop`'s `passes`, a `CheckedPasses`' own), refused where one
+    scan of every pass cannot run it (`_Passes.counted_step`), or a cached call's first passes (a draft's)."""
+    passes, floor = (passes.counts, passes.floor) if isinstance(passes, CheckedPasses) else (passes, 1)
+    loop, known = model.loop, decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
-    # A draft's first passes of an Euler loop are the short walk it asks, each a share of the loop's steps.
-    if loop.euler and not known:
-        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
-                         "which fewer passes given per call would leave short of the block's output: only a "
-                         "cached call's first passes (a draft's) take fewer")
-    # A shared cache is a cached call's: an uncached call's passes keep none.
-    if (decode and not known) or loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a loop runs a count of passes given per call uncached, or cached as a count it "
-                         "knows as it traces (a speculative draft's), over one block: not a traced count in "
-                         "decode, under an exit threshold or several blocks")
-    if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
-        raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
-                         "loop's order (`CausalTransformer.visits`): record its context over every pass")
+    if (refusal := count_refusal(loop, known=known)) is not None:
+        raise ValueError(refusal)
+    # A traced count records a drafter's taps where its request was checked no fewer (`CheckedPasses`).
+    fewest = model.drafted_passes if model.is_mutable_collection('prediction_inputs') else 1
+    if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and floor >= fewest)):
+        raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
     if known or (not loop.walk.latest and type(passes) is int):
-        return
-    if not loop.walk.latest:
-        raise ValueError(f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
-                         "evaluations, a count it knows as it traces (`_Passes.sampled`)")
+        return passes
     if captures_any_method(model):
-        raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
-                         "method's non-array return: capture the modules' calls (capture_intermediates=True)")
-    if _coda_reads_block(model):
+        raise ValueError("a count of passes given per call switches each pass on it, which returns no "
+                         "method's non-array: capture the modules' calls (capture_intermediates=True)")
+    # A cached call and a sampled walk carry the last counted pass's publications (`counted_passes`).
+    if not decode and loop.walk.latest and _coda_reads_block(model):
         raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
                          "publication of its last pass for the layers after the block, which read one")
+    return passes
 
 
 def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
@@ -1020,10 +1029,10 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
                          "none of (mutable=[REFINEMENT])")
 
 
-def _final_gate(model, states: jax.Array, valid: jax.Array | None) -> None:
+def _final_gate(model, states: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> None:
     """The last pass's exit-gate logit of its normed exit `states` (`gate_logit`, pooled and placed as every
     earlier pass's), sown into `exits` after theirs."""
-    logit = gate_logit(model, states, valid)
+    logit = gate_logit(model, states, valid, heads)
     if not model.is_initializing():
         model.sow(EXITS, 'logits', logit)
 
@@ -1516,6 +1525,8 @@ class _Passes:
     first_exit: tuple | None = None
     """What the first pass's exit run after the passes reads (`_first_exit`): its state, and the publications
     it left where the coda reads the block's (`_coda_reads_block`), else None."""
+    units: tuple = ()
+    """The call's real tokens, documents and their most a row (`loop_stopping.call_units`), derived once."""
     exits_apart: bool = dataclasses.field(init=False)
     """Whether the first pass's exit runs after the passes (`first_exit_apart`, a call keeping no cache)."""
     exiting: bool = dataclasses.field(init=False)
@@ -1546,6 +1557,7 @@ class _Passes:
     `compacted`)."""
 
     def __post_init__(self):
+        self.units = self.units or call_units(self.inputs)
         model, loop = self.model, self.loop
         self.span = loop.span(model.num_layers) if self.repeated is None else self.repeated
         self.shared = SharedPassView(self.span) if loop.shared_cache else None
@@ -1563,17 +1575,19 @@ class _Passes:
         gated = self.exit_states and (not self.decode or (loop.shared_cache and self.gates_block))
         self.stops = not self.train and loop.steps > 1 and gated
         self.halt = gate_stop(loop) if self.stops else None
-        # Scoring stopping by row runs a pass over its rows still looping alone where its call allows
+        # Scoring that stops runs a pass over its documents still looping alone where its call allows
         # (`compactable`): a decision model's scoring opens the exit passes alone
         # (`DecisionModel.exit_logits`), sown once over every row after the passes.
-        self.compacts = self.stops and not self.decode and loop.exit_by == "row"
+        self.compacts = self.stops and not self.decode
         if loop.exit_gate and loop.exit_by == "row":
-            # A row's gate pools its tokens: whole-row scoring's (`Loop.exit_by`).
+            # A row's gate pools each of its documents' tokens: whole-document scoring's (`Loop.exit_by`).
             coordinates = (None if (metadata := self.inputs.get('attention_metadata')) is None
                            else metadata.coordinates)
-            if self.decode or (coordinates is not None and coordinates.max_segments > 1):
-                raise ValueError("a row's exit gate pools the row's tokens, which in decode are the tokens "
-                                 "so far and in a packed row its documents': exit by token there "
+            if self.decode or (coordinates is not None and coordinates.max_segments > 1
+                               and not packs_documents(coordinates)):
+                raise ValueError("a row's exit gate pools each of its documents' tokens, which in decode are "
+                                 "the tokens so far and in a row whose documents continue one another or end "
+                                 "in a tail of targets no document's alone: exit by token there "
                                  "(Loop.exit_by='token')")
         _, end = self.span
         if (self.decode and self.gates_block and model.is_mutable_collection(EXITS) and loop.steps > 1
@@ -1598,26 +1612,31 @@ class _Passes:
     @property
     def valid(self) -> jax.Array | None:
         """The call's real tokens (`AttentionMetadata.valid`), None where every token is."""
-        metadata = self.inputs.get('attention_metadata')
-        return None if metadata is None else metadata.valid
+        return self.units[0]
 
-    def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None):
+    @property
+    def heads(self) -> jax.Array | None:
+        """Each slot's document by its first slot, packed (`loop_stopping.call_units`), else None."""
+        return self.units[1]
+
+    def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None, left=None):
         """Pass `step`'s exit (from 0; None inside a scan, whose view its coda writes through) from its block
         output `x`, stopped where `stop`: the state a threshold selects of it (the coda's, or under
         `exit_at='block'` the block's own; a call's own stop keeps the coda's its rule read, `selects_block`),
         its normed exit state where a head or the gate reads it (the coda run on `x` in the pass's own cache,
         `_exit_state`), and the normed block output the gate reads under `exit_at='block'` (None
         otherwise). A scan's coda reads the call's inputs and the prelude's publications `operands` hands
-        it (`stepped`'s), the call's own where None."""
+        it (`stepped`'s), the call's own where None; a pass's, those inputs and the publications `left` its
+        pass left (`left`, the last pass's where None: a counted pass's, `loop_window.counted_passes`)."""
         loop = self.loop
         x = _stopped(x, stop)
         gated = module.exit_states(x) if self.gates_block else None
         leaving = output = None
         if self.exit_outputs or loop.exit_at == "coda":
             inputs, store = (self.inputs, self.prelude) if operands is None else operands[:2]
-            leaving = (self.coda(module, x, inputs, store) if step is None else
-                       _exit_state(module, x, step, train=self.train, decode=self.decode, store=self.left,
-                                   **self.inputs))
+            leaving = (self.coda(module, x, inputs, store) if step is None else _exit_state(
+                module, x, step, train=self.train, decode=self.decode,
+                store=self.left if left is None else left, **inputs))
             output = module.exit_states(leaving)
         return (x if self.selects_block else leaving), output, gated
 
@@ -1627,15 +1646,18 @@ class _Passes:
         passes: under a threshold reading a gate on the block's output (`Loop.exit_at='block'`)."""
         return self.gates_block
 
-    def sown(self, module, output, gated, leaving=None):
-        """Publish the selected exit and, when requested, the detached refinement estimates."""
-        logit = (gate_logit(module, output if gated is None else gated, self.valid)
+    def sown(self, module, output, gated, leaving=None, ran=None):
+        """Publish the selected exit and, when requested, the detached refinement estimates; whether its pass
+        `ran` under a count given per call beside it (`_sown_exits`)."""
+        logit = (gate_logit(module, output if gated is None else gated, self.valid, self.heads)
                  if self.loop.exit_gate else None)
         if not module.is_initializing():
             if logit is not None:
                 module.sow(EXITS, 'logits', logit)
             if output is not None:
                 module.sow(EXITS, 'states', module.head_states(output))
+            if ran is not None:
+                module.sow(EXITS, 'ran', ran)
         if logit is not None and leaving is not None:
             self.exited.append((leaving, logit))
         return logit
@@ -1802,10 +1824,13 @@ class _Passes:
         (`form`): under one scan of their collections, a row of the plan a step (`scanned`), the last apart
         where the coda reads its publications or a shared cache's; a training step's, and any other, each
         traced alone over its own (`own_view`), drawing every stream it reads (its dropout's, its stochastic
-        rounding's) as each pass alone does. The state the coda reads (`integrated`)."""
+        rounding's) as each pass alone does; a traced `count`'s each switched on it (`counted_passes`). The
+        state the coda reads (`integrated`)."""
         loop = self.loop
         reads = residual_reads(loop)
-        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)[:None if count is None else count - 1]
+        traced = count is not None and not isinstance(count, int)
+        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)
+        plan = plan if count is None or traced else plan[:count - 1]
         if not plan:
             # One evaluation, its first pass: no offsets formed where none are read or sown.
             return x, first
@@ -1816,6 +1841,8 @@ class _Passes:
                              "which no evaluation of the block published: a coda reading what the block's "
                              "layers publish runs under the fixed or rising sampler")
         rows = plan_steps(plan, bank_point(first).dtype)
+        if traced:
+            return counted_passes(self, x, (first, bank_point(first)), count, walk=(first, plan, rows, reads))
         scanned = range(1, len(plan) + 1 - self.last_apart)
         latest, slope = first, bank_point(first)
         if not self.train and self.form(scanned) == "scanned":
@@ -1903,17 +1930,20 @@ class _Passes:
     def fixed(self, x, bank, count: int | None = None):
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
         when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
-        speculative draft's) runs the first passes alone, every other pass's cache as it stands."""
+        speculative draft's) runs the first passes alone, every other pass's cache as it stands; a traced one
+        each pass it may reach under a switch on it (`loop_window.counted_passes`)."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
-            # each row's exiting pass's writes (`_kept_exits`).
+            # each row's exiting pass's writes (`kept_rows`).
             if not captures_any_method(self.model):
                 return self.stopping(x, bank)
             if self.decode:
                 raise ValueError("a cached call keeps each row's exiting pass's cache by switches, which "
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
+        if count is not None and not isinstance(count, int):
+            return counted_passes(self, x, bank, count)
         loop, last_apart = self.loop, self.last_apart
         total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
@@ -1984,9 +2014,9 @@ class _Passes:
         assert halt is not None, "a loop stops by a stop (`stops`)"
         _, end = self.span
         real = jnp.ones(x.shape[:2], bool) if self.valid is None else self.valid.astype(bool)
-        stopping = Stopping(halt, loop.steps, real)
+        stopping = Stopping(halt, loop.steps, real, *self.units[1:], groups=device_groups(x.shape[0]))
         # A cached call's block cache as each row's exiting pass left it, chosen as its rows exit
-        # (`_kept_exits`).
+        # (`kept_rows`).
         chosen = self.block_cache(model) if self.decode else None
         normed_output = end == model.num_layers and model.normed_output
 
@@ -2014,7 +2044,7 @@ class _Passes:
             nonlocal chosen
             _, self.left = state
             if chosen is not None:
-                chosen = self._kept_exits(chosen, self.block_cache(model), stopping.exited[:, 0])
+                chosen = self.kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0])
 
         state = ((x, bank), self.left)
         # The passes after the stop's first read under one scan (`stop_scanned`), but where a pass's writes
@@ -2105,12 +2135,14 @@ class _Passes:
             if (run := group_layers(name)) is not None and first <= run.start and run.stop <= end})
 
     @staticmethod
-    def _kept_exits(chosen: dict, latest: dict, exited: jax.Array) -> dict:
-        """The block cache each row's exiting pass leaves (`exit_choice`, one pass a row under
-        `exit_by='row'`): `chosen`, the entries as the passes before left them for the rows already
-        `exited`, `latest`'s, this pass's, for the rest; a later call's tokens read each earlier row's
-        exiting pass's keys, values and states. One cache beside the working one, never one a pass (row
-        13059). An entry holding no row axis (a pool of pages) keeps no row's pass, and is refused."""
+    def kept_rows(chosen: dict, latest: dict, exited: jax.Array) -> dict:
+        """The block cache each row's own last pass leaves (its exiting pass, `exit_choice`, one pass a row
+        under `exit_by='row'`; the last its count reaches over a cache its passes share,
+        `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
+        already `exited` (or past their count), `latest`'s, this pass's, for the rest; a later call's tokens
+        read each earlier row's last pass's keys, values and states. One cache beside the working one, never
+        one a pass (row 13059). An entry holding no row axis (a pool of pages) keeps no row's pass, and is
+        refused."""
         batch = exited.shape[0]
 
         def kept(axis: int, held, last):
@@ -2118,9 +2150,10 @@ class _Passes:
             if last is held or last.ndim <= axis:
                 return last
             if last.shape[axis] != batch:
-                raise ValueError("a cached call skipping its passes keeps each row's exiting pass's cache, "
-                                 f"and an entry of shape {last.shape} holds no row of its {batch}: a pool of "
-                                 "pages; serve a looped decoder's early exit over a dense cache")
+                raise ValueError("a cached call keeping each row's own last pass's cache (an early exit's, "
+                                 "a count's over a cache its passes share) keeps it by its rows, and an "
+                                 f"entry of shape {last.shape} holds no row of its {batch}: a pool of pages; "
+                                 "serve it over a dense cache")
             rows = exited.reshape(*(1,) * axis, batch, *(1,) * (last.ndim - axis - 1))
             return jnp.where(rows, held, last)
         def entry(name: str, entries):
@@ -2330,7 +2363,7 @@ class _Passes:
         (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
-            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
+            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid, self.heads))
         return x, bank
 
     def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None, ran=None):
@@ -2430,7 +2463,7 @@ def _carried(carry):
     return carry
 
 
-def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.Array, jax.Array]]:
+def _sown_exits(model, leavings, outputs, gated, ran, valid, heads) -> list[tuple[jax.Array, jax.Array]]:
     """The scanned passes' exits (`_Passes.scanned`), their states a threshold selects `leavings` (None where
     no threshold reads them), their normed outputs `outputs` (None where no head reads them) and the states
     their gate reads `gated` (None where it reads the outputs: `Loop.exit_at`), stacked on a leading pass
@@ -2442,7 +2475,7 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     rows set a pass axis before a batch split over a mesh, and its kernel's gradient, summed over every
     pass's rows at once, rounded apart from the loop of that many passes past check 1 (row 15977)."""
     read = outputs if gated is None else gated
-    logits = ([gate_logit(model, read[index], valid) for index in range(read.shape[0])]
+    logits = ([gate_logit(model, read[index], valid, heads) for index in range(read.shape[0])]
               if model.loop.exit_gate else None)
     if not model.is_initializing():
         for index in range(read.shape[0]):
@@ -2455,27 +2488,9 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     return [] if logits is None or leavings is None else list(zip(leavings, logits, strict=True))
 
 
-def gate_logit(model, output: jax.Array, valid: jax.Array | None) -> jax.Array:
-    """The exit gate's logit `[..., B, S, 1]` of a pass's normed exit states `output` `[..., B, S, D]`:
-    each token's (`Loop.exit_by='token'`), or one a row, the gate of the row's mean over its real tokens
-    (`valid`, every token where None) broadcast over the row (`'row'`): the hazard the exit objective
-    trains and a threshold reads, alike."""
-    if model.loop.exit_by == "token":
-        return model.early_exit_gate(output)
-    # Over the tokens' axis, a scan's passes stacked before it alike.
-    wide = at_least_fp32(output.dtype)
-    # Selected, not weighed: a padding token's state is unspecified (`AttentionMetadata.valid`), a NaN among
-    # them, whose product with zero is NaN.
-    real = (jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool))[..., None]
-    pooled = jnp.sum(jnp.where(real, output.astype(wide), 0), axis=-2, keepdims=True) / jnp.maximum(
-        jnp.sum(real, axis=-2, keepdims=True).astype(wide), 1)
-    return jnp.broadcast_to(model.early_exit_gate(pooled.astype(output.dtype)), (*output.shape[:-1], 1))
-
-
 def _exited(exited, last, threshold: float) -> tuple[jax.Array, jax.Array]:
     """Each token's exiting pass's state (`exit_choice`), from the earlier passes' `(state, gate logit)`
     and the last pass's state, which a token none of them exits takes, and that pass, 1-based `[B, L]`."""
     choice = exit_choice([logit for _, logit in exited], threshold)
     leaving = jnp.stack([state for state, _ in exited] + [last])
-    return (jnp.take_along_axis(leaving, choice[None, ..., None], axis=0)[0],
-            choice.astype(jnp.int32) + 1)
+    return (jnp.take_along_axis(leaving, choice[None, ..., None], axis=0)[0], choice.astype(jnp.int32) + 1)

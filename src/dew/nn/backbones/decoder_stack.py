@@ -279,17 +279,19 @@ class Loop:
     time (a loss weighing each pass's exit through its coda) has not seen
     unless trained so; a loss that weighs every pass still runs each pass's
     coda for its head. `exit_by`
-    pools it: each token's own hazard, causal (`'token'`), or one a row, the
-    gate of the row's exit states' mean over its real tokens
-    (`AttentionMetadata.valid`), every token of the row exiting at its pass
-    (`'row'`): whole-row scoring's (a decision's), whose later tokens decide
-    its earlier ones' passes, refused where a token is scored causally (an
-    LM's loss, `LMObjective`), in a packed row (its documents' tokens would
-    decide each other's) and in decode (its row is the tokens so far).
+    pools it: each token's own hazard, causal (`'token'`), or one a document, the
+    gate of the document's exit states' mean over its real tokens
+    (`AttentionMetadata.valid`), every token of it exiting at its pass
+    (`'row'`: a row's, each of a packed row's documents' its own): whole-
+    document scoring's (a decision's), whose later tokens decide its earlier
+    ones' passes, refused where a token is scored causally (an LM's loss),
+    in a row whose documents continue one another or end in a tail of
+    targets, and in decode (its row is the tokens so far).
     Under `exit_threshold` scoring (no cache, no training) stops its passes
     once every real token has exited (`looping._Passes.stopping`), its output
-    unchanged, and under `exit_by='row'` it runs each later pass over the rows
-    still looping alone, gathered into a smaller batch (`loop_stopping.compacted`).
+    unchanged, each later pass run over the documents still looping alone, each
+    at its own slots, repacked into the fewest rows of its device's
+    (`loop_stopping.compacted`).
     A cached call of one token a row skips passes only under `shared_cache`
     and `exit_at='block'`, each row's cache its token's exiting pass's writes
     and the coda's cache its one run's; a call of several tokens, and a loop

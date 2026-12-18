@@ -30,6 +30,7 @@ from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
+from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
 from dew.nn.kernels.options import (
@@ -67,9 +68,11 @@ from dew.sampling.guided import Grammar
 from dew.sampling.strategies import DecoderState, Speculative, block_step, row_step
 from dew.sampling.text import (
     adapter_field,
+    counted,
     decode_ops,
     drafting_depths,
     empty_cache,
+    passes_floor,
     prefill_state,
     rounding_keys,
 )
@@ -99,7 +102,9 @@ class Slots:
     row's PRNG key data. `automaton` is each row's grammar state under a
     guided policy, zero (the start) on admission, and unread otherwise.
     A row's adapter of an adapter set's model rides its decoder state
-    (`DecoderState.adapters`), -1 in a free slot.
+    (`DecoderState.adapters`), -1 in a free slot. `passes` is each row's
+    count of a looped model's passes, its request's (`Admission.passes`),
+    which a step reads where it runs each row at its own (`Dense.counted`).
     """
 
     decoder: DecoderState
@@ -110,6 +115,7 @@ class Slots:
     active: jax.Array
     keys: jax.Array
     automaton: jax.Array
+    passes: jax.Array
 
 @struct.dataclass
 class Admission:
@@ -121,7 +127,8 @@ class Admission:
     step, and `history` with `history_valid` is their whole prompt
     right-aligned in `capacity` slots, for the transforms to read. `adapters`
     is each row's adapter, its place in an adapter set's names, -1 for the
-    base model alone (`DecoderState.adapters`). `prefilled`, where the server
+    base model alone (`DecoderState.adapters`), and `passes` its count of a
+    looped model's passes, its request's or the loop's own (`Slots.passes`). `prefilled`, where the server
     prefills on a mesh of its own (`Server.from_task`'s `prefill_mesh`), is
     the rows' prefilled decoder state and their real slots that program
     left (`Dense.rows_prefilled`), moved to the decoding mesh; None, the
@@ -137,6 +144,7 @@ class Admission:
     history: jax.Array
     history_valid: jax.Array
     adapters: jax.Array
+    passes: jax.Array
     prefilled: tuple[DecoderState, jax.Array] | None = None
 
 
@@ -145,7 +153,9 @@ class Draws:
     """What one step drew, per slot: its tokens, `[slots, emitted]`, one a
     step or a speculative block's slots, which of them the row kept, whether
     a criterion finished the row and whether one that ends a row did
-    (`decoding.Finish`), and both likelihoods of each token."""
+    (`decoding.Finish`), and both likelihoods of each token, and where the server's policy asks for them,
+    each token's distribution's likeliest tokens and their log-probabilities, `[slots, emitted, head]`
+    (`Sampling.head`)."""
 
     token: jax.Array
     drawn: jax.Array
@@ -153,6 +163,8 @@ class Draws:
     ended: jax.Array
     behavior: jax.Array
     raw: jax.Array
+    head_ids: jax.Array | None = None
+    head_log_probs: jax.Array | None = None
 
 
 def _base_rows(model: nn.Module, rows: int) -> jax.Array | None:
@@ -190,16 +202,25 @@ class StateTypes:
 
 
 def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: Admission,
-                   plan: Speculative | None, prng: str, progress: Progress = END
+                   plan: Speculative | None, prng: str, progress: Progress = END, counted: bool = False
                    ) -> tuple[DecoderState, jax.Array]:
     """The admitted prompts' own decoder state, their rows prefilled over a fresh cache at their bucket
     width, and their real slots: a dense admission's prefill (`Dense.rows_prefilled`), each row's keys
-    of `prng`'s implementation, its prediction depths' where `plan` drafts."""
+    of `prng`'s implementation, its prediction depths' where `plan` drafts, each row at its own count of
+    a looped model's passes where `counted` (`Dense.counted`)."""
     narrow = cache_sized(model, admission.prompts.tokens.shape[1])
     ops = decode_ops(narrow, params, pad_id, drafting_depths(model, plan), progress)
     rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=prng))
     return prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
-                         adapters=_rows_of(model, admission))
+                         adapters=_rows_of(model, admission),
+                         passes=_checked(model, plan, admission.passes) if counted else None)
+
+
+def _checked(model: nn.Module, plan: Speculative | None, counts: jax.Array) -> CheckedPasses:
+    """The rows' `counts` of a looped model's passes where a step runs each at its own (`Dense.counted`):
+    each its request's, the server's checked no fewer than a decode under `plan` runs (`passes_floor`,
+    `Server._own_passes`), or the loop's own."""
+    return CheckedPasses(counts, passes_floor(model, plan)[0])
 
 
 def admitted_types(model: nn.Module, params: Variables, pad_id: int, admission: Admission,
@@ -249,7 +270,7 @@ def opened(model: nn.Module, params: Variables, pad_id: int, slots: int, capacit
                  jnp.zeros((slots,), jnp.int32), jnp.zeros((slots,), jnp.int32),
                  jnp.zeros((slots,), bool),
                  jnp.zeros((slots, *keys.shape), keys.dtype),
-                 jnp.zeros((slots,), jnp.int32))
+                 jnp.zeros((slots,), jnp.int32), jnp.zeros((slots,), jnp.int32))
 
 
 def _placed(resident: jax.Array, incoming: jax.Array, rows: jax.Array, groups: int,
@@ -303,7 +324,7 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
                  place(state.valid, jnp.pad(admission.history_valid, padding)),
                  place(state.step, fresh), place(state.budget, admission.budgets),
                  place(state.active, real & admission.final), place(state.keys, admission.keys),
-                 place(state.automaton, fresh))
+                 place(state.automaton, fresh), place(state.passes, admission.passes))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -319,7 +340,11 @@ class Dense:
     row's drafting state; None, a token a step. `prng` is the PRNG
     implementation of the rows' keys, the default as the rows were made: a
     step reads their key data as keys of it, and its program is keyed by it,
-    as JAX's trace cache does not key on the default.
+    as JAX's trace cache does not key on the default. `counted` runs each row
+    at its own count of a looped model's passes (`Slots.passes`), every
+    forward switching each later pass on the rows' counts: the program a
+    server steps while a request of its rows gives one (`Server.submit`'s
+    `loop_passes`), every pass run in one program without a switch else.
     """
 
     groups: int = 1
@@ -327,6 +352,7 @@ class Dense:
     continuing: bool = False
     plan: Speculative | None = None
     prng: str = dataclasses.field(default_factory=lambda: str(jax.config.jax_default_prng_impl))
+    counted: bool = False
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -352,7 +378,7 @@ class Dense:
                        progress: Progress = END) -> tuple[DecoderState, jax.Array]:
         """What `prefilled` seats, which a server that prefills on a mesh of its own runs there and moves
         (`Admission.prefilled`): `rows_prefilled`."""
-        return rows_prefilled(model, params, pad_id, admission, self.plan, self.prng, progress)
+        return rows_prefilled(model, params, pad_id, admission, self.plan, self.prng, progress, self.counted)
 
 
 def _prefilled_rows(model: nn.Module, params: Variables, pad_id: int, placement: Dense, admission: Admission,
@@ -385,7 +411,7 @@ class Paged:
 
     `mixed` runs the admitting step as one forward, as `Dense.mixed` does;
     `continuing` pieces (chunks, or a shared prefix's pages) read their
-    row's earlier keys; `plan` and `prng` are `Dense`'s.
+    row's earlier keys; `plan`, `prng` and `counted` are `Dense`'s.
     """
 
     groups: int = 1
@@ -393,6 +419,7 @@ class Paged:
     continuing: bool = False
     plan: Speculative | None = None
     prng: str = dataclasses.field(default_factory=lambda: str(jax.config.jax_default_prng_impl))
+    counted: bool = False
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -420,8 +447,9 @@ class Paged:
             state.decoder.cache, allocated, admission.cursors, tables=admission.tables,
             rows=lambda path, leaf: _taken(leaf, admission.slots, self.groups, row_axis(path)))
         ops = decode_ops(model, params, pad_id, drafting_depths(model, self.plan), progress)
+        counts = _checked(model, self.plan, admission.passes) if self.counted else None
         fresh, real = prefill_state(model, params, admission.prompts, ops, cache=cache, progress=progress,
-                                    adapters=adapters)
+                                    adapters=adapters, passes=counts)
 
         def merged(path: tuple[jax.tree_util.KeyEntry, ...], resident: jax.Array,
                    updated: jax.Array) -> jax.Array:
@@ -439,9 +467,10 @@ Placement = Dense | Paged
 def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,
               admission: Admission | None, transforms: tuple[LogitsTransform, ...],
               stopping: decoding.Finishing, grammar: Grammar | None,
-              progress: Progress = END) -> tuple[Slots, Draws]:
+              progress: Progress = END, head: int = 0) -> tuple[Slots, Draws]:
     """One iteration: admit, feed every drawing row its last draw, then every active row draws, every
-    forward at the run's `progress` (`Server.progress`).
+    forward at the run's `progress` (`Server.progress`), each draw recording `head` of its distribution's
+    likeliest tokens (`Sampling.head`).
 
     This is `strategies._sample_rows`'s step over rows that carry their own
     budget, so a row that stops or spends its budget goes inactive while the
@@ -453,7 +482,8 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
     speculative blocks runs `_speculated` instead.
     """
     if placement.plan is not None:
-        return _speculated(model, params, pad_id, placement, state, admission, transforms, stopping, progress)
+        return _speculated(model, params, pad_id, placement, state, admission, transforms, stopping, progress,
+                           head)
     mixed = admission is not None and placement.mixed
     if mixed:
         assert admission is not None
@@ -484,7 +514,7 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
     view = StepState(state.tokens, state.valid, state.step, state.active,
                      jax.random.wrap_key_data(state.keys, impl=placement.prng), prompt_width=capacity,
                      budget=state.budget)
-    drew = row_step(view, decoder.logits, decoding.chain(transforms), decoding.finish(stopping),
+    drew = row_step(view, decoder.logits, decoding.chain(transforms, head), decoding.finish(stopping),
                     None if grammar is None else (grammar, state.automaton))
     drawn = state.active
     stopped = drawn & drew.finished.done
@@ -492,14 +522,16 @@ def _advanced(model: nn.Module, params: Variables, pad_id: int, placement: Place
     # A row stops at its own budget here, where `Sample` scans one budget for every row.
     return (Slots(decoder, committed.tokens, committed.valid, committed.step, state.budget,
                   drawn & ~stopped & (committed.step < state.budget), state.keys,
-                  state.automaton if drew.automaton is None else drew.automaton),
+                  state.automaton if drew.automaton is None else drew.automaton, state.passes),
             Draws(drew.token[:, None], drawn[:, None], stopped, drawn & drew.finished.ended,
-                  drew.behavior[:, None], drew.raw[:, None]))
+                  drew.behavior[:, None], drew.raw[:, None],
+                  *((None, None) if drew.head is None
+                    else (drew.head.ids[:, None], drew.head.log_probs[:, None]))))
 
 
 def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Placement, state: Slots,
                 admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-                stopping: decoding.Finishing, progress: Progress = END) -> tuple[Slots, Draws]:
+                stopping: decoding.Finishing, progress: Progress = END, head: int = 0) -> tuple[Slots, Draws]:
     """One iteration of a server whose rows draw speculative blocks (`Dense.plan`): admit, then every
     active row drafts, verifies and emits a block (`block_step`) within its own budget, every forward at
     the run's `progress`. A row's cache holds every token it emitted but its last, which its block feeds
@@ -516,13 +548,15 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                      jax.random.wrap_key_data(state.keys, impl=placement.prng), prompt_width=capacity,
                      budget=state.budget)
     block = block_step(state.decoder, view, jnp.zeros_like(view.active), plan, ops,
-                       decoding.chain(transforms), decoding.finish(stopping), state.budget)
+                       decoding.chain(transforms, head), decoding.finish(stopping), state.budget)
     drawn, kept = state.active, block.kept
     committed = block.step
     return (Slots(block.state, committed.tokens, committed.valid, committed.step, state.budget,
-                  committed.active, state.keys, state.automaton),
+                  committed.active, state.keys, state.automaton, state.passes),
             Draws(block.tokens, kept & drawn[:, None], drawn & block.stopped, drawn & block.terminated,
-                  jnp.where(kept, block.behavior, 0.0), jnp.where(kept, block.raw, 0.0)))
+                  jnp.where(kept, block.behavior, 0.0), jnp.where(kept, block.raw, 0.0),
+                  *((None, None) if block.head is None
+                    else block.head.kept(kept & drawn[:, None]))))
 
 
 def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Placement, decoder: DecoderState,
@@ -543,6 +577,10 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
     real = jnp.concatenate([fed, valid.reshape(-1)])
     scored = jnp.concatenate([jnp.arange(rows), rows + jnp.arange(pieces) * width + width - 1])
     fields = admission.prompts.token_fields
+    # Each row's count of a looped model's passes where the step runs them (`Dense.counted`), an admitted
+    # row's its request's: each token at its row's (`loop_window.counted_passes`).
+    counts = (None if decoder.passes is None else jax.tree.map(
+        lambda held: held.at[admission.slots].set(admission.passes, mode="drop"), decoder.passes))
 
     def grouped(name: str) -> jax.Array | None:
         """The pieces' tokens' `name` groups (`kv_cache.GROUPS`, image or block) where they carry them, -1 at
@@ -561,7 +599,7 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                           continuing=placement.continuing,
                           keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng))),
         mutable=["cache"],
-        method="states_and_logits_at", **progressed(model, progress))
+        method="states_and_logits_at", **progressed(model, progress), **counted(counts))
     held = jnp.where(fed[:, None], logits[0, :rows], decoder.logits)
     seated = jnp.where(admission.final, admission.slots, rows)
     return dataclasses.replace(decoder, cache=updated["cache"],
@@ -607,6 +645,12 @@ def split_donated(state: Slots) -> tuple[Slots, Slots]:
             jax.tree.map(lambda leaf: None if matrix(leaf) else leaf, state))
 
 
+def _with_counts(state: Slots, counts: CheckedPasses | None) -> Slots:
+    """`state` with `counts` its decoder state's rows' counts of a looped model's passes
+    (`DecoderState.passes`)."""
+    return dataclasses.replace(state, decoder=dataclasses.replace(state.decoder, passes=counts))
+
+
 def joined(resident: Slots, carried: Slots) -> Slots:
     return jax.tree.map(lambda held, other: other if held is None else held, resident, carried,
                         is_leaf=lambda leaf: leaf is None)
@@ -615,7 +659,7 @@ def joined(resident: Slots, carried: Slots) -> Slots:
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress,
+             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0,
              settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Draws]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
@@ -637,10 +681,14 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     with bodies.settled(*(jax.tree.leaves(params) if settled else ())):
 
         def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
-            return checkify.checkify(
-                lambda state, admission: _advanced(model, params, pad_id, placement, state, admission,
-                                                   transforms, stopping, grammar, progress),
-                errors=checkify.user_checks)(state, admission)
+            def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
+                # Each row's count on its decoder state for the iteration's forwards where they run it
+                # (`DecoderState.passes`), its slot's (`Slots.passes`) between iterations.
+                counts = _checked(model, placement.plan, state.passes) if placement.counted else None
+                state, draws = _advanced(model, params, pad_id, placement, _with_counts(state, counts),
+                                         admission, transforms, stopping, grammar, progress, head)
+                return _with_counts(state, None), draws
+            return checkify.checkify(iterated, errors=checkify.user_checks)(state, admission)
 
         error, (state, draws) = advanced(joined(resident, carried), admission)
         draws = jax.tree.map(lambda leaf: leaf[None], draws)
@@ -744,7 +792,8 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
 def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
-                      grammar: Grammar | None, progress: Progress) -> tuple[Formats, Step | None]:
+                      grammar: Grammar | None, progress: Progress, head: int = 0
+                      ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
 
@@ -774,7 +823,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
 
     program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
-                 transforms, stopping, grammar, progress)
+                 transforms, stopping, grammar, progress, head)
     # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
     # its compile finds by its fingerprint and runs, compiling nothing.
     stated = (*arguments, True)  # `_stepped`'s last static argument: its weights stated settled
@@ -814,9 +863,9 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
         return None
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress):
+             grammar, progress, head=0):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress)
+                     stopping, grammar, progress, head)
         return program.invoked(compiled, (*arguments, settled), {}, params, resident, carried,
                                admission, transforms, stopping, grammar, progress)
     return step
@@ -1008,11 +1057,12 @@ def dispatched(program: OuterProgram) -> Step:
     executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
     def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress):
+             grammar, progress, head=0):
         size = None if admission is None else tuple(jnp.shape(leaf) for leaf in jax.tree.leaves(admission))
-        key = (size, jax_config.trace_context())
+        # A server's head (`Sampling.head`) is one for its life, and static: a program a head.
+        key = (size, jax_config.trace_context(), head)
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress)
+                     stopping, grammar, progress, head)
         held = executables.get(key)
         if held is None:
             held = executables[key] = settled_executable(program.executable, arguments)
