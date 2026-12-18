@@ -292,7 +292,8 @@ def _column_local_gradient(depth: int = 2048, width: int = 2048):
             return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
                                epilogue=Hook(ColumnLocal(_momentum), sides))
 
-    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype) for dtype in (jnp.bfloat16, jnp.float32))
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
     return gradient, (bf16((8192, depth)), bf16((8192, width)), f32((1, depth, width)), f32((width,)),
                       f32((width,)), f32((depth,)))
 
