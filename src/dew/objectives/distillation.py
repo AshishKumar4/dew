@@ -33,10 +33,11 @@ so they must share a tokenizer, and a vocabulary mismatch is refused.
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Self
 
 import jax
 import jax.numpy as jnp
@@ -444,13 +445,18 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         recipe = _run_recipe() if self._teacher_in_recipe else None
         return {**super().training_record(), TEACHER_RECIPE: recipe}
 
-    def resumed(self, training: JSON) -> None:
-        """`Objective.resumed`: its teacher computes in a recipe where the step's did
+    def resumed(self, training: JSON) -> Self:
+        """`Objective.resumed`: a copy whose teacher computes in a recipe where the step's did
         (`saved_teacher_recipe`), one a Dew saved before the record named the teacher's recipe computed under
         one among them, so a run resumed as it was configured continues its computation, its record stating
-        that recipe again (row 17612); a new run's teacher computes in none."""
-        if isinstance(training, dict):
-            self._teacher_in_recipe = saved_teacher_recipe(training) is not None
+        that recipe again (row 17612); this one where the step's teacher computed as its does, a new run's
+        in none."""
+        in_recipe = isinstance(training, dict) and saved_teacher_recipe(training) is not None
+        if in_recipe == self._teacher_in_recipe:
+            return self
+        variant = copy.copy(self)
+        variant._teacher_in_recipe = in_recipe
+        return variant
 
     def model_variables(self, variables: Variables) -> Variables:
         """Return the student's model tree, without the teacher or the feature projections."""

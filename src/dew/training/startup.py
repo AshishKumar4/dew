@@ -299,9 +299,11 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
 
 def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", checkpoints: "Checkpoints",
                                         step: int, training: JSON) -> list[str]:
-    """Compare the admitted record with the objective at the restored rung."""
+    """Compare the admitted record with the objective at the restored rung, as a fit continuing the step runs
+    it (`Objective.resumed`)."""
+    resumed = trainer.stated_objective.resumed(training)
     return (differing_records(checkpoints.artifact(step), trainer._artifact(), None, None)
-            + training_differs(training, trainer.phase_passes.training_record(trainer.objective)))
+            + training_differs(training, trainer.phase_passes.training_record(resumed)))
 
 
 def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:

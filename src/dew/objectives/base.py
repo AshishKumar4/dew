@@ -1289,11 +1289,11 @@ class Objective(ABC, Generic[Loss, Effects]):
                 settings[name] = recorded
         return settings
 
-    def resumed(self, training: JSON) -> None:
-        """Take what a resumed step's training record states of a computation left to the step it continues,
-        before the run compares its own with it (`dew.training.restoring.admit_checkpoint`; row 17612: a
-        distillation's teacher's recipe, `DistillationObjective.resumed`). By default, none."""
+    def resumed(self, training: JSON) -> Self:
+        """The objective a fit continuing a step of training record `training` runs, a copy where the record
+        states a computation left to its step (row 17612: a distillation teacher's recipe); else this."""
         del training
+        return self
 
     @classmethod
     def _untraced(cls) -> dict[str, str]:

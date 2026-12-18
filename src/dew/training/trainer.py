@@ -382,7 +382,9 @@ class Trainer(Generic[Loss, Effects]):
                 raise ValueError("a run's numerics name its parameter dtype and loss scaling: set "
                                  "TrainerAdvanced's numerics, or its param_dtype and dynamic_scale")
             dynamic_scale, param_dtype = numerics_read(objective, self.numerics)
-        self.objective = objective
+        # The objective as handed, which a fit runs but where it resumes a step that binds a copy for it
+        # (`PhasePasses.bound`, `Objective.resumed`).
+        self.objective = self.stated_objective = objective
         # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
         self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
         if isinstance(optimizer, optax.GradientTransformation):
@@ -1239,6 +1241,9 @@ class Trainer(Generic[Loss, Effects]):
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
             plan = None
+            if admitted is None:
+                # The trainer's own objective, which a resume this fit admits binds a copy of in turn.
+                self.phase_passes.bound(self.stated_objective, self, self._compiler)
             if admitted is None and (state is None or resume == "never"):
                 step = resumed_step(self, resume)
                 admitted = Resumed(step)

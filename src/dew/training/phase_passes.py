@@ -381,6 +381,16 @@ class PhasePasses[L, E]:
         if self.current is not None:
             self.run(objective, self.current)
 
+    def bound(self, objective: Objective[L, E], *holders: Holding[L, E]) -> None:
+        """`objective` the run's own from now on (`base`), each of `holders`' too, the copies of the one
+        before it at a count let go (`built`): a resume's (`dew.training.restoring.admit_checkpoint`, the
+        objective its step continues by, `Objective.resumed`), or the trainer's own again as a fit starts
+        afresh, so a fit binds one no other fit, nor the objective its trainer was handed, holds."""
+        if objective is not self.base:
+            self.base, self.built = objective, {}
+        for holder in holders:
+            holder.objective = objective
+
     @contextlib.contextmanager
     def scoped(self, *holders: Holding[L, E]) -> Iterator[None]:
         """Each of `holders`' objective at the step's count while a step is built (`objective_for`), the one
