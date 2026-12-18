@@ -515,8 +515,11 @@ def _formed(index: Index, place: int, pullback: _Reached, chain: Sequence[_Step]
     readers = {step.at for step in chain}
     sides = {side.read: side for step in chain for side in step.sides}
     pulled = {pullback.first, *pullback.rest}
+    # A side spanning the cotangent whole, as the program reads it (its value or the cast's operand the launch
+    # would read, `_side`): the region making what the chain reads formed in its place.
+    whole = tuple(range(len(shape)))
     found = tuple(forming for side in sides.values()
-                  if side.value is side.read and shape_of(side.read) == shape
+                  if side.spans == whole and shape_of(side.read) == shape
                   and (forming := _forming(index, side.read, readers, rows, parts, columns, held, pulled)))
     made, named = {forming.read for forming in found}, []
     for side in sides.values():
