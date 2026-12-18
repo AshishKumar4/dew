@@ -447,6 +447,11 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
              for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
     moving, fill = holes(given, moves)
+    # Each operand read varying as the rows it meets (`varying_like`), so a round's pullback of it is that
+    # device's own share, the rounds' summed to the operand's type once after them (`summed_to`): a pullback
+    # of a replicated operand sums the devices itself, which summing again counted each device's share once a
+    # device (its review: a replicated scale's cotangent the expert count times its own).
+    varied = [varying_like(leaf, send) for leaf in moving]
     total_cotangent = cotangent[0]
 
     def round_of(carry):
@@ -459,17 +464,16 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
             leaves, wide, held = fill(values)
             return projecting(held, arrived, leaves, wide, runs_read)[0]
 
-        rows, pull = jax.vjp(projected_at, arrived, *moving)
+        rows, pull = jax.vjp(projected_at, arrived, *varied)
         back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
         d_arrived, *each = pull(back)
         # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
         d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
         return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
 
-    # Each sum varying as a round's share of it may, over the rows' axes and its operand's, summed to its
-    # operand's type once after the rounds (`summed_to`); the sent rows' as they are.
+    # Each sum typed as its varied operand, a round's share; the sent rows' as they are.
     zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
-             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf, send) for leaf in moving])
+             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in varied])
     _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                          (jnp.int32(1), *zeros))
     _, formed = holes(jax.tree.map(zero_from_primal, given), moves)

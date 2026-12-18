@@ -1539,7 +1539,9 @@ def test_an_overflowing_expert_exchange_holds_every_order(exchange):
     `moe._exchange_combined`, each token's row sent once a shard and its slots' weighted sums returned,
     every round past the first recomputed in its reverse (`moe._rounds`): every order, of its tokens, its
     experts' parameters and its routes' weights (row 17329's EP theme: the contracts held one round's
-    exchange alone)."""
+    exchange alone), each as the exchange's own formula, every shard's projection of a token's slots by its
+    expert's scale (`plain`): its replicated scales' gradient summed once over the shards (its review: each
+    round's pullback summed the shards, and its rounds' sum summed them again)."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn.moe import _exchange_combined, _exchange_shard
@@ -1562,13 +1564,20 @@ def test_an_overflowing_expert_exchange_holds_every_order(exchange):
         return jax.shard_map(shard, mesh=mesh, in_specs=(P("expert"), P("expert"), P(), P("expert")),
                              out_specs=P("expert"))(x, indices, scales, weights)
 
+    def plain(x, scales, weights):
+        # A slot's row its token's by its weight and its expert's scale on its shard, a combined exchange's
+        # slots summed a token.
+        scaled = weights * scales[indices % (experts // 4)]
+        return x * jnp.sum(scaled, axis=-1, keepdims=True) if combined else x[:, None] * scaled[..., None]
+
     x, direction_x = normal_draw(17331, (32, 8), (32, 8))
     scales, direction_scales = normal_draw(17332, (experts // 4,), (experts // 4,))
     weights, direction_weights = normal_draw(17333, (32, indices.shape[-1]), (32, indices.shape[-1]))
     out = jax.eval_shape(exchanged, x, scales, weights)
     (cotangent,) = normal_draw(17334, out.shape)
     assert_contract(exchanged, (x, scales, weights), (direction_x, direction_scales, direction_weights),
-                    cotangent, f"an overflowing expert exchange, {exchange}", placement="local")
+                    cotangent, f"an overflowing expert exchange, {exchange}", truth_fn=plain, plain_fn=plain,
+                    placement="local")
 
 
 def test_the_fused_router_holds_every_order():
