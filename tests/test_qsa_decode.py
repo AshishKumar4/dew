@@ -434,14 +434,15 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
 
 
 def test_a_qsa_cached_call_hiding_a_key_reads_its_kept_keys_and_no_query_by_slot_table():
-    """Row 17613: a QSA decoder's cached call of four queries over 96 slots (a speculative block's verify),
+    """Row 17613: a QSA decoder's cached call of three queries over 96 slots (a speculative block's verify),
     hiding a key (`attention_key_valid`), the work its outputs read (dead code dropped): its attention each
     query's kept keys, its windows those of the keys it sees (`_seen`), so no product reads the cache's 96
     keys (a `[B, S, 96]` mask's dense selection), and its visible keys' ranks formed once a row, so no table
-    of its queries by its slots is formed (where its gather repeated the row's slots for each query)."""
+    of its queries by its slots is formed (where its gather repeated the row's slots for each query); three,
+    so no other axis of the cache's (its scales' four) reads as its queries'."""
     from jax._src.interpreters import partial_eval
 
-    capacity, queries = 96, 4
+    capacity, queries = 96, 3
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
     ids = jnp.zeros((2, queries), jnp.int32)
     params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
