@@ -424,7 +424,71 @@ class _Roles(NamedTuple):
         return cls(prior=True, streams=read.stream, prior_stream=read.stream, last=False, last_stream=False)
 
 
+def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
+    """The read in one launch where a warpgroup walks its rows whole (`rows.row_walk`, `None` where none
+    does): a row's tiles read once for its sources' squares and query dots, all of them summed together (one
+    barrier pair a row), its scores and shares a row's own scalars, and its departure (or, `shifted`, its
+    partial's state shifted by it, rounded once) from its tiles read again, from L2 where a row is wider
+    than one tile. Its query (and its bias, anchored) a weight row's, formed from the tables beside the
+    walk, read as a row of operands each weight row serves."""
+    n, leaves = read.n, _rowed(sources)
+    query_rows = weights @ queries
+    tables = (query_rows, *((jnp.einsum("ar,rnd->and", weights, bias).reshape(-1, n * read.width),)
+                            if read.anchored else ()))
+    held = (starts, *((weights @ known,) if known is not None else ()),
+            *((valid.reshape(1, n),) if valid is not None else ()))
+    walk = rows.ColumnWalk(rowed=(*(1,) * len(leaves), 1, *((n,) if read.anchored else ())),
+                           scalars=tuple(each.shape[1] for each in held), tables=(),
+                           outputs=((1, read.dtype),), sums=2 * n, accumulated=(), held=2)
+    if read.stream or rows.row_walked(read.width, walk) is None:
+        return None
+
+    def summed(parts_read, scalars):
+        values, rest, _ = _taken(sources, parts_read)
+        query = rest[0][0]
+        yield from (v * v for v in values)
+        yield from (v * query for v in values)
+
+    def finished(totals, parts_read, scalars):
+        values, rest, state = _taken(sources, parts_read)
+        omega, *given = scalars
+        known_row = given.pop(0) if known is not None else None
+        valid_row = given.pop(0) if valid is not None else None
+        scores = []
+        for s in range(n):
+            score = totals[n + s] * jax.lax.rsqrt(totals[s] / read.width + read.eps) * read.factor
+            if known_row is not None:
+                score = score + known_row[s]
+            scores.append(score)
+        reads = [valid_row[s] > 0 for s in range(n)] if valid_row is not None else None
+        top = functools.reduce(jnp.maximum, [s if reads is None else jnp.where(reads[i], s, -jnp.inf)
+                                             for i, s in enumerate(scores)])
+        exponents = [jnp.exp(score - top) for score in scores]
+        if reads is not None:
+            exponents = [jnp.where(reads[i], e, 0.0) for i, e in enumerate(exponents)]
+        total = functools.reduce(jnp.add, exponents)
+        if read.anchored:
+            count = n if reads is None else functools.reduce(jnp.add, [jnp.where(r, 1.0, 0.0) for r in reads])
+            total = total / count
+        out = None
+        for s, v in enumerate(values):
+            share = exponents[s] / total
+            coefficient = (share * (omega[s] + rest[1][s]) - omega[s] if read.anchored
+                           else share - omega[s])
+            out = coefficient * v if out is None else out + coefficient * v
+        if read.shifted:
+            assert state is not None  # a shifted read's last source is a partial, its state read
+            out = out + state
+        return ((out,),)
+
+    return rows.row_walk((*leaves, *tables), held, summed, finished, walk, width=read.width,
+                         name=f"mixed_{read.kind}", interpret=read.interpret)
+
+
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
+    if (made := _row_forward(read, sources, weights, queries, starts, bias, known, valid)) is not None:
+        return made
+
     def counts(tile: _Tile) -> tuple:
         return ("squares", "dots") if tile.first else ("dots",)
 

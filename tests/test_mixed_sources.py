@@ -208,6 +208,10 @@ def _looped(lead: tuple, n: int, r: int, width: int = 2048) -> tuple:
 LAUNCHES = {"mixed_anchored_sums", "mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
 """An anchored read's launches, its forward's and its reverse's: each a column walk of its sources."""
 
+ROW_LAUNCHES = {"mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
+"""An anchored read's launches where a warpgroup walks its rows whole and it returns no stream: its forward
+one row walk (`rows.row_walk`), its reverse's two column walks."""
+
 
 @pytest.mark.parametrize(("chip", "sources", "rows"), [("sm100", 6, 8), ("sm103", 6, 8), ("sm103", 17, 16),
                                                       ("sm103", 3, 64)],
@@ -243,7 +247,7 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     """A looped model's training step, its later evaluations' reads each over its sources and the stream's
     partial offset (`looping._evaluation`, `attention_residuals.partial_offset`), lowered for a compile-only
     B300 at 256-wide streams: its unadapted reads walk the offset where they read it (the anchored read's
-    launches, forward and reverse); adapted, no read is a walk, each XLA's arithmetic, which fuses the offset
+    launches, its forward one row walk); adapted, no read is a walk, each XLA's arithmetic, which fuses the offset
     and the adapters' products into the read where a walk's operands and fp32 departure would be formed
     around it (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
     from flax import linen as nn
@@ -267,7 +271,7 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
     walked = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
               if call.name.startswith("mixed_")}
-    assert walked == (set() if adapters else LAUNCHES), walked
+    assert walked == (set() if adapters else ROW_LAUNCHES), walked
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():
@@ -331,28 +335,36 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
 
 
 def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count():
-    """An anchored read's sums launch (`mixed_anchored_sums`: each source's square and query dot a row)
-    compiled for a compile-only B300: a row's sums exchanged together (`scan.summed_together`), so its
-    warpgroup barriers (`BAR.SYNC`) are as many over four sources as over two, where a barrier pair a sum
-    grew with them (row 17647)."""
+    """An anchored read's forward (one row walk, `rows.row_walk`) and its reverse's sums (a column walk), each
+    a row's sums (each source's square and query dot, and their cotangents' sums) exchanged together
+    (`scan.summed_together`), compiled for a compile-only B300: each launch's warpgroup barriers (`BAR.SYNC`)
+    as many over four sources as over two, where a barrier pair a sum grew with them; its forward one launch,
+    no sums launch of its own (row 17647)."""
     from dew.nn.kernels.templates import sass
 
-    def barriers(sources: int) -> int:
+    def barriers(sources: int) -> dict[str, int]:
         values, at, operands = _operands("anchored", lead=(64,), width=WIDTH, sources=sources, shared=True)
         specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
         read = _read("anchored", at, operands, stream=False, interpret=None)
 
         def step(*sources):
-            return read(sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
+            def loss(sources, queries):
+                out, = read(sources, queries, operands["starts"], operands["bias"], operands["known"])
+                return jnp.sum(out)
+            return jax.grad(loss, argnums=(0, 1))(sources, operands["queries"])
 
         with generation.assumed("sm103"), refusals.scope():
             executable = lowered_for(step, specs, "sm103").compile()
-        listings = [sass.sass_listing(elf) for binary, elf in assembled.carried_entries(
-            assembled.executable_thunks(executable)) if binary.kernel.startswith("mixed_anchored_sums")]
-        assert len(listings) == 1 and listings[0] is not None, len(listings)
-        return listings[0].count("BAR.SYNC")
+        counted = {}
+        for binary, elf in assembled.carried_entries(assembled.executable_thunks(executable)):
+            listing = sass.sass_listing(elf)
+            assert listing is not None
+            name = binary.kernel.split("__")[0]
+            counted[name] = counted.get(name, 0) + listing.count("BAR.SYNC")
+        return counted
 
-    assert barriers(4) == barriers(2), (barriers(2), barriers(4))
+    two, four = barriers(2), barriers(4)
+    assert set(two) == set(four) == ROW_LAUNCHES and two == four, (two, four)
 
 
 def test_a_mixed_reads_walk_counts_every_row_it_walks():
