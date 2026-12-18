@@ -369,7 +369,7 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
     assert len(spilled) >= len(LAUNCHES) and not any(frame for _, _, frame in spilled), spilled
 
 
-def _partial_reverse(lead: tuple, n: int, r: int, shared: bool, chip: str, *, weighed: bool):
+def _partial_reverse(lead: tuple, n: int, r: int, chip: str, *, shared: bool, weighed: bool):
     """A sub-block's read of `n` sources, its last the stream's partial offset, shifting its stream, at a
     looped model's widths (2048, four streams a token) under `r` table rows of every row's weights (`shared`)
     or a batch row's, differentiated in every operand (its row weights too where `weighed`), every operand
@@ -401,8 +401,8 @@ def test_a_time_reads_reverse_in_its_row_weights_is_its_unweighed_row_walk(chip)
     differentiated in its row weights (row 17742): its reverse the one row walk it takes unweighed, its
     registers, frame and shared memory unchanged (the weights' cotangent its sums against each table row),
     none spilling."""
-    _, weighed = _partial_reverse((2, 64, 4), 6, 3, True, chip, weighed=True)
-    _, unweighed = _partial_reverse((2, 64, 4), 6, 3, True, chip, weighed=False)
+    _, weighed = _partial_reverse((2, 64, 4), 6, 3, chip, shared=True, weighed=True)
+    _, unweighed = _partial_reverse((2, 64, 4), 6, 3, chip, shared=True, weighed=False)
     assert "mixed_anchored_reverse" in {name for name, *_ in weighed}, weighed
     assert weighed == unweighed and not any(frame for _, _, frame, _ in weighed), (weighed, unweighed)
 
@@ -413,8 +413,8 @@ def test_a_batch_rows_reverse_in_its_row_weights_holds_no_more_than_its_unweighe
     in its row weights: no more temporaries than its reverse unweighed (row 17742's review: its column walks'
     table shares each formed the sources' fp32 cotangents whole, 54 MB against XLA's reverse of its meaning's
     7 MB, which it takes), no launch spilling."""
-    weighed, launched = _partial_reverse((2, 64, 4), 4, 64, False, chip, weighed=True)
-    unweighed, _ = _partial_reverse((2, 64, 4), 4, 64, False, chip, weighed=False)
+    weighed, launched = _partial_reverse((2, 64, 4), 4, 64, chip, shared=False, weighed=True)
+    unweighed, _ = _partial_reverse((2, 64, 4), 4, 64, chip, shared=False, weighed=False)
     held, given = (each.memory_analysis().temp_size_in_bytes for each in (weighed, unweighed))
     assert held <= given, (held, given)
     assert not any(frame for _, _, frame, _ in launched), launched

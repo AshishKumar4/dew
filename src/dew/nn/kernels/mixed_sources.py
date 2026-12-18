@@ -18,9 +18,8 @@ sub-block opened at), formed a tile at a time where its walks read it, and the r
 shifted by the departure (`shifted`), rounded once to its dtype. On a mesh, each shard reads its own whole
 rows (`norm_swiglu.whole_rows`), the tables whole on each and their gradients summed over the shards. A walk
 whose tiles (its sources', its tables' and its gradients') a thread's registers do not hold at once takes its
-sources and its table rows a share at a time (`_tiles`). The read's meaning, and the read wherever its walks
-do not run (`walks`: a CPU's, a TPU's, a float64 read's), is XLA's arithmetic of it
-(`attention_residuals.mixed_departure`, its one portable statement)."""
+sources and its table rows a share at a time (`_tiles`). Wherever its walks do not run (`walks`: a CPU's, a
+TPU's, a float64 read's) the read is XLA's arithmetic of it, its meaning (`_reference`)."""
 
 import dataclasses
 import functools
@@ -160,7 +159,7 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
 def walks(values, interpret=None) -> bool:
     """Whether a read of `values` takes its walks: on a GPU (or interpreted, `interpret`), its sources each of
     a dtype the walks compute (`norm_swiglu.DTYPES`: each load widened to float32, each store rounded). Any
-    other read is its meaning (`_meaning`): a CPU's or a TPU's, and a float64 read's at its own width, which
+    other read is its meaning (`_reference`): a CPU's or a TPU's, and a float64 read's at its own width, which
     the walks' float32 loads would round (row 17743)."""
     placed = interpret is not None or generation.backend() == "gpu"
     return placed and all(jnp.dtype(leaf.dtype) in DTYPES for leaf in _rowed(values))
@@ -192,7 +191,7 @@ def _per_shard(read, operands, axes, outputs: int) -> tuple:
 def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool,
            stream: bool, shifted: bool, interpret, walked: bool) -> tuple:
     """The read of a shard's (or a device's) operands: its walks (`_bound`) where `walked`, else its meaning
-    (`_meaning`); its outputs a tuple, each `[..., D]`."""
+    (`_reference`); its outputs a tuple, each `[..., D]`."""
     leaf = _leaves(values[0])[0]
     lead, width, n = leaf.shape[:-1], leaf.shape[-1], len(values)
     def flat(each: jax.Array) -> jax.Array:
@@ -210,7 +209,7 @@ def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: f
                          None if bias is None else bias.astype(wide),
                          None if known is None else known.astype(wide),
                          None if valid is None else valid.astype(wide))
-    out = _bound(read)(*operands) if walked else _meaning(read, *operands)
+    out = _bound(read)(*operands) if walked else _reference(read, *operands)
     return tuple(each.reshape(*lead, width) for each in out)
 
 
@@ -259,8 +258,7 @@ def _source_shares(read: _Read, dots: list, squares: list, known: list | None, r
     exponents over their mean, their count those `reads` marks: no cotangent of it), a mixture's softmax;
     `traced`, XLA's arithmetic a reverse differentiates, its scores' maximum taking no cotangent (a launch's
     own, which no autodiff reads, binds no `stop_gradient` a kernel has no lowering of). The one statement
-    of the walks' scores and shares from their sums, every walk's (their meaning's from the sources,
-    `attention_residuals.mixed_departure`)."""
+    of the read's scores and shares, every path's."""
     n = len(dots)
     inverse = [jax.lax.rsqrt(squares[s] / read.width + read.eps) for s in range(n)]
     scores = [dots[s] * inverse[s] * read.factor + (0.0 if known is None else known[s]) for s in range(n)]
@@ -288,30 +286,24 @@ def _read_shares(read: _Read, dots, squares, weights, known, valid) -> tuple[jax
     return jnp.stack(inverse, axis=-1), jnp.stack(shares, axis=-1)
 
 
-def _grouped(read: _Read, sources, weights) -> tuple[list[jax.Array], jax.Array]:
-    """A read's sources whole (`_whole`), each `[R_a, per, D]`, a weight row's rows together, beside its
-    weights `[R_a, 1, r]`: each weight row's terms (its query, known terms and bias) formed once and its rows
-    reading them broadcast, never a row's own (row 17674 review: the weights spread to every row contracted
-    the tables at the tokens' count)."""
-    return [_whole(source).reshape(-1, read.per, read.width) for source in sources], weights[:, None, :]
-
-
-def _meaning(read: _Read, sources, weights, queries, starts, bias, known, valid):
-    """The read on XLA's arithmetic at least float32 (`attention_residuals.mixed_departure`, its one portable
-    statement), each weight row's terms formed once (`_grouped`): a CPU's, a TPU's and a float64 read's
-    (`walks`), the walks' meaning, every order of their reverse past the first, and every test's measure; a
-    `Partial` formed whole in its stream's dtype, as its walks form it (`_whole`), and `shifted`, its state
-    plus the departure."""
-    from dew.nn.attention_residuals import mixed_departure
-
-    values, at = _grouped(read, sources, weights)
-    departed, weighed = mixed_departure(values, starts[0], at, queries, bias=bias, known=known, valid=valid,
-                                        norm_eps=read.eps, scaled=read.scaled, stream=read.stream)
-    departed = departed.reshape(-1, read.width)
+def _reference(read: _Read, sources, weights, queries, starts, bias, known, valid):
+    """The read on XLA's arithmetic, float32: a CPU's or a TPU's, and every test's measure."""
+    values = [_whole(source) for source in sources]
+    query = _expanded(read, weights @ queries)
+    squares = jnp.stack([jnp.sum(v * v, axis=-1) for v in values], axis=-1)
+    dots = jnp.stack([jnp.sum(v * query, axis=-1) for v in values], axis=-1)
+    _, shares = _read_shares(read, dots, squares, weights, known, valid)
+    out = jnp.zeros_like(values[0])
+    for s, v in enumerate(values):
+        share = shares[:, s, None]
+        if read.anchored:
+            share = share * (starts[0, s] + _expanded(read, weights @ bias[:, s]))
+        out = out + (share - starts[0, s]) * v
     if read.shifted:
-        departed = _wide(sources[-1].state) + departed
-    return (departed.astype(read.dtype),
-            *(() if weighed is None else (weighed.reshape(-1, read.width).astype(read.dtype),)))
+        out = _wide(sources[-1].state) + out
+    if not read.stream:
+        return (out.astype(read.dtype),)
+    return out.astype(read.dtype), _weighed(starts[0], values).astype(read.dtype)
 
 
 # -- the walked read: its forward and reverse, each column walks and a row's arithmetic between them --
@@ -594,7 +586,7 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
 
 
 def _bound(read: _Read):
-    """The read on a GPU: its walks (`_walked_forward`) bound to its meaning (`_meaning`, XLA's arithmetic
+    """The read on a GPU: its walks (`_walked_forward`) bound to its meaning (`_reference`, XLA's arithmetic
     of it), so its first-order reverse is the walks' (`_reverse`), every cotangent a caller takes among it,
     and every order past it the meaning's. A caller taking its row weights' cotangent takes the walks'
     reverse where one row walk forms it (every row's weights, a looped model's time reads' hat weights: row
@@ -602,7 +594,7 @@ def _bound(read: _Read):
     shares of the table rows each form their sources' fp32 cotangents whole, which held 54 MB where XLA's
     reverse of the meaning held 7 MB (a B300's three sources and a partial offset of 64 table rows, 2048
     wide, row 17742's review)."""
-    meaning = functools.partial(_meaning, read)
+    meaning = functools.partial(_reference, read)
 
     def value(*operands):
         return _walked_forward(read, *operands)
