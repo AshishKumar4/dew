@@ -248,11 +248,13 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
     np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
 
 
-@pytest.mark.parametrize(("kernel", "devices"), [
-    ("mosaic", 1), pytest.param(None, 2, marks=pytest.mark.mesh(devices=2))],
-    ids=["one device", "its rows split over two devices"])
+@pytest.mark.parametrize(("kernel", "devices", "trained"), [
+    ("mosaic", 1, False), pytest.param(None, 2, False, marks=pytest.mark.mesh(devices=2)),
+    pytest.param(None, 2, True, marks=pytest.mark.mesh(devices=2))],
+    ids=["one device", "its rows split over two devices", "its rows split, its weight trained"])
 def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_gradients_launch(kernel,
-                                                                                                devices):
+                                                                                                devices,
+                                                                                                trained):
     """A decoder's bf16 `Dense` projection of `[batch, sequence, hidden]` rows (`dew.nn.dense.Dense`, its
     product the template's of the rows viewed `[batch * sequence, hidden]`, `projections.dot_general`)
     differentiated through its compile point (`dew.jit`): its rows' cotangent, shaped back to
@@ -261,7 +263,9 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     taken through the rows' view (`algebra.hooked`), on an H100's launch interpreted, one device's or each
     device's own rows where a mesh splits the batch, traced as a trainer's step traces it
     (`sharded.layer_scope`: a run's layout, which maps the projection per shard, `projections.mapped_shards`,
-    its weight gathered in the map, the kernel the selector's): bitwise the step as written (`jax.jit`)."""
+    its weight gathered in the map, the kernel the selector's), its input's cotangent read through the
+    reverse tying it to its weight's (`derivatives.formed_together`, `hooked._tied`), the weight's gradient
+    too where the step trains it: bitwise the step as written (`jax.jit`)."""
     import contextlib
 
     from sharded import layer_scope
@@ -281,24 +285,29 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
                 jax.random.normal(keys[4], (batch, sequence), f32))
 
     def step(x, w, dy, residual, scale):
-        _, pull = jax.vjp(lambda x: layer.apply({"params": {"kernel": w}}, x), x)
-        (dx,) = pull(dy)
-        return ((dx.astype(f32) + residual.astype(f32)) * scale[..., None]).astype(bf16)
+        _, pull = jax.vjp(lambda x, w: layer.apply({"params": {"kernel": w}}, x), x, w)
+        dx, dw = pull(dy)
+        read = ((dx.astype(f32) + residual.astype(f32)) * scale[..., None]).astype(bf16)
+        return (read, dw) if trained else read
 
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]), ("data",),
                              axis_types=(jax.sharding.AxisType.Auto,))
     named = contextlib.nullcontext() if kernel is None else generation.chosen(grouped_matmul=kernel)
+    split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+    placed = tuple(jax.device_put(each, split) if each.shape[0] == batch else each for each in operands)
     with generation.assumed("sm90", interpreted=True), named:
         written = jax.jit(step)(*operands)
-        traced = contextlib.nullcontext() if devices == 1 else layer_scope()
-        with jax.set_mesh(mesh), traced, tuning.seen() as launches:
-            split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
-            hooked = dew.jit(step)(*(jax.device_put(each, split) if each.shape[0] == batch else each
-                                     for each in operands))
+        with jax.set_mesh(mesh), contextlib.nullcontext() if devices == 1 else layer_scope():
+            with tuning.seen() as launches:
+                hooked = dew.jit(step)(*placed)
+            if trained:
+                # The weight's gradient summed on each device's rows, then over the devices: as written there.
+                written = jax.jit(step)(*placed)
     # The hooked launches: those reading the consumers' two sides (the residual's, the row scale) in the rows'
     # view, a device's rows each.
     epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
                  if isinstance(each.op, grouped_matmul.MosaicGmm)
                  and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
     assert epilogues == {batch * sequence // devices}, launches
-    np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
+    for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
