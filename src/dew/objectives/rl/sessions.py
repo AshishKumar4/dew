@@ -1080,7 +1080,8 @@ def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int], size: int | N
     entries alone (each -1 at -inf), refused: its ids would read heads of no mass, and centering would
     correct none of them (row 17775: a masked session's heads alone gave the pack its columns)."""
     def massless(head) -> bool:
-        return head is None or not any(token >= 0 and np.isfinite(mass) for token, mass in zip(*head))
+        return head is None or not any(token >= 0 and np.isfinite(mass)
+                                       for token, mass in zip(*head, strict=True))
 
     if centered:
         headless = sorted({(chain.session, call) for chain in built
