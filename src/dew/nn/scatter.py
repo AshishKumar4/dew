@@ -33,9 +33,8 @@ def gather_positions(values: jax.Array, positions: jax.Array, *, fill: int | flo
     placed = explicit_spec(values)
     whole = whole_along(values, 1)
     index = whole_along(positions, 1)
-    kind = {} if fill is None else {"mode": "fill", "fill_value": fill}
     taken = jnp.take_along_axis(whole, index.reshape(*index.shape, *(1,) * (values.ndim - 2)), axis=1,
-                                **({"mode": mode} if mode is not None else kind))
+                                mode="fill" if fill is not None else mode, fill_value=fill)
     if placed is None or placed.spec[1] is None or positions.shape[1] != values.shape[1]:
         return taken
     return jax.sharding.reshard(taken, placed)

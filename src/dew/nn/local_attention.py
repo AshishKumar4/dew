@@ -26,15 +26,7 @@ from .documents import with_documents
 from .inputs import sequence_blocks
 from .residuals import Residual
 from .scatter import gather_positions
-from .sharding import (
-    HEADS,
-    KV_HEADS,
-    explicit_spec,
-    manual_map,
-    rows_like,
-    rows_spec,
-    sequence_shards,
-)
+from .sharding import HEADS, KV_HEADS, explicit_spec, manual_map, rows_like, rows_spec, sequence_shards
 from .visibility import same_chunk, visible
 
 
