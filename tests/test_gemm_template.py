@@ -1257,10 +1257,17 @@ def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(c
     folded = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
               and each.arguments.arguments.get("epilogue_operands")
               and each.arguments.arguments["tokens"].shape[0] == batch * ROWS]
-    # The program emits that one launch alone: no other, and none a loop over the matrices runs.
-    emitted = [eqn.primitive.name for eqn in programs.equations(program.jaxpr)
-               if eqn.primitive.name in ("pallas_call", "scan", "while")]
-    assert len(folded) == 1 and emitted == ["pallas_call"], (folded, emitted)
+    # The program emits that one launch alone: no other, and none a loop over the matrices runs (each
+    # kernel's own body opaque to XLA, `programs.bodies`).
+    def emitted(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name in ("pallas_call", "scan", "while"):
+                yield eqn.primitive.name
+            for body in programs.bodies(eqn):
+                yield from emitted(body)
+
+    assert len(folded) == 1 and list(emitted(program.jaxpr)) == ["pallas_call"], (
+        folded, list(emitted(program.jaxpr)))
 
     def truth(x, dy, momentum, decay, rows):
         return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)
