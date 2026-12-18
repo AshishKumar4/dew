@@ -277,6 +277,7 @@ def _pack_traced_region(fn, avals, target):
 
 
 def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
+    import fcntl
     import os
     import subprocess
     import threading
@@ -287,24 +288,36 @@ def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
     worker_errors: list[BaseException] = []
     fifo_path = tmp_path / "highs_gil_handshake.fifo"
     tripped_path = tmp_path / "watchdog_tripped"
-    done_path = tmp_path / "worker_done"
     os.mkfifo(fifo_path)
 
-    # Bounded external unblocker: fires only if the worker stalls or holds the GIL past 10s so a
-    # broken no-detach build fails deterministically instead of hanging pytest.
+    # Pin the FIFO pipe capacity to 4096 bytes before starting the worker. One 4-level Carry
+    # extraction writes >6 KiB of HiGHS logs (> pipe_cap + read_chunk), so kernel write()
+    # backpressure physically blocks the worker mid-call until this foreground thread acquires the
+    # GIL and drains bytes from `fd_r`.
+    read_chunk = 256
+    fd_r = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+    fd_pin: int | None = os.open(fifo_path, os.O_WRONLY)
+    f_setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", 1031)
+    f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
+    fcntl.fcntl(fd_r, f_setpipe_sz, 4096)
+    pipe_cap = int(fcntl.fcntl(fd_r, f_getpipe_sz))
+    os.set_blocking(fd_r, True)
+
+    # Bounded external unblocker: fires only if the worker stalls or deadlocks holding the GIL
+    # past 10s so a broken no-detach build fails deterministically instead of hanging pytest.
     watchdog = subprocess.Popen(
         [
-            "sh", "-c",
-            'sleep 10; : > "$2"; while [ ! -f "$3" ]; do cat "$1" >/dev/null 2>&1; done',
-            "_", str(fifo_path), str(tripped_path), str(done_path),
+            "sh", "-c", 'sleep 10; : > "$2"; cat "$1" >/dev/null 2>&1',
+            "_", str(fifo_path), str(tripped_path),
         ]
     )
 
     def _bg_exact_extract() -> None:
+        nonlocal fd_pin
         try:
             worker_out.append(
                 _rime.native_algebra_saturate_and_extract(
-                    nodes, seeds, root_bindings, eqs, depth, admitted, target, "fused",
+                    nodes, seeds, root_bindings, eqs, depth, admitted, target, "carry",
                     leaves, params, root_name="main", exact=True, exact_step_budget=0,
                     also_extract_stable=True, literals=lits, expected_roots=exp,
                     oracle_options=[("output_flag", True), ("log_file", str(fifo_path))],
@@ -313,29 +326,25 @@ def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
         except BaseException as exc:
             worker_errors.append(exc)
         finally:
-            done_path.write_bytes(b"1")
             done.set()
-            try:
-                os.close(os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK))
-            except OSError:
-                pass
+            if fd_pin is not None:
+                os.close(fd_pin)
+                fd_pin = None
 
     worker = threading.Thread(target=_bg_exact_extract)
-    step_logs: list[bytes] = []
-    mid_call_acks = 0
+    total_bytes = 0
+    mid_call_bytes = 0
     try:
         worker.start()
-        # Each HiGHS step opens `fifo_path` for writing and blocks in the kernel until this
-        # foreground thread acquires the GIL and opens `fifo_path` to read. Unblocking step 2
-        # after step 1 hits EOF is impossible unless this single native call released the GIL.
-        while not done.is_set() and not tripped_path.exists():
-            with open(fifo_path, "rb") as reader:
-                chunk = reader.read()
-            if chunk:
-                step_logs.append(chunk)
-                if not done.is_set():
-                    mid_call_acks += 1
+        while True:
+            chunk = os.read(fd_r, read_chunk)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if not done.is_set():
+                mid_call_bytes += len(chunk)
     finally:
+        os.close(fd_r)
         watchdog.terminate()
         try:
             watchdog.wait(timeout=5.0)
@@ -345,15 +354,15 @@ def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
     worker.join(timeout=15.0)
     assert not worker.is_alive(), "native extraction worker hung past bounded join timeout"
     assert not tripped_path.exists(), (
-        "bounded watchdog tripped: foreground thread could not acquire GIL to acknowledge "
-        "intermediate HiGHS steps inside the single native extraction"
+        "bounded watchdog tripped: foreground thread could not acquire GIL to drain FIFO "
+        "backpressure inside the single native extraction"
     )
     assert not worker_errors, worker_errors
     assert len(worker_out) == 1
     assert decode_checked_dag(worker_out[0]["dag"]) is not None
-    assert len(step_logs) >= 2 and mid_call_acks >= 1, (
-        f"expected >=2 acknowledged HiGHS steps mid-extraction, "
-        f"got steps={len(step_logs)}, mid_call_acks={mid_call_acks}"
+    assert total_bytes > pipe_cap + read_chunk and mid_call_bytes > 0, (
+        f"FIFO backpressure did not exceed pipe capacity ({pipe_cap}+{read_chunk}): "
+        f"total={total_bytes}, mid_call={mid_call_bytes}"
     )
 
 
