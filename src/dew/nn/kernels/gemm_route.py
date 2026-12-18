@@ -107,6 +107,30 @@ def _mosaic_route(call: tuple, product, whole: bool,
     return route
 
 
+def _beside_pays(case, rows, grouped: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> bool:
+    """Whether matrices side by side (`case`'s launch, each matrix padded to its own whole column tiles,
+    `MosaicGmm._priced`) price no slower than one product of them concatenated (their widths together,
+    padded once) and its output split into each one's, read and written apart (`joined.concatenated_dense`'s
+    plan): each launch's walk at the tile it derives (`derived_seconds`); taken where either prices nothing
+    (a target stating no rate). A site's rank of 320 beside its 4-wide inject pads to four 128-column tiles
+    where concatenated they take three."""
+    target = generation.gpu_target()
+    implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
+    beside = implementation.derived_seconds(bound, target)
+    width = sum(matrix.shape[-1] for matrix in grouped)
+    joined = jax.ShapeDtypeStruct((1, grouped[0].shape[1], width), grouped[0].dtype)
+    call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
+                               several=False, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
+    implementation, bound = grouped_matmul.grouped_case(*call, product=product, whole=whole).call.bound[
+        grouped_matmul.MosaicGmm.name]
+    concatenated = implementation.derived_seconds(bound, target)
+    if beside is None or concatenated is None or not target.memory_rate:
+        return True
+    split = 2 * rows.shape[0] * width * jnp.dtype(out_dtype).itemsize / target.memory_rate
+    return beside <= concatenated + split + (target.launch_seconds or 0.0)
+
+
 def _pin_refuses(call: tuple, launch: type = grouped_matmul.MosaicGmm) -> bool:
     """Whether a pin of Mosaic GPU's `launch` refuses `call` (`_gemm_call`'s, `tgmm_call`'s) as the launch
     resolves it (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose
@@ -558,8 +582,10 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
         # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
-        # input gradient alone was asked).
-        return None if _pin_refuses(call) else forward
+        # input gradient alone was asked) and where it prices no slower than the matrices concatenated.
+        if _pin_refuses(call) or not _beside_pays(case, rows, grouped, out_dtype, precision, whole=whole):
+            return None
+        return forward
     reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype), matrix)
                for matrix in grouped]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
