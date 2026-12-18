@@ -187,3 +187,54 @@ def test_a_ramped_run_over_another_read_resumed_over_a_global_order_restarts_or_
     with pytest.raises(PlanChanged):
         fit(ramped(compile(globally, resume="exact"), ramp), 3, "exact")
     assert int(fit(ramped(compile(globally, resume="relaxed"), ramp), 3, "relaxed").step) == 3
+
+
+def test_a_ramps_places_tell_apart_reads_its_restarts_opened_at_other_records():
+    """Two positions of a batch ramp over an elastic read that differ only in the record a restart opened its
+    read at (`Ramped.origin`), which the ramp restores two ways (`RampedStream.set_state`), are two places,
+    as every field it restores by is (`_position.place`, as `replanned` keeps them; row 17823: the origin
+    was left out of the place, and positions so differing compared as one)."""
+    import contextlib
+
+    from dew import _position
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Ramp
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+    elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
+    reading = ramped(compile(elastic, resume="relaxed"), Ramp(start=8, increment=24, samples=8))
+    with contextlib.closing(reading.train(DataPartition())) as stream:
+        next(stream)
+        saved = stream.get_state()
+    read = _position.ramped(saved)
+    assert read is not None
+    restarted = _position.encode_ramped(dataclasses.replace(read, origin=read.origin + 8))
+    assert _position.place(saved) == _position.place(_position.encode_ramped(read))
+    assert _position.place(restarted) != _position.place(saved)
+
+
+def test_a_ramp_handed_a_share_cursor_that_lost_its_plan_refuses_it_as_damaged():
+    """A batch ramp over the corpus's global order, resuming relaxed, handed a per-share read's cursor
+    (`read="streamed"`) that lost its plan (`dew_data_plan`), its counters' format and Grain iterator
+    standing: the cursor is a Dew read's, read by its own decoder and refused as damaged, never taken for
+    another lowering's position (`PlanChanged`), which a relaxed resume starts the data again past (row
+    17824: the damaged cursor was taken for a reader's own and silently discarded)."""
+    import contextlib
+    import json
+
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+    corpus = Pipeline(Memory({"x": x})).repeat().batch(32)
+    with contextlib.closing(compile(corpus, read="streamed").train(DataPartition())) as saving:
+        next(saving)
+        cursor = json.loads(saving.get_state())
+    del cursor["dew_data_plan"]
+    ramp = ramped(compile(corpus, resume="relaxed"), Ramp(start=8, increment=24, samples=8))
+    with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(ValueError) as refused:
+        resumed.set_state(json.dumps(cursor).encode())
+    assert not isinstance(refused.value, PlanChanged), refused.value

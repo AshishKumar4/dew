@@ -312,7 +312,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
             self._publish(state)
         # The position alone: the loading workers' mirror counters it carried are this read's metrics, not
         # its place (`PositionText` empties them), so every reader of an elastic read saves one position.
-        saved = {_position.PLAN: self._named_record, "counters": COUNTERS, "iterator": state}
+        saved = {_position.PLAN: self._named_record, _position.SHARE_COUNTERS: COUNTERS, "iterator": state}
         return self._position_text({_position.REPLICATED: saved} if self._replicated else saved)
 
     def _name(self, rules: Mapping[str, str]) -> None:

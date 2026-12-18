@@ -186,6 +186,10 @@ writes the same one and any process count reads it back."""
 PLAN = "dew_data_plan"
 """The key an elastic read's position holds its data plan's record under (`dew.data.plan.Plan.record`)."""
 
+SHARE_COUNTERS = "counters"
+"""The key a per-share read's cursor states its counters' format under (`dew.data.readers`), beside its plan
+(`PLAN`) and its Grain iterator: a marker of the cursor's format its plan's loss leaves standing."""
+
 
 def replicated(position: bytes) -> Mapping[str, object] | None:
     """The elastic read's position `position` holds (`REPLICATED`), or None for any other kind."""
@@ -202,8 +206,8 @@ def share_parts(held: Mapping[str, object]) -> tuple[Mapping[str, object], Mappi
     its read's own, which only a read of its lowering restores."""
     plan = record(held.get(PLAN), "saved data plan")
     integer(plan.get("version"), "saved data plan version")
-    if "counters" in held:
-        integer(held["counters"], "saved counters' format")
+    if SHARE_COUNTERS in held:
+        integer(held[SHARE_COUNTERS], "saved counters' format")
     iterator = record(held.get("iterator"), "saved Grain iterator")
     if not iterator:
         raise ValueError("the saved position's Grain iterator holds nothing, where its read writes its "
@@ -459,7 +463,9 @@ def place(position: bytes) -> Mapping[str, object]:
                            "completed": completed,
                            "plan": None if globally.plan is None else _unplaced_plan(globally.plan)}}
     if (read := ramped(position)) is not None:
-        return {RAMPED: {"source": place(read.source), "skip": read.skip, "records": read.records}}
+        # Every field its read restores by (`dew.data.ramp.RampedStream.set_state`), as `replanned` keeps
+        # them, its source's place for its bytes (row 17823: the ramp's origin was left out of its place).
+        return {RAMPED: {**dataclasses.asdict(read), "source": place(read.source)}}
     return {REPLICATED: {name: _unplaced_plan(value) if name == PLAN else value
                          for name, value in _held(position, REPLICATED).items()}}
 
@@ -535,12 +541,14 @@ def _json_object(position: bytes) -> dict | None:
 
 
 def _dew_read(position: bytes) -> bool:
-    """Whether `position` is a per-share or elastic read's of Dew's own (an object naming its plan, `PLAN`, or
-    an elastic read's envelope, `REPLICATED`), which its parser reads strictly (`per_share_read`); not a
-    reader's own cursor of another format, a handed batch's count of steps or a custom reader's, which holds
-    no plan of Dew's and is its reader's to read (row 17627's review: a share's own cursor was refused)."""
+    """Whether `position` is a per-share or elastic read's of Dew's own (an object naming its plan, `PLAN`, an
+    elastic read's envelope, `REPLICATED`, or its counters' format, `SHARE_COUNTERS`, which a cursor that lost
+    its plan still states), which its parser reads strictly (`per_share_read`, `reader_position`), a damaged
+    one refused; not a reader's own cursor of another format, a handed batch's count of steps or a custom
+    reader's, which holds no mark of Dew's and is its reader's to read (row 17627's review: a share's own
+    cursor was refused; row 17824: a share's cursor that lost its plan was taken for a reader's own)."""
     stored = _json_object(position)
-    return stored is not None and (PLAN in stored or REPLICATED in stored)
+    return stored is not None and not stored.keys().isdisjoint((PLAN, REPLICATED, SHARE_COUNTERS))
 
 
 def dew_owned(position: bytes) -> bool:
