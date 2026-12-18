@@ -475,18 +475,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # (`special_forms`), where `analysis` collects the region.
         with grouped_matmul.weighed_facts() as hooked:
             value = call()
-        return value, hooked_resident(hooked, unhooked), special_forms(hooked)
-
-    def unhooked():
-        # The bare product's call as its unfused path makes it, weighed and its routes no program's; one the
-        # call's named kernel refuses unhooked has no launch to weigh (as `gemm_route._keeps_launch` reads a
-        # call a chosen kernel refuses).
-        try:
-            with generation.routes(alone=True), grouped_matmul.bare_facts() as found:
-                bare()
-        except KernelRefused:
-            return []
-        return found
+        return value, hooked_resident(hooked, functools.partial(unhooked_facts, bare)), special_forms(hooked)
 
     def plain():
         # The product with no consumer the launch takes: its prologue alone priced; its rows' widened base
@@ -1696,6 +1685,19 @@ def _shaped(aval, on_tiles: bool):
 def _unchecked(on_tiles: bool):
     """No check of manual axes on a kernel's tiles (`_on_tiles`); the context's on whole arrays."""
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
+
+
+def unhooked_facts(bare: Callable[[], object]) -> Sequence[grouped_matmul.Weighed]:
+    """The bare product's call (`bare`, as its unfused path makes it) weighed, its routes no program's: its
+    Mosaic binding's tile whatever launch it selects (`grouped_matmul.bare_facts`), what a hooked launch's
+    residency is judged against (`hooked_resident`); none where the call's named kernel refuses it unhooked,
+    which has no launch to weigh (as `gemm_route._keeps_launch` reads a call a chosen kernel refuses)."""
+    try:
+        with generation.routes(alone=True), grouped_matmul.bare_facts() as found:
+            bare()
+    except KernelRefused:
+        return []
+    return found
 
 
 def hooked_resident(hooked: Sequence[grouped_matmul.Weighed],

@@ -94,10 +94,10 @@ print(json.dumps(_regions_told()))
 
 @COMPILES_ON_CPU
 def test_a_hooked_launchs_residency_is_judged_against_the_bare_products_mosaic_tile_whatever_it_takes():
-    """The bare product a hooked launch's residency is judged against (`fused_gemm.hooked_resident`'s
-    `unhooked`) weighs its Mosaic binding's tile where the bare call takes XLA's launch (an H100's call so
-    named: `grouped_matmul.bare_facts`), so a hooked Mosaic tile of fewer programs is refused, never passed
-    for want of the bare one's."""
+    """The bare product a hooked launch's residency is judged against (`fused_gemm.unhooked_facts`, which a
+    fused product's weighing reads) weighs its Mosaic binding's tile where the bare call takes XLA's launch
+    (an H100's call so chosen), so a hooked Mosaic tile of fewer programs is refused
+    (`fused_gemm.hooked_resident`), never passed for want of the bare one's."""
     import dataclasses
 
     from dew.nn.kernels import grouped_matmul
@@ -105,18 +105,16 @@ def test_a_hooked_launchs_residency_is_judged_against_the_bare_products_mosaic_t
     x, w = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((128, 256), jnp.bfloat16)
 
     def bare():
-        with generation.chosen(grouped_matmul="xla"), grouped_matmul.bare_facts() as found:
-            jax.eval_shape(lambda x, w: gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True), x, w)
-        return found
+        jax.eval_shape(lambda x, w: gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True), x, w)
 
-    with generation.assumed("sm90", interpreted=True):
-        (plain,) = bare()[-1:]
-        assert plain.kernel == "xla" and plain.mosaic is not None, plain
-        # A bare tile of one more program a multiprocessor than the hooked one's, on its bundle.
-        more = plain._replace(mosaic=dataclasses.replace(plain.mosaic, programs=plain.mosaic.programs + 1))
-        hooked = [grouped_matmul.Weighed("mosaic", plain.mosaic, plain.tokens)]
-        assert not fused_gemm.hooked_resident(hooked, lambda: [more])
-        assert fused_gemm.hooked_resident(hooked, bare)
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="xla"):
+        (plain,) = fused_gemm.unhooked_facts(bare)[-1:]
+    assert plain.kernel == "xla" and plain.mosaic is not None, plain
+    # A bare tile of one more program a multiprocessor than the hooked one's, on its bundle.
+    more = plain._replace(mosaic=dataclasses.replace(plain.mosaic, programs=plain.mosaic.programs + 1))
+    hooked = [grouped_matmul.Weighed("mosaic", plain.mosaic, plain.tokens)]
+    assert not fused_gemm.hooked_resident(hooked, lambda: [more])
+    assert fused_gemm.hooked_resident(hooked, lambda: [plain])
 
 
 def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
