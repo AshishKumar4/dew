@@ -2124,14 +2124,13 @@ class Trainer(Generic[Loss, Effects]):
         ranked = plan.saved_suites(paused=paused) if scored else ()
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
-        written = self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
+        self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         run.wait_for_evaluation(interval)
         if checkpoints is not None and not run.scores_compiled(rung, suites):
             # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
-            # due one above where it was written, landed or skipped for room, never written again (row 17774).
-            if not written:
-                self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
-                checkpoints.wait()
+            # due one above where it was one.
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
+            checkpoints.wait()
             if interval.resumable != current or checkpoints.lost(current):
                 # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
                 # waits for one, the run training on unscored here.
@@ -2149,24 +2148,20 @@ class Trainer(Generic[Loss, Effects]):
         return scored and evaluation_due, state
 
     def _landed_first(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position, *,
-                      due: bool, full: bool) -> bool:
+                      due: bool, full: bool) -> None:
         """The saves due at a step before it scores its validation, landed before anything there that may
         fail, the wait for a warm beside training raising its failure among them (`evaluation_faults="raise"`,
         row 17617), midway and at the run's end alike (row 17773): a persistent one where `due`, whole where
-        `full`, and a local cadence's, kept local (`_saves`). Whether a persistent save of the step was
-        written."""
-        if self.checkpoints is None or not (due or run.local_due):
-            return False
-        written = self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
-        self.checkpoints.wait()
-        return written
+        `full`, and a local cadence's, kept local (`_saves`)."""
+        if self.checkpoints is not None and (due or run.local_due):
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
+            self.checkpoints.wait()
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
-               full: bool = False) -> bool:
+               full: bool = False) -> None:
         """Resolve cadence, ranking, stopping and unconditional final saves in one place; with `full`,
-        the step's save holds the whole state and the data position, as a pause's must. Whether it wrote a
-        persistent save of the step, landed or skipped for room (`Checkpoints.written`)."""
+        the step's save holds the whole state and the data position, as a pause's must."""
         checkpoints, current = self.checkpoints, run.current
         ranking = rankings(plan.best, scores, validation=next(iter(plan.suites)) if plan.validation else None,
                            declared=plan.declared, objective=self.objective)
@@ -2181,12 +2176,16 @@ class Trainer(Generic[Loss, Effects]):
             self._display.note("Stopped: validation plateau")
             if not final:
                 # The plateau's step is the run's last, which `_wind_down` scores whole and saves (`final`).
-                return False
+                return
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
-            return False
-        persistent = (interval.last_saved != current or (final and checkpoints.lost(current))) and (
-            run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
+            return
+        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run, where a
+        # run's last waits for room (row 17774: a live evaluation's save wrote it again at once).
+        skipped = run.saved is not None and run.saved[0] == current != interval.last_saved
+        unsaved = (interval.last_saved != current and not skipped) or (final and checkpoints.lost(current))
+        persistent = unsaved and (run.checkpoint_due or candidate or full
+                                  or (final and plan.checkpoint_final))
         # A step whose local copy another save wrote (a resume's from that copy alone, the step's local
         # cadence's before its evaluation compiled on the live path) saved persistently writes that copy again
         # as one save with it, the scores published for it either tier's (rows 16520, 17772).
@@ -2194,7 +2193,7 @@ class Trainer(Generic[Loss, Effects]):
                                                    and interval.last_saved != current)
         promoted = persistent and checkpoints.local_directory is not None and held
         local = promoted or (run.local_due and run.last_local_saved != current)
-        if not persistent and scores and run.saved is not None and run.saved[0] == current:
+        if not persistent and scores and not skipped and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
         if persistent or local:
@@ -2209,7 +2208,6 @@ class Trainer(Generic[Loss, Effects]):
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
         if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
-        return persistent
 
     def _wind_down(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                    shardings: Placement[TrainState], position, profiler: Profiler | None) -> TrainState:

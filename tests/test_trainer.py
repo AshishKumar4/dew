@@ -328,9 +328,12 @@ def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_firs
     trainer = Trainer(FailingWarm(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                       advanced=dataclasses.replace(LOOSE, evaluation_faults="raise"))
     persistent = {"checkpoint_every": 2} if cadence == "persistent" else {}
-    ending = {"steps": 2, "checkpoint_final": False} if cadence.endswith("step") else {"steps": 6}
+    # The last step a stream of two batches ends on, its evaluation then the final one.
+    last = cadence.endswith("step")
+    train, ending = (val_batches(2), {"checkpoint_final": False}) if last else (Counting, {})
     with pytest.raises(RuntimeError):
-        trainer.fit(dataset(val=val_batches(3)), log_every=1, eval_every=2, **ending, **persistent)
+        trainer.fit(dataset(train=train, val=val_batches(3)), steps=6, log_every=1, eval_every=2, **ending,
+                    **persistent)
     local = [] if not tiers else sorted(int(held.name) for held in Path(checkpoints.local_path).iterdir()
                                         if held.name.isdigit())
     landed = (list(Checkpoints(str(tmp_path / "run")).committed()), local)
@@ -350,8 +353,8 @@ def test_a_local_copy_before_a_live_compile_is_one_save_with_the_steps_persisten
                       advanced=dataclasses.replace(LOOSE, tune_kernels=True))
     trainer.fit(dataset(val=val_batches(3)), steps=3, eval_every=2,
                 stop=Plateau("loss", evals=10, split="val"))
-    with Checkpoints(str(tmp_path / "run")) as persistent, Checkpoints(str(tmp_path / "run"),
-                                                                       local_directory=local) as both:
+    with Checkpoints(str(tmp_path / "run")) as persistent, Checkpoints(
+            str(tmp_path / "run"), local_directory=local, local_every=2) as both:
         published, copied = persistent.control(2), both.control(2)
     assert "plateau:val/loss" in published and copied == published, (copied, published)
 
