@@ -172,7 +172,7 @@ def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_pat
     alike (row 17694: the padding refused the journal's write)."""
     import json
 
-    from dew.objectives.rl.records import draw_record, episode_from_record, record_json
+    from dew.objectives.rl.records import episode_from_record, record_json
 
     sampling = replace(SAMPLING, head=4)
     trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)), sampling=sampling)
@@ -181,7 +181,14 @@ def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_pat
     assert collect(collector, state) == episodes
     action = episodes[0].transitions[0].action
     assert action.head_ids is not None and -1 in {index for row in action.head_ids for index in row}
-    assert draw_record(json.loads(record_json(action)), sampling) == action
+    # A real draw saved pending beside its episode, its journal reopened: the pending draw read back whole.
+    pending = EpisodeJournal(str(tmp_path / "pending"))
+    episode = episodes[0]
+    with pending.open("a cohort", "its signature", episode._binding_id) as run:
+        run.save(episode, action, b"state")
+    with pending.open("a cohort", "its signature", episode._binding_id) as run:
+        saved = run.load(episode.identity)
+    assert saved is not None and saved.pending == action and saved.episode == episode
     # A tool's own JSON naming head fields beside the draws, a flat list and nested nulls among them, kept as
     # it is (its review: every mapping holding them was read as a draw's).
     opaque = {"head_ids": [1, 2], "head_log_probs": [0.5, 0.25],
