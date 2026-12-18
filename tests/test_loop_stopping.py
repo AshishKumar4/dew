@@ -197,8 +197,8 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     from its whole row (`repacked`), its groups the data axis's devices, so its logits are those of the call
     running every pass over every row, at every real token; so too a call padding each document's last token
     on the right (`Coordinates.right_padded`), its layers routing by blocks (`Mixture.routing_block`) or not,
-    whose runs and blocks the plan and the routers read along each row (row 17681: the plan's map left the slot
-    axis split over the sequence axis and flattened it into the rows it sorted)."""
+    whose runs and blocks the plan and the routers read along each row (row 17681: the plan's map left the
+    slot axis split over the sequence axis and flattened it into the rows it sorted)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.mesh import DEFAULT_RULES, MESH_AXES

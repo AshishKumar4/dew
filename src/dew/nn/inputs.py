@@ -472,7 +472,7 @@ def numbered_blocks(tokens: Coordinates, shape: tuple[int, int], block: int) -> 
                        for x in (tokens.segments, tokens.valid))
     counted = counted_places(segments, valid, tokens.positions)
     cut = jnp.broadcast_to(jnp.arange(shape[1]) if counted is None else counted, shape) // block
-    opens = jnp.concatenate([jnp.ones((shape[0], 1), bool), cut[:, 1:] != cut[:, :-1]], axis=1)
+    opens = jnp.concatenate([jnp.ones_like(cut[:, :1], bool), cut[:, 1:] != cut[:, :-1]], axis=1)
     if segments is not None:
         real = jnp.ones(shape, bool) if valid is None else jnp.broadcast_to(valid, shape)
         opens = opens | document_starts(jnp.broadcast_to(segments, shape), real)
