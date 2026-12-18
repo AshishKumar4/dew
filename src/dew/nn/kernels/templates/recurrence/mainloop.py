@@ -1157,20 +1157,17 @@ def product_fragments(call: Call, lhs: tuple, rhs: tuple, *, rhs_transposed: boo
 
 class WalkGrid(NamedTuple):
     """A states or reverse walk's pairs as laid (`walk_lanes`): its laid `sequences`, each of `tiles` (its
-    heads', value and key blocks'), every one live where `live` (`Call.walks_live`), which its grid and the
-    work its plan counts follow at each residency (`laid`: its launch's, and its record's at each ring depth,
-    `Launch.deepened`)."""
+    heads', value and key blocks'), every one live where `live` (`Call.walks_live`)."""
 
     sequences: int
     tiles: int
     live: bool
 
     def laid(self, multiprocessors: int | None, resident: int) -> tuple[int, int | None]:
-        """Its programs at `resident` programs a multiprocessor, and where they loop the pairs its plan counts
-        (`Launch.walks`): where its pairs pass the programs the device holds at once (`cost.wave`), a wave of
-        them, which count every laid sequence's pairs where each is live, else as many whole sequences' as
-        fill the wave and at least one's, a packed row's live documents, which no plan counts; else a program
-        a pair, which take no turns (None)."""
+        """Its programs at `resident` a multiprocessor, and where they loop the pairs its plan counts: where
+        its pairs pass the programs the device holds at once (`cost.wave`), a wave of them, counting every
+        laid sequence's pairs where each is live, else as many whole sequences' as fill the wave and at least
+        one's (a packed row's live documents, which no plan counts); else a program a pair (None)."""
         wave = cost.wave(multiprocessors or None, max(resident, 1))
         pairs = self.sequences * self.tiles
         if pairs <= wave:
@@ -1218,21 +1215,20 @@ class Launch:
     walks_roles: bool = False
     """Whether its program runs its own roles (`sequence_walk`: the states and reverse walks), its producer
     lowered where it walks to its call's cap for it (`Call.producer`)."""
-    walks: int | None = None
-    """The sequence-and-tile pairs its programs take in turn where they loop (`walk_lanes`), as its plan
-    counts them; None where a program walks its own pair (`walked`)."""
     walk: WalkGrid | None = None
-    """A looping walk's pairs as laid (`walk_lanes`), whose programs and `walks` each depth's residency sets
-    (`deepened`); None for every other launch, whose grid no depth moves."""
+    """A walk's pairs as laid (`walk_lanes`), whose programs and counted pairs each depth's residency sets
+    (`walked`, `deepened`); None for every other launch, whose grid no depth moves."""
     scope: resources.Scope = dataclasses.field(kw_only=True, compare=False)
     """Its allocations at its depth (`shared_allocation`'s scope, whose bytes `shared` counts): its walked
     and once streams as staged, each at its swizzle."""
 
-    @property
-    def walked(self) -> int:
-        """Its walks as its plan counts them (`walks`), its programs' where a program walks its own: the
-        work its waves count (`template._waves`), however few programs loop over it."""
-        return self.programs if self.walks is None else self.walks
+    def walked(self, multiprocessors: int | None) -> int:
+        """The pairs its plan counts (`WalkGrid.laid`), its programs where each walks its own: the work its
+        waves count (`template._waves`), however few programs loop over it."""
+        if self.walk is None:
+            return self.programs
+        programs, walks = self.walk.laid(multiprocessors, self.resident)
+        return programs if walks is None else walks
 
     def deepened(self, stages: int, target: targets.GpuTarget) -> "Launch":
         """This launch as a trace at tiles `stages` deep on `target` records it: its plan at that depth
@@ -1248,11 +1244,10 @@ class Launch:
         plan, laid = (found[0] if found else None), ring.scope(stages)
         shared = plan.shared if plan else resources.shared_bytes(family, laid)
         resident = plan.programs if plan else 0
-        # A walk's grid and work its residency's at that depth, as a trace there lays them (`walk_lanes`).
-        programs, walks = ((self.programs, self.walks) if self.walk is None
-                           else self.walk.laid(target.multiprocessors, resident))
+        # A walk's grid its residency's at that depth, as a trace there lays it (`walk_lanes`).
+        programs = self.programs if self.walk is None else self.walk.laid(target.multiprocessors, resident)[0]
         return dataclasses.replace(self, shared=shared, stages=stages, resident=resident, ring=ring,
-                                   scope=laid, programs=programs, walks=walks)
+                                   scope=laid, programs=programs)
 
 
 PLANNED: contextvars.ContextVar[list | None] = contextvars.ContextVar("planned", default=None)
@@ -1507,8 +1502,6 @@ class Laid(NamedTuple):
     """The grid axes it claims its tiles along as it runs (`Call.claimed`), none for most launches."""
     producer: int | None
     """The registers its producer lowers to (`Call.producers`, a claimer's `CLAIMING_REGISTERS` up)."""
-    walks: int | None = None
-    """A looping walk's pairs as its plan counts them (`Launch.walks`, `walk_lanes`)."""
     walk: WalkGrid | None = None
     """A walk's pairs as laid (`Launch.walk`, `walk_lanes`)."""
 
@@ -1648,7 +1641,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                                 after_walks=after_walks, persistent=persistent, grid_names=grid_names)
     assert laid.claimed == (call.claimed(grid_names) if persistent else ()), "laid along its own grid's axes"
     (found, programs, planning, registers, allocations, scope, staging, landing, after_walks, claimed,
-     producer, walks, walk) = laid
+     producer, walk) = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
@@ -1663,7 +1656,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         scoped = scope(stages)
         record = Launch(name, programs, threads, resources.shared_bytes(family, scoped), registers, stages,
                         stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block, walks_roles, walks, walk,
+                        planning if ringed else None, consumers * reducing, block, walks_roles, walk,
                         scope=scoped)
         return functools.partial(_recorded, collected, record, out_type)
 
@@ -2332,7 +2325,7 @@ def walk_lanes(call: Call, name: str, held: Held, tiles: dict[str, int], sequenc
         walk = WalkGrid(sequences, count, call.walks_live)
         programs, walks = walk.laid(call.target.multiprocessors, laid.plan.programs if laid.plan else 1)
         if walks is not None:
-            return {"sequences": programs}, laid._replace(programs=programs, walks=walks, walk=walk), programs
+            return {"sequences": programs}, laid._replace(programs=programs, walk=walk), programs
         laid = laid._replace(walk=walk)
     return {"sequences": sequences, **tiles}, laid._replace(programs=sequences * count), None
 
