@@ -296,3 +296,28 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
         assert got.dtype == want.dtype
         np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), rtol=8e-3,
                                    atol=2e-3)
+
+
+def test_a_mixed_reads_walk_counts_every_row_it_walks():
+    """An anchored read's column walks on an H100, its programs walking many rows each: emission counts each
+    walk's work over every row it walks (its row steps marked, its launch stating them), so doubling the rows
+    doubles the work it counts, never a row a program (row 17623's undercount, the column walk's too)."""
+    from dew.nn import programs as dew_programs
+    from dew.nn.kernels import launches
+    from dew.nn.kernels.templates import emission
+
+    def counted(rows: int) -> float:
+        values, at, operands = _operands("anchored", lead=(rows,), width=2048, shared=True)
+        specs = tuple(jax.ShapeDtypeStruct(v.shape, jnp.bfloat16) for v in values)
+        read = _read("anchored", at, operands, stream=False, interpret=None)
+
+        def step(*sources):
+            return read(sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
+
+        with generation.assumed("sm90"):
+            traced = launches.priced_trace(step, *specs)
+            found = emission.launched_kernels(traced.jaxpr) or ()
+        assert found and all(eqn.primitive in dew_programs.NATIVE_KERNELS for eqn, _ in found)
+        return sum(launched.work.operations + launched.work.flops for _, launched in found)
+
+    assert counted(8192) == pytest.approx(2 * counted(4096), rel=0.05)

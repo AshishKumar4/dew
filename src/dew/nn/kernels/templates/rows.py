@@ -1410,6 +1410,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
                             for ref, rows in zip(read, walk.tables, strict=True))
 
         def step(i, accumulated):
+            i = row_step(i) if direct else i
             block = i * programs + program
             row = block if direct else block * height + jnp.arange(height)
             parts_read = tuple(tuple(at.row(ref, row, part * width) for part in range(parts))
@@ -1459,8 +1460,10 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     operands = tuple(varied_alike((*rowed, *scalars, *tables)))
     grid = (programs, tiles)
     if direct:
+        # Every program's row steps (each marked, `row_step`), a row a step a column tile and share.
+        stated = walked_rows(size * tiles * walk.groups, pl.cdiv(size, programs))
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
-                              vectors=walk.vectors, scalars=walk.registers, interpret=interpret)
+                              vectors=walk.vectors, scalars=walk.registers, interpret=interpret, stated=stated)
     else:
         launched = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
                            interpret=interpret)
