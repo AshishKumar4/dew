@@ -90,9 +90,7 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
             or tuple(sorted(summed.params["axes"])) != tuple(range(rows, len(wide)))):
         return None
     formed = parted.forming(index, value, set(), rows, parts, columns, held, written=True)
-    # Streams laid as a residual's `[batch, length, streams, width]`, the logical layout the launch places
-    # them by beside their type (`_call`).
-    if formed is None or not formed.contracts(jaxpr) or rows != 2:
+    if formed is None or not formed.contracts(jaxpr):
         return None
     squared = jaxpr.eqns[square].outvars[0]
     alone = squared not in index.escaping and index.readers.get(squared, set()) == {place}
@@ -105,7 +103,7 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     at = max((index.producer[var] + 1 for var in inputs if var in index.producer), default=0)
     if any(reader < at for var in outputs for reader in index.readers.get(var, ()) if reader not in places):
         return None
-    call = functools.partial(_call, formed, forms.aval(value).dtype,
+    call = functools.partial(_call, formed, forms.aval(value).dtype, rows,
                              None if product is None else jaxpr.eqns[product], laid is not None)
     # Its identity: the forming region and the statistic's whole chain over the region's sides, the value's
     # widening (and its flattening) kept as written where another reads it.
@@ -175,22 +173,29 @@ def _narrower(value: jcore.Var, widened) -> bool:
             and jnp.finfo(narrow).bits < jnp.finfo(wide).bits)
 
 
-def _call(formed: parted.Forming, dtype, product: jcore.JaxprEqn | None, major: bool, *values):
+def _call(formed: parted.Forming, dtype, rows: int, product: jcore.JaxprEqn | None, major: bool, *values):
     """The launch over the region's sides (`values`, the table its `product` reads last where it runs one,
     laid `[mixes, parts * columns]` where `major`, else as the product reads it), each side read by the axes
     it follows (`parted.Forming.laid`): the value and its rows' sums of squares, then the product's sums, its
     table `[mixes, parts * columns]` as `norm_swiglu.formed_statistics` takes it, which places its launch on
-    each device's own rows by the streams' type and their residual's logical layout (its `axes`), the table
-    whole on each."""
+    each device's own rows by the streams' type and the logical layout of their `rows` rows (`_row_axes`,
+    its `axes`), the table whole on each."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.kernels.templates.hooks import Hook
-    from dew.nn.sharding import RESIDUAL
 
     hook = Hook(formed.program, formed.laid(values if product is None else values[:-1]))
-    if product is None:
-        return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=RESIDUAL)
-    return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=RESIDUAL,
-                                         table=values[-1] if major else values[-1].T)
+    table = None if product is None else values[-1] if major else values[-1].T
+    return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=_row_axes(rows), table=table)
+
+
+def _row_axes(rows: int) -> tuple[str | None, ...]:
+    """The logical axes of a value of `rows` rows and its features, `[*rows, width]`, as the launches of the
+    streams' statistic and of the map's reverse place them beside its type: its rows as a call's rows lie
+    (`sharding.rows_on_mesh`: the first a batch's, the second a length's, a residual's `RESIDUAL`; a
+    flattened token's its batch's, any later row none), its features a residual's width's."""
+    from dew.nn.sharding import RESIDUAL
+
+    return (*RESIDUAL[:min(rows, 2)], *(None,) * max(rows - 2, 0), RESIDUAL[-1])
 
 
 def _flattens_rows(equation: jcore.JaxprEqn, rows: int) -> bool:
@@ -294,11 +299,9 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     streams, out = jaxpr.eqns[flattened].invars[0], jaxpr.eqns[laid_out].outvars[0]
     held_shape, wide = shape_of(streams), shape_of(laid)[0 if flipped else 1]
-    # Streams laid as a residual's `[batch, length, streams, width]` (`sharding.STREAMS`), the logical
-    # layout the kernel places them by beside their type (`stream_map.mixes_reverse`'s `axes`).
-    if (not isinstance(streams, jcore.Var) or held_shape != shape_of(out) or rows != 2
-            or len(held_shape) != rows + 2 or forms.aval(streams).dtype != forms.aval(out).dtype
-            or shape_of(vector) != held_shape[:rows] or math.prod(held_shape[rows:]) != wide):
+    if (not isinstance(streams, jcore.Var) or held_shape != shape_of(out) or len(held_shape) != rows + 2
+            or forms.aval(streams).dtype != forms.aval(out).dtype or shape_of(vector) != held_shape[:rows]
+            or math.prod(held_shape[rows:]) != wide):
         return None
     gradient = _gradient(index, scaled, row, rows, held)
     places = tuple(sorted({place, summed, rounded, laid_out, *made,
@@ -360,13 +363,14 @@ def _reverse_call(scale: float, dtype, flipped: bool, transposed: bool | None, *
     (`transposed` not None), the map's gradient as it lays it (`[parts * columns, mixes]` where
     `transposed`), one launch planning that alone (`stream_map.mixes_reverse`'s `gradient`) on each device's
     own rows, the table whole on each and its gradient summed over them, placed by the streams' type and
-    their residual's logical layout (`sharding.STREAMS`, its `axes`)."""
+    their rows' logical layout (`_row_axes`, a token's streams whole: its `axes`)."""
     from dew.nn.kernels import stream_map
-    from dew.nn.sharding import STREAMS
 
     streams, scaled, vector, laid = values[:4]
+    *rows, width = _row_axes(streams.ndim - 2)
     dstreams, dtable = stream_map.mixes_reverse(streams, scaled, vector * scale, laid.T if flipped else laid,
-                                                dtype=dtype, axes=STREAMS, gradient=transposed is not None)
+                                                dtype=dtype, axes=(*rows, None, width),
+                                                gradient=transposed is not None)
     if dtable is None:
         return (dstreams,)
     return dstreams, dtable.T if transposed else dtable

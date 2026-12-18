@@ -118,9 +118,10 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
 @pytest.mark.parametrize("axes", [
     {}, pytest.param({"fsdp": 2}, marks=pytest.mark.mesh(devices=2)),
     pytest.param({"fsdp": 2, "explicit": ("fsdp",)}, marks=pytest.mark.mesh(devices=2)),
-    pytest.param({"fsdp": 2, "tensor": 2, "explicit": ("tensor",)}, marks=pytest.mark.mesh(devices=4))],
+    pytest.param({"fsdp": 2, "tensor": 2, "explicit": ("tensor",)}, marks=pytest.mark.mesh(devices=4)),
+    {"rows": "flattened"}, {"rows": "batched"}],
     ids=["one device", "tokens split", "replicated on an Explicit mesh",
-         "tokens split, replicated on an Explicit tensor axis"])
+         "tokens split, replicated on an Explicit tensor axis", "tokens flattened", "a batched call"])
 def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch(axes):
     """A hyper-connection's write (`hyper_connections.mix_streams`: each stream the comb's mix of the streams
     plus its weight of the sublayer's output) read by the next site's mapping (`stream_mixes`: each token's
@@ -132,7 +133,9 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     (XLA's arm of it: the fused norm's kernels lower for a GPU alone); on two devices splitting the tokens,
     on two of an Explicit mesh holding every operand replicated, or on four splitting the tokens on an Auto
     axis and replicating them on an Explicit tensor axis, each device's own rows, placed by the launch
-    (`formed_statistics`' `axes`: the streams' type and their residual's logical layout). Its float32
+    (`formed_statistics`' `axes`: the streams' type and their rows' logical layout, `statistics._row_axes`);
+    its tokens flattened (`[tokens, parts, width]`, as a packed batch lays them) or the step batched
+    (`jax.vmap`: a leading row more), one launch alike. Its float32
     products summed in float32 (`precision.FP32_SUMS`), as an accelerator sums them: the map's product one
     contraction, as a GPU's step traces it, not a CPU's float64 sum of it (`precision.accumulated`)."""
     from flax import linen as nn
@@ -144,14 +147,26 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     from dew.nn import hyper_connections
     from dew.nn.kernels import norm_swiglu, tuning
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.precision import FP32_SUMS
+    from dew.nn.precision import FP32_SUMS, float32_einsum, float32_matmul, rms_statistics
     from dew.training import MeshSpec
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
+    axes = dict(axes)
+    rows = axes.pop("rows", None)
+
     def step(streams, comb, post, output, fn):
         written = hyper_connections.mix_streams(post, comb, output, streams)
         return written, hyper_connections.stream_mixes(written, fn, 1e-6)
+
+    def flattened(streams, comb, post, output, fn):
+        # The write and the map over the tokens flattened, `[tokens, parts, width]`.
+        streams, comb, post, output = (each.reshape(-1, *each.shape[2:])
+                                       for each in (streams, comb, post, output))
+        written = (post.astype(bf16)[..., None] * output[..., None, :]
+                   + float32_einsum("rjk,rjd->rkd", comb.astype(bf16), streams))
+        flat = written.reshape(written.shape[0], -1).astype(f32)
+        return written, float32_matmul(flat, fn.T) * rms_statistics(flat, 1e-6)[1]
 
     def quarters(key, shape, low, high):
         # Quarters: each product, sum and square of the step exact in bf16 or fp32 in any order of its sums.
@@ -163,6 +178,11 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
                 quarters(keys[2], streamed[:3], 0, 8),
                 quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16),
                 quarters(keys[4], (24, math.prod(streamed[2:])), -4, 4))
+    if rows == "flattened":
+        step = flattened
+    elif rows == "batched":
+        step = jax.vmap(step, in_axes=(0, 0, 0, 0, None))
+        operands = (*(jnp.stack([each, -each]) for each in operands[:4]), operands[4])
     spec = MeshSpec(**axes)
     count = math.prod(size for size in axes.values() if isinstance(size, int))
     hopper = spec.build(compile_only_gpus("sm90", count))
@@ -186,9 +206,10 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
 @pytest.mark.parametrize("axes", [
     {}, pytest.param({"fsdp": 2}, marks=pytest.mark.mesh(devices=2)),
     pytest.param({"fsdp": 2, "explicit": ("fsdp",)}, marks=pytest.mark.mesh(devices=2)),
-    pytest.param({"fsdp": 2, "tensor": 2, "explicit": ("tensor",)}, marks=pytest.mark.mesh(devices=4))],
+    pytest.param({"fsdp": 2, "tensor": 2, "explicit": ("tensor",)}, marks=pytest.mark.mesh(devices=4)),
+    {"rows": "flattened"}],
     ids=["one device", "tokens split", "replicated on an Explicit mesh",
-         "tokens split, replicated on an Explicit tensor axis"])
+         "tokens split, replicated on an Explicit tensor axis", "tokens flattened"])
 def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient(axes,
                                                                                                     products):
     """The next site's mapping (`hyper_connections.stream_mixes`: each token's streams widened, flattened and
@@ -199,7 +220,8 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     against the step as written; on two devices splitting the tokens, each device's own rows, the map's
     gradient summed over them; on two devices of an Explicit mesh holding every operand replicated, or four
     splitting the tokens on an Auto axis and replicating them on an Explicit tensor axis, the launch placed
-    by their types and their residual's logical layout (`sharding.STREAMS`), each device's rows whole.
+    by their types and their rows' logical layout (`statistics._row_axes`), each device's rows whole; its
+    tokens flattened (`[tokens, parts, width]`, as a packed batch lays them), one launch alike.
     Pulled back along the streams alone (a frozen map), its launch plans no gradient: its only output the
     streams' bf16 cotangent (`mixes_reverse`'s `gradient`). Its float32 products summed in float32
     (`precision.FP32_SUMS`), as an accelerator sums them; the same map stating TF32's products (each
@@ -221,13 +243,16 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    def tf32_mixes(streams, fn, norm_eps):
-        # `stream_mixes` stating TF32's products.
-        flat = streams.reshape(*streams.shape[:2], -1).astype(f32)
-        tf32 = jax.lax.DotAlgorithmPreset.TF32_TF32_F32
+    axes = dict(axes)
+    flattened = axes.pop("rows", None) == "flattened"
+
+    def laid_mixes(streams, fn, norm_eps):
+        # `stream_mixes` over any rows (a flattened token's too), stating TF32's products where named.
+        flat = streams.reshape(*streams.shape[:-2], -1).astype(f32)
+        tf32 = None if products == "fp32" else jax.lax.DotAlgorithmPreset.TF32_TF32_F32
         return float32_matmul(flat, fn.T, precision=tf32) * rms_statistics(flat, norm_eps)[1]
 
-    mixes = hyper_connections.stream_mixes if products == "fp32" else tf32_mixes
+    mixes = hyper_connections.stream_mixes if products == "fp32" and not flattened else laid_mixes
 
     def step(streams, fn, cotangent):
         _, pull = jax.vjp(lambda each, table: mixes(each, table, 1e-6), streams, fn)
@@ -237,7 +262,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
         _, pull = jax.vjp(lambda each: mixes(each, fn, 1e-6), streams)
         return pull(cotangent)
 
-    streamed = (2, 8, 4, 64)
+    streamed = (16, 4, 64) if flattened else (2, 8, 4, 64)
     spec = MeshSpec(**axes)
     count = math.prod(size for size in axes.values() if isinstance(size, int))
     mesh = spec.build(jax.devices()[:count]) if axes else None
@@ -245,8 +270,8 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     def drawn(seed):
         keys = jax.random.split(jax.random.key(17575 + seed), 3)
         operands = (jax.random.normal(keys[0], streamed).astype(bf16),
-                    jax.random.normal(keys[1], (24, math.prod(streamed[2:]))),
-                    jax.random.normal(keys[2], (*streamed[:2], 24)))
+                    jax.random.normal(keys[1], (24, math.prod(streamed[-2:]))),
+                    jax.random.normal(keys[2], (*streamed[:-2], 24)))
         return operands if mesh is None else jax.device_put(operands, NamedSharding(mesh, P()))
 
     hopper = spec.build(compile_only_gpus("sm90", count))
@@ -263,7 +288,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
                 if call.name.startswith("stream_map_reverse")]
     assert reverses == [["bf16"]], reverses
     wide = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"
-            and any(shape[-1:] == (math.prod(streamed[2:]),) and kind == "f32" for shape, kind in op[3])]
+            and any(shape[-1:] == (math.prod(streamed[-2:]),) and kind == "f32" for shape, kind in op[3])]
     assert not wide, wide
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
           jax.default_matmul_precision(FP32_SUMS),
