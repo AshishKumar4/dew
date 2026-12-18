@@ -53,13 +53,15 @@ def frozen_entries(step_directory: str) -> list[str]:
     return [f"{FROZEN_STORE}/{digest}" for digest in sorted(digests)]
 
 
-def stored_memory_timing(step_directory: str) -> str:
+def stored_memory_timing(step_directory: str, run_directory: str) -> str:
     """The timing a step's looped memory ran at, as the names its tables are stored under say
     (`dew.nn.pass_rules.ResidualReads.memory_timing`; row 17554): 'writer' where a leaf of a `loop_memory`
     collection of the step's model trees (its `MODEL` or `ONE_ITEM` item, or the step itself) or of a frozen
-    collection it records (`frozen_entries`) bears a name an earlier Dew gave a writer's tables
+    collection it records (`frozen_entries`, in the store of `run_directory`, the run's persistent one, which
+    a local copy's frozen collections lie in too) bears a name an earlier Dew gave a writer's tables
     (`legacy_named`), else 'reader'. What a record written before the timing was recorded reads its memory's
-    timing by (`dew.inference.tasks.with_record_memory_timing`, `Checkpoints.memory_timing`)."""
+    timing by (`dew.inference.tasks.with_record_memory_timing`, `Checkpoints.memory_timing`); read off the
+    files alone, no array or device touched."""
     from dew.nn.pass_rules import legacy_named
 
     def key(entry: JSON, name: str) -> str:
@@ -67,7 +69,7 @@ def stored_memory_timing(step_directory: str) -> str:
 
     step = epath.Path(step_directory)
     trees = [step / payload / "_METADATA" for payload in (MODEL, ONE_ITEM)] + [step / "_METADATA"]
-    trees += [step.parent / entry / "_METADATA" for entry in frozen_entries(step_directory)]
+    trees += [epath.Path(run_directory) / entry / "_METADATA" for entry in frozen_entries(step_directory)]
     for tree in trees:
         if not tree.exists():
             continue

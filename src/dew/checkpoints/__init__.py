@@ -1089,7 +1089,7 @@ class Checkpoints:
 
         def read() -> str:
             root = self.local_path if local else self.directory
-            return stored_memory_timing(str(epath.Path(root) / str(step)))
+            return stored_memory_timing(str(epath.Path(root) / str(step)), self.directory)
 
         return read() if recovery is None else self._from_holder(recovery.holders, read)
 
