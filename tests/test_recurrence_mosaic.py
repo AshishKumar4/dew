@@ -2143,9 +2143,10 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 def test_a_packed_rows_walks_fill_the_device_whatever_its_documents_bound(target):
     """A gated delta net's training call over a packed 32,768-token row (16 key and 32 value heads of 128),
     its documents unbounded (`max_segments` None: a sequence a chunk laid, 512): its states and reverse
-    walks each launch one wave of programs at most, at least half of one (`mainloop.walk_lanes`), each
-    walking its lane's live sequences in turn (`mainloop.lane_walks`): not a program a laid sequence, head
-    and value block, which launched 65,536 programs to walk a few dozen documents' few thousand tiles."""
+    walks each launch one wave of programs (`mainloop.walk_lanes`), each taking its turns of the pairs of a
+    live sequence and a head's value block (`mainloop.lane_walks`): not a program a laid sequence, head and
+    value block, which launched 65,536 programs to walk a few dozen documents' few thousand tiles, nor a lane
+    of a tile's sequences, whose whole tiles left the rest of a wave idle."""
     shape = jax.ShapeDtypeStruct
     length = 32768
     keyed = shape((1, length, 16, 128), jnp.bfloat16)
@@ -2160,7 +2161,35 @@ def test_a_packed_rows_walks_fill_the_device_whatever_its_documents_bound(target
                  for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
                  if launch.name.split("__")[0] in mainloop.WALKS}
     assert set(walks) == set(mainloop.WALKS), walks
-    assert all(wave <= 2 * programs <= 2 * wave for programs, wave in walks.values()), walks
+    assert all(programs == wave for programs, wave in walks.values()), walks
+
+
+def test_a_waves_walks_take_each_live_pair_once_and_as_many_chunks_as_each_other():
+    """A wave's walk programs (`mainloop.lane_walks`) over a table of five live sequences of 9, 7, 4, 2 and 1
+    chunks among empty ones, at three heads of two value blocks, seven programs: each pair of a live sequence
+    and a tile walked once over them all, and every program's chunks within the longest sequence's of every
+    other's (each turn of pairs a program's own place, from its far end every other turn). A lane of a
+    tile's sequences each left a wave's every program past its whole tiles none."""
+    chunks = jnp.asarray([4, 0, 9, 2, 0, 7, 1, 0], jnp.int32)
+    zeros = jnp.zeros_like(chunks)
+    table = mainloop.walks_table(zeros, chunks, jnp.arange(8, dtype=jnp.int32), zeros, zeros, zeros, zeros)
+    tiles, programs = {"heads": 3, "blocks": 2}, 7
+
+    def walked(sequence, tile):
+        return int(sequence.row), int(sequence.chunks), (int(tile["heads"]), int(tile["blocks"]))
+
+    def entry(at, column):
+        return at.get()[column]
+
+    taken, loads = [], []
+    for lane in range(programs):
+        walks = mainloop.lane_walks(table, jnp.int32(lane), programs, tiles, entry, walked)
+        mine = [walks.at(k) for k in range(int(walks.total))]
+        taken += [(row, tile) for row, _, tile in mine]
+        loads.append(sum(count for _, count, _ in mine))
+    assert sorted(taken) == sorted((row, (head, block)) for row in (0, 2, 3, 5, 6) for head in range(3)
+                                   for block in range(2)), taken
+    assert max(loads) - min(loads) <= 9, loads
 
 
 @lowers('sm100')
