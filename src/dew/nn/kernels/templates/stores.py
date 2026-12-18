@@ -165,8 +165,7 @@ def chunk_staging(output: Output, consumers: int, staging: tuple[int, int] | Non
 
 
 def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None, *,
-                    piece: int | None = None, packed: tuple[Output, ...] = (), first: int | None = 0
-                    ) -> str | None:
+                    piece: int | None = None, packed: tuple[Output, ...] = ()) -> str | None:
     """Why a `columns`-wide output tile of `dtypes` stages in no chunks of `staging`'s (chunk columns,
     buffers), its derived ones where none is stated (`output_staging`), None where it does: what a launch's
     candidate asks of a pin before it takes it (a GEMM's tile's). A chunk divides the tile and the `piece`
@@ -175,11 +174,9 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
     TMA rows in each of `dtypes` (`copies.ROW_BYTES`), by each dtype's bits (a packed fp4's half byte): a bf16
     output's chunk of 4 columns, 8 bytes a row, is refused here rather than by the tensor map it lowers
     to. Outputs stored packed (`packed`, whose dtypes `dtypes` are) are refused where a chunk, stated or
-    derived, stores no whole rows of them (`_packed_refusal`): a 128-column tile's NVFP4 scales. Stored from
-    a first row known only as it runs (`first` None: a grouped tile's group), a chunk whose rows of any
-    output are no whole 128-byte units is refused (`row_starts_aligned`): its copies would start its shared
-    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults). A transposed output's share passing
-    the rows' end stores within them whatever its chunk (`staged`)."""
+    derived, stores no whole rows of them (`_packed_refusal`): a 128-column tile's NVFP4 scales. A chunk's
+    rows of no whole 128-byte units stored from a group's first row, and a transposed output's share passing
+    the rows' end, store whatever their chunk (`staged`)."""
     chunk, buffers = ((staged_columns(columns, dtypes, packed=packed, piece=piece), OUTPUT_BUFFERS)
                       if staging is None else staging)
     if chunk < 1 or columns % chunk or (piece or columns) % chunk or buffers < 1:
@@ -189,16 +186,6 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
     if staging is not None and not packed and partial:
         return (f"a stated chunk of {chunk} columns stores no whole {copies.ROW_BYTES}-byte TMA rows in "
                 f"{', '.join(partial)}")
-    if first is None:
-        # Each output's staged row: a packed one's its divisor's columns of its dtype, a transposed one's
-        # stored by no ladder (`staged`: a share's own rows by its threads).
-        rows = [*((chunk, dtype) for dtype in dtypes if not packed),
-                *((chunk // output.divisor, output.dtype) for output in packed if not output.transposed)]
-        unaligned = sorted({jnp.dtype(dtype).name for width, dtype in rows
-                            if not row_starts_aligned(width * jax.dtypes.itemsize_bits(dtype) // 8, None)})
-        if unaligned:
-            return (f"a chunk of {chunk} columns stored from a group's first row stores rows of "
-                    f"{', '.join(unaligned)} no whole {copies.SHARED_ALIGNMENT}-byte units")
     return _packed_refusal(chunk, packed)
 
 
@@ -393,9 +380,6 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
         if divisor > 1 or transposed:
             raise ValueError("a scattered output's rows land a row at a time as computed, none packed")
     elif not narrowed and not transposed:
-        # Every chunk's rows start a tensor copy at an aligned shared address, packed or not (row 14182: an
-        # ordinary 32-column bf16 chunk of a grouped tile started its copy 64 bytes into a row).
-        _aligned_ladder(width * jax.dtypes.itemsize_bits(smem.dtype) // 8, first, stored, ladder)
         if divisor > 1 and (ladder[1] if len(ladder) > 1 else 1) == 1 and ref.shape[-1] % width:
             # A rung of one row is one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped
             # at the whole tensor's end, not its row's (`launch_context.async_copy`): a last chunk past the
@@ -409,6 +393,8 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     offset, total = (0, len(chunks)) if within is None else (
         within[0] // (width * divisor), -(-within[1] // (width * divisor)))
     waits = buffer_waits(total, buffers)[offset:] if waits is None else waits
+    threaded = (not isinstance(ref, Scattered) and not narrowed and not transposed and registers is None
+                and _unaligned(width * jax.dtypes.itemsize_bits(smem.dtype) // 8, first, stored, ladder))
     for chunk, (start, piece) in enumerate(chunks):
         if registers is None:
             plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
@@ -424,11 +410,49 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
         if transposed:
             _transposed_whole(buffer, piece, ref, row_start, at, write=write, registers=registers)
             continue
+        if threaded:
+            _rows_share(buffer, piece, ref, row_start, first, stored, at, write=write)
+            continue
         staged_rows(buffer, piece, ref, row_start, first, stored, at, *ladder, write=write,
                     registers=registers)
     if registers is not None:
         # Every thread's copies read before any goes on (a scoped buffer's memory taken by its next owner).
         registers.synced()
+
+
+def _unaligned(row_bytes: int, first, stored, ladder: list) -> bool:
+    """Whether a compiled chunk's row ladder (`store_rows`, its rungs `ladder`'s first two) of `row_bytes`
+    rows, from `first` for `stored` rows (each where known as it traces), may start a tensor copy at no
+    aligned shared address (`row_starts_aligned`; row 14182: an ordinary 32-column bf16 chunk of a grouped
+    tile started its copy 64 bytes into a row, which faults on an RTX PRO 6000), so its share stores by
+    `_rows_share`; an interpreted ladder copies from any row."""
+    from dew.nn.kernels import launches
+
+    most = ladder[0] if ladder else 1
+    least = ladder[1] if len(ladder) > 1 else 1
+    return launches.interpreting() is False and not row_starts_aligned(
+        row_bytes, first if isinstance(first, int) else None, least, most,
+        stored if isinstance(stored, int) else None)
+
+
+def _rows_share(buffer, piece: jax.Array, ref, row_start, first, stored, column, *, write: Callable) -> None:
+    """A chunk `piece` of a share whose row ladder may start a copy off an aligned address (`_unaligned`),
+    written to `buffer` and its rows `first` to `first + stored` stored to `ref` at `column` and row
+    `row_start + first`: by one tensor copy from the buffer's first row where the share stores its every
+    row, else by the warpgroup's threads, whose stores start anywhere (`swizzled_rows_out`, a share of a
+    grouped tile beside another group's)."""
+    rows = buffer.shape[0]
+    write(buffer, piece)
+    whole = jnp.logical_and(first == 0, stored == rows)
+
+    @pl.when(whole)
+    def _():
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(buffer, ref.at[pl.ds(row_start, rows), pl.ds(column, buffer.shape[1])])
+
+    @pl.when(jnp.logical_not(whole))
+    def _():
+        swizzled_rows_out(buffer, ref, row_start, first, stored, column, swizzle=swizzling.UNSWIZZLED)
 
 
 def _transposed_share(buffer, piece: jax.Array, ref, row_start, first, stored, column, *,
@@ -492,7 +516,7 @@ def row_starts_aligned(row_bytes: int, first: int | None, least: int = 1, most: 
     plus the larger rungs taken); else every count's, a rung below the largest starting at `first` plus a
     multiple of twice its rows. From an unknown first row, only where its rows are whole units (row 14182: a
     grouped tile's 32-column bf16 chunk started a copy 64 bytes into a row). A derivation reads it to derive
-    no tile whose store a trace refuses (`_aligned_ladder`, `staging_refusal`)."""
+    no tile whose store a trace refuses (`_unaligned`, `staged`)."""
     unit = copies.SHARED_ALIGNMENT
     if row_bytes % unit == 0:
         return True
@@ -507,18 +531,6 @@ def row_starts_aligned(row_bytes: int, first: int | None, least: int = 1, most: 
                 at += rung
         return all(start * row_bytes % unit == 0 for start in starts)
     return first * row_bytes % unit == 0 and all(2 * rung * row_bytes % unit == 0 for rung in ladder[1:])
-
-
-def _aligned_ladder(row_bytes: int, first, stored, ladder: list) -> None:
-    """Refuse a chunk's row ladder (`store_rows`, its rungs `ladder`'s first two) whose copies may start a
-    shared row at no aligned address (`row_starts_aligned`), from `first` for `stored` rows, each where
-    known as it traces."""
-    most = ladder[0] if ladder else 1
-    least = ladder[1] if len(ladder) > 1 else 1
-    if not row_starts_aligned(row_bytes, first if isinstance(first, int) else None, least, most,
-                              stored if isinstance(stored, int) else None):
-        raise ValueError(f"a chunk's {row_bytes}-byte rows copied from row {first} in rungs of {least} to "
-                         f"{most} start a tensor copy at no {copies.SHARED_ALIGNMENT}-byte shared address")
 
 
 def transposed_rows(smem, value: jax.Array, o_gmem, row_start, column, *, write: Callable = written,
@@ -610,7 +622,7 @@ def swizzled_rows_out(smem, o_gmem, row_start, first, stored, column, *, swizzle
     meet before and after it."""
     scalar = plgpu.Layout.WG_SPLAT(())
     dest = o_gmem.at[:, pl.ds(column, smem.shape[1])]
-    transforms = swizzling.swizzle_transforms(smem.dtype, swizzle)
+    transforms = () if swizzle == swizzling.UNSWIZZLED else swizzling.swizzle_transforms(smem.dtype, swizzle)
     plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar, scalar))(
         SwizzledPieces(swizzle))(smem, dest, jnp.asarray(row_start, jnp.int32), jnp.asarray(first, jnp.int32),
                                  jnp.asarray(stored, jnp.int32))

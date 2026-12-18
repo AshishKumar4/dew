@@ -314,7 +314,7 @@ class QuantizedRows:
         if self.activation is None or column_local(self.activation):
             # A declared column-local activation (a gated MLP's SwiGLU) computes any fragment of its own
             # tiles as it is, so the codec stays column-local through its binding (`hooks.column_local`): a
-            # tcgen05 launch reads it out a narrower chunk (`pricing.hook_staging`, the pin's 32 columns).
+            # tcgen05 launch reads it out a narrower chunk (`pricing.hook_stagings`, the pin's 32 columns).
             return self
         n = len(inputs)-1 if self.scale_vectors_after is None else self.scale_vectors_after
         sides = inputs[1:1+n]
@@ -648,7 +648,7 @@ def forms_refusal(out_forms: tuple | None, config, *, whole: bool, scattered: bo
     and `paired` write), each reduced output transposed (`BlockRows` writes a block's maxima or sums as its
     buffer's row, no strided column), its rows landing where they are walked (not `scattered`: a scattered
     output's rows land a row at a time as computed), and a packed row-major output's tiles' shares stored
-    `whole` (its store starts at a share's first row, `stores._aligned_ladder`): a dense call's, or a grouped
+    `whole` (its store starts at a share's first row, `stores.staged`): a dense call's, or a grouped
     one's whose groups are whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's
     length), not one whose tile's share starts mid-tile, whose transposed outputs store the share's own rows
     by its threads (`stores.staged`); a narrowed output (`Form.narrowed`) where the tile's family stores one

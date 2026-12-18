@@ -50,11 +50,6 @@ class MosaicTgmm(_Mosaic):
     STAGED_ROWS: ClassVar[bool] = True
     CLAIMS: ClassVar[bool] = False
 
-    def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
-        """A kernel gradient's tile stores its group's gradient whole, from row 0: no group's row."""
-        del ba, family
-        return False
-
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
         from .templates.gemm import allocations
 

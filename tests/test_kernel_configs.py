@@ -31,7 +31,6 @@ from dew.nn.kernels import (
     gemm,
     generation,
     grouped_matmul,
-    grouped_mosaic,
     grouped_quantized,
     targets,
     tuning,
@@ -40,7 +39,6 @@ from dew.nn.kernels.templates import (
     assembled,
     bundles,
     compiling,
-    copies,
     refusals,
     report,
     resources,
@@ -479,34 +477,10 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     bundle refuses, on mma.sync's (row 4727), its kernel gradients, a prologue's too, in tcgen05's rewriting
     role. An eligibility regression fails here rather than leaving the compile gate fewer cases."""
     forms = {name for name, *_ in _derived_calls(generation_name, shape)}
-    wanted = _generation_forms(generation_name)
-    # A grouped call's tile stores each group's rows by TMA from a row known only as it runs, so its staged
-    # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise); a grouped form whose
-    # output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form, and every
-    # form at an aligned width, derives one.
-    assert forms <= wanted, forms - wanted
-    if missing := wanted - forms:
-        assert missing <= _grouped_unaligned(generation_name, shape, missing), missing
-
-
-def _grouped_unaligned(generation_name: str, shape: str, missing: set[str]) -> set[str]:
-    """Check missing forms against each grouped TMA store's actual padded width and output dtypes."""
-    found = set()
-    with generation.assumed(generation_name):
-        target = generation.gpu_target()
-        for form, launch, operands, options in _gemm_forms(*GEMM_SHAPES[shape]):
-            if (form not in missing or not isinstance(launch, grouped_matmul.MosaicGmm)
-                    or options.get("dense") or options.get("scatter") is not None):
-                continue
-            ba = launch.bind(*operands, **options)
-            families = launch._families(ba, target)
-            if not families or not families[0].stores_chunks:
-                continue
-            width = launch._aligned_extents(ba, families[0], target, config=None)[1]["width"]
-            if any(width * jnp.dtype(dtype).itemsize % copies.SHARED_ALIGNMENT
-                   for dtype in grouped_mosaic._stored_dtypes(ba)):
-                found.add(form)
-    return found
+    # A grouped call's tile storing each group's rows from a row known only as it runs stores a share of
+    # staged rows of no whole 128-byte units by its threads (row 14182, `stores._rows_share`): every form
+    # derives one, an unaligned width's too.
+    assert forms == _generation_forms(generation_name), forms ^ _generation_forms(generation_name)
 
 
 @functools.cache
