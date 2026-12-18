@@ -473,8 +473,7 @@ def replanned(position: bytes, rewrite: Callable[[Mapping[str, object]], Mapping
     from its checkpoint was another's bytes)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
         own = phased(held).position
-        moved = own if own is None else replanned(own, rewrite)
-        if moved == own:
+        if own is None or (moved := replanned(own, rewrite)) == own:
             return position
         return json.dumps({STEP_PHASES: {**held, "position": base64.b64encode(moved).decode()}}).encode()
     if (globally := decode(position)) is not None:

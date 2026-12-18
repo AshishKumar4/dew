@@ -480,7 +480,8 @@ SPLIT_READS = ("a global order's", "a read of phases' in one order", ON_THEIR_OW
 def unstated_shares(monkeypatch, opened, partition: DataPartition, steps: int) -> bytes:
     """The position of `opened`'s read over `partition` after `steps` steps as a Dew saved it before plans
     stated a balance's count of shares: its plans identified without `BALANCE_SHARES` as it read (its finished
-    phases' identities among them), and every plan its position holds without it."""
+    phases' identities among them), every plan its position holds without it, and a read of phases' position
+    stating no count it was read over (`dew._position.Phased.shares`)."""
     from dew import _position
     from dew.data.plan import BALANCE_SHARES, Plan
 
@@ -496,7 +497,10 @@ def unstated_shares(monkeypatch, opened, partition: DataPartition, steps: int) -
     with monkeypatch.context() as patched, contextlib.closing(opened(partition)) as saving:
         patched.setattr(Plan, "_facts", earlier)
         assert len(list(itertools.islice(saving, steps))) == steps
-        return _position.replanned(saving.get_state(), unstated)
+        saved = json.loads(_position.replanned(saving.get_state(), unstated))
+    phases = {} if _position.STEP_PHASES not in saved else {_position.STEP_PHASES: {
+        name: value for name, value in saved[_position.STEP_PHASES].items() if name != "shares"}}
+    return json.dumps({**saved, **phases}).encode()
 
 
 @pytest.mark.parametrize("kind", SPLIT_READS)
