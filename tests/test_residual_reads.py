@@ -1074,7 +1074,7 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
 
     def loss(params):
-        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True).astype(jnp.float32))
+        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
 
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launched):
