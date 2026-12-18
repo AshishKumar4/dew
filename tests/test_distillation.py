@@ -763,6 +763,15 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
     recorded = [Checkpoints(str(tmp_path / directory)).training(step)["teacher_recipe"]
                 for directory, step in (("run", 2), ("new", 1))]
     assert int(resumed.step) == 2 and [entry is None for entry in recorded] == [named, True], recorded
+    # A trainer placing the step, then placed afresh with no checkpoint, binds the objective it was handed
+    # again, its teacher in no recipe (its review: a placement kept the step's).
+    placing = trainer("run")
+    placed = []
+    for checkpoints in (placing.checkpoints, None):
+        placing.checkpoints = checkpoints
+        placing.place()
+        placed.append(placing.phase_passes.training_record(placing.objective)["teacher_recipe"] is None)
+    assert placed == [named, True], placed
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():

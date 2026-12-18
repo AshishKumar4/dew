@@ -52,7 +52,7 @@ def test_an_objective_holding_others_answers_each_capability_they_state(name):
     capability of the objective protocol (`Objective`) a held one states otherwise than the protocol's
     default: delegated or composed, or named with the reason it answers by none (`undelegated`, over its
     classes), so a run of it drops nothing its held ones do (row 17565: a distillation dropped its
-    student's `unfuse_head` and `tiles_first`, which the fit ladder reads, and stayed on a fused head)."""
+    student's `tiles_first`, which the fit ladder reads)."""
     from dew.objectives.base import Objective
 
     def owner(klass: type, method: str) -> type:

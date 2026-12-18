@@ -831,6 +831,9 @@ class Trainer(Generic[Loss, Effects]):
         scan's runs of parameters stacked as the scan reads them; `stored` reads it on its stored layers.
         """
         ready_process()
+        # The trainer's own objective, which a checkpoint this placement admits binds a copy of in turn
+        # (`PhasePasses.bound`), as every fit binds it.
+        self.phase_passes.bound(self.stated_objective, self, self._compiler)
         with selecting(self.checkpoints):
             return self._placed(self._started(), positioned=True)
 

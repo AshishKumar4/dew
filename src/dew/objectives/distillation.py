@@ -177,7 +177,10 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         "output_table": "it scores through both models inside its own loss, and no run reads it as a model",
         "predicts_by_head": "it scores through both models inside its own loss, and no run reads it as one",
         "scored_units": "its loss mixes two models' terms, which credit no unit of the student's alone",
-        "task_settings": "its record is the student's own (`inference_record`), its task's settings among it"}
+        "task_settings": "its record is the student's own (`inference_record`), its task's settings among it",
+        "unfuse_head": "its loss scores the student through `predict` and a tiled full KL through "
+                       "`head_distillation`, neither taking a head's gradient in its forward: no rung of it "
+                       "moves a program"}
     """The capabilities of the objective protocol its student or teacher states that it answers by no
     delegation, each with the reason, every other one delegated or composed (row 17565)."""
 
@@ -355,12 +358,6 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """Whether a cold fit search starts its heads at their tile: as its student's does, which `tile_head`
         moves the teacher's beside (row 17565: none, and its search climbed a rung its student's skips)."""
         return self.student.tiles_first(templated)
-
-    def unfuse_head(self) -> str | None:
-        """The student's head moved from its gradient in the forward to the tiled head's backward, as its own
-        fit ladder moves it; the frozen teacher's never takes one (`restore_head`) (row 17565: it moved none,
-        and the ladder stopped short of the rung)."""
-        return self.student.unfuse_head()
 
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Tile the student's head, the vocabulary head this objective trains, and the teacher's alike, so
