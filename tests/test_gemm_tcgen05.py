@@ -958,7 +958,8 @@ def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
 
     tiles = {block_n: tiling.Tiles(128, block_n, 64, 6, 1, family="tcgen05") for block_n in (128, 64)}
 
-    def held_tile(block_n, held_rows):
+    def held_tile(block_n, held_rows, ceiling=None):
+        del held_rows, ceiling
         return tiles.get(block_n), block_n in tiles
 
     prices = {128: (1.0, 0.0), 64: (1.5, 0.0)}
