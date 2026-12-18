@@ -301,7 +301,8 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     for directory, key in (("drawn", 0), ("earlier", 7)):
         placing.checkpoints = Checkpoints(str(tmp_path / directory))
         placing.place()
-        assert drawn() == [law.count(words(jax.random.key(key)), position) for position in range(16)], directory
+        expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
+        assert drawn() == expected, directory
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
