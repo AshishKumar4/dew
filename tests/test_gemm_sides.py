@@ -246,3 +246,84 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
                  and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
     assert epilogues == ({rows // devices} if kernel != "xla" else set()), launches
     np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
+
+
+@pytest.mark.parametrize(("kernel", "devices", "trained"), [
+    ("mosaic", 1, False), pytest.param(None, 2, False, marks=pytest.mark.mesh(devices=2)),
+    pytest.param(None, 2, True, marks=pytest.mark.mesh(devices=2))],
+    ids=["one device", "its rows split over two devices", "its rows split, its weight trained"])
+def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_gradients_launch(kernel,
+                                                                                                devices,
+                                                                                                trained):
+    """A decoder's bf16 `Dense` projection of `[batch, sequence, hidden]` rows (`dew.nn.dense.Dense`, its
+    product the template's of the rows viewed `[batch * sequence, hidden]`, `projections.dot_general`)
+    differentiated through its compile point (`dew.jit`): its rows' cotangent, shaped back to
+    `[batch, sequence, hidden]` before its consumers read it (a residual's contribution added, the sum
+    scaled by its row's scale, narrowed), runs them as its input gradient's epilogue, each consumer and side
+    taken through the rows' view (`algebra.hooked`), on an H100's launch interpreted, one device's or each
+    device's own rows where a mesh splits the batch, traced as a trainer's step traces it
+    (`sharded.layer_scope`: a run's layout, which maps the projection per shard, `projections.mapped_shards`,
+    its weight gathered in the map, the kernel the selector's), its input's cotangent read through the
+    reverse tying it to its weight's (`derivatives.formed_together`, `hooked._tied`), the weight's gradient
+    too where the step trains it, the hook's read (stored in float32 there) fenced with it as the cotangent
+    was: bitwise the step as written (`jax.jit`)."""
+    import contextlib
+
+    from sharded import layer_scope
+
+    import dew
+    from dew.nn import dense
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    keys = jax.random.split(jax.random.key(17634), 5)
+    batch, sequence, depth, width = 2, 128, 128, 192
+    layer = dense.Dense(width, use_bias=False, dtype=bf16, param_dtype=bf16)
+    operands = (jax.random.normal(keys[0], (batch, sequence, depth), bf16),
+                (jax.random.normal(keys[1], (depth, width)) / depth ** 0.5).astype(bf16),
+                jax.random.normal(keys[2], (batch, sequence, width), bf16),
+                jax.random.normal(keys[3], (batch, sequence, depth), bf16),
+                jax.random.normal(keys[4], (batch, sequence), f32))
+
+    def step(x, w, dy, residual, scale):
+        if trained:
+            _, pull = jax.vjp(lambda x, w: layer.apply({"params": {"kernel": w}}, x), x, w)
+            dx, dw = pull(dy)
+        else:
+            _, pull = jax.vjp(lambda x: layer.apply({"params": {"kernel": w}}, x), x)
+            (dx,), dw = pull(dy), None
+        read = (dx.astype(f32) + residual.astype(f32)) * scale[..., None]
+        # Trained, the read stored in float32: a value the fence holds told from the bf16 cotangent.
+        return read.astype(bf16) if dw is None else (read, dw)
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]), ("data",),
+                             axis_types=(jax.sharding.AxisType.Auto,))
+    named = contextlib.nullcontext() if kernel is None else generation.chosen(grouped_matmul=kernel)
+    split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+    placed = tuple(jax.device_put(each, split) if each.shape[0] == batch else each for each in operands)
+    with generation.assumed("sm90", interpreted=True), named:
+        written = jax.jit(step)(*operands)
+        with jax.set_mesh(mesh), contextlib.nullcontext() if devices == 1 else layer_scope():
+            with tuning.seen() as launches:
+                hooked = dew.jit(step)(*placed)
+            if trained:
+                # The weight's gradient summed on each device's rows, then over the devices: as written there.
+                written = jax.jit(step)(*placed)
+                lowered = dew.jit(step).trace(*placed).lower()
+    # The hooked launches: those reading the consumers' two sides (the residual's, the row scale) in the rows'
+    # view, a device's rows each.
+    epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
+                 if isinstance(each.op, grouped_matmul.MosaicGmm)
+                 and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
+    assert epilogues == {batch * sequence // devices}, launches
+    for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    if trained:
+        # What the hook makes (the float32 read, not the bf16 cotangent it reads) leaves its launch fenced
+        # with the weight's gradient, as the input's cotangent left the input's gradient
+        # (`derivatives.formed_together`): one barrier holding both.
+        from test_lowering import _operations
+
+        fences = [op[2] for op in _operations(lowered) if op[0] == "stablehlo.optimization_barrier"]
+        assert any(((depth, width), "bf16") in held and ((batch, sequence, depth), "f32") in held
+                   for held in fences), fences

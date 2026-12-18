@@ -1463,17 +1463,27 @@ class Server:
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
         stepping. The previous call's device results can overlap the current call."""
-        (pending, _), said = self._agreed("serving step", self._seated, lambda held: held[1])
-        retired = sorted({slot for held in said for slot in held["retired"]})
-        if retired:
-            self._stopped(retired)
-        if not any(held["busy"] for held in said):
-            # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows withdrawn
-            # are free for the next seating (row 17650: held until a step that ran, an empty call a request
-            # seated after paid first).
+        while True:
+            (pending, _), said = self._agreed("serving step", self._seated, lambda held: held[1])
+            retired = sorted({slot for held in said for slot in held["retired"]})
+            if retired:
+                self._stopped(retired)
+            if not any(held["busy"] for held in said):
+                # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
+                # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
+                # call a request seated after paid first).
+                self._settle()
+                self._retiring.clear()
+                return
+            if any(held["running"] for held in said) or not any(held["retiring"] for held in said):
+                break
+            # Requests wait, and no row runs anywhere, the slots they would take held only until the last
+            # call's draws there are read: read them, free those slots and seat again, never an empty call
+            # first (row 17684: a one-slot server's replacement queued as its occupant was withdrawn waited
+            # through a whole call that drove no row). A finished row's capture hold stays until the call
+            # that keeps its state.
             self._settle()
             self._retiring.clear()
-            return
         restores = [tuple(pair) for held in said for pair in held["restores"]]
 
         def admitted() -> tuple[Admission | None, dict]:
@@ -1764,8 +1774,9 @@ class Server:
         on before the step (`_agreed`): whether this process has work, its most pieces a group and its
         widest piece, its pieces' group fields and the states it restores. A piece is the rest of the
         prompt, or at most `chunk` tokens when the rows prefill in pieces, but for a prefix block the cut
-        would split, which goes whole (`_piece_end`); and the slots of the rows it retired (`_retired`), which
-        every process stops before the step (`step`)."""
+        would split, which goes whole (`_piece_end`); the slots of the rows it retired (`_retired`), which
+        every process stops before the step (`step`); and whether a row runs here, and whether a slot here
+        waits only for the call in flight to be read (`_retiring`), which `step` reads and seats again."""
         retired = self._retired()
         busy = self._busy()
         size, share = self.slots // self.groups, self.admission // self.groups
@@ -1796,7 +1807,7 @@ class Server:
         counted = any(row.passes is not None for row in self._rows.values())
         return pending, {"busy": busy, "waiting": max(map(len, pending)), "widest": widest, "fields": fields,
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
-                         "retired": retired}
+                         "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring)}
 
     def _retired(self) -> list[int]:
         """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of
