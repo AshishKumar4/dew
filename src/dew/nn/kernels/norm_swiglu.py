@@ -1410,11 +1410,9 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as),
         side_parts=roles, formed=made)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
-    laid = {formed_rows.Row: (*lead, width), formed_rows.RowSums: (*lead, parts)}
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
-            tuple(out.reshape(laid.get(type(layout), shape)) for out, layout in zip(fused[0], stored_as,
-                                                                                     strict=True))
-            if fused else ())
+            tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
+                  for out, each in zip(fused[0], stored_as, strict=True)) if fused else ())
 
 
 def _cotangent(value):
@@ -1653,14 +1651,15 @@ def _written_statistics(formed: Hook, at: int, out, *, kernel: str, interpret: b
     is given (a shard's, or every token where XLA's program runs over a mesh as it is): its launch
     (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same where `kernel` is
     'xla' (the streams formed whole, rounded, their squares summed in fp32)."""
-    *lead, parts, width = formed.sides[at].value.shape
-    made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
     out = jnp.dtype(out)
     if kernel == 'xla':
-        streams = made.whole(*laid).astype(out)
-        squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(1, 2))
-    else:
-        streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
+        # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
+        # which a launch's operands merge with their parts (row 17621).
+        streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
+        return streams, jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
+    *lead, parts, width = formed.sides[at].value.shape
+    made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
+    streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
     return streams.reshape(*lead, parts, width), squares.reshape(lead)
 
 

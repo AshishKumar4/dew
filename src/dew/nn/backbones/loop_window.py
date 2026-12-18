@@ -118,7 +118,7 @@ def counted_passes(looped, x, bank, passes, walk=None):
         if exited is not None:
             looped.sown(model, *exited, ran=step < counts)
         if kept is not None:
-            kept = looped.kept_rows(kept, looped.block_cache(model), passes <= step)
+            kept = looped.kept_rows(kept, looped.block_cache(model), passes <= step, x.shape[:2])
         if walk is not None and looped.mid is not None:
             # A shortcut query's midpoint, the walk where it stands at its step (`_Passes.remember`).
             take = step == looped.mid_step

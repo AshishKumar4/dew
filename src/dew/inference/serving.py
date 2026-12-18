@@ -1391,8 +1391,8 @@ class Server:
         """A request's count of a looped model's passes (`submit`'s `loop_passes`), None where it runs every
         pass, the loop's own count among them, which every model and cache runs; refused for a model that
         loops none of its layers, a count outside one to the loop's, and a fewer one its decode runs none of
-        (`dew.sampling.text.passes_floor`) or whose passes share a cache over a pool of pages, which keeps
-        no row's last pass apart (`looping._Passes.kept_rows`)."""
+        (`dew.sampling.text.passes_floor`); over a pool of pages too, whose slots of a row's tokens keep its
+        last pass's entries where the loop's passes share a cache (`kv_retention.kept_rows`, row 17480)."""
         if passes is None:
             return None
         loop = self.model.loop if isinstance(self.model, Looped) else None
@@ -1403,12 +1403,8 @@ class Server:
             raise ValueError(f"loop_passes runs from 1 to the loop's {loop.steps} passes, got {passes!r}")
         if passes == loop.steps:
             return None
-        paged = loop.shared_cache and isinstance(self.rows, PagedRows)
         floor, refusal = passes_floor(self.model, self.rows.placement.plan)
-        refusal = (refusal if passes < floor else None) or (
-            "its passes share one cache, whose rows each keep their last pass's entries, which a pool of "
-            "pages holds no row of: serve it over a dense cache" if paged else None)
-        if refusal is not None:
+        if passes < floor:
             raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
         return passes
 
