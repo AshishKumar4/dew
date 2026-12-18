@@ -1830,37 +1830,32 @@ def test_a_products_moment_update_runs_in_its_kernel_gradients_launch_beside_the
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
-def _scaled_depth(x, scale):
-    """A product's prologue: its rows scaled along their depth."""
-    return x * scale[None, :]
-
-
 def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_input_gradients():
-    """A product (`gemm.gemm`, an H100's launch interpreted) whose rows a prologue scales along their depth,
+    """A grouped product whose rows a gather reads (`gemm.gemm(gather=)`, an H100's launch interpreted),
     differentiated in both its operands through its compile point (`dew.jit`), its input gradient's
     consumers and its matrix gradient's moment update both after it: the input gradient's launch takes no
-    hook beside a prologue (`gemm._rows_consumers`), so its candidates are refused and the walk passes to the
-    matrix's (`hooked.written`), whose update runs as the kernel gradient's epilogue, the moment its side;
-    the input gradient and its consumers as written, and the step computes as written (`jax.jit`), bit for
+    hook beside a gather (`gemm._rows_consumers`), so each of its candidates is refused and the walk passes
+    to the matrix's (`hooked.written`), whose update runs as the kernel gradient's epilogue, the moment its
+    side; the input gradient's consumers as written, and the step computes as written (`jax.jit`), bit for
     bit."""
     import dew
     from dew.nn.kernels import gemm, grouped_matmul, tuning
     from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent, RowsCotangent
-    from dew.nn.kernels.templates.hooks import Hook, Side
 
     bf16, f32 = jnp.bfloat16, jnp.float32
-    rows, depth, width = 256, 128, 192
+    rows, depth, width, groups = 256, 128, 192, 2
+    sizes = np.array([128, 128], np.int32)
     rng = np.random.default_rng(17754)
+    gather = jnp.asarray(rng.permutation(rows), jnp.int32)
 
     def small(shape, dtype):
         return jnp.asarray(rng.integers(-2, 3, shape), dtype)
 
-    operands = (small((rows, depth), bf16), small((depth, width), bf16), small((rows, width), bf16),
-                small((depth, width), f32), small((depth,), bf16))
+    operands = (small((rows, depth), bf16), small((groups, depth, width), bf16), small((rows, width), bf16),
+                small((groups, depth, width), f32))
 
-    def step(x, w, dy, moment, scale):
-        prologue = Hook(_scaled_depth, (Side(scale, ("depth",)),))
-        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, prologue=prologue, out_dtype=bf16,
+    def step(x, w, dy, moment):
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, gather=gather, out_dtype=bf16,
                                                  interpret_on_cpu=True), x, w)
         dx, dw = pull(dy)
         return (dx.astype(f32) * 0.5).astype(bf16), moment * 0.875 + dw.astype(f32) * 0.125
@@ -1872,14 +1867,16 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
 
     def hooked_by(op, kind) -> list:
         called = [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
+        # A launch's hook as the template takes it (`tuning.Prepared`), its source the hook stated.
+        stated = [(arguments, getattr(getattr(arguments.get("hooks"), "epilogue", None), "source", None))
+                  for arguments in called]
         return [sorted((str(each.dtype), each.ndim) for each in arguments.get("epilogue_operands", ()))
-                for arguments in called
-                if isinstance(getattr(arguments.get("hooks"), "epilogue", None), kind)]
+                for arguments, source in stated if isinstance(source, kind)]
 
-    # The input gradient's launch takes no hook beside the prologue; the matrix's reads the moment.
+    # The input gradient's launch takes no hook beside the gather; the matrix's reads the moment.
     assert not hooked_by(grouped_matmul.MosaicGmm, RowsCotangent), launches
     matrix = hooked_by(grouped_matmul.MosaicTgmm, MatrixCotangent)
-    assert matrix and all(each == [("float32", 2)] for each in matrix), (matrix, launches)
+    assert matrix and all(each == [("float32", 3)] for each in matrix), (matrix, launches)
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
