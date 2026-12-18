@@ -355,20 +355,33 @@ def test_a_region_written_within_one_weighing_is_the_one_written_within_another(
     assert first and first == second, (first, second)
 
 
-def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_the_launches_it_emits_alone():
-    """A model's norm on its fused kernel's path, projected (`module_normed`: Dew's Pallas RMSNorm before the
-    template's product on an assumed H100, its launch opened in place, `fusion._opened_where_fused`),
-    rewritten at its compile point within a block reading the calls its traces bind
-    (`grouped_matmul.weighed`): the block reads one call for each launch the program emits, none of a trial's
-    (the opened launch's probe, `_cache.trial`) or a price's (a region weighed for its decision), which emit
-    nothing."""
-    from dew.nn.kernels import grouped_matmul, tuning
+@pytest.mark.parametrize("written", ["a normed projection", "a product's input gradient and its consumers"])
+def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_the_launches_it_emits_alone(written):
+    """A program rewritten at its compile point within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`) binds one call for each launch it emits, none of a trace taken for its types
+    alone, which emits nothing: a model's norm on its fused kernel's path projected (`module_normed`: Dew's
+    Pallas RMSNorm before the template's product on an assumed H100, its launch opened in place and probed
+    in a trial, `fusion._opened_where_fused`, each region weighed for its decision), and a product's input
+    gradient with its consumers in its hook (`hooked.written`: the region traced for its types, then again
+    where it is written), each trace's calls bound where it is written alone (`_cache.bound_apart`)."""
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
 
-    def program(x, w):
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def normed(x, w):
         return module_normed(x, w, implementation="pallas")
 
-    types = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+    def pulled(x, w, dy, other, scale):
+        _, pull = jax.vjp(lambda x: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), x)
+        (dx,) = pull(dy)
+        return ((dx.astype(f32) + other.astype(f32)) * scale[:, None]).astype(bf16)
+
+    typed = {"a normed projection": (normed, ((384, 512, bf16), (512, 256, bf16))),
+             "a product's input gradient and its consumers": (pulled, (
+                 (320, 128, bf16), (128, 192, bf16), (320, 192, bf16), (320, 128, bf16), (320, f32)))}
+    program, shapes = typed[written]
+    types = tuple(jax.ShapeDtypeStruct(shape[:-1], shape[-1]) for shape in shapes)
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
         closed = jax.make_jaxpr(program)(*types)
         with grouped_matmul.weighed() as calls, tuning.seen() as launched:
             algebra.rewritten_program(closed)
