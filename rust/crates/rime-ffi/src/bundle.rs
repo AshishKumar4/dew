@@ -523,6 +523,12 @@ impl ImageEntry {
     }
 }
 
+/// Deduplicated CUBIN binary table inside a [`KernelBundle`].
+pub type BundleCubins = BTreeMap<[u8; 32], Arc<[u8]>>;
+
+/// Verified launch-record table inside a [`KernelBundle`].
+pub type BundleEntries = BTreeMap<[u8; 32], ImageEntry>;
+
 /// Atomic deduplicated bundle carried beside a serialized XLA executable: stores each unique
 /// CUBIN binary ONCE in `cubins` and each unique launch record ONCE in `entries`.
 ///
@@ -531,8 +537,8 @@ impl ImageEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelBundle {
     schema_version: u32,
-    cubins: BTreeMap<[u8; 32], Arc<[u8]>>,
-    entries: BTreeMap<[u8; 32], ImageEntry>,
+    cubins: BundleCubins,
+    entries: BundleEntries,
 }
 
 impl Default for KernelBundle {
@@ -554,11 +560,11 @@ impl KernelBundle {
         self.schema_version
     }
 
-    pub fn cubins(&self) -> &BTreeMap<[u8; 32], Arc<[u8]>> {
+    pub fn cubins(&self) -> &BundleCubins {
         &self.cubins
     }
 
-    pub fn entries(&self) -> &BTreeMap<[u8; 32], ImageEntry> {
+    pub fn entries(&self) -> &BundleEntries {
         &self.entries
     }
 
@@ -571,9 +577,7 @@ impl KernelBundle {
         self.entries.insert(entry.record.image_digest, entry);
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (BTreeMap<[u8; 32], Arc<[u8]>>, BTreeMap<[u8; 32], ImageEntry>) {
+    pub(crate) fn into_parts(self) -> (BundleCubins, BundleEntries) {
         (self.cubins, self.entries)
     }
 
