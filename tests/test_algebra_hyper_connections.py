@@ -187,8 +187,8 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     (the reverse's XLA arm, its sums of the map's gradient ordered by the rows it walks) holding check 1
     against the step as written; on two devices splitting the tokens, each device's own rows, the map's
     gradient summed over them. Its float32 products summed in float32 (`precision.FP32_SUMS`), as an
-    accelerator sums them; a run stating TF32's products (each product's table rounded first, which the
-    launch multiplies whole) takes no launch, its products as written (`statistics._whole_fp32`)."""
+    accelerator sums them; the same map stating TF32's products (each product's table rounded first, which
+    the launch multiplies whole) takes no launch, its products as written (`statistics._whole_fp32`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -200,13 +200,21 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     from dew.nn import hyper_connections
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.precision import FP32_SUMS
+    from dew.nn.precision import FP32_SUMS, float32_matmul, rms_statistics
     from dew.training import MeshSpec
 
-    bf16 = jnp.bfloat16
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def tf32_mixes(streams, fn, norm_eps):
+        # `stream_mixes` stating TF32's products.
+        flat = streams.reshape(*streams.shape[:2], -1).astype(f32)
+        tf32 = jax.lax.DotAlgorithmPreset.TF32_TF32_F32
+        return float32_matmul(flat, fn.T, precision=tf32) * rms_statistics(flat, norm_eps)[1]
+
+    mixes = hyper_connections.stream_mixes if products == "fp32" else tf32_mixes
 
     def step(streams, fn, cotangent):
-        _, pull = jax.vjp(lambda each, table: hyper_connections.stream_mixes(each, table, 1e-6), streams, fn)
+        _, pull = jax.vjp(lambda each, table: mixes(each, table, 1e-6), streams, fn)
         return pull(cotangent)
 
     streamed = (2, 8, 4, 64)
@@ -224,7 +232,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
                   for each in drawn(0))
     with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
-          jax.default_matmul_precision(FP32_SUMS if products == "fp32" else "tensorfloat32")):
+          jax.default_matmul_precision(FP32_SUMS)):
         lowered = dew.jit(step).trace(*typed).lower()
     calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
     assert calls.count("stream_map_reverse") == (products == "fp32"), calls
