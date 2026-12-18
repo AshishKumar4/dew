@@ -60,6 +60,7 @@ from ..kv_retention import CallTokens, kept_rows
 from ..moe import passed_with
 from ..pass_rules import (
     MemoryBank,
+    PassRule,
     ResidualReads,
     TimedStep,
     TimeReads,
@@ -131,7 +132,7 @@ def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=
     x = _stopped(x, stop)
     if loop.reinject:
         x = model.norm(x + injected)
-    if theta is not None and loop.rule is not None and residual_reads(loop) is None:
+    if theta is not None and isinstance(loop.rule, PassRule):
         # A rule's input (`Loop.rule`): the pass's θ and its own parameters (`_theta`).
         theta, own = theta
         x = loop.rule.entered(injected, x, theta, own)

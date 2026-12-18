@@ -263,7 +263,7 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
                          "others beside it; a model with them runs its stack once (loop=None)")
     if messages is not None:
         _messaged_blocks(model, messages)
-    if reads is not None:
+    if reads is not None and model.loop is not None:
         # Its sub-blocks cut the block evenly (`ResidualReads.sub_blocks`, which refuses another cut).
         reads.sub_blocks(model.loop.span(model.num_layers))
     if model.loop is not None and model.loop.schedule(model.num_layers)[-1][1] > model.num_layers:

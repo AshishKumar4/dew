@@ -29,7 +29,6 @@ from dew.decision.model import DecisionModel, ScoringCarry
 from dew.decision.questions import KINDS
 from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
-from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import calls_staged, compiling_together, program
 from dew.nn.pass_rules import residual_reads

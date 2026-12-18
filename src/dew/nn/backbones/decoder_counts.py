@@ -152,7 +152,7 @@ def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = F
     block's softmax layers' reference's queries and their products (`ReadsReference.reference_flops`, their
     projection alone where `trained`), and its strength's projection of the stream, a column a head."""
     loop, reads = decoder.loop, residual_reads(decoder.loop)
-    if reads is None or not reads.differential_attention:
+    if loop is None or reads is None or not reads.differential_attention:
         return 0.0
     count = 0.0
     for index in range(*loop.span(decoder.num_layers)):
