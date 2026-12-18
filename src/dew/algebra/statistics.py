@@ -138,17 +138,13 @@ def _tabled(index: Index, widened: int, square: int, held: set[int],
     equation = jaxpr.eqns[at]
     if at in held or equation.primitive is not jax.lax.dot_general_p or equation.invars[0] is not row:
         return None
-    from dew.nn.precision import exact_products
-
     (contracted, taken), batches = equation.params["dimension_numbers"]
     table = equation.invars[1]
     held_shape, laid_shape = shape_of(row), shape_of(table)
     if (any(batches) or held_shape != flat or tuple(contracted) != (len(flat) - 1,) or tuple(taken) != (0,)
             or len(laid_shape) != 2 or laid_shape[0] != flat[-1]
             or shape_of(equation.outvars[0]) != (*flat[:-1], laid_shape[1])
-            or not isinstance(table, jcore.Var) or forms.aval(equation.outvars[0]).dtype != jnp.float32
-            or forms.aval(table).dtype != jnp.float32
-            or not exact_products(equation.params.get("precision"), jnp.dtype(jnp.float32))):
+            or not isinstance(table, jcore.Var) or not _whole_fp32(equation)):
         return None
     laid = _producer(index, table)
     if (laid is not None and laid not in held and jaxpr.eqns[laid].primitive is jax.lax.transpose_p
@@ -267,7 +263,7 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
     flipped = tuple(taken) == (1,)
     if (any(batches) or tuple(contracted) != (rows,) or tuple(taken) not in ((0,), (1,))
             or len(shape_of(laid)) != 2 or not isinstance(scaled, jcore.Var)
-            or not isinstance(laid, jcore.Var) or forms.aval(product.outvars[0]).dtype != jnp.float32):
+            or not isinstance(laid, jcore.Var) or not _whole_fp32(product)):
         return None
     summed = _only_reader(index, product.outvars[0])
     if summed is None or summed in held or jaxpr.eqns[summed].primitive not in _ADDS:
@@ -313,6 +309,16 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
                    ("mixes reverse", scale, flipped, index.structure(inputs, places, outputs)))
 
 
+def _whole_fp32(product: jcore.JaxprEqn) -> bool:
+    """Whether a product (`dot_general`) of fp32 operands and result multiplies them whole, as the reverse's
+    launch does (`precision.exact_products`: no TF32 or bf16 parts its program states)."""
+    from dew.nn.precision import exact_products
+
+    f32 = jnp.dtype(jnp.float32)
+    return (all(forms.aval(var).dtype == f32 for var in (*product.invars, *product.outvars))
+            and exact_products(product.params.get("precision"), f32))
+
+
 _ADDS = (jax.lax.add_p, ad_util.add_jaxvals_p)
 """The sums a reverse's two terms take: an add, or JAX's own of two cotangents (`add_any`)."""
 
@@ -326,7 +332,7 @@ def _gradient(index: Index, scaled, row, rows: int, held: set[int]
     for at in index.readers.get(scaled, ()):
         equation = jaxpr.eqns[at]
         if (at in held or equation.primitive is not jax.lax.dot_general_p
-                or tuple(equation.invars) != (scaled, row)):
+                or tuple(equation.invars) != (scaled, row) or not _whole_fp32(equation)):
             continue
         (lhs, rhs), batches = equation.params["dimension_numbers"]
         if any(batches) or not tuple(lhs) == tuple(rhs) == tuple(range(rows)):

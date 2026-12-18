@@ -176,8 +176,10 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
 
 
 @pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("products", ["fp32", "tf32"])
 @pytest.mark.parametrize("placed", ["one device", "tokens split"])
-def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient(placed):
+def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient(placed,
+                                                                                                    products):
     """The next site's mapping (`hyper_connections.stream_mixes`: each token's streams widened, flattened and
     mapped, over their norm's inverse deviation) pulled back through its compile point (`dew.jit`): on an
     H100 (compile-only, lowered) its reverse one launch (`stream_map.mixes_reverse`, `statistics._reversed`),
@@ -185,7 +187,8 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     (the reverse's XLA arm, its sums of the map's gradient ordered by the rows it walks) holding check 1
     against the step as written; on two devices splitting the tokens, each device's own rows, the map's
     gradient summed over them. Its float32 products summed in float32 (`precision.FP32_SUMS`), as an
-    accelerator sums them."""
+    accelerator sums them; a run stating TF32's products (each product's table rounded first, which the
+    launch multiplies whole) takes no launch, its products as written (`statistics._whole_fp32`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -221,10 +224,12 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
                   for each in drawn(0))
     with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
-          jax.default_matmul_precision(FP32_SUMS)):
+          jax.default_matmul_precision(FP32_SUMS if products == "fp32" else "tensorfloat32")):
         lowered = dew.jit(step).trace(*typed).lower()
     calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
-    assert calls.count("stream_map_reverse") == 1, calls
+    assert calls.count("stream_map_reverse") == (products == "fp32"), calls
+    if products == "tf32":
+        return
     wide = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"
             and any(shape[-1:] == (math.prod(streamed[2:]),) and kind == "f32" for shape, kind in op[3])]
     assert not wide, wide
