@@ -911,7 +911,7 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         RESPONSE_MASK_KEY: mask, BEHAVIOR_LOG_PROBS_KEY: behavior, VERSIONS_KEY: versions,
         SESSION_INDEX_KEY: session_index, CALL_INDEX_KEY: call_index,
         ADVANTAGES_KEY: advantage, TOKEN_REWARDS_KEY: token_rewards, SESSION_WEIGHTS_KEY: weights,
-        **_engine_records(laid, built, slots, shape, support_capacity),
+        **_engine_records(laid, built, slots, shape, support_capacity, _head_size(sessions)),
     }
     if share:
         # The parents of a pack that shares no prompt are none, of as many documents as its rows hold.
@@ -1008,7 +1008,8 @@ def _empty_support(rows: int, capacity: int) -> dict[str, np.ndarray]:
 
 
 def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Sequence[tuple[int, np.ndarray]],
-                    shape: tuple[int, int], support_capacity: int | None) -> dict[str, np.ndarray]:
+                    shape: tuple[int, int], support_capacity: int | None, head: int | None
+                    ) -> dict[str, np.ndarray]:
     """The packed routing and support arrays, present only when a call recorded them.
 
     `routed_experts` is `[rows, width, layers, top_k]` in the engines' dtype,
@@ -1033,7 +1034,7 @@ def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Seq
     for row, column, ids in standing:
         kept[row].append(ids)
         owners[row].append(column)
-    out.update(_heads(built, slots, shape))
+    out.update(_heads(built, slots, shape, head))
     if any(kept):
         totals = [sum(len(group) for group in groups) for groups in kept]
         if support_capacity is None:
@@ -1055,15 +1056,24 @@ def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Seq
     return out
 
 
-def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int]) -> dict[str, np.ndarray]:
-    """The packed heads (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), each sampled id's at its column, present only
-    where a call recorded one; every call's of one size (`Sampling.head`)."""
-    sizes = {len(head[0]) for chain in built for head in chain.heads if head is not None}
-    if not sizes:
-        return {}
+def _head_size(sessions: Sequence[Session]) -> int | None:
+    """The one size of the heads the sessions' calls recorded (`Sampling.head`), every call's, a call no pack
+    trains on among them; None where none recorded one."""
+    sizes = {len(call.head_ids[0]) for session in sessions for call in session.calls
+             if call.head_ids is not None and len(call.head_ids)}
     if len(sizes) > 1:
         raise ValueError(f"the pack's calls recorded heads of {sorted(sizes)} ids, which pack to one size")
-    ids, log_probs = _empty_heads(shape, sizes.pop())
+    return sizes.pop() if sizes else None
+
+
+def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int], size: int | None) -> dict[str, np.ndarray]:
+    """The packed heads (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), each sampled id's at its column, of `size` ids
+    where the sessions' calls recorded heads (`_head_size`), a call no pack trains on among them: a pack of
+    none but masked sessions keeps the columns, of no mass (row 17700: it dropped them, and score centering
+    refused the batch)."""
+    if size is None:
+        return {}
+    ids, log_probs = _empty_heads(shape, size)
     for (row, columns), chain in zip(slots, built, strict=True):
         for position, head in enumerate(chain.heads):
             if head is not None:

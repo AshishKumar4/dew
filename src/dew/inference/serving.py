@@ -1475,15 +1475,25 @@ class Server:
                 self._settle()
                 self._retiring.clear()
                 return
-            if any(held["running"] for held in said) or not any(held["retiring"] for held in said):
+            if any(held["running"] for held in said):
                 break
+            holding = any(held["holding"] for held in said)
+            if not (holding or any(held["retiring"] for held in said)):
+                # Work is left that no seating took (a request queued after the seating read the queue) and
+                # no slot a step frees: the next step seats it, no call driving no row (row 17725's review).
+                self._settle()
+                return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
-            # call's draws there are read: read them, free those slots and seat again, never an empty call
-            # first (row 17684: a one-slot server's replacement queued as its occupant was withdrawn waited
-            # through a whole call that drove no row). A finished row's capture hold stays until the call
-            # that keeps its state.
+            # call's draws there are read or a finished row's state is kept: read them, keep those states,
+            # free the slots and seat again, never an empty call first (row 17684: a one-slot server's
+            # replacement queued as its occupant was withdrawn waited through a whole call that drove no row;
+            # row 17726: a continuation queued behind a finished row's capture hold alike).
             self._settle()
             self._retiring.clear()
+            if holding:
+                finished = self._agreed("serving captures", self._finished_said, lambda held: held)[1]
+                with self._context():
+                    self._kept_states([(slot, entry) for held in finished for slot, entry in held])
         restores = [tuple(pair) for held in said for pair in held["restores"]]
 
         def admitted() -> tuple[Admission | None, dict]:
@@ -1506,14 +1516,8 @@ class Server:
             [tuple(pair) for held in booked for pair in held[name]]
             for name in ("spills", "uploads", "state_spills", "state_uploads"))
         with self._context():
-            # A finished row's state first, before a spill reads its entry or a restore seats it: an
-            # admission's width of them a call, the capture's one program.
-            for start in range(0, len(finished), self.admission):
-                self._states = self._captured(self._states, self._resident, self._carried,
-                                              *_padded(finished[start:start + self.admission],
-                                                       self.admission, 1))
-            self._finished = []
-            self._holding.clear()
+            # A finished row's state first, before a spill reads its entry or a restore seats it.
+            self._kept_states(finished)
             # Spills read reclaimed pages before anything writes them.
             self._transferred(spills, uploads)
             # A state giving way goes to the host, and one a seated row reads comes back, before restores.
@@ -1544,6 +1548,21 @@ class Server:
         # been read: the slot is free for the next seating.
         self._retiring.clear()
         self._pending = (error, draws)
+
+    def _finished_said(self) -> JSON:
+        """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
+        each, as every process agrees on them (`_agreed`)."""
+        return [[slot, entry] for slot, entry in self._finished]
+
+    def _kept_states(self, finished: list[tuple[int, int]]) -> None:
+        """Keep each finished row's state at the entry its history names (`finished`, every process's `(slot,
+        entry)`, `_kept_history`), an admission's width of them a call of the capture's one program, and free
+        the slots their capture held (`_holding`)."""
+        for start in range(0, len(finished), self.admission):
+            self._states = self._captured(self._states, self._resident, self._carried,
+                                          *_padded(finished[start:start + self.admission], self.admission, 1))
+        self._finished = []
+        self._holding.clear()
 
     def _stopped(self, slots: list[int]) -> None:
         """The device's `slots`, every process's retired rows' (`_retired`), drawing nothing more from the
@@ -1778,7 +1797,7 @@ class Server:
         every process stops before the step (`step`); and whether a row runs here, and whether a slot here
         waits only for the call in flight to be read (`_retiring`), which `step` reads and seats again."""
         retired = self._retired()
-        busy = self._busy()
+        self._waiting.check()
         size, share = self.slots // self.groups, self.admission // self.groups
         # Another process's groups hold no slot this one seats.
         free = [[slot for slot in range(group * size, (group + 1) * size)
@@ -1805,9 +1824,13 @@ class Server:
         fields = sorted({name for waiting in pending for _, row in waiting for name in row.groups})
         # Whether a seated row runs a count of a looped model's passes of its own (`_Row.passes`).
         counted = any(row.passes is not None for row in self._rows.values())
+        # Whether work is left once the seating dropped each request cancelled as it waited (row 17725: read
+        # before it, a cancelled request's place in the queue launched a call that drove no row).
+        busy = self._busy()
         return pending, {"busy": busy, "waiting": max(map(len, pending)), "widest": widest, "fields": fields,
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
-                         "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring)}
+                         "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring),
+                         "holding": bool(self._holding)}
 
     def _retired(self) -> list[int]:
         """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of

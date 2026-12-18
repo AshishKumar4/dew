@@ -802,6 +802,29 @@ def test_a_gathered_load_warp_skipping_its_slots_release_wait_is_caught():
         explore(mutated, arrivals)
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["each ring whole", "a ring's wait dropped"])
+def test_rings_on_barriers_apart_take_one_interleaving_in_the_explorer_and_keep_their_violations(late):
+    """Eight rings on barriers apart (each a producer's expect and copy onto its own barrier, a consumer's
+    wait for it and read of the slot), whose unreduced interleavings are their product: the explorer's
+    stubborn sets (`ring_protocol._Touched`) take the rings' moves past each other, its states their sum
+    (row 17723: a paired walk's 9.45M states, a stacked one's 38.3M); a consumer reading its slot unwaited
+    still caught, its read unordered with the copy landing in it."""
+    rings = 8
+    threads, arrivals = [], {}
+    for ring in range(rings):
+        full, slot = (f"full{ring}", 0), ("ring", ring)
+        arrivals[f"full{ring}"] = 1
+        threads.append([Event("expect", full, 1), Event("copy", slot, full)])
+        waited = [] if late and ring == rings - 1 else [Event("wait", full, 0)]
+        threads.append([*waited, Event("read", slot)])
+    if not late:
+        assert explore(threads, arrivals) <= 8 * rings
+        return
+    with pytest.raises(Violation) as found:
+        explore(threads, arrivals)
+    assert found.value.kind == "unordered", found.value
+
+
 def test_one_async_product_keeps_both_sources_until_its_first_covering_commit():
     lhs, rhs, out = ("left", 0), ("right", 1), ("result", 0)
     product = Event("product", out, (lhs, rhs))
