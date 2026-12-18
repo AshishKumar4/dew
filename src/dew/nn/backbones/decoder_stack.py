@@ -49,7 +49,7 @@ from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
-from ..scoped import applied_in_scope, row_streams
+from ..scoped import applied_in_scope
 from ..sharding import (
     constrained,
     microbatched,
@@ -1115,7 +1115,7 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
     whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
     sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
-    each stream they draw a row each (`scoped.row_streams`, row 17115's review)."""
+    each stream they draw a row each (`scoped._row_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
@@ -1166,14 +1166,13 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     assert current is not None
     weights = held["params"]
     count = jax.tree.leaves(weights)[0].shape[0]
-    rngs = row_streams(run, count)
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
     # are, which the layer's call takes as the ordinary scan's does.
     updated = {"params", in_backward.MASTERS, in_backward.NORMS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
 
-    def updating(apply):
+    def updating(apply, rngs):
         def applied(weights_i, carry, own, metadata, held):
             rng_i, constants_i = own
             # Applied over its own row in the run's own scope (`scoped.applied_in_scope`), at its layers
@@ -1193,7 +1192,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
             {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
             (rngs, constants), (attention_metadata, ambient()))
 
-    return applied_in_scope(run, updating, writes=False)
+    return applied_in_scope(run, updating, writes=False, rows=count)
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
