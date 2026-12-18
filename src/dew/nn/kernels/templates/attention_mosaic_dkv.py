@@ -1112,8 +1112,11 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
 
     def launched(shares, col, at: _Backward = walk) -> tuple[jax.Array, ...]:
-        return _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans,
-                            score_params, drop, scaled, walk=at, shares=shares, name=col)
+        # The statistics its walk reads as its launch takes them (`_launch_statistics`).
+        statistics = _launch_statistics(streamed_statistics(at.program.family, folded=at.folded), peak, total,
+                                        anchor, delta, key_index)
+        return _dkv_columns(query, key, value, dout, statistics, spans, score_params, drop, scaled, walk=at,
+                            shares=shares, name=col)
 
     widths = (query.shape[-1], value.shape[-1])
     if not walk.program.tiles.outputs:
@@ -1367,11 +1370,11 @@ def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, hea
 
 
 @tuning.lowered_once(("walk", "shares", "name"))
-def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                 score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward,
-                 shares: tuple, name: str) -> tuple[jax.Array, ...]:
-    """Keys-first dK/dV launch over column `shares`, its consumers' keys resident over their query tiles
-    (`_dkv_step`): fp32 dK/dV a key head's (`_group_dkv_walk`, `walked_group`) or a query head's; hooks'."""
+def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | None, score_params: tuple,
+                 drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward, shares: tuple, name: str
+                 ) -> tuple[jax.Array, ...]:
+    """Keys-first dK/dV launch over column `shares` of its rows' `statistics` (`_launch_statistics`), its keys
+    resident over their query tiles (`_dkv_step`): fp32 dK/dV a key head's (`walked_group`) or a query's."""
     _, queries, heads, width = query.shape
     kv_heads, value_width = key.shape[2], value.shape[-1]
     program, consumers, kinds, family = walk.program, walk.consumers, walk.kinds, walk.program.family
@@ -1381,11 +1384,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     q_steps, stages = queries // block_q, min(program.tiles.stages, queries // block_q)
     query_first, group = _query_first_grad(family, kinds), heads // kv_heads
     stat_names = streamed_statistics(family, folded=walk.folded)
-    statistics = _launch_statistics(stat_names, peak, total, anchor, delta, key_index)
-    operands = 4 + len(statistics)
     graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params,
-                                      query_first=query_first,
-                                      copies=key_copies(family, walk.consumers))
+                                      query_first=query_first, copies=key_copies(family, walk.consumers))
     # Call-wide `kinds` (not share-local `graded`) so multi-column shares agree on output head rank.
     grid_shape = query.shape[0], key.shape[1] // pair
     group_dkv, walked, by_key = key_head_walks(family, kinds, group, grid_shape[0] * kv_heads * grid_shape[1],
@@ -1399,9 +1399,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                    "k_tiles", causal=walk.spec.form == "causal", working_bytes=working)
     def body(*refs, streams, after=None):
         inputs, unflattened, outputs, held, (key_refs, tile_refs, band_refs) = _dkv_refs(
-            refs, treedef, len(leaves), graded, groups, inputs=operands, widths=value_width == width,
-            split=split, fused=walk.fused, after=after is not None, vectors=family.stages_vectors,
-            unioned=_stores_whole(family) and not split and after is None)
+            refs, treedef, len(leaves), graded, groups, inputs=4 + len(statistics), split=split,
+            widths=value_width == width, fused=walk.fused, after=after is not None,
+            vectors=family.stages_vectors, unioned=_stores_whole(family) and not split and after is None)
         spans_of, score_refs, drop_of, l_ref = unflattened
         banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
                                                                         strict=True) if kind is Kind.BAND],
@@ -1421,9 +1421,6 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                    shares=shares, statistics=_streamed_refs(stat_names, stat_refs), tile=tile)
         views = {} if group_dkv else viewed(head * walked)
         streams_opened = streams if group_dkv else family.opened(streams, views)
-        # A placed walk's statistics' rings, which its compute warpgroups read a step's slot of
-        # (`_placed_step`) and its issuer gives back (`_keys_first_issued`).
-        stat_rings = {name: streams_opened[name] for name in stat_names} if placing else {}
         passes, one = (walked, streamed[1] - streamed[0]) if placing and walked > 1 else (1, None)
         ring = (_PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head * walked), one, tile=tile)
                 if placing and walk.fused else None)
@@ -1455,7 +1452,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                         _relayed(walk, relay, index), (row, at), k_first, index, holder, part, stage, shares,
                         query_first=query_first, refs=step_refs,
                         statistics=_stat_rows(family, stat_refs, row, at, stat_names), tile=tile,
-                        stat_rings=stat_rings),
+                        stat_rings={name: streams_opened[name] for name in stat_names} if placing else {}),
                     (head, walked), (lo, hi), streamed, run, index, keys=len(key_refs), shares=shares)
             if ring is not None:
                 ring.consumed(*walked_steps((lo, hi), passes), role=index)
@@ -1481,7 +1478,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         summed = family.scoped(functools.partial(body, *refs), *scoped, streams=allocated,
                                after_walks=tuple(after), **products)
         if summed is not None:
-            first = operands + len(leaves) + walk.fused
+            first = 4 + len(statistics) + len(leaves) + walk.fused
             grads = stacked.views(refs[first:first + len(groups)], groups)
             outputs = refs[first + len(groups):first + len(groups) + 2]
             _summed_stored(family, summed, _shared_views(
