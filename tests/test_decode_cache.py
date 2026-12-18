@@ -485,13 +485,14 @@ def test_a_count_over_a_paged_qsa_pool_its_passes_share_generates_as_over_a_dens
             dense, pooled = (_continued_packed(held, params) for held in (model, paged))
             assert dense.keys() == pooled.keys() and dense, (dense.keys(), pooled.keys())
             for layer, windows in dense.items():
-                pool, table = (np.asarray(jax.device_get(pooled[layer][name])) for name in (INDEX_WINDOWS, TABLE))
+                pool, table = (np.asarray(jax.device_get(pooled[layer][name]))
+                               for name in (INDEX_WINDOWS, TABLE))
                 rows = np.asarray(jax.device_get(windows[INDEX_WINDOWS]))
                 if table.ndim == 2:
                     # A layer's own leaves; a run's bank holds its layers first.
                     pool, table, rows = pool[None], table[None], rows[None]
                 for run, own in enumerate(table):
-                    # Entry 0's place, where the slot closing a run of slots from 0 places it (`paged_places`).
+                    # Entry 0's place: where the slot closing a run of slots from 0 places it.
                     page, offset = paged_places(jnp.asarray(own), jnp.arange(2), jnp.full((2,), ratio - 1), 4,
                                                 per=ratio)
                     np.testing.assert_array_equal(pool[run, 0, np.asarray(page), np.asarray(offset)],
@@ -525,6 +526,8 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
     (`KVCache.offloaded`), a call of six tokens at a count a row moving no slot of it alone between host
     and device memory, each layer's pool crossing as its write moves it (row 17668: a retention after the
     passes moved each token's entry of every layer to the device and back, a padding token's among them)."""
+    from jax.core import ShapedArray
+
     from dew.nn.kernels import generation
     from dew.nn.kv_cache import KVCache
     from dew.sampling import Sampling, generate
@@ -552,6 +555,8 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
                                        loop_passes=jnp.asarray([1, 3]))[1]
                 # Every value the call places in a memory of its own, at any depth of its loops: a page's
                 # slot alone is one of a single page and offset (`[..., heads, 1, 1, head_dim]`).
-                placed = {tuple(var.aval.shape) for equation in programs.equations(jax.make_jaxpr(called)(
-                    cache).jaxpr) if equation.primitive.name == "device_put" for var in equation.outvars}
+                program = jax.make_jaxpr(called)(cache).jaxpr
+                placed = {tuple(var.aval.shape) for equation in programs.equations(program)
+                          if equation.primitive.name == "device_put" for var in equation.outvars
+                          if isinstance(var.aval, ShapedArray)}
                 assert placed and not any(shape[-3:-1] == (1, 1) for shape in placed), placed
