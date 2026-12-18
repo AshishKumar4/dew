@@ -35,7 +35,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Self
 
@@ -351,7 +351,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         self.student.substitute(modules[:count])
         self.teacher.substitute(modules[count:])
 
-    def tiles_first(self, templated: bool) -> bool:
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
         """Whether a cold fit search starts its heads at their tile: as its student's does, which `tile_head`
         moves the teacher's beside (row 17565: none, and its search climbed a rung its student's skips)."""
         return self.student.tiles_first(templated)

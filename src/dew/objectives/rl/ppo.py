@@ -277,7 +277,7 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The actor's head over the policy's tree, the vocabulary head this objective trains."""
         return self.actor.output_table(part(variables, "policy"))
 
-    def tiles_first(self, templated: bool) -> bool:
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
         """Whether a cold fit search starts the actor's head at its tile, as its own does."""
         return self.actor.tiles_first(templated)
 
