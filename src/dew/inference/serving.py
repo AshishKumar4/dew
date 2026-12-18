@@ -979,9 +979,10 @@ class Server:
         which the next step keeps before anything reads or moves an entry: a continuation it seats restores
         that entry, so the capture comes first."""
         self._holding: set[int] = set()
-        """The slots of finished rows whose state `_finished` keeps, seated again once it has, and of rows
-        withdrawn while they ran (`_retired`), seated again once the draws a call in flight made there are
-        read."""
+        """The slots of finished rows whose state `_finished` keeps, seated again once it has."""
+        self._retiring: set[int] = set()
+        """The slots of rows withdrawn while they ran (`_retired`), seated again once the draws a call in
+        flight made there are read (`_settle`), which the step retiring them does on either of its exits."""
         self._withdrawing: set[Ticket] = set()
         """The requests withdrawn while they ran (`cancel`), which the next step retires (`_retired`)."""
         self._withdrawal = threading.Lock()
@@ -1467,8 +1468,11 @@ class Server:
         if retired:
             self._stopped(retired)
         if not any(held["busy"] for held in said):
-            # Nothing to run anywhere: the host reads the last call's draws.
+            # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows withdrawn
+            # are free for the next seating (row 17650: held until a step that ran, an empty call a request
+            # seated after paid first).
             self._settle()
+            self._retiring.clear()
             return
         restores = [tuple(pair) for held in said for pair in held["restores"]]
 
@@ -1526,6 +1530,9 @@ class Server:
                 self._captures = []
         self.steps += self.decode_steps
         self._settle()
+        # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
+        # been read: the slot is free for the next seating.
+        self._retiring.clear()
         self._pending = (error, draws)
 
     def _stopped(self, slots: list[int]) -> None:
@@ -1764,7 +1771,7 @@ class Server:
         size, share = self.slots // self.groups, self.admission // self.groups
         # Another process's groups hold no slot this one seats.
         free = [[slot for slot in range(group * size, (group + 1) * size)
-                 if slot not in self._rows and slot not in self._holding]
+                 if slot not in self._rows and slot not in self._holding and slot not in self._retiring]
                 if group in self._local else [] for group in range(self.groups)]
         seated = self.rows.seat(self._waiting.queue, free, share, self._claimed)
         # After seating: a request another thread submitted while the queue
@@ -1794,7 +1801,7 @@ class Server:
     def _retired(self) -> list[int]:
         """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of
         its seated rows leaves its slot, held unseated until the draws a call in flight made there are read
-        (`_holding`), its pages back (`release`); each still waiting leaves the queue, holding none yet; its
+        (`_retiring`), its pages back (`release`); each still waiting leaves the queue, holding none yet; its
         ticket settled with `CancelledError`. The slots its rows left, which no call after drives (`step`)."""
         with self._withdrawal:
             withdrawn, self._withdrawing = self._withdrawing, set()
@@ -1803,7 +1810,7 @@ class Server:
         left = [slot for slot, row in self._rows.items() if row.ticket in withdrawn]
         for slot in left:
             self.rows.release(self._rows.pop(slot))
-            self._holding.add(slot)
+            self._retiring.add(slot)
         self._waiting.withdrawn(lambda row: row.ticket in withdrawn)
         for ticket in withdrawn:
             self._gathering.pop(ticket, None)
