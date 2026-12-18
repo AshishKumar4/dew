@@ -240,13 +240,7 @@ pub fn read_regular_file(
     }
 }
 
-/// Compares an already-opened regular file handle against `expected` bytes using a fixed stack
-/// buffer without allocating a copy of the file contents.
-///
-/// Refuses non-regular files. Returns `Ok(true)` iff the file is a regular file with exact byte
-/// length `expected.len()` and identical contents; returns `Ok(false)` on any length or byte
-/// mismatch (including files larger than `expected.len()`, checked via metadata before reading).
-pub fn file_matches_bytes(mut file: std::fs::File, expected: &[u8]) -> Result<bool, FsError> {
+fn file_matches_bytes_ref(file: &mut std::fs::File, expected: &[u8]) -> Result<bool, FsError> {
     let open_meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
     if !open_meta.is_file() {
         return Err(FsError::Refused("entry path is not a regular file".into()));
@@ -274,6 +268,16 @@ pub fn file_matches_bytes(mut file: std::fs::File, expected: &[u8]) -> Result<bo
         .read(&mut extra)
         .map_err(|err| FsError::Io(err.to_string()))?;
     Ok(n == 0)
+}
+
+/// Compares an already-opened regular file handle against `expected` bytes using a fixed stack
+/// buffer without allocating a copy of the file contents.
+///
+/// Refuses non-regular files. Returns `Ok(true)` iff the file is a regular file with exact byte
+/// length `expected.len()` and identical contents; returns `Ok(false)` on any length or byte
+/// mismatch (including files larger than `expected.len()`, checked via metadata before reading).
+pub fn file_matches_bytes(mut file: std::fs::File, expected: &[u8]) -> Result<bool, FsError> {
+    file_matches_bytes_ref(&mut file, expected)
 }
 
 /// Pins `root` with no-follow and walks every managed subdirectory component in `subdirs`
@@ -345,18 +349,11 @@ pub fn matches_regular_under(root: &Path, rel: &Path, expected: &[u8]) -> Result
     }
 }
 
-/// Atomically writes `bytes` to `rel` beneath configured store `root` using ONE unified policy:
-/// 1. Pin `root` with no-follow and open/create every managed subdirectory handle-relative;
-/// 2. Probe any existing destination handle-relative without following links, refusing non-regular
-///    or link targets and capturing existing permissions/DACL (failing closed on access errors);
-/// 3. Exclusively create a hidden temporary file inside the pinned directory, write and flush
-///    `bytes`, apply preserved permissions/DACL, sync data/metadata to storage, and atomically
-///    rename into place + sync the parent directory on Unix (cleaning up the temp inode on any
-///    error).
-pub fn write_atomic_under(root: &Path, rel: &Path, bytes: &[u8]) -> Result<(), FsError> {
-    let (subdirs, file_name) = split_relative_entry_path(rel)?;
-    let full_display = root.join(rel);
-    let dir = open_dir_confined(root, &subdirs, true, true, &full_display)?;
+fn write_atomic_in_dir(
+    dir: &platform::PinnedDir,
+    file_name: &OsStr,
+    bytes: &[u8],
+) -> Result<(), FsError> {
     let preserved = dir.probe_existing_entry(file_name)?;
 
     let pid = std::process::id();
@@ -385,6 +382,48 @@ pub fn write_atomic_under(root: &Path, rel: &Path, bytes: &[u8]) -> Result<(), F
         return Err(FsError::Io(err.to_string()));
     }
     dir.publish_temp(tmp, file_name, preserved.as_ref())
+}
+
+/// Atomically writes `bytes` to `rel` beneath configured store `root` using ONE unified policy:
+/// 1. Pin `root` with no-follow and open/create every managed subdirectory handle-relative;
+/// 2. Probe any existing destination handle-relative without following links, refusing non-regular
+///    or link targets and capturing existing permissions/DACL (failing closed on access errors);
+/// 3. Exclusively create a hidden temporary file inside the pinned directory, write and flush
+///    `bytes`, apply preserved permissions/DACL, sync data/metadata to storage, and atomically
+///    rename into place + sync the parent directory on Unix (cleaning up the temp inode on any
+///    error).
+pub fn write_atomic_under(root: &Path, rel: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    let (subdirs, file_name) = split_relative_entry_path(rel)?;
+    let full_display = root.join(rel);
+    let dir = open_dir_confined(root, &subdirs, true, true, &full_display)?;
+    write_atomic_in_dir(&dir, file_name, bytes)
+}
+
+/// Ensures `rel` beneath configured store `root` holds exact `bytes` durably on disk:
+/// - Pins `root` and every managed subdirectory with `create = true` (completing parent-dir syncs
+///   on observer paths as well as creator paths).
+/// - If `rel` already exists as a regular file whose contents match `bytes` (checked via streaming
+///   stack buffer with zero allocation), completes the durable handoff by syncing the observed file
+///   and pinned parent directory on Unix before returning `Ok(())` (closing the race where a
+///   concurrent publisher renamed the file and paused before directory `fsync`, or a retry followed
+///   a prior sync failure).
+/// - If `rel` is missing or mismatches in length/content, atomically writes and publishes `bytes`
+///   via the same pinned directory handle.
+/// - Symlinks and non-regular entries fail closed with `FsError::Refused`.
+pub fn ensure_regular_durable_under(root: &Path, rel: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    let (subdirs, file_name) = split_relative_entry_path(rel)?;
+    let full_display = root.join(rel);
+    let dir = open_dir_confined(root, &subdirs, true, true, &full_display)?;
+    match dir.open_regular_read(file_name, &full_display) {
+        Ok(mut file) => {
+            if file_matches_bytes_ref(&mut file, bytes)? {
+                return dir.sync_observed_entry(&file);
+            }
+        }
+        Err(FsError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+    write_atomic_in_dir(&dir, file_name, bytes)
 }
 
 /// Opens direct child `path` (`parent / file_name`) relative to its pinned non-symlink parent dir.

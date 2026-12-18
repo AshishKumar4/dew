@@ -1351,6 +1351,18 @@ L_base:
         with pytest.raises(ValueError):
             _rime.install_verified_image(reloc_cubin, "33" * 32, "sm_90a", sym, 0, 16, 0)
 
+    # Truncated v3 bundles claiming impossible cubin/entry counts fail before allocating memory.
+    for bad_wire in (
+        b"RIMEKB01" + (3).to_bytes(4, "little") + (0xFFFFFFFF).to_bytes(4, "little"),
+        b"RIMEKB01" + (3).to_bytes(4, "little") + (0).to_bytes(4, "little") + (0xFFFFFFFF).to_bytes(4, "little"),
+    ):
+        with pytest.raises(ValueError):
+            _rime.install_kernel_bundle(bad_wire)
+        with pytest.raises(ValueError):
+            _rime.inspect_kernel_bundle(bad_wire)
+        with pytest.raises(ValueError):
+            _rime.inspect_kernel_bundle_entries(bad_wire)
+
 
 def _assert_bundle_and_legacy_abi_refusal(
     exec_pkg: ahead.Executable, img_a: _rime.CompiledKernelImage

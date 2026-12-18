@@ -141,10 +141,15 @@ fn schedule_ref_filename(schedule_key: &[u8; 32]) -> String {
     format!("{}.rimeref", to_hex(schedule_key))
 }
 
-/// Ensures `fname` beneath `loc` holds exact bytes `expected`, using `rime_fs::matches_regular_under`
-/// (metadata length check + bounded stack streaming comparison, zero full-file cloning or heap
-/// buffering) so warm matching hits skip writes while missing, torn, stale-metadata, or oversized
-/// regular files are atomically repaired and symlinks/non-regular targets fail loudly.
+/// Ensures `fname` beneath `loc` holds exact bytes `expected` durably on disk via
+/// `rime_fs::ensure_regular_durable_under`:
+/// - On a warm matching regular file, completes the durable handoff (`fsync(file)` + `fsync(dir)`
+///   on Unix) without rewriting or allocating a copy of the file so concurrent writers observing
+///   a just-renamed entry before the first writer's directory sync (or retries after sync failure)
+///   never acknowledge an unsynced publication.
+/// - On missing, torn, stale-metadata, or oversized regular files, repairs atomically under the
+///   same pinned directory handle.
+/// - Symlinks and non-regular entries fail closed.
 fn persist_blob_if_changed(
     loc: &PersistentCacheLocation,
     fname: &str,
@@ -152,23 +157,16 @@ fn persist_blob_if_changed(
 ) -> Result<(), FfiError> {
     let rel = loc.entry_rel(fname);
     let display = loc.entry_display(fname);
-    match rime_fs::matches_regular_under(&loc.root, &rel, expected) {
-        Ok(true) => Ok(()),
-        Ok(false) => rime_fs::write_atomic_under(&loc.root, &rel, expected)
-            .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display()))),
-        Err(err) => Err(FfiError::CachePersist(format!(
-            "{}: {err}",
-            display.display()
-        ))),
-    }
+    rime_fs::ensure_regular_durable_under(&loc.root, &rel, expected)
+        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))
 }
 
 fn persist_entry_in(entry: &ImageEntry, loc: &PersistentCacheLocation) -> Result<(), FfiError> {
     // Publish deduplicated CUBIN first, then its tiny metadata-only launch record, preserving
     // durable crash ordering `.rimecubin -> .rimekb` with zero CUBIN cloning on warm hits.
-    let cubin_fname = cubin_filename(&entry.cubin_digest);
+    let cubin_fname = cubin_filename(&entry.record.cubin_digest);
     persist_blob_if_changed(loc, &cubin_fname, &entry.cubin)?;
-    let rec_fname = cache_entry_filename(&entry.image_digest);
+    let rec_fname = cache_entry_filename(&entry.record.image_digest);
     let rec_bytes = entry.encode_record_file();
     persist_blob_if_changed(loc, &rec_fname, &rec_bytes)
 }
@@ -225,11 +223,11 @@ fn persist_schedule_ref_in(
 /// in RAM and atomically persisting `.rimecubin` then `.rimekb` when configured).
 pub fn install_entry(mut entry: ImageEntry) -> Result<[u8; 32], FfiError> {
     entry.verify()?;
-    entry.cubin = intern_cubin(entry.cubin_digest, entry.cubin);
+    entry.cubin = intern_cubin(entry.record.cubin_digest, entry.cubin);
     if let Some(loc) = persistent_location() {
         persist_entry_in(&entry, &loc)?;
     }
-    let digest = entry.image_digest;
+    let digest = entry.record.image_digest;
     let mut guard = table().write().expect("image registry lock poisoned");
     guard.insert(digest, Arc::new(entry));
     Ok(digest)
@@ -315,10 +313,11 @@ fn insert_verified_bundle(bundle: KernelBundle) -> usize {
     }
     let mut guard = table().write().expect("image registry lock poisoned");
     for (digest, mut entry) in bundle.entries {
-        entry.cubin = interned
-            .get(&entry.cubin_digest)
-            .map(Arc::clone)
-            .unwrap_or_else(|| intern_cubin(entry.cubin_digest, entry.cubin));
+        entry.cubin = Arc::clone(
+            interned
+                .get(&entry.record.cubin_digest)
+                .expect("verified bundle cubin table covers every entry"),
+        );
         guard.insert(digest, Arc::new(entry));
     }
     count
@@ -386,7 +385,7 @@ fn get_verified_in(
                 let cubin = load_cubin_for_record(&record.cubin_digest, loc)?;
                 let mut entry = record.into_entry(cubin);
                 entry.verify()?;
-                entry.cubin = intern_cubin(entry.cubin_digest, entry.cubin);
+                entry.cubin = intern_cubin(entry.record.cubin_digest, entry.cubin);
                 let arc = Arc::new(entry);
                 let mut guard = table().write().expect("image registry lock poisoned");
                 guard.insert(*digest, Arc::clone(&arc));
@@ -423,7 +422,7 @@ pub fn export_bundle(digests: &[[u8; 32]]) -> Result<KernelBundle, FfiError> {
         let entry = get_verified(digest)?;
         bundle
             .cubins
-            .entry(entry.cubin_digest)
+            .entry(entry.record.cubin_digest)
             .or_insert_with(|| Arc::clone(&entry.cubin));
         bundle.entries.insert(*digest, (*entry).clone());
     }
@@ -543,7 +542,7 @@ mod tests {
             32,
             0,
         );
-        let cubin_digest = entry.cubin_digest;
+        let cubin_digest = entry.record.cubin_digest;
         let sched = [0x55u8; 32];
         let digest = install_entry(entry).unwrap();
         install_schedule_ref(&sched, &digest).unwrap();
@@ -554,7 +553,7 @@ mod tests {
         // Switch persistent cache dir A -> B in the same process while image+ref remain in memory.
         set_persistent_cache_location(Some(dir_b.clone()), Some(PathBuf::from("rime_images")));
         let hit = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
-        assert_eq!(hit.image_digest, digest);
+        assert_eq!(hit.record.image_digest, digest);
         assert!(dir_b.join("rime_images").join(cubin_filename(&cubin_digest)).is_file());
         assert!(dir_b.join("rime_images").join(cache_entry_filename(&digest)).is_file());
         assert!(dir_b.join("rime_images").join(schedule_ref_filename(&sched)).is_file());
@@ -562,7 +561,7 @@ mod tests {
         // Clear memory completely (simulating fresh consumer pointed ONLY at B) and verify hit.
         clear();
         let cold_b = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
-        assert_eq!(cold_b.image_digest, digest);
+        assert_eq!(cold_b.record.image_digest, digest);
 
         // Oversized `.rimeref` (> SCHEDULE_REF_LEN = 104 bytes) is refused by bounded read.
         let bloated_sched = [0x77u8; 32];
@@ -605,7 +604,7 @@ mod tests {
             32,
             0,
         );
-        let cubin_digest = entry.cubin_digest;
+        let cubin_digest = entry.record.cubin_digest;
         let sched = [0x66u8; 32];
         let digest = install_entry(entry.clone()).unwrap();
         install_schedule_ref(&sched, &digest).unwrap();
@@ -626,21 +625,21 @@ mod tests {
         install_schedule_ref(&sched, &digest).unwrap();
         clear();
         let recovered = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
-        assert_eq!(recovered.image_digest, digest);
-        assert_eq!(recovered.cubin_digest, cubin_digest);
-        assert_eq!(recovered.target_sm, TargetSm::Sm90a);
+        assert_eq!(recovered.record.image_digest, digest);
+        assert_eq!(recovered.record.cubin_digest, cubin_digest);
+        assert_eq!(recovered.record.target_sm, TargetSm::Sm90a);
 
         // Stale launch metadata in `<id>.rimekb` (mutated `target_sm` under the same filename)
         // is rejected loudly on cold read and repaired atomically on republish.
         let mut stale_entry = entry.clone();
-        stale_entry.target_sm = TargetSm::Sm100a;
+        stale_entry.record.target_sm = TargetSm::Sm100a;
         std::fs::write(&kb_path, stale_entry.encode_record_file()).unwrap();
         clear();
         assert!(lookup_schedule_ref_verified(&sched).is_err());
         install_entry(entry.clone()).unwrap();
         clear();
         let cold_repaired_meta = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
-        assert_eq!(cold_repaired_meta.target_sm, TargetSm::Sm90a);
+        assert_eq!(cold_repaired_meta.record.target_sm, TargetSm::Sm90a);
 
         // Oversized corrupt `.rimecubin` and `.rimekb` are caught by streaming comparison (zero
         // full-file allocation) and repaired atomically on republish.
@@ -651,8 +650,8 @@ mod tests {
         install_entry(entry).unwrap();
         clear();
         let cold_repaired_size = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
-        assert_eq!(cold_repaired_size.image_digest, digest);
-        assert_eq!(cold_repaired_size.target_sm, TargetSm::Sm90a);
+        assert_eq!(cold_repaired_size.record.image_digest, digest);
+        assert_eq!(cold_repaired_size.record.target_sm, TargetSm::Sm90a);
 
         clear();
         *persistent_slot().write().unwrap() = prev;
@@ -704,11 +703,11 @@ mod tests {
             32,
             0,
         );
-        assert_eq!(e_a1.cubin_digest, e_b.cubin_digest);
-        assert_eq!(e_a1.cubin_digest, e_a2.cubin_digest);
-        assert_ne!(e_a1.image_digest, e_b.image_digest);
-        assert_ne!(e_a1.image_digest, e_a2.image_digest);
-        assert_ne!(e_b.image_digest, e_a2.image_digest);
+        assert_eq!(e_a1.record.cubin_digest, e_b.record.cubin_digest);
+        assert_eq!(e_a1.record.cubin_digest, e_a2.record.cubin_digest);
+        assert_ne!(e_a1.record.image_digest, e_b.record.image_digest);
+        assert_ne!(e_a1.record.image_digest, e_a2.record.image_digest);
+        assert_ne!(e_b.record.image_digest, e_a2.record.image_digest);
 
         let sched_a1 = [0xa1u8; 32];
         let sched_b = [0xb1u8; 32];
@@ -734,28 +733,75 @@ mod tests {
         let bundle = export_bundle(&[id_a1, id_b, id_a2]).unwrap();
         assert_eq!(bundle.cubins.len(), 1);
         assert_eq!(bundle.entries.len(), 3);
-        let roundtrip = KernelBundle::decode_and_verify(&bundle.encode()).unwrap();
+        let wire = bundle.encode();
+        let roundtrip = KernelBundle::decode_and_verify(&wire).unwrap();
         assert_eq!(roundtrip.cubins.len(), 1);
         assert_eq!(roundtrip.entries.len(), 3);
+
+        // Direct `install_bundle` and serialized `install_bundle_bytes` restore identically,
+        // and an invalid orphan-CUBIN bundle is rejected atomically without interning the orphan.
+        clear();
+        assert_eq!(install_bundle(bundle.clone()).unwrap(), 3);
+        let direct_a1 = get_verified(&id_a1).unwrap();
+        let direct_b = get_verified(&id_b).unwrap();
+        assert!(Arc::ptr_eq(&direct_a1.cubin, &direct_b.cubin));
+        clear();
+        assert_eq!(install_bundle_bytes(&wire).unwrap(), 3);
+        let wire_a1 = get_verified(&id_a1).unwrap();
+        let wire_b = get_verified(&id_b).unwrap();
+        assert_eq!(direct_a1.record, wire_a1.record);
+        assert_eq!(direct_b.record, wire_b.record);
+        assert!(Arc::ptr_eq(&wire_a1.cubin, &wire_b.cubin));
+
+        let orphan_cubin = minimal_elf_cubin_for_symbol("rime_orphan_only");
+        let orphan_entry = ImageEntry::new(
+            orphan_cubin,
+            [0x44; 32],
+            TargetSm::Sm90a,
+            "rime_orphan_only".into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+        );
+        let mut bad_bundle = KernelBundle::new();
+        bad_bundle
+            .cubins
+            .insert(orphan_entry.record.cubin_digest, Arc::clone(&orphan_entry.cubin));
+        bad_bundle
+            .entries
+            .insert(e_a1.record.image_digest, e_a1.clone());
+        clear();
+        assert!(matches!(
+            install_bundle(bad_bundle.clone()),
+            Err(FfiError::InvalidBundle(_))
+        ));
+        assert!(matches!(
+            install_bundle_bytes(&bad_bundle.encode()),
+            Err(FfiError::InvalidBundle(_))
+        ));
+        assert!(cubin_table().read().unwrap().is_empty());
+        assert!(table().read().unwrap().is_empty());
 
         // Cold reopen resolves each schedule to its exact symbol + recipe while sharing ONE Arc<[u8]>.
         clear();
         let cold_a1 = lookup_schedule_ref_verified(&sched_a1).unwrap().unwrap();
         let cold_b = lookup_schedule_ref_verified(&sched_b).unwrap().unwrap();
         let cold_a2 = lookup_schedule_ref_verified(&sched_a2).unwrap().unwrap();
-        assert_eq!(cold_a1.entry_symbol, "rime_kern_a");
-        assert_eq!(cold_a1.recipe_key, [0x11; 32]);
-        assert_eq!(cold_b.entry_symbol, "rime_kern_b");
-        assert_eq!(cold_b.recipe_key, [0x22; 32]);
-        assert_eq!(cold_a2.entry_symbol, "rime_kern_a");
-        assert_eq!(cold_a2.recipe_key, [0x33; 32]);
+        assert_eq!(cold_a1.record.entry_symbol, "rime_kern_a");
+        assert_eq!(cold_a1.record.recipe_key, [0x11; 32]);
+        assert_eq!(cold_b.record.entry_symbol, "rime_kern_b");
+        assert_eq!(cold_b.record.recipe_key, [0x22; 32]);
+        assert_eq!(cold_a2.record.entry_symbol, "rime_kern_a");
+        assert_eq!(cold_a2.record.recipe_key, [0x33; 32]);
         assert!(Arc::ptr_eq(&cold_a1.cubin, &cold_b.cubin));
         assert!(Arc::ptr_eq(&cold_a1.cubin, &cold_a2.cubin));
 
         // Corrupting `id_a1.rimekb` with stale metadata leaves `sched_b` & `sched_a2` intact,
         // fails `sched_a1` loudly on cold read, and repairs cleanly on republish.
         let mut stale_a1 = e_a1.clone();
-        stale_a1.target_sm = TargetSm::Sm100a;
+        stale_a1.record.target_sm = TargetSm::Sm100a;
         std::fs::write(
             dir.join("rime_images").join(cache_entry_filename(&id_a1)),
             stale_a1.encode_record_file(),
@@ -764,18 +810,18 @@ mod tests {
         clear();
         assert!(lookup_schedule_ref_verified(&sched_a1).is_err());
         assert_eq!(
-            lookup_schedule_ref_verified(&sched_b).unwrap().unwrap().entry_symbol,
+            lookup_schedule_ref_verified(&sched_b).unwrap().unwrap().record.entry_symbol,
             "rime_kern_b"
         );
         assert_eq!(
-            lookup_schedule_ref_verified(&sched_a2).unwrap().unwrap().recipe_key,
+            lookup_schedule_ref_verified(&sched_a2).unwrap().unwrap().record.recipe_key,
             [0x33; 32]
         );
         install_entry(e_a1).unwrap();
         clear();
         let repaired_a1 = lookup_schedule_ref_verified(&sched_a1).unwrap().unwrap();
-        assert_eq!(repaired_a1.entry_symbol, "rime_kern_a");
-        assert_eq!(repaired_a1.target_sm, TargetSm::Sm90a);
+        assert_eq!(repaired_a1.record.entry_symbol, "rime_kern_a");
+        assert_eq!(repaired_a1.record.target_sm, TargetSm::Sm90a);
 
         clear();
         *persistent_slot().write().unwrap() = prev;
@@ -837,13 +883,29 @@ mod tests {
         let id_a = t1.join().unwrap();
         let id_b = t2.join().unwrap();
 
+        // Also exercise concurrent matching-ref publication for the SAME schedule key so both
+        // writers complete the durable `fsync(file) + fsync(dir)` handoff on matching `.rimeref`.
+        let ref_barrier = Arc::new(Barrier::new(2));
+        let rb1 = Arc::clone(&ref_barrier);
+        let r1 = std::thread::spawn(move || {
+            rb1.wait();
+            install_schedule_ref(&sched_a, &id_a).unwrap();
+        });
+        let rb2 = Arc::clone(&ref_barrier);
+        let r2 = std::thread::spawn(move || {
+            rb2.wait();
+            install_schedule_ref(&sched_a, &id_a).unwrap();
+        });
+        r1.join().unwrap();
+        r2.join().unwrap();
+
         clear();
         let cold_a = lookup_schedule_ref_verified(&sched_a).unwrap().unwrap();
         let cold_b = lookup_schedule_ref_verified(&sched_b).unwrap().unwrap();
-        assert_eq!(cold_a.image_digest, id_a);
-        assert_eq!(cold_a.entry_symbol, "rime_w_a");
-        assert_eq!(cold_b.image_digest, id_b);
-        assert_eq!(cold_b.entry_symbol, "rime_w_b");
+        assert_eq!(cold_a.record.image_digest, id_a);
+        assert_eq!(cold_a.record.entry_symbol, "rime_w_a");
+        assert_eq!(cold_b.record.image_digest, id_b);
+        assert_eq!(cold_b.record.entry_symbol, "rime_w_b");
 
         clear();
         *persistent_slot().write().unwrap() = prev;

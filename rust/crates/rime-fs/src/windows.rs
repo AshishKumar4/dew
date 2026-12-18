@@ -688,4 +688,11 @@ impl PinnedDir {
         }
         Ok(())
     }
+
+    /// On Windows, `publish_temp` already calls `FlushFileBuffers` (`sync_all`) on the temp handle
+    /// before the journaled NTFS handle-relative rename, and `FlushFileBuffers` on a read-only file
+    /// or unprivileged directory handle returns `ERROR_ACCESS_DENIED`.
+    pub(crate) fn sync_observed_entry(&self, _file: &std::fs::File) -> Result<(), FsError> {
+        Ok(())
+    }
 }

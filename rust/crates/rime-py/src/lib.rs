@@ -696,16 +696,16 @@ fn lookup_schedule_ref_verified<'py>(
         return Ok(None);
     };
     let ed = PyDict::new(py);
-    ed.set_item("image_digest", to_hex(&entry.image_digest))?;
-    ed.set_item("cubin_digest", to_hex(&entry.cubin_digest))?;
-    ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
-    ed.set_item("target_sm", entry.target_sm.to_string())?;
-    ed.set_item("entry_symbol", &entry.entry_symbol)?;
-    ed.set_item("smem_bytes", entry.smem_bytes)?;
-    ed.set_item("reg_count", entry.reg_count)?;
-    ed.set_item("frame_bytes", entry.frame_bytes)?;
-    ed.set_item("uses_pdl", entry.uses_pdl)?;
-    ed.set_item("required_features", entry.required_features)?;
+    ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
+    ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
+    ed.set_item("recipe_key", to_hex(&entry.record.recipe_key))?;
+    ed.set_item("target_sm", entry.record.target_sm.to_string())?;
+    ed.set_item("entry_symbol", &entry.record.entry_symbol)?;
+    ed.set_item("smem_bytes", entry.record.smem_bytes)?;
+    ed.set_item("reg_count", entry.record.reg_count)?;
+    ed.set_item("frame_bytes", entry.record.frame_bytes)?;
+    ed.set_item("uses_pdl", entry.record.uses_pdl)?;
+    ed.set_item("required_features", entry.record.required_features)?;
     Ok(Some(ed))
 }
 
@@ -748,16 +748,16 @@ fn inspect_kernel_bundle_entries<'py>(
     let list = pyo3::types::PyList::empty(py);
     for entry in bundle.entries.values() {
         let ed = PyDict::new(py);
-        ed.set_item("image_digest", to_hex(&entry.image_digest))?;
-        ed.set_item("cubin_digest", to_hex(&entry.cubin_digest))?;
-        ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
-        ed.set_item("target_sm", entry.target_sm.to_string())?;
-        ed.set_item("entry_symbol", &entry.entry_symbol)?;
-        ed.set_item("smem_bytes", entry.smem_bytes)?;
-        ed.set_item("reg_count", entry.reg_count)?;
-        ed.set_item("frame_bytes", entry.frame_bytes)?;
-        ed.set_item("uses_pdl", entry.uses_pdl)?;
-        ed.set_item("required_features", entry.required_features)?;
+        ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
+        ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
+        ed.set_item("recipe_key", to_hex(&entry.record.recipe_key))?;
+        ed.set_item("target_sm", entry.record.target_sm.to_string())?;
+        ed.set_item("entry_symbol", &entry.record.entry_symbol)?;
+        ed.set_item("smem_bytes", entry.record.smem_bytes)?;
+        ed.set_item("reg_count", entry.record.reg_count)?;
+        ed.set_item("frame_bytes", entry.record.frame_bytes)?;
+        ed.set_item("uses_pdl", entry.record.uses_pdl)?;
+        ed.set_item("required_features", entry.record.required_features)?;
         list.append(ed)?;
     }
     Ok((bundle.schema_version, list))

@@ -21,13 +21,20 @@ use crate::work::Work;
 /// Number of canonical dimensionless features for Layer 2 in-cell GBDT residual modeling.
 pub const RESIDUAL_FEATURE_COUNT: usize = 23;
 
+/// Index of the binary `rime_priced` provenance indicator (`1.0` for Rime-priced, `0.0` for
+/// lean-only fallback) inside canonical 23-feature residual vectors.
+pub const RIME_PRICED_FEATURE_IDX: usize = 21;
+
 /// Ordered names of the 23 dimensionless residual features (no raw `ptxas` covariates).
+///
+/// Sub-16-bit tensor formats (`fp8`, `nvfp4`, `nvfp4_k96`) are aggregated honestly under
+/// `share_tensor_narrow` (index 4) and `narrow_tensor_share` (index 16).
 pub const RESIDUAL_FEATURE_NAMES: [&str; RESIDUAL_FEATURE_COUNT] = [
     "share_dram",
     "share_l2",
     "share_shared",
     "share_tensor16",
-    "share_tensor8",
+    "share_tensor_narrow",
     "share_tf32",
     "share_mufu",
     "share_issue",
@@ -39,7 +46,7 @@ pub const RESIDUAL_FEATURE_NAMES: [&str; RESIDUAL_FEATURE_COUNT] = [
     "regs_pressure",
     "regs_per_thread",
     "smem_pressure",
-    "fp8_share",
+    "narrow_tensor_share",
     "exp_per_flop",
     "reductions_per_byte",
     "clock_ratio",
@@ -47,6 +54,33 @@ pub const RESIDUAL_FEATURE_NAMES: [&str; RESIDUAL_FEATURE_COUNT] = [
     "rime_priced",
     "log_seconds_scale",
 ];
+
+/// Validates a canonical 23-element residual feature vector and extracts its unambiguous
+/// `rime_priced` provenance (`1.0` -> `true`, `0.0` -> `false`), refusing malformed lengths,
+/// non-finite values, or non-binary `rime_priced` entries.
+pub fn features_indicate_rime_base(features: &[f64]) -> Result<bool, BoundsError> {
+    if features.len() != RESIDUAL_FEATURE_COUNT {
+        return Err(BoundsError::InvalidModel(format!(
+            "residual features must have length {RESIDUAL_FEATURE_COUNT}, got {}",
+            features.len()
+        )));
+    }
+    if features.iter().any(|v| !v.is_finite()) {
+        return Err(BoundsError::InvalidModel(
+            "residual features must be finite".into(),
+        ));
+    }
+    let flag = features[RIME_PRICED_FEATURE_IDX];
+    if flag == 1.0 {
+        Ok(true)
+    } else if flag == 0.0 {
+        Ok(false)
+    } else {
+        Err(BoundsError::InvalidModel(format!(
+            "residual feature rime_priced (index {RIME_PRICED_FEATURE_IDX}) must be 0.0 or 1.0, got {flag}"
+        )))
+    }
+}
 
 /// Per-launch workload summary consumed by `extract_residual_features`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1064,8 +1098,12 @@ mod tests {
             let (s, f) = extract_residual_features("b300", &[inp], None, None).unwrap();
             let exp_s = amt / rate + b300_gap;
             assert!((s - exp_s).abs() / exp_s < 1e-12, "{mode}: {s} != {exp_s}");
-            assert!((f[4] - 1.0).abs() < 1e-12, "{mode} share_tensor8={}", f[4]);
-            assert!(f[16] > 0.999, "{mode} narrow share={}", f[16]);
+            assert!(
+                (f[4] - 1.0).abs() < 1e-12,
+                "{mode} share_tensor_narrow={}",
+                f[4]
+            );
+            assert!(f[16] > 0.999, "{mode} narrow_tensor_share={}", f[16]);
         }
 
         // 4. Unsupported nonzero precision demand fails loudly rather than substituting zero.

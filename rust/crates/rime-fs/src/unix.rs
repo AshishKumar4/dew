@@ -407,4 +407,16 @@ impl PinnedDir {
             .sync_all()
             .map_err(|err| FsError::Io(err.to_string()))
     }
+
+    /// Completes the durable handoff when a publisher observes an already-matching regular file:
+    /// syncs both the observed file descriptor and the pinned parent directory so a concurrent
+    /// writer paused between `renameat` and directory `fsync` (or a retry after a prior sync
+    /// failure) cannot leave an acknowledged publication lost across power loss.
+    pub(crate) fn sync_observed_entry(&self, file: &std::fs::File) -> Result<(), FsError> {
+        file.sync_all()
+            .map_err(|err| FsError::Io(err.to_string()))?;
+        self.file
+            .sync_all()
+            .map_err(|err| FsError::Io(err.to_string()))
+    }
 }

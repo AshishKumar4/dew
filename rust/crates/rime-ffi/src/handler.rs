@@ -311,21 +311,21 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
     if let Err(err) = image.verify() {
         return unsafe { make_error(api, XLA_FFI_ERR_DATA_LOSS, &err.to_string()) };
     }
-    if image.target_sm != desc.target_sm {
+    if image.record.target_sm != desc.target_sm {
         let msg = format!(
             "target mismatch: launch descriptor expects {}, verified image is {}",
-            desc.target_sm, image.target_sm
+            desc.target_sm, image.record.target_sm
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
     }
-    if image.entry_symbol != desc.entry_symbol {
+    if image.record.entry_symbol != desc.entry_symbol {
         let msg = format!(
             "entry symbol mismatch: descriptor expects {}, image has {}",
-            desc.entry_symbol, image.entry_symbol
+            desc.entry_symbol, image.record.entry_symbol
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
     }
-    if image.recipe_key != desc.recipe_key {
+    if image.record.recipe_key != desc.recipe_key {
         return unsafe {
             make_error(
                 api,
@@ -610,8 +610,8 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 struct_size: xla_struct_size!(XLA_FFI_KernelSpec, format),
                 extension_start: ptr::null_mut(),
                 name: XLA_FFI_ByteSpan {
-                    ptr: state.image.entry_symbol.as_ptr() as *const c_char,
-                    len: state.image.entry_symbol.len(),
+                    ptr: state.image.record.entry_symbol.as_ptr() as *const c_char,
+                    len: state.image.record.entry_symbol.len(),
                 },
                 data: state.image.cubin.as_ptr() as *const c_void,
                 size: state.image.cubin.len(),
@@ -632,7 +632,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 extension_start: ptr::null_mut(),
                 state: unsafe { (*ext_ptr).state },
                 kernel_spec: &spec,
-                uses_pdl: i32::from(state.image.uses_pdl),
+                uses_pdl: i32::from(state.image.record.uses_pdl),
                 required_features: state.image.required_features,
                 existing_kernel: cached,
                 result: &mut result,
@@ -1052,7 +1052,7 @@ mod tests {
             32,
             0,
         ));
-        let digest = image.image_digest;
+        let digest = image.record.image_digest;
         let desc = LaunchDescriptor {
             abi_version: crate::bundle::LAUNCH_ABI_VERSION,
             image_digest: digest,

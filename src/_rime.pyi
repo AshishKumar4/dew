@@ -650,7 +650,8 @@ class ResidualCalibrator:
         self,
         sku: str | None = None,
         family: str | None = None,
-        base_is_rime: bool = True,
+        features: Sequence[float] | None = None,
+        base_is_rime: bool | None = None,
     ) -> bool: ...
     def predict(
         self,
@@ -658,7 +659,7 @@ class ResidualCalibrator:
         sku: str | None = None,
         family: str | None = None,
         features: Sequence[float] | None = None,
-        base_is_rime: bool = True,
+        base_is_rime: bool | None = None,
     ) -> ResidualEstimate: ...
     def to_dict(self) -> ResidualCalibratorDict: ...
     @staticmethod

@@ -1910,9 +1910,21 @@ fn parse_residual_observations(
             None
         };
         let base_is_rime: bool = if len == 6 {
-            elems[5].extract()?
+            let explicit: bool = elems[5].extract()?;
+            if let Some(ref f) = features {
+                let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
+                if explicit != feat_rime {
+                    return Err(PyValueError::new_err(format!(
+                        "observation base_is_rime={explicit} contradicts features[rime_priced]={}",
+                        f[gbdt::RIME_PRICED_FEATURE_IDX]
+                    )));
+                }
+            }
+            explicit
+        } else if let Some(ref f) = features {
+            gbdt::features_indicate_rime_base(f).map_err(val_err)?
         } else {
-            features.is_some()
+            false
         };
         parsed.push(ResidualObservation {
             sku,
@@ -2098,25 +2110,56 @@ impl PyResidualCalibrator {
             .collect()
     }
 
-    #[pyo3(signature = (sku=None, family=None, base_is_rime=true))]
+    #[pyo3(signature = (sku=None, family=None, features=None, base_is_rime=None))]
     fn gbdt_active_for(
         &self,
         sku: Option<&str>,
         family: Option<&str>,
-        base_is_rime: bool,
-    ) -> bool {
-        base_is_rime && self.inner.gbdt_active_for(sku, family)
+        features: Option<Vec<f64>>,
+        base_is_rime: Option<bool>,
+    ) -> PyResult<bool> {
+        let effective_rime = match (features.as_deref(), base_is_rime) {
+            (Some(f), explicit) => {
+                let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
+                if let Some(exp) = explicit
+                    && exp != feat_rime
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "gbdt_active_for base_is_rime={exp} contradicts features[rime_priced]={}",
+                        f[gbdt::RIME_PRICED_FEATURE_IDX]
+                    )));
+                }
+                feat_rime
+            }
+            (None, explicit) => explicit.unwrap_or(true),
+        };
+        Ok(effective_rime && self.inner.gbdt_active_for(sku, family))
     }
 
-    #[pyo3(signature = (physics_seconds, sku=None, family=None, features=None, base_is_rime=true))]
+    #[pyo3(signature = (physics_seconds, sku=None, family=None, features=None, base_is_rime=None))]
     fn predict(
         &self,
         physics_seconds: f64,
         sku: Option<&str>,
         family: Option<&str>,
         features: Option<Vec<f64>>,
-        base_is_rime: bool,
+        base_is_rime: Option<bool>,
     ) -> PyResult<PyResidualEstimate> {
+        let effective_rime = match (features.as_deref(), base_is_rime) {
+            (Some(f), explicit) => {
+                let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
+                if let Some(exp) = explicit
+                    && exp != feat_rime
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "predict base_is_rime={exp} contradicts features[rime_priced]={}",
+                        f[gbdt::RIME_PRICED_FEATURE_IDX]
+                    )));
+                }
+                feat_rime
+            }
+            (None, explicit) => explicit.unwrap_or(false),
+        };
         let est = self
             .inner
             .predict_with_features(
@@ -2124,7 +2167,7 @@ impl PyResidualCalibrator {
                 sku,
                 family,
                 features.as_deref(),
-                base_is_rime,
+                effective_rime,
             )
             .map_err(val_err)?;
         Ok(PyResidualEstimate { inner: est })

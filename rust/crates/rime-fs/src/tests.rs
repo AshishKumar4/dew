@@ -129,10 +129,17 @@ fn roundtrip_bounds_existence_and_non_regular_refusal() {
 
     let payload = b"rime-fs-atomic-payload-0123456789";
     assert!(!matches_regular_under(&root, rel, payload).unwrap());
-    write_atomic_under(&root, rel, payload).unwrap();
+    ensure_regular_durable_under(&root, rel, payload).unwrap();
     assert!(exists_regular_under(&root, rel).unwrap());
     assert!(matches_regular_under(&root, rel, payload).unwrap());
+    // Warm matching publication completes durable handoff cleanly without clobbering contents.
+    ensure_regular_durable_under(&root, rel, payload).unwrap();
     assert!(!matches_regular_under(&root, rel, b"different").unwrap());
+    // Mismatched bytes repair atomically through the same durable entry point.
+    let updated = b"rime-fs-atomic-updated-payload-9876543210";
+    ensure_regular_durable_under(&root, rel, updated).unwrap();
+    assert_eq!(read_regular_under(&root, rel, None).unwrap(), updated);
+    write_atomic_under(&root, rel, payload).unwrap();
     assert_eq!(read_regular_under(&root, rel, None).unwrap(), payload);
     assert_eq!(
         read_regular_under(&root, rel, Some(payload.len())).unwrap(),

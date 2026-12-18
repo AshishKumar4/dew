@@ -285,16 +285,29 @@ def test_nvgpu_lean_rtx_operating_point_and_h100_pcie_reconciliation() -> None:
 
 def _assert_gated_gbdt_calibrator() -> None:
     assert len(facts.RESIDUAL_FEATURE_NAMES) == 23
-    launch = {
+    assert facts.RESIDUAL_FEATURE_NAMES[4] == "share_tensor_narrow"
+    assert facts.RESIDUAL_FEATURE_NAMES[16] == "narrow_tensor_share"
+    low_launch = {
         "work": facts.Work(flops=1.0e12, device_bytes=3.2e8, l2_bytes=6.4e8, shared_bytes=1.6e9),
         "programs": 512,
         "resident": 2,
         "warps": 8.0,
-        "live_regs": 128.0,
+        "live_regs": 32.0,
+        "shared_bytes_cta": 32_768,
+    }
+    high_launch = {
+        "work": facts.Work(flops=1.0e12, device_bytes=3.2e8, l2_bytes=6.4e8, shared_bytes=1.6e9),
+        "programs": 512,
+        "resident": 2,
+        "warps": 8.0,
+        "live_regs": 192.0,
         "shared_bytes_cta": 65_536,
     }
-    lean_s, feat_vec = facts.extract_residual_features("b300", [launch], rime_seconds=1.2e-4)
-    assert lean_s > 0.0 and len(feat_vec) == 23 and all(math.isfinite(v) for v in feat_vec)
+    lean_s, rime_low_f = facts.extract_residual_features("b200", [low_launch], rime_seconds=1.0e-4)
+    _, rime_high_f = facts.extract_residual_features("b200", [high_launch], rime_seconds=1.0e-4)
+    fb_lean_s, fallback_high_f = facts.extract_residual_features("b200", [high_launch], rime_seconds=None)
+    assert lean_s > 0.0 and len(rime_low_f) == 23 and all(math.isfinite(v) for v in rime_low_f)
+    assert rime_low_f[21] == 1.0 and rime_high_f[21] == 1.0 and fallback_high_f[21] == 0.0
     # Canonical Work counters (pure TF32, NVFP4_K96, unsupported demand refusal, per-launch ratios).
     tf32_s, tf32_f = facts.extract_residual_features(
         "b300",
@@ -323,36 +336,45 @@ def _assert_gated_gbdt_calibrator() -> None:
     )
     assert het_f[12] == 0.5
 
-    low_f = [0.0] * 23
-    low_f[13] = 0.18
-    high_f = [0.0] * 23
-    high_f[13] = 0.92
-    gbdt_obs: list[tuple[str, str, float, float, list[float], bool]] = (
-        [("b200", "gemm", 1.0e-4, 0.85e-4, low_f, True) for _ in range(10)]
-        + [("b200", "gemm", 1.0e-4, 1.65e-4, high_f, True) for _ in range(10)]
-        + [("b200", "recurrence", 1.0e-4, 1.2e-4, low_f, True) for _ in range(3)]
-        + [("b200", "rows", 1.0e-4, 1.5e-4, high_f, False) for _ in range(10)]
+    # Public default extractor -> fit (5-tuples) -> predict (default args): provenance flows
+    # unambiguously from `features[rime_priced]` with zero caller-supplied boolean required.
+    gbdt_obs: list[tuple[str, str, float, float, list[float]]] = (
+        [("b200", "gemm", 1.0e-4, 0.85e-4, rime_low_f) for _ in range(10)]
+        + [("b200", "gemm", 1.0e-4, 1.65e-4, rime_high_f) for _ in range(10)]
+        + [("b200", "recurrence", 1.0e-4, 1.2e-4, rime_low_f) for _ in range(3)]
+        + [("b200", "rows", fb_lean_s, fb_lean_s * 1.5, fallback_high_f) for _ in range(10)]
     )
     gated = facts.ResidualCalibrator.fit(gbdt_obs)
     assert gated.has_gbdt and gated.feature_dim == 23
     assert gated.gbdt_active_for("b200", "gemm")
+    assert gated.gbdt_active_for("b200", "gemm", rime_high_f)
+    assert not gated.gbdt_active_for("b200", "gemm", fallback_high_f)
     assert not gated.gbdt_active_for("b200", "gemm", base_is_rime=False)
     assert not gated.gbdt_active_for("b200", "recurrence")
     assert not gated.gbdt_active_for("b200", "rows")
     assert not gated.gbdt_active_for("b300", "gemm")
-    g_low = gated.predict(1.0e-4, "b200", "gemm", low_f, base_is_rime=True)
-    g_high = gated.predict(1.0e-4, "b200", "gemm", high_f, base_is_rime=True)
+    g_low = gated.predict(1.0e-4, "b200", "gemm", rime_low_f)
+    g_high = gated.predict(1.0e-4, "b200", "gemm", rime_high_f)
     assert g_high.mu_seconds > g_low.mu_seconds * 1.4
-    assert gated.predict(1.0e-4, "b200", "gemm", high_f, base_is_rime=False) == gated.predict(
-        1.0e-4, "b200", "gemm"
+    assert gated.predict(fb_lean_s, "b200", "gemm", fallback_high_f) == gated.predict(
+        fb_lean_s, "b200", "gemm"
     )
-    assert gated.predict(1.0e-4, "b200", "rows", high_f, base_is_rime=True) == gated.predict(
+    assert gated.predict(1.0e-4, "b200", "rows", rime_high_f) == gated.predict(
         1.0e-4, "b200", "rows"
     )
-    assert gated.predict(1.0e-4, "b200", "recurrence", high_f) == gated.predict(
+    assert gated.predict(1.0e-4, "b200", "recurrence", rime_high_f) == gated.predict(
         1.0e-4, "b200", "recurrence"
     )
-    assert gated.predict(1.0e-4, "b300", "gemm", high_f) == gated.predict(1.0e-4, "b300", "gemm")
+    assert gated.predict(1.0e-4, "b300", "gemm", rime_high_f) == gated.predict(
+        1.0e-4, "b300", "gemm"
+    )
+    # Contradictory explicit `base_is_rime` vs `features[rime_priced]` is refused loudly.
+    with pytest.raises(ValueError):
+        facts.ResidualCalibrator.fit([("b200", "gemm", 1.0e-4, 1.2e-4, fallback_high_f, True)])
+    with pytest.raises(ValueError):
+        gated.predict(1.0e-4, "b200", "gemm", fallback_high_f, base_is_rime=True)
+    with pytest.raises(ValueError):
+        gated.predict(1.0e-4, "b200", "gemm", rime_high_f, base_is_rime=False)
     roundtrip = facts.ResidualCalibrator.from_dict(json.loads(json.dumps(gated.to_dict())))
     assert roundtrip == gated
     assert pickle.loads(pickle.dumps(gated)) == gated

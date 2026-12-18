@@ -957,9 +957,12 @@ impl ResidualCalibrator {
                 )));
             }
             if let Some(ref feats) = obs.features {
-                if feats.is_empty() || feats.iter().any(|v| !v.is_finite()) {
+                let feat_rime = crate::gbdt::features_indicate_rime_base(feats)?;
+                if obs.base_is_rime != feat_rime {
                     return Err(BoundsError::InvalidModel(format!(
-                        "observation {idx} features must be non-empty and finite"
+                        "observation {idx} base_is_rime={} contradicts features[rime_priced]={}",
+                        obs.base_is_rime,
+                        feats[crate::gbdt::RIME_PRICED_FEATURE_IDX]
                     )));
                 }
                 match expected_dim {
@@ -1129,6 +1132,15 @@ impl ResidualCalibrator {
             return Err(BoundsError::InvalidModel(
                 "physics_seconds must be strictly positive and finite".into(),
             ));
+        }
+        if let Some(x) = features {
+            let feat_rime = crate::gbdt::features_indicate_rime_base(x)?;
+            if base_is_rime != feat_rime {
+                return Err(BoundsError::InvalidModel(format!(
+                    "predict base_is_rime={base_is_rime} contradicts features[rime_priced]={}",
+                    x[crate::gbdt::RIME_PRICED_FEATURE_IDX]
+                )));
+            }
         }
         let (l1_bias, l1_var, l1_count) = if self.global_count == 0
             && self.sku_cells.is_empty()
@@ -1570,6 +1582,7 @@ mod tests {
             let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
             f[13] = if high_pressure { 0.92 } else { 0.18 };
             f[10] = if high_pressure { 1.45 } else { 1.02 };
+            f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
             let mult = if high_pressure { 1.65 } else { 0.85 };
             feat_obs.push(ResidualObservation {
                 sku: "b200".into(),
@@ -1584,6 +1597,7 @@ mod tests {
         for i in 0..3 {
             let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
             f[13] = 0.2 * (i as f64 + 1.0);
+            f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
             feat_obs.push(ResidualObservation {
                 sku: "b200".into(),
                 family: "recurrence".into(),
@@ -1593,8 +1607,8 @@ mod tests {
                 base_is_rime: true,
             });
         }
-        // Cell with >= 8 feature-bearing rows that are ALL lean-only fallbacks (`base_is_rime = false`):
-        // stays in Layer 1 and must NOT activate Layer 2 GBDT.
+        // Cell with >= 8 feature-bearing rows that are ALL lean-only fallbacks (`base_is_rime = false`,
+        // `features[rime_priced] = 0.0`): stays in Layer 1 and must NOT activate Layer 2 GBDT.
         for i in 0..10 {
             let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
             f[13] = if i >= 5 { 0.90 } else { 0.15 };
@@ -1617,9 +1631,13 @@ mod tests {
         let mut low_f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
         low_f[13] = 0.15;
         low_f[10] = 1.0;
+        low_f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
         let mut high_f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
         high_f[13] = 0.95;
         high_f[10] = 1.5;
+        high_f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
+        let mut fallback_high_f = high_f.clone();
+        fallback_high_f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 0.0;
 
         // Inside the >= 8-row Rime-priced cell: identical physics_seconds yields distinct distributions.
         let est_low = gated_cal
@@ -1630,13 +1648,40 @@ mod tests {
             .unwrap();
         assert!(est_high.mu_seconds > est_low.mu_seconds * 1.4);
 
-        // Lean-only candidate (`base_is_rime = false`) queried inside an otherwise eligible cell
-        // keeps the gate strictly OFF and matches Layer 1 identically.
+        // Lean-only candidate (`base_is_rime = false`, `rime_priced = 0.0`) queried inside an
+        // otherwise eligible cell keeps the gate strictly OFF and matches Layer 1 identically.
         let gemm_l1 = gated_cal.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap();
         let gemm_fallback = gated_cal
-            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f), false)
+            .predict_with_features(
+                1.0e-4,
+                Some("b200"),
+                Some("gemm"),
+                Some(&fallback_high_f),
+                false,
+            )
             .unwrap();
         assert_eq!(gemm_fallback, gemm_l1);
+
+        // Contradictory `base_is_rime` vs `features[rime_priced]` fails loudly on both fit and predict.
+        assert!(
+            gated_cal
+                .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&fallback_high_f), true)
+                .is_err()
+        );
+        assert!(
+            gated_cal
+                .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f), false)
+                .is_err()
+        );
+        let bad_obs = vec![ResidualObservation {
+            sku: "b200".into(),
+            family: "gemm".into(),
+            physics_seconds: 1.0e-4,
+            observed_seconds: 1.2e-4,
+            features: Some(fallback_high_f),
+            base_is_rime: true,
+        }];
+        assert!(ResidualCalibrator::fit(&bad_obs, 1.0, 3.0, 3.0, 5.0, 4.0).is_err());
 
         // Cell populated only by >= 8 fallback receipts keeps the gate strictly OFF even if queried
         // with `base_is_rime = true`.
