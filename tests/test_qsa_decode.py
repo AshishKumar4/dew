@@ -716,6 +716,53 @@ def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_ca
     np.testing.assert_array_equal(last, plain)
 
 
+@pytest.mark.parametrize("hidden", [False, True], ids=["every key", "a key hidden"])
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+def test_qsa_forks_of_a_prefix_pool_their_windows_apart(cached, hidden):
+    """Row 17744: a QSA decoder keeping one window of two (budget 2, ratio 2) over forks (`dew.batch.Forks`)
+    of a one-token prefix, cached before the call or a document of its own: a fork of one token and one of
+    four, the second's second key hidden from the call or not (`attention_key_valid`). The second fork
+    computes what a row of the prefix and it alone computes, its blocks its own keys' along its prefix's
+    (`qsa_selection`, each block named by its last key), where blocks numbered over the row in slot order
+    pooled the prefix's key, the first fork's and the second's first into one, so its queries kept every
+    key, past their budget."""
+    fields = {**QSA_FIELDS, "indexer_budget": 2, "indexer_compress_ratio": 2}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, dtype="float32")
+    tokens = jnp.asarray(np.random.default_rng(17744).integers(0, 37, (1, 6)), jnp.int32)
+    params = model.init(jax.random.key(0), tokens)
+    # The prefix, the first fork's token and the second's four; the second's second key hidden.
+    prefix, second = tokens[:, :1], tokens[:, 2:]
+
+    def hiding(keys, slot):
+        return jnp.ones((1, keys), bool).at[0, slot].set(False) if hidden else None
+
+    def called(ids, keys, laid=None):
+        if not cached:
+            return model.apply(params, ids, coordinates=laid, attention_key_valid=keys)
+        _, held = model.apply({**params, "cache": allocated_cache(model, params, 1)}, prefix, decode=True,
+                              mutable=["cache"])
+        out, _ = model.apply({**params, "cache": held["cache"]}, ids, decode=True, coordinates=laid,
+                             attention_key_valid=keys, mutable=["cache"])
+        return out
+
+    # Cached: the forks at slots 1 and 2 to 5, each continuing the cache. Uncached: the prefix a document.
+    segments = jnp.asarray([[1, 2, 2, 2, 2]] if cached else [[1, 2, 3, 3, 3, 3]], jnp.int32)
+    parents = np.asarray([[0, 0]] if cached else [[0, 1, 1]], np.int32)
+    forks = Forks(jnp.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    valid = segments > 0
+    laid = dataclasses.replace(coordinates(
+        segments=segments, valid=valid, max_segments=parents.shape[1],
+        positions=forks.positions(segments, jnp.asarray([1], jnp.int32) if cached else None, valid)),
+        forks=forks)
+    if cached:
+        forked = called(tokens[:, 1:], hiding(32, 3), laid)[:, 1:]
+        alone = called(second, hiding(32, 2))
+    else:
+        forked = called(tokens, hiding(6, 3), laid)[:, 2:]
+        alone = called(jnp.concatenate([prefix, second], axis=1), hiding(5, 2))[:, 1:]
+    np.testing.assert_allclose(np.asarray(forked), np.asarray(alone), rtol=1e-4, atol=1e-4)
+
+
 def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close():
     """A QSA decoder keeping one window of four, prefilled with two tokens, then a cached call over forks
     (`dew.batch.Forks`): a root token at slot 2 continuing the row's document and a child of four tokens over

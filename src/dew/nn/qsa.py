@@ -17,17 +17,17 @@ A block scores zero where its every head's agreement is negative; which of sever
 keeps is the lower one's (`top_k_keys`), an order transformers' `topk` leaves unspecified.
 
 The attention is Qwen3.5's gated attention under that selection, in place of the keys it sees
-(`CausalSelfAttention.qsa`). The blocks of a key are the same for every query that sees it, a causal
-layer's visibility running in order over each document's real keys, so each block pools once
-(`qsa_selection`); a training call reads its selection as its keys' bits (`qsa_bits`). The indexer's raw
-keys and their places wait in the `cache` collection beside the layer's keys, at the same slots, as
-`index_keys` and `index_places`; where a query may discard a window, each window's key waits beside them
-from the call whose key closes it (`closed_windows`, `window_keys`), so a decode step scores the cache's
-windows and reads its kept keys alone (`decode_slots`), no pass over its capacity. The cache holds what the
-keys alone define: its windows' membership is their documents' (`call_starts`), their norm the norm's
+(`CausalSelfAttention.qsa`). A key's rank is the same for every query that sees it, a causal layer's
+visibility running in order over each document's real keys and its fork's ancestors', so each block pools
+once, named by its last key (`qsa_selection`); a training call reads its selection as its keys' bits
+(`qsa_bits`). The indexer's raw keys and their places wait in the `cache` collection beside the layer's keys,
+at the same slots, as `index_keys` and `index_places`; where a query may discard a window, each window's key
+waits beside them from the call whose key closes it (`closed_windows`, `window_keys`), so a decode step scores
+the cache's windows and reads its kept keys alone (`decode_slots`), no pass over its capacity. The cache holds
+what the keys alone define: its windows' membership is their documents' (`call_starts`), their norm the norm's
 arithmetic (`QSAIndexer.canonical`), so a call observing or replacing the indexer's norm
-(`capture_intermediates`, `nn.intercept_methods`) changes no later call, and reads its own windows from
-their raw keys (`window_keys`, traced).
+(`capture_intermediates`, `nn.intercept_methods`) changes no later call, and reads its own windows from their
+raw keys (`window_keys`, traced).
 """
 
 from __future__ import annotations
@@ -290,41 +290,43 @@ def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer) ->
     """Each query's selected keys `[B, S, T]`, a subset of the `visible` ones `[B, S, T]` (the module doc).
 
     `query` `[B, S, heads, width]` is turned already; `keys` `[B, T, width]` are the raw keys;
-    `turn(block_keys, first)` turns block keys `[B, G, width]` at their first keys' slots `[B, G]`. A key's
-    rank among the keys a query sees is the same for every query that sees it, so it is read off the last
-    query that does."""
+    `turn(block_keys, first)` turns block keys `[B, G, width]` at their first keys' slots `[B, G]`. Every
+    query that sees a key sees the same keys before it (its document's, its fork's ancestors'
+    `dew.layout.Forks`, less those its call hides), so a key's rank among them is every one's, and a block
+    is named by its last key: the `ratio` keys its queries see up to it. Two forks of a prefix share its
+    blocks and pool their own apart, where blocks numbered over the row in slot order pooled a key of each
+    into one (row 17744)."""
     batch, length, total = visible.shape
     ratio = spec.indexer_compress_ratio
+    slots = jnp.arange(total, dtype=jnp.int32)
     rank = jnp.cumsum(visible, axis=-1, dtype=jnp.int32) - 1  # [B, S, T]
-    seen = jnp.any(visible, axis=1)  # [B, T]
     last = (length - 1) - jnp.argmax(visible[:, ::-1, :], axis=1)  # the last query that sees each key
-    key_rank = jnp.take_along_axis(rank, last[:, None, :], axis=1)[:, 0]  # [B, T]
-    # Blocks numbered over the row in slot order: a seen key at a rank divisible by the block opens one.
-    opens = seen & (key_rank % ratio == 0)
-    block = jnp.where(seen, jnp.cumsum(opens, axis=-1, dtype=jnp.int32) - 1, total)  # [B, T]; total: none
-    slots = jnp.arange(total)
+    # Each key's previous one its queries see (-1 at their first), read off the last of them.
+    upto = jax.lax.cummax(jnp.where(visible, slots, -1), axis=2)
+    before = jnp.concatenate([jnp.full((batch, length, 1), -1, jnp.int32), upto[..., :-1]], axis=-1)
+    previous = jnp.take_along_axis(before, last[:, None, :], axis=1)[:, 0]  # [B, T]
     wide = jnp.promote_types(keys.dtype, jnp.float32)
 
-    def pooled(keys, block, seen):
-        count = jax.ops.segment_sum(seen.astype(jnp.int32), block, num_segments=total + 1)[:total]
-        summed = jax.ops.segment_sum(jnp.where(seen[:, None], keys.astype(wide), 0), block,
-                                     num_segments=total + 1)[:total]
-        first = jax.ops.segment_min(jnp.where(seen, slots, total), block, num_segments=total + 1)[:total]
-        last_slot = jax.ops.segment_max(jnp.where(seen, slots, -1), block, num_segments=total + 1)[:total]
-        return summed / jnp.maximum(count, 1)[:, None], count, first, last_slot
+    def pooled(_, carried):
+        # The block each key closes, one key further back along its queries' keys.
+        member, summed = carried
+        member = jnp.take_along_axis(previous, jnp.maximum(member, 0), axis=1)
+        at = jnp.take_along_axis(keys, jnp.maximum(member, 0)[..., None], axis=1)
+        return member, summed + at.astype(wide)
 
-    mean, count, first, last_slot = jax.vmap(pooled)(keys, block, seen)
-    block_keys = _block_keys(indexer, mean.astype(keys.dtype), jnp.minimum(first, total - 1), turn)
+    first, summed = jax.lax.fori_loop(0, ratio - 1, pooled,
+                                      (jnp.broadcast_to(slots, (batch, total)), keys.astype(wide)))
+    block_keys = _block_keys(indexer, (summed / ratio).astype(keys.dtype), jnp.maximum(first, 0), turn)
     scores, agreements = _scores(spec, query, block_keys, indexer)
-    # A block is a candidate for a query that sees its last key, whole.
-    complete = (count == ratio)[:, None, :] & jnp.take_along_axis(
-        visible, jnp.broadcast_to(jnp.maximum(last_slot, 0)[:, None, :], (batch, length, total)), axis=-1)
+    # A block is a candidate for a query that sees its last key, whole: a key at a rank closing one.
+    complete = visible & (rank % ratio == ratio - 1)  # [B, S, T]
     _sown(indexer, scores, agreements, complete, spec.blocks)
     chosen = top_k_keys(scores, complete, spec.blocks)  # [B, S, G]: whether each query keeps each block
-    key_block = jnp.broadcast_to(jnp.minimum(block, total - 1)[:, None, :], (batch, length, total))
-    in_complete = jnp.take_along_axis(complete, key_block, axis=-1) & (block < total)[:, None, :]
-    picked = jnp.take_along_axis(chosen, key_block, axis=-1)
-    return visible & (picked | ~in_complete)
+    # Each key's block for a query is the one its next key closing one at or after it closes, among the keys
+    # the query sees; past its last, the query's unfinished prefix, which it keeps.
+    closer = jax.lax.cummin(jnp.where(complete, slots, total), axis=2, reverse=True)
+    picked = jnp.take_along_axis(chosen, jnp.minimum(closer, total - 1), axis=-1)
+    return visible & (picked | (closer == total))
 
 
 def call_starts(slots, own, prior, carried) -> jax.Array:
