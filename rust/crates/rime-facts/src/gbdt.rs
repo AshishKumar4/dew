@@ -14,7 +14,8 @@
 
 use crate::FactsError;
 use crate::bounds::{BoundsError, RatedResource, SkuBounds, SplitMix64, sample_variance};
-use crate::nvgpu_lean::{NvgpuLeanFacts, pinned_facts_for};
+use crate::catalog::pinned_facts_for;
+use crate::nvgpu_lean::NvgpuLeanFacts;
 use crate::work::Work;
 
 /// Number of canonical dimensionless features for Layer 2 in-cell GBDT residual modeling.

@@ -1839,7 +1839,7 @@ fn gbdt_to_pydict<'py>(py: Python<'py>, g: &GbdtEnsemble) -> PyResult<Bound<'py,
 }
 
 fn extract_gbdt(obj: &Bound<'_, PyAny>) -> PyResult<GbdtEnsemble> {
-    let d = obj.cast::<PyDict>()?;
+    let d = obj.downcast::<PyDict>()?;
     let feature_dim: usize = d
         .get_item("feature_dim")?
         .ok_or_else(|| val_err("gbdt dict missing 'feature_dim'"))?
@@ -1862,7 +1862,7 @@ fn extract_gbdt(obj: &Bound<'_, PyAny>) -> PyResult<GbdtEnsemble> {
     let mut members = Vec::new();
     for item in members_any.try_iter()? {
         let item = item?;
-        let md = item.cast::<PyDict>()?;
+        let md = item.downcast::<PyDict>()?;
         let base_score: f64 = md
             .get_item("base_score")?
             .ok_or_else(|| val_err("gbdt member missing 'base_score'"))?
@@ -1895,7 +1895,7 @@ fn parse_residual_observations(
     let mut parsed = Vec::new();
     for item in observations.try_iter()? {
         let item = item?;
-        let tup = item.cast::<PyTuple>()?;
+        let tup = item.downcast::<PyTuple>()?;
         let len = tup.len();
         if len != 4 && len != 5 {
             return Err(PyValueError::new_err(format!(
@@ -2290,7 +2290,7 @@ fn facts_extract_residual_features(
         let programs: u64 = read_named_field(&item, "programs")?;
         let resident: u64 = read_named_field(&item, "resident")?;
         let warps: f64 = read_named_field(&item, "warps")?;
-        let live_regs: f64 = if let Ok(d) = item.cast::<PyDict>() {
+        let live_regs: f64 = if let Ok(d) = item.downcast::<PyDict>() {
             match d.get_item("live_regs")? {
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => 0.0,
@@ -2303,7 +2303,7 @@ fn facts_extract_residual_features(
                 .transpose()?
                 .unwrap_or(0.0)
         };
-        let shared_bytes_cta: u64 = if let Ok(d) = item.cast::<PyDict>() {
+        let shared_bytes_cta: u64 = if let Ok(d) = item.downcast::<PyDict>() {
             match d.get_item("shared_bytes_cta")? {
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => 0,

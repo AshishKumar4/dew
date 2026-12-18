@@ -472,6 +472,14 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let mut smem_per_cta_max: Option<i64> = None;
     let mut smem_reserved_per_cta: Option<i64> = None;
     let mut l1_bytes_per_cycle: Option<i64> = None;
+    let as_u32 = |n: Option<f64>| {
+        n.filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
+            .map(|v| v as u32)
+    };
+    let as_u64 = |n: Option<f64>| {
+        n.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
+    };
+
     let mut l2_bytes: Option<i64> = None;
     let mut l2_partitions: Option<i64> = None;
     let mut l2_slices: Option<i64> = None;
@@ -568,14 +576,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                     )
                 })
                 .unwrap_or_default();
-
-            let as_u32 = |n: Option<f64>| {
-                n.filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
-                    .map(|v| v as u32)
-            };
-            let as_u64 = |n: Option<f64>| {
-                n.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
-            };
 
             match name.as_str() {
                 "target" => {
