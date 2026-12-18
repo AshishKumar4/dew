@@ -285,7 +285,8 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
             trainer(name, resumed).fit(data, steps=2, resume="require", log_every=100)
     assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
     whole = trainer("whole", law).fit(data, steps=4, log_every=100)
-    resumed_apart = trainer("drawn", law, key=7).fit(data, steps=4, resume="require", log_every=100)
+    resuming = trainer("drawn", law, key=7)
+    resumed_apart = resuming.fit(data, steps=4, resume="require", log_every=100)
     jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed_apart.variables),
                  jax.device_get(whole.variables))
     from dew.training.phase_passes import PhasePasses
@@ -302,6 +303,11 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     # steps to, the two runs' one run key binding neither to the other's (row 17806: a second placement's
     # key was drawn under by the first's state).
     held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
+    # The state a fit returns draws on as its run drew, its resumed checkpoint's key's.
+    returned = resuming.compile(resumed_apart, batch)
+    assert isinstance(returned, DrawingStep)
+    first = [law.count(words(jax.random.key(0)), position) for position in range(16)]
+    assert [returned.draw(position) for position in range(16)] == first
     for directory, key in (("drawn", 0), ("earlier", 7)):
         expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
         step = placing.compile(placed[directory], batch)

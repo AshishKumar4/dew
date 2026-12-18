@@ -1333,7 +1333,11 @@ class Trainer(Generic[Loss, Effects]):
         # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
         # their stored layers, as every reader by layer name reads them, at no device's cost but the copy.
         with contextlib.nullcontext() if ahead is None else ahead.taking():
-            return trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
+            returned = trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
+        # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
+        if self.phase_passes.sampled is not None:
+            self._draws.bind(returned, run.passes_words)
+        return returned
 
     def _fit_plan(
         self,
