@@ -172,6 +172,8 @@ class EnvironmentSource:
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
         if handle.cancelled and not pending.done():
+            # Its draw withdrawn too, where the server can (`RolloutServer.submit`'s future).
+            pending.cancel()
             return None
         return pending
 
@@ -272,7 +274,10 @@ class PromptSource:
                 for k in range(samples)]
 
     def cancel(self, futures: Sequence[Future[Session]]) -> None:
-        """Cancel the rollouts' futures. Their draws still finish on the server but are not scored."""
+        """Cancel the rollouts' futures and their draws, none scored: a draw withdrawn where its server can
+        (`RolloutServer.submit`'s future; Dew's own frees its slot and its pages, row 17628: a lookahead
+        batch drawn again at another count left its draws holding them to their budgets' end), and finished
+        on any other server."""
         for future in futures:
             future.cancel()
 
@@ -298,7 +303,9 @@ class PromptSource:
         scored: Future[Session] = Future()
 
         def score() -> None:
-            if scored.cancelled():
+            # Claimed for its reward, or cancelled (`cancel`) and its waiters told: `concurrent.futures.wait`
+            # counts a cancelled future done once told.
+            if not scored.set_running_or_notify_cancel():
                 return
             try:
                 rollout = self._rollout(task, prompt, version, drawn)
@@ -316,5 +323,11 @@ class PromptSource:
                 return
             job.add_done_callback(lambda job: _cancelled_with(job, scored))
 
+        def withdrawn(done: Future[Session]) -> None:
+            # A rollout cancelled (`cancel`) withdraws its draw.
+            if done.cancelled():
+                drawn.cancel()
+
         drawn.add_done_callback(chained)
+        scored.add_done_callback(withdrawn)
         return scored

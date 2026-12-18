@@ -73,9 +73,11 @@ import functools
 import hashlib
 import logging
 import math
+import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -216,9 +218,10 @@ class Ticket(Timed):
     request from them; the last value is the generation's own, and it is
     set before the result.
 
-    A request can be cancelled (`cancel`) while it waits in the queue: the
-    server drops it when it would seat it. A seated request runs to its end
-    and can no longer be cancelled."""
+    A request is withdrawn by `Server.cancel`: one waiting in the queue
+    (cancelled, `cancel`) is dropped when the server would seat it, and one
+    seated is retired at the server's next step, its slots drawing nothing
+    more and its pages back, its ticket settled with `CancelledError`."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -976,7 +979,12 @@ class Server:
         which the next step keeps before anything reads or moves an entry: a continuation it seats restores
         that entry, so the capture comes first."""
         self._holding: set[int] = set()
-        """The slots of finished rows whose state `_finished` keeps, seated again once it has."""
+        """The slots of finished rows whose state `_finished` keeps, seated again once it has, and of rows
+        withdrawn while they ran (`_retired`), seated again once the draws a call in flight made there are
+        read."""
+        self._withdrawing: set[Ticket] = set()
+        """The requests withdrawn while they ran (`cancel`), which the next step retires (`_retired`)."""
+        self._withdrawal = threading.Lock()
         rows = self.rows
         if isinstance(rows, PagedRows) and rows.stateful:
             entries = rows.states * self.groups
@@ -1252,6 +1260,18 @@ class Server:
         # One row's key, folded the way `RowPlan.keys` folds row zero.
         return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter, loop_passes)
 
+    def cancel(self, ticket: Ticket) -> None:
+        """Withdraw `ticket`'s request, from any thread: one still waiting is dropped where it would seat
+        (the ticket's own `cancel`), and one running is retired at the next step, each of its rows' slots
+        drawing nothing more from that step and its pages back before any request seated after reads them
+        (`_retired`), its ticket settled with `CancelledError` (row 17628: a rollout its scheduler cancelled
+        kept its slot and its pages to its budget's end). A finished request is left as it is."""
+        if ticket.done() or ticket.cancel():
+            return
+        with self._withdrawal:
+            self._withdrawing.add(ticket)
+        self.arrived()
+
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None, passes: int | None = None) -> Ticket:
         """One ticket covers every continuation in draw order. Each continuation has its own pages. Every
@@ -1447,6 +1467,9 @@ class Server:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
         stepping. The previous call's device results can overlap the current call."""
         (pending, _), said = self._agreed("serving step", self._seated, lambda held: held[1])
+        retired = sorted({slot for held in said for slot in held["retired"]})
+        if retired:
+            self._stopped(retired)
         if not any(held["busy"] for held in said):
             # Nothing to run anywhere: the host reads the last call's draws.
             self._settle()
@@ -1508,6 +1531,19 @@ class Server:
         self.steps += self.decode_steps
         self._settle()
         self._pending = (error, draws)
+
+    def _stopped(self, slots: list[int]) -> None:
+        """The device's `slots`, every process's retired rows' (`_retired`), drawing nothing more from the
+        next call on (`Slots.active`), none of their tokens unfed (`DecoderState.pending`, a free slot's): a
+        call after writes none of the pages their rows gave back, which a request seated after them reads."""
+        carried = self._carried
+        held = np.zeros(carried.active.shape, bool)
+        held[slots] = True
+        stopped = jax.device_put(held, carried.active.sharding)
+        decoder = carried.decoder
+        if decoder.pending is not None:
+            decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))
+        self._carried = dataclasses.replace(carried, decoder=decoder, active=carried.active & ~stopped)
 
     def _admitted_types(self) -> StateTypes:
         """The recurrent state leaves a row carries between prefill and decode."""
@@ -1725,7 +1761,9 @@ class Server:
         on before the step (`_agreed`): whether this process has work, its most pieces a group and its
         widest piece, its pieces' group fields and the states it restores. A piece is the rest of the
         prompt, or at most `chunk` tokens when the rows prefill in pieces, but for a prefix block the cut
-        would split, which goes whole (`_piece_end`)."""
+        would split, which goes whole (`_piece_end`); and the slots of the rows it retired (`_retired`), which
+        every process stops before the step (`step`)."""
+        retired = self._retired()
         busy = self._busy()
         size, share = self.slots // self.groups, self.admission // self.groups
         # Another process's groups hold no slot this one seats.
@@ -1754,7 +1792,29 @@ class Server:
         # Whether a seated row runs a count of a looped model's passes of its own (`_Row.passes`).
         counted = any(row.passes is not None for row in self._rows.values())
         return pending, {"busy": busy, "waiting": max(map(len, pending)), "widest": widest, "fields": fields,
-                         "restores": [list(pair) for pair in self._restores], "counted": counted}
+                         "restores": [list(pair) for pair in self._restores], "counted": counted,
+                         "retired": retired}
+
+    def _retired(self) -> list[int]:
+        """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of
+        its seated rows leaves its slot, held unseated until the draws a call in flight made there are read
+        (`_holding`), its pages back (`release`); each still waiting leaves the queue, holding none yet; its
+        ticket settled with `CancelledError`. The slots its rows left, which no call after drives (`step`)."""
+        with self._withdrawal:
+            withdrawn, self._withdrawing = self._withdrawing, set()
+        if not withdrawn:
+            return []
+        left = [slot for slot, row in self._rows.items() if row.ticket in withdrawn]
+        for slot in left:
+            self.rows.release(self._rows.pop(slot))
+            self._holding.add(slot)
+        self._waiting.withdrawn(lambda row: row.ticket in withdrawn)
+        for ticket in withdrawn:
+            self._gathering.pop(ticket, None)
+            # One whose rows all finished before the step read its withdrawal keeps its generation.
+            if not ticket.done():
+                settled(ticket, CancelledError("the request was withdrawn while it ran"))
+        return left
 
     def _admit(self, pending: list[list[tuple[int, _Row]]], waiting_most: int, longest: int,
                grouped: list[str]) -> Admission | None:
@@ -1930,7 +1990,9 @@ class Server:
         told = set(self._dropped)
         self._dropped.clear()
         for ticket in dict.fromkeys(row.ticket for row in waiting):
-            if ticket not in told:
+            # One settled already (a withdrawn request's, `_retired`) keeps its outcome; a cancelled one's
+            # waiters are told (`settled`).
+            if ticket not in told and not (ticket.done() and not ticket.cancelled()):
                 settled(ticket, failure)
 
     def _finish(self, row: _Row, *, terminated: bool) -> None:
