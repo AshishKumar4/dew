@@ -95,9 +95,10 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     lie, a value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows'
     last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
     row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
-    (a mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a
-    side follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's
-    parts."""
+    (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
+    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie;
+    `refused(why)` raised where a side follows no kind's axes, lies on none of the rows at its kind's extents,
+    or none holds a stream's parts."""
     if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -118,10 +119,26 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
 
     for _ in lead[:-1]:
         formed = jax.vmap(formed)
+    values = tuple(map(_parts_whole, (side.value for side in hook.sides), kinds))
     if lead:
-        return formed(*(side.value for side in hook.sides))
+        return formed(*values)
     # One row, a leading axis of one beside the sides' own placement, dropped from the streams formed.
-    return formed(*(side.value[None] for side in hook.sides))[0]
+    return formed(*(value[None] for value in values))[0]
+
+
+_PART_AXES = {"rows": (-2,), "values": (-1,), "pairs": (-2, -1), "tile": (), "value": ()}
+"""Each kind's axes a stream's parts lie along (`KINDS`), which `whole` reads a part at a time."""
+
+
+def _parts_whole(value: jax.Array, kind: str) -> jax.Array:
+    """`value`, a side of `kind`, whole along each axis its streams' parts lie along where an Explicit mesh
+    splits it (`sharding.whole_along`: no device holds a part another's split took), its features and rows
+    placed as they were."""
+    from dew.nn.sharding import whole_along
+
+    for axis in _PART_AXES[kind]:
+        value = whole_along(value, value.ndim + axis)
+    return value
 
 
 def grouped(kinds: Sequence[str], parts: int, reads: Sequence) -> tuple:

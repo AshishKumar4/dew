@@ -763,7 +763,7 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
 def _split_statistics(formed) -> list:
     """`formed`'s streams and squares on XLA's arm over a mesh splitting the tokens (Auto, no axes stated), as
     chosen and as named, and over an Explicit mesh splitting the features (each side's where it holds a row's
-    columns, replicated elsewhere), named."""
+    columns, replicated elsewhere) or the streams' parts (each side's first parts axis, row 17677), named."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -784,6 +784,18 @@ def _split_statistics(formed) -> list:
 
         featured_sides = tuple(map(featured, formed.sides))
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16,
+                                                   implementation="xla"))
+
+        # Each side its streams' parts split where it holds them (row 17677), its features whole.
+        def parted(side):
+            if "parts" not in side.axes:
+                return side
+            at = side.value.ndim - len(side.axes) + side.axes.index("parts")
+            placed = NamedSharding(features, PartitionSpec(*(None,) * at, "model"))
+            return Side(jax.device_put(side.value, placed), side.axes)
+
+        parted_sides = tuple(map(parted, formed.sides))
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
                                                    implementation="xla"))
     return split
 
