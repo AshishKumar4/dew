@@ -289,10 +289,11 @@ def _column_local_gradient():
         sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
                  Side(scale, ("columns",)), Side(rows, ("rows",)))
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=Hook(ColumnLocal(_momentum), sides))
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
+                               epilogue=Hook(ColumnLocal(_momentum), sides))
 
-    rows, f32 = jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16), functools.partial(jax.ShapeDtypeStruct,
-                                                                                     dtype=jnp.float32)
+    rows = jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16)
+    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
     return gradient, (rows, rows, f32((1, 2048, 2048)), f32((2048,)), f32((2048,)), f32((2048,)))
 
 
