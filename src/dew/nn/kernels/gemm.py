@@ -118,10 +118,13 @@ def unbuilt():
     """Within the block a call is weighed, not built: it selects and reports its launch as it would run, and
     its value is XLA's program of the same outputs, so a pass that reads only the routes and the shapes
     (`fused_gemm.analysis`) traces no launch's kernel, whose body is most of a call's trace (on a
-    compile-only H100, a 4B projection's and most of a fused region's)."""
+    compile-only H100, a 4B projection's and most of a fused region's). Built nowhere, it binds nothing a
+    block reading the calls a program's traces bind reads (`_cache.KERNEL_BOUND`): the call that builds its
+    launch binds it (`fused_gemm._fuse`'s fusible, called afresh with its fusions)."""
     token = _UNBUILT.set(True)
     try:
-        yield
+        with _cache.KERNEL_BOUND(None):
+            yield
     finally:
         _UNBUILT.reset(token)
 
