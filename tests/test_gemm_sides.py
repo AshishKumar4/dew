@@ -265,8 +265,8 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     (`sharded.layer_scope`: a run's layout, which maps the projection per shard, `projections.mapped_shards`,
     its weight gathered in the map, the kernel the selector's), its input's cotangent read through the
     reverse tying it to its weight's (`derivatives.formed_together`, `hooked._tied`), the weight's gradient
-    too where the step trains it, the hook's read fenced with it as the cotangent was: bitwise the step as
-    written (`jax.jit`)."""
+    too where the step trains it, the hook's read (stored in float32 there) fenced with it as the cotangent
+    was: bitwise the step as written (`jax.jit`)."""
     import contextlib
 
     from sharded import layer_scope
@@ -292,8 +292,9 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
         else:
             _, pull = jax.vjp(lambda x: layer.apply({"params": {"kernel": w}}, x), x)
             (dx,), dw = pull(dy), None
-        read = ((dx.astype(f32) + residual.astype(f32)) * scale[..., None]).astype(bf16)
-        return read if dw is None else (read, dw)
+        read = (dx.astype(f32) + residual.astype(f32)) * scale[..., None]
+        # Trained, the read stored in float32: a value the fence holds told from the bf16 cotangent.
+        return read.astype(bf16) if dw is None else (read, dw)
 
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]), ("data",),
                              axis_types=(jax.sharding.AxisType.Auto,))
@@ -318,10 +319,11 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
     if trained:
-        # What the hook makes leaves its launch fenced with the weight's gradient, as the input's cotangent
-        # left the input's gradient (`derivatives.formed_together`): one barrier holding both.
+        # What the hook makes (the float32 read, not the bf16 cotangent it reads) leaves its launch fenced
+        # with the weight's gradient, as the input's cotangent left the input's gradient
+        # (`derivatives.formed_together`): one barrier holding both.
         from test_lowering import _operations
 
         fences = [op[2] for op in _operations(lowered) if op[0] == "stablehlo.optimization_barrier"]
-        assert any(((depth, width), "bf16") in held and ((batch, sequence, depth), "bf16") in held
+        assert any(((depth, width), "bf16") in held and ((batch, sequence, depth), "f32") in held
                    for held in fences), fences

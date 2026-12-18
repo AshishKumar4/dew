@@ -466,10 +466,8 @@ def _formed_after(call: Callable, rest: Sequence[jcore.Var], extra: Sequence[jco
     consumers read the result through (`_tied`) last and none of its: its `kept` stored results, those at
     `held` (made of what the call fenced) leaving through one barrier with every other operand it fenced
     (`fence`: each one of `extra`, one of the pullback's other results `rest`, or a literal), as the call's
-    barrier holds them (`derivatives.held_together`); then that call's other results (`tied`: each its
-    operand, fenced or as it is), then the pullback's."""
-    from dew.nn.derivatives import held_together
-
+    barrier holds them, whatever their dtypes (`jax.lax.optimization_barrier`, the call's own); then that
+    call's other results (`tied`: each its operand, fenced or as it is), then the pullback's."""
     count = len(values) - len(extra)
     made = call(*values[:count])
     known = dict(zip(extra, values[count:], strict=True)) | dict(zip(rest, made[kept:], strict=True))
@@ -477,7 +475,8 @@ def _formed_after(call: Callable, rest: Sequence[jcore.Var], extra: Sequence[jco
     def value_of(atom):
         return atom.val if isinstance(atom, jcore.Literal) else known[atom]
 
-    through, fenced = held_together(tuple(made[place] for place in held), tuple(map(value_of, fence)))
+    fenced = jax.lax.optimization_barrier((*(made[place] for place in held), *map(value_of, fence)))
+    through, fenced = fenced[:len(held)], fenced[len(held):]
     stored = list(made[:kept])
     for place, value in zip(held, through, strict=True):
         stored[place] = value
