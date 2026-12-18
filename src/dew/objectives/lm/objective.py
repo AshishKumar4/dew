@@ -743,8 +743,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     def _missing_flops(self, model) -> str | None:
         """What the forward and training counts both lack, or None."""
-        if type(self) is not LMObjective:
-            return f"{type(self).__name__} needs counts for its auxiliary model forwards"
+        if (auxiliary := self._auxiliary_forwards()) is not None:
+            return auxiliary
         if not isinstance(model, CountedLogits):
             return f"{type(model).__name__} does not declare logits_flops for the LM head"
         if self.mtp_weight and not isinstance(model, CountedPredictions):
@@ -752,6 +752,14 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if self.adaptation is not None:
             return "a continuum level stepped in context has no count of its windows' gradients"
         return None
+
+    def _auxiliary_forwards(self) -> str | None:
+        """What forward its loss runs beside its model's own that no count states, None where it runs none:
+        an LM objective's none, any other scorer's some (a reference's, a teacher's), unless it states its
+        own (`GRPOObjective`)."""
+        if type(self) is LMObjective:
+            return None
+        return f"{type(self).__name__} needs counts for its auxiliary model forwards"
 
     @staticmethod
     def _text_layout(batch: Batch):
