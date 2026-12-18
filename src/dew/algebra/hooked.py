@@ -484,9 +484,10 @@ def _lifted(index: Index, chain: Sequence[_Step], held: set[int], shape: tuple[i
                 continue
             equation = index.jaxpr.eqns[producer]
             out = shape_of(equation.outvars[0]) if equation.outvars else None
+            if out is None or out not in (shape, view):
+                continue
             readers = {reader for var in equation.outvars for reader in index.readers.get(var, ())}
-            laid = (None if out is None or out not in (shape, view)
-                    else _taken(index, equation, made, others, out, shape, scalars=pullback.scalars))
+            laid = _taken(index, equation, made, others, out, shape, scalars=pullback.scalars)
             if (laid is None or not readers <= taken.keys()
                     or any(var in index.escaping for var in equation.outvars)
                     or any(side.dims not in {(), tuple(range(len(out)))} for side in laid)):
