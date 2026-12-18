@@ -104,6 +104,9 @@ thread_local! {
     static FAIL_BEFORE_REF_WRITE: Cell<bool> = const { Cell::new(false) };
     /// Fails this thread's next ref write after its rename, as a failed directory sync would.
     static FAIL_AFTER_REF_WRITE: Cell<bool> = const { Cell::new(false) };
+    /// Optional hook executed right after an injected post-rename ref failure and before the
+    /// process reconciles its warm mapping (simulating another process publishing a third digest).
+    static AFTER_FAILED_REF_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 fn cubin_table() -> &'static RwLock<CubinMap> {
@@ -364,6 +367,9 @@ fn commit_schedule_ref_in(
     persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
     #[cfg(test)]
     if FAIL_AFTER_REF_WRITE.with(|fail| fail.replace(false)) {
+        if let Some(hook) = AFTER_FAILED_REF_WRITE.with(RefCell::take) {
+            hook();
+        }
         return Err(FfiError::CachePersist(
             "injected failure after the ref's rename".into(),
         ));
@@ -380,22 +386,21 @@ fn unmap_schedule_ref(schedule_key: &[u8; 32]) {
 }
 
 /// Reconciles the process's in-memory schedule-ref mapping after a failed `commit_schedule_ref_in`
-/// under `REF_COMMITS`, distinguishing pre-rename failures (prior mapping stands) from post-rename
-/// failures such as a failed directory sync (the renamed digest is already visible to cold readers,
-/// so the warm mapping must adopt it without claiming durability rather than overwriting it back).
+/// under `REF_COMMITS`.
+///
+/// Never guesses whether disk holds our own attempted digest versus another publisher's newer
+/// digest: whenever disk holds any digest different from this process's current warm mapping (or
+/// is unreadable), drop the warm mapping so the next lookup resolves and verifies directly from
+/// disk rather than overwriting a newer visible ref back to a stale digest.
 fn reconcile_failed_schedule_ref_commit(
     loc: &PersistentCacheLocation,
     schedule_key: &[u8; 32],
-    attempted_digest: &[u8; 32],
 ) {
+    let current = mapped_digest(schedule_key);
     match read_schedule_ref_in(loc, schedule_key) {
-        Ok(Some(visible)) if visible == *attempted_digest => {
-            map_schedule_ref(*schedule_key, visible);
-        }
-        Ok(Some(_)) | Ok(None) => {}
-        Err(_) => {
-            unmap_schedule_ref(schedule_key);
-        }
+        Ok(Some(visible)) if current == Some(visible) => {}
+        Ok(Some(_)) | Err(_) => unmap_schedule_ref(schedule_key),
+        Ok(None) => {}
     }
 }
 
@@ -470,7 +475,7 @@ pub fn install_schedule_ref(
     if let Some(ref activation) = activation
         && let Err(err) = commit_schedule_ref_in(activation, schedule_key, image_digest)
     {
-        reconcile_failed_schedule_ref_commit(&activation.loc, schedule_key, image_digest);
+        reconcile_failed_schedule_ref_commit(&activation.loc, schedule_key);
         return Err(err);
     }
     map_schedule_ref(*schedule_key, *image_digest);
@@ -593,30 +598,41 @@ fn resolve_in(
     ))))
 }
 
-fn insert_verified_bundle(bundle: KernelBundle) -> Vec<LaunchRecord> {
+fn insert_verified_bundle(bundle: KernelBundle, collect_records: bool) -> (usize, Vec<LaunchRecord>) {
     let (cubins, entries) = bundle.into_parts();
-    let mut records = Vec::with_capacity(entries.len());
+    let count = entries.len();
     let mut interned: HashMap<[u8; 32], Arc<[u8]>> = HashMap::with_capacity(cubins.len());
     for (digest, cubin) in cubins {
         interned.insert(digest, intern_cubin(digest, cubin));
     }
-    let mut guard = table().write().expect("image registry lock poisoned");
+    let mut records = if collect_records {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut prepared: Vec<([u8; 32], Arc<ImageEntry>)> = Vec::with_capacity(count);
     for (digest, mut entry) in entries {
         entry.cubin = Arc::clone(
             interned
                 .get(&entry.record.cubin_digest)
                 .expect("verified bundle cubin table covers every entry"),
         );
-        records.push(entry.record.clone());
-        guard.insert(digest, Arc::new(entry));
+        if collect_records {
+            records.push(entry.record.clone());
+        }
+        prepared.push((digest, Arc::new(entry)));
     }
-    records
+    let mut guard = table().write().expect("image registry lock poisoned");
+    for (digest, entry) in prepared {
+        guard.insert(digest, entry);
+    }
+    (count, records)
 }
 
 /// Verifies EVERY unique CUBIN and launch record in `bundle` once before atomically installing all.
 pub fn install_bundle(bundle: KernelBundle) -> Result<usize, FfiError> {
     bundle.verify()?;
-    Ok(insert_verified_bundle(bundle).len())
+    Ok(insert_verified_bundle(bundle, false).0)
 }
 
 /// Decodes and verifies raw bundle bytes once, atomically installs all entries, and returns
@@ -626,14 +642,14 @@ pub fn install_bundle_bytes_returning_records(
 ) -> Result<(u32, Vec<LaunchRecord>), FfiError> {
     let bundle = KernelBundle::decode_and_verify(bytes)?;
     let version = bundle.schema_version();
-    let records = insert_verified_bundle(bundle);
+    let (_, records) = insert_verified_bundle(bundle, true);
     Ok((version, records))
 }
 
-/// Decodes and verifies raw bundle bytes once, then atomically installs them.
+/// Decodes and verifies raw bundle bytes once, then atomically installs them (zero record clones).
 pub fn install_bundle_bytes(bytes: &[u8]) -> Result<usize, FfiError> {
-    let (_, records) = install_bundle_bytes_returning_records(bytes)?;
-    Ok(records.len())
+    let bundle = KernelBundle::decode_and_verify(bytes)?;
+    Ok(insert_verified_bundle(bundle, false).0)
 }
 
 /// The CUBIN `cubin_digest` names, as `loc` holds it: a CUBIN this process already interned is
@@ -1755,6 +1771,40 @@ mod tests {
         );
         clear();
         assert_eq!(resolved(&sched), d2);
+
+        // 3. Cross-process third-digest race: warm holds D1, attempts D2 which fails after rename,
+        //    and another publisher commits D3 into the shared cache before this process rereads
+        //    the slot. Warm lookup must load verified D3 without overwriting D3 back to D1.
+        let d3_entry = image_of(&cubin, 0x33, "rime_failed_kern");
+        let d3 = d3_entry.record.image_digest;
+        install_schedule_ref(&sched, &d1).unwrap();
+        let loc_for_ext = loc.clone();
+        AFTER_FAILED_REF_WRITE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                persist_entry_in(&d3_entry, &loc_for_ext).unwrap();
+                persist_schedule_ref_in(&sched, &d3, &loc_for_ext).unwrap();
+            }));
+        });
+        FAIL_AFTER_REF_WRITE.with(|fail| fail.set(true));
+        assert!(install_schedule_ref(&sched, &d2).is_err());
+        assert_eq!(
+            read_schedule_ref_in(&loc, &sched).unwrap(),
+            Some(d3),
+            "cold view before warm lookup must see external publisher's D3"
+        );
+        let writes_before_d3 = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
+        assert_eq!(
+            resolved(&sched),
+            d3,
+            "warm lookup must resolve external publisher's D3 instead of keeping stale D1"
+        );
+        assert_eq!(
+            PERSIST_BLOB_CALLS.load(Ordering::Relaxed),
+            writes_before_d3,
+            "warm lookup must not overwrite external publisher's D3 back to D1"
+        );
+        clear();
+        assert_eq!(resolved(&sched), d3);
 
         clear();
         activate(prev);
