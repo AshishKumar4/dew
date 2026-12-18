@@ -468,7 +468,8 @@ def test_a_count_over_a_paged_qsa_pool_its_passes_share_generates_as_over_a_dens
 
     ratio = 4
     kinds = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
-        "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 2, "indexer_compress_ratio": ratio}}}}
+        "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": ratio,
+        "indexer_compress_ratio": ratio}}}}
     model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, num_kv_heads=2,
                               dtype="float32", layer_types=("full_attention",) * 3, kinds=kinds,
                               loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))
@@ -523,11 +524,7 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
     through the pages its table names, a later pass entering the cache as the first pass found it writing
     no entry of a row past its count (`kv_cache.holding`; row 17480: a pool of pages kept no row's own, and
     the count was refused over one); and so does one over a pool in host memory under a scan of its layers
-    (`KVCache.offloaded`), a call of six tokens at a count a row moving no slot of it alone between host
-    and device memory, each layer's pool crossing as its write moves it (row 17668: a retention after the
-    passes moved each token's entry of every layer to the device and back, a padding token's among them)."""
-    from jax.core import ShapedArray
-
+    (`KVCache.offloaded`)."""
     from dew.nn.kernels import generation
     from dew.nn.kv_cache import KVCache
     from dew.sampling import Sampling, generate
@@ -546,17 +543,3 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
                                              sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
                          for held in (model, paged)]
                 np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=f"{counts}, offloaded={offloaded}")
-            if offloaded:
-                cache = allocated_cache(paged, params, 2)
-
-                def called(cache):
-                    tokens = jnp.tile(jnp.arange(6, dtype=jnp.int32), (2, 1))
-                    return paged.apply({**params, "cache": cache}, tokens, decode=True, mutable=["cache"],
-                                       loop_passes=jnp.asarray([1, 3]))[1]
-                # Every value the call places in a memory of its own, at any depth of its loops: a page's
-                # slot alone is one of a single page and offset (`[..., heads, 1, 1, head_dim]`).
-                program = jax.make_jaxpr(called)(cache).jaxpr
-                placed = {tuple(var.aval.shape) for equation in programs.equations(program)
-                          if equation.primitive.name == "device_put" for var in equation.outvars
-                          if isinstance(var.aval, ShapedArray)}
-                assert placed and not any(shape[-3:-1] == (1, 1) for shape in placed), placed

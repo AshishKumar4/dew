@@ -92,9 +92,9 @@ def counted_passes(looped, x, bank, passes, walk=None):
     for step in range(1, looped.loop.steps):
         reached = step < counts if own else None
         # Under a cache its passes share, each row past its count writes none of this pass's entries.
-        held = passes <= step if retains else None
+        past = passes <= step if retains else None
 
-        def run(module, carry, step=step, reached=reached, held=held):
+        def run(module, carry, step=step, reached=reached, past=past):
             (held, entering), exited, normed = carry, None, None
             x, bank, left = held
             inputs = looped.inputs if reached is None else _tokens_held(looped.inputs, reached, x.shape[:2])
@@ -110,7 +110,7 @@ def counted_passes(looped, x, bank, passes, walk=None):
                 theta = reads.row_weights(index=step - 1, tau=plan[step - 1].tau)
             view = (looped.own_view(step) if entering is None
                     else dataclasses.replace(shared, entering=entering))
-            with holding(held):
+            with holding(past):
                 (x, offsets), _, left = looped.stepped(module, (x, point), theta, step=step, view=view,
                                                        normed=normed, operands=given, exits=False)
             moved = (offsets if walk is None
