@@ -165,8 +165,16 @@ def test_a_wide_packed_map_fits_both_halves_of_each_side_at_its_requested_reside
         assert emission.resident_of(kernel) * 6 * single.shape[1] <= target.multiprocessor.registers
 
 
-@pytest.mark.parametrize("width", [128, 151, 2560, 5120, 8192, 8320, 65536])
-def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width):
+@pytest.mark.parametrize(("width", "size", "programs"), [
+    (128, 12, 2), (151, 12, 2), (2560, 12, 2), (5120, 12, 2), (8192, 12, 2), (8320, 12, 2), (65536, 12, 2),
+    # A residue's rows no whole count of programs takes (five, two programs) and past the programs a
+    # forward's multiprocessors hold (685 a residue, seven programs): the first programs walk a row more.
+    (128, 15, 2), (128, 2055, 7)])
+def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width, size, programs):
+    """A row reduction and its map, forward and reverse (a weight a residue of three rows), interpreted on
+    Mosaic GPU's warpgroups and lowered for an H100: each row's total and its map exact, and each reverse
+    program's partial its residue's rows it walked (`programs` a residue, the first ones a row more where
+    they divide the rows unevenly), compiled unspilled."""
     def launch(x, weight, *, interpret):
         def terms(value, *, weight, statistic, mask):
             return value, value
@@ -185,15 +193,19 @@ def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width)
             return (value - total[:, None], statistic[:, None] + value), value
 
         dx, dg, partial = rows.reduce_rows((x,), reverse, gradient, weight=weight, statistics=stats,
-                                           name="partials", programs=2, interpret=interpret,
+                                           name="partials", programs=programs, interpret=interpret,
                                            dtypes=(x.dtype, x.dtype))
         return y, dx, dg, partial
 
-    x = np.random.default_rng(7).integers(-3, 4, (12, width)).astype(np.float32)
+    x = np.random.default_rng(7).integers(-3, 4, (size, width)).astype(np.float32)
     weight = np.arange(3, dtype=np.float32)[:, None] * np.ones((3, width), np.float32)
     total = x.sum(1, keepdims=True)
-    dx = x - (x * np.tile(weight, (4, 1))).sum(1, keepdims=True)
-    _check(launch, (x, weight), (x + total, dx, x + total, x[:6] + x[6:]))
+    dx = x - (x * np.tile(weight, (size // 3, 1))).sum(1, keepdims=True)
+    # Program `group * 3 + residue` walks its residue's rows `row // 3` of `group` in turn among them.
+    walked = np.arange(size)
+    partial = np.stack([x[(walked % 3 == index % 3) & ((walked // 3) % programs == index // 3)].sum(0)
+                        for index in range(3 * programs)])
+    _check(launch, (x, weight), (x + total, dx, x + total, partial))
 
 
 @pytest.mark.parametrize(("width", "parts"), [(128, 4), (2560, 4), (128, 1)])
@@ -288,12 +300,13 @@ def _totaled_and_summed(x):
     return y, summed, stats
 
 
-def _stores_across_a_pair(reduction, chip: str) -> bool:
-    """Whether `reduction` of `(4, 65536)` fp32 rows lowers for `chip` to one Mosaic GPU launch whose CTAs
-    store across their pair (`across.total_across_pair`'s distributed shared memory)."""
+def _stores_across_a_pair(reduction, chip: str, rows: int = 4) -> tuple[bool, int]:
+    """Whether `reduction` of `(rows, 65536)` fp32 rows lowers for `chip` to one Mosaic GPU launch whose
+    CTAs store across their pair (`across.total_across_pair`'s distributed shared memory), and the CTAs it
+    launches (its grid's programs times its cluster's)."""
     from jax.extend import core as jcore
 
-    shape = jax.ShapeDtypeStruct((4, 65536), jnp.float32)
+    shape = jax.ShapeDtypeStruct((rows, 65536), jnp.float32)
     with generation.assumed(chip):
         lowered = lowered_for(reduction, (shape,), chip)
         closed = jax.make_jaxpr(reduction)(shape)
@@ -301,7 +314,9 @@ def _stores_across_a_pair(reduction, chip: str) -> bool:
     kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
     stored = {eqn.primitive.name for kernel in kernels for body in jcore.jaxprs_in_params(kernel.params)
               for eqn in programs.equations(body)}
-    return "async_store_smem" in stored
+    # The CTAs the launch issues: its `gpu.launch`'s grid as CUDA takes it, a pair's two CTAs each.
+    (call,) = kernel_calls(lowered, unrun=True)
+    return "async_store_smem" in stored, math.prod(mosaic_grid(call.ir))
 
 
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])
@@ -310,8 +325,14 @@ def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
     staging its half of a row and the halves' sums totaled across the pair through distributed shared
     memory (`across.total_across_pair`): it lowers for an H100 and a B200 and stores across its pair (row
     16566 C1: QuACK's cluster reduction of a wide row, read from device memory once; interpreted, it runs
-    on one CTA, as the 65536-wide reduction checks)."""
-    assert _stores_across_a_pair(_totaled, chip)
+    on one CTA, as the 65536-wide reduction checks); of more rows than a wave's pairs, its pairs one wave of
+    the device's CTAs (a CTA a multiprocessor at that width, two a pair)."""
+    paired, ctas = _stores_across_a_pair(_totaled, chip)
+    assert paired and ctas == 2 * 4, ctas
+    with generation.assumed(chip):
+        multiprocessors = generation.gpu_target().multiprocessors
+    paired, ctas = _stores_across_a_pair(_totaled, chip, rows=4 * multiprocessors)
+    assert paired and ctas <= multiprocessors, (ctas, multiprocessors)
 
 
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])
@@ -319,7 +340,7 @@ def test_a_wide_row_whose_map_sums_its_rows_reduces_on_one_cta(chip):
     """A wide row's forward reduction whose map sums its mapped rows again (`reduce_rows`' `along`) runs
     on one CTA, never a pair: each of a pair's CTAs maps its half of a row, so each would sum its half alone
     and write it as the whole row's."""
-    assert not _stores_across_a_pair(_totaled_and_summed, chip)
+    assert not _stores_across_a_pair(_totaled_and_summed, chip)[0]
 
 
 def a_row_reduced_over_a_pair_maps_both_halves_by_the_whole_rows_total():
@@ -349,16 +370,18 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
 
 def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
     """`rows.whole_programs` states the programs at which the warpgroup's walk takes a reverse's rows, as
-    `reduce_rows` takes them: the most up to the count asked whose residues' rows are whole programs (4096
-    rows at up to 342 programs: 256), none where no warpgroup tile divides the width (row 16566 C1: a norm
-    choosing its warps by the engine's own statement of which walk runs)."""
+    `reduce_rows` takes them: the count asked, whatever it divides (4096 rows at 342 programs), at most a
+    residue's rows (a decode's 3 rows at 342: three), none where the rows split unevenly over the weight's
+    residues, no warpgroup tile divides the width or no Mosaic GPU lowers (row 16566 C1: a norm choosing its
+    warps by the engine's own statement of which walk runs)."""
     with generation.assumed("sm90"):
         target = generation.gpu_target()
         found = (rows.whole_programs(target, 4096, 8320, 1, 342, mosaic=True),
+                 rows.whole_programs(target, 3, 8320, 1, 342, mosaic=True),
                  rows.whole_programs(target, 4096, 8320, 3, 342, mosaic=True),
                  rows.whole_programs(target, 4096, 151, 1, 342, mosaic=True),
                  rows.whole_programs(target, 4096, 8192, 1, 342, mosaic=False))
-    assert found == (256, None, None, None)
+    assert found == (342, 3, None, None, None)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
