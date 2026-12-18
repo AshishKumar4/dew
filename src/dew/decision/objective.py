@@ -54,7 +54,8 @@ from dew.interop.processors import Processor
 from dew.lora import Adapter
 from dew.mesh import LogicalAxes
 from dew.nn import categorical
-from dew.nn.backbones.looping import exit_objective, query_weights
+from dew.nn.backbones.loop_gathering import query_weights
+from dew.nn.backbones.looping import exit_objective
 from dew.nn.cross_attention import ContextEncoder, crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
 from dew.nn.inputs import ModelInputs

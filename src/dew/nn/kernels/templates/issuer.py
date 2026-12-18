@@ -312,6 +312,12 @@ class Issuer[Accumulator](abc.ABC):
         del tile
         return self
 
+    staged_ordered: ClassVar[bool] = False
+    """Whether a tile staged for its products (`Family.staged_together`) is stored with no barrier of its own:
+    its products read shared memory asynchronously, so its family's publish fences the stores and ends on
+    the warpgroup's barrier (`plgpu.commit_smem`), which orders them before any thread's read too
+    (warpgroup MMA's, tcgen05's); not mma.sync's, whose consumers read the tile through their own loads."""
+
     scalars_whole: bool = False
     """Whether `scalar_registers` is a measured whole of a consumer thread's scalars, its addresses, indices
     and a select's predicates among them, which a launch's own scalar terms do not add to (mma.sync's)."""
@@ -790,12 +796,15 @@ class Issuer[Accumulator](abc.ABC):
         """Add a restored fp32 partial to a carried accumulator."""
         return self._updated(acc, lambda previous: previous + value, interpret)
 
-    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
+    def written(self, smem, value: jax.Array, *, optimized: bool = True, ordered: bool = False) -> None:
         """`value`, a tile in the issuer's register layout, written to the shared buffer `smem` in its dtype
         (an output's staging): by an optimized transfer where the layout takes one and `optimized`, else as
-        it lies (a scratch tile's rows, a split row's halves)."""
-        store = written if optimized else functools.partial(plgpu.store, optimized=False)
-        store(smem, value)
+        it lies (a scratch tile's rows, a split row's halves); `ordered`, taking no store barrier of its own,
+        its caller's ordering every other access of `smem` around it (`stores.written`)."""
+        if optimized:
+            written(smem, value, ordered=ordered)
+        else:
+            plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=ordered)
 
     def chunk_columns(self, columns: int) -> int:
         """The columns of a tile's accumulator a consumer holds in registers at once (`chunks`): all of them,

@@ -29,6 +29,7 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     PaddedCall,
     Split,
+    accurate_form,
     band_origins_of,
     bits_words,
     block_map,
@@ -178,22 +179,23 @@ class Tiles:
 @overload
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: Literal[False] = False,
-                 natural: bool = NATURAL, out_dtype=None) -> jax.Array:
+                 natural: bool = NATURAL, out_dtype=None, accurate: bool | None = None) -> jax.Array:
     ...
 
 
 @overload
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: Literal[True],
-                 natural: bool = NATURAL, out_dtype=None
+                 natural: bool = NATURAL, out_dtype=None, accurate: bool | None = None
                  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split]:
     ...
 
 
 def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                  hooks: Hooks | None = None, *, scale: float | None = None, residuals: bool = False,
-                 natural: bool = NATURAL, out_dtype=None):
-    """Run forward attention on the plain-JAX mainloop at `config`."""
+                 natural: bool = NATURAL, out_dtype=None, accurate: bool | None = None):
+    """Run forward attention on the plain-JAX mainloop at `config`; `accurate`, the call's resolved form
+    where it states one, else the run's (`generation.numerics`)."""
     query, key, hooks = prologues_taken(query, key, Hooks() if hooks is None else hooks)
     block_q, block_k = config.block_q, config.block_k
     query, scale, power = prescaled(query, scale)
@@ -202,6 +204,7 @@ def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Arr
     spec = algebra.Forward(spans.form, spans.keys, call.query_ids is not None, scale, hooks.score.fn,
                            natural, headroom, hooks.initial is not None,
                            prescale=power, rounds=hooks.rounds,
+                           accurate=accurate_form(accurate),
                            dropped=1.0 if hooks.drop is None else hooks.drop.bound,
                            units=sums_units(hooks.drop, headroom=headroom,
                                             initial=hooks.initial is not None),
@@ -433,7 +436,8 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
     launch = functools.partial(_launch, block_q=block_q, block_k=block_k, split=split, natural=natural,
                                accurate=accurate, initial=initial, drop=None if hooks is None else hooks.drop)
     arrays, params, finish = attention_program.bind_backward(
-        functools.partial(xla_mainloop, config, scale=scale, residuals=True, natural=natural),
+        functools.partial(xla_mainloop, config, scale=scale, residuals=True, natural=natural,
+                          accurate=accurate),
         query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale, rounded=rounded,
-        offset=offset)
+        offset=offset, accurate=accurate)
     return finish(launch(*arrays, **params))

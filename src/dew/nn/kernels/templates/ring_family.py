@@ -49,6 +49,7 @@ from dew.nn.kernels.templates.stores import (
     exchanged_staging,
     staged_chunks,
     stored,
+    written,
 )
 
 if TYPE_CHECKING:
@@ -206,15 +207,16 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Its once streams held apart, one deep, beside its rings.
         return self.opened(allocated, views), views, self.opened(once, dict(once_views))
 
-    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None,
+               counted=0) -> None:
         rings = tuple(streams.values())
 
         def tiles(index):
             return tuple(ring.viewed(views[name], index) for name, ring in zip(streams, rings, strict=True))
 
-        streamed(rings, tiles, lo, hi)
+        streamed(rings, tiles, lo, hi, counted=counted)
         if again is not None:
-            pl.when(again.taken())(lambda: streamed(rings, tiles, lo, hi, counted=hi - lo))
+            pl.when(again.taken())(lambda: streamed(rings, tiles, lo, hi, counted=counted + hi - lo))
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
                        whole: bool = False) -> list:
@@ -361,15 +363,19 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         buffer's last store to read it before it writes it again (`stores.staged_chunks`,
         `stores.buffer_waits`); with its share of a balanced tail's exchange buffers where given
         (`exchanges`: the consumers' fp32 chunks and barriers, `Stores.partials`)."""
+        # A chunk's write takes no store barrier of its own: its buffer's wait before it and its commit after
+        # it each end on one (`stores.staged`, `stores.written`'s `ordered`).
+        ordered = functools.partial(self.written, ordered=True)
+
         def store(output, value, ref, place, within=None):
             form = forms[output] if forms else None
             if form is None:
-                staged_chunks(smems[output].at[index], value, ref, place, write=self.written, within=within)
+                staged_chunks(smems[output].at[index], value, ref, place, write=ordered, within=within)
                 return
             if form.write is not None and isinstance(ref, Scattered):
                 raise ValueError("a scattered output's rows land a row at a time as computed, no write of "
                                  "its own")
-            staged_chunks(smems[output].at[index], value, ref, place, write=form.write or self.written,
+            staged_chunks(smems[output].at[index], value, ref, place, write=form.write or ordered,
                           divisor=form.divisor, transposed=form.transposed, narrowed=form.narrowed,
                           within=within)
 
@@ -558,12 +564,19 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         return awaited
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
+        # Ordered, a write `stores.stored` brackets with its own barrier and commit (`stores.written`).
+        written(smem, value, ordered=ordered)
+
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # An add still reading `smem` (`added`) done first, unless the caller defers and so waits itself
-        # (`Family.stored`): waiting here would drain its other tiles' deferred stores too.
-        if wait:
-            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-        stored(parts, views, smem=smem, wait=wait)
+        # (`Family.stored`, here where it states `pending`): waiting for every store here would drain its
+        # other tiles' deferred stores too. A wait made here, its barrier past every earlier read, orders the
+        # writes.
+        ahead = 0 if wait else pending
+        if ahead is not None:
+            plgpu.wait_smem_to_gmem(ahead, wait_read_only=True)
+        stored(parts, views, smem=smem, wait=wait, entered=ahead is not None)
 
     def store_wait(self, pending: int, *, landed: bool = False) -> None:
         plgpu.wait_smem_to_gmem(pending, wait_read_only=not landed)

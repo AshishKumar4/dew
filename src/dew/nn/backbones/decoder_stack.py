@@ -49,7 +49,7 @@ from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
-from ..scoped import applied_in_scope, row_streams
+from ..scoped import applied_in_scope
 from ..sharding import (
     constrained,
     microbatched,
@@ -279,17 +279,19 @@ class Loop:
     time (a loss weighing each pass's exit through its coda) has not seen
     unless trained so; a loss that weighs every pass still runs each pass's
     coda for its head. `exit_by`
-    pools it: each token's own hazard, causal (`'token'`), or one a row, the
-    gate of the row's exit states' mean over its real tokens
-    (`AttentionMetadata.valid`), every token of the row exiting at its pass
-    (`'row'`): whole-row scoring's (a decision's), whose later tokens decide
-    its earlier ones' passes, refused where a token is scored causally (an
-    LM's loss, `LMObjective`), in a packed row (its documents' tokens would
-    decide each other's) and in decode (its row is the tokens so far).
+    pools it: each token's own hazard, causal (`'token'`), or one a document, the
+    gate of the document's exit states' mean over its real tokens
+    (`AttentionMetadata.valid`), every token of it exiting at its pass
+    (`'row'`: a row's, each of a packed row's documents' its own): whole-
+    document scoring's (a decision's), whose later tokens decide its earlier
+    ones' passes, refused where a token is scored causally (an LM's loss),
+    in a row whose documents continue one another or end in a tail of
+    targets, and in decode (its row is the tokens so far).
     Under `exit_threshold` scoring (no cache, no training) stops its passes
     once every real token has exited (`looping._Passes.stopping`), its output
-    unchanged, and under `exit_by='row'` it runs each later pass over the rows
-    still looping alone, gathered into a smaller batch (`loop_stopping.compacted`).
+    unchanged, each later pass run over the documents still looping alone, each
+    at its own slots, repacked into the fewest rows of its device's
+    (`loop_stopping.compacted`).
     A cached call of one token a row skips passes only under `shared_cache`
     and `exit_at='block'`, each row's cache its token's exiting pass's writes
     and the coda's cache its one run's; a call of several tokens, and a loop
@@ -356,38 +358,38 @@ class Loop:
     `gathered` says how a training step's passes read the block: True gathered, "sharded" where it lies,
     stated so; False, the default a record of a run holds, leaves it to the step's plan, which reads it
     gathered where that fits (`dew.training.planning`'s `gathered_copy`, `Rung.loop_gathered`). Gathered, a
-    block whose parameters fully sharded data parallelism splits (the run's FSDP axis,
-    `dew.mesh.FSDP_AXIS`) reads them gathered whole over that axis, and every other its tokens are split over
-    (a hybrid run's data axis, a sequence axis), once, before its first pass, and every pass reads that one
-    copy (`looping.run_loop`): no all-gather inside the passes' loop, forward or recomputed, where each pass
+    block whose parameters fully sharded data parallelism splits (the run's FSDP axis, `dew.mesh.FSDP_AXIS`)
+    reads them gathered whole over that axis, and every other its tokens are split over (a hybrid run's data
+    axis, a sequence axis), once, before its first pass, and every pass reads that one copy
+    (`looping.run_loop`): no all-gather inside the passes' loop, forward or recomputed, where each pass
     gathered its own (`steps` times the block's gathers). Nor a matrix's gradient reduction: the passes run
     with every axis of the mesh Explicit and each matrix's copy reduced over those axes
     (`sharding.gathered_over`), so each pass's gradient of it stays its devices' partial sum, the passes'
     partial sums are added where they lie, and their total is reduced once, after the loop (one reduce-scatter
     where each pass reduced its own); a vector's (a norm's scale, a bias), held replicated, is reduced each
-    pass, as without it, and so is a residual read's (`ResidualReads`), whose products of its parameters and
-    a pass's weights read no operand the axes split (`looping.summed_reads`). A refined query the forward asks
-    (`looping.run_loop`'s `refining`) runs after the passes under the same copy. A caller that keeps a copy of
-    the block's matrices across its steps (an update's window of microbatches) hands it to each in place of
-    the gather (`protocols.GATHERED_COPY`, `looping.handed_copy`), each step's gradient of it then every
-    device's partial sum, which the caller reduces once. The copy held whole over those axes throughout the
-    loop, which the block's memory must allow (an opt-in for a block that fits). A loop passing messages
-    holds its merges and its own message modules replicated, as a residual read's (`looping.summed_reads`).
-    The gradient is the same sum, summed in another order. It
-    gathers the parameters as the step reads them: a run's narrow copies (`dew.training.narrow`), the compute
-    dtype's, where it holds them; a matrix every read of which computes it in a narrower dtype (an expert
-    bank, an attention or feed-forward kernel of a bf16 decoder) in that dtype, its gradient still summed and
-    reduce-scattered in its stored dtype (`looping.read_dtypes`, `sharding.narrowly`); else the stored dtype
-    (a router's fp32 kernel, which its gate reads in fp32), a quantized stored kernel's as it is stored. A
-    table a layer looks rows up in stays where it lies (`sharding.looked_up`). The decoder's own parameters
-    the passes read (its step and reinjection norms) are gathered with the block's, and under `exiting`,
-    where every pass runs the coda, the final norm and the head, theirs too, but for a first pass's exit
-    scored alone, which runs once after the passes (`looping.first_exit_apart`); the prelude, and the coda,
-    final norm and head the last pass alone runs, keep their placement. A decode (a server's step) and a
-    store banked by run read the block where it lies, as without it. Every operation of the passes is typed
-    on the mesh, so one with no rule for it fails as it traces. The block's like layers run as the run's
-    layer scan has them (a scan carries the copies' reduced placements), and its projections as the
-    partitioner places them, no launch mapped per shard.
+    pass, as without it, and so is a residual read's (`ResidualReads`), whose products of its parameters and a
+    pass's weights read no operand the axes split (`loop_gathering.summed_reads`). A refined query the forward
+    asks (`looping.run_loop`'s `refining`) runs after the passes under the same copy. A caller that keeps a
+    copy of the block's matrices across its steps (an update's window of microbatches) hands it to each in
+    place of the gather (`protocols.GATHERED_COPY`, `loop_gathering.handed_copy`), each step's gradient of it
+    then every device's partial sum, which the caller reduces once. The copy held whole over those axes
+    throughout the loop, which the block's memory must allow (an opt-in for a block that fits). A loop passing
+    messages holds its merges and its own message modules replicated, as a residual read's
+    (`loop_gathering.summed_reads`). The gradient is the same sum, summed in another order. It gathers the
+    parameters as the step reads them: a run's narrow copies (`dew.training.narrow`), the compute dtype's,
+    where it holds them; a matrix every read of which computes it in a narrower dtype (an expert bank, an
+    attention or feed-forward kernel of a bf16 decoder) in that dtype, its gradient still summed and
+    reduce-scattered in its stored dtype (`loop_gathering.read_dtypes`, `sharding.narrowly`); else the stored
+    dtype (a router's fp32 kernel, which its gate reads in fp32), a quantized stored kernel's as it is stored.
+    A table a layer looks rows up in stays where it lies (`sharding.looked_up`). The decoder's own parameters
+    the passes read (its step and reinjection norms) are gathered with the block's, and under `exiting`, where
+    every pass runs the coda, the final norm and the head, theirs too, but for a first pass's exit scored
+    alone, which runs once after the passes (`loop_gathering.first_exit_apart`); the prelude, and the coda,
+    final norm and head the last pass alone runs, keep their placement. A decode (a server's step) and a store
+    banked by run read the block where it lies, as without it. Every operation of the passes is typed on the
+    mesh, so one with no rule for it fails as it traces. The block's like layers run as the run's layer scan
+    has them (a scan carries the copies' reduced placements), and its projections as the partitioner places
+    them, no launch mapped per shard.
     """
     steps: int
     step_norm: bool = True
@@ -1113,7 +1115,7 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
     whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
     sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
-    each stream they draw a row each (`scoped.row_streams`, row 17115's review)."""
+    each stream they draw a row each (`scoped._row_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
@@ -1164,14 +1166,13 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     assert current is not None
     weights = held["params"]
     count = jax.tree.leaves(weights)[0].shape[0]
-    rngs = row_streams(run, count)
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
     # are, which the layer's call takes as the ordinary scan's does.
     updated = {"params", in_backward.MASTERS, in_backward.NORMS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
 
-    def updating(apply):
+    def updating(apply, rngs):
         def applied(weights_i, carry, own, metadata, held):
             rng_i, constants_i = own
             # Applied over its own row in the run's own scope (`scoped.applied_in_scope`), at its layers
@@ -1191,7 +1192,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
             {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
             (rngs, constants), (attention_metadata, ambient()))
 
-    return applied_in_scope(run, updating, writes=False)
+    return applied_in_scope(run, updating, writes=False, rows=count)
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
@@ -1997,9 +1998,9 @@ class DecoderBank:
     no `stages` entry into `params` and the one-stage scan reads the stored layers in place (`LAYER_ROWS`)."""
     gathered: bool = False
     """Whether a training step's looped passes read this site's block gathered by its stored layers' paths
-    (`Loop.gathered`, `looping._gathered_params`), which a stage-local state therefore keeps on its layers
-    (`StageLocal.of`); a decode, which gathers none, holds its runs stacked as one stage's scan reads them
-    (`layer_names.scanned_store`)."""
+    (`Loop.gathered`, `loop_gathering._gathered_params`), which a stage-local state therefore keeps on its
+    layers (`StageLocal.of`); a decode, which gathers none, holds its runs stacked as one stage's scan reads
+    them (`layer_names.scanned_store`)."""
 
 
 def _on_stage_axis(leaf):

@@ -12,7 +12,7 @@ from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
 from generation_support import here
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import FEWEST_SEEDS, assert_as_exact, equations, with_gradients
+from reference_error import FEWEST_SEEDS, assert_as_exact, assert_within_roundings, equations, with_gradients
 from sharded import MOVES, assert_runs_per_shard
 from test_attention_template import DTYPES, KEYS, QUERIES, ROWS, SEEDS, SOFTCAP, arguments, geometry
 
@@ -1112,3 +1112,74 @@ def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_key
     seen = cross_document_mask(cached_documents(slots, kept, held), causal=True, sliding_window=None)[:, 0]
     expected = (kept[:, None, :] == 3) & (jnp.arange(12)[None, None, :] <= slots[:, :, None])
     np.testing.assert_array_equal(seen, expected)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axes", [{}, {"sequence": 2}])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes, clipped):
+    """A causal decoder's first training step (`Trainer.fit`) on two devices under a mesh whose every axis is
+    Explicit (`MeshSpec(explicit=MESH_AXES)`), its rows on the data axis or its tokens split over a sequence
+    axis of two, under SGD or SGD clipped by QK-Clip (`scale_by_qk_clip`, which asks the step for its
+    attention logits' maxima, `max_attention_logits`): its maxima's probe reads every query's keys whole along
+    the sequence, so the step trains the variables the same devices' mesh of Auto axes trains (bit for bit on
+    the data axis; within a few fp32 roundings over the sequence axis, whose exchange sums in its own order),
+    where the probe's product of queries and keys each typed on the sequence axis placed its scores there
+    twice and the step refused to trace."""
+    import optax
+    from test_causal_transformer import VOCAB, tiny
+
+    from dew.data.dataset import Loader
+    from dew.mesh import MESH_AXES
+    from dew.objectives.lm import LMObjective
+    from dew.optim import scale_by_qk_clip
+    from dew.training import MeshSpec, Trainer
+
+    rows = 2 * jax.device_count()
+    text = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (rows, 9)), jnp.int32)
+    optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0)) if clipped else optax.sgd(0.1)
+
+    def trained(mesh: MeshSpec) -> list[np.ndarray]:
+        # A clip bounds the logits of queries and keys no norm divides its scale back out of.
+        model = tiny(qk_norm=False) if clipped else tiny()
+        trainer = Trainer(LMObjective(model, 8), optimizer, key=jax.random.key(0), mesh=mesh)
+        state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
+                                   batch=rows), steps=1)
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
+
+    explicit, auto = trained(MeshSpec(**axes, explicit=MESH_AXES)), trained(MeshSpec(**axes))
+    for each, other in zip(explicit, auto, strict=True):
+        if axes:
+            assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
+        else:
+            np.testing.assert_array_equal(each, other)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_qk_maxima_probe_under_a_key_split_mask_reads_alike_on_an_explicit_sequence_mesh():
+    """The QK-Clip probe (`max_attention_logits`) of queries split over an Explicit sequence axis of two,
+    their keys split alike and a pairwise mask `[B, 1, Q, K]` split on its keys (as a call's visibility keeps
+    its mask's placement), the mask hiding each row's largest logit: its maxima those of the same operands
+    on one device, the hidden logit excluded, where its logits on the queries' shards met the mask on the
+    keys' and the probe refused to trace (`whole_beside`)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import MESH_AXES
+    from dew.nn.attention_masks import max_attention_logits
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(17460)
+    query, key = (jnp.asarray(rng.standard_normal((2, 8, 2, 4)), jnp.float32) for _ in range(2))
+    logits = jnp.einsum("bqhd,bkhd->bhqk", query, key)
+    # Each row's largest logit hidden, so its maxima tell a mask read in place from one dropped.
+    largest = logits.max(axis=(1, 2, 3), keepdims=True)
+    mask = ~(logits == largest).any(axis=1, keepdims=True)
+    alone = jax.jit(lambda q, k, m: max_attention_logits(q, k, mask=m))(query, key, mask)
+    assert not np.array_equal(np.asarray(alone), np.asarray(jax.jit(max_attention_logits)(query, key)))
+    mesh = MeshSpec(sequence=2, explicit=MESH_AXES).build(jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        rows = NamedSharding(mesh, PartitionSpec(None, "sequence", None, None))
+        keyed = NamedSharding(mesh, PartitionSpec(None, None, None, "sequence"))
+        placed = jax.jit(lambda q, k, m: max_attention_logits(q, k, mask=m))(
+            jax.device_put(query, rows), jax.device_put(key, rows), jax.device_put(mask, keyed))
+    np.testing.assert_array_equal(np.asarray(placed), np.asarray(alone))

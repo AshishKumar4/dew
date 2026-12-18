@@ -114,10 +114,10 @@ def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> V
 
 
 class HandedCopies(NamedTuple):
-    """A looped block's matrices a window holds a whole copy of on each device of `axes` (the step's
-    gathered axes of more than one device, `sharding.stacked_axes`, in `mesh`'s order) by their `paths`
-    under `params` (`looping.summed_reads`'): made once a window (`forward_copies`), their gradients each
-    device's partial sum until its commit reduces them (`dew.training.transaction.folded_partials`)."""
+    """A looped block's matrices a window holds a whole copy of on each device of `axes` (the step's gathered
+    axes of more than one device, `sharding.stacked_axes`, in `mesh`'s order) by their `paths` under `params`
+    (`loop_gathering.summed_reads`'): made once a window (`forward_copies`), their gradients each device's
+    partial sum until its commit reduces them (`dew.training.transaction.folded_partials`)."""
 
     paths: tuple[tuple[str, ...], ...]
     axes: tuple[str, ...]
@@ -188,8 +188,8 @@ def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype
     """What a state holds beside its parameters for its forward (its `compute`): the copies `copies` plans
     (`narrowed`) and, where a window hands its looped block's matrices (`handed`), each one's stacked copy
     as the step reads it (its compute copy where it holds one), `GATHERED_COPY`'s, at its path
-    (`looping.handed_copy`)."""
-    from dew.nn.backbones.looping import handed_copies
+    (`loop_gathering.handed_copy`)."""
+    from dew.nn.backbones.loop_gathering import handed_copies
 
     paths = frozenset(() if handed is None else handed.paths)
     # A handed matrix's forward reads its stack alone (`forward_variables`), made from its copy, which the

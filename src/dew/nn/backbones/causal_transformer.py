@@ -35,8 +35,8 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import COORDINATES_FIELD, Variables, merge
-from dew.layout import Coordinates, prefix_sum, real_slots, token_coordinates, with_validity
+from dew.batch import Variables, merge
+from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
 from dew.nn.continuum import (
     HeadTerms,
     Levels,
@@ -51,7 +51,7 @@ from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
-from ..block_draft import BlockDrafter, MarkovBlockDraft
+from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -119,16 +119,8 @@ from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_coll
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
-from .looping import (
-    gathered_reads,
-    gathered_span,
-    loop_gathers,
-    refined,
-    residual_reads,
-    run_loop,
-    summed_reads,
-    walks_fixed,
-)
+from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
+from .looping import refined, residual_reads, run_loop, walks_fixed
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -203,6 +195,10 @@ class CausalTransformer(LinearProducts):
     `GatedMLP.gate_multiplier` and `down_multiplier`); None for neither. The shared and routed experts
     take none."""
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
+    resident_seq_len: int | None = dataclasses.field(default=None, metadata={"record": False})
+    """The capacity of the cache a narrower clone's cache merges into (`MixerContext.resident_seq_len`): an
+    admission's alone (`with_merged_capacity`, a server's prompt prefilled at its width
+    into its resident rows), no record's; None where the clone's cache is its own."""
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
     None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is the decode cache it
@@ -601,6 +597,14 @@ class CausalTransformer(LinearProducts):
         if mixture is None:
             return ()
         return tuple(range(self.num_layers)) if mixture.layers is None else mixture.layers
+
+    def reads_rows(self, layers: tuple[int, int]) -> bool:
+        """Whether a layer of `layers` ([first, end)) may compute a token from tokens of its row beyond its
+        own document (`dew.nn.protocols.ReadsRows`): a routed one whose mixture bounds each expert's slots by
+        the row's tokens routed before each (`Mixture.capacity_factor`)."""
+        first, end = layers
+        return (self.mixture is not None and self.mixture.capacity_factor is not None
+                and any(first <= layer < end for layer in self.sparse_layers))
 
     @property
     def sharing_layers(self) -> tuple[int, ...]:
@@ -1341,6 +1345,15 @@ class CausalTransformer(LinearProducts):
         """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
         return self.dspark is not None or self.block_draft is not None
 
+    @property
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its block drafter's taps name
+        (`block_draft.fewest_passes`), one where it loops none or drafts by no visits (`BlockDrafting`)."""
+        if self.block_draft is None or self.loop is None:
+            return 1
+        loop, layers = self.loop, self.num_layers
+        return fewest_passes(self.block_draft, self.visits(), lambda layer: loop.repeats(layer, layers))
+
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:
         """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), the
@@ -1478,8 +1491,10 @@ class CausalTransformer(LinearProducts):
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
           microbatch. A cached call's is a Python int, the loop's first passes
-          a speculative draft runs (`Speculative.draft_passes`), every other
-          pass's cache as it stands. None runs every pass.
+          a speculative draft runs (`Speculative.draft_passes`), or traced,
+          each later pass switched on it, one program for every count
+          (`generate`'s); a pass past it leaves its cache as it stands. None
+          runs every pass.
         - `loop_refining`, a time a token `[B, S]` (a row's `[B]` or one scalar)
           for a loop of residual reads by time, asks the forward the refined
           query at it after its walk, under the block's copy its passes read,
@@ -1523,12 +1538,10 @@ class CausalTransformer(LinearProducts):
                   whole_blocks: bool = False, progress: Progress | None = None):
         """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
         inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
-        if decode and coordinates is not None and coordinates.segments is not None:
-            # A cache keeps a laid-out row's real tokens alone (`real_slots`), however many documents its
-            # bound states (a chunk of one document padded by segment 0 among them): its padding writes no
-            # key and moves no recurrent state, its documents' starts counted over its real tokens.
-            laid = {COORDINATES_FIELD: coordinates}
-            coordinates = with_validity(laid, real_slots(laid, tokens.shape[:2]))[COORDINATES_FIELD]
+        if decode:
+            # A cache keeps a laid-out row's real tokens alone, however many documents its bound states (a
+            # chunk of one document padded by segment 0 among them), its documents' starts counted over them.
+            coordinates = cached_coordinates(coordinates, tokens.shape[:2])
         attention_metadata = call_metadata(
             self, tokens, decode, image_groups, block_groups, rotary_positions, attention_pairwise_mask,
             attention_key_positions, attention_key_runs, media_mask, admitted, coordinates, conditioning,
@@ -1898,10 +1911,24 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def with_cache_capacity(self, capacity: int) -> Self:
         """`max_seq_len` is the cache size its layers read (`open_kv_cache`);
-        a learned position table it sized keeps its rows."""
+        a learned position table it sized keeps its rows. Its cache is its own (`resident_seq_len` None)."""
+        return self._sized(capacity, None)
+
+    @nn.nowrap
+    def with_merged_capacity(self, capacity: int) -> Self:
+        """`with_cache_capacity` for a cache merging into this model's own (a server's prompt prefilled at
+        its width into its resident rows, `MergedCapacity`), whose geometry its capacity-dependent leaves
+        follow (`resident_seq_len`), where that cache is the wider."""
+        own = self.resident_seq_len or self.max_seq_len
+        return self._sized(capacity, own if own > capacity else None)
+
+    @nn.nowrap
+    def _sized(self, capacity: int, resident: int | None) -> Self:
+        """This model at a cache of `capacity` slots merging into one of `resident` (None: its own)."""
         if self.position_embedding == 'learned' and self.position_embedding_size is None:
-            return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len)
-        return self.clone(max_seq_len=capacity)
+            return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len,
+                              resident_seq_len=resident)
+        return self.clone(max_seq_len=capacity, resident_seq_len=resident)
 
     @nn.nowrap
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
@@ -1973,19 +2000,21 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def gathered_span(self) -> tuple[int, int]:
-        """`LoopGathering.gathered_span`: its loop's (`looping.gathered_span`)."""
+        """`LoopGathering.gathered_span`: its loop's (`loop_gathering.gathered_span`)."""
         return gathered_span(self._one_block_loop(), self.num_layers)
 
     @nn.nowrap
     def gathered_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`), but what they read
+        """`LoopGathering.gathered_reads`: as its passes gather (`loop_gathering.gathered_reads`), but what
+        they read
         where it lies (`reads_in_place`)."""
         return gathered_reads(self._one_block_loop(), self.gathered_span(), path) and not self.reads_in_place(
             path, ndim)
 
     @nn.nowrap
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`), never a table its layer
+        """`LoopGathering.summed_reads`: as its passes sum (`loop_gathering.summed_reads`), never a table its
+        layer
         looks rows up in (`sharding.looked_up`)."""
         return (summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
                 and not self.reads_in_place(path, ndim))

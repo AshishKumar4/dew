@@ -1403,7 +1403,7 @@ mod tests {
 
     #[test]
     fn lag_cancels_handles_deep_nested_narrowed_exp_chain_without_stack_overflow() {
-        // Exact Astra counterexample: deep acyclic chain of `fp32 exp(x - fp16_narrow(prev_exp))`
+        // Adversarial counterexample: deep acyclic chain of `fp32 exp(x - fp16_narrow(prev_exp))`
         // anchored at a base `max`. Previously `moved -> holds -> weighed -> moved` descended one
         // native call chain per level and exhausted the stack; iterative postorder evaluation MUST
         // complete even on a tiny 256 KiB thread stack at depth 10,000.

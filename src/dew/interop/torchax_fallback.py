@@ -1903,7 +1903,8 @@ class TorchCausalLM(nn.Module):
         put_opened(self, cursor(batch_size))
 
     def with_cache_capacity(self, capacity: int) -> Self:
-        """The model with a decode cache of `capacity` slots a row (`CacheCapacity`)."""
+        """The model with a decode cache of `capacity` slots a row (`CacheCapacity`): its keys and values
+        alone, the same leaves at every capacity, whether its rows merge into another cache or not."""
         return self.clone(max_seq_len=capacity)
 
     def _cached(self, rows: int) -> dict[int, Variable]:

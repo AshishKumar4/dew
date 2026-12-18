@@ -1613,9 +1613,12 @@ _RESOLVED: Mapping[str, Callable[[nn.Module], object]] = {
     ),
     "loop": lambda model: model.loop and dataclasses.replace(model.loop, backprop_steps=None),
     "context_length": lambda model: model.context_length or model.max_seq_len,
+    # A prediction depth's final norm, which a model of no depth computes none of.
+    "mtp_final_norm": lambda model: model.mtp_final_norm if model.num_nextn_predict_layers else None,
 }
-"""Fields whose None stands for a value the forward derives, spelled out, and
-the loop without `backprop_steps`, which says how it trains."""
+"""Fields whose None stands for a value the forward derives, spelled out, a
+prediction depth's norm where there is a depth, and the loop without
+`backprop_steps`, which says how it trains."""
 
 
 def refuse_lossy_export(model: nn.Module, config: Mapping[str, object]) -> None:
