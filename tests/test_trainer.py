@@ -119,8 +119,7 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
 
 @pytest.mark.parametrize(("tuned", "short"), [(True, False), (True, True), (False, False)],
                          ids=["tuned", "tuned landing short", "warmed"])
-def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, monkeypatch, tuned,
-                                                                               short):
+def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):
     """A run whose validation programs no warm compiled beside training (its kernels tuned) lands a whole
     save of its step before its first evaluation compiles them on the live path, though no checkpoint is due
     there, and a later evaluation of the suites it compiled at that rung compiles nothing: a failing compile
@@ -130,32 +129,33 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     compiles none midway, its loop none at all. What had committed, and whether the loop compiled, is read as
     each validation program traces (`validation_loss`), not as each batch is scored: a scored step's save,
     landing as a later evaluation scores, would read as that evaluation's compile (row 17751). What each
-    midway evaluation traces and compiles of them is heard while it runs (`Compiles`): the first one's where
-    no warm compiled them, a later one's nothing, a program's trace held or not (row 17777)."""
+    evaluation traces and compiles of them is heard while it scores its batches (`Compiles`): the first
+    one's where no warm compiled them, a later one's nothing, a program's trace held or not (row 17777)."""
     from room_support import Landing
 
     from dew.telemetry.compiles import Compiles
-    from dew.training.evaluation import Evaluator
 
     checkpoints = Landing(str(tmp_path / "run"), {2} if short else set(), keep=10)
     loop, tracker = current_thread(), RecordingTracker()
     traced: list[tuple[tuple[int, ...], bool]] = []
+
+    heard, windows = Compiles("validated_loss"), {}
 
     class Landed(Regression):
         def validation_loss(self, variables, batch, step):
             traced.append((tuple(checkpoints.committed()), current_thread() is loop))
             return super().validation_loss(variables, batch, step)
 
-    heard, windows, scoring = Compiles("validated_loss"), {}, Evaluator.midway
+        def _validation_report(self, variables, batch, step, *, loss, evaluate):
+            # Each live evaluation's programs as it scores a batch, by the step it scores; a warm's apart.
+            if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
+                return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+            before = len(heard.programs)
+            try:
+                return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+            finally:
+                windows.setdefault(int(step.step), []).extend(each.kind for each in heard.programs[before:])
 
-    def heard_in(self, run, *args, **kwargs):
-        before = len(heard.programs)
-        try:
-            return scoring(self, run, *args, **kwargs)
-        finally:
-            windows[run.current] = [program.kind for program in heard.programs[before:]]
-
-    monkeypatch.setattr(Evaluator, "midway", heard_in)
     trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                       tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
     with heard:
@@ -166,7 +166,7 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     warmed = {committed for committed, looped in midway if not looped}
     assert ([committed for committed, looped in midway if looped], warmed) == (
         [(4,)] if short else [(2,)] if tuned else [], set() if tuned else {()}), traced
-    assert sorted(windows) == ([4] if short else [2, 4]), windows
+    assert sorted(step for step in windows if step < 5) == ([4] if short else [2, 4]), windows
     assert ("traced" in windows[4 if short else 2], short or not windows[4]) == (tuned, True), windows
     scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
     assert scored & {2, 4} == ({4} if short else {2, 4}), scored
@@ -416,6 +416,7 @@ def test_a_local_copy_before_a_live_compile_whose_persistent_save_lands_short_st
                                                                                checkpoints.committed())
 
 
+@pytest.mark.parametrize("short", ["as it is written", "as it lands"])
 def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_validation(tmp_path, short):
     """A run whose stream runs out at a step whose due checkpoint a full disk skipped while the stream read,
     as it was written or as it landed in flight, its final validation then failing (`evaluation_faults=
