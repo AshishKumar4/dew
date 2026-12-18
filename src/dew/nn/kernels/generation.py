@@ -920,8 +920,15 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     them or JAX's of it would lose one (a kernel's, a double-float walk's error terms, an exact sum's integer
     limbs): a walk's the same walk driven by each coefficient's tangent times the state it multiplies beside
     its moving tangents (one walk, one adjoint walk in reverse), a bilinear map's itself in each operand
-    (`bilinear_map`), each order again such maps."""
+    (`bilinear_map`), each order again such maps. Each function runs under the trace context the map was
+    called in (`_cache.carried`, the states a program's trace reads, `Carried.traced`: a block's kernel
+    choices, its numerics, JAX's settings), which its transposition, its lowering and a later order are
+    traced outside; within a launch's body (a decode in its prologue), under the launch's own, no part of
+    its program's key (a kernel names its body alike under any choices)."""
     import jax
+
+    from dew import _cache
+    from dew.nn.kernels.templates import refusals
 
     # The output's type as `apply` traces it, its sharding included: a shape and dtype alone
     # (`jax.eval_shape`'s) drop an explicit axis's, and reverse mode would hand the pullback its cotangent
@@ -930,8 +937,9 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
         traced, shapes = jax.make_jaxpr(apply, return_shape=True)(residuals, moving)
         out_aval = jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals)
     in_avals = jax.tree.map(jax.typeof, (residuals, moving))
-    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, zero_cotangents, traced_tangent,
-                                    summed_first, residual_tangent)
+    carried = None if refusals.launch_tracing() else _cache.carried().traced()
+    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, carried, zero_cotangents,
+                                    traced_tangent, summed_first, residual_tangent)
     return primitive(residuals, moving)
 
 
@@ -1069,20 +1077,28 @@ def _linear_primitive() -> type:
         traced_tangent: bool
         summed_first: bool
         residual_tangent: Callable | None
-        """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`) and
-        its tangent in its residuals (`residual_tangent`), `params` that `HiPrim` makes attributes."""
+        carried: Callable | None
+        """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
+        tangent in its residuals (`residual_tangent`) and the trace context it was called in (`carried`,
+        `_cache.Carried`, entered as each rule traces; None within a launch's body), `params` that `HiPrim`
+        makes attributes."""
 
-        def __init__(self, apply, pullback, in_avals, out_aval, zero_cotangents=False, traced_tangent=False,
-                     summed_first=False, residual_tangent=None):
+        def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
+                     traced_tangent=False, summed_first=False, residual_tangent=None):
             self.in_avals, self.out_aval = in_avals, out_aval
             self.params = {"apply": apply, "pullback": pullback, "zero_cotangents": zero_cotangents,
                            "traced_tangent": traced_tangent, "summed_first": summed_first,
-                           "residual_tangent": residual_tangent}
+                           "residual_tangent": residual_tangent, "carried": carried}
             super().__init__()
+
+        def entered(self) -> contextlib.AbstractContextManager[None]:
+            """The trace context the map was called in (`carried`), entered; none within a launch's body."""
+            return contextlib.nullcontext() if self.carried is None else self.carried()
 
         def expand(self, *args):
             residuals, moving = args
-            return self.apply(residuals, moving)
+            with self.entered():
+                return self.apply(residuals, moving)
 
         def transpose(self, out_ct, *maybe_accums):
             from dew.nn.sharding import summed_to
@@ -1091,7 +1107,8 @@ def _linear_primitive() -> type:
             if _all_zero(out_ct):
                 return
             held = _provided(out_ct) if self.zero_cotangents else _instantiated(out_ct)
-            pulled = self.pullback(residuals, held)
+            with self.entered():
+                pulled = self.pullback(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
             # pullback reading residuals a checked map splits gives each device its partial of a replicated
@@ -1101,6 +1118,10 @@ def _linear_primitive() -> type:
                     accum.accum(summed_to(value, accum.aval))
 
         def jvp(self, primals, tangents):
+            with self.entered():
+                return self._tangent(primals, tangents)
+
+        def _tangent(self, primals, tangents):
             residuals, moving = primals
             d_residuals, d_moving = tangents
             if self.traced_tangent:
@@ -1128,7 +1149,12 @@ def _linear_primitive() -> type:
         vjp_fwd, vjp_bwd_retval = hijax.vjp_from_jvp
 
         def batch(self, axis_data, args, dims):
-            # A linear map again, of `apply` and `pullback` mapped, so a batch transposes to the pullback.
+            # A linear map again, of `apply` and `pullback` mapped, so a batch transposes to the pullback,
+            # called in the trace context this one was.
+            with self.entered():
+                return self._batched(axis_data, args, dims)
+
+        def _batched(self, axis_data, args, dims):
             residual_axes, moving_axes = dims
             mapped = {"axis_size": axis_data.size, "axis_name": axis_data.name,
                       "spmd_axis_name": axis_data.spmd_name or axis_data.explicit_mesh_axis}
