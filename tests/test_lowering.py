@@ -967,14 +967,17 @@ def test_a_held_convolution_over_an_explicit_sequence_split_is_its_whole_rows_la
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("activations", ["split", "whole"])
 @pytest.mark.parametrize("mask", ["gapped", "right padded"])
-def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie(mask):
+def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie(mask,
+                                                                                               activations):
     """A causal convolution over documents one continues another of (`forked_conv`, `dew.layout.Forks`),
     rows whose real tokens hold gaps (gathered to the front by their order and back by their rank) or come
-    first (`right_padded`, convolved as they stand), in a step whose rows an Explicit data axis splits and
-    whose tokens an Explicit sequence axis splits: its outputs and its inputs' gradient are the unsplit
-    call's, its outputs laid as its inputs lie (row 17787's review: a right-padded fork padded its split
-    row)."""
+    first (`right_padded`, convolved as they stand), in a step whose layout an Explicit data axis splits by
+    rows and an Explicit sequence axis by tokens, its activations split alike or whole beside it: its
+    outputs and its inputs' gradient are the unsplit call's, its outputs laid as its inputs lie (row 17787's
+    review: a right-padded fork padded its split row, and a layout split beside whole activations was read
+    as unsplit)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.layout import Coordinates, Forks
@@ -1003,11 +1006,13 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
                          devices=jax.devices()[:4])
     split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    laid = split if activations == "split" else NamedSharding(mesh, PartitionSpec())
     with jax.set_mesh(mesh):
-        taken = jax.jit(convolved)(*(jax.device_put(field, split) for field in (x, segments, valid)))
+        given = jax.device_put(x, laid)
+        taken = jax.jit(convolved)(given, *(jax.device_put(field, split) for field in (segments, valid)))
     for name, one, other in zip(("outputs", "gradient"), taken, whole, strict=True):
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
-    assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
+    assert taken[0].sharding.is_equivalent_to(given.sharding, 3), (taken[0].sharding, given.sharding)
 
 
 @pytest.mark.mesh(devices=4)

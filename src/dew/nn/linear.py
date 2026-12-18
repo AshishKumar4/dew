@@ -674,10 +674,11 @@ def forked_conv(x, kernel, coordinates: Coordinates, *, history=None, bias=None,
     gathered to the front first (`_stream_order`), as `held_conv1d` gathers a row stated otherwise.
     `parts`, `dtype` and `activation` are `causal_conv1d`'s. Its documents' histories scatter and gather
     along the row by its documents' tables, which no Explicit placement of a split row takes: an Explicit
-    axis splitting the row is left to the partitioner for the call, its output placed as `x` lies
-    (`inferred_like`, as `Forks` derives its tables; row 17787)."""
+    axis splitting the row, its activations' or its layout's, is left to the partitioner for the call, its
+    output placed as `x` lies (`inferred_like`, as `Forks` derives its tables; row 17787)."""
     conv = functools.partial(_forked_conv, parts=parts, dtype=dtype, activation=activation)
-    return inferred_like(conv, x)(x, kernel, coordinates, history, bias)
+    return inferred_like(conv, x, coordinates.segments, coordinates.valid, history)(x, kernel, coordinates,
+                                                                                     history, bias)
 
 
 def _forked_conv(x, kernel, coordinates: Coordinates, history, bias, *, parts, dtype, activation: bool):
