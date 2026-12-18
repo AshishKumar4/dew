@@ -194,23 +194,38 @@ def _token_rowed_products(jaxpr, rows: int) -> list:
             if isinstance(aval := var.aval, ShapedArray) and int(np.prod(aval.shape[:-1])) >= rows]
 
 
-def test_a_reads_meaning_forms_each_weight_rows_terms_once():
-    """A read's meaning (`mixed_sources._meaning`: a CPU's read, and every order past its walks' first) and
-    its reverse over a batch row's weights, every operand the program's own: each weight row's query, known
-    terms and bias formed once, by products over the weight rows alone, its rows reading them broadcast; no
-    product over the tokens' rows (row 17674 review: the weights spread to every row contracted the tables at
-    the tokens' count)."""
+def _mixed_meaning(values, at, queries, starts, bias, known):
+    out, = mixed_sources.mixed_sources(values, at, queries, kind="anchored", starts=starts, bias=bias,
+                                       known=known, norm_eps=1e-6, scaled=True)
+    return jnp.sum(out)
+
+
+def _adapted_inputs(values, at, queries, starts, bias, known):
+    shares, normed = mixed_sources.adapter_inputs(values, at, queries, starts=starts, bias=bias, known=known,
+                                                  norm_eps=1e-6, scaled=True, dtype=jnp.float32)
+    return jnp.sum(jnp.sin(shares)) + jnp.sum(jnp.sin(normed))
+
+
+MEANINGS = {"a mixed read's on a CPU": (_mixed_meaning, None),
+            "an adapted read's inputs' reverse on a B300": (_adapted_inputs, "sm103")}
+"""The reads whose meaning a step takes over a batch row's weights: a mixed read where its walks do not run
+(`mixed_sources._reference`), its value and reverse both; an adapted read's inputs, their row walk's reverse
+(`mixed_sources._adapted_reference`)."""
+
+
+@pytest.mark.parametrize("path", list(MEANINGS))
+def test_a_reads_meaning_forms_each_weight_rows_terms_once(path):
+    """A read's meaning (`MEANINGS`) and its reverse over a batch row's weights, every operand the program's
+    own: each weight row's query, known terms and bias formed once, by products over the weight rows alone,
+    its rows reading them broadcast; no product over the tokens' rows (row 17674 review: the weights spread
+    to every row contracted the tables at the tokens' count)."""
+    loss, chip = MEANINGS[path]
     # More tokens than a table's features, so a table's own products ([D, r]) are no token's.
     lead = (8, 128)
     values, at, operands = _operands("anchored", lead=lead, width=256, sources=3)
-
-    def loss(values, at, queries, bias, known):
-        out, = mixed_sources.mixed_sources(values, at, queries, kind="anchored", starts=operands["starts"],
-                                           bias=bias, known=known, norm_eps=1e-6, scaled=True)
-        return jnp.sum(out)
-
-    jaxpr = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2, 3, 4)))(
-        values, at, operands["queries"], operands["bias"], operands["known"])
+    with contextlib.nullcontext() if chip is None else generation.assumed(chip):
+        jaxpr = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5)))(
+            values, at, operands["queries"], operands["starts"], operands["bias"], operands["known"])
     rowed = _token_rowed_products(jaxpr.jaxpr, int(np.prod(lead)))
     assert not rowed, rowed
 
@@ -340,22 +355,71 @@ def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
 @pytest.mark.parametrize("sources", [6, 17], ids=["six sources", "a core read's seventeen"])
 def test_an_adapted_reads_inputs_compile_to_one_unspilled_launch(sources):
     """An adapted read's operands of its adapters' products (`mixed_sources.adapter_inputs`) over a looped
-    model's bf16 rows of 2048 under a batch row's weights, compiled for a compile-only B300: one row walk
-    (`mixed_anchored_adapted`), its shares noted at each row beside its normalized stream, no thread's
-    registers spilled."""
-    values, at, operands = _operands("anchored", lead=(4, 64), width=2048, sources=sources)
-    specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
+    model's bf16 rows of 2048, every operand the program's own (a batch row's weights, trainable tables),
+    compiled for a compile-only B300: one row walk (`mixed_anchored_adapted`), its shares noted at each row
+    beside its normalized stream, no thread's registers spilled; past it XLA's work the weight rows' query
+    and known terms alone, no instruction over the tokens' rows (row 17674 review: constant tables folded
+    those products out of the program its witness compiled)."""
+    from dew.telemetry.instrumentation import PALLAS, custom_call_kind, hlo_instructions
 
-    def inputs(*values):
-        return mixed_sources.adapter_inputs(values, at, operands["queries"], starts=operands["starts"],
-                                            bias=operands["bias"], known=operands["known"], norm_eps=1e-6,
-                                            scaled=True, dtype=jnp.bfloat16)
+    # More tokens than a row's features, so the weight rows' products ([D, R_a] as XLA lays them) are no
+    # token's.
+    lead = (4, 1024)
+    values, at, operands = _operands("anchored", lead=lead, width=2048, sources=sources)
+    tables = (at, operands["queries"], operands["starts"], operands["bias"], operands["known"])
+    specs = (tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values),
+             *(jax.ShapeDtypeStruct(np.shape(table), jnp.float32) for table in tables))
+
+    def inputs(values, at, queries, starts, bias, known):
+        return mixed_sources.adapter_inputs(values, at, queries, starts=starts, bias=bias, known=known,
+                                            norm_eps=1e-6, scaled=True, dtype=jnp.bfloat16)
 
     with generation.assumed("sm103"), refusals.scope():
-        binaries = assembled.binaries(lowered_for(inputs, specs, "sm103").compile())
+        executable = lowered_for(inputs, specs, "sm103").compile()
+        binaries = assembled.binaries(executable)
     launched = [(b.kernel.split("__")[0], b.registers, b.frame) for b in binaries]
     assert [name for name, *_ in launched] == ["mixed_anchored_adapted"], launched
     assert all(not frame for *_, frame in launched), launched
+    placed = {"parameter", "get-tuple-element", "bitcast", "tuple"}
+    rowed = sorted({(each.op, each.dims) for each in hlo_instructions(executable).values()
+                    if not (each.op in placed or custom_call_kind(each.target) in PALLAS)
+                    and int(np.prod(each.dims[:-1])) >= int(np.prod(lead))})
+    assert not rowed, rowed
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_adapted_reads_inputs_on_a_feature_split_mesh_keep_each_rows_sources_whole():
+    """An adapted read's operands (`mixed_sources.adapter_inputs`) of 32 sources 32 wide on two devices whose
+    Explicit data axis splits their features: its normalized stream placed back as the sources were, its
+    features split, and its shares as their rows are, each row's sources whole, each by its role at the
+    shard boundary, never its extent (row 17674 review: 32 sources of 32 features took the shares for
+    features and split their sources); both within a float32 sum's rounding of their float64 truth."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    values, at, operands = _operands("anchored", lead=(2, 4), width=32, sources=32)
+
+    def inputs(values, at, operands, *, interpret):
+        return mixed_sources.adapter_inputs(values, at, operands["queries"], starts=operands["starts"],
+                                            bias=operands["bias"], known=operands["known"], norm_eps=1e-6,
+                                            scaled=True, dtype=jnp.float32, interpret=interpret)
+
+    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
+        split = NamedSharding(mesh, PartitionSpec(None, None, "data"))
+        shares, normed = inputs(tuple(jax.device_put(v, split) for v in values), jnp.asarray(at),
+                                {name: None if x is None else jnp.asarray(x) for name, x in operands.items()},
+                                interpret=True)
+    assert isinstance(shares.sharding, NamedSharding) and isinstance(normed.sharding, NamedSharding)
+    assert shares.sharding.spec[-1] is None and normed.sharding.spec[-1] == "data", (shares.sharding,
+                                                                                     normed.sharding)
+    with jax.enable_x64(new_val=True):
+        wide = functools.partial(np.asarray, dtype=np.float64)
+        truth = inputs(tuple(map(wide, values)), wide(at),
+                       {name: None if x is None else wide(x) for name, x in operands.items()}, interpret=None)
+    for got, want in zip((shares, normed), truth, strict=True):
+        got, want = np.asarray(got, np.float64), np.asarray(want)
+        assert_rows_near(got.reshape(-1, got.shape[-1]), want.reshape(-1, want.shape[-1]), "adapted",
+                         scaled=2e-5)
 
 
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):

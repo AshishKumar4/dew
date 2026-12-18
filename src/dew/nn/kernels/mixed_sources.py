@@ -154,7 +154,7 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     walked = walks(values, interpret)
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
-    return _per_shard(read, operands, axes, 1 + stream) if walked else read(*operands)
+    return _per_shard(read, operands, axes, (True,) * (1 + stream)) if walked else read(*operands)
 
 
 def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
@@ -172,7 +172,8 @@ def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=
     walked = walks(values, interpret)
     read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype),
                              interpret=interpret, walked=walked)
-    shares, normed = _per_shard(read, operands, axes, 2) if walked else read(*operands)
+    # Its shares a value a row a source, its normalized stream a row's features.
+    shares, normed = _per_shard(read, operands, axes, (False, True)) if walked else read(*operands)
     return shares, normed
 
 
@@ -259,12 +260,14 @@ def walks(values, interpret=None) -> bool:
     return placed and all(jnp.dtype(leaf.dtype) in DTYPES for leaf in _rowed(values))
 
 
-def _per_shard(read, operands, axes, outputs: int) -> tuple:
+def _per_shard(read, operands, axes, featured: tuple[bool, ...]) -> tuple:
     """`read(*operands)` on each shard's whole rows where an automatic mesh axis splits them (`manual_map`):
     the sources placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto
     them, or gathered), the row weights as those rows where they hold a row's own and whole along a unit
-    axis, each table whole on every shard (its gradient summed over the shards, the map's transpose); its
-    outputs placed back as the sources were given."""
+    axis, each table whole on every shard (its gradient summed over the shards, the map's transpose). Its
+    outputs placed back by the role `featured` states each: a row's features (`[..., D]`) as the sources
+    were given, else a value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its
+    sources whole; never by an extent, which `n == D` would confuse."""
     if not automatic_axes():
         return read(*operands)
     sources, at = operands[:2]
@@ -277,14 +280,13 @@ def _per_shard(read, operands, axes, outputs: int) -> tuple:
         entry if extent == placed.shape[axis] else None
         for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
     rowed = place(*lead, None)
-    mapped = manual_map(read, (rowed, weighed, *(place(),) * 5), (rowed,) * outputs)(
+    mapped = manual_map(read, (rowed, weighed, *(place(),) * 5), (rowed,) * len(featured))(
         (first, *sources[1:]), *operands[1:])
     if given is None:
         return mapped
-    # A value a row a source (an adapted read's shares) placed as the rows are, its sources whole.
     valued = jax.sharding.NamedSharding(given.mesh, place(*given.spec[:-1], None))
-    return tuple(jax.sharding.reshard(each, given if each.shape[-1] == leaf.shape[-1] else valued)
-                 for each in mapped)
+    return tuple(jax.sharding.reshard(each, given if features else valued)
+                 for each, features in zip(mapped, featured, strict=True))
 
 
 def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool,
