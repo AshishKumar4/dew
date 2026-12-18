@@ -534,6 +534,27 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         loss(centering, params, {key: value for key, value in batch.items() if key != HEAD_IDS_KEY})
 
 
+def test_a_packed_rollout_batch_counts_its_tokens_as_its_scorer_lays_them_out():
+    """A packed rollout batch (`pack`), which holds no text field, counts its tokens as the scorer lays its
+    rows out (`packed_coordinates`): each chain's real inputs (`real_lengths`) and each row's sampled ids,
+    the targets its loss scores (`scored_tokens`), none of a prompt's (row 17565: each read a text field,
+    refusing a PPO actor's batch)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=16, dtype="float32")
+    objective = GRPOObjective(model, 15)
+    calls = (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),
+             Call((4, 5), (6, 7, 1), (-0.5,) * 3, "stop", 0), Call((1, 2), (3,), (-1.5,), "stop", 0))
+    batch = pack([Session("t", str(group), group, 0, (call,), Status.COMPLETED, 1.0)
+                  for group, call in enumerate(calls)], 16, rows=2)
+    np.testing.assert_array_equal(np.sort(objective.real_lengths(batch)),
+                                  sorted(len(call.prompt) + len(call.tokens) for call in calls))
+    scored = objective.scored_tokens(batch)
+    assert scored.shape == (2,) and int(scored.sum()) == sum(len(call.tokens) for call in calls), scored
+
+
 def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     """A session's calls recording their sampler's heads (`Draw.head_ids`, `head_log_probs`) pack them at
     their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a
