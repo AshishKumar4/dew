@@ -811,7 +811,8 @@ def test_a_gated_experts_layers_gated_product_pulls_back_where_its_down_projecti
     each (`test_gemm_tcgen05`'s gated pullback compiles: none spilled); an H100's 128 x 128 tile, its sides
     staged whole beside its walk, leaves it, and its rows' launch takes it (`pulled.PULLED`: each element's
     cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a third of
-    its bandwidth (605 of 973 us); XLA's where the call names it."""
+    its bandwidth (605 of 973 us). A block naming the pullback (its rows' launch or XLA's) runs it apart as
+    named on all three, the fused epilogue set aside."""
     pulled = [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
     assert pulled == [fused], pulled
     taken = {}
@@ -820,7 +821,7 @@ def test_a_gated_experts_layers_gated_product_pulls_back_where_its_down_projecti
                 generation.routes() as routes:
             _gated_experts_traced()
         taken[named] = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
-    assert taken == ({"pallas": [], "xla": []} if fused else {"pallas": ["pallas"], "xla": ["xla"]}), taken
+    assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
 
 
 def _combined_down(seed: int, tokens: int = 64) -> tuple:

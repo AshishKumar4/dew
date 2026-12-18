@@ -265,9 +265,9 @@ def prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior,
     the product forming the operand's (`d @ matrix`, plus a paired product's `prior` where given): each
     entry's sum rounded to `compute` as the operand's cotangent, then the VJP of the prologue rounded to it,
     traced by JAX on the hook's tiles of `lhs` and the sides, one output each, and the prologue's operand
-    the VJP formed (the kernel gradient's rows, `gemm._pulled`); None where that hook would move the product
-    off the launch its plain product runs on (`_keeps_launch`), whose caller then pulls the cotangent back in
-    XLA."""
+    the VJP formed (the kernel gradient's rows, `gemm._pulled`); None where a block names the prologue's
+    pullback apart or that hook would move the product off the launch its plain product runs on
+    (`_pulled_launch`), whose caller then pulls the cotangent back apart (`gemm._prologue_cotangents`)."""
     dtype = jnp.dtype(compute)
     pulled = PulledPrologue(_meaning_of(prologue), dtype, prior is not None, not options['dense'],
                             emit_operand)
@@ -293,13 +293,11 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
     cotangent summed from its slot's block sums: `(d_lhs, d_sides, weighed rows, d_weights)`, as
     `combined.pulled` and `gemm._prologue_cotangents` give them, its weights' sums in another order; no
     `[slots, depth]` wide product stored; `options`, the forward's call options (`gemm._pulled`'s, its
-    rows read at the slots' table). None where a block names the prologue's pullback apart
-    (`generation.Choice.PROLOGUE_PULLBACK`), the call is no plain product's in `compute` (a pair or matrices
-    beside, rows or a cotangent of another dtype), its plain launch sums no block dividing the rows' width
-    (`_weight_block`), or the hook would move the product off its plain launch (`_pulled_launch`)."""
+    rows read at the slots' table). None where the call is no plain product's in `compute` (a pair or
+    matrices beside, rows or a cotangent of another dtype), its plain launch sums no block dividing the rows'
+    width (`_weight_block`), or the hook would not run (`_pulled_launch`)."""
     dtype = jnp.dtype(compute)
-    if (generation.kernel_named(generation.Choice.PROLOGUE_PULLBACK) is not None
-            or len(matrices) != 1 or {jnp.dtype(lhs.dtype), jnp.dtype(d.dtype)} != {dtype}
+    if (len(matrices) != 1 or {jnp.dtype(lhs.dtype), jnp.dtype(d.dtype)} != {dtype}
             or not _entrywise(lhs, prologue, arrays, axes_of, {**options, 'gather': None})):
         return None
     outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype,
@@ -323,9 +321,13 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
                    options: dict) -> list | None:
     """`d @ matrix` with `pulled` its epilogue over `sides` (each laid on `axes`) and, a grouped call's, its
     row mask (`routed_rows`), its outputs `outs`: `_gemm`'s, where it runs on the launch its plain product
-    runs on (`_keeps_launch`), else None. `pulled` declared as the prologue is: column-local, each row its own
-    where the prologue's is (a grouped call's, `gemm._entrywise`), so a launch binds it on its tiles whole
-    (`locality.bound`), never handed off."""
+    runs on (`_keeps_launch`), else None; None too where a block names the prologue's pullback
+    (`generation.Choice.PROLOGUE_PULLBACK`: a standalone launch or XLA's), which then runs apart as named, a
+    product's pullback and a combined one's alike. `pulled` declared as the prologue is: column-local, each
+    row its own where the prologue's is (a grouped call's, `gemm._entrywise`), so a launch binds it on its
+    tiles whole (`locality.bound`), never handed off."""
+    if generation.kernel_named(generation.Choice.PROLOGUE_PULLBACK) is not None:
+        return None
     rows_local = isinstance(prologue, ColumnLocal) and prologue.rows_local
     hook = ColumnLocal(pulled, rows_local=rows_local) if column_local(prologue) else pulled
     if not options['dense']:
