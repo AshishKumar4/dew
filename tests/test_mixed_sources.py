@@ -753,6 +753,49 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     adapted_launches = {"mixed_anchored_adapted", "mixed_anchored_adapted_reverse",
                         "mixed_anchored_adapted_qgrad", "mixed_anchored_adapted_wgrad"}
     assert walked == (adapted_launches if adapters else SHARED_LAUNCHES), walked
+    if not adapters:
+        # Row 17799: T4 (sm75) has neither Mosaic warpgroups nor sm80+ Triton, so FP16 looped reads stay XLA.
+        from dew.nn import programs as dew_programs
+
+        fp16_model = tiny(num_layers=6, emb_features=256, num_heads=2, mlp_features=512, dtype="float16",
+                          loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
+        fp16_params = jax.eval_shape(lambda: nn.unbox(fp16_model.init(jax.random.key(0), ids)))["params"]
+        with generation.assumed("sm75"):
+            fp16_traced = jax.make_jaxpr(
+                lambda p: fp16_model.apply({"params": p}, ids, train=True))(fp16_params)
+        t4_calls = [eq.params.get("name") for eq in dew_programs.equations(fp16_traced.jaxpr)
+                    if eq.primitive in dew_programs.NATIVE_KERNELS
+                    and str(eq.params.get("name", "")).startswith("mixed_")]
+        assert not t4_calls, t4_calls
+
+
+def an_anchored_residual_read_preserves_exact_unit_shares_on_gpu():
+    """Row 17800 native GPU check (`tests/test_gpu_numerics.py`): anchored equal-score shares at `count=33`
+    (where hardware `MUFU.RCP(33) * 33 == 0.99999994 != 1.0`) run on Mosaic GPU row walks (never portable
+    fallback) and preserve exact `1.0` under the default hardware reciprocal (`interpret=None`)."""
+    from dew.nn import programs as dew_programs
+    from dew.nn.kernels.templates import rows
+
+    if not rows.warpgroups(generation.gpu_target(), mosaic=True):
+        pytest.skip("Mosaic GPU row walks require an sm90+ GPU")
+    count = 33
+    same = jnp.ones((4, 128), jnp.bfloat16)
+    at = jnp.ones((1,), jnp.float32)
+    queries = jnp.zeros((1, 128), jnp.float32)
+    starts = jnp.full((count,), 1.0 / count, jnp.float32)
+    bias = jnp.zeros((1, count, 128), jnp.float32)
+
+    def read(s):
+        return mixed_sources.adapter_inputs(
+            (s,) * count, at, queries, starts=starts, bias=bias, norm_eps=1e-6, scaled=True,
+            dtype=jnp.bfloat16)
+
+    traced = jax.make_jaxpr(read)(same)
+    assert any(eq.primitive in dew_programs.NATIVE_KERNELS
+               and str(eq.params.get("name", "")).startswith("mixed_")
+               for eq in dew_programs.equations(traced.jaxpr)), "expected Mosaic row walk launch"
+    shares, _ = read(same)
+    np.testing.assert_array_equal(np.asarray(shares), np.ones((4, count), np.float32))
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():
