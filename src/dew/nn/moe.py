@@ -74,11 +74,11 @@ from .expert_exchange import (
     Runs,
     _exchanged,
     _landed,
-    _overflowed,
     _ragged,
     _token_pairs,
     exchange_share,
     exchange_updates,
+    overflow_rounds,
     wired_rows,
 )
 from .expert_routes import (
@@ -111,6 +111,7 @@ from .precision import (
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
     automatic_axes,
+    constrained,
     declared,
     explicit_placement,
     gathered_whole,
@@ -1448,7 +1449,8 @@ def expert_dispatch[Parameters](
         raise LayoutRefused("exchange dispatch needs an expert mesh axis greater than one "
                          "that divides num_experts")
     capacity = None
-    if capacity_factor is not None:
+    # A dispatch of no slot queues none (`capacity_positions` reads a sequence's slots).
+    if capacity_factor is not None and indices.size:
         positions, capacity = capacity_positions(indices, num_experts, capacity_factor)
         # A dropped slot takes the sentinel id past the last expert, which
         # no group counts and no bucket sends.
@@ -1476,19 +1478,24 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
                    output_dtype: Dtype, combined: bool, initial: jax.Array | None) -> Projected:
     """`expert_dispatch`'s output where it admits no slot (a capacity keeping none of a sequence too short for
     its experts at its factor, or no token): each token's initial term (`combined`'s, a mixture's shared
-    experts'), else zeros, as wide as `project`'s rows, and the largest magnitude each of its projections
+    experts'), else zeros, as wide as `project`'s rows, placed as a dispatch's map places its output (the
+    tokens' or the slots' logical placement, `_dispatched`), and the largest magnitude each of its projections
     quantized, of no row, zero; no slot exchanged, sorted or projected (row 17671: an exchange of no
     admitted slot divided its rows by its empty share)."""
     rows, observed = jax.eval_shape(project, jax.ShapeDtypeStruct((1, x.shape[-1]), x.dtype),
                                     jax.ShapeDtypeStruct((num_experts,), jnp.int32),
                                     jax.ShapeDtypeStruct((1,), jnp.int32), parameters)
     width = rows.shape[-1]
-    if not combined:
-        out = jnp.zeros((*indices.shape, width), output_dtype)
-    elif initial is None:
-        out = jnp.zeros((*x.shape[:-1], width), output_dtype)
+    positions = ('activation_batch', 'activation_length')[:x.ndim - 1]
+    if combined:
+        out = (jnp.zeros((*x.shape[:-1], width), output_dtype) if initial is None
+               else initial.astype(output_dtype))
+        spec = logical_spec((*positions, 'activation_embed'), out.shape)
     else:
-        out = initial.astype(output_dtype)
+        out = jnp.zeros((*indices.shape, width), output_dtype)
+        spec = P(*logical_spec((*positions, None), indices.shape), None)
+    if not jax.sharding.get_abstract_mesh().empty:
+        (out,) = placed_for_map((spec,), (constrained(out, spec),), spec_axes(spec))
     return out, tuple(jnp.zeros(each.shape, each.dtype) for each in observed)
 
 
@@ -1873,7 +1880,7 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     device's every slot to one shard, or what a capacity lets it keep) may take, each past the first taken
     where the routing needs it (`rounds`, every device's alike, from the gathered table). Each round's rows go
     back over its runs into the rounds' total (`_exchanged`, into rows no other round writes), and their
-    largest magnitudes are kept. The rounds past the first run as one bound loop (`_overflowed`)."""
+    largest magnitudes are kept. The rounds past the first run as one bound loop (`overflow_rounds`)."""
     send = routed()
     wired = None if wire is None else wired_rows(wire, send)
     leaves, wide, read = _read_wide(parameters)
@@ -1885,16 +1892,13 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
                           updates=updates)
     if most <= share:
         return returned, observed
-    # A round's projection staged once (`jax.closure_convert`), what it closes over that a derivative moves (a
-    # combined exchange's slot weights) an operand of the loop's rule.
+
     def read_projected(rows, leaves, wide, runs):
         return projected(rows, read(leaves, wide), runs)
 
-    projecting, held = jax.closure_convert(read_projected, arrived, leaves, wide, held_runs)
-    rebuilt, rebuilt_held = jax.closure_convert(routed)
-    loop = _overflowed(runs_of, projecting, rebuilt, wired, most_rounds=-(-most // share), share=share,
-                       landing_rows=landing_rows, updates=updates)
-    return loop(returned, observed, rounds, send, leaves, wide, held, rebuilt_held)
+    return overflow_rounds(runs_of, read_projected, routed, (returned, observed), (arrived, held_runs),
+                           rounds, send, leaves, wide, wired, most_rounds=-(-most // share), share=share,
+                           updates=updates)
 
 
 def _exchange_combined[Parameters](

@@ -74,12 +74,13 @@ def main() -> None:
             partials = partials_rounded_bound(rows, np.asarray(weights_), np.asarray(ids_), 2,
                                               jnp.finfo(dtype).eps / 2)
             # How far the experts' gradients move by the output's cotangent, the cosine of an output its
-            # rounded partials move: the fp32 layer's pullback of the cosines' difference across the bound,
-            # the one-process dispatch's output and its partials' rounding alone (no tolerance reads the
-            # exchange's output, row 17669).
+            # rounded partials move: the fp32 layer's pullback of the cosines' difference from the output an
+            # independent reference of the exchange's numerics forms, each shard's partial rounded where
+            # the exchange rounds it (`partials_rounded`; no tolerance reads the exchange's output, row
+            # 17669).
             with jax.default_device(jax.local_devices()[0]):
-                moved = moved_gradients(wide, parameters_, x_, weights_, ids_, out_,
-                                        np.asarray(out_, np.float64) + partials)
+                formed = partials_rounded(rows, np.asarray(weights_), np.asarray(ids_), 2, dtype)
+                moved = moved_gradients(wide, parameters_, x_, weights_, ids_, out_, formed)
         for at, (ours, theirs) in enumerate(compared):
             whole = np.asarray(theirs).astype(np.float64)
             allowed = 3e-5 + 3e-5 * np.abs(whole)
@@ -219,6 +220,24 @@ def partials_rounded_bound(rows: np.ndarray, weights: np.ndarray, ids: np.ndarra
     partials = np.stack([np.sum(np.where((shard == held)[..., None], weighed, 0.0), axis=0)
                          for held in np.unique(shard)])
     return unit * (np.sum(np.abs(partials), axis=0) + 2 * np.abs(np.sum(partials, axis=0)))
+
+
+def partials_rounded(rows: np.ndarray, weights: np.ndarray, ids: np.ndarray, per_shard: int, dtype
+                     ) -> np.ndarray:
+    """The combined exchange's output as it forms it (`moe._exchange_combined`), from the one-process
+    dispatch's route rows (`rows`, `[top_k, tokens, width]`, `route_rows`) weighed by their `weights`
+    (`[tokens, top_k]`): each shard's sum of a token's routes on it (its experts of `ids`, `per_shard` a
+    shard), wide, rounded to `dtype` as it crosses back, and a token's partials summed wide and rounded once:
+    an independent reference of the exchange's numerics, each rounding where the exchange takes it."""
+    weighed = rows * np.asarray(weights, np.float64).T[..., None]
+    shard = np.asarray(ids).T // per_shard
+
+    def rounded(value: np.ndarray) -> np.ndarray:
+        return np.asarray(jnp.asarray(value.astype(np.float32), dtype).astype(jnp.float32), np.float64)
+
+    partials = [rounded(np.sum(np.where((shard == held)[..., None], weighed, 0.0), axis=0))
+                for held in np.unique(shard)]
+    return rounded(np.sum(partials, axis=0))
 
 
 def routes_rounded_bound(routes: np.ndarray, unit: float) -> np.ndarray:

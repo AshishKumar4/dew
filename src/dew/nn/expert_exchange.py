@@ -14,6 +14,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from flax.typing import Dtype
+from jax.core import eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
 
 from dew.mesh import EXPERT_AXIS
@@ -329,100 +330,150 @@ def _largest(first: tuple[jax.Array, ...], second: tuple[jax.Array, ...]) -> tup
     return tuple(jnp.maximum(one, other) for one, other in zip(first, second, strict=True))
 
 
-def _overflowed(runs_of: Callable, projecting: Callable, rebuilt: Callable, wired: Wired | None, *,
-                most_rounds: int, share: int, landing_rows: int, updates: int | None) -> Callable:
-    """An exchange's rounds past the first (`moe._rounds`) as one bound loop over the rounds its routing
-    takes, `(total, observed, rounds, send, leaves, wide, held, rebuilt_held)` to the total and the largest
-    magnitudes past them: each round's rows sent over its runs (`runs_of`; under `wired`, where no derivative
-    is taken, as the wire's quantization of them), projected (`projecting(rows, leaves, wide, runs, *held)`)
-    and sent back into the total.
+def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array],
+                    first: tuple[jax.Array, tuple[jax.Array, ...]], landed: tuple[jax.Array, object],
+                    rounds: jax.Array, send: jax.Array, leaves: list, wide: list, wired: Wired | None, *,
+                    most_rounds: int, share: int, updates: int | None
+                    ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """An exchange's rounds past the first (`moe._rounds`) folded into `first`'s total and largest magnitudes,
+    as one bound loop over the rounds its routing takes (`rounds`, of `most_rounds` it may take): each
+    round's runs from its start (`runs_of`), its rows of `send` sent over them (under `wired`, where no
+    derivative is taken, as the wire's quantization of them) into rows as many as the first round's landed
+    (`landed`, its landed rows and what its projection read of its runs), projected there
+    (`projected(rows, leaves, wide, runs)`: its rows and their largest magnitudes) and sent back into the
+    total.
 
-    Forward, a `while_loop` of the rounds the routing takes alone. Its reverse, another: each round's rows'
-    cotangent the total's at the rows it wrote, sent back over its runs, through its projection again, the
-    landed rows' sent back into the sent rows' (`send`'s), whose rows no other round sends, and its
-    parameters' and what it closes over summed over the rounds, each master's in its own fp32
-    (`moe._read_wide`); the sent rows rebuilt from the tokens (`rebuilt(*rebuilt_held)`), and each master
-    read as a zero (`copies.compute_read` reads none of its value). So a step holds no row a round sends
-    past its forward, no master and no round's values: a loop over every round a routing may take
-    (`most_rounds`) held each one's reverse's values, a switch's zeros where it took none (an
-    expert-parallel step's seven overflowing rounds' at every layer, row 17642). Its largest magnitudes take
-    no derivative (`moe.admitted_amax`'s); its forward mode and every order past the first are the loop over
-    `most_rounds` rounds, each past the routing's skipped."""
-    def folded(wired, index, total, observed, send, leaves, wide, held):
-        sent, received, runs = runs_of(index * share)
+    Each of `runs_of`, `projected` and `routed` staged once (`_staged`), every value it reads an operand of
+    the loop's rule: a reverse reading a value of the enclosing trace it closed over leaks it. Forward, a
+    `while_loop` of the rounds the routing takes alone. Its reverse, another: each round's rows' cotangent
+    the total's at the rows it wrote, sent back over its runs, through its projection again, the landed rows'
+    sent back into the sent rows' (`send`'s), whose rows no other round sends, and its parameters' and what
+    its projection reads beside them summed over the rounds, each master's in its own fp32
+    (`moe._read_wide`); the sent rows rebuilt from the tokens (`routed`), and each master read as a zero
+    (`copies.compute_read` reads none of its value). So a step holds no row a round sends past its forward,
+    no master and no round's values: a loop over every round a routing may take held each one's reverse's
+    values, a switch's zeros where it took none (an expert-parallel step's seven overflowing rounds' at every
+    layer, row 17642). Its largest magnitudes take no derivative (`moe.admitted_amax`'s); its forward mode
+    and every order past the first are the loop over `most_rounds` rounds, each past the routing's
+    skipped."""
+    start = jnp.int32(1)
+    runs, runs_held = _staged(runs_of, start)
+    projecting, projected_held = _staged(projected, landed[0], leaves, wide, landed[1])
+    landing_rows = landed[0].shape[0]
+    rebuilt, rebuilt_held = _staged(routed)
+    recipe = None if wired is None else wired.recipe
+
+    def folded(payload, index, total, observed, send, leaves, wide, runs_held, projected_held):
+        sent, received, info = runs(runs_held, index * share)
+        moved = None if payload is None else Wired(payload, recipe)
         arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                             updates=updates, wired=wired)
-        rows, more = projecting(arrived, leaves, wide, runs, *held)
+                             updates=updates, wired=moved)
+        rows, more = projecting(projected_held, arrived, leaves, wide, info)
         return _exchanged(rows, total, received, sent, updates=updates), _largest(observed, more)
 
-    def looped(wired, total, observed, rounds, send, leaves, wide, held):
+    def looped(payload, total, observed, rounds, send, leaves, wide, runs_held, projected_held):
         def round_of(carry):
             index, total, observed = carry
-            return index + 1, *folded(wired, index, total, observed, send, leaves, wide, held)
+            return index + 1, *folded(payload, index, total, observed, send, leaves, wide, runs_held,
+                                      projected_held)
 
-        _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
-                                                (jnp.int32(1), total, observed))
+        carry = (start, *_varying((total, observed), send))
+        _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of, carry)
         return total, observed
 
-    def value(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+    def value(total, observed, rounds, send, leaves, wide, payload, runs_held, projected_held, rebuilt_held):
         del rebuilt_held
-        return looped(wired, total, observed, rounds, send, leaves, wide, held)
+        return looped(payload, total, observed, rounds, send, leaves, wide, runs_held, projected_held)
 
-    def forward(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
-        del rebuilt_held
-        return looped(None, total, observed, rounds, send, leaves, wide, held), ()
+    def forward(*operands):
+        total, observed, rounds, send, leaves, wide, _, runs_held, projected_held, _ = operands
+        return looped(None, total, observed, rounds, send, leaves, wide, runs_held, projected_held), ()
 
-    def meaning(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
-        del rebuilt_held
+    def meaning(*operands):
+        total, observed, rounds, send, leaves, wide, _, runs_held, projected_held, _ = operands
 
         def round_at(index, carry):
             def taken(carry):
                 total, observed = carry
-                return folded(None, index, total, observed, send, leaves, wide, held)
+                return folded(None, index, total, observed, send, leaves, wide, runs_held, projected_held)
 
             return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
 
-        return jax.lax.fori_loop(1, most_rounds, round_at, (total, observed))
+        return jax.lax.fori_loop(1, most_rounds, round_at, _varying((total, observed), send))
 
     def pulled(saved, operands, cotangent, live):
         del saved
-        _, _, rounds, _, leaves, wide, held, rebuilt_held = operands
-        send = rebuilt(*rebuilt_held)
+        _, _, rounds, _, leaves, wide, _, runs_held, projected_held, rebuilt_held = operands
+        send = rebuilt(rebuilt_held)
         # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
         unread = jax.tree.map(lambda master: jnp.zeros(master.shape, master.dtype), wide)
-        given = (leaves, unread, held)
+        given = (leaves, unread, projected_held)
         copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
                   for leaf, master in zip(leaves, wide, strict=True)]
-        flags = (copies, jax.tree.map(lambda _: False, unread), jax.tree.map(lambda _: False, held))
-        moves = [not read_through and jnp.issubdtype(leaf.dtype, jnp.inexact)
+        flags = (copies, jax.tree.map(lambda _: False, unread), [False] * len(projected_held))
+        moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
                  for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
         moving, fill = holes(given, moves)
+        total_cotangent = cotangent[0]
 
         def round_of(carry):
             index, d_send, sums = carry
-            sent, received, runs = runs_of(index * share)
+            sent, received, info = runs(runs_held, index * share)
             arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
                                  updates=updates)
 
             def projected_at(arrived, *values):
                 leaves, wide, held = fill(values)
-                return projecting(arrived, leaves, wide, runs, *held)[0]
+                return projecting(held, arrived, leaves, wide, info)[0]
 
             rows, pull = jax.vjp(projected_at, arrived, *moving)
-            back = _ragged(cotangent[0], jnp.zeros_like(rows), sent, received, updates=updates)
+            back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
             d_arrived, *each = pull(back)
             # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
             d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
             return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
 
-        start = (jnp.int32(1), jnp.zeros(send.shape, send.dtype), [jnp.zeros_like(leaf) for leaf in moving])
-        _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of, start)
+        zeros = (jnp.zeros(send.shape, send.dtype), [jnp.zeros_like(leaf) for leaf in moving])
+        _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
+                                             (start, *_varying(zeros, send)))
         _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
+        d_leaves, d_wide, d_projected = formed(sums)
         # The total's own passes through every round; each operand no round reads past its value none.
-        cotangents = (cotangent[0], *(jax.tree.map(zero_from_primal, operand) for operand in operands[1:3]),
-                      d_send, *formed(sums), jax.tree.map(zero_from_primal, rebuilt_held))
+        held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
+        cotangents = (total_cotangent, *held_still[1:3], d_send, d_leaves, d_wide, *held_still[6:8],
+                      d_projected, held_still[9])
         flat = jax.tree.leaves(cotangents)
         return tuple(flat[index] for index in live)
 
-    return bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
+    total, observed = first
+    loop = bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(value, forward=forward, pulled=pulled))
+    return loop(total, observed, rounds, send, leaves, wide, None if wired is None else wired.payload,
+                runs_held, projected_held, rebuilt_held)
+
+
+def _staged(function: Callable, *example) -> tuple[Callable, list]:
+    """`function` traced once at `example`'s types (`jax.make_jaxpr`), every value of the enclosing trace it
+    reads beside its arguments held out as an operand: `(call(held, *arguments), held)`, so a custom rule
+    taking `held` among its operands reads none of them by closure (a reverse closing over a value of an
+    enclosing trace leaks it, `overflow_rounds`)."""
+    closed, shape = jax.make_jaxpr(function, return_shape=True)(*example)
+    structure = jax.tree.structure(shape)
+
+    def call(held, *arguments):
+        return jax.tree.unflatten(structure, eval_jaxpr(closed.jaxpr, held, *jax.tree.leaves(arguments)))
+
+    return call, list(closed.consts)
+
+
+def _varying[Tree](tree: Tree, like: jax.Array) -> Tree:
+    """`tree`'s arrays varying over every manual axis `like` varies over (`jax.lax.pcast`), as a loop's
+    carry is typed where its body returns it from `like`'s rows; as they are where a map checks no such
+    type."""
+    axes = jax.typeof(like).vma
+
+    def varied(leaf):
+        missing = tuple(sorted(axes - jax.typeof(leaf).vma))
+        return jax.lax.pcast(leaf, missing, to="varying") if missing else leaf
+
+    return jax.tree.map(varied, tree)

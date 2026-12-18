@@ -270,31 +270,43 @@ def test_a_dispatchs_tokens_sum_their_slots_after_an_initial_term_placed_apart(d
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("started", [True, False], ids=["its shared experts' term", "no initial term"])
 def test_an_exchange_whose_capacity_keeps_no_slot_returns_each_tokens_initial_term(started):
-    """An expert layer's exchange over four devices of a sequence of one token routed to two of 64 experts at
-    a capacity factor of a half, whose queues keep no slot (`moe.capacity_positions`: a half of a share of
-    one, truncated): each token's output its initial term (a mixture's shared experts'), or zero, as wide as
-    its projections' rows, and the step's gradients of the token and the experts none, the initial term's its
-    cotangent's (row 17671: an exchange of no admitted slot divided its rows by its empty share)."""
+    """An expert layer's exchange over four devices of eight sequences of one token each, split over the
+    devices, each token routed to two of 64 experts at a capacity factor of a half, whose queues keep no slot
+    (`moe.capacity_positions`: a half of a share of one, truncated): each token's output its initial term (a
+    mixture's shared experts'), or zero, as wide as its projections' rows and placed where the same layer's
+    output keeping every slot lies, and the step's gradients of the tokens and the experts none, the initial
+    term's its cotangent's (row 17671: an exchange of no admitted slot divided its rows by its empty share;
+    its review: its zeros were placed on no device's rows)."""
+    from jax.sharding import PartitionSpec as P
+
     mesh = _exchange_mesh()
     layer = ExpertMLP(64, 8, 8, dispatch="exchange", capacity_factor=0.5, dtype=jnp.float32)
     rng = np.random.default_rng(17671)
-    x, initial = (jnp.asarray(rng.normal(size=(1, 8)), jnp.float32) for _ in range(2))
-    weights, indices = jnp.full((1, 2), 0.5, jnp.float32), jnp.asarray([[3, 40]], jnp.int32)
+    x, initial = (jnp.asarray(rng.normal(size=(8, 1, 8)), jnp.float32) for _ in range(2))
+    weights = jnp.full((8, 1, 2), 0.5, jnp.float32)
+    indices = jnp.asarray(rng.permutation(64)[:16].reshape(8, 1, 2), jnp.int32)
     params = nn.unbox(layer.init(jax.random.key(0), x, weights, indices))
-    start = initial if started else None
-
-    def loss(params, x, start):
-        return jnp.sum(layer.apply(params, x, weights, indices, initial=start))
-
+    placed = jax.sharding.NamedSharding(mesh, P("expert"))
     with jax.set_mesh(mesh):
-        out = jax.jit(lambda params, x, start: layer.apply(params, x, weights, indices, initial=start))(
-            params, x, start)
-        d_params, d_x, d_start = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))(params, x, start)
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(initial) if started else np.zeros((1, 8)))
-    untouched = [np.any(np.asarray(leaf)) for leaf in jax.tree.leaves((d_params, d_x))]
-    assert untouched and not any(untouched), "no slot reads the token or the experts"
+        x, weights, indices, initial = (jax.device_put(value, placed)
+                                        for value in (x, weights, indices, initial))
+        banks = jax.device_put(params, placed)
+        start = initial if started else None
+
+        def loss(banks, x, start):
+            return jnp.sum(layer.apply(banks, x, weights, indices, initial=start))
+
+        out = jax.jit(lambda banks, x, start: layer.apply(banks, x, weights, indices, initial=start))(
+            banks, x, start)
+        kept = jax.jit(lambda banks, x, start: layer.clone(capacity_factor=None).apply(
+            banks, x, weights, indices, initial=start))(banks, x, start)
+        d_banks, d_x, d_start = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))(banks, x, start)
+    assert out.sharding.spec == kept.sharding.spec, (out.sharding.spec, kept.sharding.spec)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(initial) if started else np.zeros((8, 1, 8)))
+    untouched = [np.any(np.asarray(leaf)) for leaf in jax.tree.leaves((d_banks, d_x))]
+    assert untouched and not any(untouched), "no slot reads the tokens or the experts"
     if started:
-        np.testing.assert_array_equal(np.asarray(d_start), np.ones((1, 8)))
+        np.testing.assert_array_equal(np.asarray(d_start), np.ones((8, 1, 8)))
 
 
 @pytest.mark.mesh(devices=4)
@@ -653,6 +665,58 @@ def test_an_exchange_that_may_overflow_holds_across_its_layers_what_one_that_can
         return compiled.memory_analysis().temp_size_in_bytes
 
     # A capacity of sixteen slots an expert keeps a pair of devices to its share, 32 slots: one round.
+    overflowing, bounded = temporaries(None), temporaries(16)
+    assert overflowing < 1.25 * bounded, (overflowing, bounded)
+
+
+@pytest.mark.parametrize("dispatch", ["rows", "combined"])
+def test_an_exchange_compiled_for_eight_b300s_that_may_overflow_holds_what_one_that_cannot_holds(dispatch):
+    """Four layers of an expert exchange (`moe._exchange_shard`, or `moe._exchange_combined`) over eight B300s
+    (sm103, compile-only), each layer's experts a grouped product up and down (`jax.lax.ragged_dot`, 64
+    experts of 512 to 256, bf16 banks), 128 tokens a device of 8 routes, its step's gradient compiled: where
+    the routing may overflow (no capacity: up to eight rounds a layer; one program whatever rounds a routing
+    takes, balanced or skewed) its temporaries are within a quarter of the same exchange's whose capacity
+    keeps it to one round. The rounds past the first are one bound loop of the rounds the routing takes
+    (`expert_exchange.overflow_rounds`), whose reverse rebuilds the rows it sends and recomputes each round,
+    so no layer holds a round's sent rows, a master or a round's values past its forward (row 17642: a loop
+    over every round a routing may take held each one's reverse's values, and every layer's sent rows)."""
+    from jax.sharding import PartitionSpec as P
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.moe import _exchange_combined, _exchange_shard
+
+    shards, layers, count, top_k, width, features, experts = 8, 4, 128, 8, 512, 256, 64
+    exchange = _exchange_combined if dispatch == "combined" else _exchange_shard
+
+    def project(rows, sizes, ids, banks):
+        up, down = banks
+        hidden = jax.nn.relu(jax.lax.ragged_dot(rows, up, sizes))
+        return jax.lax.ragged_dot(hidden.astype(rows.dtype), down, sizes), ()
+
+    def stack(x, indices, weights, ups, downs, *, capacity):
+        def layer(x, banks):
+            out = exchange(project, x, indices, banks, weights, num_experts=experts, shards=shards,
+                           output_dtype=x.dtype, capacity=capacity)[0]
+            return x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype)), None
+        return jax.lax.scan(layer, x, (ups, downs))[0]
+
+    def temporaries(capacity: int | None) -> int:
+        mapped = jax.shard_map(functools.partial(stack, capacity=capacity),
+                               in_specs=(P("expert"),) * 3 + (P(None, "expert"),) * 2, out_specs=P("expert"))
+
+        def loss(x, indices, weights, ups, downs):
+            return jnp.sum(jnp.square(mapped(x, indices, weights, ups, downs).astype(jnp.float32)))
+
+        shapes = (jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32),
+                  jax.ShapeDtypeStruct((shards * count, top_k), jnp.float32),
+                  jax.ShapeDtypeStruct((layers, experts, width, features), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((layers, experts, features, width), jnp.bfloat16))
+        placed = Expected((("expert", shards),), (P("expert"),) * 3 + (P(None, "expert"),) * 2, frozenset())
+        lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3, 4)), shapes, "sm103", placed)
+        return lowered.compile().memory_analysis().temp_size_in_bytes
+
+    # A capacity of sixteen slots an expert keeps a pair of devices to its share, 128 slots: one round.
     overflowing, bounded = temporaries(None), temporaries(16)
     assert overflowing < 1.25 * bounded, (overflowing, bounded)
 
