@@ -1415,8 +1415,7 @@ def _phase_loader(source: Phases, index: int, phase: _Staged, packed: tuple[Coor
 
 
 def _consumed_by(phase: _Staged, pipeline: Pipeline, records: int, key: _OrderKeys,
-                 after: Mapping[str, _Trained], *, stepping: DataPartition = DataPartition()
-                 ) -> dict[str, _Trained]:
+                 after: Mapping[str, _Trained], *, stepping: DataPartition) -> dict[str, _Trained]:
     """What `phase` (staged from `pipeline`) trained of each corpus in its `records` records onto what the
     phases before it trained (`after`, which stays as it is), by its key (`key`, `_order_keys`): where its
     order moves rows past where a corpus is placed (`_reorders`), the places its order's twin of draws
@@ -1757,7 +1756,8 @@ def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapp
         ends = [end for _, end in staged if end is not None]
         if index and not tokens:
             begun = ends[-2] if len(ends) > 1 else 0
-            trained = _consumed_by(staged[-1][0], source.pipelines[index - 1], ends[-1] - begun, key, trained)
+            trained = _consumed_by(staged[-1][0], source.pipelines[index - 1], ends[-1] - begun, key, trained,
+                                   stepping=DataPartition())
         phase = _ordered(index, first if not index else staged_at(index, {} if tokens else trained))
         # A phase on the step clock ends at its step's record: the records of the phases before it, and its
         # own steps in its own rows (row 4812).
