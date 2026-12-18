@@ -5,9 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::{
-    FsError, PrivateTempDir, TMP_SEQ, exists_regular_under, normalize_root_anchor,
-    read_regular_file, read_regular_nofollow, read_regular_under, split_relative_entry_path,
-    write_atomic_nofollow, write_atomic_under,
+    FsError, PrivateTempDir, TMP_SEQ, normalize_root_anchor, read_regular_file,
+    split_relative_entry_path,
+};
+#[cfg(not(miri))]
+use crate::{
+    exists_regular_under, read_regular_nofollow, read_regular_under, write_atomic_nofollow,
+    write_atomic_under,
 };
 
 pub(crate) fn test_root(tag: &str) -> PathBuf {

@@ -638,6 +638,17 @@ fn validate_cell(label: &str, cell: ResidualCell) -> Result<(), BoundsError> {
     Ok(())
 }
 
+fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
+    let vals: Vec<f64> = values.collect();
+    if vals.len() < 2 {
+        return 0.0;
+    }
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    let ss: f64 = vals.iter().map(|&v| (v - mean) * (v - mean)).sum();
+    (ss / (vals.len() - 1) as f64).max(0.0)
+}
+
 fn shrunk_cell(
     residuals: &[f64],
     prior_bias: f64,
@@ -853,17 +864,46 @@ impl ResidualCalibrator {
             let sku_hit = sku.and_then(|s| self.sku_cells.get(s).copied());
             let fam_hit = family.and_then(|f| self.family_cells.get(f).copied());
 
+            let tau_sku_sq = sample_variance(self.sku_cells.values().map(|c| c.bias));
+            let tau_fam_sq = sample_variance(self.family_cells.values().map(|c| c.bias));
+            let tau_pair_sq = sample_variance(self.pair_cells.values().map(|c| c.bias));
+            let tau_pair_resid_sq = sample_variance(self.pair_cells.iter().filter_map(
+                |((s, f), cell)| {
+                    let sc = self.sku_cells.get(s)?;
+                    let fc = self.family_cells.get(f)?;
+                    Some(cell.bias - (sc.bias + fc.bias - self.global_bias))
+                },
+            ));
+            let mean_pair_var = if self.pair_cells.is_empty() {
+                0.0
+            } else {
+                self.pair_cells.values().map(|c| c.variance).sum::<f64>()
+                    / self.pair_cells.len() as f64
+            };
+
             let (raw_bias, raw_var, n_eff) = match (pair_hit, sku_hit, fam_hit) {
                 (Some(cell), _, _) => (cell.bias, cell.variance, cell.count),
                 (None, Some(sc), Some(fc)) => (
                     (sc.bias + fc.bias - self.global_bias)
                         .clamp(self.min_log_residual, self.max_log_residual),
-                    0.5 * (sc.variance + fc.variance),
+                    0.5 * (sc.variance + fc.variance) + tau_pair_resid_sq,
                     sc.count.min(fc.count),
                 ),
-                (None, None, Some(fc)) => (fc.bias, fc.variance, fc.count),
-                (None, Some(sc), None) => (sc.bias, sc.variance, sc.count),
-                (None, None, None) => (self.global_bias, self.global_var, self.global_count),
+                (None, None, Some(fc)) => (
+                    fc.bias,
+                    fc.variance + tau_sku_sq + tau_pair_resid_sq,
+                    fc.count,
+                ),
+                (None, Some(sc), None) => (
+                    sc.bias,
+                    sc.variance + tau_fam_sq + tau_pair_resid_sq,
+                    sc.count,
+                ),
+                (None, None, None) => (
+                    self.global_bias,
+                    self.global_var.max(mean_pair_var + tau_pair_sq),
+                    self.global_count,
+                ),
             };
             let scale = 1.0 + 1.0 / (n_eff as f64 + 1.0);
             (raw_bias, (raw_var * scale).max(0.0))
@@ -1163,11 +1203,17 @@ mod tests {
         let cal = ResidualCalibrator::fit(&obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
         let b200_gemm = cal.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap();
         let gh200_gemm = cal.predict(1.0e-4, Some("gh200"), Some("gemm")).unwrap();
+        let unseen_sku = cal.predict(1.0e-4, Some("b300"), Some("gemm")).unwrap();
+        let unseen_fam = cal.predict(1.0e-4, Some("b200"), Some("attention")).unwrap();
         let unseen = cal.predict(1.0e-4, Some("b300"), Some("attention")).unwrap();
         // B200 under-prices (observed > physics) while GH200 over-prices (observed < physics).
         assert!(b200_gemm.mu_seconds > 1.0e-4);
         assert!(gh200_gemm.mu_seconds < 1.0e-4);
         assert!(b200_gemm.sigma_seconds > 0.0);
+        // Backoff to SKU, family, or global widens log_sigma with between-cell bias variance.
+        assert!(unseen_sku.log_sigma > b200_gemm.log_sigma);
+        assert!(unseen_fam.log_sigma > b200_gemm.log_sigma);
+        assert!(unseen.log_sigma > b200_gemm.log_sigma);
         // Unseen (sku, family) stays bounded within observed log-residual support without blowup.
         assert!(unseen.log_mu >= (1.0e-4f64).ln() + cal.min_log_residual - 1e-12);
         assert!(unseen.log_mu <= (1.0e-4f64).ln() + cal.max_log_residual + 1e-12);

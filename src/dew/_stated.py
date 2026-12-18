@@ -825,7 +825,9 @@ class _CanonWalker:
         if cur is Layout.AUTO:
             return self.session.alloc_node(_NK.LAYOUT_AUTO, b"")
         if isinstance(cur, jax.Device):
-            return self.session.alloc_node(_NK.DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode())
+            return self.session.alloc_node(
+                _NK.DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode()
+            )
         if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
             [device] = cur.device_set
             nid = self.session.alloc_node(_NK.DEVICE_SHARDING, str(cur.memory_kind).encode())
