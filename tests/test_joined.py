@@ -406,7 +406,8 @@ class _ConcatenatedPair(nn.Module):
         return down(x), inject(x)
 
 
-@pytest.mark.parametrize("widths", [(128, 128), (320, 4)], ids=["whole tiles", "a site's rank and its inject"])
+@pytest.mark.parametrize("widths", [(128, 128), (320, 4)],
+                         ids=["whole tiles", "a site's rank and its inject"])
 def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(widths):
     """Projections `joined.concatenated_dense` joins (a hyper-connection's down and inject: a Qwen4-Exp
     site's low rank 320 and its four streams' inject, neither whole column tiles) side by side, interpreted
