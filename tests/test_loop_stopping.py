@@ -112,15 +112,16 @@ the two documents still looping of `test_a_compacted_pass_routes_each_document_a
 @pytest.mark.parametrize("routed", list(ROUTED))
 def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     """A looped decoder of routed experts scoring packed rows under a threshold no document's gate reaches
-    (`Loop.exit_by='row'`): one row's document at slots 1-3, another's at slots 4-7, the rest of their rows
-    and two more rows padding. Its later passes run over the rows holding them alone (`compacted`), each
-    planned within the pass it runs (no loop over the documents outside the switch skipping it, row 17631:
-    a skipped pass planned its rows all the same), its logits those of the call running every pass over every
-    row (`compactable`). Under a capacity, which bounds each expert's slots by the row's tokens routed before
-    each (`moe.capacity_positions`), each row runs whole, two rows (row 17626: one row held both documents,
-    the second admitted after the first's tokens); under block routing (`Mixture.routing_block`) the two
-    share one row, each its block numbered again along it (row 17629: both numbered 1 in their own rows,
-    their blocks chose their experts as one)."""
+    (`Loop.exit_by='row'`): one row's document at slots 1-3, another's at slots 4-7 but for a hole of padding
+    at slot 5, the rest of their rows and two more rows padding. Its later passes run over the rows holding
+    them alone (`compacted`), each planned within the pass it runs (no loop over the documents outside the
+    switch skipping it, row 17631: a skipped pass planned its rows all the same), its logits those of the call
+    running every pass over every row (`compactable`). Under a capacity, which bounds each expert's slots by
+    the row's tokens routed before each (`moe.capacity_positions`), each row runs whole, two rows (row 17626:
+    one row held both documents, the second admitted after the first's tokens); under block routing
+    (`Mixture.routing_block`) the two share one row, each its block numbered again along it (row 17629: both
+    numbered 1 in their own rows, their blocks chose their experts as one; and its review: the second's block
+    across its hole, numbered as two runs, chose its experts as two)."""
     from jax.extend.core import jaxprs_in_params
 
     mixture, width = ROUTED[routed]
@@ -128,7 +129,7 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     looped = tiny(num_layers=4, dtype="float32", loop=loop, mixture=mixture)
     segments = jnp.asarray([[1, 2, 2, 2, 3, 3, 3, 3], [1, 1, 1, 1, 2, 2, 2, 2]] + [[1] * 8] * 2)
     real = np.zeros(segments.shape, bool)
-    real[0, 1:4] = real[1, 4:] = True
+    real[0, 1:4] = real[1, [4, 6, 7]] = True
     packed = coordinates(segments=segments, valid=jnp.asarray(real), max_segments=3)
     ids = jnp.asarray(np.random.default_rng(0x17626).integers(0, VOCAB, real.shape), jnp.int32)
     drawn = looped.init(jax.random.key(0), ids, coordinates=packed)

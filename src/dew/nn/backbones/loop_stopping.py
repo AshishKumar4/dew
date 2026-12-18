@@ -816,17 +816,28 @@ def _numbers_blocks(node) -> bool:
 def _blocks_repacked(blocks: jax.Array, plan: Repack, size: int) -> jax.Array:
     """A block router's blocks `[B, S]` (`AttentionMetadata.blocks`, `dew.nn.inputs.numbered_blocks`: each
     row's numbered from 0, its padding -1) over a compacted pass's `size` rows a group `[groups * size, S]`
-    (`compacted`): each compacted row's numbered along it again, a block beginning where its source row or
-    that row's block changes, so a document routes its blocks as in its own row (row 17629: two rows'
-    documents in one, their blocks numbered alike, chose their experts as one block); a slot no document
+    (`compacted`): each compacted row's numbered from 0 again, one number for each source row's block it
+    holds, wherever its slots lie, so a document routes its blocks as in its own row (row 17629: two rows'
+    documents in one, their blocks numbered alike, chose their experts as one block; and its review: a block
+    across a document's hole of padding, numbered as two runs, chose its experts as two); a slot no document
     fills, and its source row's padding, -1, a block of none (`dew.nn.moe.Router.block_mask`)."""
     groups, rows, length = plan.source.shape
     batch = groups * rows
     owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
     source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
-    block = jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1)
-    return jnp.where(block >= 0, jnp.cumsum(_run_starts(block), axis=1, dtype=jnp.int32) - 1, -1)
+    return _ranked_keys(jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1))
+
+
+def _ranked_keys(keys: jax.Array) -> jax.Array:
+    """Each slot's key's rank among the distinct keys of its row `[R, S]` (non-negative, -1 none), from 0 in
+    their order, wherever along the row each key's slots lie; -1 where none."""
+    order = jnp.argsort(keys, axis=1)
+    ordered = jnp.take_along_axis(keys, order, axis=1)
+    ranks = jnp.cumsum(_run_starts(ordered) & (ordered >= 0), axis=1, dtype=jnp.int32) - 1
+    rows = jnp.arange(keys.shape[0])[:, None]
+    numbered = jnp.zeros_like(keys).at[rows, order].set(ranks, unique_indices=True)
+    return jnp.where(keys >= 0, numbered, -1)
 
 
 def _run_starts(values: jax.Array) -> jax.Array:
