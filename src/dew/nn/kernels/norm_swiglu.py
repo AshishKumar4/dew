@@ -1371,7 +1371,7 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
                       "collapsed norm's reverse")
     dtype = jnp.dtype(streams.dtype if made is None else made.dtype)
     if dy is None:
-        whole = streams if made is None else formed_rows.whole(formed, refused)
+        whole = streams if formed is None else formed_rows.whole(formed, refused)
         read = jnp.zeros((*lead, width), jnp.float32) if dread is None else dread.astype(jnp.float32)
         dstreams = (pre.astype(jnp.float32)[..., None] * read[..., None, :]).astype(dtype)
         dpre = jnp.sum(whole.astype(jnp.float32) * read[..., None, :], axis=-1)
