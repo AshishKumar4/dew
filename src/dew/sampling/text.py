@@ -88,6 +88,7 @@ from dew.nn.protocols import (
     ProjectionGroup,
     Selective,
     Serving,
+    VisitDrafting,
     logits_width,
     refuse_prefix,
 )
@@ -129,6 +130,12 @@ PROCESSORS = ("sequence_bias", "encoder_repetition_penalty", "repetition_penalty
               "remove_invalid_values", "exponential_decay_length_penalty", "suppress_tokens",
               "begin_suppress_tokens")
 WARPERS = ("temperature", "top_h", "top_k", "top_p", "min_p", "typical_p", "epsilon_cutoff", "eta_cutoff")
+
+RECORDED_BY_DEW = ("head",)
+"""The controls Dew's own engine records alone, whose records no remote engine's completion
+(`dew.inference.clients`) or transformers generation config (`dew.interop.generation_config`) holds: a
+policy setting any is refused there before a request or an export, never run without it (row 17695: a
+sampler's head was dropped)."""
 
 
 @dataclass(frozen=True)
@@ -495,12 +502,10 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     drawn = logits if selective else logits[rows, slot]
     rotary = flat_field(inputs.token_fields, "rotary_positions")
     logical = jnp.asarray(rotary) if rotary is not None else token_positions(inputs.token_fields)
-    # A drafting decode's rows hold no token they emitted unfed (`DecoderState.pending`), from the start, so
-    # every block's carry holds one structure.
-    pending = jnp.full((batch,), -1, jnp.int32) if ops.depths or ops.record is not None else None
+    # A drafting decode's rows hold no token unfed from the start, which its owner seeds
+    # (`strategies.drafting_state`): an ordinary decode's hold no such leaf.
     state = DecoderState(updated["cache"], drawn, next_position(inputs.token_fields, real),
-                         None if states is None else states[rows, slot], adapters=adapters, passes=passes,
-                         pending=pending)
+                         None if states is None else states[rows, slot], adapters=adapters, passes=passes)
     if rebuild_position(model) is not None:
         # A rebuild replays a row's ids alone (`_rebuilt`), so a prompt's blocks would not reach it.
         if (cache is not None or logical is not None or inputs.conditioning
@@ -608,7 +613,7 @@ def passes_floor(model: nn.Module, strategy: Strategy | None) -> tuple[int, str 
     (`generate`'s and a served request's `loop_passes`), and why fewer are refused, None where every count
     from one runs: the loop's own count, where it runs no fewer (`looping.count_refusal`); where the decode
     drafts with a block drafter recording the target's visits, the fewest passes recording every visit its
-    taps name (`BlockDrafting.drafted_passes`, `block_draft.VISITS_SKIPPED`), as the forward refuses."""
+    taps name (`VisitDrafting.drafted_passes`, `block_draft.VISITS_SKIPPED`), as the forward refuses."""
     from dew.nn.backbones.looping import count_refusal
 
     assert isinstance(model, Looped) and model.loop is not None, "a count of passes is a looped model's"
@@ -616,7 +621,7 @@ def passes_floor(model: nn.Module, strategy: Strategy | None) -> tuple[int, str 
     if refusal is not None:
         return model.loop.steps, refusal
     drafts = drafting_depths(model, strategy) is not None and isinstance(model, BlockDrafting)
-    if drafts and model.drafts_blocks:
+    if drafts and model.drafts_blocks and isinstance(model, VisitDrafting):
         fewest = model.drafted_passes
         if fewest > 1:
             return fewest, VISITS_SKIPPED

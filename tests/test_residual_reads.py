@@ -1263,18 +1263,27 @@ def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 
-def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no_layer_draws():
+@pytest.mark.parametrize("mixer", ["attention", "in-context memory"])
+def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no_layer_draws(mixer):
     """A training step of a residual-read loop whose first pass spans its sub-blocks (`spanned.spanned_run`),
     a count of its passes given per call under a cut (`Loop.backprop_steps`), handed a dropout and a
-    stochastic-rounding stream no layer of it draws from (no dropout rate, no quantizer): its later passes run
-    as held passes and a window (`loop_window.window_taken`), as the same step handed no stream does, its
-    compiled temporaries within a tenth of theirs, its loss and every gradient theirs (row 17641: the span's
-    draw of a key a row of each stream it held counted as its passes' draw, and the step ran one scan of every
-    pass, keeping each pass's residuals)."""
+    stochastic-rounding stream no layer of it draws from (no dropout rate, no quantizer), its layers
+    attention or in-context memories whose networks draw none: its later passes run as held passes and a
+    window (`loop_window.window_taken`), as the same step handed no stream does, its compiled temporaries
+    within a tenth of theirs, its loss and every gradient theirs (row 17641: the span's draw of a key a row
+    of each stream it held counted as its passes' draw, and the step ran one scan of every pass, keeping
+    each pass's residuals; row 17711: a memory's draw of a key a token of each stream alike)."""
     from test_loop import tiny, tokens
 
+    from dew.nn.backbones.layer_plan import LayerKind
+    from dew.nn.memory import InContextMemory, LinearMemory, Objective
+    from dew.nn.mixers.memory import InContextMemoryMixer
+
     loop = Loop(8, layers=(0, 6), step_norm=False, backprop_steps=1, rule=ResidualReads(3, TimeReads(3)))
-    model = tiny(num_layers=6, dtype="float32", loop=loop)
+    memory = InContextMemoryMixer(InContextMemory(network=LinearMemory(), objective=Objective("dot")))
+    layers = ({} if mixer == "attention" else
+              {"layer_types": ("memory",) * 6, "kinds": {"memory": LayerKind(mixer=memory)}})
+    model = tiny(num_layers=6, dtype="float32", loop=loop, **layers)
     ids = tokens(jax.random.key(1))
     variables = nn.unbox(model.init(jax.random.key(0), ids))
     params, count = variables["params"], jnp.int32(6)

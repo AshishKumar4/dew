@@ -32,7 +32,7 @@ from dew.nn.protocols import Bounded, Layered, Predicting
 from dew.registry import from_record
 from dew.sampling import decoding
 from dew.sampling.strategies import Beam, Sample, Speculative, Strategy
-from dew.sampling.text import Sampling, ordered_transforms
+from dew.sampling.text import RECORDED_BY_DEW, Sampling, ordered_transforms
 
 
 def read_generation_config(directory: Path) -> Mapping[str, object]:
@@ -688,8 +688,10 @@ def unconfigured(sampling: Sampling) -> list[str]:
     read back another policy (`generation_config_of` refuses them): a presence or frequency penalty, a logits
     chain of its own, criteria beside its EOS, a grammar, a strategy other than a beam search, and a beam
     search transformers runs otherwise: one beam (no search), drawn at a positive temperature (stochastic
-    beams, refused), stopping on other than its policy's EOS ids, or reporting its boundaries."""
+    beams, refused), stopping on other than its policy's EOS ids, or reporting its boundaries; and what Dew's
+    engine records alone (`RECORDED_BY_DEW`: a sampler's head)."""
     dropped = [name for name in ("presence_penalty", "frequency_penalty") if getattr(sampling, name) != 0.0]
+    dropped += sampling.active(RECORDED_BY_DEW)
     dropped += [name for name, held in (("logits", sampling.logits is not None),
                                         ("stopping", bool(sampling.stopping))) if held]
     strategy = sampling.strategy
@@ -714,10 +716,11 @@ def written_part(sampling: Sampling) -> Sampling:
     strategy = sampling.strategy
     kept = strategy if isinstance(strategy, Sample) and strategy.grammar is None else None
     if isinstance(strategy, Beam):
-        searched = replace(sampling, logits=None, stopping=(), presence_penalty=0.0, frequency_penalty=0.0)
+        searched = replace(sampling, logits=None, stopping=(), presence_penalty=0.0, frequency_penalty=0.0,
+                           head=0)
         kept = strategy if not unconfigured(searched) else None
     return replace(sampling, logits=None, stopping=(), strategy=kept, presence_penalty=0.0,
-                   frequency_penalty=0.0)
+                   frequency_penalty=0.0, head=0)
 
 
 def masked_generation_config(max_new_tokens: int | None = None, pad_token_id: int | None = None,

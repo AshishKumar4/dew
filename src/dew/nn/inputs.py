@@ -476,7 +476,8 @@ def numbered_blocks(tokens: Coordinates, shape: tuple[int, int], block: int) -> 
     if segments is not None:
         real = jnp.ones(shape, bool) if valid is None else jnp.broadcast_to(valid, shape)
         opens = opens | document_starts(jnp.broadcast_to(segments, shape), real)
-    numbered = prefix_sum(opens, dtype=jnp.int32) - 1
+    # Typed as the device array `prefix_sum`'s jnp sum is (its type also reads its numpy branch's).
+    numbered = jnp.asarray(prefix_sum(opens, dtype=jnp.int32)) - 1
     if valid is None:
         return numbered
     return jnp.where(jnp.broadcast_to(valid, shape), numbered, -1)

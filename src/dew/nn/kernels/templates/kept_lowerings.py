@@ -275,12 +275,18 @@ def owned_body(template):
 
 
 def _hook_key(body) -> tuple[Hashable, bool]:
+    from jax._src.interpreters import partial_eval
     from jax._src.pallas.mosaic_gpu import primitives
     from jax._src.state import types as state
 
     from dew.algebra import terms
     from dew.nn import programs
 
+    # Each high-level operation (`hijax.HiPrim`: `generation.linear_map`'s, an MX decode's) expanded at its
+    # call site as JAX lowers it (`partial_eval.lower_jaxpr2`): the program the kernel's lowering runs, which
+    # the walk below checks and keys whole; its derivative and transpose rules, which no lowered body reads,
+    # stated by none (row 17655).
+    body = partial_eval.lower_jaxpr2(body) if body.is_high else body
     key = terms.parameter_key(body)
     # One walk of each program within the body, however many equations call it (the key states the calls):
     # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).

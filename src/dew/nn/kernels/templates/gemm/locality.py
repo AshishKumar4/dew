@@ -693,7 +693,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
     chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
-    from dew.nn.kernels.templates.axes import run_of
+    from dew.nn.kernels.templates.axes import hook_axes, run_of
 
     from .hooks import ColumnLocal, column_local
     from .quantized import forms_of
@@ -720,9 +720,10 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         # a range's `[rows, columns]`.
         ranged = hooks.ranges - 1 if name == 'prologue' else 0
         for i, (side, names) in enumerate(zip(ba.get(name+'_operands', ()), named, strict=True)):
-            dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n in names]
-            extents = ([rows, columns] if i < ranged
-                       else [rows if n=='groups' else s for n,s in zip(names, side.shape, strict=True)])
+            # Each side as its hook takes its tile (`axes.hook_axes`: a kernel gradient's at its group).
+            held = [(n, s) for n, s in zip(names, side.shape, strict=True) if n in hook_axes(names)]
+            dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n, _ in held]
+            extents = ([rows, columns] if i < ranged else [rows if n == 'groups' else s for n, s in held])
             for position in restored[i] if restored else ():
                 dims.insert(position, None)
                 extents.insert(position, 1)

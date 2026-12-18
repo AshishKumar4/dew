@@ -62,7 +62,7 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum, rms_statistics
-from .sharding import constrained, declared
+from .sharding import constrained, declared, residual_axes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -407,7 +407,15 @@ def _bound_read(attended, operands):
 
 def _bound_shift(state, attended, operands) -> AppliedShift:
     """`state` shifted by the read `attended` of `operands` (`shifted_input`) as one launch of the read and
-    the shift (`_bound_read`): the launch hands on the stream in its own dtype, never the wide departure."""
+    the shift (`_bound_read`): the launch hands on the stream in its own dtype, never the wide departure; a
+    read whose last source is the stream's partial offset (`partial_offset`) shifts it itself, rounded
+    once."""
+    values = operands[0]
+    if values and _is_partial(values[-1]) and values[-1].state is state:
+        shifting = functools.partial(attended, shifted=True)
+        shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
+                       Realization(shifting, launch=True))(*operands)
+        return AppliedShift(shifted, state, at_least_fp32(state.dtype))
     shifting = functools.partial(_shifted_by, attended)
     shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
                    Realization(shifting, launch=True))(state, *operands)
@@ -418,6 +426,25 @@ def _shifted_by(attended, state, *operands):
     """`state` plus the departure `attended(*operands)`, as its dtype holds it (`shifted_input`)."""
     departure = attended(*operands)
     return (state.astype(departure.dtype) + departure).astype(state.dtype)
+
+
+def partial_offset(state, opened):
+    """The stream `state`'s partial offset from `opened` (`state - opened`), a read's last source, formed
+    where its read walks it (`kernels.mixed_sources.Partial`): never a whole array."""
+    from .kernels.mixed_sources import Partial
+
+    return Partial(state, opened)
+
+
+def _is_partial(source) -> bool:
+    from .kernels.mixed_sources import Partial
+
+    return isinstance(source, Partial)
+
+
+def _leaf(source):
+    """A source's array: a partial offset's stream."""
+    return source.state if _is_partial(source) else source
 
 
 def _layer_rows(parameters, start: int, count: int):
@@ -471,7 +498,7 @@ class ReadBank:
     def read(self, state, parameters):
         """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
         read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
-        return read, ((*self.sources, state - self.opened), self.weights, None, parameters)
+        return read, ((*self.sources, partial_offset(state, self.opened)), self.weights, None, parameters)
 
 
 @struct.dataclass
@@ -509,7 +536,7 @@ class PassRead:
         stream = self.stream(state)
         if self.site is None:
             return bank_departure(self.bank, stream, self.parameters) - self.applied.wide()
-        values = (*self.bank.sources, stream - self.bank.opened)
+        values = (*self.bank.sources, partial_offset(stream, self.bank.opened))
         return self.site(values, self.bank.weights, self.parameters.keys) - self.applied.wide()
 
 
@@ -628,7 +655,8 @@ class PeriodReads:
         tables, starts, partial = parameters
         valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
         read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
-        return read, ((*self.sources, state - self.opened), self.weights, starts, valid, tables)
+        sources = (*self.sources, partial_offset(state, self.opened))
+        return read, (sources, self.weights, starts, valid, tables)
 
 
 def bank_departure(bank: ReadBank | PeriodReads, state, parameters) -> jax.Array:
@@ -724,19 +752,81 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, valid, tables, *, starts, eps, scaled):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled, shifted=False):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
-    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
+                              shifted=shifted)
 
 
-def _masked(values, at, starts, valid, tables, *, eps, scaled):
+def _masked(values, at, starts, valid, tables, *, eps, scaled, shifted=False):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
-    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
+                              shifted=shifted)
 
 
 def _read(read, values, parameters, **options):
     """A mixing site's read (`depth_attended`, `depth_rectified`) of its operands."""
     return read(values, *parameters, **options)
+
+
+def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
+                       valid: jax.Array | None = None, shifted: bool = False) -> jax.Array:
+    """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
+    `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
+    alike over its streams) the weight `starts` (`ω`), in at least float32:
+
+        D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(score_s),
+
+    `score_s = q · RMSNorm(v_s) (/ √D) + q_loop · k_s` each source's: its content query `q` against its
+    normalized rows, over the root of the width where `scaled`, and where the read holds identity queries, its
+    identity query against the loop's key of the source (each query its `tables`' rows weighed by `at`); `β`
+    the `tables`' bias `[rows, n, D]` weighed by `at` `[..., rows]`. Every value is float32's (or wider
+    sources'), its scores and shares, the departure and the stream the adapters read. The softmax is taken
+    over exactly its `n` sources, as each one's exponent over their mean (one at equal scores, exactly, where
+    `n` times a softmax would round), less their stopped maximum. At a zero query, identity query and bias
+    every share is one and the departure exactly zero. A read of no bias is a mixture
+    (`ResidualReads.anchored` False, LoopRes's): the softmax mixture of its sources replaces the stream, `D =
+    Σ_s (softmax_s(score_s) - ω_s) v_s`. `valid` `[n]`, where given, one at each source it reads among
+    `values` (a sub-block's read in a scan over its pass's sub-blocks, `PeriodReads`, its sources padded to
+    the last sub-block's count, each one it does not read zero and weighed zero): one it does not read takes
+    no share and is no term of the softmax, its mean over the ones it reads. Its last source may be the
+    stream's partial offset (`partial_offset`), in its dtype as `state - opened` is wherever it is formed;
+    with `shifted`, the read hands on that stream plus the departure (and the adapters' term), in its dtype,
+    rounded once. A read of one and no adapters is one pass over the sources on a GPU
+    (`kernels.mixed_sources`), the offset formed where it walks it and the shifted stream its one write; any
+    other is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses
+    into the read and its consumers as it fuses the adapters' products: a kernel's operands and fp32 departure
+    formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
+    from .kernels.mixed_sources import mixed_sources
+
+    values = tuple(values)
+    # The sources it reads a mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent of it.
+    valid = None if valid is None else (jnp.asarray(valid) > 0).astype(jnp.float32)
+    adapted = tables.adapter_a is not None and tables.adapter_b is not None
+    if not _is_partial(values[-1]) or adapted:
+        formed = tuple(_formed(value) for value in values)
+        departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
+                                      valid=valid)
+        if not shifted:
+            return departure
+        state = values[-1].state
+        return (state.astype(departure.dtype) + departure).astype(state.dtype)
+    leaf = _leaf(values[0])
+    wide = at_least_fp32(leaf.dtype)
+    # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
+    known = None
+    if tables.identities is not None:
+        assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
+        known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+    return mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
+                         starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
+                         scaled=scaled, shifted=shifted, axes=residual_axes(leaf))[0]
+
+
+def _formed(source):
+    """A read's source as XLA reads it: a partial offset formed whole, `state - opened` in the stream's
+    dtype."""
+    return source.state - source.anchor if _is_partial(source) else source
 
 
 def source_scores(values, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
@@ -772,25 +862,10 @@ def source_scores(values, at, tables: ReadTables, *, norm_eps: float, scaled: bo
     return scores if valid is None else jnp.where(valid > 0, scores, -jnp.inf)
 
 
-def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
-                       valid: jax.Array | None = None) -> jax.Array:
-    """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
-    `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
-    alike over its streams) the weight `starts` (`ω`), in at least float32:
-
-        D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(score_s),
-
-    `score` each source's (`source_scores`: its content query's score over the root of the width where
-    `scaled`, and its identity query's score of the loop's key of the source where the read holds one), `β`
-    the `tables`' bias `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax is taken over exactly its `n`
-    sources, as each one's exponent over their mean (one at equal scores, exactly, where `n` times a softmax
-    would round), less their stopped maximum. At a zero query, identity query and bias every share is one and
-    the departure exactly zero. A read of no bias is a mixture (`ResidualReads.anchored` False, LoopRes's):
-    the softmax mixture of its sources replaces the stream, `D = Σ_s (softmax_s(score_s) - ω_s) v_s`. `valid`
-    `[n]`, where given, one at each source it reads among `values` (a sub-block's read in a scan over its
-    pass's sub-blocks, `PeriodReads`, its sources padded to the last sub-block's count, each one it does not
-    read zero and weighed zero): one it does not read takes no share and is no term of the softmax, its mean
-    over the ones it reads."""
+def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
+                      valid: jax.Array | None = None) -> jax.Array:
+    """`anchored_departure` of whole sources `values` in XLA's arithmetic: each source's score
+    (`source_scores`), their shares, the departure and the adapters' term over the stream the starts weigh."""
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
@@ -802,7 +877,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     elif valid is None:
         shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
     else:
-        read = jnp.sum(valid.astype(wide))
+        # The sources it reads counted as its scores mask them (`valid > 0`): no cotangent of the mask.
+        read = jnp.sum((valid > 0).astype(wide))
         shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed = jnp.zeros(values[0].shape, wide)

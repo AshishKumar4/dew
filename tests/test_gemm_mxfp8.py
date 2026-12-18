@@ -820,3 +820,24 @@ def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage(
         assert stage(functools.partial(fn, live=jnp.int32(32))) is None
         assert stage(functools.partial(fn, tiled=True)) is None
     assert stage(formats.NvFp4Block.quantized) is None
+
+
+def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():
+    """`formats.MxFp8.decoded` (a linear map of its codes, `generation.linear_map`), as a launch's prologue
+    traces it into its body: the body keys its kernel across processes (`kept_lowerings.hooked_program`), the
+    map by the program it lowers as, so two traces of one decode digest alike and a decode to another dtype
+    apart. The map's operation was no key's, and its pullback read the codes' tracer for their dtype: each
+    such kernel was keyed to its process alone (row 17655)."""
+    from dew.nn.kernels.templates import kept_lowerings
+
+    operand = formats.MxFp8.quantized(jax.random.normal(jax.random.key(17655), (128, 64), jnp.bfloat16))
+
+    def keyed(dtype):
+        body = jax.make_jaxpr(lambda codes, scales: formats.MxFp8(codes, scales).decoded(dtype))(
+            operand.codes, operand.scales).jaxpr
+        return kept_lowerings.hooked_program(body)
+
+    (digest, portable), (again, _), (wide, _) = keyed(jnp.bfloat16), keyed(jnp.bfloat16), keyed(jnp.float32)
+    assert portable
+    assert digest == again != wide
+

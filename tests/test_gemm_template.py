@@ -339,27 +339,31 @@ ROW_SUMS = hooks.StatedEpilogue(silu_alone, (), out_forms=(quantized.Form(64, tr
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 @pytest.mark.parametrize("block", [64, 24])
-def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel, block):
+@pytest.mark.parametrize("rows", [256, 200], ids=["whole shares", "a clipped last share"])
+def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel, block, rows):
     """`a_dense_products_row_sums_hold_check_1`, interpreted, and natively on a GPU (`test_gpu_gemm`)."""
-    a_dense_products_row_sums_hold_check_1(kernel, block)
+    a_dense_products_row_sums_hold_check_1(kernel, block, rows=rows)
     staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
-    quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=True)
+    for whole in (True, False):
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=whole)
     with pytest.raises(ValueError):
-        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False)
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False,
+                                scattered=True)
 
 
-def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
+def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90", rows=256):
     """A dense product whose epilogue's second output is stored summed (`quantized.Form.summed`): each
     `block`-column block's row sums of the epilogue's own values, `[width // block, rows]` fp32, each block's
     as the product's own blocks sum them, so no `[rows, width]` value is stored for a row reduction after a
     product (the algebra pass's); a `target`'s launch, and XLA's program, on par with the product's
-    blocks summed whole (check 1) against float64, its rows whole 128-row shares (a transposed chunk of one
-    stored column runs a share past the rows' end into its next column, `stores.into_next_column`); a block
-    no power of two its own columns (24: an indexer's 24 heads' sums, which a block's column shift grouped
-    in 16s, dropping its trailing columns). A grouped call whose groups start mid-tile refused: a
-    transposed store takes a share's whole rows
-    (`test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks`)."""
-    rows, depth, width = 256, 128, 192
+    blocks summed whole (check 1) against float64, its `rows` whole 128-row shares or its last share past
+    the rows' end, whose chunk of one stored column a linear bulk copy would run into its next column, its
+    rows within them stored by the warpgroup's threads (`stores.clipped_rows`); a block no power of two its
+    own columns (24: an indexer's 24 heads' sums, which a block's column shift grouped
+    in 16s, dropping its trailing columns). A grouped call whose groups start mid-tile stores each group's
+    own rows of a share (`test_a_grouped_products_row_sums_are_its_blocks_wherever_its_groups_start`); a
+    scattered one's rows, landing a row at a time, take no form."""
+    depth, width = 128, 192
     forms = (None, quantized.Form(block, transposed=True, summed=True))
 
     def draw(seed):
@@ -388,16 +392,20 @@ def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
 
 
 @INTERPRETS
+@pytest.mark.parametrize("sizes", [(128, 128, 128), (100, 156, 128)], ids=["whole tiles", "mid-tile"])
 @pytest.mark.parametrize("generation_name", ["sm90", "sm80"])
-def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generation_name):
-    """Row 17199: a grouped product of three 128-row groups (`np` sizes, known as it traces: a vmapped batch's
-    groups of its sequence's length), each its own matrix, its epilogue's second output stored summed
-    (`ROW_SUMMED`): its groups whole tiles (`row_tiles.whole_tiles`), each tile's shares store their whole
-    rows as a dense call's do, so the launch takes its forms (`quantized.forms_refusal`'s `whole`); an sm90's
-    launch, and an sm80's staging its outputs in chunks copied through its registers (`stores.Registers`),
-    interpreted on par with each group's product summed whole (check 1) against float64."""
+def test_a_grouped_products_row_sums_are_its_blocks_wherever_its_groups_start(generation_name, sizes):
+    """Row 17199: a grouped product of three groups (`np` sizes, known as it traces), each its own matrix, its
+    epilogue's second output stored summed (`ROW_SUMMED`): groups of whole tiles (`row_tiles.whole_tiles`: a
+    vmapped batch's of its sequence's length), each tile's shares storing their whole rows as a dense call's
+    do, or groups starting mid-tile (a mixture's experts'), each group's walk storing its own rows of a share
+    alone by the warpgroup's threads (`stores.staged`, `gathered.transposed_share`), another group's beside
+    them left to its own walk; an sm90's launch, and an sm80's staging its outputs in chunks copied through
+    its registers (`stores.Registers`), interpreted on par with each group's product summed whole (check 1)
+    against float64, and capable at either sizes (`gemm.epilogue_capable`'s `group_sizes`)."""
     rows, depth, width, groups = 384, 128, 256, 3
-    sizes = np.full((groups,), rows // groups, np.int32)
+    sizes = np.asarray(sizes, np.int32)
+    owner = np.repeat(np.arange(groups, dtype=np.int32), sizes)  # each row's group, indexed as the arms index
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -412,22 +420,17 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generat
         return product, partials.sum(axis=0)
 
     def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):
-        acc = jnp.einsum("gtd,gdw->gtw", x.reshape(groups, -1, depth).astype(wide), w.astype(wide))
-        acc = acc.reshape(rows, width)
+        acc = jnp.einsum("td,tdw->tw", x.astype(wide), w[owner].astype(wide))
         return acc.astype(out), jax.nn.silu(acc).sum(axis=-1)
 
     with tuning.seen() as launched:
         jax.eval_shape(summed, *draw(0))
     assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launched), launched
-    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, "row partials of whole-tile groups", seeds=SEEDS,
+    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, f"row partials of groups {sizes}", seeds=SEEDS,
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
-    # Its capability read at the call's sizes (`gemm.epilogue_capable`'s `group_sizes`): groups starting
-    # mid-tile decline.
     with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
-        capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
-                                         group_sizes=np.asarray(held, np.int32))
-                   for held in (sizes, (100, 156, 128))]
-    assert capable == [True, False], capable
+        assert gemm.epilogue_capable(*draw(0), out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
+                                     group_sizes=sizes)
 
 
 def _indexer_row_sums(sizes: np.ndarray) -> tuple:
@@ -1125,6 +1128,56 @@ def test_a_kernel_gradient_at_its_tiles_holds_check_1(gpu, tiles, exact_sums):
 def _rounded(sums):
     """A kernel gradient's sums rounded to bf16 (`gemm.gemm_t`'s `epilogue`)."""
     return sums.astype(jnp.bfloat16)
+
+
+def _momentum(dw, momentum, decay, scale):
+    """A matrix's momentum updated from its kernel gradient rounded to bf16 as it is stored (`gemm.gemm_t`'s
+    `Hook`): the momentum a tile beside it, its decay and the gradient's scale a value a column."""
+    return momentum * decay + dw.astype(jnp.bfloat16).astype(jnp.float32) * scale
+
+
+@INTERPRETS
+@pytest.mark.parametrize(("kernel", "dense", "tile"), [
+    ("mosaic", False, COOPERATIVE), ("mosaic", True, COOPERATIVE),
+    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma")), ("xla", False, None)],
+    ids=["grouped", "dense", "grouped split", "xla"])
+def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile(kernel, dense, tile):
+    """`gemm.gemm_t`'s `epilogue` a `Hook` of side operands on the gradient's axes (`sides.gradient_sides`):
+    a matrix's momentum updated from its kernel gradient as each tile is stored (the momentum a tile, its
+    decay and scale a value a column), by one launch of an sm90's template (interpreted: grouped, dense, and
+    a split's runs, its epilogue after their sum), its side tiles read at each tile
+    (`mosaic_tgmm._side_tiles`), an empty group's momentum decayed too, or XLA's program
+    (`gemm_xla.transposed_mainloop`): bitwise the update of the gradient XLA sums, every sum and product
+    exact."""
+    sizes, groups = (None, 1) if dense else (SIZES, len(SIZES))
+    pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
+
+    def draw(seed):
+        rng = np.random.default_rng([17541, seed])
+        return (jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16),
+                jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16),
+                jnp.asarray(rng.integers(-8, 9, (groups, DEPTH, WIDTH)), jnp.float32),
+                jnp.asarray(rng.integers(0, 4, WIDTH) / 4, jnp.float32),
+                jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32))
+
+    def updated(x, dy, momentum, decay, scale):
+        epilogue = Hook(_momentum, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                                    Side(scale, ("columns",))))
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+            return gemm.gemm_t(x, dy, None if dense else jnp.asarray(SIZES), out_dtype=jnp.float32,
+                               epilogue=epilogue, interpret_on_cpu=True)
+
+    def truth(x, dy, momentum, decay, scale):
+        return _momentum(_kernel_gradient(x, dy, sizes), momentum, decay, scale)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(updated, *draw(0))
+    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                 and each.arguments.arguments.get("epilogue_operands")]
+    assert len(templated) == (kernel == "mosaic"), launched
+    for seed in range(2):
+        np.testing.assert_array_equal(np.asarray(jax.jit(updated)(*draw(seed))),
+                                      np.asarray(jax.jit(truth)(*draw(seed))))
 
 
 @INTERPRETS

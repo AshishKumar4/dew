@@ -531,10 +531,27 @@ def field_coordinates(fields: Mapping[str, jax.Array | np.ndarray | Coordinates]
                              positions=flat_field(fields, POSITIONS_FIELD))
 
 
+def _whole_rows(*rows: jax.Array) -> tuple[list[jax.Array], jax.sharding.NamedSharding | None]:
+    """`rows`, a call's `[B, S]` fields of one shape, placed alike (`dew.nn.sharding.placed_alike`, a field a
+    mesh splits beside a replicated one alike) with each row whole on its device where an Explicit axis
+    splits the rows' slots (`whole_along`), split by rows as they were; and the placement they shared, which
+    a token-aligned result of them takes back, None where no Explicit axis splits a row's slots. A row's
+    documents read along the whole row, a sort of its slots and the gathers it orders: `document_starts` and
+    `document_firsts`, which every builder of a call's coordinates reads (row 17734: a split row's sort was
+    refused in a step)."""
+    from dew.nn.sharding import explicit_spec, placed_alike, whole_along
+
+    placed = placed_alike(rows)
+    laid = explicit_spec(placed[0])
+    if laid is None or laid.spec[1] is None:
+        return placed, None
+    return [whole_along(row, 1) for row in placed], laid
+
+
 def document_firsts(starts, documents: int, *, xp=jnp):
     """Each row's first `documents` documents' first slots in order `[B, min(documents, S)]`, the row's
     first slot and each of `starts` `[B, S]`, `S` past its last: a sort of each row's slots, which a mesh
-    splitting the rows sorts on each device (`Coordinates.firsts`)."""
+    splitting the rows sorts on each device (`Coordinates.firsts`), a row whole on its own (`_whole_rows`)."""
     rows, length = starts.shape
     if xp is np:
         begun = np.asarray(starts, bool).copy()
@@ -542,7 +559,8 @@ def document_firsts(starts, documents: int, *, xp=jnp):
         slots = np.broadcast_to(np.arange(length, dtype=np.int32), (rows, length))
     else:
         # Placed as the starts are (an Explicit mesh's rows split), each row sorted on its own device.
-        begun = jnp.asarray(starts, bool).at[:, 0].set(True)
+        (whole,), _ = _whole_rows(jnp.asarray(starts, bool))
+        begun = whole.at[:, 0].set(True)
         placed = jax.typeof(begun).sharding
         slots = jax.lax.broadcasted_iota(jnp.int32, (rows, length), 1, out_sharding=placed)
     return xp.sort(xp.where(begun, slots, length), axis=1)[:, :min(documents, length)].astype(np.int32)
@@ -569,13 +587,18 @@ def valid_order(valid: jax.Array, *, xp=jnp) -> tuple[jax.Array, jax.Array]:
 
 def document_starts(segments, valid, *, xp=jnp):
     """`[B, S]`: each real token whose segment differs from the previous real token's in its row, a
-    row's first real token continuing what precedes the row and a padding slot starting nothing."""
+    row's first real token continuing what precedes the row and a padding slot starting nothing; read along
+    each whole row and placed back as the fields lie where an Explicit axis splits a row (`_whole_rows`)."""
+    laid = None
+    if xp is not np:
+        (segments, valid), laid = _whole_rows(jnp.asarray(segments), jnp.asarray(valid, bool))
     order, _ = valid_order(valid, xp=xp)
     rank = prefix_sum(valid, dtype=np.int32, xp=xp) - 1
     compact = xp.take_along_axis(segments, order, axis=1)
     changed = xp.concatenate([xp.zeros_like(compact[:, :1], bool), compact[:, 1:] != compact[:, :-1]],
                              axis=1)
-    return valid & xp.take_along_axis(changed, xp.maximum(rank, 0), axis=1)
+    starts = valid & xp.take_along_axis(changed, xp.maximum(rank, 0), axis=1)
+    return starts if laid is None else jax.sharding.reshard(starts, laid)
 
 
 def prefix_blocks(segments, places, prefix: int, *, xp=jnp):
