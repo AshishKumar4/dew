@@ -802,9 +802,10 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     one and no adapters is one pass over the sources where its walks run (`kernels.mixed_sources`,
     `mixed_sources.walks`: a GPU's, its sources in a dtype they compute), the offset formed where it walks it
     and the shifted stream its one write; any other (a CPU's or a TPU's, or a float64 read's at its own
-    width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses into the read and its
-    consumers as it fuses the adapters' products: a kernel's operands and fp32 departure formed around them
-    moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
+    width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which
+    XLA fuses into the read and its consumers as it fuses the adapters' products: a kernel's operands and fp32
+    departure formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row
+    17566)."""
     from .kernels import mixed_sources
 
     values = tuple(values)

@@ -1098,8 +1098,9 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
 def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_named():
     """An adapted residual-read loop's step (`ResidualReads(adapter_rank=128)`, its time rows a batch row's)
     on a v5e, the grouped launches named: each read's shift is its adapters' second product's launch on the
-    MXU, its epilogue reading the stream it shifts, forward and reverse (`attention_residuals._shift_launches`:
-    the product's own capability, not the GPU row walks' its inputs may take), as on a GPU (row 17674)."""
+    MXU, its epilogue reading the stream it shifts, forward and reverse
+    (`attention_residuals._shift_launches`: the product's own capability, not the GPU row walks' its inputs
+    may take), as on a GPU (row 17674)."""
     from dew.nn.kernels import generation, tuning
 
     rule = ResidualReads(1, TimeReads(3), adapter_rank=128)
