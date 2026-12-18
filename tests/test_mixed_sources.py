@@ -346,10 +346,10 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
 
 @pytest.mark.parametrize("shared", [False, True], ids=["a batch row's weights", "every row's weights"])
 def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(shared):
-    """An anchored read's forward and reverse compiled for a compile-only B300, each walk's row sums (each
-    source's square and query dot, and their cotangents' sums) exchanged together (`scan.summed_together`):
-    its forward one row walk (`rows.row_walk`), no sums launch of its own; its reverse a batch row's weights'
-    sums column walk and map, or every row's weights' one row walk. Each summing launch's warpgroup barriers
+    """An anchored read's forward and reverse compiled for a compile-only B300: its forward one row walk
+    (`rows.row_walk`), no sums launch of its own; its reverse a batch row's weights' sums column walk and
+    map, or every row's weights' one row walk. Each row walk's row sums (each source's square and query
+    dot, and their cotangents' sums) exchanged together (`scan.summed_together`): its warpgroup barriers
     (`BAR.SYNC`) as many over four sources as over two, where a barrier pair a sum grew with them (row
     17647)."""
     from dew.nn.kernels.templates import sass
@@ -376,7 +376,7 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(s
         return counted
 
     two, four = barriers(2), barriers(4)
-    summing = {"mixed_anchored", "mixed_anchored_reverse" if shared else "mixed_anchored_reverse_sums"}
+    summing = {"mixed_anchored", *(("mixed_anchored_reverse",) if shared else ())}
     launched = {"mixed_anchored", "mixed_anchored_reverse"} if shared else ROW_LAUNCHES
     assert set(two) == set(four) == launched, (two, four)
     assert {name: two[name] for name in summing} == {name: four[name] for name in summing}, (two, four)

@@ -11,7 +11,7 @@ Interpreted, the scan is XLA's (`lax.associative_scan`)."""
 import dataclasses
 import functools
 import operator
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 
 import jax
 import jax.numpy as jnp
@@ -532,30 +532,25 @@ class Summed:
 
 
 def summed_together(values: Iterable[jax.Array], exchanged, *, interpret: bool = False
-                    ) -> Iterator[jax.Array]:
+                    ) -> tuple[jax.Array, ...]:
     """The sums of each of `values` (fp32 `[T]`s in `blocked(T)`'s layout, taken one at a time: a generator's
-    each staged before the next is made, none held beside the others), scalars in turn, through one
-    exchange: each warp's sum of each staged at its row of `exchanged` (`together_scratch`) as it is made,
-    with no barrier, then one warpgroup barrier, each sum its warps' aggregates `(w0 + w1) + (w2 + w3)` made
-    as the caller takes it (a total stored before the next is made, none held beside the others), and once
-    the caller has taken them all, one barrier more before `exchanged` is written again. `summed` takes a
-    barrier pair a sum: a row's every sum (an anchored read's two a source) one pair together. Interpreted,
-    each in `summed`'s order (`_tree_summed`), the order the kernel sums in."""
+    each staged before the next is made, none held beside the others), scalars, through one exchange: each
+    warp's sum of each staged at its row of `exchanged` (`together_scratch`) as it is made, with no
+    barrier, then one warpgroup barrier, each sum its warps' aggregates `(w0 + w1) + (w2 + w3)`, and one
+    barrier more before `exchanged` is written again. `summed` takes a barrier pair a sum: a row's every sum
+    (an anchored read's two a source) one pair together. Interpreted, each in `summed`'s order
+    (`_tree_summed`), the order the kernel sums in."""
     if interpret:
-        yield from (_tree_summed(each) for each in values)
-        return
+        return tuple(_tree_summed(each) for each in values)
     count = 0
     for slot, value in enumerate(values):
         plgpu.inline_mgpu(arg_types=(blocked(value.shape[0]), plgpu.RefType()), return_type=())(
             WarpStaged(slot))(value, exchanged)
         count = slot + 1
-    synced = plgpu.inline_mgpu(arg_types=(), return_type=())(WarpgroupSynced())
-    synced()
     scalar = plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=plgpu.Layout.WG_SPLAT(()))
-    for slot in range(count):
-        total = plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=scalar)(StagedTotal(slot))
-        yield total(exchanged)
-    synced()
+    totals: Callable[..., tuple[jax.Array, ...]] = plgpu.inline_mgpu(
+        arg_types=(plgpu.RefType(),), return_type=tuple(scalar for _ in range(count)))(StagedTotals(count))
+    return totals(exchanged)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -578,26 +573,22 @@ class WarpStaged:
 
 
 @dataclasses.dataclass(frozen=True)
-class WarpgroupSynced:
-    """A warpgroup barrier (`plgpu.inline_mgpu`'s): `summed_together`'s past every warp's staging, and past
-    every warp's reads of the exchange before it is staged again."""
+class StagedTotals:
+    """`summed_together`'s totals of its `count` staged sums (`plgpu.inline_mgpu`'s): one barrier past every
+    warp's staging, each its warps' aggregates, and one barrier before the exchange is staged again."""
 
-    def __call__(self, ctx) -> None:
+    count: int
+
+    def __call__(self, ctx, exchanged) -> tuple[fa.FragmentedArray, ...]:
         del ctx
         utils.warpgroup_barrier()
-
-
-@dataclasses.dataclass(frozen=True)
-class StagedTotal:
-    """`summed_together`'s total of its staged sum `slot` (`plgpu.inline_mgpu`'s): its warps' aggregates."""
-
-    slot: int
-
-    def __call__(self, ctx, exchanged) -> fa.FragmentedArray:
-        del ctx
-        warps = [memref.load(exchanged, native.indexed(self.slot, each)) for each in range(THREADS // WARP)]
-        total = arith.addf(arith.addf(warps[0], warps[1]), arith.addf(warps[2], warps[3]))
-        return fa.FragmentedArray.splat(total, (), is_signed=None)
+        totals = []
+        for slot in range(self.count):
+            warps = [memref.load(exchanged, native.indexed(slot, each)) for each in range(THREADS // WARP)]
+            total = arith.addf(arith.addf(warps[0], warps[1]), arith.addf(warps[2], warps[3]))
+            totals.append(fa.FragmentedArray.splat(total, (), is_signed=None))
+        utils.warpgroup_barrier()
+        return tuple(totals)
 
 
 def grouped_summed(values: jax.Array, group: int, *, interpret: bool = False) -> jax.Array:

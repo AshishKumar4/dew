@@ -1296,6 +1296,51 @@ def row_walked(width: int, walk: ColumnWalk, *, mosaic: bool = True) -> int | No
     return columns if width % columns == 0 else None
 
 
+def _each_tile(tiles: int, body: Callable) -> None:
+    """`body(c, None)` over a row's `tiles` column tiles: its one tile's alone, a loop of them past one."""
+    if tiles == 1:
+        body(0, None)
+    else:
+        lax.fori_loop(0, tiles, body, None)
+
+
+@dataclasses.dataclass(frozen=True)
+class _HeldRows:
+    """A row walk's accumulated rows (`ColumnWalk.accumulated`) in shared memory (`held`, `[rows, width]`
+    fp32), each its program's sum so far over its rows, each thread its own positions of a tile (no
+    barrier): cleared before the walk, a row's contributions added a tile at a time, written to their
+    partials' rows once it ends."""
+
+    held: Any
+    columns: int
+    tiles: int
+
+    def at(self, t: int, c):
+        return self.held.at[t, pl.ds(c * self.columns, self.columns)]
+
+    def read(self, t: int, c) -> jax.Array:
+        return gpu.load(self.at(t, c), layout=scan.blocked(self.columns), optimized=False)
+
+    def cleared(self, rows: int) -> None:
+        def clear(c, _) -> None:
+            zero = gpu.layout_cast(jnp.zeros(self.columns, jnp.float32), scan.blocked(self.columns))
+            for t in range(rows):
+                scan.owned_store(self.at(t, c), zero)
+
+        _each_tile(self.tiles, clear)
+
+    def added(self, t: int, c, contribution) -> None:
+        scan.owned_store(self.at(t, c), self.read(t, c) + contribution)
+
+    def written(self, slots: list, program) -> None:
+        def write(c, _) -> None:
+            for t, (out, place) in enumerate(slots):
+                at = out.at[program, place, pl.ds(c * self.columns, self.columns)]
+                scan.owned_store(at, self.read(t, c))
+
+        _each_tile(self.tiles, write)
+
+
 def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable, walk: ColumnWalk, *,
              width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
              mosaic: bool = True) -> tuple:
@@ -1338,7 +1383,9 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
                   for parts, dtype in walk.outputs),
                 *(outputs.output(jnp.float32, programs, count, width) for count in walk.accumulated),
                 *((outputs.output(jnp.float32, programs, kept),) if kept else ()))
-    blocked = scan.blocked(columns)
+
+    def tiled(c) -> _Columns:
+        return _Columns(direct=True, size=size, width=width, columns=columns, start=c * columns)
 
     def entry(*refs):
         sources, given = refs[:len(rowed)], refs[len(rowed):len(rowed) + len(scalars)]
@@ -1348,26 +1395,10 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
         kept_ref = refs[made + len(walk.outputs) + len(walk.accumulated)] if kept else None
         exchanged, *summing = refs[len(refs) - len(scratch):]
         program = lax.axis_index("rows")
-        whole = _Columns(True, size, width, columns, 0)
-        # Each accumulated row its output and its row there, in turn.
-        slots = [(ref, t) for ref, count in zip(partials, walk.accumulated, strict=True)
-                 for t in range(count)]
-
-        def held_at(t: int, c):
-            # An accumulated row's tile, its program's sum so far, each thread's own positions.
-            return summing[0].at[t, pl.ds(c * columns, columns)]
-
-        def each_tile(body) -> None:
-            if tiles == 1:
-                body(0, None)
-            else:
-                lax.fori_loop(0, tiles, body, None)
-
-        if rows_summed:
-            def clear(c, _) -> None:
-                for t in range(rows_summed):
-                    scan.owned_store(held_at(t, c), gpu.layout_cast(jnp.zeros(columns, jnp.float32), blocked))
-            each_tile(clear)
+        whole = tiled(0)
+        held = _HeldRows(summing[0], columns, tiles) if rows_summed else None
+        if held is not None:
+            held.cleared(rows_summed)
 
         def step(i, sums):
             row = row_step(i) * programs + program
@@ -1375,7 +1406,7 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
                            for ref, per, count in zip(given, pers, walk.scalars, strict=True))
 
             def read(c) -> tuple:
-                at = _Columns(True, size, width, columns, c * columns)
+                at = tiled(c)
                 return tuple(tuple(at.row(ref, row // per, part * width) for part in range(parts))
                              for ref, per, parts in zip(sources, rpers, walk.rowed, strict=True))
 
@@ -1383,47 +1414,41 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
                 return tuple(a + s for a, s in zip(accumulated, summed(read(c), values), strict=True))
 
             single = read(0) if tiles == 1 else None
-            zero = gpu.layout_cast(jnp.zeros(columns, jnp.float32), blocked)
+            zero = gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns))
             # One tile's summands each staged as it is made; several tiles' summed into their accumulators.
             accumulated = (summed(single, values) if single is not None
                            else lax.fori_loop(0, tiles, summing_tile, (zero,) * walk.sums))
-            totals = tuple(scan.summed_together(accumulated, exchanged, interpret=bool(interpret)))
+            totals = scan.summed_together(accumulated, exchanged, interpret=bool(interpret))
             # Its kept values from the row's sums alone, summed in registers.
             kept_sums = (() if keeping is None
                          else tuple(s + k for s, k in zip(sums, keeping[1](totals, values), strict=True)))
 
             def mapping(c, _) -> None:
-                at = _Columns(True, size, width, columns, c * columns)
+                at = tiled(c)
                 tile_outs, tile_contributions = finished(totals, single if single is not None else read(c),
                                                          values)
                 for ref, (parts, _), tiles_out in zip(written, walk.outputs, tile_outs, strict=True):
                     for part, value in zip(range(parts), tiles_out, strict=True):
                         at.store(ref, row, part * width, value)
                 for t, contribution in enumerate(tile_contributions):
-                    place = held_at(t, c)
-                    scan.owned_store(place, gpu.load(place, layout=blocked, optimized=False) + contribution)
+                    assert held is not None  # a walk's contributions its accumulated rows'
+                    held.added(t, c, contribution)
 
-            each_tile(mapping)
+            _each_tile(tiles, mapping)
             return kept_sums
-
-        def keep(sums) -> None:
-            for k, value in enumerate(sums):
-                assert kept_ref is not None  # a walk keeping values writes them
-                kept_ref[program, k] = value
 
         # Every program's whole trips and the first `rest` programs' one row more: its loop's bound its own,
         # uniform across its threads, every row a marked step (no branch a count cannot see into).
         whole_trips, rest = divmod(size, programs)
         trips = whole_trips + (program < rest).astype(jnp.int32) if rest else whole_trips
-        keep(lax.fori_loop(0, trips, step, tuple(jnp.float32(0.0) for _ in range(kept))))
-
-        def flush(c, _) -> None:
-            for t, (out, place) in enumerate(slots):
-                scan.owned_store(out.at[program, place, pl.ds(c * columns, columns)],
-                                 gpu.load(held_at(t, c), layout=blocked, optimized=False))
-
-        if rows_summed:
-            each_tile(flush)
+        sums = lax.fori_loop(0, trips, step, tuple(jnp.float32(0.0) for _ in range(kept)))
+        if kept_ref is not None:
+            for k, value in enumerate(sums):
+                kept_ref[program, k] = value
+        if held is not None:
+            # Each accumulated row its output and its row there, in turn.
+            held.written([(ref, t) for ref, count in zip(partials, walk.accumulated, strict=True)
+                          for t in range(count)], program)
 
     operands = tuple(varied_alike((*rowed, *scalars)))
     # Every program's row steps (each marked, `row_step`), its longest program's its trips.
@@ -1486,14 +1511,11 @@ class _Columns:
             place = row[:, None], (shift + self.cols)[None, :]
             triton.store(ref.at[place], value.astype(ref.dtype), mask=self._mask(row))
 
-    def totals(self, ref, row, tile, summands, exchanged, *, interpret: bool) -> None:
-        """A row's summands each summed along the tile, written at its tile's sums: on the warpgroups all
-        through one exchange (`scan.summed_together`, `exchanged`), one barrier pair a row."""
+    def total(self, ref, row, tile, k: int, summand) -> None:
+        """A row's summand summed along the tile, written at its tile's sum `k`."""
         if self.direct:
-            for k, total in enumerate(scan.summed_together(summands, exchanged, interpret=interpret)):
-                ref[row, tile, k] = total
-            return
-        for k, summand in enumerate(summands):
+            ref[row, tile, k] = jnp.sum(summand)
+        else:
             summed = jnp.sum(jnp.where((self.cols < self.width)[None, :], summand, 0), axis=1)
             triton.store(ref.at[row, tile, k], summed, mask=row < self.size)
 
@@ -1540,8 +1562,6 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     tiles = pl.cdiv(width, columns)
     wanted = max(1, (target.multiprocessors or 1) * 4 // tiles)
     direct = warpgroups(target, mosaic) and width % columns == 0 and size > 0
-    # A row's sums on the warpgroups exchanged together (`scan.summed_together`), one barrier pair a row.
-    scratch = (scan.together_scratch(walk.sums),) if direct and walk.sums else ()
     height = 1 if direct else max(1, min(32, capacity // columns))
     blocks = pl.cdiv(size, height)
     programs = min(wanted, blocks)
@@ -1560,8 +1580,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         written = refs[given:given + len(walk.outputs)]
         summing = given + len(walk.outputs)
         sums_ref = refs[summing] if walk.sums else None
-        accumulators = refs[summing + bool(walk.sums):len(refs) - len(scratch)]
-        exchanged = refs[-1] if scratch else None
+        accumulators = refs[summing + bool(walk.sums):]
         program = lax.axis_index("rows") if direct else pl.program_id(0)
         tile = lax.axis_index("columns") if direct else pl.program_id(1)
         at = _Columns(direct, size, width, columns, tile * columns)
@@ -1580,8 +1599,8 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
             for ref, (parts, _), tiles_out in zip(written, walk.outputs, outs, strict=True):
                 for part, value in zip(range(parts), tiles_out, strict=True):
                     at.store(ref, row, part * width, value)
-            if walk.sums:
-                at.totals(sums_ref, row, tile, summands, exchanged, interpret=bool(interpret))
+            for k, summand in enumerate(summands):
+                at.total(sums_ref, row, tile, k, summand)
             return tuple(a + at.down(row, c) for a, c in zip(accumulated, contributions, strict=True))
 
         zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
@@ -1623,7 +1642,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         stated = walked_rows(size * tiles, pl.cdiv(size, programs))
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
                               vectors=walk.vectors, scalars=walk.registers, interpret=interpret,
-                              stated=stated, scratch=scratch)
+                              stated=stated)
     else:
         launched = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
                            interpret=interpret)

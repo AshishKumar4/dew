@@ -470,12 +470,10 @@ def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, va
         if read.anchored:
             count = n if reads is None else functools.reduce(jnp.add, [jnp.where(r, 1.0, 0.0) for r in reads])
             total = total / count
-        out = None
-        for s, v in enumerate(values):
-            share = exponents[s] / total
-            coefficient = (share * (omega[s] + rest[1][s]) - omega[s] if read.anchored
-                           else share - omega[s])
-            out = coefficient * v if out is None else out + coefficient * v
+        shares = [e / total for e in exponents]
+        out = functools.reduce(jnp.add, [
+            (shares[s] * (omega[s] + rest[1][s]) - omega[s] if read.anchored else shares[s] - omega[s]) * v
+            for s, v in enumerate(values)])
         if read.shifted:
             assert state is not None  # a shifted read's last source is a partial, its state read
             out = out + state
@@ -699,21 +697,21 @@ def _row_reverse(read: _Read, operands, mixed_bar) -> tuple | None:
     def taken(parts_read):
         values, rest, state = _taken(sources, parts_read)
         out_bar, query = rest[0][0], rest[1][0]
-        return values, out_bar, query, rest[2] if read.anchored else None, state
+        return values, out_bar, query, rest[2] if read.anchored else (), state
 
     def summed(parts_read, scalars):
         values, out_bar, query, beta, _ = taken(parts_read)
         yield from (v * v for v in values)
         yield from (v * query for v in values)
         yield from (v * out_bar for v in values)
-        if beta is not None:
+        if read.anchored:
             yield from (beta[s] * v * out_bar for s, v in enumerate(values))
 
     def terms(totals, scalars):
         """A row's scalars from its sums: each source's share, its dot's and its root's cotangents, its
         score's and its start's."""
         squares, dots, against = totals[:n], totals[n:2 * n], totals[2 * n:3 * n]
-        biased = totals[3 * n:] if read.anchored else None
+        biased = totals[3 * n:]  # none unanchored
         omega, *given = scalars
         known_row = given.pop(0) if known is not None else None
         valid_row = given.pop(0) if valid is not None else None
