@@ -1871,9 +1871,11 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
     inputs = [getattr(arguments.get("hooks"), "epilogue", None)
               for arguments in called(grouped_matmul.MosaicGmm)]
     assert inputs and not any(inputs), launches
-    matrix = [sorted((str(each.dtype), each.ndim) for each in arguments["epilogue_operands"])
+    # Its one side, and what it stores (`grouped_mosaic`'s stored dtypes: the hook's, else the call's).
+    matrix = [([(str(each.dtype), each.ndim) for each in arguments["epilogue_operands"]],
+               [str(jnp.dtype(each)) for each in arguments["hooks"].out_dtypes or (arguments["out_dtype"],)])
               for arguments in called(grouped_matmul.MosaicTgmm) if arguments.get("epilogue_operands")]
-    assert matrix and all(each == [("float32", 3)] for each in matrix), (matrix, launches)
+    assert matrix and all(each == ([("float32", 3)], ["float32"]) for each in matrix), (matrix, launches)
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
