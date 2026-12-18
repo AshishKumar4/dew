@@ -77,11 +77,15 @@ def warp_threads() -> int:
 def held_programs(target, width: int, vectors: int, *, scalars: int = 0, scratch=()) -> int:
     """The programs of a warpgroup launch a multiprocessor of `target` holds at once: by its registers (a
     vector a thread's share of the `width`, a scalar a register whatever it, one live set of operands and
-    results) and by its shared memory (its `scratch` beside a reduction's)."""
+    results) and by its shared memory (its `scratch` beside a reduction's); none where a thread's registers
+    are past the most one addresses (`thread_registers`: a 17-source read's reverse 279 at 2048 wide),
+    whatever its multiprocessor's register file holds."""
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     if family is None:
         raise ValueError(f"a warpgroup launch requires a GPU family for {target.generation}")
     words = resources.peak_registers(width * vectors, overhead=resources.CONTROL_REGISTERS + scalars)
+    if words > target.multiprocessor.thread_registers:
+        return 0
     reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
     with generation.as_target(target):
         blocks = resources.thread_programs(target, scan.THREADS, words)
@@ -1298,7 +1302,8 @@ def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool) -> _RowP
     accumulators a thread's registers hold beside its scalars and `kept` values, its scratch, and the
     programs a multiprocessor holds by its registers and its shared memory (`held_programs`); None where no
     warpgroup walks it (no Mosaic family, no such tile, or no multiprocessor holds one program: its
-    accumulated rows past its shared memory, as a 17-source read's 4096-wide ones past a B300's)."""
+    accumulated rows past its shared memory, as a 17-source read's 4096-wide ones past a B300's, or its
+    thread's registers past a thread's most, as that read's at 2048 wide)."""
     target = _target()
     if not warpgroups(target, mosaic):
         return None

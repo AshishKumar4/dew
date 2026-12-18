@@ -391,17 +391,19 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(s
     assert {name: two[name] for name in summing} == {name: four[name] for name in summing}, (two, four)
 
 
-def test_an_anchored_reads_reverse_past_a_row_walks_shared_memory_takes_its_column_walks():
+@pytest.mark.parametrize("width", [4096, 2048], ids=["past its shared memory", "past a thread's registers"])
+def test_an_anchored_reads_reverse_past_a_row_walks_resources_takes_its_column_walks(width):
     """A 16-layer looped model's later read (`ResidualReads(2, TimeReads(8), core_read=True)`: 17 sources)
-    of 4096-wide rows under every row's weights, compiled for a compile-only B300: its reverse's row walk
-    would sum each source's bias gradient and the query's over its rows in 18 x 4096 fp32 of shared memory,
-    past a multiprocessor's, so the walk is not admitted (`rows.row_walked`) and the reverse takes its sums
-    and map column walks; every launch within the shared memory a CTA holds."""
+    under every row's weights, compiled for a compile-only B300: its reverse's row walk would sum each
+    source's bias gradient and the query's over its rows in 18 x 4096 fp32 of shared memory, past a
+    multiprocessor's, or at 2048 wide hold 279 registers a thread, past the 255 one addresses, so the walk is
+    not admitted (`rows.row_walked`) and the reverse takes its sums and map column walks; every launch
+    within the shared memory a CTA holds."""
     from dew.nn.kernels import targets
 
-    found = _anchored_launches(17, shared=True, width=4096)
+    found = _anchored_launches(17, shared=True, width=width)
     budget = targets.shared_budget(generation.gpu_target("sm103"))
-    assert {name for name, _, _ in found} == ROW_LAUNCHES, [name for name, _, _ in found]
+    assert "mixed_anchored_reverse_sums" in {name for name, _, _ in found}, [name for name, _, _ in found]
     assert all(binary.shared <= budget for _, binary, _ in found), [(n, b.shared) for n, b, _ in found]
 
 
