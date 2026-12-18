@@ -189,6 +189,9 @@ class Committed(Ring):
                 # index type and stride), none past the walk's last.
                 _, following = ahead.view()
                 next_rows, next_remaining = following.window(height)
+                if following.live is not None:
+                    # The next step's live rows' entries alone read ahead, as its gathers read them.
+                    next_remaining = jnp.minimum(next_remaining, jnp.asarray(following.live, jnp.int32))
                 plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat))(Filled(self.share))(
                     self.entries, next_rows, 1 - jnp.asarray(ahead.parity, jnp.int32), next_remaining)
 
@@ -380,6 +383,17 @@ def _last_entry(remaining):
     if remaining is None:
         return None
     return mgpu_arith.subi(remaining, mgpu_utils.c(1, mgpu_ir.IntegerType.get_signless(32)))
+
+
+def _live_last(remaining, live):
+    """The last of a step's table entries its gathers read (`_last_entry`), at most its live rows' last where
+    it states them (`rings.Rows.live`): no entry of a row past them read, as no row past them is copied
+    (row 17740: a decode step's one live 8-row tile of eight read all eight tiles' entries)."""
+    last = _last_entry(remaining)
+    if live is None:
+        return last
+    bound = mgpu_arith.subi(live, mgpu_utils.c(1, mgpu_ir.IntegerType.get_signless(32)))
+    return bound if last is None else mgpu_arith.minui(last, bound)
 
 
 def _bounded(row, last):
@@ -601,7 +615,7 @@ class Gathers:
         held = Held.read(ahead) if self.ahead else None
         # The lanes' rows of the step, once: the entries' reads and the next step's fills take them.
         positions = _positions(self.share, len(tiles), tile_rows)
-        entries = self._entries(rows, positions, held, _last_entry(splat_value(remaining)))
+        entries = self._entries(rows, positions, held, _live_last(splat_value(remaining), live))
         for at, tile in enumerate(tiles):
             issues = issuer if live_tiles is None else mgpu_arith.andi(issuer, mgpu_arith.cmpi(
                 mgpu_arith.CmpIPredicate.ult, mgpu_utils.c(tile, i32), live_tiles))
