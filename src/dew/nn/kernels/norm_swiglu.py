@@ -1385,9 +1385,6 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
     none written or read whole, and the cotangent is the formed streams' (the caller's pullback of `formed`
     takes it to its sides)."""
     x, formed_sides, made, shape = _collapsed_rows(streams, pre, formed)
-    # Its outputs' layouts (`formed_rows.layouts`), as its launch's binding states them, which its outputs'
-    # logical shapes read.
-    stored = formed_rows.layouts(stored_as)
     *lead, parts, width = shape
     rows = math.prod(lead)
     refused = _refused("cotangent_side")
@@ -1416,14 +1413,19 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
     cotangent = None if hook is None or hook.fn is None else formed_rows.Cotangent(
         hook.fn, dtype.name, tuple(jnp.dtype(side.dtype).name for side in sides), kinds,
         parts if kinds else 1)
-    dstreams, _, dpre, partial, *fused = _RMS_BACKWARD(
+    # Bound once (`RmsBackward.bind` states its outputs' layouts), its launch and its outputs' logical shapes
+    # reading the one tuple it states (row 17736).
+    op = _RMS_BACKWARD.moded()
+    bound = op.bind(
         x, scale, None, mean_square, dy.reshape(rows, width),
         None if dread is None else dread.reshape(rows, width), None, pre.reshape(rows, parts), sides,
         formed_sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, (*lead, width)).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=stored,
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as),
         side_parts=roles, formed=made)
+    stored = bound.arguments.get('stored_as') or ()
+    dstreams, _, dpre, partial, *fused = op.run_bound(bound)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
             tuple(out.reshape(each.logical(tuple(lead), parts, width))
