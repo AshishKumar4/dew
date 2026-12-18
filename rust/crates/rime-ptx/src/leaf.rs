@@ -857,7 +857,7 @@ mod tests {
                     }
                     let expected = waiters[0].1;
                     assert!(
-                        expected > 0 && expected % 32 == 0 && (expected as usize) <= n_threads,
+                        expected > 0 && expected.is_multiple_of(32) && (expected as usize) <= n_threads,
                         "illegal PTX bar.sync {bid}, {expected} participant count"
                     );
                     assert!(
