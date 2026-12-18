@@ -24,7 +24,7 @@ from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
 from dew.batch import Variables
-from dew.inference.tasks import cache_sized
+from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
@@ -203,7 +203,7 @@ def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: 
     of `prng`'s implementation, its prediction depths' where `plan` drafts, each row at its own count of
     a looped model's passes where `counted` (`Dense.counted`)."""
     # Its rows merge into the resident cache `model` opens (`_placed`): their leaves as that cache holds them.
-    narrow = cache_sized(model, admission.prompts.tokens.shape[1], merging=True)
+    narrow = merge_sized(model, admission.prompts.tokens.shape[1])
     ops = decode_ops(narrow, params, pad_id, drafting_depths(model, plan), progress)
     rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=prng))
     return prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
