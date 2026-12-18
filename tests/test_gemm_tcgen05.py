@@ -762,6 +762,10 @@ COMPILED = {
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
+    "an epilogue's three chunks rolled, B200": ("sm100", lambda: _rolled_product(
+        tiling.Tiles(128, 192, 64, 2, 1, family='tcgen05'), 192)),
+    "an epilogue's three chunks rolled, B300": ("sm103", lambda: _rolled_product(
+        tiling.Tiles(128, 192, 64, 2, 1, family='tcgen05'), 192)),
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
     "gated pullback's sides by chunks, B200": ("sm100", _pulled_sides),
@@ -1131,46 +1135,64 @@ def _swiglu_pulled(acc, gate, up, wide=jnp.float32):
     return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
 
 
-def test_a_tcgen05_epilogues_chunks_run_in_a_loop_as_one_chunks_program():
-    """A tcgen05 launch's epilogue of two side tiles and two outputs (a SwiGLU's pullback, `_pulled_sides`'
-    form) read out of a 128-column tile a 64-column chunk at a time, its sides copied as each chunk is read:
-    its chunks run in a loop (`Issuer.rolled_chunks`), its kernel holding one chunk's program, as a 64-column
-    tile's does, where unrolled it held each chunk's (a B300's gated pullback, 11K instructions so, stalled on
-    fetching them ten times as long as it issued: row 17762); interpreted on a B200, as exact as its program
-    against float64 (check 1)."""
-    from dew.nn import programs
+def _gate_pulled(acc, gate, wide=jnp.float32):
+    """A gated product's pullback through its rows' cotangent `acc` (rounded to bf16 first, as its stored
+    product is) beside its gate's side tile, its two cotangents in bf16, computed in `wide`."""
+    d = acc.astype(jnp.bfloat16).astype(wide)
+    s = jax.nn.sigmoid(gate.astype(wide))
+    return (d * s).astype(jnp.bfloat16), (d * (1 - s)).astype(jnp.bfloat16)
 
+
+def _rolled_product(tile, width: int, *, interpret: bool = False):
+    """A grouped product of 256 rows of 128 by a `width`-wide matrix on tcgen05 at `tile`, its epilogue a
+    gated pullback of one side tile and two outputs (`_gate_pulled`), copied a read-out chunk at a time: the
+    function and its operands' shapes."""
     sizes = jnp.asarray([256], jnp.int32)
+
+    def run(x, w, gate):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
+                             epilogue=Hook(_gate_pulled, (Side(gate, ("rows", "columns")),)),
+                             interpret_on_cpu=interpret)
+
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    return run, (shaped((256, 128)), shaped((1, 128, width)), shaped((256, width)))
+
+
+@pytest.mark.parametrize("width", [128, 192], ids=["two chunks", "three chunks"])
+def test_a_tcgen05_epilogues_chunks_run_in_a_loop_as_one_chunks_program(width):
+    """A tcgen05 launch's epilogue of a side tile and two outputs (a gated product's pullback) read out of a
+    `width`-column tile a 64-column chunk at a time, its side copied as each chunk is read: its chunks run in
+    a loop (`Issuer.rolled_chunks`), its kernel holding one chunk's program, as a 64-column tile's does,
+    where unrolled it held each chunk's (a B300's gated pullback, 11K instructions so, stalled on fetching
+    them ten times as long as it issued: row 17762); three chunks over two store buffers each wait their own
+    place's count (`stores.buffer_waits`: 0, 2 and 1); interpreted on a B200, as exact as its program against
+    float64 (check 1)."""
+    from dew.nn import programs
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         return (jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=(1, 128, 128)) / 16, jnp.bfloat16),
-                *(jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16) for _ in range(2)))
-
-    def launched(tile):
-        def run(x, w, gate, up):
-            sides = tuple(Side(side, ("rows", "columns")) for side in (gate, up))
-            with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-                return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
-                                 epilogue=Hook(_swiglu_pulled, sides), interpret_on_cpu=True)
-        return run
+                jnp.asarray(rng.normal(size=(1, 128, width)) / 16, jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(256, width)), jnp.bfloat16))
 
     def plain(*, truth: bool = False):
-        def run(x, w, gate, up):
+        def run(x, w, gate):
             wide = jnp.float64 if truth else jnp.float32
-            return _swiglu_pulled(jnp.dot(x.astype(wide), w[0].astype(wide)), gate, up, wide)
+            return _gate_pulled(jnp.dot(x.astype(wide), w[0].astype(wide)), gate, wide)
         return run
 
     def logistics(tile) -> int:
-        closed = jax.make_jaxpr(launched(tile))(*draw(0))
+        run, _ = _rolled_product(tile, width, interpret=True)
+        closed = jax.make_jaxpr(run)(*draw(0))
         return sum(eqn.primitive is jax.lax.logistic_p for eqn in programs.equations(closed.jaxpr))
 
-    tile = TILES[0]  # two stages beside the sides' and two outputs' staging
+    tile = tiling.Tiles(128, width, 64, 2, 1, family='tcgen05')
     with generation.assumed("sm100"):
         rolled, one = logistics(tile), logistics(dataclasses.replace(tile, block_n=64))
         assert rolled == one > 0, (rolled, one)
-        assert_as_exact(jax.jit(launched(tile)), jax.jit(plain()), draw, "a pullback's chunks in a loop",
+        launched, _ = _rolled_product(tile, width, interpret=True)
+        assert_as_exact(jax.jit(launched), jax.jit(plain()), draw, "an epilogue's chunks in a loop",
                         seeds=SEEDS, truth_fn=plain(truth=True))
 
 
