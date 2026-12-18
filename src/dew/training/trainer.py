@@ -104,6 +104,7 @@ from dew.objectives.base import (
     taken_record,
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
+from dew.objectives.lm.chunked import templated_heads
 from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
 from dew.optim_schedules import ScheduleBase, schedule_states, settable_rates, with_rates
 from dew.registry import Unrecordable
@@ -988,14 +989,17 @@ class Trainer(Generic[Loss, Effects]):
 
     def _loss_shape(self, state: TrainState, batch: Batch, window: int, split: int = 1, *,
                     objective: Objective[Loss, Effects], device: tuple[DeviceStep, ...]):
-        """Trace the model inputs once for both the loss and its window. Drawing uses generic kernels."""
+        """Trace the model inputs once for both the loss and its window, and whether its heads scored whole
+        would take the template's gradients tiled (`chunked.templated_heads`), which a cold fit search reads
+        before it lowers a step (`dew.training.memory.tiled_start`). Drawing uses generic kernels."""
         from dew.nn.kernels.generation import drawing
 
         loss, (variables, *rest) = traced_loss(objective, state, window, split)
         with drawing():
             records = model_shapes(device, batch)
-            program, shapes = jax.make_jaxpr(loss, return_shape=True)(variables, records, *rest)
-        return program, shapes, records
+            (program, shapes), templated = templated_heads(
+                lambda: jax.make_jaxpr(loss, return_shape=True)(variables, records, *rest))
+        return program, shapes, records, templated
 
     @contextlib.contextmanager
     def _traced_on(self, mesh: Mesh | AbstractMesh,

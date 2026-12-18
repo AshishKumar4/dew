@@ -151,24 +151,33 @@ _WHOLE_TEMPLATED: contextvars.ContextVar[list[bool] | None] = _cache.untraced(
     contextvars.ContextVar("whole_templated", default=None))
 
 
-def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None, bool]:
-    """`trace()`'s result, the product the head it scored took (`_head_product` over the states its
+def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
+    """`trace()`'s result and the product the head it scored took (`_head_product` over the states its
     table reads, where `chunked_cross_entropy` or `fused_head_loss` decides it): None where it scored none
     through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
-    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed; and whether
-    each head it scored whole would take the template's gradients tiled (`_noted_template`), none whole
-    reading False."""
+    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
     observed: list[jax.lax.PrecisionLike | None] = []
-    templated: list[bool] = []
-    tokens = _HEAD_PRODUCTS.set(observed), _WHOLE_TEMPLATED.set(templated)
+    token = _HEAD_PRODUCTS.set(observed)
     try:
         traced = trace()
     finally:
-        _HEAD_PRODUCTS.reset(tokens[0])
-        _WHOLE_TEMPLATED.reset(tokens[1])
+        _HEAD_PRODUCTS.reset(token)
     # A head scored through its exact logits notes None, which leaves no one product either way.
     taken = set(observed)
-    return traced, next(iter(taken)) if len(taken) == 1 else None, bool(templated) and all(templated)
+    return traced, next(iter(taken)) if len(taken) == 1 else None
+
+
+def templated_heads[T](trace: Callable[[], T]) -> tuple[T, bool]:
+    """`trace()`'s result and whether each head it scored whole would take the template's gradients tiled
+    (`_noted_template`), none whole or none traced anew (JAX's trace cache) reading False: what a cold fit
+    search reads off its start's loss trace before it lowers any step (`dew.training.memory.tiled_start`)."""
+    templated: list[bool] = []
+    token = _WHOLE_TEMPLATED.set(templated)
+    try:
+        traced = trace()
+    finally:
+        _WHOLE_TEMPLATED.reset(token)
+    return traced, bool(templated) and all(templated)
 
 
 
@@ -758,14 +767,17 @@ def _fused_gradients(states, table, labels, operands, excluded, softcap, columns
 
 def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns, precision,
                     temperature: float, picked: bool, group: tuple[str, ...]) -> None:
-    """Note, where a trace observes its heads (`head_products`), whether this head scored whole would take
+    """Note, where a trace observes its heads (`templated_heads`), whether this head scored whole would take
     the template's gradients tiled (`_fused_gradients`, its tiled backward's own selector, on the operands
-    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`)."""
+    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`). Asked as the
+    step's trace selects, which draws nothing: the loss's shape-only trace it is read off draws
+    (`dew.training.trainer.Trainer._loss_shape`), where every selector takes its generic program."""
     if (held := _WHOLE_TEMPLATED.get()) is not None:
         operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
-        held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
-                                     operands, excluded, softcap, columns, precision, temperature, picked,
-                                     group))
+        with _cache.DRAWING(0):
+            held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
+                                         operands, excluded, softcap, columns, precision, temperature, picked,
+                                         group))
 
 
 def _live(cotangents, live: tuple[int, ...]) -> tuple:

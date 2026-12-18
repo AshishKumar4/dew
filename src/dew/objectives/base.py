@@ -1892,7 +1892,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         return None
 
-    def tiles_first(self, templated: bool) -> bool:
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
         """Whether a cold fit search starts its head at its tile (`memory.tiled_start`): none here."""
         return False
 

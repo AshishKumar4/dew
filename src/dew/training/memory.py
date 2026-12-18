@@ -1321,16 +1321,17 @@ def refuse_wide_floats(state: TrainState, mesh: Mesh) -> None:
 
 
 
-def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: bool, *,
-                                 cold: bool) -> tuple[tuple[int, int] | None, bool] | None:
+def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: Callable[[], bool]
+                                 ) -> tuple[tuple[int, int] | None, bool] | None:
     """Move a cold fit search's start, `objective`'s head, to its tile (`Objective.tile_head`, fused where its
-    loss fuses) where the start's first lowering found the head it scores whole would take the template's
-    gradients tiled (`templated`, `dew.objectives.lm.chunked.head_products`): the fused linear-CE tile,
+    loss fuses) where the start's loss trace found the head it scores whole would take the template's
+    gradients tiled (`templated`, `dew.training._candidates.head_templated`), before the search lowers any
+    step (row 16062: it lowered the whole head's step to read it, then let it go): the fused linear-CE tile,
     faster than the whole logits and holding a tile of them, which the template's selector decides per head,
-    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`). The
-    head it moved to, its tile and fusion, its search's base and its compiler's later layouts' start from
-    then (`FitSearch.tiled_start`); None where it moved none."""
-    if not (cold and objective.tiles_first(templated)):
+    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`, which
+    asks `templated` of a head it would move alone). The head it moved to, its tile and fusion, its search's
+    base and its compiler's later layouts' start from then; None where it moved none."""
+    if not objective.tiles_first(templated):
         return None
     _log.info("starting at %s: the head's tiled gradients take the template", objective.tile_head())
     return head_tile_of(objective), head_fused_of(objective)

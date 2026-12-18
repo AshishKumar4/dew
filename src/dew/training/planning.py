@@ -82,7 +82,6 @@ from dew.training.memory import (
     rung_record,
     step_fits,
     step_fits_admitted,
-    tiled_start,
     unlimited,
 )
 from dew.training.narrow import dict_keys, stored_root
@@ -929,10 +928,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     schedule, what the start was short by there and what the place frees, or why it read none; empty where its
     start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
-    cold: bool = False
-    """Whether its start is no record's or checkpoint's (`admitted`'s `cold`; `memory.tiled_start`)."""
-    tiled_start: tuple[tuple[int, int] | None, bool] | None = None
-    """The head its cold start moved to (`memory.tiled_start`), its compiler's base rung's from then."""
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
                              Companion | None, Companion | None]] = dataclasses.field(default_factory=dict)
     """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
@@ -1060,7 +1055,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
         held = set(refusals.refused_launches())
-        self.cold = cold
         with refusals.recording() as recorded:
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
@@ -1358,16 +1352,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
-            # Its first lowering, this search's or its forecast's (`prospective`), read before any compile.
-            start = tiled_start(self.objective, self.lowered[key].head_templated,
-                                cold=self.cold and not self.probes)
-            if start is not None:
-                from dew.training._candidates import forget_unplanned
-
-                # The whole head's lowering, let go before any compile with its kernels' modules.
-                (self.base, _), self.tiled_start = start, start
-                forget_unplanned([self.lowered.pop(key).lowered])
-                return self.fits_here(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None
