@@ -947,7 +947,8 @@ def test_a_bf16_reads_adapters_contract_its_sources_bf16_into_float32():
         adapters = [eqn for eqn in equations(program.jaxpr, distinct=True) if eqn.primitive in contractions
                     and any({rank, rows * rank} & set(shape_of(var)) for var in eqn.invars)]
         assert len(adapters) >= 2, adapters
-        assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars), adapters
+        # A ragged product's operands its first two, its groups' sizes after them.
+        assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars[:2]), adapters
         assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
 
 
@@ -992,8 +993,6 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     row 17674), no fp32 departure written; its shifted stream within two fp32 reductions of XLA's arithmetic
     of the same read (`_formed_departure` plus the state), over 37 tokens a batch row (no whole 128-row
     tile), its departure alone (`shifted` False) likewise, and its gradients of the sources and tables."""
-    from reference_error import assert_fp32_reduction_bound
-
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
@@ -1036,8 +1035,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
             (3 - mixture) * len(starts) + shifted), hooked
         want = apart(sources, tables, shifted)
         magnitudes = sum(jnp.abs(jnp.asarray(each, jnp.float32)) for each in (*values[:-1], state, anchor))
-        assert_fp32_reduction_bound(jnp.asarray(got, jnp.float32), jnp.asarray(want, jnp.float32),
-                                    magnitudes, terms=len(starts) + rows * rank)
+        _assert_rounded_reductions(got, want, magnitudes, terms=len(starts) + rows * rank)
     cotangent = jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.float32)
 
     def loss(fn):
@@ -1046,8 +1044,20 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     ours = interpreted(jax.grad(loss(read), argnums=(0, 1)))(sources, tables)
     theirs = jax.grad(loss(apart), argnums=(0, 1))(sources, tables)
     for a, b in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
-        assert_fp32_reduction_bound(jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32),
-                                    jnp.abs(jnp.asarray(b, jnp.float32)) + 1.0, terms=batch * tokens * width)
+        _assert_rounded_reductions(a, b, jnp.abs(jnp.asarray(b, jnp.float32)) + 1.0,
+                                   terms=batch * tokens * width)
+
+
+def _assert_rounded_reductions(got, want, magnitudes, terms: int) -> None:
+    """`got` and `want`, each fp32 reductions of the same products (`reduction_bound`) rounded once to their
+    dtype: within the reductions' bound plus each one rounding, `u / (1 - u)` of its own magnitude (`u` the
+    dtype's unit roundoff), as two sums either side of a rounding boundary round apart."""
+    from dew._accuracy import reduction_bound, within
+
+    roundoff = float(jnp.finfo(jnp.asarray(got).dtype).eps) / 2
+    got, want = (np.asarray(jnp.asarray(each, jnp.float32), np.float64) for each in (got, want))
+    bound = reduction_bound(magnitudes, terms) + roundoff / (1 - roundoff) * (np.abs(got) + np.abs(want))
+    assert within(np.abs(got - want), bound), (float(np.abs(got - want).max()), float(bound.max()))
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
