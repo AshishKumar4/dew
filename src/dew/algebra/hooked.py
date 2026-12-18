@@ -366,6 +366,10 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
             after.update(passed)
         else:
             hooked.append(equation.replace(invars=invars))
+    if not hooked:
+        # Only a view or a call of the identity after it: no consumer for the hook to take, and a map's body
+        # so written would hide its pullback from the walk past the map (`_held_pullback`).
+        return None
     tied = () if tie is None else tuple(var for var in outputs if var in tie.equation.outvars
                                         and var not in viewed)
     kept = tuple(var for var in outputs if var not in tied)
