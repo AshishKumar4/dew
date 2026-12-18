@@ -240,20 +240,23 @@ def _expanded(read: _Read, values: jax.Array) -> jax.Array:
     return jnp.repeat(values, read.per, axis=0) if read.per > 1 else values
 
 
-def _source_shares(read: _Read, dots: list, squares: list, known: list | None, reads: list | None
-                   ) -> tuple[list, list]:
+def _source_shares(read: _Read, dots: list, squares: list, known: list | None, reads: list | None, *,
+                   traced: bool) -> tuple[list, list]:
     """Each source's inverse root mean square and share of a read (a value a source: a row's scalars in a
     row walk, every row's `[R]` in XLA's arithmetic), from its query dot and square sum: its score `dot x
     inverse x factor` plus its `known` term, minus infinity where `reads` marks it unread (so it takes no
     share nor any cotangent through one); its share `anchored`'s `n softmax` over those it reads (their
-    exponents over their mean, their count those `reads` marks: no cotangent of it), a mixture's softmax.
-    The one statement of the read's scores and shares, every path's."""
+    exponents over their mean, their count those `reads` marks: no cotangent of it), a mixture's softmax;
+    `traced`, XLA's arithmetic a reverse differentiates, its scores' maximum taking no cotangent (a launch's
+    own, which no autodiff reads, binds no `stop_gradient` a kernel has no lowering of). The one statement
+    of the read's scores and shares, every path's."""
     n = len(dots)
     inverse = [jax.lax.rsqrt(squares[s] / read.width + read.eps) for s in range(n)]
     scores = [dots[s] * inverse[s] * read.factor + (0.0 if known is None else known[s]) for s in range(n)]
     if reads is not None:
         scores = [jnp.where(reads[s], scores[s], -jnp.inf) for s in range(n)]
-    top = jax.lax.stop_gradient(functools.reduce(jnp.maximum, scores))
+    top = functools.reduce(jnp.maximum, scores)
+    top = jax.lax.stop_gradient(top) if traced else top
     exponents = [jnp.exp(score - top) for score in scores]
     total = functools.reduce(jnp.add, exponents)
     if read.anchored:
@@ -270,7 +273,7 @@ def _read_shares(read: _Read, dots, squares, weights, known, valid) -> tuple[jax
     inverse, shares = _source_shares(
         read, [dots[:, s] for s in range(n)], [squares[:, s] for s in range(n)],
         None if known_rows is None else [known_rows[:, s] for s in range(n)],
-        None if valid is None else [valid[s] > 0 for s in range(n)])
+        None if valid is None else [valid[s] > 0 for s in range(n)], traced=True)
     return jnp.stack(inverse, axis=-1), jnp.stack(shares, axis=-1)
 
 
@@ -441,7 +444,7 @@ def _row_shares(read: _Read, totals, scalars, known: bool, valid: bool) -> tuple
     valid_row = given.pop(0) if valid else None
     return _source_shares(read, list(totals[n:2 * n]), list(totals[:n]),
                           None if known_row is None else [known_row[s] for s in range(n)],
-                          None if valid_row is None else [valid_row[s] > 0 for s in range(n)])
+                          None if valid_row is None else [valid_row[s] > 0 for s in range(n)], traced=False)
 
 
 def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
