@@ -799,27 +799,28 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     the read hands on that stream plus the departure (and the adapters' term), in its dtype, rounded once:
     an adapted read whose time rows weigh each batch row's tokens alike in its second product's epilogue
     (`_adapted_shift`), whichever form its sources take. A read of one and no adapters is one pass over the
-    sources on a GPU (`kernels.mixed_sources`), the offset formed where it walks it and the shifted stream its
-    one write; any other is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`,
-    which XLA fuses into the read and its consumers as it fuses the adapters' products: a kernel's operands
-    and fp32 departure formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8
-    GB (row 17566)."""
-    from .kernels.mixed_sources import mixed_sources, rows_per_shard
+    sources where its walks run (`kernels.mixed_sources`, `mixed_sources.walks`: a GPU's, its sources in a
+    dtype they compute), the offset formed where it walks it and the shifted stream its one write; any other
+    (a CPU's or a TPU's, or a float64 read's at its own width, row 17743) is XLA's arithmetic
+    (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses into the read and its
+    consumers as it fuses the adapters' products: a kernel's operands and fp32 departure formed around them
+    moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
+    from .kernels import mixed_sources
 
     values = tuple(values)
-    # The sources it reads a mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent of it.
-    valid = None if valid is None else (jnp.asarray(valid) > 0).astype(jnp.float32)
+    # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
+    valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    if adapted and _batch_rows(at, values[0]) is not None:
+    if adapted and _batch_rows(at, _leaf(values[0])) is not None:
         formed = tuple(_formed(value) for value in values)
         read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled)
         # Each shard's own rows, as a mixed read's (`mixed_sources.rows_per_shard`): its batch rows its
-        # product's groups.
-        return rows_per_shard(lambda *operands: (read(*operands),),
-                              (formed, jnp.asarray(at), state, jnp.asarray(starts), tables, valid),
-                              residual_axes(formed[0]), 1, rowed=1)[0]
+        # product's groups, its one output a row's features.
+        operands = (formed, jnp.asarray(at), state, jnp.asarray(starts), tables, valid)
+        return mixed_sources.rows_per_shard(lambda *operands: (read(*operands),), operands,
+                                            residual_axes(formed[0]), (True,), rowed=1)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
-    if whole or adapted:
+    if whole or adapted or not mixed_sources.walks(values):
         formed = tuple(_formed(value) for value in values)
         departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
                                       valid=valid)
@@ -833,9 +834,10 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     if tables.identities is not None:
         assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
         known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
-    return mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
-                         starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
-                         scaled=scaled, shifted=state is not None, axes=residual_axes(leaf))[0]
+    return mixed_sources.mixed_sources(
+        values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
+        bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
+        shifted=state is not None, axes=residual_axes(leaf))[0]
 
 
 def _formed(source):
@@ -874,7 +876,7 @@ def source_scores(values, at, tables: ReadTables, *, norm_eps: float, scaled: bo
         # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
         known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
         scores = scores + jnp.einsum('...r,rn->...n', at, known)
-    return scores if valid is None else jnp.where(valid > 0, scores, -jnp.inf)
+    return scores if valid is None else jnp.where(valid, scores, -jnp.inf)
 
 
 def _formed_shares(values, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
@@ -889,8 +891,8 @@ def _formed_shares(values, at, tables: ReadTables, *, norm_eps: float, scaled: b
         return shares / jnp.sum(shares, axis=-1, keepdims=True)
     if valid is None:
         return shares / jnp.mean(shares, axis=-1, keepdims=True)
-    # The sources it reads counted as its scores mask them (`valid > 0`): no cotangent of the mask.
-    read = jnp.sum((valid > 0).astype(wide))
+    # The sources it reads counted as its scores mask them: no cotangent of the mask.
+    read = jnp.sum(valid.astype(wide))
     return shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
 
 

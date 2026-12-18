@@ -1066,7 +1066,7 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     the stream it shifts, wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's
     of whole sources among them), a pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row)
     and a sub-block's later layers one bank (`ReadBank`), forward and reverse (row 17674)."""
-    from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels import generation, tuning
 
     rule = ResidualReads(block, TimeReads(3), adapter_rank=8)
     looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
@@ -1080,15 +1080,12 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     # Each launch its selector's (no kernel named for the step's every product).
     with generation.assumed("sm90", interpreted=True), tuning.seen() as launched:
         jax.eval_shape(jax.grad(loss), tree["params"])
-    shifts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
-              and each.arguments.arguments["hooks"].epilogue is not None
-              and each.arguments.arguments["tokens"].shape[0] == tokens.size]
-    assert shifts, launched
+    _assert_shifts_launch(launched, tokens.size, 3 * 8, looped.emb_features, jnp.bfloat16)
 
 
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
-    """An adapted residual-read loop's step (`ResidualReads(adapter_rank=4)`, its time rows a batch row's),
+    """An adapted residual-read loop's step (`ResidualReads(adapter_rank=8)`, its time rows a batch row's),
     lowered for H100s, each launch its selector's, on one device and on an automatic data axis splitting its
     rows: each read's shift is its adapters' second product's launch on its shard's own rows, its batch rows
     its groups (`mixed_sources.rows_per_shard`, as a mixed read's own), forward and reverse (row
@@ -1096,10 +1093,11 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
 
-    from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels import generation, tuning
 
     rule = ResidualReads(1, TimeReads(3), adapter_rank=8)
-    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128)
+    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128, dtype=jnp.bfloat16,
+                                                                residual_in_fp32=False)
     tokens = ids(length=16)
     variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
     specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
@@ -1109,10 +1107,27 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     # Each launch its selector's (no kernel named for the step's every product).
     with generation.assumed("sm90"), tuning.seen() as launched:
         lowered_for(_stepped(looped), specs, "sm90", placed)
-    shifts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
-              and each.arguments.arguments["hooks"].epilogue is not None
-              and each.arguments.arguments["tokens"].shape[0] == tokens.size // rows]
-    assert shifts, launched
+    _assert_shifts_launch(launched, tokens.size // rows, 3 * 8, looped.emb_features, looped.dtype)
+
+
+def _assert_shifts_launch(launched, rows: int, depth: int, width: int, dtype) -> None:
+    """The adapters' second products a step launched (`tuning.seen`'s), each its `rows` tokens' `[rows,
+    depth]` (the read's time rows' ranks) by `[depth, width]`: every one shifts its stream in its epilogue,
+    the stream its first side and its output in the stream's `dtype` (no wide departure handed out and added
+    apart, `attention_residuals._bound_shift`), and each one's reverse launched (its matrix's gradient, a
+    kernel gradient over those rows)."""
+    from dew.nn.kernels import grouped_matmul
+
+    products = [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and each.arguments.arguments["tokens"].shape == (rows, depth)
+                and each.arguments.arguments["kernel"].shape[-1] == width]
+    assert products, launched
+    for call in products:
+        state, *_ = call["epilogue_operands"]
+        assert state.shape == (rows, width) and state.dtype == dtype, call
+        assert jnp.dtype(call["out_dtype"]) == dtype, call
+    assert any(isinstance(each.op, grouped_matmul.MosaicTgmm) and each.arguments.arguments["tokens"].shape
+               == (rows, depth) for each in launched), launched
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
