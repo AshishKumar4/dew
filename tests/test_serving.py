@@ -915,19 +915,28 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
 def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
     """A greedy request (temperature 0) takes its argmax, which no top-k or min-p truncation moves, so an
     OpenAI completion takes a policy naming them and sends neither; a sampled request, which they would
-    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax."""
+    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax. A policy recording
+    its sampler's head (`Sampling.head`), which no remote engine or transformers generation config records,
+    is refused by an OpenAI-compatible completion, an Ollama one and the config's export alike, before any
+    request (row 17695: each dropped it)."""
     from openai import OpenAI
 
-    from dew.inference.clients import OpenAICompletion
+    from dew.inference.clients import OpenAICompletion, _ollama_budget
+    from dew.interop.generation_config import generation_config_of
 
+    headed = Sampling(temperature=0.0, head=4)
     with OpenAI(api_key="test") as client:
         completion = OpenAICompletion("a-model", client=client, provider="openai")
         fields = completion._parameters({"sampling": Sampling(temperature=0.0, top_k=5, min_p=0.1)})
         assert fields["temperature"] == 0.0 and not {"top_k", "min_p", "extra_body"} & fields.keys()
         for refused in (Sampling(temperature=1.0, top_k=5),
-                        Sampling(temperature=0.0, repetition_penalty=1.2)):
+                        Sampling(temperature=0.0, repetition_penalty=1.2), headed):
             with pytest.raises(ValueError):
                 completion._parameters({"sampling": refused})
+    with pytest.raises(ValueError, match="head"):
+        _ollama_budget(None, 4, None, headed)
+    with pytest.raises(ValueError, match="head"):
+        generation_config_of(headed)
 
 
 def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():

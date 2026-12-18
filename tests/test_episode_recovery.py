@@ -107,9 +107,7 @@ def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_re
     counts) draws a cohort at no count as Dew's own policy draws it (each episode's draws; its environment's
     observations are its own process's), each draw called as the protocol states it, and a cohort asked at a
     count of passes is refused before any environment opens
-    (`rollouts.counted`, row 17569: every draw was passed `loop_passes=None` and refused); a count is
-    asked of a call that takes it, by name or by its keywords, alone."""
-    from dew.inference.rollouts import counted
+    (`rollouts.counted`, row 17569: every draw was passed `loop_passes=None` and refused)."""
 
     def draws(episodes) -> tuple:
         return tuple(tuple(transition.action for transition in episode.transitions) for episode in episodes)
@@ -122,11 +120,50 @@ def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_re
     with pytest.raises(TypeError):
         before.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
 
-    def named(*, key, loop_passes=None):
-        del key, loop_passes
 
-    def keywords(**given):
-        del given
+class _Counted(_Drawn):
+    """A policy's draws that take a count of a looped policy's passes, drawn as every pass is drawn (the
+    tests' policy loops none)."""
 
-    assert counted(_Drawn.__call__, None, "a policy") == {}
-    assert counted(named, 2, "a policy") == counted(keywords, 2, "a policy") == {"loop_passes": 2}
+    def __call__(self, inputs, max_new_tokens, /, *, key, sampling, loop_passes=None):
+        del loop_passes
+        return self.bound(inputs, max_new_tokens, key=key, sampling=sampling)
+
+
+class _CountedPolicy(_Policy):
+    """A policy whose draws take a count (`_Counted`)."""
+
+    def bind(self, variables, progress):
+        return _Counted(self.policy.bind(variables, progress))
+
+
+def test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_and_recovered(tmp_path):
+    """A journaled cohort collected at a count of a looped policy's passes (`Snapshot.loop_passes`) records
+    that count on each of its episodes' actions, as collected and as its journal recovers them (row 17699:
+    each action stated every pass, its count dropped where the draw was read)."""
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)))
+    counting = replace(collector, policy=_CountedPolicy(collector.policy))
+    snapshot = replace(cohort_snapshot(trainer.initial_state()), loop_passes=2)
+    live = counting.episodes(snapshot, [Task("31")], GROUPS)
+    recovered = counting.episodes(snapshot, [Task("31")], GROUPS)
+    assert {transition.action.loop_passes for episode in live for transition in episode.transitions} == {2}
+    assert recovered == live
+
+
+def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_path):
+    """A journaled collection whose sampler keeps fewer candidates than its head (`Sampling(head=4)` over a
+    top-2 sampler) pads each draw's head with absent entries (an id of -1 at a likelihood of -inf), which its
+    journal writes as JSON null and reads back as they were, its committed episodes and a pending action
+    alike (row 17694: the padding refused the journal's write)."""
+    import json
+
+    from dew.objectives.rl.records import draw_record, record_json
+
+    sampling = replace(SAMPLING, head=4)
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)), sampling=sampling)
+    state = trainer.initial_state()
+    episodes = collect(collector, state)
+    assert collect(collector, state) == episodes
+    action = episodes[0].transitions[0].action
+    assert action.head_ids is not None and -1 in {index for row in action.head_ids for index in row}
+    assert draw_record(json.loads(record_json(action)), sampling) == action

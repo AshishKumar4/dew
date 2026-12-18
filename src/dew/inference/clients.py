@@ -24,7 +24,7 @@ import numpy as np
 from dew._records import JSON, record as section
 from dew.batch import token_id
 from dew.nn.inputs import key_seed
-from dew.sampling.text import Sampling
+from dew.sampling.text import RECORDED_BY_DEW, Sampling
 
 if TYPE_CHECKING:
     from ollama import (
@@ -181,7 +181,7 @@ def _ollama_budget(options: object, budget: int, seed: int | None,
             raise ValueError("Ollama text completion cannot implement native EOS-token IDs")
         unmatched = sampling.active(("repetition_penalty", "presence_penalty", "frequency_penalty",
                                      "no_repeat_ngram_size", "min_new_tokens", "typical_p", "stop",
-                                     "logits", "stopping", "strategy"))
+                                     "logits", "stopping", "strategy", *RECORDED_BY_DEW))
         if unmatched:
             raise ValueError(f"Ollama text completion cannot implement {unmatched} as Dew does: its "
                              "penalties read a window of recent tokens, and it strips stop strings "
@@ -534,7 +534,7 @@ class OpenAICompletion:
             raise TypeError("sampling must be a Sampling value")
         # The pad id only shapes Dew's padded rows; a remote completion comes back unpadded.
         unmatched = sampling.active(("no_repeat_ngram_size", "min_new_tokens", "typical_p", "stop", "logits",
-                                     "stopping", "strategy"))
+                                     "stopping", "strategy", *RECORDED_BY_DEW))
         if unmatched:
             raise ValueError(f"remote text completion cannot implement {unmatched} as Dew does; "
                              "an OpenAI-compatible server strips stop strings from the text")
