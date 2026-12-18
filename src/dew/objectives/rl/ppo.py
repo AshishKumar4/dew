@@ -263,10 +263,11 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
                   if isinstance(self.critic, BankedStacks) else ())
         return (*nested_sites("policy", self.actor.bank_sites(part(store, "policy"))), *critic)
 
+    @property
     def reads_pass_counts(self) -> bool:
         """Whether the actor's loss runs its loop at the count a batch gives its rows; the critic runs its
         own passes."""
-        return self.actor.reads_pass_counts()
+        return self.actor.reads_pass_counts
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The actor's method reading `module` at a row's count of passes; none of the critic's."""
