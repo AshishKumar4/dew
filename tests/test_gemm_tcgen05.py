@@ -280,7 +280,9 @@ def _column_local_gradient(depth: int = 2048, width: int = 2048):
     """A dense kernel gradient (8192 rows of `depth` by `width`) through a column-local momentum update (a
     momentum tile, decay and scale columns, a depth row's scale, `test_gemm_template._momentum`) at a
     three-stage tile staged 32 columns wide: its finish reads tensor memory out 32 columns at a time, each
-    side tile's same columns beside it, the read-out its pricing plans (row 17765)."""
+    side tile's same columns beside it, the read-out its pricing plans (row 17765). At the default
+    precision, as a step asks a bf16 gradient: the suite's highest would promote its sums a window at a
+    time (`Tcgen05Rings._promoted`), a mainloop's read of its own chunks."""
     from test_gemm_template import _momentum
 
     tile = dataclasses.replace(TILE, stages=3, staging=(32, 2))
@@ -289,7 +291,7 @@ def _column_local_gradient(depth: int = 2048, width: int = 2048):
         sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
                  Side(scale, ("columns",)), Side(rows, ("rows",)))
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
                                epilogue=Hook(ColumnLocal(_momentum), sides))
 
     bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
@@ -802,6 +804,7 @@ def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out
     is a consumer's 128 rows by the 32 columns its read-out plans (`hooks.read_out`, which its pricing traces
     its hook at and its register model holds), never tcgen05's 64-column chunk an emitter of its own read."""
     from jax._src.pallas.mosaic_gpu import primitives as gpu_prims
+    from jax.core import ShapedArray
 
     from dew.nn import programs
 
@@ -811,7 +814,7 @@ def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out
     loads = set()
     for eqn in programs.equations(traced.jaxpr, distinct=True):
         aval = eqn.outvars[0].aval if eqn.outvars else None
-        if eqn.primitive is gpu_prims.async_load_tmem_p and isinstance(aval, jax.core.ShapedArray):
+        if eqn.primitive is gpu_prims.async_load_tmem_p and isinstance(aval, ShapedArray):
             loads.add(aval.shape)
     assert loads == {(128, 32)}, loads
 
