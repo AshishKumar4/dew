@@ -620,6 +620,45 @@ pub struct ResidualEstimate {
     pub log_sigma: f64,
 }
 
+impl ResidualEstimate {
+    /// Constructs a validated lognormal runtime estimate from `(physics_seconds, log_mu, log_sigma)`.
+    pub fn from_lognormal(
+        physics_seconds: f64,
+        log_mu: f64,
+        log_sigma: f64,
+    ) -> Result<Self, BoundsError> {
+        if !physics_seconds.is_finite()
+            || physics_seconds <= 0.0
+            || !log_mu.is_finite()
+            || !log_sigma.is_finite()
+            || log_sigma < 0.0
+        {
+            return Err(BoundsError::InvalidModel(
+                "ResidualEstimate requires positive finite physics_seconds, finite log_mu, and non-negative finite log_sigma"
+                    .into(),
+            ));
+        }
+        let var = log_sigma * log_sigma;
+        let mu_seconds = if var == 0.0 && log_mu == physics_seconds.ln() {
+            physics_seconds
+        } else {
+            (log_mu + 0.5 * var).exp()
+        };
+        let sigma_seconds = if var == 0.0 {
+            0.0
+        } else {
+            mu_seconds * var.exp_m1().sqrt()
+        };
+        Ok(Self {
+            physics_seconds,
+            mu_seconds,
+            sigma_seconds,
+            log_mu,
+            log_sigma,
+        })
+    }
+}
+
 /// One labeled timing observation `(sku, family, physics_seconds, observed_seconds, features)`
 /// used to fit `ResidualCalibrator::fit`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1139,19 +1178,7 @@ impl ResidualCalibrator {
 
         let log_sigma = pred_var.sqrt();
         let log_mu = physics_seconds.ln() + bias;
-        let mu_seconds = physics_seconds * (bias + 0.5 * pred_var).exp();
-        let sigma_seconds = if pred_var == 0.0 {
-            0.0
-        } else {
-            mu_seconds * pred_var.exp_m1().sqrt()
-        };
-        Ok(ResidualEstimate {
-            physics_seconds,
-            mu_seconds,
-            sigma_seconds,
-            log_mu,
-            log_sigma,
-        })
+        ResidualEstimate::from_lognormal(physics_seconds, log_mu, log_sigma)
     }
 
     /// Evaluates calibrated `(mu_seconds, sigma_seconds)` using Layer 1 hierarchical backoff.

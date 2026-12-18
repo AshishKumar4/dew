@@ -1737,32 +1737,9 @@ pub struct PyResidualEstimate {
 impl PyResidualEstimate {
     #[staticmethod]
     fn from_lognormal(physics_seconds: f64, log_mu: f64, log_sigma: f64) -> PyResult<Self> {
-        if !physics_seconds.is_finite()
-            || physics_seconds <= 0.0
-            || !log_mu.is_finite()
-            || !log_sigma.is_finite()
-            || log_sigma < 0.0
-        {
-            return Err(val_err(
-                "ResidualEstimate requires positive finite physics_seconds, finite log_mu, and non-negative finite log_sigma",
-            ));
-        }
-        let var = log_sigma * log_sigma;
-        let mu_seconds = (log_mu + 0.5 * var).exp();
-        let sigma_seconds = if var == 0.0 {
-            0.0
-        } else {
-            mu_seconds * var.exp_m1().sqrt()
-        };
-        Ok(Self {
-            inner: ResidualEstimate {
-                physics_seconds,
-                mu_seconds,
-                sigma_seconds,
-                log_mu,
-                log_sigma,
-            },
-        })
+        let inner = ResidualEstimate::from_lognormal(physics_seconds, log_mu, log_sigma)
+            .map_err(val_err)?;
+        Ok(Self { inner })
     }
 
     #[getter] fn physics_seconds(&self) -> f64 { self.inner.physics_seconds }

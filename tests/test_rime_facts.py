@@ -191,8 +191,8 @@ def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
     b200_gather = targets.TARGETS["sm100"].gather_latency
     b300_gather = targets.TARGETS["sm103"].gather_latency
     assert b200_gather is not None and b300_gather is not None
-    assert math.isclose(b300_gather[0], b200_gather[0] * (1965.0 / 2032.0), rel_tol=1e-12)
-    assert math.isclose(b300_gather[1], b200_gather[1] * (1965.0 / 2032.0), rel_tol=1e-12)
+    b200_scale = 1965.0 / 2032.0
+    assert b300_gather == (b200_gather[0] * b200_scale, b200_gather[1] * b200_scale)
     with pytest.raises(ValueError):
         facts.reconcile_nvgpu_lean_facts(
             json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
