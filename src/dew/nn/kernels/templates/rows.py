@@ -1472,7 +1472,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     grid = (programs, tiles) if walk.groups == 1 else (programs, tiles, walk.groups)
     if direct:
         # Every program's row steps (each marked, `row_step`), a row a step a column tile.
-        stated = walked_rows(size * tiles, pl.cdiv(size, programs))
+        stated = walked_rows(size * tiles * walk.groups, pl.cdiv(size, programs))
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
                               vectors=walk.vectors, scalars=walk.registers, interpret=interpret, stated=stated)
     else:
