@@ -606,13 +606,18 @@ class Repack(NamedTuple):
 
     def gathered(self, values, size: int) -> jax.Array:
         """`values` `[B, S, ...]` as a compacted pass's `size` rows a group hold them, `[groups * size, S,
-        ...]`: each slot its document's (a slot no document fills, its group's first row's)."""
+        ...]`: each slot its document's (a slot no document fills, its group's first row's), read from its
+        rows whole along their slots and split along them again as they were (an Explicit sequence axis,
+        `whole_along`: row 17681's witness)."""
         groups, rows, length = self.source.shape
         slots = jnp.arange(length)
         grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
                                  self.source)
-        picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(grouped,
+        whole = whole_along(grouped, 2)
+        picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(whole,
                                                                                    self.source[:, :size])
+        if whole is not grouped:
+            picked = jax.sharding.reshard(picked, explicit_placement(jax.typeof(grouped)).spec)
         return picked.reshape(groups * size, length, *picked.shape[3:])
 
     def runs(self, trimmed: jax.Array | None) -> jax.Array:
@@ -775,8 +780,9 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
             took = ran[jnp.clip(placed, 0, size - 1), slots]
             return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 2)), took, held)
 
-        backed = jax.vmap(back)(grouped(full, axis, rows), grouped(part, axis, size), plan.placed)
-        return ungrouped(backed, axis)
+        # A compacted row's slot read from its rows whole along their slots, as `Repack.gathered` reads them.
+        ran = whole_along(grouped(part, axis, size), 2)
+        return ungrouped(jax.vmap(back)(grouped(full, axis, rows), ran, plan.placed), axis)
 
     def taken(tree, size: int, capacity: int | None):
         def row_of(leaf):

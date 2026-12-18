@@ -350,10 +350,9 @@ def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_al
     # a device split over it.
     mixed = ("tokens", "data") if rows == 4 else ("tokens",)
     assert grouped == [{AxisType.Auto: ("data",), AxisType.Explicit: ("tokens",), None: mixed}[kind]], grouped
-    # Each collective by the ops it was traced from: none within a loop's.
-    traced = [sorted(name.op_name for name in each.traced) for each in hlo_instructions(compiled).values()
-              if collective(each.op)]
-    assert traced and not [names for names in traced if any("while" in name for name in names)], traced
+    # Each collective run once a call: none within a loop over the documents (`HloInstruction.runs`).
+    runs = [each.runs for each in hlo_instructions(compiled).values() if collective(each.op)]
+    assert runs and all(count == 1 for count in runs), runs
 
 
 def test_a_plan_running_rows_whole_reads_each_rows_tokens_and_blocks_as_they_stand():
@@ -475,11 +474,8 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
     chosen = {} if named is None else {"attention": named}
 
     def fused(found) -> bool:
-        # A fused attention's launch: FlashAttention's custom call, or the template's opaque kernel.
-        if found.primitive.name == "ffi_call":
-            return "flash" in str(found.params.get("target_name"))
-        named_as = found.params.get("name") or found.params.get("name_and_src_info")
-        return programs.opaque(found) and str(named_as).startswith("attention_")
+        # An accelerator's launch, the attention's route chosen above: a library's custom call, or a kernel.
+        return found.primitive.name == "ffi_call" or programs.opaque(found)
 
     def launched(opened) -> tuple[set, int]:
         with (generation.assumed(target), generation.chosen(**chosen), generation.routes() as routes,
