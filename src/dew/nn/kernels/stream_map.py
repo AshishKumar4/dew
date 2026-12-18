@@ -25,10 +25,10 @@ import math
 import jax
 import jax.numpy as jnp
 
+from dew.mesh import explicit_placement
 from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import whole_rows
 from dew.nn.kernels.templates import rows
-from dew.mesh import explicit_placement
 from dew.nn.precision import float32_dot_general
 from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
 
