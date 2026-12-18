@@ -990,74 +990,67 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     row alike (`[B, 1, rows]`), shifting its stream (`shifted`, its last source a `Partial` offset): one
     launch of an sm90's template (interpreted), the adapters' second product grouped by batch row, its
     epilogue reading the state, the sources, their shares and each batch row's `c_s` (`kernels.adapted_read`,
-    row 17674), no fp32 departure written; its shifted stream within two fp32 reductions of XLA's arithmetic
-    of the same read (`_formed_departure` plus the state), over 37 tokens a batch row (no whole 128-row
-    tile), its departure alone (`shifted` False) likewise, and its gradients of the sources and tables."""
+    row 17674), no fp32 departure written; its shifted stream, its departure alone (`shifted` False) and
+    their gradients of the sources and tables as exact as XLA's arithmetic of the same read gives them
+    (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch row (no
+    whole 128-row tile)."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
 
     batch, tokens, width, rows, rank = 2, 37, 64, 3, 8
     starts = (1.0, 0.5, 0.5, 1.0)
-    rng = np.random.default_rng(17674)
-    values = [jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.bfloat16) for _ in starts]
-    state, anchor = (jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.bfloat16) for _ in range(2))
-    at = jnp.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), jnp.float32)
-    bias = jnp.asarray(0.5 * rng.standard_normal((rows, len(starts), width)), jnp.float32)
-    tables = ReadTables(jnp.asarray(0.5 * rng.standard_normal((rows, width)), jnp.float32),
-                        None if mixture else bias,
-                        jnp.asarray(rng.standard_normal((rows, width, rank)) / 8, jnp.float32),
-                        jnp.asarray(rng.standard_normal((rows, rank, width)) / 8, jnp.float32))
-    sources = (*values[:-1], Partial(state, anchor))
 
-    def read(sources, tables, shifted):
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        # The sources but the last, then the last's state and anchor (`Partial`).
+        streams = tuple(rng.standard_normal((batch, tokens, width)).astype(jnp.bfloat16)
+                        for _ in range(len(starts) + 1))
+        at = np.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), np.float32)
+        queries, bias = ((0.5 * rng.standard_normal(shape)).astype(np.float32)
+                         for shape in ((rows, width), (rows, len(starts), width)))
+        adapters = tuple((rng.standard_normal(shape) / 8).astype(np.float32)
+                         for shape in ((rows, width, rank), (rows, rank, width)))
+        cotangent = rng.standard_normal((batch, tokens, width)).astype(np.float32)
+        return streams, at, queries, bias, *adapters, cotangent
+
+    def read(sources, at, tables, shifted):
         return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, shifted=shifted)
 
-    def interpreted(fn):
-        """`fn` run with its template's launches an sm90's, interpreted: its forward's and its reverse's."""
-        def run(*args):
-            with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-                return fn(*args)
-        return run
-
-    def apart(sources, tables, shifted):
+    def apart(sources, at, tables, shifted):
         formed = tuple(attention_residuals._formed(each) for each in sources)
         departure = attention_residuals._formed_departure(formed, starts, at, tables, norm_eps=1e-6)
+        state = sources[-1].state
         return (state.astype(departure.dtype) + departure).astype(state.dtype) if shifted else departure
 
-    for shifted in (True, False):
-        with tuning.seen() as launched:
-            got = interpreted(read)(sources, tables, shifted)
-        hooked = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments["hooks"].epilogue is not None]
-        assert len(hooked) == 1, launched
-        assert len(hooked[0].arguments.arguments["epilogue_operands"]) == (
-            (3 - mixture) * len(starts) + shifted), hooked
-        want = apart(sources, tables, shifted)
-        magnitudes = sum(jnp.abs(jnp.asarray(each, jnp.float32)) for each in (*values[:-1], state, anchor))
-        _assert_rounded_reductions(got, want, magnitudes, terms=len(starts) + rows * rank)
-    cotangent = jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.float32)
+    def stepped(fn):
+        """The read's shifted stream, its departure and the departure's gradients of the streams and
+        tables, `fn` the read (`read`, `apart`)."""
+        def step(streams, at, queries, bias, adapter_a, adapter_b, cotangent):
+            def departed(streams, tables, shifted=False):
+                *values, state, anchor = streams
+                return fn((*values, Partial(state, anchor)), at, tables, shifted)
 
-    def loss(fn):
-        return lambda sources, tables: jnp.sum(fn(sources, tables, False).astype(jnp.float32) * cotangent)
+            tables = ReadTables(queries, None if mixture else bias, adapter_a, adapter_b)
+            departure, pull = jax.vjp(departed, streams, tables)
+            return departed(streams, tables, shifted=True), departure, pull(cotangent.astype(departure.dtype))
+        return step
 
-    ours = interpreted(jax.grad(loss(read), argnums=(0, 1)))(sources, tables)
-    theirs = jax.grad(loss(apart), argnums=(0, 1))(sources, tables)
-    for a, b in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
-        _assert_rounded_reductions(a, b, jnp.abs(jnp.asarray(b, jnp.float32)) + 1.0,
-                                   terms=batch * tokens * width)
+    def interpreted(*drawn):
+        """The read with its template's launches an sm90's, interpreted: its forward's and its reverse's."""
+        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+            return stepped(read)(*drawn)
 
-
-def _assert_rounded_reductions(got, want, magnitudes, terms: int) -> None:
-    """`got` and `want`, each fp32 reductions of the same products (`reduction_bound`) rounded once to their
-    dtype: within the reductions' bound plus each one rounding, `u / (1 - u)` of its own magnitude (`u` the
-    dtype's unit roundoff), as two sums either side of a rounding boundary round apart."""
-    from dew._accuracy import reduction_bound, within
-
-    roundoff = float(jnp.finfo(jnp.asarray(got).dtype).eps) / 2
-    got, want = (np.asarray(jnp.asarray(each, jnp.float32), np.float64) for each in (got, want))
-    bound = reduction_bound(magnitudes, terms) + roundoff / (1 - roundoff) * (np.abs(got) + np.abs(want))
-    assert within(np.abs(got - want), bound), (float(np.abs(got - want).max()), float(bound.max()))
+    with tuning.seen() as launched:
+        jax.eval_shape(interpreted, *draw(0))
+    hooked = [each.arguments.arguments["epilogue_operands"] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
+              is not None]
+    # The shifted read's one launch and the departure's, and nothing of either formed apart.
+    assert sorted(map(len, hooked)) == [(3 - mixture) * len(starts) + shifted for shifted in (False, True)], (
+        launched)
+    assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
+                    seeds=8)
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
