@@ -1845,6 +1845,7 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
     bit."""
     import dew
     from dew.nn.kernels import gemm, grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent, RowsCotangent
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     bf16, f32 = jnp.bfloat16, jnp.float32
@@ -1869,13 +1870,15 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
             hooked = dew.jit(step)(*operands)
         written = jax.jit(step)(*operands)
 
-    def read(op) -> list:
-        return [sorted((str(each.dtype), each.ndim) for each in arguments["epilogue_operands"])
-                for launch in launches if isinstance(launch.op, op)
-                and (arguments := launch.arguments.arguments).get("epilogue_operands")]
+    def hooked_by(op, kind) -> list:
+        called = [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
+        return [sorted((str(each.dtype), each.ndim) for each in arguments.get("epilogue_operands", ()))
+                for arguments in called
+                if isinstance(getattr(arguments.get("hooks"), "epilogue", None), kind)]
 
-    assert not read(grouped_matmul.MosaicGmm), launches
-    matrix = read(grouped_matmul.MosaicTgmm)
+    # The input gradient's launch takes no hook beside the prologue; the matrix's reads the moment.
+    assert not hooked_by(grouped_matmul.MosaicGmm, RowsCotangent), launches
+    matrix = hooked_by(grouped_matmul.MosaicTgmm, MatrixCotangent)
     assert matrix and all(each == [("float32", 2)] for each in matrix), (matrix, launches)
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
