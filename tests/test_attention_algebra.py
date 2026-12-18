@@ -411,3 +411,24 @@ def test_walked_launches_keeps_below_reach_rows_folded_per_row():
             q, k_b, v_b, sp16, scale=scale, natural=True, residuals=template.Kept.OUTPUT,
             out_dtype=jnp.float32, interpret=True))
         check_rows(run_tf(q_below), run_tn(q_below), run_tf(q_mixed), run_tf(q_high))
+
+
+def test_a_fast_dq_finish_refines_d_by_its_plain_sum_and_an_accurate_one_keeps_what_it_lost():
+    """Row 17615: `attention_gradient.dq_finish` (the Mosaic backward's and the shared dQ walk's) refines D
+    in a fast call by its plain sum, as the reference's, stating no low part (`lost` zero) where the sum
+    rounds; an accurate call's keeps what its rounding lost, so its D and low part restore the exact sum."""
+    from dew.nn.kernels.templates import attention_gradient as gradient
+
+    rows, columns = jnp.ones((1, 2), jnp.float32), jnp.ones((1, 2, 4), jnp.float32)
+    tiny = 2.0 ** -30  # refined D beside a unit D: their fp32 sum rounds it away
+    sums = gradient.DqSums(dq=columns, residual=rows * tiny, mass=rows, grads=(), weighed=(),
+                           keyed=columns * 0.0, keyed_mass=rows * 0.0, keyed_shift=rows * gradient.NO_SHIFT)
+    zeros = rows * 0.0
+    finished = {accurate: gradient.dq_finish(sums, rows, zeros, rows * -jnp.inf, (zeros, zeros), zeros, zeros,
+                                             rows, accurate=accurate)
+                for accurate in (False, True)}
+    (_, fast_delta, fast_lost, *_), (_, delta, lost, *_) = finished[False], finished[True]
+    np.testing.assert_array_equal(fast_delta, rows)
+    np.testing.assert_array_equal(fast_lost, zeros)
+    np.testing.assert_array_equal(delta, rows)
+    np.testing.assert_array_equal(lost, rows * tiny)

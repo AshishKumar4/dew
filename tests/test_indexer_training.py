@@ -184,10 +184,10 @@ def deepseek_stack(index_topk, **overrides) -> CausalTransformer:
 
 def test_a_skipped_first_exits_indexer_observes_nothing():
     """A looped indexed decoder scoring its first pass's exit beside its last (`Loop.exits` of `(0,)`, the
-    exit run once after the passes, `looping.first_exit_apart`) sows that exit's coda's indexer KL zero at a
-    count of one pass given per call, as a skipped pass's observations are, so an objective averaging every
-    sown KL (its indexer term) learns nothing from an exit that did not run; at two passes the
-    exit ran, and its KL is its own."""
+    exit run once after the passes, `loop_gathering.first_exit_apart`) sows that exit's coda's indexer KL zero
+    at a count of one pass given per call, as a skipped pass's observations are, so an objective averaging
+    every sown KL (its indexer term) learns nothing from an exit that did not run; at two passes the exit ran,
+    and its KL is its own."""
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.backbones.looping import exit_offset
     from dew.nn.inspection import INDEXER_COLLECTION

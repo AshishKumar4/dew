@@ -65,7 +65,8 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import forms, shards, step_ab
+from dew.algebra import forms, records, shards, step_ab
+from dew.algebra.terms import LOWERED_AS_REWRITTEN as LOWERED_AS_REWRITTEN  # Its readers' one name.
 from dew.nn import derivative_kinds, precision_values
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
@@ -136,9 +137,8 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
 
     # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
     # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
-    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`).
-    # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
-    # leaf's, is no update of leaves, and a launch inside it maps no shards.
+    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`), never within a launch's own body
+    # (`launches.interpreting`: a leaf map's transform, a tile one leaf's, updates none, maps no shards).
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
@@ -156,11 +156,13 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
-    # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
-    dots = xla_dots.written(index, held) if launches.interpreting() is None else []
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`): first each forming
+    # a side from a product XLA would write (`xla_dots.written`), then, after XLA's products, every other.
+    outside = launches.interpreting() is None
+    hooks = hooked.written(index, held, base, products=True) if outside else []
+    dots = xla_dots.written(index, held) if outside else []
     held.update(place for region in dots for place in region.places)
-    # A launch's pullback and its first result's consumers in its hook (`hooked.written`).
-    hooks = hooked.written(index, held, base) if launches.interpreting() is None else []
+    hooks += hooked.written(index, held, base) if outside else []
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
@@ -476,9 +478,9 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             continue
         meaning, operands = found
         inner, opened = inlined(meaning, [read(atom) for atom in operands])
-        scope = equation.source_info.name_stack
-        inner = [each.replace(source_info=each.source_info.replace(
-            name_stack=scope + each.source_info.name_stack)) for each in inner]
+        stated = equation.source_info
+        inner = [each.replace(source_info=records.derived_source(each.source_info.replace(
+            name_stack=stated.name_stack + each.source_info.name_stack), stated)) for each in inner]
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
         renamed.update(zip(equation.outvars, opened, strict=True))
@@ -1866,8 +1868,7 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
     """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
     (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
     the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the
-    launch."""
+    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the launch."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -2270,17 +2271,6 @@ class RegionDecision(NamedTuple):
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
 
 
-LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
-                                                                            default=False)
-"""Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
-point's (`program.rewritten_program`), not a program rewritten as it traces (`program.rewritten`: a jit of
-Dew's under an eager transformation or within another trace), which a `jax.jvp` outside it may differentiate
-in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
-cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
-kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
-written takes. Set, it is a context variable every held decision's key reads
-(`options.trace_context`)."""
-
 
 def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
@@ -2365,21 +2355,22 @@ def _xla_whatever_its_prologue(launch) -> bool:
 
 
 class Recorded(NamedTuple):
-    """What a trace of Dew's reported as it ran (`recorded`): the routes it took and the launches it made
-    (each its op and keyed arguments, and the config it took, `tuning.Observed`). A program written from
-    that trace again, never traced again, reports them again (`replay`), so a report around the program
-    that writes it holds them as one around the trace did; the facts the trace read go with its held value
-    (`_cache.holding`, their one owner)."""
+    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (each its op, keyed
+    arguments and config, `tuning.Observed`) and what it collected for a block around it
+    (`_cache.collected_apart`). A program written from that trace, never traced again, reports and collects
+    them again (`replay`), as its trace did; the facts it read go with its held value (`_cache.holding`)."""
 
     routes: tuple
     launches: tuning.Seen
+    collected: tuple = ()
 
     def replay(self) -> None:
-        """The trace's routes and launches reported where its program is written."""
+        """The trace's routes, launches and collections reported where its program is written."""
         from dew.nn.kernels.tuning import noted
 
         generation.reported(self.routes)
         noted(self.launches)
+        _cache.collect_again(self.collected)
 
 
 def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
@@ -2389,9 +2380,9 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     # Imported where used: tuning imports the algebra's terms, which this module's package imports.
     from dew.nn.kernels.tuning import seen as launched
 
-    with generation.routes(alone=True) as routes, launched() as seen:
+    with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
         made = make()
-    return made, Recorded(tuple(routes), seen)
+    return made, Recorded(tuple(routes), seen, tuple(collected))
 
 
 class _Trace(NamedTuple):
@@ -2420,26 +2411,26 @@ def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) 
 
 
 def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Trace:
-    """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for
-    its identity (`Written.key`) in the context a kernel is chosen in (`choice_context`), held with the
-    facts its trace read while each answers alike, those read again wherever it is taken
+    """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for its
+    identity (`Written.key`), its context (`choice_context`) and the mesh and placements it traces at, held
+    with the facts its trace read while each answers alike, read again wherever it is taken
     (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
-    # A family's call (a recognized attention's) places its own values on the mesh they are typed on, its
-    # shard map's specs read from the mesh's rules, so it traces at them as typed: unplaced under that mesh
-    # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`), but
-    # one on each device's rows (`shards`), whose map reads its inputs' placements.
+    # A family's call places its values as typed (its shard map's specs read from the mesh's rules); a
+    # product's replay places none (`_shapes`), its map on each device's rows reads theirs (`shards`).
     product = isinstance(region.key, tuple) and region.key[0] == "product"
     placed = not product and forms.mesh_named(region.inputs) is not None
+    with forms.meshed(region.inputs):
+        mesh, shapes = jax.sharding.get_abstract_mesh(), _shapes(region.inputs, placed=placed)
 
     def traced_once() -> _Trace:
         with forms.meshed(region.inputs):
-            shapes = _shapes(region.inputs, placed=placed)
             traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*shapes))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    # A trial's trace held apart (`_cache.trial`): its launches certified nothing, which a program's must.
-    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value)
+    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others'.
+    placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement)
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 

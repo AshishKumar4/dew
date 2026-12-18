@@ -1,7 +1,7 @@
 """What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
 derivation's, a scan's token or chunk programs'), each program's whole pass in seconds (`program._passed`),
 each stored derivation's lookup by its outcome (`dew.algebra.stored`), each exact extraction's solve by
-its verdict's (`dew.algebra.extract._solved`, `verdicts`, which a session's receipt reads) and each marked
+its verdict's (`dew.algebra.extract`, `verdicts`, which a session's receipt reads) and each marked
 span that falls short of being shared (`dew.nn.derivatives`, `spans`). The kernel report
 reads them beside the kernels' misses (`dew.algebra.records.rewrites`, `passes`, `stored`) and
 holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
@@ -16,7 +16,9 @@ import contextvars
 import dataclasses
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
+
+from jax._src import source_info_util
 
 from dew import _cache
 
@@ -40,10 +42,9 @@ protected span's statics no statement holds, its declaration left out (`_called`
 right and loses work, so each is counted where the records are read."""
 
 VerdictOutcome = Literal["held", "solved", "refused", "unkeyable"]
-"""An exact extraction's integer program at its solve (`dew.algebra.extract._solved`): its verdict read from
-the store, no solve made; solved, none held; solved again past a verdict the store held but refused (not its
-own text, another layout, width or no finite optimum); or solved with no verdict named (its writer's source
-unread, `stored.verdict_code`)."""
+"""An exact extraction's integer program at its solve (`dew.algebra.extract`): its verdict read from the
+store, no solve made; solved, none held; solved again past a verdict the store held but refused (torn
+frame, wrong layout or width, or failed primal/DAG replay); or solved with no verdict keyed."""
 
 
 @dataclasses.dataclass
@@ -223,3 +224,57 @@ def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
 def commit(proposal: Recorded) -> None:
     """A kept proposal's rewrites and passes (`proposing`'s) recorded as the kept program's."""
     _add(rewritten=proposal.rewritten, passes=proposal.passes)
+
+
+class SourceLineage(NamedTuple):
+    """A source information the pass made of an equation's (`derived_source`): `made` itself, held so its
+    identity keys it, the `parent` it was made of, and the call it was made at (`via`: a span's call its
+    body's equation was inlined at, one occurrence of a body every occurrence of which holds the same
+    equation), None where `parent` is that occurrence's own."""
+
+    made: source_info_util.SourceInfo
+    parent: source_info_util.SourceInfo
+    via: source_info_util.SourceInfo | None
+
+
+type DerivedSources = dict[int, SourceLineage]
+"""Source information the pass derived (`derived_source`), by the made object's identity."""
+
+_DERIVED_SOURCES: contextvars.ContextVar[DerivedSources | None] = _cache.untraced(
+    contextvars.ContextVar("derived_sources", default=None))
+"""Within `sources_derived`, each source information the pass made of an equation's (`derived_source`): a
+record no trace reads to make its program (`_cache.untraced`), so a lowering within it keys and ships as one
+outside it."""
+
+
+def derived_source(made: source_info_util.SourceInfo, parent: source_info_util.SourceInfo, *,
+                   via: source_info_util.SourceInfo | None = None) -> source_info_util.SourceInfo:
+    """`made`, the source information the pass gives an equation it makes of the one `parent` states (a
+    launch's meaning opened in its scope, `fusion._opened`; a declined region renamed,
+    `region_names.declined`; a span's body inlined at its call `via`, `program._opened`): `parent`'s name
+    stack its prefix, its traceback `parent`'s or the made equation's own. Noted where a body's rewrite
+    collects them (`sources_derived`), so its twin's (`program._Stamps`) states it of the twin's own
+    equation at the twin's own occurrence, whichever scope another equation or occurrence of the body
+    shares."""
+    if (held := _DERIVED_SOURCES.get()) is not None:
+        held[id(made)] = SourceLineage(made, parent, via)
+    return made
+
+
+@contextlib.contextmanager
+def sources_derived() -> Iterator[DerivedSources]:
+    """Within the block, each source information the pass derives (`derived_source`), and each a body taken
+    within it derived (`noted_sources`)."""
+    held: DerivedSources = {}
+    token = _DERIVED_SOURCES.set(held)
+    try:
+        yield held
+    finally:
+        _DERIVED_SOURCES.reset(token)
+
+
+def noted_sources(derived: DerivedSources) -> None:
+    """`derived`, a rewritten body's derived source information (`sources_derived`), noted where an enclosing
+    body's rewrite collects them: a body taken within it, held or made, is among its equations."""
+    if derived and (held := _DERIVED_SOURCES.get()) is not None:
+        held.update(derived)

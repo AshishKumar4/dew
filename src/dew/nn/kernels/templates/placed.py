@@ -451,7 +451,7 @@ class Tcgen05Placed(Tcgen05Rings):
         plgpu.commit_smem()
         return plgpu.load(smem, layout=STORED.reduce(1), optimized=False)
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # Sums kept past the walk (`walks.Kept`), each in turn, read out a swizzle tile of columns at a time
         # in the epilogue's layout (`STORED`; one taking no view of its columns whole, in its own,
         # `Accumulator.whole`, its stage holding it), taken by their scale in registers (`stored_row`) into
@@ -459,7 +459,11 @@ class Tcgen05Placed(Tcgen05Rings):
         # it is narrower), avoiding a full TMEM write-back and re-read; every other part as a register
         # family's.
         if not any(isinstance(part, walks.Kept) for part in parts):
-            return super().stored(parts, views, smem=smem, wait=wait)
+            return super().stored(parts, views, smem=smem, wait=wait, pending=pending)
+        if isinstance(smem, tuple):
+            return self.stored_apart(parts, views, smem, wait=wait, pending=pending)
+        if pending is not None:
+            self.store_wait(pending)
         dtype, stage = smem.dtype, smem.shape[1]
         tile = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
         for index, (kept, view) in enumerate(zip(parts, views, strict=True)):

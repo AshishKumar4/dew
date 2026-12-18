@@ -56,6 +56,10 @@ class MosaicTgmm(_Mosaic):
         return False
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        return self._allocated(ba, config, family, None)
+
+    def _allocated(self, ba, config: tiling.Tiles, family, scale_loads) -> allocations.Allocations:
+        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them (none of its own)."""
         from .templates.gemm import allocations
 
         return allocations.tgmm_allocations(
@@ -68,7 +72,7 @@ class MosaicTgmm(_Mosaic):
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
             parts=self._parts(ba, config, family), formed=self._formed(ba),
-            ranges=ba.arguments['hooks'].ranges)
+            ranges=ba.arguments['hooks'].ranges, scale_loads=scale_loads)
 
     def _plain(self, ba) -> bool:
         # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,

@@ -82,7 +82,6 @@ from dew.training.memory import (
     rung_record,
     step_fits,
     step_fits_admitted,
-    tiled_start,
     unlimited,
 )
 from dew.training.narrow import dict_keys, stored_root
@@ -892,7 +891,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     loop_gathered: bool = False
     """Whether the step it lowers reads its looped decoder's block gathered once (`Rung.loop_gathered`)."""
     token_axes: tuple[str, ...] = ()
-    """The mesh axes the run's layout may split a step's tokens over (`looping.stream_axes`), which a gathered
+    """The mesh axes the run's layout may split a step's tokens over (`loop_gathering.stream_axes`), which a
+    gathered
     loop's passes may hold its block whole over beside FSDP's: what `gathered_copy` prices over."""
     staged: bool = False
     """Whether the run's state holds a stacked run of the objective's layers on its stages
@@ -929,10 +929,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     schedule, what the start was short by there and what the place frees, or why it read none; empty where its
     start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
-    cold: bool = False
-    """Whether its start is no record's or checkpoint's (`admitted`'s `cold`; `memory.tiled_start`)."""
-    tiled_start: tuple[tuple[int, int] | None, bool] | None = None
-    """The head its cold start moved to (`memory.tiled_start`), its compiler's base rung's from then."""
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
                              Companion | None, Companion | None]] = dataclasses.field(default_factory=dict)
     """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
@@ -1060,7 +1056,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
         held = set(refusals.refused_launches())
-        self.cold = cold
         with refusals.recording() as recorded:
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
@@ -1358,16 +1353,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
-            # Its first lowering, this search's or its forecast's (`prospective`), read before any compile.
-            start = tiled_start(self.objective, self.lowered[key].head_templated,
-                                cold=self.cold and not self.probes)
-            if start is not None:
-                from dew.training._candidates import forget_unplanned
-
-                # The whole head's lowering, let go before any compile with its kernels' modules.
-                (self.base, _), self.tiled_start = start, start
-                forget_unplanned([self.lowered.pop(key).lowered])
-                return self.fits_here(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None
@@ -1953,8 +1938,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`summed_reads`), past the shard each holds: what they raise `profile`'s peak by (`gathered_rise`, a
         bound below, for an ask; whole without one, as a jump prices it). None where the search may not read
         it gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops
-        no block twice, or its passes may not gather (`looping.gatherable`)."""
-        from dew.nn.backbones.looping import gatherable, gathered_axes
+        no block twice, or its passes may not gather (`loop_gathering.gatherable`)."""
+        from dew.nn.backbones.loop_gathering import gatherable, gathered_axes
 
         prepared = candidate.prepared
         looped = None if self.loop_gathered or self.staged else self.objective.looped(prepared.variables)
@@ -2016,7 +2001,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         instead. Neither estimate admits a program. A saved gathered fit starts there directly."""
         fit, rung = self.fits_at.get(self.rung()), self.current()
         gathered = dataclasses.replace(start, loop_gathered=True)
-        if (fit is None or fit[0] != split or self.resumed is not None or start.loop_gathered
+        # A resume's rung that read its block gathered stands there (`start.loop_gathered`, as its record
+        # states it); one whose record states no gathered read, the plan's choice or a checkpoint's from
+        # before the read was recorded, is asked it as any start is (row 17557).
+        if (fit is None or fit[0] != split or start.loop_gathered
                 or gathered in self.asked or gathered in self.folded.values()):
             return split
         (candidate, executable, _), sampled = fit[1], fit[2]
@@ -2074,8 +2062,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         miss, candidate = self.misses.get((rung, missed)), self.lowered.get((missed, rung))
         gathered = dataclasses.replace(start, loop_gathered=True)
         asked = gathered in self.asked or gathered in self.folded.values()
-        copy = (None if miss is None or candidate is None or start.loop_gathered or self.resumed is not None
-                or asked else self.gathered_copy(candidate))
+        copy = (None if miss is None or candidate is None or start.loop_gathered or asked
+                else self.gathered_copy(candidate))
         room = None if copy is None or miss is None else miss.room_at(split)
         if all(self.gather(room is not None and copy is not None and room >= copy)):
             self.folded[split] = None

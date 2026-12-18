@@ -126,6 +126,17 @@ class Waiting[T]:
         if self.failure is not None:
             raise RuntimeError(self._stopped) from self.failure
 
+    def withdrawn(self, named: Callable[[T], bool]) -> list[T]:
+        """Take every waiting request `named` gives, under the lock a submission appends under: the requests a
+        withdrawal retires before they seat (`dew.inference.Server.cancel`)."""
+        with self._lock:
+            taken = [request for request in self.queue if named(request)]
+            if taken:
+                kept = [request for request in self.queue if not named(request)]
+                self.queue.clear()
+                self.queue.extend(kept)
+        return taken
+
     def failed(self, failure: BaseException, *held: T) -> list[T]:
         """Record `failure` and return every request it settles, `held` (those a step took) and those
         waiting, each once, the queue left empty."""

@@ -124,6 +124,8 @@ def _neighbours[C: (RowsConfig, ReverseConfig, BlockConfig)](config: C,
     found = [config]
     for name, (least, most) in steps.items():
         value = getattr(config, name)
+        if value is None:
+            continue  # a field its launch derives (a reverse's one wave): no count to step from
         found += [dataclasses.replace(config, **{name: other}) for other in (value // 2, value * 2)
                   if least <= other <= most]
     return tuple(dict.fromkeys(found))
@@ -181,9 +183,10 @@ class RowsConfig:
 @dataclasses.dataclass(frozen=True)
 class ReverseConfig:
     """The reverse's rows a step, its programs and their warps: rows and
-    programs first, which order the weight gradient's sums."""
+    programs first, which order the weight gradient's sums. `programs` None is the row engine's one wave
+    (`rows._wave`: the programs its device holds at once), a stated count launched as stated."""
     rows: int
-    programs: int
+    programs: int | None
     warps: int
 
 
@@ -1207,13 +1210,19 @@ class RmsBackward(_Relieved):
                 if ungated:
                     warps = _row_warps(width)
                     return ReverseConfig(1, _resident(programs, warps, period, target), warps)
-                return ReverseConfig(1, whole, 4)
+                # The walk's one wave, which it derives from the registers and shared memory it holds
+                # (`rows._wave`); a pinned or measured count it launches as stated.
+                return ReverseConfig(1, None, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
         # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count). An ungated one-row launch's
-        # programs those its multiprocessors hold (`_resident`), whatever width the walk refuses.
-        share = 4 * block * width / ROW_ELEMENTS
+        # whose share is a fraction of four (no shift by a negative count). A gated one's twice as many: its
+        # gate's input and cotangent held beside the norm's, four warps' threads held a linear attention's
+        # 128-wide gated rows' reverse, sixteen a program, past 128 registers on an H100 and a B300 (two CTAs
+        # of four warps a multiprocessor, an eighth of its warps), eight's within them (two of eight). An
+        # ungated one-row launch's programs those its multiprocessors hold (`_resident`), whatever width the
+        # walk refuses.
+        share = (4 if ungated else 8) * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         if block == 1 and ungated:
             programs = _resident(programs, warps, period, target)
@@ -1405,11 +1414,9 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as),
         side_parts=roles, formed=made)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
-    laid = {formed_rows.Row: (*lead, width), formed_rows.RowSums: (*lead, parts)}
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
-            tuple(out.reshape(laid.get(type(layout), shape)) for out, layout in zip(fused[0], stored_as,
-                                                                                     strict=True))
-            if fused else ())
+            tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
+                  for out, each in zip(fused[0], stored_as, strict=True)) if fused else ())
 
 
 def _cotangent(value):
@@ -1428,7 +1435,7 @@ def _widened(scale):
     return None if scale is None else scale.astype(at_least_fp32(scale.dtype))
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True)
 class _Stored:
     """A fused norm's meaning (its launch's `Statement.meaning`): `portable` given the weight, its `at`th
     operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
@@ -1648,14 +1655,15 @@ def _written_statistics(formed: Hook, at: int, out, *, kernel: str, interpret: b
     is given (a shard's, or every token where XLA's program runs over a mesh as it is): its launch
     (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same where `kernel` is
     'xla' (the streams formed whole, rounded, their squares summed in fp32)."""
-    *lead, parts, width = formed.sides[at].value.shape
-    made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
     out = jnp.dtype(out)
     if kernel == 'xla':
-        streams = made.whole(*laid).astype(out)
-        squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(1, 2))
-    else:
-        streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
+        # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
+        # which a launch's operands merge with their parts (row 17621).
+        streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
+        return streams, jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
+    *lead, parts, width = formed.sides[at].value.shape
+    made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
+    streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
     return streams.reshape(*lead, parts, width), squares.reshape(lead)
 
 

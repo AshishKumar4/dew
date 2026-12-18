@@ -200,6 +200,8 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
     # which of the refusals below a broken checkpoint gets is a diagnostic.
     rows = [_row(table, index) for index in range(written)]
     if _position.translates(rows[0]):
+        from dew.data.balance import shares_held
+
         first = _position.place(rows[0])
         if any(_position.place(row) != first for row in rows[1:]):
             raise ValueError(
@@ -208,7 +210,8 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
                 f"position is one place in one order, so those processes read "
                 f"different orders and no single one of their positions is this "
                 f"run's.")
-        return rows[0]
+        # The shares its processes read over, which a position saved before its plan stated them holds.
+        return shares_held(rows[0], int(np.asarray(table['shares'])[0][1]))
     held = [(int(index), int(count)) for index, count in np.asarray(table['shares'])]
     mine = [row for row, written_share in zip(rows, held, strict=True)
             if written_share == (share.index, share.count)]
