@@ -30,7 +30,7 @@ from jax.sharding import NamedSharding
 
 from dew.batch import COORDINATES_FIELD
 from dew.layout import Coordinates, coordinates as built_coordinates, real_slots
-from dew.mesh import explicit_placement, mesh_axes, row_axes
+from dew.mesh import explicit_placement, mesh_axes
 
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
 from ..inputs import AttentionMetadata
@@ -39,7 +39,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map
+from ..sharding import placed_for_map, rows_on_mesh
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -222,17 +222,16 @@ class Stopping:
         """Whether every real token has stopped: no later pass runs."""
         return jnp.all(self.exited | ~self.real)
 
-    @property
-    def looping(self) -> jax.Array:
-        """Each slot whose document (its row, where the call packs none) holds a real token not stopped
-        `[B, S]`: the slots a compacted pass runs (`compacted`)."""
-        return document_any(self.real & ~self.exited, self.heads)
-
     def repacked(self) -> Repack:
         """Where a compacted pass runs each document still looping (`repacked`), each row whole where the
-        pass reads a document's row beyond it (`whole_rows`)."""
-        heads = None if self.whole_rows else self.heads
-        return repacked(self.looping, heads, self.cap, self.axes, self.trimmed)
+        pass reads a document's row beyond it (`whole_rows`): each slot whose document holds a real token not
+        stopped (`document_any`), or where rows go whole, the real tokens not stopped as they lie, a row
+        looping where any does (row 17665: each slot's document was found, by a scatter and a gather of every
+        token, for a plan reading its row's alone)."""
+        stopped = self.real & ~self.exited
+        if self.whole_rows or self.heads is None:
+            return repacked(stopped, None, self.cap, self.axes, self.trimmed)
+        return repacked(document_any(stopped, self.heads), self.heads, self.cap, self.axes, self.trimmed)
 
     def passes[State](self, model, state: State, steps: range, *, run: Callable[..., State],
                       exiting: Callable[..., tuple[jax.Array, PassExit, jax.Array | None]],
@@ -531,22 +530,16 @@ def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Arr
 
 def group_axes(rows: jax.Array) -> tuple[str, ...]:
     """The mesh axes in context that split a call's rows (the leading axis of `rows`, its stream or any
-    array of its rows) into the groups a compacted pass repacks apart, each group one device's rows, so no
-    document moves between devices: the Explicit axes its type places them on (`dew.mesh.explicit_placement`,
-    whatever axis it names, row 17632: a row axis no logical rule names left every document free to move
-    between the devices), then the Auto axes it splits them over by the logical rules (`dew.mesh.row_axes`);
-    none where they split none, split them unevenly, or hold one of them manual already (its rows a device's
-    own)."""
-    mesh = jax.sharding.get_abstract_mesh()
-    if mesh.empty:
+    array of its rows `[B, S, ...]`) into the groups a compacted pass repacks apart, each group one device's
+    rows, so no document moves between devices: as the call lays its rows on the mesh (`rows_on_mesh`), the
+    Explicit axes its type places them on (whatever axis it names, row 17632: a row axis no logical rule
+    names left every document free to move between the devices) and the Auto axes the logical rules split
+    the rows those leave a device over (row 17659: two rows an Explicit axis of two placed beside an Auto data
+    axis of two, which the rows' whole count was split over, split unevenly, so neither grouped them); none
+    where none splits them."""
+    if jax.sharding.get_abstract_mesh().empty:
         return ()
-    batch = rows.shape[0]
-    placed = explicit_placement(jax.typeof(rows))
-    typed = () if placed is None else mesh_axes((*placed.spec.partitions, None)[0])
-    axes = (*typed, *(axis for axis in row_axes(batch, mesh=mesh) if axis not in mesh.explicit_axes))
-    if any(axis in mesh.manual_axes for axis in axes) or batch % math.prod(mesh.shape[a] for a in axes):
-        return ()
-    return axes
+    return mesh_axes(rows_on_mesh(rows)[0])
 
 
 class Repack(NamedTuple):
@@ -613,7 +606,7 @@ class Repack(NamedTuple):
 
 def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[str, ...] = (),
              trimmed: jax.Array | None = None) -> Repack:
-    """Where a compacted pass runs the documents of `looping`'s slots `[B, S]` (`Stopping.looping`), each
+    """Where a compacted pass runs the documents of `looping`'s slots `[B, S]` (`Stopping.repacked`), each
     document by its first slot (`heads`), within each group of rows the mesh axes `axes` split them into
     (`group_axes`, a device's rows each, each group placed on its own device): each document keeps its own
     slots and goes to the first compacted row whose documents' slots it overlaps none of, the documents taken
@@ -737,7 +730,6 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     groups, rows, _ = plan.source.shape
     batch = groups * rows
     slots = jnp.arange(length)
-
     def axis_of(leaf) -> int | None:
         # A row's array: its leading axes the call's rows and tokens (a state, its bank, an input, a mask, a
         # publication), not a table of the tokens' (a position's rotation), whatever its sizes.
@@ -774,7 +766,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                 point = 0 if axis_of(leaf.point) == 0 else 1
                 return MemoryBank(gathered(leaf.point, size, point), gathered(leaf.lanes, size, 1),
                                   gathered(leaf.pending, size, 1))
-            if isinstance(leaf, AttentionMetadata) and leaf.blocks is not None:
+            if _numbers_blocks(leaf):
                 # A block router's blocks numbered again along each compacted row (`_blocks_repacked`), every
                 # other field taken as any other.
                 held = taken(dataclasses.replace(leaf, blocks=None), size, capacity)
@@ -857,12 +849,16 @@ def _blocks_repacked(blocks: jax.Array, plan: Repack, size: int) -> jax.Array:
     holds, wherever its slots lie, so a document routes its blocks as in its own row (row 17629: two rows'
     documents in one, their blocks numbered alike, chose their experts as one block; and its review: a block
     across a document's hole of padding, numbered as two runs, chose its experts as two); a slot no document
-    fills, and its source row's padding, -1, a block of none (`dew.nn.moe.Router.block_mask`)."""
+    fills, and its source row's padding, -1, a block of none (`dew.nn.moe.Router.block_mask`). Where each
+    compacted row is one source row whole (`Repack.heads` None, `_ranked`), its blocks as that row numbered
+    them (row 17661: numbered again, by a sort of every row's slots, to the same numbers)."""
     groups, rows, length = plan.source.shape
     batch = groups * rows
-    owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
     source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
+    if plan.heads is None:
+        return jnp.where(held, source, -1)
+    owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     return _ranked_keys(jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1))
 
 
