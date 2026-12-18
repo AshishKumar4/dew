@@ -167,21 +167,20 @@ def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_
 
 
 WEIGHED = {
-    "a batch row's weights, its stream": {"kind": "anchored", "stream": True},
-    "a mixture's partial offset shifting its stream": {"kind": "mixture", "partial": True, "shifted": True},
-    "sixty-four table rows, a share at a time": {"kind": "anchored", "rows": 64, "lead": (2, 4)},
     "every row's weights, one row walk": {"kind": "anchored", "shared": True, "lead": (9,), "valid": True},
+    "every row's weights, a partial offset shifting its stream": {
+        "kind": "anchored", "partial": True, "shifted": True, "shared": True, "lead": (9,)},
+    "a batch row's weights, its stream": {"kind": "anchored", "stream": True},
 }
 
 
 @pytest.mark.parametrize("case", list(WEIGHED))
-def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_walks(case):
-    """A read differentiated in its row weights (a looped model's time reads' hat weights) takes their
-    cotangent from its walks' reverse beside every other (row 17742: the whole reverse had been its
-    meaning's): each weight row's sums of its query's and bias's cotangents against each table row and of
-    its scores' against the known terms, on a batch row's weights (column walks, a share of the table rows
-    at a time past a thread's registers) and every row's (one row walk), within a float32 sum's rounding of
-    the read's float64 truth."""
+def test_a_mixed_reads_row_weights_take_their_cotangent_beside_every_other(case):
+    """A read differentiated in its row weights (a looped model's time reads' hat weights) beside every other
+    operand: under every row's weights its row walk's reverse forms them, each table row's sums of the
+    query's and bias's cotangents and the scores' against the known terms (row 17742: the whole reverse had
+    been its meaning's); under a batch row's, its meaning's reverse (`mixed_sources._bound`); within a float32
+    sum's rounding of the read's float64 truth."""
     _held_to_truth(**WEIGHED[case], weighed=True)
 
 
@@ -309,15 +308,14 @@ def test_an_anchored_reads_valid_sources_take_no_cotangent(path):
 
 
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
-    """A looped model's anchored read with its stream and every cotangent of its operands, its row weights'
-    among them (a time read's hat weights, live in a training step: row 17742), its rows placed by their
-    logical `axes` where given."""
-    def read(sources, at, queries, starts, bias, known):
+    """A looped model's anchored read with its stream and every cotangent of its operands, its rows placed by
+    their logical `axes` where given."""
+    def read(sources, queries, starts, bias, known):
         out, flowing = mixed_sources.mixed_sources(sources, at, queries, kind="anchored", starts=starts,
                                                    bias=bias, known=known, norm_eps=1e-6, scaled=True,
                                                    stream=True, axes=axes)
         return jnp.sum(out) + jnp.sum(flowing)
-    return jax.value_and_grad(read, argnums=(0, 1, 2, 3, 4, 5))(sources, at, queries, starts, bias, known)
+    return jax.value_and_grad(read, argnums=(0, 1, 2, 3, 4))(sources, queries, starts, bias, known)
 
 
 def _looped(lead: tuple, n: int, r: int, width: int = 2048) -> tuple:
@@ -352,10 +350,9 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
     """A looped model's anchored read at its widths (sources of 2048, a batch row's weights, four streams a
     token): six sources of eight table rows, a core read's seventeen of sixteen (`ResidualReads(2,
     TimeReads(8, shortcut=True), core_read=True)` over sixteen layers) and a read of sixty-four
-    (`TimeReads(32, shortcut=True)`), its forward and reverse in every operand, its row weights too,
-    compiled for a compile-only B200 and B300: its four walks, the wider ones' each a share of the sources
-    and table rows at a time (`_tiles`), the row weights' sums among the reverse's, none spilling a
-    register."""
+    (`TimeReads(32, shortcut=True)`), its forward and reverse compiled for a compile-only B200 and B300: its
+    four walks, the wider ones' each a share of the sources and table rows at a time (`_tiles`), none
+    spilling a register."""
     with generation.assumed(chip), refusals.scope():
         def lower():
             return lowered_for(_anchored_step, _looped((2, 64, 4), sources, rows), chip)
@@ -372,23 +369,12 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
     assert len(spilled) >= len(LAUNCHES) and not any(frame for _, _, frame in spilled), spilled
 
 
-WEIGHED_PARTIALS = {
-    # A time read's every row's weights (`TimeReads(3)`) over five sources and the stream's partial offset.
-    "a time read's six sources, every row's weights": ((2, 64, 4), 6, 3, True),
-    # A batch row's weights over sixty-four table rows, the partial offset the last share's source.
-    "three sources and a partial offset of sixty-four rows": ((2, 64, 4), 4, 64, False),
-}
-
-
-@pytest.mark.parametrize("chip", ["sm100", "sm103"], ids=["a B200's", "a B300's"])
-@pytest.mark.parametrize("case", list(WEIGHED_PARTIALS))
-def test_a_partial_offsets_reverse_in_its_row_weights_compiles_unspilled(case, chip):
-    """A sub-block's read of the stream's partial offset, shifting its stream, at a looped model's widths
-    (2048, four streams a token), differentiated in its row weights beside every other operand (row 17742),
-    compiled for a compile-only B200 and B300: its reverse its walks' (one row walk under every row's
-    weights, its sums and map column walks under a batch row's, the row weights' sums among theirs, a share
-    of the table rows at a time), no launch refused and none spilling a register."""
-    lead, n, r, shared = WEIGHED_PARTIALS[case]
+def _partial_reverse(lead: tuple, n: int, r: int, shared: bool, chip: str, *, weighed: bool):
+    """A sub-block's read of `n` sources, its last the stream's partial offset, shifting its stream, at a
+    looped model's widths (2048, four streams a token) under `r` table rows of every row's weights (`shared`)
+    or a batch row's, differentiated in every operand (its row weights too where `weighed`), every operand
+    the program's own, compiled for a compile-only `chip`: its executable and its mixed launches' (name,
+    registers, frame, shared memory)."""
     leaves = tuple(jax.ShapeDtypeStruct((*lead, 2048), jnp.bfloat16) for _ in range(n + 1))
     specs = (leaves, jax.ShapeDtypeStruct((r,) if shared else (lead[0], 1, 1, r), jnp.float32),
              jax.ShapeDtypeStruct((r, 2048), jnp.float32), jax.ShapeDtypeStruct((n,), jnp.float32),
@@ -401,13 +387,37 @@ def test_a_partial_offsets_reverse_in_its_row_weights_compiles_unspilled(case, c
         return jnp.sum(out.astype(jnp.float32))
 
     with generation.assumed(chip), refusals.scope():
-        executable = lowered_for(jax.grad(read, argnums=(0, 1, 2, 3, 4, 5)), specs, chip).compile()
+        executable = lowered_for(jax.grad(read, argnums=(0, 1, 2, 3, 4, 5) if weighed else (0, 2, 3, 4, 5)),
+                                 specs, chip).compile()
         assert not refusals.misses()
         binaries = assembled.binaries(executable)
-    launched = [(b.kernel.split("__")[0], b.registers, b.frame) for b in binaries
-                if b.kernel.startswith("mixed_")]
-    assert "mixed_anchored_reverse" in {name for name, *_ in launched}, launched
-    assert not any(frame for *_, frame in launched), launched
+    return executable, sorted((b.kernel.split("__")[0], b.registers, b.frame, b.shared) for b in binaries
+                              if b.kernel.startswith("mixed_"))
+
+
+@pytest.mark.parametrize("chip", ["sm100", "sm103"], ids=["a B200's", "a B300's"])
+def test_a_time_reads_reverse_in_its_row_weights_is_its_unweighed_row_walk(chip):
+    """A time read's partial offset under every row's weights (`TimeReads(3)`: five sources and the offset)
+    differentiated in its row weights (row 17742): its reverse the one row walk it takes unweighed, its
+    registers, frame and shared memory unchanged (the weights' cotangent its sums against each table row),
+    none spilling."""
+    _, weighed = _partial_reverse((2, 64, 4), 6, 3, True, chip, weighed=True)
+    _, unweighed = _partial_reverse((2, 64, 4), 6, 3, True, chip, weighed=False)
+    assert "mixed_anchored_reverse" in {name for name, *_ in weighed}, weighed
+    assert weighed == unweighed and not any(frame for _, _, frame, _ in weighed), (weighed, unweighed)
+
+
+@pytest.mark.parametrize("chip", ["sm100", "sm103"], ids=["a B200's", "a B300's"])
+def test_a_batch_rows_reverse_in_its_row_weights_holds_no_more_than_its_unweighed(chip):
+    """Three sources and a partial offset of sixty-four table rows under a batch row's weights, differentiated
+    in its row weights: no more temporaries than its reverse unweighed (row 17742's review: its column walks'
+    table shares each formed the sources' fp32 cotangents whole, 54 MB against XLA's reverse of its meaning's
+    7 MB, which it takes), no launch spilling."""
+    weighed, launched = _partial_reverse((2, 64, 4), 4, 64, False, chip, weighed=True)
+    unweighed, _ = _partial_reverse((2, 64, 4), 4, 64, False, chip, weighed=False)
+    held, given = (each.memory_analysis().temp_size_in_bytes for each in (weighed, unweighed))
+    assert held <= given, (held, given)
+    assert not any(frame for _, _, frame, _ in launched), launched
 
 
 @pytest.mark.parametrize("adapters", [0, 4], ids=["its reads", "its adapted reads"])
