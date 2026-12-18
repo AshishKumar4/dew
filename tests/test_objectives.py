@@ -67,20 +67,3 @@ def test_an_objective_holding_others_answers_each_capability_they_state(name):
                      and owner(type(wrapper), method) is Objective and method not in stated)
     assert not dropped, dropped
 
-
-def test_a_ppo_steps_work_counts_its_critics_forward_beside_its_actors():
-    """A PPO policy's step's work (`model_flops`, `training_flops`, which a run's MFU reads) counts its
-    critic's forward beside its actor's: a critic over a decoder adds that decoder's forward over the
-    actor's inputs, and trains whole, three times it (row 17565: the MFU counted the actor's alone)."""
-    from objective_cases import decoder
-    from rl_cases import packed
-
-    from dew.nn.flops import counted_flops
-    from dew.objectives.rl.ppo import PPOObjective, ValueHead
-
-    critic = decoder()
-    objective, batch = packed(lambda seq_len: PPOObjective(decoder(), seq_len, critic=ValueHead(critic)))
-    trunk, actor = counted_flops(critic, objective.real_lengths(batch)), objective.actor
-    assert trunk > 0
-    assert objective.model_flops(None, batch) == actor.model_flops(None, batch) + trunk
-    assert objective.training_flops(None, batch) == actor.training_flops(None, batch) + 3 * trunk

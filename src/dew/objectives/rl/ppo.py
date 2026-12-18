@@ -4,7 +4,7 @@ import contextlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -18,7 +18,6 @@ from dew.inference.tasks import Processor, TextGeneration, TextSettings
 from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites, part_stage_sites
 from dew.nn.dense import Dense
-from dew.nn.flops import counted_flops
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
@@ -117,13 +116,6 @@ class ValueHead(nn.Module):
             return ()
         return nested_sites("backbone", self.backbone.bank_sites(part(store, "backbone")))
 
-    @nn.nowrap
-    def model_flops(self, lengths: np.ndarray) -> float:
-        """One forward's work over documents of `lengths` tokens: its backbone's (`counted_flops`), which
-        refuses a backbone that states none; its value map's one column a token, under a hundredth of a
-        layer's, left out."""
-        return counted_flops(self.backbone, lengths)
-
     @nn.compact
     def __call__(self, tokens: jax.Array, *, segment_ids: jax.Array | None = None,
                  positions: jax.Array | None = None, coordinates: Coordinates | None = None,
@@ -192,6 +184,12 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     # critic (`_critic_scores`).
     passes_progress = True
     _model_part = "policy"
+    undelegated: ClassVar[Mapping[str, str]] = dict.fromkeys(
+        ("real_lengths", "scored_tokens", "model_flops", "training_flops"),
+        "its actor's geometry reads a text batch, which a rollout's packed ids are not: its work is refused "
+        "by name (`MissingFlopsCount`) until its actor states a rollout's")
+    """The capabilities its actor states that it answers by no delegation, each with its reason (row
+    17565)."""
 
     def __init__(self, model, seq_len: int, *, critic: nn.Module,
                  value_coefficient: float = .5, value_clip: float = .2,
@@ -264,25 +262,6 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         critic = (nested_sites("critic", self.critic.bank_sites(part(store, "critic")))
                   if isinstance(self.critic, BankedStacks) else ())
         return (*nested_sites("policy", self.actor.bank_sites(part(store, "policy"))), *critic)
-
-    def model_flops(self, model, batch: Batch) -> float:
-        """The actor's forward over the batch and the critic's over the same inputs (row 17565: the MFU a
-        run reported counted the actor's alone)."""
-        return (self.actor.model_flops(model, batch)
-                + counted_flops(self.critic, self.actor.real_lengths(batch)))
-
-    def training_flops(self, model, batch: Batch) -> float:
-        """The actor's forward and backward, and the critic's, which trains whole: three times its forward."""
-        return (self.actor.training_flops(model, batch)
-                + 3 * counted_flops(self.critic, self.actor.real_lengths(batch)))
-
-    def real_lengths(self, batch: Batch) -> np.ndarray:
-        """The actor's documents' lengths, the inputs the actor and the critic both read."""
-        return self.actor.real_lengths(batch)
-
-    def scored_tokens(self, batch: Batch) -> np.ndarray:
-        """The actor's scored targets, the tokens a budget commits."""
-        return self.actor.scored_tokens(batch)
 
     def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
         """The actor's decoder's rows and tokens a microbatch."""
