@@ -403,58 +403,80 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
         return jax.lax.fori_loop(1, most_rounds, round_at,
                                  jax.tree.map(lambda leaf: varying_like(leaf, send), (total, observed)))
 
-    def pulled(saved, operands, cotangent, live):
-        del saved
-        _, _, rounds, _, leaves, wide, _, runs_held, projected_held, rebuilt_held = operands
-        send = rebuilt(rebuilt_held)
-        # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
-        unread = jax.tree.map(lambda master: jnp.zeros(master.shape, master.dtype), wide)
-        given = (leaves, unread, projected_held)
-        copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
-                  for leaf, master in zip(leaves, wide, strict=True)]
-        flags = (copies, jax.tree.map(lambda _: False, unread), [False] * len(projected_held))
-        moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
-                 for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
-        moving, fill = holes(given, moves)
-        total_cotangent = cotangent[0]
-
-        def round_of(carry):
-            index, d_send, sums = carry
-            sent, received, runs_read = runs(runs_held, index * share)
-            arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                                 updates=updates)
-
-            def projected_at(arrived, *values):
-                leaves, wide, held = fill(values)
-                return projecting(held, arrived, leaves, wide, runs_read)[0]
-
-            rows, pull = jax.vjp(projected_at, arrived, *moving)
-            back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
-            d_arrived, *each = pull(back)
-            # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
-            d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
-            return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
-
-        # Each sum typed as its operand is, which each round's pullback returns its share as (the rows' own
-        # varying axes summed away); the sent rows' as they are.
-        zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
-                 [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
-        _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
-                                             (jnp.int32(1), *zeros))
-        _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
-        d_leaves, d_wide, d_projected = formed(sums)
-        # The total's own passes through every round; each operand no round reads past its value none.
-        held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
-        cotangents = (total_cotangent, *held_still[1:3], d_send, d_leaves, d_wide, *held_still[6:8],
-                      d_projected, held_still[9])
-        flat = jax.tree.leaves(cotangents)
-        return tuple(flat[index] for index in live)
-
     total, observed = first
+    stages = _Rounds(runs, projecting, rebuilt, landing_rows, share, updates)
     loop = bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
-                Realization(value, forward=forward, pulled=pulled))
+                Realization(value, forward=forward, pulled=functools.partial(_overflow_pulled, stages)))
     return loop(total, observed, rounds, send, leaves, wide, None if wired is None else wired.payload,
                 runs_held, projected_held, rebuilt_held)
+
+
+class _Rounds(NamedTuple):
+    """An overflow loop's staged parts (`overflow_rounds`): a round's runs from its start, its projection,
+    the sent rows rebuilt from the tokens, the first round's landed rows' count, a round's share of rows
+    and its updates a run."""
+
+    runs: Callable
+    projecting: Callable
+    rebuilt: Callable
+    landing_rows: int
+    share: int
+    updates: int | None
+
+
+def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple:
+    """`overflow_rounds`' reverse, a `while_loop` of the rounds the routing took: each round's rows'
+    cotangent the total's at the rows it wrote, sent back over its runs (`stages.runs`), through its
+    projection again (`stages.projecting`), the landed rows' sent back into the sent rows', which no other
+    round sends, rebuilt from the tokens (`stages.rebuilt`), and the projection's parameters' and what it
+    reads beside them summed over the rounds, each master read as a zero (`copies.compute_read` reads none
+    of its value)."""
+    del saved
+    runs, projecting, rebuilt, landing_rows, share, updates = stages
+    _, _, rounds, _, leaves, wide, _, runs_held, projected_held, rebuilt_held = operands
+    send = rebuilt(rebuilt_held)
+    # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
+    unread = jax.tree.map(lambda master: jnp.zeros(master.shape, master.dtype), wide)
+    given = (leaves, unread, projected_held)
+    copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
+              for leaf, master in zip(leaves, wide, strict=True)]
+    flags = (copies, jax.tree.map(lambda _: False, unread), [False] * len(projected_held))
+    moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
+             for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
+    moving, fill = holes(given, moves)
+    total_cotangent = cotangent[0]
+
+    def round_of(carry):
+        index, d_send, sums = carry
+        sent, received, runs_read = runs(runs_held, index * share)
+        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                             updates=updates)
+
+        def projected_at(arrived, *values):
+            leaves, wide, held = fill(values)
+            return projecting(held, arrived, leaves, wide, runs_read)[0]
+
+        rows, pull = jax.vjp(projected_at, arrived, *moving)
+        back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
+        d_arrived, *each = pull(back)
+        # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
+        d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
+        return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
+
+    # Each sum typed as its operand is, which each round's pullback returns its share as (the rows' own
+    # varying axes summed away); the sent rows' as they are.
+    zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
+             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
+    _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
+                                         (jnp.int32(1), *zeros))
+    _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
+    d_leaves, d_wide, d_projected = formed(sums)
+    # The total's own passes through every round; each operand no round reads past its value none.
+    held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
+    cotangents = (total_cotangent, *held_still[1:3], d_send, d_leaves, d_wide, *held_still[6:8],
+                  d_projected, held_still[9])
+    flat = jax.tree.leaves(cotangents)
+    return tuple(flat[index] for index in live)
 
 
 def _staged(function: Callable, *example) -> tuple[Callable, list]:
