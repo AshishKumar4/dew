@@ -648,6 +648,20 @@ def _unset_default(owner: "RunConfig | DataclassInstance | type[DataclassInstanc
     return None if stated else kinds[0]()
 
 
+def _set_saved(saved: dict[str, JSON], groups: list[str], field: str, value: JSON,
+               unset: Mapping[str, JSON]) -> None:
+    """`saved`, a saved run's record as its file held it (`RunConfig._untimed`), with an override's value at
+    the keys it takes in the run's record (`_placed`): each group it holds stepped into, one it holds unset
+    taking its default's record (`unset`); nothing where a group lies past what it records (a section the
+    saved run predates, which holds no timing of its to resolve)."""
+    node = saved
+    for group in groups:
+        if node.get(group) is None and unset.get(group) is None:
+            return
+        node = _within(node, group, unset.get(group))
+    node[field] = value
+
+
 def _rebased[T](current: T, untimed: T, timed: T) -> T:
     """`current` with each leaf where `timed` differs from `untimed` (a saved record read without a field it
     predates and with it stated) taking `timed`'s, where `current` still holds `untimed`'s there: dataclasses
@@ -910,6 +924,9 @@ class RunConfig:
         """
         chained = {path: value for path, value in point.items() if path.partition(".")[0] in CHAINS}
         record = self._fields_record()
+        # The saved record a resume still times (`_untimed`) takes each path too, so a timing the point
+        # states is the run's, its default's value too, and a leaf it leaves is timed as read (row 17554).
+        untimed = copy.deepcopy(self._untimed)
         # The shallower paths first: a path under a section no run holds unset that the same point sets
         # (`context`, then `context.encoder`) is placed in the run as the point sets that section.
         for path in sorted(point, key=lambda path: path.count(".")):
@@ -924,12 +941,13 @@ class RunConfig:
             for group in groups:
                 node = _within(node, group, unset.get(group))
             node[field] = value
+            if isinstance(untimed, dict):
+                _set_saved(untimed, groups, field, value, unset)
         # Built once, every field of the point in place, so its checks read the run it describes: a live
         # record, its chains' too, strict within a saved run's reading (`_records.reading_saved`).
         with _records.reading_saved(saved=False):
             chains = _overridden({name: getattr(self, name) for name in CHAINS}, chained)
-            # The saved record a resume still times (`_untimed`) carried over, as no record holds it.
-            return dataclasses.replace(type(self).from_dict(record), _untimed=self._untimed, **chains)
+            return dataclasses.replace(type(self).from_dict(record), _untimed=untimed, **chains)
 
     def save(self, directory: str) -> str:
         """Write this config as `run.json` in `directory` and return the path.
