@@ -987,16 +987,16 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
 @pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
 @pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
 def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset):
-    """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream
-    `state` it departs from, its last source that stream's partial offset (a later layer's read) or its sources whole
+    """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream `state`
+    it departs from, its last source that stream's partial offset (a later layer's read) or its sources whole
     beside it (a first layer's), its starts operands as a scan's layer row is (traced), on an sm90 with both
     its seams interpreted as they run there: its shares and normalized stream one row walk
     (`mixed_sources.adapter_inputs`), its adapters' second product one launch of the template, grouped by
     batch row, its epilogue reading the state, the sources and each one's row and column weights
-    (`kernels.adapted_read`), no wide departure written; its shifted stream, its departure alone (no
-    `state`) and their gradients of the sources and tables as exact as XLA's arithmetic of the same read
-    gives them (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch
-    row (no whole 128-row tile)."""
+    (`kernels.adapted_read`), no wide departure written; its shifted stream, its departure alone (no `state`)
+    and their gradients of the sources and tables as exact as XLA's arithmetic of the same read gives them
+    (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch row (no whole
+    128-row tile)."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
