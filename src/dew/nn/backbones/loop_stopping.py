@@ -38,7 +38,7 @@ from ..kernels import generation
 from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
-from ..protocols import EXIT_PASSES
+from ..protocols import EXIT_PASSES, ReadsRows
 from ..sharding import placed_for_map
 
 if TYPE_CHECKING:
@@ -357,6 +357,13 @@ def compactable(model, held, batch: int, length: int) -> bool:
     loop's carry) holds its `batch` rows' `length` tokens beside them (`_token_aligned`)."""
     return (model.scope is not None and _writes_exit_passes_alone(model.scope.mutable)
             and _token_aligned(held, batch, length))
+
+
+def reads_rows(model, layers: tuple[int, int]) -> bool:
+    """Whether a stopping pass over `model`'s block `layers` ([first, end)) runs each row holding a document
+    still looping whole (`Stopping.whole_rows`): where a layer of it may compute a token from tokens of its
+    row beyond its own document (`ReadsRows`: a capacity)."""
+    return isinstance(model, ReadsRows) and model.reads_rows(layers)
 
 
 def _writes_exit_passes_alone(mutable) -> bool:
