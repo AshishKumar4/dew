@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, with_gradients
 from rl_support import TinyHead, assert_filled_batch_invariants
 from steady_state import steady_state
 
@@ -76,7 +76,10 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     (`LOOP_PASSES`), which its scoring and its step's microbatches read: the scheduler is handed the run's
     draw (`PhasePasses.draw`, `RolloutScheduler.draws_passes`) before the run's first step (row 17291); a
     later fit through the same scheduler that draws no count draws its batches at every pass (row 17291's
-    review: the scheduler kept the earlier fit's draw)."""
+    review: the scheduler kept the earlier fit's draw). Each batch's sampled ids hold the likelihoods the
+    policy scores them at its step's count, a scoring of its own handed that count, not those it scores at
+    every pass where the count is fewer (row 17697: the count the scheduler stamped was read, never the one
+    its draws ran at)."""
     import optax
     from model_support import TINY_DECODER
 
@@ -94,13 +97,22 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
                               **{**TINY_DECODER, "num_layers": 2}, dtype="float32",
                               loop=Loop(3, step_norm=False))
     objective = GRPOObjective(model, 8 + 4 - 1)
-    drawn = []
+    drawn, scored = [], []
 
     class Recorded(RolloutScheduler):
         def __call__(self, state, batch, key, further=None, *, objective):
             packed = super().__call__(state, batch, key, further, objective=objective)
             counts = packed.get(LOOP_PASSES)
             drawn.append((int(state.step), None if counts is None else np.asarray(counts)))
+            if counts is not None:
+                # The draws' likelihoods beside the policy's at the count and at every pass, its sampled ids'.
+                params = state.variables["params"]
+                every = {key: value for key, value in packed.items() if key != LOOP_PASSES}
+                response = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
+                scored.append((int(np.asarray(counts).flat[0]),
+                               *(np.asarray(held, np.float32)[response] for held in (
+                                   packed[BEHAVIOR_LOG_PROBS_KEY], objective.packed_log_probs(params, packed),
+                                   objective.packed_log_probs(params, every)))))
             return packed
 
     sampled = SampledPasses(2.0, 0.5, 3)
@@ -116,6 +128,12 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     for step, counts in drawn:
         assert counts is not None, step
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
+    assert len(scored) == 3 and any(count < 3 for count, *_ in scored), scored
+    for count, recorded, counted, every in scored:
+        assert_rows_near(recorded, counted, f"{count} passes' draws", scaled=1e-4)
+        if count < 3:
+            with pytest.raises(AssertionError):
+                assert_rows_near(recorded, every, f"{count} passes' draws at every pass", scaled=1e-4)
     drawn.clear()
     fixed = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout)
     Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=fixed).fit(data, steps=1)
