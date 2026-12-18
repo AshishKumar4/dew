@@ -357,13 +357,22 @@ class PhasePasses[L, E]:
     def resumed(self, record: JSON) -> None:
         """Holds the phases the checkpoint a run resumes recorded passes of (its `training_record`; an older
         checkpoint's full list, or a prefix, each of its phases) as trained (`trained`), and draws its pass
-        counts under the key it recorded them drawn under (`drawn_record`), where it records one."""
+        counts as it drew them (`keyed`)."""
         match record:
             case {"phase_passes": list() as counts}:
                 self.trained |= {index for index, count in enumerate(counts) if count is not None}
+        self.keyed(record)
+
+    def keyed(self, record: JSON | None) -> None:
+        """Draws the run's pass counts under the key `record`, the training record of the checkpoint its state
+        is placed from, recorded them drawn under (`drawn_record`), or under its trainer's own where it
+        records none (an earlier Dew's) or none is given (a state placed afresh): each placement binds its
+        own, never the last one's (row 17696's review)."""
         match record:
             case {"passes_key": list() as words}:
                 self.drawn_under = listed(words, "the saved pass key", read=integer, what="a key's words")
+            case _:
+                self.drawn_under = None
 
     def key(self, signature: Hashable) -> Hashable:
         """The compiled step's key for a batch's `signature`: with what it runs beside it (`program`), one

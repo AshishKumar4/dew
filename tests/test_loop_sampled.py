@@ -252,13 +252,15 @@ def test_a_discrete_law_of_large_finite_weights_draws_each_choice_at_its_share()
     assert counted is not None and [each is not None for each in counted] == [True, False, True]
 
 
-def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
+def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monkeypatch):
     """A looped decoder's run at its fixed count of passes resumed drawing its count per microbatch by a
     discrete law, and one drawing it resumed at its fixed count: each is another computation, which a resume
     refuses, where a run resumed as it ran resumes (row 17412: the fixed run's record named no law, and a
     resume drawing one differed on no key both records held); and the drawing run, its steps split in two
     microbatches, resumed by a trainer of another key draws the counts it drew, so it ends where its run
-    uninterrupted ends, bit for bit (row 17696: the resumed run drew them under its own trainer's key)."""
+    uninterrupted ends, bit for bit (row 17696: the resumed run drew them under its own trainer's key); and
+    that trainer placing a checkpoint an earlier Dew wrote, which records no key, after it draws under its
+    own again (its review: a placement kept the last one's key)."""
     import itertools
 
     from dew.data.dataset import Loader, replayed
@@ -284,6 +286,22 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
     resumed_apart = trainer("drawn", law, key=7).fit(data, steps=4, resume="require", log_every=100)
     jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed_apart.variables),
                  jax.device_get(whole.variables))
+    from dew.training.phase_passes import PhasePasses
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PhasePasses, "drawn_record", lambda self, key: {})
+        trainer("earlier", law).fit(data, steps=1, checkpoint_every=1, log_every=100)
+    placing = trainer("drawn", law, key=7)
+
+    def drawn() -> list[int]:
+        draw = placing.phase_passes.draw(placing.key)
+        assert draw is not None
+        return [draw(position) for position in range(16)]
+
+    for directory, key in (("drawn", 0), ("earlier", 7)):
+        placing.checkpoints = Checkpoints(str(tmp_path / directory))
+        placing.place()
+        assert drawn() == [law.count(words(jax.random.key(key)), position) for position in range(16)], directory
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
