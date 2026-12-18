@@ -52,7 +52,8 @@ class _Side(NamedTuple):
     """A value a hook reads beside the launch's result: the program's value handed to the launch (`value`),
     the dimension of the result each of its dimensions spans (`spans`: None for a unit dimension spread over
     one of the result's that is not, which the launch is handed it without, a view), and the value the
-    program's equations read (`read`: the broadcast's result where `value` is its operand, else `value`)."""
+    program's equations read (`read`: the broadcast's or the cast's result where `value` is its operand,
+    else `value`; the hook casts a tile of `value` to its dtype)."""
 
     value: jcore.Var
     spans: tuple[int | None, ...]
@@ -577,16 +578,21 @@ def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, 
     a broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
     either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a
     gate's `[t, h, 1]`, however laid out, read as `[t, h]`); a broadcast of a scalar, which no launch lays as
-    a side, by its result. Beside the result's rows' view (`shape`, not the result's `own`), the dimensions
-    of the view's rows it spans merged as the result's rows (`_Side.merged`). None where `var` spreads over
-    `shape` by no unit dimensions alone, or spans some of a view's rows and not the others."""
+    a side, by its result. A cast's operand in the cast's place, which the hook casts a tile at a time
+    (`_call`): a value the program widens for the consumers alone (a bf16 residual summed in fp32) read as
+    it is, never written widened. Beside the result's rows' view (`shape`, not the result's `own`), the
+    dimensions of the view's rows it spans merged as the result's rows (`_Side.merged`). None where `var`
+    spreads over `shape` by no unit dimensions alone, or spans some of a view's rows and not the others."""
     held = shape_of(var)
     if len(held) != len(shape) or any(size not in {1, whole}
                                       for size, whole in zip(held, shape, strict=True)):
         return None
-    equation = _made_by(index, var, jax.lax.broadcast_in_dim_p)
+    cast = _made_by(index, var, jax.lax.convert_element_type_p)
+    source = var if cast is None or cast.params.get("sharding") is not None or not isinstance(
+        cast.invars[0], jcore.Var) else cast.invars[0]
+    equation = _made_by(index, source, jax.lax.broadcast_in_dim_p)
     if equation is None or not isinstance(operand := equation.invars[0], jcore.Var) or not shape_of(operand):
-        value, dims = var, tuple(range(len(shape)))
+        value, dims = source, tuple(range(len(shape)))
     else:
         value, dims = operand, tuple(equation.params["broadcast_dimensions"])
     spans = tuple(None if size == 1 and shape[dim] != 1 else dim
@@ -629,7 +635,8 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
 
     def hook(tile, *tiles):
         bound = stages_bound(chain, {first: tile.astype(forms.aval(first).dtype),
-                                     **{side.read: each for side, each in zip(sides, tiles, strict=True)}},
+                                     **{side.read: each.astype(forms.aval(side.read).dtype)
+                                        for side, each in zip(sides, tiles, strict=True)}},
                              tile.shape)
         return tuple(bound[var] for var in outputs)
 
@@ -672,7 +679,7 @@ def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Seq
                       **{var: jnp.broadcast_to(each[part], tile.shape) for var, each in tiles.items()}}
             for (side, axes), each in zip(formed.named, given, strict=True):
                 laid = each[part] if "parts" in axes else each
-                values[side.read] = jnp.broadcast_to(laid, tile.shape)
+                values[side.read] = jnp.broadcast_to(laid, tile.shape).astype(forms.aval(side.read).dtype)
             bound = stages_bound(chain, values, tile.shape)
             for at, var in enumerate(outputs):
                 made[at].append(bound[var])

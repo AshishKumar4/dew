@@ -259,17 +259,17 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
                                                                                                 trained):
     """A decoder's bf16 `Dense` projection of `[batch, sequence, hidden]` rows (`dew.nn.dense.Dense`, its
     product the template's of the rows viewed `[batch * sequence, hidden]`, `projections.dot_general`)
-    differentiated through its compile point (`dew.jit`): its rows' cotangent, shaped back to
-    `[batch, sequence, hidden]` before its consumers read it (a residual's contribution added, the sum
-    scaled by its row's scale, narrowed), runs them as its input gradient's epilogue, each consumer and side
-    taken through the rows' view (`algebra.hooked`), on an H100's launch interpreted, one device's or each
-    device's own rows where a mesh splits the batch, or the batch and the sequence both (each side handed the
-    map in the view and merged on each device's own rows), traced as a trainer's step traces it
-    (`sharded.layer_scope`: a run's layout, which maps the projection per shard, `projections.mapped_shards`,
-    its weight gathered in the map, the kernel the selector's), its input's cotangent read through the
-    reverse tying it to its weight's (`derivatives.formed_together`, `views.fence`), the weight's gradient
-    too where the step trains it, the hook's read (stored in float32 there) fenced with it as the cotangent
-    was: bitwise the step as written (`jax.jit`)."""
+    differentiated through its compile point (`dew.jit`): its rows' cotangent, shaped back to `[batch,
+    sequence, hidden]` before its consumers read it (a residual's contribution added, the sum scaled by its
+    row's scale, narrowed), runs them as its input gradient's epilogue, each consumer and side taken through
+    the rows' view (`algebra.hooked`), the residual read as it is held and widened in the hook, on an H100's
+    launch interpreted, one device's or each device's own rows where a mesh splits the batch, or the batch and
+    the sequence both (each side handed the map in the view and merged on each device's own rows), traced as a
+    trainer's step traces it (`sharded.layer_scope`: a run's layout, which maps the projection per shard,
+    `projections.mapped_shards`, its weight gathered in the map, the kernel the selector's), its input's
+    cotangent read through the reverse tying it to its weight's (`derivatives.formed_together`,
+    `views.fence`), the weight's gradient too where the step trains it, the hook's read (stored in float32
+    there) fenced with it as the cotangent was: bitwise the step as written (`jax.jit`)."""
     import contextlib
 
     from sharded import layer_scope
@@ -321,6 +321,12 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
                  if isinstance(each.op, grouped_matmul.MosaicGmm)
                  and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
     assert epilogues == {batch * sequence // devices}, launches
+    # The residual's contribution read as the step holds it (bf16) and widened in the hook, beside the row
+    # scale's fp32: never written widened before the launch reads it.
+    hooked_sides = [each.arguments.arguments.get("epilogue_operands", ()) for each in launches
+                    if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    read = {jnp.dtype(side.dtype) for sides in hooked_sides if len(sides) == 2 for side in sides}
+    assert read == {jnp.dtype(bf16), jnp.dtype(f32)}, read
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
     if trained:
