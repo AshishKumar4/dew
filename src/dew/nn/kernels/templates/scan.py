@@ -11,13 +11,13 @@ Interpreted, the scan is XLA's (`lax.associative_scan`)."""
 import dataclasses
 import functools
 import operator
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src.lib.mlir.dialects import math as mlir_math, nvvm
+from jax._src.lib.mlir.dialects import llvm, math as mlir_math, nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental.mosaic.gpu import fragmented_array as fa, utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
@@ -98,157 +98,373 @@ def together_scratch(count: int):
     return plgpu.SMEM((count, THREADS // WARP), jnp.float32)
 
 
-def ranked_scratch(bits: int):
-    """The shared memory `ranked`'s warps exchange their counts through: a decision's `2^bits - 1`
-    candidates' counts two to a word (`_count_words`) a warp, two decisions' apart (`Ranked.parity`), so one
-    barrier a decision orders its writes before its reads and the next decision's writes after them."""
-    return plgpu.SMEM((2, _count_words(bits), THREADS // WARP), jnp.int32)
+RADIX_BINS = 256
+"""The 8-bit digits a radix selection counts in shared memory (`radix_scratch`), four passes for a 32-bit
+order key (`RADIX_SHIFTS`)."""
+
+RADIX_SHIFTS = (24, 16, 8, 0)
+"""The 8-bit passes of a 32-bit order key from most-significant byte to least."""
+
+_RADIX_WARPS = RADIX_BINS
+_RADIX_PICK = RADIX_BINS + THREADS // WARP
+_SIGN_BIT = -(1 << 31)
 
 
-def _count_words(bits: int) -> int:
-    """The 32-bit words a decision's `2^bits - 1` candidates' counts take, two 16-bit counts a word."""
-    return (1 << bits) // 2
+def radix_scratch():
+    """The shared memory an 8-bit radix selection exchanges its histogram, warp prefixes and chosen digit
+    through: 256 bin counts, 4 warp prefix totals and 2 broadcast scalars (`(chosen_digit, remaining)`)."""
+    return plgpu.SMEM((RADIX_BINS + 8,), jnp.int32)
+
+
+def _pick_bin_jax(hist: jax.Array, rem: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The largest digit `d` in `[0, 255]` whose descending suffix sum reaches `rem`, and the remaining rank
+    within that digit (`rem` minus counts strictly above `d`)."""
+    desc = hist[::-1]
+    after = jnp.cumsum(desc, dtype=jnp.int32)
+    before = after - desc
+    at = jnp.argmax((before < rem) & (rem <= after)).astype(jnp.int32)
+    return jnp.int32(RADIX_BINS - 1) - at, rem - before[at]
+
+
+def _unsigned_order_jax(keys: jax.Array) -> jax.Array:
+    """Signed 32-bit order keys mapped monotonically to unsigned 32-bit order keys (sign bit flipped)."""
+    return jax.lax.bitcast_convert_type(keys, jnp.uint32) ^ jnp.uint32(0x80000000)
+
+
+def _hist_jax(u: jax.Array, pref: jax.Array, shift: int) -> jax.Array:
+    """256-bin histogram of byte `shift` of unsigned order keys `u` matching `pref` above `shift + 8`."""
+    active = jnp.ones(u.shape, jnp.bool_) if shift == 24 else ((u ^ pref) < jnp.uint32(1 << (shift + 8)))
+    digits = ((u >> jnp.uint32(shift)) & jnp.uint32(0xFF)).astype(jnp.int32)
+    return jnp.zeros((RADIX_BINS,), jnp.int32).at[digits].add(active.astype(jnp.int32))
+
+
+def radix_top_k(held: jax.Array, top_k: int, exchanged, *, mask_least: bool = False,
+                interpret: bool = False) -> jax.Array:
+    """The `int8` `[T]` top-`k` selection mask of signed 32-bit order keys `held` in `blocked(T)`'s layout,
+    found in four 8-bit shared-memory histogram passes (`RADIX_SHIFTS`) with warp-aggregated `match.any.sync`
+    updates and one integer tie-prefix pass (no sort, no per-lane threshold or scan vectors). With
+    `mask_least`, entries at `INT32_MIN` (forbidden entries and padding) are never selected."""
+    if interpret:
+        u = _unsigned_order_jax(held)
+        pref = jnp.uint32(0)
+        rem = jnp.int32(top_k)
+        for shift in RADIX_SHIFTS:
+            chosen, rem = _pick_bin_jax(_hist_jax(u, pref, shift), rem)
+            pref = pref | (chosen.astype(jnp.uint32) << jnp.uint32(shift))
+        above, tied = u > pref, u == pref
+        counts = tied.astype(jnp.int32)
+        ahead = jnp.cumsum(counts) - counts
+        taken = above | (tied & (ahead < rem))
+        if mask_least:
+            taken = taken & (u != jnp.uint32(0))
+        return taken.astype(jnp.int8)
+    layout = blocked(held.shape[0])
+    selected: Callable[..., jax.Array] = plgpu.inline_mgpu(
+        arg_types=(layout, plgpu.RefType()),
+        return_type=plgpu.ShapeDtypeStruct(held.shape, jnp.dtype(jnp.int8), layout=layout),
+    )(RadixTopK(top_k, mask_least))
+    return selected(held, exchanged)
+
+
+def radix_zero(exchanged, *, interpret: bool = False) -> None:
+    """Clear the 256 shared-memory histogram bins in `exchanged` (`radix_scratch`) and synchronize."""
+    if interpret:
+        exchanged[:RADIX_BINS] = jnp.zeros((RADIX_BINS,), jnp.int32)
+        return
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=())(RadixZero())(exchanged)
+
+
+def radix_count(held: jax.Array, prefix: jax.Array, shift: int, exchanged, *,
+                interpret: bool = False) -> None:
+    """Accumulate `held`'s byte-`shift` digits (matching unsigned `prefix` above `shift + 8`) into `exchanged`
+    with no trailing barrier, so a tiled row sums all tiles into one histogram before `radix_pick`."""
+    if interpret:
+        u = _unsigned_order_jax(held)
+        pref = jax.lax.bitcast_convert_type(prefix, jnp.uint32)
+        exchanged[:RADIX_BINS] = exchanged[:RADIX_BINS] + _hist_jax(u, pref, shift)
+        return
+    layout, scalar = blocked(held.shape[0]), plgpu.Layout.WG_SPLAT(())
+    plgpu.inline_mgpu(arg_types=(layout, scalar, plgpu.RefType()), return_type=())(
+        RadixCount(shift))(held, prefix, exchanged)
+
+
+def radix_pick(prefix: jax.Array, rem: jax.Array, shift: int, exchanged, *, zero_next: bool,
+               interpret: bool = False) -> tuple[jax.Array, jax.Array]:
+    """Choose the next 8-bit digit of the k-th key from `exchanged`, returning `(next_prefix, new_rem)` as
+    `int32` scalars and optionally zeroing the histogram for the next pass before the exit barrier."""
+    if interpret:
+        chosen, new_rem = _pick_bin_jax(exchanged[:RADIX_BINS], rem)
+        if zero_next:
+            exchanged[:RADIX_BINS] = jnp.zeros((RADIX_BINS,), jnp.int32)
+        pref = (jax.lax.bitcast_convert_type(prefix, jnp.uint32)
+                | (chosen.astype(jnp.uint32) << jnp.uint32(shift)))
+        return jax.lax.bitcast_convert_type(pref, jnp.int32), new_rem
+    scalar = plgpu.Layout.WG_SPLAT(())
+    out_scalar = plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar)
+    picked: Callable[..., tuple[jax.Array, jax.Array]] = plgpu.inline_mgpu(
+        arg_types=(scalar, scalar, plgpu.RefType()), return_type=(out_scalar, out_scalar),
+    )(RadixPick(shift, zero_next))
+    return picked(prefix, rem, exchanged)
+
+
+def radix_tie_mask(held: jax.Array, prefix: jax.Array, room: jax.Array, before: jax.Array, exchanged, *,
+                   mask_least: bool = False, interpret: bool = False) -> tuple[jax.Array, jax.Array]:
+    """Emit the `int8` `[T]` selection mask for one tile of signed 32-bit order keys `held` against unsigned
+    threshold `prefix`, tie quota `room` and prior tie count `before`, returning `(mask, past_before)`."""
+    if interpret:
+        u = _unsigned_order_jax(held)
+        pref = jax.lax.bitcast_convert_type(prefix, jnp.uint32)
+        above, tied = u > pref, u == pref
+        counts = tied.astype(jnp.int32)
+        ahead = before + jnp.cumsum(counts) - counts
+        past = before + jnp.sum(counts, dtype=jnp.int32)
+        taken = above | (tied & (ahead < room))
+        if mask_least:
+            taken = taken & (u != jnp.uint32(0))
+        return taken.astype(jnp.int8), past
+    layout, scalar = blocked(held.shape[0]), plgpu.Layout.WG_SPLAT(())
+    emitted: Callable[..., tuple[jax.Array, jax.Array]] = plgpu.inline_mgpu(
+        arg_types=(layout, scalar, scalar, scalar, plgpu.RefType()),
+        return_type=(plgpu.ShapeDtypeStruct(held.shape, jnp.dtype(jnp.int8), layout=layout),
+                     plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar)),
+    )(RadixTieMask(mask_least))
+    return emitted(held, prefix, room, before, exchanged)
 
 
 @dataclasses.dataclass(frozen=True)
-class Ranked:
-    """One decision of a row's rank search (`ranked`): `bits` bits of a bound from bit `shift`, its `2^bits -
-    1` candidates `base ^ (v << shift)` (v from 1, each bit not yet decided a zero of `base`, so the xor sets
-    it) counted together, of keys at or above each (the row's k-th largest key, `base` its threshold so
-    far). `parity` the scratch row it exchanges through (`ranked_scratch`), the decisions' alternately. A
-    form of its own type, keyed by its fields (`kept_lowerings`)."""
+class RadixTopK:
+    """`radix_top_k`'s body (`plgpu.inline_mgpu`'s). Keyed by `(top_k, mask_least)` (`kept_lowerings`)."""
+
+    top_k: int
+    mask_least: bool
+
+    def __call__(self, ctx, held, exchanged):
+        del ctx
+        return _radix_top_k(held, self.top_k, exchanged, self.mask_least)
+
+
+@dataclasses.dataclass(frozen=True)
+class RadixZero:
+    """`radix_zero`'s body (`plgpu.inline_mgpu`'s)."""
+
+    def __call__(self, ctx, exchanged) -> None:
+        del ctx
+        _zero_hist(exchanged, native.warpgroup_thread())
+        utils.warpgroup_barrier()
+
+
+@dataclasses.dataclass(frozen=True)
+class RadixCount:
+    """`radix_count`'s body (`plgpu.inline_mgpu`'s), keyed by byte `shift`."""
 
     shift: int
-    bits: int
-    parity: int
 
-    @property
-    def offsets(self) -> tuple[int, ...]:
-        """Each candidate's offset from `base` as a signed 32-bit integer (a sign bit set wraps)."""
-        return tuple(int(np.array(v << self.shift, np.uint32).view(np.int32))
-                     for v in range(1, 1 << self.bits))
-
-    def __call__(self, ctx, held, base, bound, exchanged):
+    def __call__(self, ctx, held, prefix, exchanged) -> None:
         del ctx
-        return _ranked(held, base, bound, exchanged, self)
-
-
-def ranked(held: jax.Array, base: jax.Array, bound: jax.Array, exchanged, decision: Ranked, *,
-           interpret: bool = False) -> jax.Array:
-    """How many of `decision`'s candidates meet `bound` (the row's count of keys at or above one reaching
-    it), int32 `[T]` in `blocked(T)`'s layout, every position the same: `held` the row's int32 keys, `base`
-    and `bound` each a value every position holds. Each thread counts its own positions against every
-    candidate in its registers, its warp's by its hardware reduction (`redux.sync`), and the four warps'
-    through `exchanged` (`ranked_scratch`) across one barrier (`counted`'s counts): a decision of `bits` bits,
-    against a barrier and an exchange each bit (`summed`'s)."""
-    if interpret:
-        met = [jnp.sum(held >= base ^ offset) >= bound[0] for offset in decision.offsets]
-        return jnp.full(held.shape, sum(m.astype(jnp.int32) for m in met), jnp.int32)
-    layout = blocked(held.shape[0])
-    found: Callable[..., jax.Array] = plgpu.inline_mgpu(
-        arg_types=(layout, layout, layout, plgpu.RefType()),
-        return_type=plgpu.ShapeDtypeStruct(held.shape, jnp.dtype(jnp.int32), layout=layout),
-    )(decision)
-    return found(held, base, bound, exchanged)
-
-
-def counted(held: jax.Array, base: jax.Array, exchanged, decision: Ranked, *,
-            interpret: bool = False) -> tuple[jax.Array, ...]:
-    """The keys of `held` at or above each of `decision`'s candidates `base ^ (v << shift)`, v from 1, each an
-    int32 scalar every thread holds: `ranked`'s counts before its bound, of a block's keys, which a row
-    walked in blocks sums over them before its decision (`rows.map_row_tiles`). `held` the block's int32 keys
-    `[T]` in `blocked(T)`'s layout, `base` a value every position holds; its warps' counts exchanged through
-    `exchanged` (`ranked_scratch`) at `decision`'s parity, which successive calls alternate."""
-    if interpret:
-        return tuple(jnp.sum(held >= base ^ offset, dtype=jnp.int32) for offset in decision.offsets)
-    layout, scalar = blocked(held.shape[0]), plgpu.Layout.WG_SPLAT(())
-    found: Callable[..., tuple[jax.Array, ...]] = plgpu.inline_mgpu(
-        arg_types=(layout, layout, plgpu.RefType()),
-        return_type=tuple(plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar)
-                          for _ in decision.offsets),
-    )(Counted(decision))
-    return found(held, base, exchanged)
+        lane = arith.remui(native.warpgroup_thread(), native.i32(WARP))
+        u_keys = _unsigned_keys(held)
+        _accumulate_hist(u_keys, prefix.registers.flat[0], self.shift, exchanged, lane)
 
 
 @dataclasses.dataclass(frozen=True)
-class Counted:
-    """`counted`'s body (`plgpu.inline_mgpu`'s): its decision's counts (`_counts`), each a scalar. A form of
-    its own type, keyed by its fields (`kept_lowerings`)."""
+class RadixPick:
+    """`radix_pick`'s body (`plgpu.inline_mgpu`'s), keyed by `(shift, zero_next)`."""
 
-    decision: Ranked
+    shift: int
+    zero_next: bool
 
-    def __call__(self, ctx, held, base, exchanged):
+    def __call__(self, ctx, prefix, rem, exchanged):
         del ctx
-        return tuple(fa.FragmentedArray.splat(count, (), is_signed=True)
-                     for count in _counts(held, base, exchanged, self.decision))
+        tid = native.warpgroup_thread()
+        lane = arith.remui(tid, native.i32(WARP))
+        warp = arith.divui(tid, native.i32(WARP))
+        chosen, new_rem = _select_bin(exchanged, rem.registers.flat[0], tid, lane, warp,
+                                      zero_next=self.zero_next)
+        shifted = arith.shli(chosen, native.i32(self.shift)) if self.shift else chosen
+        next_prefix = arith.ori(prefix.registers.flat[0], shifted)
+        return (fa.FragmentedArray.splat(next_prefix, (), is_signed=True),
+                fa.FragmentedArray.splat(new_rem, (), is_signed=True))
 
 
-def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.FragmentedArray, exchanged,
-            decision: Ranked):
-    """`ranked` in Mosaic GPU's terms: the candidates whose count (`_counts`) reaches `bound`."""
-    i32 = ir.IntegerType.get_signless(32)
-    [keys] = held.registers.flat
-    limit = vector.extract(bound.registers.flat[0], [], [0])
-    met = native.i32(0)
-    for reaching in _counts(held, base, exchanged, decision):
-        met = arith.addi(met, arith.extui(i32, arith.cmpi(arith.CmpIPredicate.sge, reaching, limit)))
-    spread = vector.broadcast(ir.VectorType(keys.type), met)
-    return fa.FragmentedArray(_registers=np.array([spread], dtype=object).reshape(held.registers.shape),
-                              _layout=held.layout, _is_signed=True)
+@dataclasses.dataclass(frozen=True)
+class RadixTieMask:
+    """`radix_tie_mask`'s body (`plgpu.inline_mgpu`'s), keyed by `mask_least`."""
+
+    mask_least: bool
+
+    def __call__(self, ctx, held, prefix, room, before, exchanged):
+        del ctx
+        tid = native.warpgroup_thread()
+        lane = arith.remui(tid, native.i32(WARP))
+        warp = arith.divui(tid, native.i32(WARP))
+        u_keys = _unsigned_keys(held)
+        mask, past = _emit_tie_mask(u_keys, held.layout, prefix.registers.flat[0], room.registers.flat[0],
+                                    before.registers.flat[0], exchanged, lane, warp, self.mask_least,
+                                    sync_after=True)
+        return mask, fa.FragmentedArray.splat(past, (), is_signed=True)
 
 
-def _counts(held: fa.FragmentedArray, base: fa.FragmentedArray, exchanged,
-            decision: Ranked) -> list[ir.Value]:
-    """The warpgroup's count of `held`'s keys at or above each of `decision`'s candidates, an i32 each every
-    thread holds, v from 1. A candidate `base ^ (v << shift)` is `base + (v << shift)`, its bits below
-    `shift + bits` `base`'s zeros: a key at or above `base` meets it where `(key - base) >> shift`, unsigned
-    (past `2^bits - 1` where its bits above are past `base`'s), is `v` or more. Each thread adds each of its
-    keys' candidates met, a byte a candidate, as one 64-bit thermometer (`v` bytes of ones from the lowest);
-    its warp sums the bytes two to a word by its hardware reduction (`redux.sync`, one instruction a word
-    where a butterfly shuffles five times), and the four warps' through `exchanged` (`ranked_scratch`) across
-    one barrier. Its keys compared signed: their difference is their offset order's (the sign bit flipped),
-    so no flipped copy of the row's keys is held across decisions."""
-    i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
+def _unsigned_keys(held: fa.FragmentedArray) -> list[ir.Value]:
+    """Extract a thread's signed 32-bit order keys as unsigned 32-bit order keys (sign bit flipped)."""
     [keys] = held.registers.flat
     count = ir.VectorType(keys.type).shape[0]
-    candidates = (1 << decision.bits) - 1
-    # A thread's count of a candidate's keys a byte of its thermometers' sum; a block's a 16-bit half word.
-    assert count < 256 and candidates < 8 and count * THREADS < 1 << 16, (count, decision.bits)
+    sign_bit = native.i32(_SIGN_BIT)
+    return [arith.xori(vector.extract(keys, [], [i]), sign_bit) for i in range(count)]
 
-    origin = vector.extract(base.registers.flat[0], [], [0])
-    ones = arith.constant(i64, sum(1 << (8 * at) for at in range(candidates)))
-    summed = arith.constant(i64, 0)
-    for i in range(count):
-        key = vector.extract(keys, [], [i])
-        met = arith.minui(arith.shrui(arith.subi(key, origin), native.i32(decision.shift)),
-                          native.i32(candidates))
-        met = arith.select(arith.cmpi(arith.CmpIPredicate.sge, key, origin), met, native.i32(0))
-        # `met` bytes of ones: the thermometer of `candidates` ones less its top `candidates - met` bytes.
-        unmet = arith.extui(i64, arith.shli(arith.subi(native.i32(candidates), met), native.i32(3)))
-        summed = arith.addi(summed, arith.shrui(ones, unmet))
 
-    # Its candidates' counts two to a word, 16 bits each: a warpgroup's 128 threads' bytes sum within them.
-    def byte(at: int) -> ir.Value:
-        shifted = arith.shrui(summed, arith.constant(i64, 8 * at))
-        return arith.trunci(i32, arith.andi(shifted, arith.constant(i64, 0xFF)))
+def _zero_hist(exchanged, tid: ir.Value) -> None:
+    """Store zero to each thread's two slots of the 256-bin shared histogram (`tid` and `tid + 128`)."""
+    zero = native.i32(0)
+    memref.store(zero, exchanged, native.indexed(tid))
+    memref.store(zero, exchanged, native.indexed(arith.addi(tid, native.i32(THREADS))))
 
-    words = [arith.ori(byte(2 * word), arith.shli(byte(2 * word + 1), native.i32(16)))
-             for word in range(_count_words(decision.bits))]
-    warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
-    for slot, word in enumerate(words):
-        total = utils.redux(word, native.i32(-1), fa.ReductionKind.ADD)
-        # Every lane of a warp holds its total; one of them writes it, the word's one writer.
-        with utils.single_thread(utils.ThreadSubset.WARP):
-            memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
+
+def _warpgroup_int_prefix(value: ir.Value, scratch_ref, offset: int, lane: ir.Value,
+                          warp: ir.Value) -> tuple[ir.Value, ir.Value]:
+    """Exclusive warpgroup prefix sum and total of a per-thread `i32` `value`, exchanging 4 warp totals
+    through `scratch_ref[offset .. offset + 3]` across one barrier."""
+    running = value
+    for distance in (1, 2, 4, 8, 16):
+        other = nvvm.shfl_sync(native.i32(-1), running, native.i32(distance), native.i32(0),
+                               nvvm.ShflKind.up)
+        has = arith.cmpi(arith.CmpIPredicate.uge, lane, native.i32(distance))
+        running = arith.select(has, arith.addi(running, other), running)
+    within = arith.subi(running, value)
+    with utils.when(arith.cmpi(arith.CmpIPredicate.eq, lane, native.i32(WARP - 1))):
+        memref.store(running, scratch_ref, native.indexed(arith.addi(native.i32(offset), warp)))
     utils.warpgroup_barrier()
-    reached = []
-    for slot in range(len(words)):
-        total = memref.load(exchanged, native.indexed(decision.parity, slot, 0))
-        for other in range(1, THREADS // WARP):
-            total = arith.addi(total, memref.load(exchanged, native.indexed(decision.parity, slot, other)))
-        reached.extend(arith.andi(arith.shrui(total, native.i32(16 * half)), native.i32(0xFFFF))
-                       for half in range(2) if 2 * slot + half + 1 <= candidates)
-    return reached
+    warps = [memref.load(scratch_ref, native.indexed(offset + w)) for w in range(THREADS // WARP)]
+    before_warp = native.i32(0)
+    accum = native.i32(0)
+    for w in range(THREADS // WARP):
+        is_w = arith.cmpi(arith.CmpIPredicate.eq, warp, native.i32(w))
+        before_warp = arith.select(is_w, accum, before_warp)
+        accum = arith.addi(accum, warps[w])
+    return arith.addi(before_warp, within), accum
+
+
+def _accumulate_hist(u_keys: Sequence[ir.Value], prefix: ir.Value, shift: int, exchanged,
+                     lane: ir.Value) -> None:
+    """Accumulate `u_keys`' byte-`shift` digits into `exchanged[0..255]` using convergent warp-aggregated
+    `match.any.sync` + `red.shared::cta.add.u32` (one shared atomic per distinct digit in a warp, with
+    `has_side_effects=True`, `convergent=True`, and `~{memory}` clobber; plus a convergent uniform warp
+    ballot skip via `utils.inline_ptx` in passes below byte 24)."""
+    i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
+    void = ir.Type.parse("!llvm.void")
+    hist_base = llvm.ptrtoint(i64, utils.memref_ptr(exchanged))
+    if shift == 24:
+        ptx = ("{ .reg .b32 m, c, l; .reg .u64 addr; .reg .pred p;"
+               " match.any.sync.b32 m, $0, 0xffffffff;"
+               " popc.b32 c, m;"
+               " bfind.u32 l, m;"
+               " setp.eq.u32 p, $1, l;"
+               " mad.wide.u32 addr, $0, 4, $2;"
+               " @p red.shared::cta.add.u32 [addr], c; }")
+        for u in u_keys:
+            digit = arith.shrui(u, native.i32(24))
+            llvm.inline_asm(void, [digit, lane, hist_base], ptx, "r,r,l,~{memory}",
+                            has_side_effects=True, convergent=True)
+        return
+    span = native.i32(1 << (shift + 8))
+    mask_ff = native.i32(0xFF)
+    ptx_ballot = "{ .reg .pred pm; setp.ne.u32 pm, $1, 0; vote.sync.ballot.b32 $0, pm, 0xffffffff; }"
+    ptx_masked = ("{ .reg .b32 tag, m, c, l; .reg .u64 addr; .reg .pred p;"
+                  " selp.u32 tag, $1, 256, $0;"
+                  " match.any.sync.b32 m, tag, 0xffffffff;"
+                  " popc.b32 c, m;"
+                  " bfind.u32 l, m;"
+                  " setp.eq.and.u32 p, $2, l, $0;"
+                  " mad.wide.u32 addr, tag, 4, $3;"
+                  " @p red.shared::cta.add.u32 [addr], c; }")
+    for u in u_keys:
+        match = arith.cmpi(arith.CmpIPredicate.ult, arith.xori(u, prefix), span)
+        # Convergent uniform warp ballot: skip the entire warp when no lane holds a key under `prefix`.
+        act = utils.inline_ptx(ptx_ballot, arith.extui(i32, match), result_types=i32, convergent=True)
+        with utils.when(arith.cmpi(arith.CmpIPredicate.ne, act, native.i32(0))):
+            digit = (arith.andi(arith.shrui(u, native.i32(shift)), mask_ff) if shift
+                     else arith.andi(u, mask_ff))
+            llvm.inline_asm(void, [match, digit, lane, hist_base], ptx_masked, "b,r,r,l,~{memory}",
+                            has_side_effects=True, convergent=True)
+
+
+def _select_bin(exchanged, rem: ir.Value, tid: ir.Value, lane: ir.Value, warp: ir.Value, *,
+                zero_next: bool) -> tuple[ir.Value, ir.Value]:
+    """Scan `exchanged[0..255]` in descending order across 128 threads (2 bins per thread) to find the unique
+    digit where the suffix sum crosses `rem`, returning `(chosen_digit, new_rem)` to every thread."""
+    utils.warpgroup_barrier()
+    two_tid = arith.shli(tid, native.i32(1))
+    b0 = arith.subi(native.i32(RADIX_BINS - 1), two_tid)
+    b1 = arith.subi(native.i32(RADIX_BINS - 2), two_tid)
+    c0 = memref.load(exchanged, native.indexed(b0))
+    c1 = memref.load(exchanged, native.indexed(b1))
+    before_pair, _ = _warpgroup_int_prefix(arith.addi(c0, c1), exchanged, _RADIX_WARPS, lane, warp)
+    after_c0 = arith.addi(before_pair, c0)
+    after_c1 = arith.addi(after_c0, c1)
+    hit = arith.andi(arith.cmpi(arith.CmpIPredicate.slt, before_pair, rem),
+                     arith.cmpi(arith.CmpIPredicate.sle, rem, after_c1))
+    with utils.when(hit):
+        in_c0 = arith.cmpi(arith.CmpIPredicate.sge, after_c0, rem)
+        chosen = arith.select(in_c0, b0, b1)
+        new_rem = arith.select(in_c0, arith.subi(rem, before_pair), arith.subi(rem, after_c0))
+        memref.store(chosen, exchanged, native.indexed(_RADIX_PICK))
+        memref.store(new_rem, exchanged, native.indexed(_RADIX_PICK + 1))
+    if zero_next:
+        # `_warpgroup_int_prefix`'s barrier completed every read of `exchanged[0..255]`, so clearing the bins
+        # before the broadcast barrier prepares the next pass with no extra synchronization.
+        _zero_hist(exchanged, tid)
+    utils.warpgroup_barrier()
+    return (memref.load(exchanged, native.indexed(_RADIX_PICK)),
+            memref.load(exchanged, native.indexed(_RADIX_PICK + 1)))
+
+
+def _emit_tie_mask(u_keys: Sequence[ir.Value], layout, prefix: ir.Value, room: ir.Value, before: ir.Value,
+                   exchanged, lane: ir.Value, warp: ir.Value, mask_least: bool, *,
+                   sync_after: bool) -> tuple[fa.FragmentedArray, ir.Value]:
+    """Emit `int8` selection mask in `layout` for `u_keys` against unsigned threshold `prefix`, tie quota
+    `room`, and prior tie count `before`, returning `(mask, before + total_ties)`."""
+    i8, i32 = ir.IntegerType.get_signless(8), ir.IntegerType.get_signless(32)
+    zero = native.i32(0)
+    my_ties = zero
+    for u in u_keys:
+        my_ties = arith.addi(my_ties, arith.extui(i32, arith.cmpi(arith.CmpIPredicate.eq, u, prefix)))
+    before_thread, tile_ties = _warpgroup_int_prefix(my_ties, exchanged, _RADIX_WARPS, lane, warp)
+    if sync_after:
+        utils.warpgroup_barrier()
+    tie_cursor = arith.addi(before, before_thread)
+    out_elems = []
+    for u in u_keys:
+        gt = arith.cmpi(arith.CmpIPredicate.ugt, u, prefix)
+        eq = arith.cmpi(arith.CmpIPredicate.eq, u, prefix)
+        take_tie = arith.andi(eq, arith.cmpi(arith.CmpIPredicate.slt, tie_cursor, room))
+        tie_cursor = arith.addi(tie_cursor, arith.extui(i32, eq))
+        take = arith.ori(gt, take_tie)
+        if mask_least:
+            take = arith.andi(take, arith.cmpi(arith.CmpIPredicate.ne, u, zero))
+        out_elems.append(arith.extui(i8, take))
+    vec_type = ir.VectorType.get((len(u_keys),), i8)
+    packed = vector.from_elements(vec_type, out_elems)
+    return (fa.FragmentedArray(_registers=np.array([packed], dtype=object), _layout=layout, _is_signed=True),
+            arith.addi(before, tile_ties))
+
+
+def _radix_top_k(held: fa.FragmentedArray, top_k: int, exchanged, mask_least: bool) -> fa.FragmentedArray:
+    """`radix_top_k` in Mosaic GPU's terms: four 8-bit SMEM histogram passes plus one integer tie-prefix pass
+    in registers, holding only the thread's keys and scalar state."""
+    tid = native.warpgroup_thread()
+    lane = arith.remui(tid, native.i32(WARP))
+    warp = arith.divui(tid, native.i32(WARP))
+    u_keys = _unsigned_keys(held)
+    _zero_hist(exchanged, tid)
+    utils.warpgroup_barrier()
+    prefix, rem = native.i32(0), native.i32(top_k)
+    for shift in RADIX_SHIFTS:
+        _accumulate_hist(u_keys, prefix, shift, exchanged, lane)
+        chosen, rem = _select_bin(exchanged, rem, tid, lane, warp, zero_next=shift > 0)
+        shifted = arith.shli(chosen, native.i32(shift)) if shift else chosen
+        prefix = arith.ori(prefix, shifted)
+    mask, _ = _emit_tie_mask(u_keys, held.layout, prefix, rem, native.i32(0), exchanged, lane, warp,
+                             mask_least, sync_after=False)
+    return mask
 
 
 def log_scratch():
