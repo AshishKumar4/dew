@@ -515,6 +515,24 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         loss(centering, params, {key: value for key, value in batch.items() if key != HEAD_IDS_KEY})
 
 
+def test_a_packed_rollout_batch_counts_its_chains_and_sampled_ids_as_its_scorer_lays_them_out():
+    """A packed rollout batch (`pack`), which holds no text field, counts its tokens as the scorer lays its
+    rows out (`packed_coordinates`): each chain's real inputs (`real_lengths`, a chain's prompt and sampled
+    ids, as a step's work counts them) and each row's sampled ids, the targets its loss scores
+    (`scored_tokens`), none of a prompt's (row 17565: both read a text field, refusing a PPO actor's step)."""
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+
+    calls = (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),
+             Call((4, 5), (6, 7, 1), (-0.5,) * 3, "stop", 0), Call((1, 2), (3,), (-1.5,), "stop", 0))
+    packed = pack([Session("t", str(group), group, 0, (call,), Status.COMPLETED, 1.0)
+                   for group, call in enumerate(calls)], 16, rows=2)
+    objective = GRPOObjective(TinyHead(vocab_size=VOCAB), 15)
+    lengths = sorted(len(call.prompt) + len(call.tokens) for call in calls)
+    np.testing.assert_array_equal(np.sort(objective.real_lengths(packed)), lengths)
+    scored = objective.scored_tokens(packed)
+    assert scored.shape == (2,) and int(scored.sum()) == sum(len(call.tokens) for call in calls), scored
+
+
 def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     """A session's calls recording their sampler's heads (`Draw.head_ids`, `head_log_probs`) pack them at
     their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a

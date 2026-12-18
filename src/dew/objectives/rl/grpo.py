@@ -20,9 +20,10 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.artifacts import TokenScores
-from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, thaw
+from dew.batch import COORDINATES_FIELD, SEGMENTS_FIELD, Variables, loop_passes_given, thaw
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
 from dew.layout import real_slots
@@ -299,6 +300,17 @@ class GRPOObjective(TokenScorer):
         # Halved before it is squared out: k2 is representable wherever its log-ratio's square halved is.
         terms = k3_kl(policy, reference) if self.kl_term == "k3" else delta * (0.5 * delta)
         return Ratio(weighted_total(terms, weights)[0], mass)
+
+    def _token_geometry(self, batch) -> tuple[np.ndarray, dict]:
+        """A packed rollout batch's ids (`IDS_KEY`) and its layout as the scorer reads it
+        (`packed_coordinates`: its documents, positions and the shared prompts its chains continue), from
+        which the host counts its real tokens, its documents' and the step's work (`real_lengths`, the FLOP
+        geometry); the batch holds no text field (a PPO actor's step read it as one, row 17565)."""
+        return np.asarray(batch[IDS_KEY]), {COORDINATES_FIELD: packed_coordinates(batch)}
+
+    def scored_tokens(self, batch) -> np.ndarray:
+        """Each row's targets the loss scores: its sampled ids (`RESPONSE_MASK_KEY`), no prompt's."""
+        return np.sum(np.asarray(batch[RESPONSE_MASK_KEY]) != 0, axis=-1, dtype=np.int64)
 
     def packed_log_probs(self, params: Variables, batch, *, progress: Progress = END) -> jax.Array:
         """Return each packed id's log-probability given its own chain's prefix, placed by `onto_ids`, the
