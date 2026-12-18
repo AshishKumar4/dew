@@ -311,21 +311,30 @@ def _assert_gated_gbdt_calibrator() -> None:
     # Canonical Work counters (pure TF32, NVFP4_K96, unsupported demand refusal, per-launch ratios).
     tf32_s, tf32_f = facts.extract_residual_features(
         "b300",
-        [{"work": facts.Work(tf32_flops=1.0e14, device_bytes=1.0e6), "programs": 148, "resident": 1}],
+        [
+            {
+                "work": facts.Work(tf32_flops=1.0e14, device_bytes=1.0e6),
+                "programs": 148,
+                "resident": 1,
+                "warps": 8.0,
+            }
+        ],
     )
     assert tf32_s > 0.0 and tf32_f[3] == 0.0 and tf32_f[5] > 0.999 and tf32_f[8] > 0.0
     k96_s, k96_f = facts.extract_residual_features(
         "b300",
-        [{"work": facts.Work(nvfp4_k96_flops=1.0e15), "programs": 148, "resident": 1}],
+        [{"work": facts.Work(nvfp4_k96_flops=1.0e15), "programs": 148, "resident": 1, "warps": 8.0}],
     )
     assert k96_s > 0.0 and k96_f[4] > 0.999 and k96_f[16] > 0.999
     with pytest.raises(ValueError):
         facts.extract_residual_features(
-            "a100-80", [{"work": facts.Work(fp8_flops=1.0e12), "programs": 108, "resident": 1}]
+            "a100-80",
+            [{"work": facts.Work(fp8_flops=1.0e12), "programs": 108, "resident": 1, "warps": 8.0}],
         )
     with pytest.raises(ValueError):
         facts.extract_residual_features(
-            "b200", [{"work": facts.Work(nvfp4_k96_flops=1.0e12), "programs": 148, "resident": 1}]
+            "b200",
+            [{"work": facts.Work(nvfp4_k96_flops=1.0e12), "programs": 148, "resident": 1, "warps": 8.0}],
         )
     _, het_f = facts.extract_residual_features(
         "b300",
