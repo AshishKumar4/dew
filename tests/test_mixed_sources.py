@@ -132,6 +132,11 @@ READS = {
         "kind": "anchored", "partial": True, "shifted": True, "rows": 64, "lead": (2, 4)},
     "anchored, seventeen sources, the last a partial offset, shifting its stream": {
         "kind": "anchored", "partial": True, "shifted": True, "sources": 17, "rows": 16, "lead": (2, 4)},
+    # Every row's weights (a pass's): forward and reverse each one row walk (`rows.row_walk`), a row's sums
+    # together, the reverse's table gradients a program's sums in shared memory.
+    "anchored, every row's weights, one walk each way": {"kind": "anchored", "shared": True, "lead": (9,)},
+    "anchored, every row's weights, a partial offset shifting its stream": {
+        "kind": "anchored", "partial": True, "shifted": True, "valid": True, "shared": True, "lead": (9,)},
 }
 
 

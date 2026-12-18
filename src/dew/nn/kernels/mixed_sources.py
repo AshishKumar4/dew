@@ -479,10 +479,11 @@ def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, va
         if read.shifted:
             assert state is not None  # a shifted read's last source is a partial, its state read
             out = out + state
-        return ((out,),)
+        return ((out,),), ()
 
-    return rows.row_walk((*leaves, *tables), held, summed, finished, walk, width=read.width,
-                         name=f"mixed_{read.kind}", interpret=read.interpret)
+    made, _ = rows.row_walk((*leaves, *tables), held, summed, finished, walk, width=read.width,
+                            name=f"mixed_{read.kind}", interpret=read.interpret)
+    return made
 
 
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
@@ -616,6 +617,8 @@ def _reverse(read: _Read, operands, cotangents) -> tuple:
     n, shape = read.n, (_leaves(sources[0])[0].shape[0], read.width)
     mixed_bar = _zeroed(cotangents[0], shape)
     stream_bar = _zeroed(cotangents[1], shape) if read.stream else None
+    if stream_bar is None and (made := _row_reverse(read, operands, mixed_bar)) is not None:
+        return made
 
     def counts(tile: _Tile) -> tuple:
         if not tile.first:
@@ -666,6 +669,120 @@ def _reverse(read: _Read, operands, cotangents) -> tuple:
     source_bars, queries_bar, bias_bar = _reverse_walk(read, sources, weights, queries, starts, bias,
                                                        (mixed_bar, stream_bar), shares, dot_bar, rooted)
     return (source_bars, jnp.zeros_like(weights), queries_bar, starts_bar, bias_bar, known_bar,
+            None if valid is None else jnp.zeros_like(valid))
+
+
+def _row_reverse(read: _Read, operands, mixed_bar) -> tuple | None:
+    """`_reverse` in one launch where its row weights are every row's (`[1, r]`: a read's pass's) and a
+    warpgroup walks its rows whole (`rows.row_walk`; None where not): a row's sums (each source's square,
+    query dot, dot with the cotangent and, anchored, with its bias times the cotangent) summed together, its
+    shares' and scores' cotangents a row's scalars, and each source's cotangent from its tiles read again; the
+    query's and the bias's gradients (a source each) summed over a program's rows in shared memory (no
+    atomics), the scores' and the starts' cotangents in its registers, the programs' partials summed after
+    and spread over the table rows by their weights."""
+    sources, weights, queries, starts, bias, known, valid = operands
+    if weights.shape[0] != 1:
+        return None
+    n, leaves, width = read.n, _rowed(sources), read.width
+    tables = (weights @ queries, *((jnp.einsum("ar,rnd->and", weights, bias).reshape(1, n * width),)
+                                   if read.anchored else ()))
+    held = (starts, *((weights @ known,) if known is not None else ()),
+            *((valid.reshape(1, n),) if valid is not None else ()))
+    kinds = 4 if read.anchored else 3
+    walk = rows.ColumnWalk(rowed=(*(1,) * len(leaves), 1, 1, *((n,) if read.anchored else ())),
+                           scalars=tuple(each.shape[1] for each in held), tables=(),
+                           outputs=tuple((1, leaf.dtype) for leaf in leaves), sums=kinds * n,
+                           accumulated=(1, *((n,) if read.anchored else ())), held=3)
+    if rows.row_walked(width, walk) is None:
+        return None
+
+    def taken(parts_read):
+        values, rest, state = _taken(sources, parts_read)
+        out_bar, query = rest[0][0], rest[1][0]
+        return values, out_bar, query, rest[2] if read.anchored else None, state
+
+    def summed(parts_read, scalars):
+        values, out_bar, query, beta, _ = taken(parts_read)
+        yield from (v * v for v in values)
+        yield from (v * query for v in values)
+        yield from (v * out_bar for v in values)
+        if beta is not None:
+            yield from (beta[s] * v * out_bar for s, v in enumerate(values))
+
+    def terms(totals, scalars):
+        """A row's scalars from its sums: each source's share, its dot's and its root's cotangents, its
+        score's and its start's."""
+        squares, dots, against = totals[:n], totals[n:2 * n], totals[2 * n:3 * n]
+        biased = totals[3 * n:] if read.anchored else None
+        omega, *given = scalars
+        known_row = given.pop(0) if known is not None else None
+        valid_row = given.pop(0) if valid is not None else None
+        reads = [valid_row[s] > 0 for s in range(n)] if valid_row is not None else None
+        inverse = [jax.lax.rsqrt(squares[s] / width + read.eps) for s in range(n)]
+        scores = [dots[s] * inverse[s] * read.factor + (known_row[s] if known_row is not None else 0.0)
+                  for s in range(n)]
+        masked = scores if reads is None else [jnp.where(reads[s], scores[s], -jnp.inf) for s in range(n)]
+        top = functools.reduce(jnp.maximum, masked)
+        exponents = [jnp.exp(score - top) for score in masked]
+        if reads is not None:
+            exponents = [jnp.where(reads[s], e, 0.0) for s, e in enumerate(exponents)]
+        total = functools.reduce(jnp.add, exponents)
+        if read.anchored:
+            total = total / (n if reads is None
+                             else functools.reduce(jnp.add, [jnp.where(r, 1.0, 0.0) for r in reads]))
+        shares = [e / total for e in exponents]
+        if read.anchored:
+            gained = [omega[s] * against[s] + biased[s] for s in range(n)]
+            omega_bar = [(shares[s] - 1.0) * against[s] for s in range(n)]
+        else:
+            gained, omega_bar = list(against), [-a for a in against]
+        mean = (functools.reduce(jnp.add, [shares[s] * gained[s] for s in range(n)])
+                / functools.reduce(jnp.add, shares))
+        score_bar = [shares[s] * (gained[s] - mean) for s in range(n)]
+        if reads is not None:
+            score_bar = [jnp.where(reads[s], bar, 0.0) for s, bar in enumerate(score_bar)]
+        dot_bar = [bar * read.factor * inverse[s] for s, bar in enumerate(score_bar)]
+        rooted = [-bar * read.factor * dots[s] * inverse[s] ** 3 / width for s, bar in enumerate(score_bar)]
+        return shares, dot_bar, rooted, score_bar, omega_bar
+
+    def kept(totals, scalars):
+        _, _, _, score_bar, omega_bar = terms(totals, scalars)
+        return (*score_bar, *omega_bar)
+
+    def finished(totals, parts_read, scalars):
+        values, out_bar, query, beta, _ = taken(parts_read)
+        omega = scalars[0]
+        shares, dot_bar, rooted, _, _ = terms(totals, scalars)
+        made, query_bar, bias_bars = [], None, []
+        for s, v in enumerate(values):
+            # The source's cotangent: its query's and bias's terms and the rest (`_reverse_walk`'s).
+            term = dot_bar[s] * query + rooted[s] * v
+            if read.anchored:
+                term = term + (shares[s] * beta[s] + (shares[s] - 1.0) * omega[s]) * out_bar
+                bias_bars.append(shares[s] * v * out_bar)
+            else:
+                term = term + (shares[s] - omega[s]) * out_bar
+            query_bar = dot_bar[s] * v if query_bar is None else query_bar + dot_bar[s] * v
+            if isinstance(sources[s], Partial):
+                # A partial source's cotangent its state's and, negated, its anchor's: its state's also the
+                # shifted stream's.
+                made += [term + out_bar if read.shifted else term, -term]
+            else:
+                made.append(term)
+        return tuple((bar,) for bar in made), (query_bar, *bias_bars)
+
+    made, partials, kept_sums = rows.row_walk(
+        (*leaves, mixed_bar, *tables), held, summed, finished, walk, width=width,
+        name=f"mixed_{read.kind}_reverse", interpret=read.interpret, keeping=(2 * n, kept))
+    places = iter(made)
+    source_bars = tuple(Partial(next(places), next(places)) if isinstance(source, Partial) else next(places)
+                        for source in sources)
+    # The programs' partials summed, then spread over the table rows by their weights.
+    queries_bar = weights.T @ jnp.sum(partials[0], axis=0)
+    bias_bar = (jnp.einsum("ar,nd->rnd", weights, jnp.sum(partials[1], axis=0)) if read.anchored else None)
+    score_sum, omega_sum = jnp.split(jnp.sum(kept_sums, axis=0), 2)
+    known_bar = None if known is None else weights.T @ score_sum[None]
+    return (source_bars, jnp.zeros_like(weights), queries_bar, omega_sum.reshape(1, n), bias_bar, known_bar,
             None if valid is None else jnp.zeros_like(valid))
 
 
