@@ -672,11 +672,14 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     written once beside each token's sum of its rounded streams' squares) and, given the next site's map
     (`table`), its product with them, its launch interpreted and XLA's arm, the latter too over a mesh
     splitting the tokens (Auto, no axes stated: XLA's program partitions itself, no map of whole rows),
-    chosen or named: the streams bitwise the mix's, the squares and the map's product within the fp32
-    reduction bound of float64's; of no tokens, empty streams and squares (XLA's arm, the rows' extents
-    stated, none inferred from an empty row)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
+    chosen or named, and over an Explicit mesh splitting the streams' features or their tokens, named (row
+    17621: its sides read on their own axes, no stream's parts merged with its split features nor its split
+    tokens flattened, the mix handed a launch's rank-2 tiles, each token's weight its own; one token's, no
+    row axis, its one row); its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its
+    dtype: the streams bitwise the mix's, the squares and the map's product within the fp32 reduction bound
+    of float64's; of no tokens, empty streams and squares (XLA's arm, the rows' extents stated, none
+    inferred from an empty row)."""
+    from dew.nn.kernels import formed_rows
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.precision import rounded_to
@@ -703,14 +706,20 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
             total = weighted(comb[0][k], streams[0])
             for j in range(1, parts):
                 total = total + weighted(comb[j][k], streams[j])
-            written = rounded_to(weighted(post[k], out), dtype)
+            # Its weight a row's own as a launch's rank-2 tile holds it, `[rows, 1]`: its rows' first column.
+            written = rounded_to(weighted(post[k][:, 0, None], out), dtype)
             return rounded_to(written + rounded_to(total, dtype), dtype).astype(dtype)
 
         return tuple(stream(k) for k in range(parts))
 
-    streams = jnp.stack(mixed(tuple(old[..., j, :] for j in range(parts)),
-                              tuple(tuple(comb[..., j, k, None] for k in range(parts)) for j in range(parts)),
-                              tuple(post[..., k, None] for k in range(parts)), out), axis=-2)
+    def rowed(value, extents: int):
+        return value.reshape(-1, *value.shape[value.ndim - extents:])
+
+    streams = jnp.stack(mixed(tuple(rowed(old, 2)[:, j, :] for j in range(parts)),
+                              tuple(tuple(rowed(comb, 2)[:, j, k, None] for k in range(parts))
+                                    for j in range(parts)),
+                              tuple(rowed(post, 1)[:, k, None] for k in range(parts)), rowed(out, 1)),
+                        axis=-2).reshape(old.shape)
     formed = Hook(mixed, (Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
                           Side(post, ("rows", "parts")), Side(out, ("rows", "columns"))))
     norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
@@ -725,7 +734,8 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     read = np.max(np.abs(np.asarray(alone[0], np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
     terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
     magnitudes = np.sum(terms, axis=-1)
-    for hooked in ({}, {"hook": consumers, "stored_as": ("float32",)}):
+    for hooked in ({}, {"hook": consumers, "stored_as": ("float32",)},
+                   {"hook": consumers, "stored_as": (formed_rows.Tile("float32"),)}):
         want = norm_swiglu._collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm,
                                                     **hooked)
         got = norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
@@ -743,18 +753,18 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     flat = np.asarray(streams, np.float64).reshape(*lead, parts * width)
     products = flat @ np.asarray(table, np.float64).T
     bounds = np.abs(flat) @ np.abs(np.asarray(table, np.float64)).T
-    # The write's XLA arm over a mesh splitting the tokens (Auto, no axes stated), as chosen and as named.
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
-    with jax.set_mesh(mesh):
-        tokens = NamedSharding(mesh, PartitionSpec("data"))
-        placed = Hook(mixed, tuple(Side(jax.device_put(side.value, tokens), side.axes)
-                                   for side in formed.sides))
-        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, table=table, implementation=each)
-                 for each in ("auto", "xla")]
+    # One token's streams, no row axis: the mix handed one row's tiles, as a launch lays them.
+    first = (0,) * len(lead)
+    one = Hook(mixed, tuple(Side(side.value[first], side.axes) for side in formed.sides))
+    for each in ("auto", "xla"):
+        written, summed = norm_swiglu.formed_statistics(one, dtype=bf16, implementation=each)
+        np.testing.assert_array_equal(np.asarray(written), np.asarray(streams[first]))
+        assert_fp32_reduction_bound(summed, squares[first], squares[first], terms=parts * width)
     walked = functools.partial(norm_swiglu._written_statistics, formed, 0, out=bf16, kernel="pallas",
                                interpret=True)
     for written, summed, *mapped in (walked(None), walked(table),
-                                     norm_swiglu.formed_statistics(formed, dtype=bf16, table=table), *split):
+                                     norm_swiglu.formed_statistics(formed, dtype=bf16, table=table),
+                                     *_split_statistics(formed, table)):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
         for found in mapped:
@@ -763,6 +773,41 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     written, summed, mapped = norm_swiglu.formed_statistics(none, dtype=bf16, table=table)
     assert (written.shape, summed.shape, mapped.shape) == (
         (0, *lead[1:], parts, width), (0, *lead[1:]), (0, *lead[1:], table.shape[0]))
+
+
+def _split_statistics(formed, table) -> list:
+    """`formed`'s streams, squares and product with the next site's map `table` on XLA's arm over a mesh
+    splitting the tokens (Auto, no axes stated), as chosen and as named, and over an Explicit mesh splitting
+    the features (each side's where it holds a row's columns, replicated elsewhere) or the tokens (each
+    side's first row axis), named."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16 = jnp.bfloat16
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(mesh):
+        tokens = NamedSharding(mesh, PartitionSpec("data"))
+        placed = Hook(formed.fn, tuple(Side(jax.device_put(side.value, tokens), side.axes)
+                                       for side in formed.sides))
+        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, table=table, implementation=each)
+                 for each in ("auto", "xla")]
+    features = Mesh(np.asarray(jax.devices()[:2]), ("model",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(features):
+        def featured(side):
+            spec = (*(None,) * (side.value.ndim - 1), "model") if side.axes[-1] == "columns" else ()
+            return Side(jax.device_put(side.value, NamedSharding(features, PartitionSpec(*spec))), side.axes)
+
+        featured_sides = tuple(map(featured, formed.sides))
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16, table=table,
+                                                   implementation="xla"))
+    batch = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(batch):
+        rowed = tuple(Side(jax.device_put(side.value, NamedSharding(batch, PartitionSpec("data"))), side.axes)
+                      for side in formed.sides)
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, rowed), dtype=bf16, table=table,
+                                                   implementation="xla"))
+    return split
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
@@ -1365,23 +1410,50 @@ def _row_launches(step, specs, chip: str, pinned=None) -> list:
 @pytest.mark.parametrize(("rows", "pinned"), [(8192, None), (8192, 1024), (4, 1024)],
                          ids=["the derived one wave", "a pinned 1024", "a pinned 1024 over four decode rows"])
 def test_a_norms_reverse_launches_the_grid_its_config_states(rows, pinned):
-    """An RMS norm's reverse over 8192 bf16 rows of 2048 on an H100 (the warpgroup row walk): at its derived
-    config, the walk's one wave (the programs its multiprocessors hold); pinned to 1024 programs, exactly
-    1024, never clamped to the wave or to a decode's four rows (its programs past them walking none), which
-    would order its weight gradient's partial sums otherwise than the config the tuner records states (row
-    17622)."""
-    def loss(x, scale):
-        normed = rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
-                                fp32_statistics=True, implementation="pallas")
+    """A sigmoid-gated norm's reverse over 8192 bf16 rows of 2048 on an H100 (the warpgroup row walk, its
+    derived config `ReverseConfig(1, None, 4)`): unpinned, the walk's one wave (the programs its
+    multiprocessors hold, a whole count of them); pinned to 1024 programs, exactly 1024, never clamped to the
+    wave or to a decode's four rows (its programs past them walking none), which would order its weight
+    gradient's partial sums otherwise than the config the tuner records states (rows 17622, 17652)."""
+    def loss(x, gate, scale):
+        normed = gated_rms_normalized(x, gate, scale, 1e-6, jnp.bfloat16, "sigmoid", implementation="pallas")
         return jnp.sum(normed.astype(jnp.float32))
 
-    specs = (jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.float32))
+    rowed = jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16)
+    specs = (rowed, rowed, jax.ShapeDtypeStruct((2048,), jnp.float32))
     pins = None if pinned is None else {norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, pinned, 4)}
-    launched = _row_launches(jax.grad(loss, argnums=(0, 1)), specs, "sm90", pins)
+    launched = _row_launches(jax.grad(loss, argnums=(0, 1, 2)), specs, "sm90", pins)
     found = [programs for name, programs, _ in launched if name.startswith("rms_norm_backward")]
     target = generation.gpu_target("sm90")
     assert found and all(count == pinned if pinned else count < 1024 and count % target.multiprocessors == 0
                          for count in found), found
+
+
+@pytest.mark.parametrize("chip", ["sm90", "sm103"])
+def test_a_linear_attentions_gated_norm_reverse_holds_a_threads_registers_within_128(chip):
+    """A linear attention's output norm's reverse (a silu-gated norm over 128-wide heads, `[tokens * heads,
+    128]` bf16, sixteen rows a program on Triton's masked launch) at its derived config, compiled for a
+    compile-only H100 and B300: its threads within 128 registers, none spilled, so a multiprocessor holds a
+    quarter of its warps; at four warps it held past 128, an eighth (the B300 step's slowest norm launch)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled, compiling
+
+    def step(x, gate, scale, cotangent):
+        _, pull = jax.vjp(lambda x, gate, scale: gated_rms_normalized(x, gate, scale, 1e-6, jnp.bfloat16,
+                                                                       "silu", implementation="pallas"),
+                          x, gate, scale)
+        return pull(cotangent)
+
+    rows = jax.ShapeDtypeStruct((32768, 128), jnp.bfloat16)
+    specs = (rows, rows, jax.ShapeDtypeStruct((128,), jnp.float32), rows)
+    with generation.assumed(chip):
+        def lower():
+            return lowered_for(step, specs, chip)
+
+        binaries = assembled.binaries(compiling.compiled(lower(), relower=lower))
+    reverse = [(b.registers, b.frame) for b in binaries if b.kernel.startswith("rms_norm_backward")]
+    assert reverse and all(registers <= 128 and not frame for registers, frame in reverse), reverse
 
 
 def test_a_gated_norms_uneven_walk_counts_every_row_it_walks():

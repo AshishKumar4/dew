@@ -71,7 +71,7 @@ from ..precision import (
     EXACT_FLOAT32,
     activation_and_slope,
     at_least_fp32,
-    float32_matmul,
+    float32_dot_general,
     logistic_value,
     rms_weighted,
     rounded_to,
@@ -1228,9 +1228,13 @@ class RmsBackward(_Relieved):
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
         # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count). An ungated one-row launch's
-        # programs those its multiprocessors hold (`_resident`), whatever width the walk refuses.
-        share = 4 * block * width / ROW_ELEMENTS
+        # whose share is a fraction of four (no shift by a negative count). A gated one's twice as many: its
+        # gate's input and cotangent held beside the norm's, four warps' threads held a linear attention's
+        # 128-wide gated rows' reverse, sixteen a program, past 128 registers on an H100 and a B300 (two CTAs
+        # of four warps a multiprocessor, an eighth of its warps), eight's within them (two of eight). An
+        # ungated one-row launch's programs those its multiprocessors hold (`_resident`), whatever width the
+        # walk refuses.
+        share = (4 if ungated else 8) * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         if block == 1 and ungated:
             programs = _resident(programs, warps, period, target)
@@ -1422,11 +1426,9 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as),
         side_parts=roles, formed=made)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
-    laid = {formed_rows.Row: (*lead, width), formed_rows.RowSums: (*lead, parts)}
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
-            tuple(out.reshape(laid.get(type(layout), shape)) for out, layout in zip(fused[0], stored_as,
-                                                                                     strict=True))
-            if fused else ())
+            tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
+                  for out, each in zip(fused[0], stored_as, strict=True)) if fused else ())
 
 
 def _cotangent(value):
@@ -1445,7 +1447,7 @@ def _widened(scale):
     return None if scale is None else scale.astype(at_least_fp32(scale.dtype))
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True)
 class _Stored:
     """A fused norm's meaning (its launch's `Statement.meaning`): `portable` given the weight, its `at`th
     operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
@@ -1695,19 +1697,25 @@ def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, inter
     (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same where `kernel` is
     'xla' (the streams formed whole, rounded, their squares summed in fp32 and their product with `table`'s
     rows in fp32)."""
+    out = jnp.dtype(out)
+    if kernel == 'xla':
+        # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
+        # which a launch's operands merge with their parts (row 17621), or their tokens, which it flattens.
+        streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
+        wide = streams.astype(jnp.float32)
+        squares = jnp.sum(jnp.square(wide), axis=(-2, -1))
+        if table is None:
+            return streams, squares
+        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`): each
+        # token's streams parts-major against each of the table's rows, over its parts and features.
+        mixes, parts, width = table.shape[0], *streams.shape[-2:]
+        sums = float32_dot_general(wide, table.astype(jnp.float32).reshape(mixes, parts, width),
+                                   (((wide.ndim - 2, wide.ndim - 1), (1, 2)), ((), ())))
+        return streams, squares, sums
     *rows, parts, width = formed.sides[at].value.shape
     lead = tuple(rows)
     made, laid = formed_rows.formed_sides(formed, lead, parts, _refused("formed_side"))
-    out = jnp.dtype(out)
-    if kernel == 'xla':
-        streams = made.whole(*laid).astype(out)
-        flat = streams.astype(jnp.float32).reshape(-1, parts * width)
-        squares = jnp.sum(jnp.square(flat), axis=1)
-        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`).
-        sums = None if table is None else float32_matmul(flat, table.astype(jnp.float32).T)
-    else:
-        streams, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made,
-                                                    interpret=interpret)
+    streams, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made, interpret=interpret)
     written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
     if sums is None:
         return written
@@ -1727,20 +1735,18 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
     takes the streams' rows (`WRITTEN`; `implementation` as a norm's), the streams neither formed by a mix
     product and an add apart nor read back for their statistics or the map's product, else XLA's program
     of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a shard each
-    (`_per_shard`), the table whole on each, XLA's program over the mesh as it is (a shard's rows too where an
-    Explicit axis splits them). Forward alone: the algebra pass's form of a differentiated step's write."""
+    (`_per_shard`), the table whole on each, XLA's program over the mesh as it is. Forward alone: the
+    algebra pass's form of a differentiated step's write."""
     at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
     kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
                        implementation)
+    if kernel == 'xla':
+        # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
+        # which a mesh's split of no stated axes leaves none of.
+        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
     order = formed_rows.ordered(at, len(formed.sides))
     count = len(order)
-    if kernel == 'xla' and all(explicit_spec(side.value) is None for side in formed.sides):
-        # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
-        # which a mesh's split of no stated axes leaves none of. It lays every side's rows flat as the launch
-        # does (`formed_rows.laid`), which JAX refuses of rows an Explicit axis splits: there each shard's own
-        # rows, as the launch's.
-        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
 
     def local(*values):
         given = dict(zip(order, values[:count], strict=True))

@@ -1557,9 +1557,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         scope = self._scope(ran, tile, ran_family, steps, target)
         return resources.shared_bytes(family, scope(config.stages))
 
-    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target) -> Callable:
-        """The launch's allocations at a ring depth (`_allocations`) on `family`, `steps` deep, the call as
-        it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
+    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target,
+               allocated: Callable | None = None) -> Callable:
+        """The launch's allocations at a ring depth (`_allocations`, or `allocated` where given) on `family`,
+        `steps` deep, the call as it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without
+        the register model."""
 
         from .templates.gemm.hooks import epilogue_scratch
         from .templates.gemm.locality import effective_hooks
@@ -1568,7 +1570,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
-            allocations = dataclasses.replace(self._allocations(ba, staged, family),
+            allocations = dataclasses.replace((allocated or self._allocations)(ba, staged, family),
                                               carried=bool(ba.arguments.get('exact_sums')))
             # Its family's scratch as `target` holds it (a TPU core's copy of a deep left block is a v5e's,
             # `mosaic_tpu._copied`), whatever target the call is priced under: one bundle serves every TPU.
@@ -1654,6 +1656,10 @@ class MosaicGmm(_Mosaic):
                         quantized.forms_of(hooks.out_forms, stored), config.staging, hooks.after()).columns
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        return self._allocated(ba, config, family, None)
+
+    def _allocated(self, ba, config: tiling.Tiles, family, scale_loads) -> allocations.Allocations:
+        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them (none of its own)."""
         from .templates.gemm import allocations, quantized
 
         hooks, stored, formed = ba.arguments['hooks'], _stored_dtypes(ba), self._formed(ba)
@@ -1666,7 +1672,7 @@ class MosaicGmm(_Mosaic):
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
             dtypes=stored, forms=quantized.forms_of(hooks.out_forms, stored),
             read=self._read(ba, config, family), paired=ba.arguments.get('paired') is not None,
-            step_scaled=self.STEP_SCALED,
+            step_scaled=self.STEP_SCALED, scale_loads=scale_loads,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
             whole=self._whole(ba, config, family), parts=self._parts(ba, config, family), ranges=hooks.ranges)

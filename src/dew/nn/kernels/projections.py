@@ -207,7 +207,7 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 
 def _recipe_axis(rows: jax.Array):
     """The axes a recipe's map runs its rows' shards along, the first row dimension's, in the order its
-    shards' rows lie (`_local_sizes`): its merged placement (`sharding.rows_on_mesh`: its Explicit axes and
+    shards' rows lie (`local_sizes`): its merged placement (`sharding.rows_on_mesh`: its Explicit axes and
     the Auto axes its layout lays it on that divide what they leave, rows typed `P("fsdp")` beside an Auto
     data axis split on both, where each data shard's rows ran twice, row 17368), every other active axis
     replicating a device's rows (four decode rows on fsdp and data, which a sequence axis splits no
@@ -343,7 +343,7 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     (`_laid_groups`), under MXFP8 alone (`_mx_gated_chain_value`: the hidden activation quantized in one
     launch reading the gate's and up's products), its activation one taking a zero up product to zero (a gated
     MLP's, as its groups' padding rows need); rows a mesh splits each device's own chain over its share of
-    each group (`_local_sizes`), the sizes counting every device's rows. `rounded_to`, `recipe_projection`'s:
+    each group (`local_sizes`), the sizes counting every device's rows. `rounded_to`, `recipe_projection`'s:
     the matrices' masters taken in that dtype, each rounded as MXFP8's quantizations read it, no copy made,
     their gradients the masters' dtype; every other recipe's quantization, and a mesh-split chain's, reads
     them rounded first."""
@@ -384,12 +384,12 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
         up, down = rounded_operand(up, rounded), rounded_operand(down, rounded)
         gate, rounded = None if gate is None else rounded_operand(gate, rounded), None
     if grouped and along is not None:
-        # Each device's rows its own chain over its share of each group (`_local_sizes`), as
+        # Each device's rows its own chain over its share of each group (`local_sizes`), as
         # `_projected_apart` maps a projection's; the matrices and the sizes whole.
         axes = mesh_axes(along)
 
         def grouped_each(rows, up, down, gate, group_sizes):
-            sizes = _local_sizes(group_sizes, rows.shape[0], axes)
+            sizes = local_sizes(group_sizes, rows.shape[0], axes)
             return _grouped_chain(rows, up, down, gate, activation, sizes, out_dtype=out_dtype, names=names,
                                   rounded=None)
 
@@ -436,14 +436,14 @@ def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tenso
     launch's must be), laid in whole 128-row blocks of its own as a data-parallel recipe quantizes them, the
     matrix, the groups' sizes and the bias whole on every device and the matrix's and bias's gradients
     summed over the devices (the map's transpose). Experts' sizes count every device's rows together, each
-    group's after the last's: a device's groups are its share of each (`_local_sizes`). A delayed recipe's
+    group's after the last's: a device's groups are its share of each (`local_sizes`). A delayed recipe's
     `tensor_scale` whole on every device too: the run's one scale, every device's rows quantized under it; and
     the matrix's `weight_scale` (`kept_columns`) whole as the matrix is."""
 
     names = mesh_axes(along)
 
     def projected(rows, matrix, group_sizes, bias, tensor_scale, weight_scale):
-        sizes = None if group_sizes is None else _local_sizes(group_sizes, rows.shape[0], names)
+        sizes = None if group_sizes is None else local_sizes(group_sizes, rows.shape[0], names)
         out = recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
                                 tensor_scale=tensor_scale, weight_scale=weight_scale)
         assert out is not None, "the recipe takes the projection on every device as on the whole"
@@ -453,7 +453,7 @@ def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tenso
                      (rows, matrix, group_sizes, bias, tensor_scale, weight_scale), whole=(1, 2, 3, 4, 5))
 
 
-def _local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
+def local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
     """A device's share of each group of `group_sizes` (counting every device's rows, each group's after the
     last's), its `count` rows the device's run of them (`names`' index along the rows): each group's rows
     within the device's, so the device's rows in groups are a prefix of its own, as `recipe_projection`
