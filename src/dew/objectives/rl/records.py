@@ -50,8 +50,10 @@ def _actions_heads(episode: Mapping, absent, written) -> dict:
     """An episode's fields with each of its transitions' action as `_heads` writes or reads a draw's, its
     observations and every other field as they are."""
     fields = dict(episode)
-    fields["transitions"] = [{**transition, "action": _heads(transition["action"], absent, written)}
-                             for transition in fields.get("transitions", ())]
+    if "transitions" in fields:
+        # A record lacking them is refused by its declaration (`from_record`), never read as no history.
+        fields["transitions"] = [{**transition, "action": _heads(transition["action"], absent, written)}
+                                 for transition in fields["transitions"]]
     return fields
 
 
