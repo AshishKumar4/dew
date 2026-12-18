@@ -167,17 +167,33 @@ def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_meaning():
     _held_to_truth("anchored", stream=True, weighed=True)
 
 
-@pytest.mark.parametrize("interpret", [None, True], ids=["meaning", "interpreted walks"])
-def test_an_anchored_reads_valid_sources_take_no_cotangent(interpret):
+@pytest.mark.parametrize("path", ["meaning", "interpreted walks", "formed", "formed and adapted", "partial"])
+def test_an_anchored_reads_valid_sources_take_no_cotangent(path):
     """An anchored read differentiated in the sources it reads (`valid`, a mask its scores read as `valid > 0`
     and its shares count so): no cotangent of it, exactly, on its meaning's path (a CPU's) and its walks'
-    (interpreted), as a mask the walks form none of takes none (row 17601: the shares' count summed the mask
+    (interpreted), as a mask the walks form none of takes none; and through the public read
+    (`attention_residuals.anchored_departure`) of formed sources, plain and adapted (XLA's arithmetic,
+    `_formed_departure`), and of a stream's partial offset (row 17601: the shares' count summed the mask
     itself, so its meaning gave the mask the shares' cotangent)."""
-    values, at, operands = _operands("anchored", valid=True)
+    from dew.nn import attention_residuals
+
+    values, at, operands = _operands("anchored", valid=True, partial=path == "partial")
+    rng = np.random.default_rng(17601)
+    rows, width = operands["queries"].shape
+    adapters = ({"adapter_a": jnp.asarray(rng.normal(size=(rows, width, 4)) * 0.1, jnp.float32),
+                 "adapter_b": jnp.asarray(rng.normal(size=(rows, 4, width)) * 0.1, jnp.float32)}
+                if path == "formed and adapted" else {})
+    tables = attention_residuals.ReadTables(jnp.asarray(operands["queries"]), jnp.asarray(operands["bias"]),
+                                            **adapters)
 
     def read(valid):
-        out, = mixed_sources.mixed_sources(values, at, kind="anchored", norm_eps=1e-6, scaled=True,
-                                           interpret=interpret, **dict(operands, valid=valid))
+        if path in ("meaning", "interpreted walks"):
+            out, = mixed_sources.mixed_sources(values, at, kind="anchored", norm_eps=1e-6, scaled=True,
+                                               interpret=None if path == "meaning" else True,
+                                               **dict(operands, valid=valid))
+        else:
+            out = attention_residuals.anchored_departure(values, operands["starts"], at, tables,
+                                                         norm_eps=1e-6, valid=valid)
         return jnp.sum(jnp.sin(out))
 
     cotangent = jax.grad(read)(jnp.asarray(operands["valid"]))
