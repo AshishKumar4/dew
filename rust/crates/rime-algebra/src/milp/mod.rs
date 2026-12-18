@@ -368,8 +368,8 @@ impl VerdictCache for DiskVerdictCache {
         let rel = Path::new(VERDICTS_SUBDIR).join(verdict_entry_filename(key));
         match store::write_bounded_framed_under(root, &rel, key, &payload, store::MAX_VERDICT_BYTES)
         {
-            Ok(()) => VerdictWriteOutcome::Written,
-            Err(_) => VerdictWriteOutcome::Failed,
+            Ok(true) => VerdictWriteOutcome::Written,
+            Ok(false) | Err(_) => VerdictWriteOutcome::Failed,
         }
     }
 }
@@ -867,7 +867,8 @@ mod tests {
 
         // Blocked writable root (`verdicts` is a regular file, so framed publish fails): the valid
         // solve still succeeds, and telemetry reports every failed write loudly.
-        let dir = rime_fs::PrivateTempDir::new("rime_verdict_write_fail").expect("temp dir");
+        let dir = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime_verdict_write_fail")
+            .expect("temp dir");
         std::fs::write(dir.path().join(VERDICTS_SUBDIR), b"blocking file").expect("blocker");
         let blocked_cache = DiskVerdictCache::new(Some(dir.path().to_path_buf()), Vec::new());
         let mut s_blocked = build_two_leaf_session();

@@ -255,8 +255,11 @@ class CompileAccounting:
         result.update(oracle_held=held, oracle_solved=solved, oracle_refused=refused,
                       oracle_unkeyable=unkeyable, oracle_write_failed=write_failed)
         suffix = f", {write_failed} write_failed" if write_failed else ""
-        print(f"oracle verdicts: {held} held, {solved} solved, {refused} refused, {unkeyable} unkeyable{suffix}",
-              flush=True)
+        print(
+            f"oracle verdicts: {held} held, {solved} solved, "
+            f"{refused} refused, {unkeyable} unkeyable{suffix}",
+            flush=True,
+        )
         # The marked spans that fell short of being shared (`dew.algebra.records.spans`): each traced afresh.
         spans = algebra_records.spans(process=True) if algebra_records is not None else {}
         unkeyed, unheld, identified, undeclared = (
