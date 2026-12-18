@@ -257,7 +257,7 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
                  server.grammar, server.progress)
     step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4, 12))
 
-    def settled_reads(settled: bool) -> int:
+    def settled_reads(*, settled: bool) -> int:
         # The launches the compiled step declares reading an operand ahead of their waits, each checked, its
         # kernels lowered as on the compile-only GPU (`compiling_for`).
         with compiling_for("sm90", mesh):
@@ -268,8 +268,8 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
                    for computation in hlo.walk(module).computations for each in computation.instructions
                    if each.opcode == "custom-call")
 
-    assert settled_reads(True) > 0
-    assert settled_reads(False) == 0
+    assert settled_reads(settled=True) > 0
+    assert settled_reads(settled=False) == 0
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
