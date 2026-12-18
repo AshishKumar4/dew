@@ -189,6 +189,36 @@ def test_an_anchored_reads_valid_sources_take_no_cotangent(interpret):
     np.testing.assert_array_equal(np.asarray(cotangent), np.zeros_like(operands["valid"]))
 
 
+@pytest.mark.parametrize(("kind", "valid", "lead"), [("anchored", True, (9,)), ("mixture", False, (2, 4)),
+                                               ("anchored", False, (1031,))],
+                         ids=["anchored, a source unread", "mixture, a batch row's weights",
+                              "anchored, a prime count of rows past its programs"])
+def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
+    """An adapted read's operands of its adapters' products (`mixed_sources.adapter_inputs`: each row's
+    shares of its sources and its starts' stream RMS-normalized), one row walk interpreted on Mosaic GPU's
+    warpgroups, its shares noted at each row: within a float32 sum's rounding of their float64 truth (XLA's
+    arithmetic on float64 operands) and its own XLA arithmetic, its normalized stream in float32."""
+    values, at, operands = _operands(kind, lead, valid=valid, shared=lead == (9,))
+    given = {name: operands[name] for name in ("bias", "known", "valid") if operands[name] is not None}
+
+    def inputs(values, at, operands, interpret):
+        return mixed_sources.adapter_inputs(values, at, operands["queries"], starts=operands["starts"],
+                                            norm_eps=1e-6, scaled=True, dtype=jnp.float32,
+                                            interpret=interpret, **{name: operands[name] for name in given})
+
+    with generation.assumed("sm90", interpreted=True):
+        got = inputs(values, at, operands, True)
+    meaning = inputs(values, at, operands, None)
+    with jax.enable_x64(new_val=True):
+        wide = functools.partial(np.asarray, dtype=np.float64)
+        truth = inputs(tuple(map(wide, values)), wide(at),
+                       {name: None if x is None else wide(x) for name, x in operands.items()}, None)
+    for found in (got, meaning):
+        for g, t in zip(found, truth, strict=True):
+            g, t = np.asarray(g, np.float64), np.asarray(t)
+            assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]), kind, scaled=2e-5)
+
+
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
     """A looped model's anchored read with its stream and every cotangent of its operands, its rows placed by
     their logical `axes` where given."""
