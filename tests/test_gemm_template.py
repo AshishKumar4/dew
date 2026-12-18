@@ -1221,41 +1221,47 @@ def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix
 
 
 @INTERPRETS
-def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch():
+@pytest.mark.parametrize("column", [False, True], ids=["mapped rows", "a matrix's own column"])
+def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(column):
     """A batch of dense kernel gradients (`jax.vmap` of `gemm.gemm_t`), each updating its own matrix's
-    momentum and its own decay a column (mapped sides), its scale and rows' scale shared: one grouped launch
-    of an sm90's template, its batch the launch's groups and each momentum and decay its group's
-    (`batched._folded_sides`), the decay a column as the matrix's own call hands it (an epilogue indexing
-    it `[None, :]`), not XLA's program a matrix (row 17738): bitwise each matrix's update."""
+    momentum (a mapped tile) and its own depth rows' scale (mapped rows), its decay and scale shared: one
+    grouped launch of an sm90's template, its batch the launch's groups and each mapped side its group's
+    (`batched._folded_sides`), not XLA's program a matrix (row 17738). Its decay its own matrix's instead (a
+    mapped column, its epilogue indexing it `[None, :]`): each matrix its own launch, its hook handed the
+    column at the rank the matrix's own call hands it, which a folded launch would hand a group's tile. Each
+    bitwise each matrix's update."""
     batch, rng = 3, np.random.default_rng(17738)
     x = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, DEPTH)), jnp.bfloat16)
     dy = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, WIDTH)), jnp.bfloat16)
     momentum = jnp.asarray(rng.integers(-8, 9, (batch, DEPTH, WIDTH)), jnp.float32)
-    decay = jnp.asarray(rng.integers(1, 5, (batch, WIDTH)) / 8, jnp.float32)
+    decay = jnp.asarray(rng.integers(1, 5, (batch, WIDTH) if column else WIDTH) / 8, jnp.float32)
     scale = jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32)
-    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
+    rows = jnp.asarray(rng.integers(1, 3, (batch, DEPTH)) / 2, jnp.float32)
+    mapped = (0, 0, 0, 0 if column else None, 0)
 
     def ranked(dw, momentum, decay, scale, rows):
         return _momentum(dw, momentum, decay[None, :], scale, rows)
 
-    def one(x, dy, momentum, decay):
+    def one(x, dy, momentum, decay, rows):
         epilogue = Hook(ranked, (Side(momentum, ("rows", "columns")), Side(decay, ("columns",)),
                                  Side(scale, ("columns",)), Side(rows, ("rows",))))
         with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
             return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue, interpret_on_cpu=True)
 
+    arguments = (x, dy, momentum, decay, rows)
     with tuning.seen() as launched:
-        jax.eval_shape(jax.vmap(one), x, dy, momentum, decay)
-    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
-                 and each.arguments.arguments.get("epilogue_operands")]
-    assert len(templated) == 1, launched
-    assert templated[0].arguments.arguments["tokens"].shape[0] == batch * ROWS, templated
-    def truth(x, dy, momentum, decay):
+        jax.eval_shape(jax.vmap(one, in_axes=mapped), *arguments)
+    templated = {each.arguments.arguments["tokens"].shape[0] for each in launched
+                 if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                 and each.arguments.arguments.get("epilogue_operands")}
+    # Folded, its batch's rows one launch's; else each matrix's own launch alone.
+    assert (templated == {ROWS}) if column else (batch * ROWS in templated), launched
+
+    def truth(x, dy, momentum, decay, rows):
         return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)
 
-    want = jax.vmap(truth)
-    np.testing.assert_array_equal(np.asarray(jax.jit(jax.vmap(one))(x, dy, momentum, decay)),
-                                  np.asarray(jax.jit(want)(x, dy, momentum, decay)))
+    np.testing.assert_array_equal(np.asarray(jax.jit(jax.vmap(one, in_axes=mapped))(*arguments)),
+                                  np.asarray(jax.jit(jax.vmap(truth, in_axes=mapped))(*arguments)))
 
 
 @INTERPRETS
