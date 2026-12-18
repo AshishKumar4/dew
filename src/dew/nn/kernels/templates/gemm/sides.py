@@ -177,8 +177,14 @@ def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
     gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
     or a column's a column (row 17735)."""
+    return tuple(tile[dim] for dim in tile_dims(axes))
+
+
+def tile_dims(axes: tuple) -> tuple[int, ...]:
+    """The dimensions of its tile a kernel gradient's epilogue side on `axes` spans as every launch and XLA's
+    program hand it (`gradient_tile`): both, a row's value its rows', or a column's its columns'."""
     rowed, columned = _held(axes)
-    return tile if rowed and columned else (tile[0],) if rowed else (tile[1],)
+    return (0, 1) if rowed and columned else (0,) if rowed else (1,)
 
 
 def _held(axes: tuple) -> tuple[bool, bool]:

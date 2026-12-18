@@ -460,9 +460,7 @@ class RowsCotangent:
     several: bool = True
 
     def __call__(self, acc, *sides):
-        spread = tuple(jax.lax.broadcast_in_dim(side, acc.shape, dims)
-                       for side, dims in zip(sides, self.dims, strict=True))
-        made = self.fn(acc.astype(self.dtype), *spread)
+        made = self.fn(acc.astype(self.dtype), *spread(sides, self.dims, acc.shape))
         made = made if isinstance(made, tuple) else (made,)
         return made if self.several else made[0]
 
@@ -472,19 +470,28 @@ class MatrixCotangent:
     """A pullback's hook on its matrix's cotangent as its kernel gradient's epilogue (`gemm`'s
     `Realization.hooked` at its matrix: an optimizer's state of the matrix updated from its gradient as it is
     stored): `fn(dw, *sides)` given the sums rounded to `dtype` (the kernel gradient the pullback stores
-    without it, the matrix's), each side's tile laid by the matrix's dimensions it spans
-    (`sides.matrix_sides`) in its own dtype (`side_dtypes`: a scalar's a launch stages wider, a predicate's
-    as an int32), its one result stored in its own dtype."""
+    without it, the matrix's), each side laid by the matrix's dimensions it spans (`sides.matrix_sides`) in
+    its own dtype (`side_dtypes`: a scalar's a launch stages wider, a predicate's as an int32), spread over
+    the tile from the tile's dimensions the launch hands it on (`dims`, `sides.tile_dims`: a row's value over
+    its row, as `RowsCotangent`'s), its one result stored in its own dtype."""
 
     fn: Callable
     dtype: str
     side_dtypes: tuple[str, ...] = ()
+    dims: tuple[tuple[int, ...], ...] = ()
 
     def __call__(self, acc, *sides):
         sides = tuple(side.astype(dtype) for side, dtype in zip(sides, self.side_dtypes, strict=True))
-        made = self.fn(acc.astype(self.dtype), *sides)
+        made = self.fn(acc.astype(self.dtype), *spread(sides, self.dims, acc.shape))
         (made,) = made if isinstance(made, tuple) else (made,)
         return made
+
+
+def spread(sides: tuple, dims: tuple[tuple[int, ...], ...], shape: tuple[int, ...]) -> tuple:
+    """A pullback's hook's sides over its tile of `shape`, each from the tile's dimensions it spans (`dims`):
+    a row's value over its row, a column's over its column, a tile as it is (`RowsCotangent`,
+    `MatrixCotangent`), so the algebra's hook reads each as the program it rebinds formed it."""
+    return tuple(jax.lax.broadcast_in_dim(side, shape, held) for side, held in zip(sides, dims, strict=True))
 
 
 PULLED_SIDE_AXES = {(0, 1): ("rows", "columns"), (0,): ("rows",), (1,): ("columns",)}
