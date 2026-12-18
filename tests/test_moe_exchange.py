@@ -580,6 +580,52 @@ def test_an_exchanges_rounds_sum_a_16_bit_matrixs_gradient_wide_and_round_it_onc
     np.testing.assert_array_equal(np.asarray(found, np.float64), rounded)
 
 
+@pytest.mark.mesh(devices=4)
+def test_an_exchange_that_may_overflow_holds_across_its_layers_what_one_that_cannot_holds():
+    """Four layers of `moe._exchange_shard` over four devices, each device's sixteen tokens' eight slots a
+    share to every shard (one round), their step's gradient compiled: where the routing may overflow (no
+    capacity: up to four rounds a layer) its temporaries are within a quarter of the same exchange's whose
+    capacity keeps it to one round: the rounds past the first run as one bound loop of the rounds the routing
+    takes (`moe._overflowed`), whose reverse rebuilds the rows it sends from the tokens and recomputes each
+    round, so no layer holds the rows a round sends or any round's values past its forward (row 17642: a loop
+    over every round a routing may take held each one's reverse's values, and every layer's sent rows)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.moe import _exchange_shard
+
+    layers, count, top_k, width = 4, 16, 8, 64
+    mesh = _exchange_mesh()
+
+    def project(rows, sizes, ids, scales):
+        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None], ()
+
+    def stack(x, indices, scales, *, capacity):
+        def layer(x, scale):
+            out = _exchange_shard(project, x, indices, scale, None, num_experts=top_k, shards=4,
+                                  output_dtype=x.dtype, capacity=capacity)[0]
+            return x + jnp.mean(out, axis=1), None
+        return jax.lax.scan(layer, x, scales)[0]
+
+    def temporaries(capacity: int | None) -> int:
+        mapped = jax.shard_map(functools.partial(stack, capacity=capacity), mesh=mesh,
+                               in_specs=(P("expert"), P("expert"), P(None, "expert")), out_specs=P("expert"))
+
+        def loss(x, indices, scales):
+            return jnp.sum(jnp.square(mapped(x, indices, scales)))
+
+        rows = jax.sharding.NamedSharding(mesh, P("expert"))
+        split = jax.sharding.NamedSharding(mesh, P(None, "expert"))
+        given = (jax.device_put(jnp.ones((4 * count, width), jnp.float32), rows),
+                 jax.device_put(jnp.tile(jnp.arange(top_k, dtype=jnp.int32), (4 * count, 1)), rows),
+                 jax.device_put(jnp.ones((layers, top_k), jnp.float32), split))
+        compiled = jax.jit(jax.grad(loss, argnums=(0, 2))).lower(*given).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    # A capacity of sixteen slots an expert keeps a pair of devices to its share, 32 slots: one round.
+    overflowing, bounded = temporaries(None), temporaries(16)
+    assert overflowing < 1.25 * bounded, (overflowing, bounded)
+
+
 def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
     """`moe._exchange_shard` over bf16 tokens lowered for four H100s. Its forward gathers the tokens' rows as
     they are, no fp32 copy of them (`moe._routes`), and reorders rows twice, the slots sorted by expert and

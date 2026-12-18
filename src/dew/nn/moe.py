@@ -32,7 +32,7 @@ from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
-from jax.custom_derivatives import SymbolicZero
+from jax.custom_derivatives import SymbolicZero, zero_from_primal
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
@@ -55,7 +55,7 @@ from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.programs import narrower
+from dew.nn.programs import holes, narrower
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, chain_names, recomputing
 
 from .activations import (
@@ -72,6 +72,7 @@ from .blocks import normal_kernel
 from .expert_exchange import (
     WIRES,
     Runs,
+    Wired,
     _exchanged,
     _landed,
     _ragged,
@@ -1804,66 +1805,172 @@ def _exchange_shard[Parameters](
     order = expert_order(indices.ravel(), num_experts)
     inverse = _inverted(order)
     experts = indices.ravel()[order]
-    # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and is
-    # read at its slot, a token's routes summed wide (`_routes`): no scatter of them (row 16826).
-    send = _routes(tokens, order // indices.shape[-1], inverse.reshape(-1, indices.shape[-1]))
-    if input_weights is not None:
-        send = send * _permute(input_weights.ravel(), order, inverse)[:, None].astype(send.dtype)
+
+    def routed() -> jax.Array:
+        # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and
+        # is read at its slot, a token's routes summed wide (`_routes`): no scatter of them (row 16826).
+        send = _routes(tokens, order // indices.shape[-1], inverse.reshape(-1, indices.shape[-1]))
+        if input_weights is None:
+            return send
+        return send * _permute(input_weights.ravel(), order, inverse)[:, None].astype(send.dtype)
+
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
     # and is sent to no shard), and its slots for every shard, `[sender, receiver]`.
     counts = jax.lax.all_gather(jnp.bincount(experts, length=num_experts + 1)[:num_experts].astype(jnp.int32),
                                 EXPERT_AXIS, tiled=False)
     rounds = -(-jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)) // share)
-    read = _read_wide(parameters)
-    wired = None if wire is None else wired_rows(wire, send)
 
-    def exchanged(start: int | jax.Array):
-        """One round: each sender's next `share` rows of its run to every shard, from `start` into it,
-        projected there, in rows of the projection's own width (a value expert's need not be its input's),
-        with the runs that send them back."""
+    def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array]]:
+        # A round's runs: each sender's next `share` rows of its run to every shard, from `start` into it, and
+        # where they land grouped by expert.
         landed = _landed(counts, start, share)
-        received = _exchanged(send, jnp.zeros((shards * share, tokens.shape[-1]), send.dtype), landed.sent,
-                              landed.received, updates=updates, wired=wired)
-        grouped = landed.grouped.astype(experts.dtype)
-        computed, observed = project(received, landed.groups, grouped, read())
-        return (computed.astype(output_dtype), landed), observed
+        return landed.sent, landed.received, (landed.groups, landed.grouped)
 
-    def returned_into(returned: jax.Array, part) -> jax.Array:
-        # Each piece back where it was sent from, into rows no other round writes; the padding past the groups
-        # is sent nowhere.
-        computed, landed = part
-        return _exchanged(computed, returned, landed.received, landed.sent, updates=updates)
+    def projected(received: jax.Array, parameters, landed: tuple[jax.Array, jax.Array]) -> Projected:
+        # A round's rows projected where they landed, in rows of the projection's own width (a value expert's
+        # need not be its input's); the padding past the groups is sent back nowhere.
+        groups, grouped = landed
+        computed, observed = project(received, groups, grouped.astype(experts.dtype), parameters)
+        return computed.astype(output_dtype), observed
 
-    returned, observed = _rounds(exchanged, returned_into,
-                                 lambda part: jnp.zeros((slots, part[0].shape[-1]), output_dtype),
-                                 rounds, share, most)
+    returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
+                                 slots=slots, landing_rows=shards * share, updates=updates, wire=wire)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
-def _rounds(exchanged: Callable, folded: Callable, empty: Callable, rounds: jax.Array, share: int,
-            most: int) -> Projected:
-    """An exchange's rounds (`_exchange_shard`, `_exchange_combined`): `exchanged(start)` from each round's
-    start, a round `share` rows a pair of devices, as many as the most rows a pair holds (`most`: a device's
-    every slot to one shard, or what a capacity lets it keep) may take, each past the first taken where the
-    routing needs it (`rounds`, every device's alike, from the gathered table); each round's part written
-    into the rounds' total (`folded(total, part)`, from `empty(part)`: an exchange's rows sent back into it, a
-    combined one's pairs' sums), and their largest magnitudes kept.
-    Each round's projection past the first is recomputed in the reverse (`jax.checkpoint`), its writing into
-    the total outside it, whose reverse reads none of the total: a loop over every round a routing may take
-    holds what each one's reverse reads otherwise, the most rounds' whatever the routing takes (an
-    expert-parallel step's seven overflowing rounds held eight times a round's projections), and an exchange's
-    round summed whole into the total read and wrote every row of it."""
-    def round_of(index, held):
-        def taken(held):
-            part, observed = jax.checkpoint(lambda index: exchanged(index * share))(index)
-            return folded(held[0], part), _largest(held[1], observed)
+def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
+            rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
+            wire: str | None) -> Projected:
+    """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
+    (every slot's row, in the order the exchange sends them; under a `wire`, as its recipe's quantization of
+    them, `Wired`): each round's runs from its start (`runs_of(start)`, the runs it sends and receives and
+    what its projection reads of them), its rows landing in `landing_rows` rows and projected there
+    (`projected(rows, parameters, runs)`, its rows and their largest magnitudes), the parameters read wide
+    (`_read_wide`); a round `share` rows a pair of devices, as many as the most rows a pair holds (`most`: a
+    device's every slot to one shard, or what a capacity lets it keep) may take, each past the first taken
+    where the routing needs it (`rounds`, every device's alike, from the gathered table). Each round's rows go
+    back over its runs into the rounds' total (`_exchanged`, into rows no other round writes), and their
+    largest magnitudes are kept. The rounds past the first run as one bound loop (`_overflowed`)."""
+    send = routed()
+    wired = None if wire is None else wired_rows(wire, send)
+    leaves, wide, read = _read_wide(parameters)
+    sent, received, held_runs = runs_of(0)
+    arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                         updates=updates, wired=wired)
+    rows, observed = projected(arrived, read(leaves, wide), held_runs)
+    returned = _exchanged(rows, jnp.zeros((slots, rows.shape[-1]), rows.dtype), received, sent,
+                          updates=updates)
+    if most <= share:
+        return returned, observed
+    # A round's projection staged once (`jax.closure_convert`), what it closes over that a derivative moves (a
+    # combined exchange's slot weights) an operand of the loop's rule.
+    def read_projected(rows, leaves, wide, runs):
+        return projected(rows, read(leaves, wide), runs)
 
-        return jax.lax.cond(index < rounds, taken, lambda held: held, held)
+    projecting, held = jax.closure_convert(read_projected, arrived, leaves, wide, held_runs)
+    rebuilt, rebuilt_held = jax.closure_convert(routed)
+    loop = _overflowed(runs_of, projecting, rebuilt, wired, most_rounds=-(-most // share), share=share,
+                       landing_rows=landing_rows, updates=updates)
+    return loop(returned, observed, rounds, send, leaves, wide, held, rebuilt_held)
 
-    part, observed = exchanged(0)
-    first = folded(empty(part), part), observed
-    return first if most <= share else jax.lax.fori_loop(1, -(-most // share), round_of, first)
+
+def _overflowed(runs_of: Callable, projecting: Callable, rebuilt: Callable, wired: Wired | None, *,
+                most_rounds: int, share: int, landing_rows: int, updates: int | None) -> Callable:
+    """An exchange's rounds past the first (`_rounds`) as one bound loop over the rounds its routing takes,
+    `(total, observed, rounds, send, leaves, wide, held, rebuilt_held)` to the total and the largest
+    magnitudes past them: each round's rows sent over its runs (`runs_of`; under `wired`, where no derivative
+    is taken, as the wire's quantization of them), projected (`projecting(rows, leaves, wide, runs, *held)`)
+    and sent back into the total.
+
+    Forward, a `while_loop` of the rounds the routing takes alone. Its reverse, another: each round's rows'
+    cotangent the total's at the rows it wrote, sent back over its runs, through its projection again, the
+    landed rows' sent back into the sent rows' (`send`'s), whose rows no other round sends, and its
+    parameters' and what it closes over summed over the rounds, each master's in its own fp32
+    (`_read_wide`); the sent rows rebuilt from the tokens (`rebuilt(*rebuilt_held)`), and each master read as
+    a zero (`copies.compute_read` reads none of its value). So a step holds no row a round sends past its
+    forward, no master and no round's values: a loop over every round a routing may take (`most_rounds`) held
+    each one's reverse's values, a switch's zeros where it took none (an expert-parallel step's seven
+    overflowing rounds' at every layer, row 17642). Its largest magnitudes take no derivative
+    (`admitted_amax`'s); its forward mode and every order past the first are the loop over `most_rounds`
+    rounds, each past the routing's skipped."""
+    def folded(wired, index, total, observed, send, leaves, wide, held):
+        sent, received, runs = runs_of(index * share)
+        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                             updates=updates, wired=wired)
+        rows, more = projecting(arrived, leaves, wide, runs, *held)
+        return _exchanged(rows, total, received, sent, updates=updates), _largest(observed, more)
+
+    def looped(wired, total, observed, rounds, send, leaves, wide, held):
+        def round_of(carry):
+            index, total, observed = carry
+            return index + 1, *folded(wired, index, total, observed, send, leaves, wide, held)
+
+        _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
+                                                (jnp.int32(1), total, observed))
+        return total, observed
+
+    def value(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+        del rebuilt_held
+        return looped(wired, total, observed, rounds, send, leaves, wide, held)
+
+    def forward(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+        del rebuilt_held
+        return looped(None, total, observed, rounds, send, leaves, wide, held), ()
+
+    def meaning(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+        del rebuilt_held
+
+        def round_at(index, carry):
+            def taken(carry):
+                return folded(None, index, *carry, send, leaves, wide, held)
+
+            return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
+
+        return jax.lax.fori_loop(1, most_rounds, round_at, (total, observed))
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        _, _, rounds, _, leaves, wide, held, rebuilt_held = operands
+        send = rebuilt(*rebuilt_held)
+        # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
+        unread = jax.tree.map(lambda master: jnp.zeros(master.shape, master.dtype), wide)
+        given = (leaves, unread, held)
+        copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
+                  for leaf, master in zip(leaves, wide, strict=True)]
+        flags = (copies, jax.tree.map(lambda _: False, unread), jax.tree.map(lambda _: False, held))
+        moves = [not read_through and jnp.issubdtype(leaf.dtype, jnp.inexact)
+                 for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
+        moving, fill = holes(given, moves)
+
+        def round_of(carry):
+            index, d_send, sums = carry
+            sent, received, runs = runs_of(index * share)
+            arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                                 updates=updates)
+
+            def projected_at(arrived, *values):
+                leaves, wide, held = fill(values)
+                return projecting(arrived, leaves, wide, runs, *held)[0]
+
+            rows, pull = jax.vjp(projected_at, arrived, *moving)
+            back = _ragged(cotangent[0], jnp.zeros_like(rows), sent, received, updates=updates)
+            d_arrived, *each = pull(back)
+            # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
+            d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
+            return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
+
+        start = (jnp.int32(1), jnp.zeros(send.shape, send.dtype), [jnp.zeros_like(leaf) for leaf in moving])
+        _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of, start)
+        _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
+        # The total's own passes through every round; each operand no round reads past its value none.
+        cotangents = (cotangent[0], *(jax.tree.map(zero_from_primal, operand) for operand in operands[1:3]),
+                      d_send, *formed(sums), jax.tree.map(zero_from_primal, rebuilt_held))
+        flat = jax.tree.leaves(cotangents)
+        return tuple(flat[index] for index in live)
+
+    return bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
+                Realization(value, forward=forward, pulled=pulled))
 
 
 def _exchange_combined[Parameters](
@@ -1899,10 +2006,12 @@ def _exchange_combined[Parameters](
     # and so the most a round's pairs to a peer hold past its share.
     reach = top_k
     paired = _token_pairs(experts, per_shard, shards, share, -(-most // share))
-    # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
-    # reverse sums a token's routes wide (`_routes`).
-    send = _routes(tokens, paired.order // top_k, paired.inverse.reshape(count, top_k))
-    wired = None if wire is None else wired_rows(wire, send)
+
+    def routed() -> jax.Array:
+        # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
+        # reverse sums a token's routes wide (`_routes`).
+        return _routes(tokens, paired.order // top_k, paired.inverse.reshape(count, top_k))
+
     # Each slot by its round, then by expert, as `_landed` moves a round's: its pair's peer, its pair's place
     # in the peer's run, and its weight.
     slot_order = expert_order((paired.slot_round * (num_experts + 1) + experts).ravel(),
@@ -1913,13 +2022,11 @@ def _exchange_combined[Parameters](
     rounds = jax.lax.pmax(paired.taken, EXPERT_AXIS)
     landing, held = shards * share, shards * (share + reach - 1)
     moves, updates = exchange_updates(share, shards), exchange_updates(share + reach - 1, num_experts)
-    read = _read_wide(parameters)
     me = jax.lax.axis_index(EXPERT_AXIS)
 
-    def exchanged(start):
-        """One round: each of its pairs' token row to its peer and its slots' places and weights there by
-        expert, projected from the rows they landed at, each pair's slots summed in at least fp32 and rounded
-        to the output dtype, with the runs that send the sums back."""
+    def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array, jax.Array]]:
+        """A round's runs: each of its pairs' token row to its peer, from the round's table, with that
+        table, where each peer's rows land and the pairs before the round."""
         now = start // share
         sending = jnp.bincount(paired.peer, (paired.round == now).astype(jnp.int32), length=shards + 1)
         before = jnp.bincount(paired.peer, (paired.round < now).astype(jnp.int32), length=shards + 1)
@@ -1935,8 +2042,13 @@ def _exchange_combined[Parameters](
         lands = jnp.cumsum(sizes, axis=0) - sizes
         sent = Runs(starts[me], sizes[me], lands[me])
         received = Runs(lands[:, me], sizes[:, me], starts[:, me])
-        rows = _exchanged(send, jnp.zeros((landing, tokens.shape[-1]), send.dtype), sent, received,
-                          updates=moves, wired=wired)
+        return sent, received, (table, lands, before)
+
+    def projected(rows: jax.Array, parameters, runs: tuple[jax.Array, jax.Array, jax.Array]) -> Projected:
+        """A round's pairs' slots, their places and weights sent by expert, projected from the rows their
+        pairs landed at (`runs_of`), each pair's slots summed in at least fp32 and rounded to the output
+        dtype."""
+        table, lands, before = runs
         landed = _landed(table[:, 2 * shards:-1], 0, share + reach - 1, table[:, -1])
         place = _ragged(lands[me, peer] + index - before[peer], jnp.zeros((held,), jnp.int32), landed.sent,
                         landed.received, updates=updates)
@@ -1953,32 +2065,27 @@ def _exchange_combined[Parameters](
         rank = jnp.arange(reach, dtype=jnp.int32)
         within = jnp.where(rank < taken[:, None], by_row[jnp.minimum(first[:, None] + rank, held - 1)], held)
         computed, observed = project(_routes(rows, jnp.append(jnp.where(real, place, 0), 0), within),
-                                     landed.groups, jnp.append(grouped, per_shard), read())
+                                     landed.groups, jnp.append(grouped, per_shard), parameters)
         # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
         # and a slot past the groups of no row.
         sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)),
                           jnp.append(weight, jnp.zeros((), weight.dtype)),
                           jnp.append(jnp.where(real, place, landing), landing),
                           jnp.where(within < held, within, held + 1))
-        return (sums.astype(output_dtype), received, sent), observed
+        return sums.astype(output_dtype), observed
 
-    def returned_into(returned: jax.Array, part) -> jax.Array:
-        # Each pair's sum back at its place, into rows no other round writes.
-        sums, received, sent = part
-        return _exchanged(sums, returned, received, sent, updates=moves)
-
-    returned, observed = _rounds(exchanged, returned_into,
-                                 lambda part: jnp.zeros((slots, part[0].shape[-1]), output_dtype),
-                                 rounds, share, most)
+    returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
+                                 slots=slots, landing_rows=landing, updates=moves, wire=wire)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))
     return combined.reshape(*x.shape[:-1], combined.shape[-1]), observed
 
 
-def _read_wide[Parameters](parameters: Parameters) -> Callable[[], Parameters]:
-    """`parameters` as each round of an exchange reads them (`_exchange_shard`): every 16-bit matrix through
-    its value widened once before the rounds (`copies.compute_read`), its bits its own and each round's
+def _read_wide[Parameters](parameters: Parameters) -> tuple[list, list, Callable[[list, list], Parameters]]:
+    """`parameters` as each round of an exchange reads them (`_rounds`): their leaves, each 16-bit matrix's
+    value widened once before the rounds (None for any other), and `read(leaves, wide)`, the parameters each
+    such matrix read through its widened value (`copies.compute_read`), its bits its own and each round's
     cotangent widened to fp32 at that round's read, so the rounds' gradients sum in fp32 and round once to the
     matrix's dtype, where summed as the matrix every round past the second rounded the sum again. Its
     forward reads the matrix alone: the widened value's one reader is the reverse's. A bank read in place
@@ -1988,10 +2095,10 @@ def _read_wide[Parameters](parameters: Parameters) -> Callable[[], Parameters]:
     wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
             and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]
 
-    def read() -> Parameters:
+    def read(leaves: list, wide: list) -> Parameters:
         return jax.tree.unflatten(tree, [leaf if held is None else compute_read(held, leaf)
                                          for leaf, held in zip(leaves, wide, strict=True)])
-    return read
+    return leaves, wide, read
 
 
 EXPERT_AXES: Mapping[str, LogicalAxes] = {
