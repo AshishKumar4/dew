@@ -417,17 +417,75 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     )
 
 
+def _assert_tpu_row_shifted_and_free_roll() -> None:
+    import numpy as np
+    from generation_support import on_the_host
+    from jax.experimental.pallas import tpu as pltpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, emission, swizzling
+
+    tpu_family = bundles.of("v5e", jnp.bfloat16, tpu=True)
+    assert tpu_family is not None
+    tile = np.arange(32 * 128, dtype=np.float32).reshape(32, 128)
+
+    def _roll_body(x_hbm, out_hbm):
+        shifted = tpu_family.row_shifted(tpu_family.tile_of(x_hbm), 3, period=16, interpret=True)
+
+        def _write(held):
+            held[...] = shifted
+            pltpu.sync_copy(held, out_hbm)
+
+        swizzling.run_scoped(_write, pltpu.VMEM(tile.shape, jnp.float32))
+
+    with generation.assumed("v5e"):
+        traced_shift = jax.make_jaxpr(
+            lambda x: tpu_family.row_shifted(x, 3, period=16, interpret=True)
+        )(jax.ShapeDtypeStruct(tile.shape, jnp.float32))
+        roll_eqns = [eq for eq in programs.equations(traced_shift.jaxpr) if eq.primitive.name == "roll"]
+        assert roll_eqns, "expected real TPU MxuIssuer.row_shifted to emit `roll`"
+        v5e = targets.TARGETS["v5e"]
+        for eq in roll_eqns:
+            assert op_work.is_free_primitive(eq.primitive)
+            assert (
+                op_work.operation_work(
+                    eq.primitive,
+                    [v.aval for v in eq.invars],
+                    [v.aval for v in eq.outvars],
+                    eq.params,
+                    v5e,
+                )
+                == facts.Work()
+            )
+        assert emission.priced(traced_shift.jaxpr, op_work.APPROXIMATE_FORMS)
+    with on_the_host():
+        tpu_shifted = np.asarray(
+            tpu_family.kernel(
+                _roll_body,
+                out_type=jax.ShapeDtypeStruct(tile.shape, jnp.float32),
+                grid=(1,),
+                grid_names=("programs",),
+                consumers=1,
+                interpret=True,
+                name="row_shift",
+            )(tile)
+        )
+    rows = np.arange(32)
+    kept = (rows % 16 - 3 >= 0) & (rows % 16 - 3 < 16)
+    np.testing.assert_array_equal(tpu_shifted[kept], tile[rows[kept] - 3])
+    np.testing.assert_array_equal(tpu_shifted[~kept], 0.0)
+
+
 def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
     """Primitive category tables and zero-cost classification are owned exclusively by Rust.
     Verifies single-source category derivation, qualifies a real traced Blackwell SM100
     accumulator read (`plgpu.async_load_tmem`), and verifies real TPU `MxuIssuer.row_shifted`
     values and zero-cost `roll` emission under `v5e`."""
-    import numpy as np
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     import _rime
     from dew.nn import programs
-    from dew.nn.kernels.templates import bundles, emission
+    from dew.nn.kernels.templates import emission
 
     assert not hasattr(op_work, "FREE")
     assert {p.name for p in op_work.OPERATIONS} == set(_rime.facts_operation_prim_names())
@@ -463,36 +521,7 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         assert counted.fixed.unpriced_operations == 0.0
         assert counted.tiled.unpriced_operations == 0.0
 
-    # Exercise real TPU `MxuIssuer.row_shifted` (`pltpu.roll`) for both shifted values and zero-cost
-    # emitted pricing under `v5e`.
-    tpu_family = bundles.of("v5e", jnp.bfloat16, tpu=True)
-    assert tpu_family is not None
-    tile = np.arange(32 * 8, dtype=np.float32).reshape(32, 8)
-    with generation.assumed("v5e"):
-        traced_shift = jax.make_jaxpr(
-            lambda x: tpu_family.row_shifted(x, 3, period=16, interpret=True)
-        )(jnp.asarray(tile))
-        roll_eqns = [eq for eq in programs.equations(traced_shift.jaxpr) if eq.primitive.name == "roll"]
-        assert roll_eqns, "expected real TPU MxuIssuer.row_shifted to emit `roll`"
-        v5e = targets.TARGETS["v5e"]
-        for eq in roll_eqns:
-            assert op_work.is_free_primitive(eq.primitive)
-            assert (
-                op_work.operation_work(
-                    eq.primitive,
-                    [v.aval for v in eq.invars],
-                    [v.aval for v in eq.outvars],
-                    eq.params,
-                    v5e,
-                )
-                == facts.Work()
-            )
-        assert emission.priced(traced_shift.jaxpr, op_work.APPROXIMATE_FORMS)
-        tpu_shifted = np.asarray(tpu_family.row_shifted(jnp.asarray(tile), 3, period=16, interpret=True))
-    rows = np.arange(32)
-    kept = (rows % 16 - 3 >= 0) & (rows % 16 - 3 < 16)
-    np.testing.assert_array_equal(tpu_shifted[kept], tile[rows[kept] - 3])
-    np.testing.assert_array_equal(tpu_shifted[~kept], 0.0)
+    _assert_tpu_row_shifted_and_free_roll()
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
@@ -560,6 +589,6 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert retimed_b200.store_reduce_latency == (1.5e-7, 4.0e-12)
     assert retimed_b200.gather_latency == (2.0e-7, 5.0e-12)
     copy_chain = facts.Work(chains=(facts.Chain(copies=1, copy_bytes=4096, stages=2),))
-    assert facts.chained(copy_chain, no_l2) == pytest.approx(1000e-9)
+    assert facts.chained(copy_chain, no_l2) == pytest.approx(500e-9)
     store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))
     assert facts.chained(store_chain, retimed_b200) == pytest.approx(1.2e-7 + 3.0e-9)

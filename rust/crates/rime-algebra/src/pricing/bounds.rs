@@ -917,12 +917,17 @@ pub fn lower_bound_margin_down(v: f64) -> f64 {
 /// EVERY feasible DAG `y` (eliminating `1/10 + 2/10 != 3/10` per-node upward rounding drift).
 fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
     let items = rime_facts::work::unit_items(&done.scalars(), 0.0, 0.0, at);
+    let ranges = rime_facts::work::UNIT_ITEM_RANGES;
     let sum_scaled = |(from, to): (usize, usize)| -> f64 {
         let mut acc = ExactSum::new();
         for (offset, &(raw_amount, rate)) in items[from..to].iter().enumerate() {
-            // Item 5 (`operations + conversions`) sums two counters; step down 1 ULP when both
-            // are positive so the sum cannot exceed the exact real sum before directed division.
-            let amount = if from + offset == 5 && done.operations > 0.0 && done.conversions > 0.0 {
+            // The first `cuda` entry (`operations + conversions`) sums two counters; step down
+            // 1 ULP when both are positive so the sum cannot exceed the exact real sum before
+            // directed division.
+            let amount = if from + offset == ranges[1].0
+                && done.operations > 0.0
+                && done.conversions > 0.0
+            {
                 raw_amount.next_down().max(0.0)
             } else {
                 raw_amount
@@ -940,7 +945,6 @@ fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds 
             s
         }
     };
-    let ranges = rime_facts::work::UNIT_ITEM_RANGES;
     UnitSeconds {
         tensor: sum_scaled(ranges[0]),
         cuda: sum_scaled(ranges[1]),

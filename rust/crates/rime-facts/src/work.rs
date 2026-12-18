@@ -1340,18 +1340,54 @@ fn priced(items: &[(f64, Option<Rate>); 22], from: usize, to: usize) -> f64 {
     sum
 }
 
-/// Each unit's seconds over `unit_items`' table.
+/// Each unit's seconds over `unit_items`' table (`UNIT_ITEM_RANGES`).
 fn seconds_of(items: &[(f64, Option<Rate>); 22]) -> UnitSeconds {
     UnitSeconds {
-        tensor: priced(items, UNIT_ITEM_RANGES[0].0, UNIT_ITEM_RANGES[0].1),
-        cuda: priced(items, UNIT_ITEM_RANGES[1].0, UNIT_ITEM_RANGES[1].1),
-        special: priced(items, UNIT_ITEM_RANGES[2].0, UNIT_ITEM_RANGES[2].1),
-        on_chip: priced(items, UNIT_ITEM_RANGES[3].0, UNIT_ITEM_RANGES[3].1),
-        device: priced(items, UNIT_ITEM_RANGES[4].0, UNIT_ITEM_RANGES[4].1),
-        integer: priced(items, UNIT_ITEM_RANGES[5].0, UNIT_ITEM_RANGES[5].1),
-        reductions: priced(items, UNIT_ITEM_RANGES[6].0, UNIT_ITEM_RANGES[6].1),
-        issue: priced(items, UNIT_ITEM_RANGES[7].0, UNIT_ITEM_RANGES[7].1),
-        unpriced: priced(items, UNIT_ITEM_RANGES[8].0, UNIT_ITEM_RANGES[8].1),
+        tensor: priced(
+            items,
+            const { UNIT_ITEM_RANGES[0].0 },
+            const { UNIT_ITEM_RANGES[0].1 },
+        ),
+        cuda: priced(
+            items,
+            const { UNIT_ITEM_RANGES[1].0 },
+            const { UNIT_ITEM_RANGES[1].1 },
+        ),
+        special: priced(
+            items,
+            const { UNIT_ITEM_RANGES[2].0 },
+            const { UNIT_ITEM_RANGES[2].1 },
+        ),
+        on_chip: priced(
+            items,
+            const { UNIT_ITEM_RANGES[3].0 },
+            const { UNIT_ITEM_RANGES[3].1 },
+        ),
+        device: priced(
+            items,
+            const { UNIT_ITEM_RANGES[4].0 },
+            const { UNIT_ITEM_RANGES[4].1 },
+        ),
+        integer: priced(
+            items,
+            const { UNIT_ITEM_RANGES[5].0 },
+            const { UNIT_ITEM_RANGES[5].1 },
+        ),
+        reductions: priced(
+            items,
+            const { UNIT_ITEM_RANGES[6].0 },
+            const { UNIT_ITEM_RANGES[6].1 },
+        ),
+        issue: priced(
+            items,
+            const { UNIT_ITEM_RANGES[7].0 },
+            const { UNIT_ITEM_RANGES[7].1 },
+        ),
+        unpriced: priced(
+            items,
+            const { UNIT_ITEM_RANGES[8].0 },
+            const { UNIT_ITEM_RANGES[8].1 },
+        ),
     }
 }
 
