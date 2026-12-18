@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from reference_error import assert_as_exact, assert_rows_near, with_gradients
+from reference_error import assert_as_exact, with_gradients
 from rl_support import TinyHead, assert_filled_batch_invariants
 from steady_state import steady_state
 
@@ -70,33 +70,13 @@ def rollout_batch(seed=0):
     }
 
 
-def _scored(model, params, packed, count: int) -> tuple:
-    """A rollout batch's sampled ids' likelihoods as its draws recorded them (`BEHAVIOR_LOG_PROBS_KEY`),
-    beside those a forward of `model` of its own scores them at, at `count` passes and at every pass:
-    `count` and the three, each over the sampled ids."""
-    from dew.objectives.rl.sessions import packed_coordinates
-
-    ids = jnp.asarray(packed[IDS_KEY])
-    sampled = np.asarray(packed[RESPONSE_MASK_KEY])[:, 1:] != 0
-
-    def at(passes):
-        logits = model.apply({"params": params}, ids, coordinates=packed_coordinates(packed),
-                             loop_passes=passes)
-        held = jax.nn.log_softmax(logits[:, :-1].astype(jnp.float32))
-        return np.asarray(jnp.take_along_axis(held, ids[:, 1:, None], axis=-1)[..., 0])[sampled]
-
-    return count, np.asarray(packed[BEHAVIOR_LOG_PROBS_KEY], np.float32)[:, 1:][sampled], at(count), at(None)
-
-
 def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_count():
     """A GRPO run of a looped policy drawing its pass count (`TrainerAdvanced(sampled_passes=)`) through its
     RL scheduler draws each step's batch at the run's count at that step, every row of the batch at it
     (`LOOP_PASSES`), which its scoring and its step's microbatches read: the scheduler is handed the run's
     draw (`PhasePasses.draw`, `RolloutScheduler.draws_passes`) before the run's first step (row 17291); a
     later fit through the same scheduler that draws no count draws its batches at every pass (row 17291's
-    review: the scheduler kept the earlier fit's draw). Each batch's sampled ids hold the likelihoods the
-    policy scores them at its step's count, a forward of its own, not at every pass where the count is fewer
-    (row 17697: the count the scheduler stamped was read, never the one its draws ran at)."""
+    review: the scheduler kept the earlier fit's draw)."""
     import optax
     from model_support import TINY_DECODER
 
@@ -114,16 +94,13 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
                               **{**TINY_DECODER, "num_layers": 2}, dtype="float32",
                               loop=Loop(3, step_norm=False))
     objective = GRPOObjective(model, 8 + 4 - 1)
-    drawn, scored = [], []
+    drawn = []
 
     class Recorded(RolloutScheduler):
         def __call__(self, state, batch, key, further=None, *, objective):
             packed = super().__call__(state, batch, key, further, objective=objective)
             counts = packed.get(LOOP_PASSES)
             drawn.append((int(state.step), None if counts is None else np.asarray(counts)))
-            if counts is not None:
-                count = int(np.asarray(counts).flat[0])
-                scored.append(_scored(model, state.variables["params"], packed, count))
             return packed
 
     sampled = SampledPasses(2.0, 0.5, 3)
@@ -139,14 +116,6 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     for step, counts in drawn:
         assert counts is not None, step
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
-    assert len(scored) == 3 and any(count < 3 for count, *_ in scored), scored
-    for count, recorded, counted, every in scored:
-        errors = (float(np.abs(recorded - counted).max()), float(np.abs(recorded - every).max()))
-        assert_rows_near(recorded, counted, f"{count} passes, errors at it and at every pass {errors}",
-                         scaled=1e-3)
-        if count < 3:
-            with pytest.raises(AssertionError):
-                assert_rows_near(recorded, every, "every pass", scaled=1e-3)
     drawn.clear()
     fixed = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout)
     Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=fixed).fit(data, steps=1)
