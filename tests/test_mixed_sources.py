@@ -184,6 +184,35 @@ def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_walks(case):
     _held_to_truth(**WEIGHED[case], weighed=True)
 
 
+def _token_rowed_products(jaxpr, rows: int) -> list:
+    """Every product (`dot_general`) of `jaxpr`, at any depth, whose result holds `rows` rows or more before
+    its last axis: a product over the tokens' rows."""
+    from dew.nn import programs as dew_programs
+
+    return [var.aval.shape for eqn in dew_programs.equations(jaxpr) if eqn.primitive.name == "dot_general"
+            for var in eqn.outvars if int(np.prod(var.aval.shape[:-1])) >= rows]
+
+
+def test_a_reads_meaning_forms_each_weight_rows_terms_once():
+    """A read's meaning (`mixed_sources._meaning`: a CPU's read, and every order past its walks' first) and
+    its reverse over a batch row's weights, every operand the program's own: each weight row's query, known
+    terms and bias formed once, by products over the weight rows alone, its rows reading them broadcast; no
+    product over the tokens' rows (row 17674 review: the weights spread to every row contracted the tables at
+    the tokens' count)."""
+    lead = (4, 64)
+    values, at, operands = _operands("anchored", lead=lead, width=256, sources=3)
+
+    def loss(values, at, queries, bias, known):
+        out, = mixed_sources.mixed_sources(values, at, queries, kind="anchored", starts=operands["starts"],
+                                           bias=bias, known=known, norm_eps=1e-6, scaled=True)
+        return jnp.sum(out)
+
+    jaxpr = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2, 3, 4)))(
+        values, at, operands["queries"], operands["bias"], operands["known"])
+    rowed = _token_rowed_products(jaxpr.jaxpr, int(np.prod(lead)))
+    assert not rowed, rowed
+
+
 @pytest.mark.parametrize("path", ["its launch interpreted", "a B300's model read"])
 def test_a_float64_reads_arithmetic_is_float64s_where_its_walks_run(path):
     """A float64 read of a stream's partial offset (a float64 model's under x64), shifting its stream, where

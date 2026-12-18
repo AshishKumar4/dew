@@ -293,19 +293,30 @@ def _read_shares(read: _Read, dots, squares, weights, known, valid) -> tuple[jax
     return jnp.stack(inverse, axis=-1), jnp.stack(shares, axis=-1)
 
 
+def _grouped(read: _Read, sources, weights) -> tuple[list[jax.Array], jax.Array]:
+    """A read's sources whole (`_whole`), each `[R_a, per, D]`, a weight row's rows together, beside its
+    weights `[R_a, 1, r]`: each weight row's terms (its query, known terms and bias) formed once and its rows
+    reading them broadcast, never a row's own (row 17674 review: the weights spread to every row contracted
+    the tables at the tokens' count)."""
+    return [_whole(source).reshape(-1, read.per, read.width) for source in sources], weights[:, None, :]
+
+
 def _meaning(read: _Read, sources, weights, queries, starts, bias, known, valid):
     """The read on XLA's arithmetic at least float32 (`attention_residuals.mixed_departure`, its one portable
-    statement), each row its weight row's: a CPU's, a TPU's and a float64 read's (`walks`), the walks'
-    meaning, every order of their reverse past the first, and every test's measure; a `Partial` formed whole
-    in its stream's dtype, as its walks form it (`_whole`), and `shifted`, its state plus the departure."""
+    statement), each weight row's terms formed once (`_grouped`): a CPU's, a TPU's and a float64 read's
+    (`walks`), the walks' meaning, every order of their reverse past the first, and every test's measure; a
+    `Partial` formed whole in its stream's dtype, as its walks form it (`_whole`), and `shifted`, its state
+    plus the departure."""
     from dew.nn.attention_residuals import mixed_departure
 
-    departed, weighed = mixed_departure(
-        [_whole(source) for source in sources], starts[0], _expanded(read, weights), queries, bias=bias,
-        known=known, valid=valid, norm_eps=read.eps, scaled=read.scaled, stream=read.stream)
+    values, at = _grouped(read, sources, weights)
+    departed, weighed = mixed_departure(values, starts[0], at, queries, bias=bias, known=known, valid=valid,
+                                        norm_eps=read.eps, scaled=read.scaled, stream=read.stream)
+    departed = departed.reshape(-1, read.width)
     if read.shifted:
         departed = _wide(sources[-1].state) + departed
-    return (departed.astype(read.dtype), *(() if weighed is None else (weighed.astype(read.dtype),)))
+    return (departed.astype(read.dtype),
+            *(() if weighed is None else (weighed.reshape(-1, read.width).astype(read.dtype),)))
 
 
 # -- the walked read: its forward and reverse, each column walks and a row's arithmetic between them --
