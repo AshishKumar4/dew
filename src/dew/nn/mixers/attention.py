@@ -932,10 +932,10 @@ class CausalSelfAttention(nn.Module):
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False):
         decode, kv_store, attention_metadata = call.decode, call.kv_store, call.metadata
-        if unread := call.unread(self.reads - (QSA_UNREAD if self.qsa is not None else frozenset())):
-            # A field it reads not (under QSA a pairwise mask or key runs, `QSA_UNREAD`), refused however it
-            # is built or called (alone, or by its block, which refuses what its `reads` leaves out), where
-            # called alone a QSA layer ran a pairwise mask as its keys' validity within its documents.
+        if self.qsa is not None and (unread := call.given(QSA_UNREAD)):
+            # A QSA layer reads no pairwise mask or key runs (`QSA_UNREAD`), refused however it is built or
+            # called (alone, or by its block, which refuses what `QSASelfAttention.reads` leaves out), where
+            # called alone it ran a pairwise mask as its keys' validity within its documents.
             raise ValueError(f"{self.name}: {type(self).__name__} does not read the call's "
                              f"{', '.join(unread)}, and would run it as if unset")
         # Wide logits are the reference attention's (`MixerContext.wide_logits`), which a cached call's and a
