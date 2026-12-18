@@ -32,9 +32,8 @@ from dew.nn.precision import float32_matmul
 from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
 
 
-def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None,
-                  rows: jax.sharding.PartitionSpec | None = None, gradient: bool = True, interpret=None
-                  ) -> tuple[jax.Array, jax.Array | None]:
+def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradient: bool = True,
+                  interpret=None) -> tuple[jax.Array, jax.Array | None]:
     """`(dstreams, dtable)`: the streams' cotangent `[..., parts, width]` in `dtype` (the streams' own where
     None), rounded once, and the map's gradient `[mixes, parts * width]` in fp32, summed over every token (a
     mesh's shards' too); None without `gradient` (a frozen map's, or a reverse taken along the streams
@@ -42,13 +41,9 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None,
 
     `streams` `[..., parts, width]`; `scaled` `[..., mixes]` and `coeff` `[...]` a token's (the module
     docstring's); `table` `[mixes, parts * width]`. On a GPU its walks (`_plan`), elsewhere XLA's arithmetic
-    of the same. On a mesh, each shard walks its whole rows: those `rows` splits (the streams' leading
-    dimensions' split as a program places them, a `PartitionSpec` of those dimensions, its parts' and
-    features' entries none), where given, else those the streams' logical `axes` place
-    (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the gradient whole."""
-    if axes is not None and rows is not None:
-        raise ValueError("a map's reverse is placed by its streams' logical axes or by their rows' split, "
-                         f"not both: {axes}, {rows}")
+    of the same. On a mesh, each shard walks its whole rows, those the streams' logical `axes` and their own
+    placement place (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the
+    gradient whole."""
     parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
     walked = interpret is not None or generation.backend() == "gpu"
@@ -56,25 +51,17 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None,
                                 gradient=gradient, interpret=interpret)
     if not walked or not automatic_axes():
         return reverse(streams, scaled, coeff, table)
-    return _per_shard(reverse, (streams, scaled, coeff, table), axes, rows, gradient)
+    return _per_shard(reverse, (streams, scaled, coeff, table), axes, gradient)
 
 
-def _per_shard(reverse, operands, axes, rows, gradient: bool) -> tuple[jax.Array, jax.Array | None]:
-    """`reverse` on each shard's whole rows (those `rows` splits as the streams lie, else
-    `norm_swiglu.whole_rows`' of the streams by their `axes`: a split of their parts or features moved onto
-    their rows; the scalars placed as their rows, the table whole), the map's gradient (where `gradient`)
-    summed over the shards in the map, the streams' cotangent placed back as the streams were."""
+def _per_shard(reverse, operands, axes, gradient: bool) -> tuple[jax.Array, jax.Array | None]:
+    """`reverse` on each shard's whole rows (`norm_swiglu.whole_rows` of the streams: a split of their parts
+    or features moved onto their rows; the scalars placed as their rows, the table whole), the map's gradient
+    (where `gradient`) summed over the shards in the map, the streams' cotangent placed back as the streams
+    were."""
     streams, scaled, coeff, table = operands
     given = explicit_spec(streams)
-    lead = streams.ndim - 2
-    if rows is None:
-        streams, entries, _ = whole_rows(streams, axes, 2)
-    else:
-        entries = (*rows, *(None,) * streams.ndim)[:streams.ndim]
-        if any(entries[lead:]):
-            raise ValueError(f"a map's reverse holds each token's streams whole: the rows' split {rows} "
-                             f"splits the parts or features of {streams.shape}")
-        entries = entries[:lead]
+    streams, entries, _ = whole_rows(streams, axes, 2)
     place = jax.sharding.PartitionSpec
     split = tuple(axis for entry in entries if entry
                   for axis in ((entry,) if isinstance(entry, str) else entry))
