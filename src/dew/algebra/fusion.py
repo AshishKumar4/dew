@@ -2428,9 +2428,12 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others'.
+    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others';
+    # made afresh where a block collects the calls it binds (`_cache.binding`).
+    if _cache.binding():
+        return traced_once()
     placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
-    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement)
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement, _cache.collectors_key())
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 
