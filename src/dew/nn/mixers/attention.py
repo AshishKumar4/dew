@@ -1658,6 +1658,9 @@ class CausalSelfAttention(nn.Module):
         if gathers and (S == 1 or S * self._kept_keys <= capacity):
             slots, count = seen_slots(self.qsa, windows, chosen, tail, places, own, key_docs)
             key, value, reads = self._read_kept(store, slots, count)
+            # A query its call hides every key from reads none: its one read's value zero, its output as
+            # attention over no key gives it (`template.reference`'s zero row), none of a hidden key's.
+            value = jnp.where((count > 0)[..., None, None, None], value, jnp.zeros_like(value))
             return masking._replace(key=key, value=value, causal=False, window=None, mask=None,
                                     documents=None, max_segments=None, cursor=None, starts=None,
                                     groups=_Groups(), valid=None, runs=None, query_places=None, reads=reads)

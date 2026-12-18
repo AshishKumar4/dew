@@ -49,7 +49,8 @@ SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa
          "served qsa, prompts within its budget": 16,
          "served qsa, paged, its prefix spilled to the host and read back": 16,
          "qsa packed documents, cached past its slots": 16, "qsa hidden key, decoded": 16,
-         "qsa hidden key, blocks of four": 16, "qsa hidden key, blocks of eight": 16}
+         "qsa hidden key, blocks of four": 16, "qsa hidden key, blocks of eight": 16,
+         "qsa every key hidden, decoded": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -432,6 +433,36 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     assert not owned, owned
 
 
+def test_a_qsa_cached_call_hiding_a_key_reads_its_kept_keys_and_no_query_by_slot_table():
+    """Row 17613: a QSA decoder's cached call of four queries over 96 slots (a speculative block's verify),
+    hiding a key (`attention_key_valid`), the work its outputs read (dead code dropped): its attention each
+    query's kept keys, its windows those of the keys it sees (`_seen`), so no product reads the cache's 96
+    keys (a `[B, S, 96]` mask's dense selection), and its visible keys' ranks formed once a row, so no table
+    of its queries by its slots is formed (where its gather repeated the row's slots for each query)."""
+    from jax._src.interpreters import partial_eval
+
+    capacity, queries = 96, 4
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    ids = jnp.zeros((2, queries), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+    valid = jnp.ones((2, capacity), bool).at[:, 2].set(False)
+
+    def step(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, attention_key_valid=valid,
+                           mutable=["cache"])
+
+    traced = jax.make_jaxpr(step)(params, cache, ids)
+    live, _ = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True, instantiate=True)
+    shapes = [(eq.primitive.name, tuple(var.aval.shape)) for eq in programs.equations(live)
+              for var in (*eq.invars, *eq.outvars) if isinstance(var.aval, ShapedArray)]
+    products = [shape for name, shape in shapes if name == "dot_general"]
+    assert products and not [shape for shape in products if capacity in shape], products
+    tables = [(name, shape) for name, shape in shapes if capacity in shape
+              and {queries, 2 * queries} & set(shape[:shape.index(capacity)])]
+    assert not tables, tables
+
+
 def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keeps():
     """A QSA decoder's cached call of 24 queries over 96 slots (48 windows), its kept keys (24 queries of
     five) past a row's slots: its selections packed as bits over the row's keys (`_bits_kept`: `piece_bits`),
@@ -459,19 +490,23 @@ def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keep
 
 
 @pytest.mark.parametrize("label", ["qsa hidden key, decoded", "qsa hidden key, blocks of four",
-                                   "qsa hidden key, blocks of eight"])
+                                   "qsa hidden key, blocks of eight", "qsa every key hidden, decoded"])
 def test_a_qsa_decoder_hiding_a_key_decodes_on_par_with_its_full_pass(label):
     """Row 17613: a decoder of QSA layers over 32 slots past its budget (windows of two, two kept), each call
     hiding its third key from every query (`attention_key_valid`), prefilled with ten tokens and continued a
     token at a time (its decode step's kept keys gathered), or by cached calls of four (each query's kept
     keys gathered) or of eight (its selections packed as bits): on par with its full pass hiding the same
     key (check 1), whose windows pool the keys it sees (`qsa_bits`), as the cached calls' do (`_seen`),
-    where they pooled the cache's windows, the hidden key among them, or refused the validity."""
+    where they pooled the cache's windows, the hidden key among them, or refused the validity. Hiding every
+    key, each query sees none: its attention zero, as the full pass's, where a decode step read its slot 0's
+    value (its gather of no key)."""
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32)
     prompt, length = 10, 18
     block = 1 if "decoded" in label else 8 if "eight" in label else 4
 
     def hidden(rows: int, keys: int):
+        if "every" in label:
+            return jnp.zeros((rows, keys), bool)
         return jnp.ones((rows, keys), bool).at[:, 2].set(False)
 
     def blocked(params, ids):

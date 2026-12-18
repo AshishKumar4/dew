@@ -551,7 +551,7 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
     complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
                 & (windows.document[:, None] == docs[..., None]))
     expected = jnp.max(jnp.where(complete, ends[:, None], 0), axis=-1)
-    found = _tail_starts(windows, ends, docs)
+    found = _tail_starts(windows, ends, docs, jnp.broadcast_to(jnp.arange(1, length + 1), docs.shape))
     assert np.asarray(expected).any(), expected
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
