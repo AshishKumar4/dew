@@ -545,7 +545,8 @@ def _adapted_shift(sources: int):
     bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
                  for dtype in (jnp.bfloat16, jnp.float32))
     return shifted, (bf16((tokens, depth)), bf16((depth, width)), bf16((tokens, width)),
-                     f32((tokens, sources)), f32((groups, sources, width)), *(bf16((tokens, width)),) * sources)
+                     f32((tokens, sources)), f32((groups, sources, width)),
+                     *(bf16((tokens, width)),) * sources)
 
 
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
