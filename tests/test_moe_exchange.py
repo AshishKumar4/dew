@@ -467,15 +467,17 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
 
 
 @pytest.mark.mesh(devices=4)
-def test_an_expert_layer_moves_its_rows_wired_in_a_decode_alone():
+def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone():
     """An expert layer (`ExpertMLP`) exchanging its tokens over an expert-parallel mesh under a recipe whose
-    quantization of a row is its own (`expert_exchange.WIRES`): a call writing a decode cache (a server's
-    step) moves its rows as their codes and scales; a training step's moves them as they are, its gradient
-    taken in the experts' banks alone, so the recipe's weight gradient reads the rows as they are (row 17329's
-    EP review: a step differentiating the banks alone left the exchange's rows unperturbed, which moved them
-    as their codes)."""
+    quantization of a row is its own (`expert_exchange.WIRES`): a call that draws (`moe.inference_exchanges`,
+    a server's step or a sampler's generation) moves its rows as their codes and scales; a training step's
+    moves them as they are, its gradient taken in the experts' banks alone and its call writing a cache, so
+    the recipe's weight gradient reads the rows as they are (row 17329's EP review: a step differentiating the
+    banks alone left the exchange's rows unperturbed, which moved them as their codes; then a step writing a
+    cache, which no draw named)."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import read_operations, typed
+    from dew.nn.moe import inference_exchanges
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
     mesh = MeshSpec(expert=4).build(jax.devices()[:4])
@@ -491,19 +493,50 @@ def test_an_expert_layer_moves_its_rows_wired_in_a_decode_alone():
         return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
 
     def trained(params):
-        out = layer.apply(params, x, weights, indices)
+        out, _ = layer.apply(params, x, weights, indices, mutable=["cache"])
         assert isinstance(out, jax.Array)
         return jnp.sum(out.astype(jnp.float32))
 
-    def decoded(params):
-        return layer.apply(params, x, weights, indices, mutable=["cache"])[0]
+    def drawn(params):
+        return layer.apply(params, x, weights, indices)
 
     with generation.run_precision(numerics), jax.set_mesh(mesh):
         params = jax.jit(layer.init)(jax.random.key(0), x, weights, indices)
         stepped = read_operations(jax.jit(jax.grad(trained)).lower(params), moved)
-        served = read_operations(jax.jit(decoded).lower(params), moved)
+        with inference_exchanges():
+            served = read_operations(jax.jit(drawn).lower(params), moved)
     assert stepped and "ui8" not in stepped, stepped
     assert "ui8" in served, served
+
+
+def test_a_mixture_states_its_wire_where_it_generates_and_never_where_it_trains_writing_a_cache(monkeypatch):
+    """A decoder of routed experts (`Mixture`) asks its recipe's wire (`moe.rows_wire`) where it generates
+    (`sampling.generate`, a draw's boundary, `moe.inference_exchanges`) and never in a training step, one
+    that writes its decode cache as it differentiates its weights among them (`objectives.lm.stacking`'s
+    adaptation steps; row 17329's EP review: a cache's write permission named no draw)."""
+    from dew.nn import moe
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.sampling import Sampling, generate
+
+    asked = []
+    monkeypatch.setattr(moe, "rows_wire", lambda *given: asked.append(given) and None)
+    model = CausalTransformer(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=16, dtype="float32",
+                              mixture=Mixture(experts=4, top_k=2))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    _, opened = model.apply(params, 2, method=CausalTransformer.init_cache, mutable=["cache"])
+
+    def trained(weights):
+        logits, _ = model.apply({**params, "params": weights, "cache": opened["cache"]}, prompts, decode=True,
+                                mutable=["cache"])
+        return jnp.sum(logits)
+
+    jax.grad(trained)(params["params"])
+    assert asked == []
+    generate(model, params, prompts, 2, key=jax.random.key(0), sampling=Sampling(temperature=0.0))
+    assert asked
 
 
 @pytest.mark.mesh(devices=4)

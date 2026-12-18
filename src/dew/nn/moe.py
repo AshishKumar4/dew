@@ -1229,6 +1229,17 @@ def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
         return projections.recipe_takes(*matrix.shape[-2:])
 
 
+@contextlib.contextmanager
+def inference_exchanges() -> Iterator[None]:
+    """Trace the calls inside as draws (`_cache.EXPERT_WIRE`): a server's step and prefill, a sampler's
+    generation, the boundaries that own them, each of which takes no derivative. An expert layer's exchange
+    moves its rows there as its recipe's codes and scales (`ExpertMLP`, `rows_wire`); anywhere else, a
+    training step writing a cache among them, as they are, whose weight gradient the recipe reads (row
+    17329's EP review: a cache's write permission named no draw)."""
+    with _cache.EXPERT_WIRE(new_value=True):
+        yield
+
+
 def rows_wire(first: jax.Array | Layered | formats.NvFp4, compute: Dtype, rows: Dtype) -> str | None:
     """The recipe (`WIRES`) whose quantization of an expert layer's rows its first projections read them
     through, which an exchange moves them as (`expert_dispatch`'s `wire`): the run's low-precision recipe
@@ -1412,10 +1423,10 @@ def expert_dispatch[Parameters](
     it counts its own, as without them.
 
     `wire`, a low-precision recipe (`WIRES`) whose quantization of each row `project` reads the rows through
-    first (`rows_wire`), a decode's (`ExpertMLP` states one where its call writes a decode cache: a server's
-    step, a rollout's draw): an exchange moves the rows as that quantization's codes and scales, about half a
-    bf16 row's bytes, and the shard's projection reads them decoded, exactly as it would have read them
-    (`Wired`); one differentiated in its rows moves them as they are. None moves them as they are.
+    first (`rows_wire`), a draw's (`ExpertMLP` states one where its call draws, `inference_exchanges`): an
+    exchange moves the rows as that quantization's codes and scales, about half a bf16 row's bytes, and the
+    shard's projection reads them decoded, exactly as it would have read them (`Wired`); one differentiated
+    in its rows moves them as they are. None moves them as they are.
     """
     if wire is not None and wire not in WIRES:
         raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
@@ -2170,15 +2181,16 @@ class ExpertMLP(nn.Module):
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales))
         # Its rows moved as the run's recipe quantizes them where its projections read them so (`rows_wire`),
-        # in a call writing a decode cache alone (a server's step, a rollout's draw), which no training step
-        # is: a step's recipe reads its weight gradient's rows as they are, whatever it differentiates.
-        decoding = self.is_mutable_collection('cache') and not self.is_initializing()
+        # in a call that draws alone (`inference_exchanges`: a server's step, a sampler's generation), which
+        # no training step is, a cache's writer among them: a step's recipe reads its weight gradient's rows
+        # as they are, whatever it differentiates.
+        drawing = bool(_cache.EXPERT_WIRE.value) and not self.is_initializing()
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
             sizes=sizes, combined=not self.scale_inputs, initial=joined,
-            wire=rows_wire(kernels[0], compute, x.dtype) if decoding and not scales else None)
+            wire=rows_wire(kernels[0], compute, x.dtype) if drawing and not scales else None)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]
