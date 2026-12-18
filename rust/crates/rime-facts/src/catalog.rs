@@ -259,6 +259,30 @@ pub struct TargetSpec {
 }
 
 impl TargetSpec {
+    /// Semantic equality across all 19 target fields (excluding provenance metadata so
+    /// catalog-sourced and deserialized handles with identical facts compare equal).
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.device_kind == other.device_kind
+            && self.shared_limit == other.shared_limit
+            && self.dense_peaks == other.dense_peaks
+            && self.aliases == other.aliases
+            && self.multiprocessors == other.multiprocessors
+            && self.clock_hz == other.clock_hz
+            && self.memory_bandwidth == other.memory_bandwidth
+            && self.memory == other.memory
+            && self.l2_bytes == other.l2_bytes
+            && self.l2_partitions == other.l2_partitions
+            && self.measured == other.measured
+            && self.clocked == other.clocked
+            && self.int8_triton_gemm == other.int8_triton_gemm
+            && self.triton_gemm_fusions == other.triton_gemm_fusions
+            && self.dot_merger == other.dot_merger
+            && self.vmem_rate == other.vmem_rate
+            && self.compile_topology == other.compile_topology
+            && self.host_links == other.host_links
+    }
+
     pub fn is_tpu(&self) -> bool {
         is_tpu_kind(&self.device_kind)
     }
@@ -1254,9 +1278,9 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             let b200_clocks = b200_to_b300_clock_scale();
             spec.device_kind = "NVIDIA B300".into();
             spec.dense_peaks = peaks_map(&[("NVIDIA B300", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
-            // clock_hz (2032 MHz) and memory_bandwidth (7.672 TB/s) come directly from pinned facts.
+            // clock_hz (2032 MHz), memory_bandwidth (7.672 TB/s), and l2_bytes (132,120,576 B)
+            // come directly from pinned_sku_facts.json; partition geometry stays unset until stated.
             spec.memory = Some(287_428_640_768);
-            spec.l2_bytes = None;
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
             spec.host_links = links_map(&[("NVIDIA B300", 64e9)]);
@@ -1739,6 +1763,8 @@ mod tests {
         assert_eq!(b300.clock_hz, Some(2032e6));
         assert_eq!(b300.multiprocessors, NonZeroU32::new(148));
         assert_eq!(b300.memory, Some(287_428_640_768));
+        assert_eq!(b300.l2_bytes, Some(132_120_576));
+        assert_eq!(b300.l2_partitions, None);
         let unit_for = |field: &str| {
             b300.provenance
                 .iter()

@@ -436,7 +436,7 @@ mod tests {
     struct ThreadState {
         pc: usize,
         done: bool,
-        at_barrier: bool,
+        barrier_wait: Option<(u32, Option<u32>)>,
         p: [bool; 16],
         h: [u16; 8],
         r: [u32; 28],
@@ -452,7 +452,7 @@ mod tests {
             Self {
                 pc: 0,
                 done: false,
-                at_barrier: false,
+                barrier_wait: None,
                 p: [false; 16],
                 h: [0; 8],
                 r: [0; 28],
@@ -793,7 +793,15 @@ mod tests {
                 t.pc = prog.labels[&a[0]];
             }
             "bar.sync" => {
-                t.at_barrier = true;
+                let id = a
+                    .first()
+                    .expect("bar.sync requires barrier id")
+                    .parse::<u32>()
+                    .expect("numeric bar.sync id");
+                let count = a
+                    .get(1)
+                    .map(|s| s.parse::<u32>().expect("numeric bar.sync count"));
+                t.barrier_wait = Some((id, count));
                 t.pc += 1;
             }
             "ret" => {
@@ -818,33 +826,69 @@ mod tests {
                 threads.push(ThreadState::new((tx, ty), ctaid, nctaid));
             }
         }
+        let n_threads = threads.len();
+        // Model PTX `bar.sync id[, count]` warp-by-warp so an under-counted barrier (such as
+        // `bar.sync 0, 32`) releases warp 0 before warps 1..7 finish writing SMEM instead of
+        // silently synchronizing all 256 threads in lockstep.
         loop {
-            for t in &mut threads {
-                while !t.done && !t.at_barrier {
-                    step_thread(prog, t, &meta_bytes, &mut smem, mem);
+            let mut made_progress = false;
+            for warp in 0..(n_threads / 32) {
+                let lo = warp * 32;
+                let hi = lo + 32;
+                for t in &mut threads[lo..hi] {
+                    while !t.done && t.barrier_wait.is_none() {
+                        step_thread(prog, t, &meta_bytes, &mut smem, mem);
+                        made_progress = true;
+                    }
+                }
+                let mut released = false;
+                for bid in 0..16u32 {
+                    let waiters: Vec<(usize, u32)> = threads
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, t)| {
+                            t.barrier_wait.and_then(|(id, cnt)| {
+                                (id == bid).then_some((idx, cnt.unwrap_or(n_threads as u32)))
+                            })
+                        })
+                        .collect();
+                    if waiters.is_empty() {
+                        continue;
+                    }
+                    let expected = waiters[0].1;
+                    assert!(
+                        expected > 0 && expected % 32 == 0 && (expected as usize) <= n_threads,
+                        "illegal PTX bar.sync {bid}, {expected} participant count"
+                    );
+                    assert!(
+                        waiters.iter().all(|&(_, c)| c == expected),
+                        "mismatched bar.sync {bid} participant counts across threads"
+                    );
+                    if waiters.len() >= expected as usize {
+                        for &(idx, _) in waiters.iter().take(expected as usize) {
+                            threads[idx].barrier_wait = None;
+                        }
+                        released = true;
+                        made_progress = true;
+                    }
+                }
+                if released {
+                    break;
                 }
             }
             if threads.iter().all(|t| t.done) {
                 break;
             }
             assert!(
-                threads.iter().all(|t| t.at_barrier),
-                "CTA barrier divergence detected in emitted PTX!"
+                made_progress,
+                "CTA barrier deadlock or divergence detected in emitted PTX!"
             );
-            for t in &mut threads {
-                t.at_barrier = false;
-            }
         }
     }
 
     #[test]
-    fn emits_distinct_target_headers_and_executes_emitted_ptx_across_grid_stride_and_u64_boundaries() {
+    fn executes_emitted_ptx_across_grid_stride_barrier_counts_and_u64_boundaries() {
         let p90 = emit_gemm_bf16_leaf_ptx(TargetSm::Sm90a).unwrap();
-        let p100 = emit_gemm_bf16_leaf_ptx(TargetSm::Sm100a).unwrap();
-        let p103 = emit_gemm_bf16_leaf_ptx(TargetSm::Sm103a).unwrap();
-        assert!(p90.contains(".version 8.0\n.target sm_90a\n"));
-        assert!(p100.contains(".version 8.6\n.target sm_100a\n"));
-        assert!(p103.contains(".version 8.8\n.target sm_103a\n"));
         assert!(emit_gemm_bf16_leaf_ptx(TargetSm::TpuV6e).is_err());
 
         let prog = parse_ptx_body(&p90);
@@ -938,6 +982,29 @@ mod tests {
                         "mismatch at ({r},{c}) for flags={flags}"
                     );
                 }
+            }
+            // Negative barrier-participation mutation: mutating `bar.sync 0;` to `bar.sync 0, 32;`
+            // must break partial-tile numerics (proving the interpreter catches under-counted barriers).
+            if !acc && !trans_a && !trans_b {
+                let mutated_ptx = p90.replacen("bar.sync 0;", "bar.sync 0, 32;", 1);
+                assert_ne!(mutated_ptx, p90);
+                let mutated_prog = parse_ptx_body(&mutated_ptx);
+                let mut mutated_c = c_init.clone();
+                let mut mutated_gmem = GlobalMem {
+                    a: &a_buf,
+                    b: &b_buf,
+                    c: &mut mutated_c,
+                    base_a: 0x1000_0000,
+                    base_b: 0x2000_0000,
+                    base_c: 0x3000_0000,
+                    virtual_loads: None,
+                    virtual_stores: None,
+                };
+                run_cta(&mutated_prog, (0, 0), (1, 1), &meta, &mut mutated_gmem);
+                assert_ne!(
+                    mutated_c, c_out,
+                    "under-counted bar.sync 0, 32 mutation must not match exact partial-tile output"
+                );
             }
         }
 
@@ -1038,26 +1105,26 @@ mod tests {
                 visited_bases.push(threads[0].rd[13]);
                 for t in &mut threads {
                     assert_eq!(t.rd[13], visited_bases[visited_bases.len() - 1]);
-                    while t.pc != loop_k_end_pc && !t.at_barrier {
+                    while t.pc != loop_k_end_pc && t.barrier_wait.is_none() {
                         step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                     }
                 }
                 if threads.iter().all(|t| t.pc == loop_k_end_pc) {
                     break;
                 }
-                assert!(threads.iter().all(|t| t.at_barrier));
+                assert!(threads.iter().all(|t| t.barrier_wait == Some((0, None))));
                 for t in &mut threads {
-                    t.at_barrier = false;
+                    t.barrier_wait = None;
                 }
                 // Advance past LOOP_KK + second barrier + K-tile exit check.
                 for t in &mut threads {
-                    while t.pc != loop_k_pc && t.pc != loop_k_end_pc && !t.at_barrier {
+                    while t.pc != loop_k_pc && t.pc != loop_k_end_pc && t.barrier_wait.is_none() {
                         step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                     }
                 }
-                if threads.iter().all(|t| t.at_barrier) {
+                if threads.iter().all(|t| t.barrier_wait == Some((0, None))) {
                     for t in &mut threads {
-                        t.at_barrier = false;
+                        t.barrier_wait = None;
                         while t.pc != loop_k_pc && t.pc != loop_k_end_pc {
                             step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                         }

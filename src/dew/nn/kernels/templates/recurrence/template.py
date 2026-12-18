@@ -608,7 +608,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         target = generation.gpu_target()
         if bundle(target) is not None:
             return target
-        return dataclasses.replace(generation.interpreted_target(), multiprocessors=None)
+        return generation.interpreted_target().replace(multiprocessors=None)
 
     def launches(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, target: targets.GpuTarget, *,
                   backward: bool, training_forward: bool = False) -> tuple[mainloop.Launch, ...]:

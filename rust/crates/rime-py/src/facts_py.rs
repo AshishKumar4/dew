@@ -2428,7 +2428,7 @@ impl PyTargetHandle {
         generation,
         device_kind,
         shared_limit=None,
-        dense_peaks=BTreeMap::new(),
+        dense_peaks=None,
         aliases=vec![],
         multiprocessors=None,
         clock_hz=None,
@@ -2443,13 +2443,13 @@ impl PyTargetHandle {
         dot_merger=false,
         vmem_rate=None,
         compile_topology=None,
-        host_links=BTreeMap::new()
+        host_links=None
     ))]
     fn new(
         generation: String,
         device_kind: String,
         shared_limit: Option<i64>,
-        dense_peaks: BTreeMap<String, BTreeMap<String, f64>>,
+        dense_peaks: Option<&Bound<'_, PyAny>>,
         aliases: Vec<String>,
         multiprocessors: Option<NonZeroU32>,
         clock_hz: Option<f64>,
@@ -2464,15 +2464,19 @@ impl PyTargetHandle {
         dot_merger: bool,
         vmem_rate: Option<f64>,
         compile_topology: Option<String>,
-        host_links: BTreeMap<String, f64>,
+        host_links: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
+            extract_named_map(Some(inner), |v| v.extract::<f64>())
+        })?;
         let measured_map = extract_named_map(measured, extract_measured)?;
         let clocked_map = extract_named_map(clocked, extract_clocked)?;
+        let host_links_map = extract_named_map(host_links, |v| v.extract::<f64>())?;
         let spec = TargetSpec {
             generation,
             device_kind,
             shared_limit,
-            dense_peaks,
+            dense_peaks: dense_peaks_map,
             aliases,
             multiprocessors,
             clock_hz,
@@ -2487,9 +2491,59 @@ impl PyTargetHandle {
             dot_merger,
             vmem_rate,
             compile_topology,
-            host_links,
+            host_links: host_links_map,
             provenance: Vec::new(),
         };
+        Ok(Self {
+            priced: PricedTarget::new(spec).map_err(val_err)?,
+        })
+    }
+
+    #[pyo3(signature = (**kwargs))]
+    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Some(kw) = kwargs else {
+            return Ok(self.clone());
+        };
+        if kw.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut spec = self.priced.spec().clone();
+        spec.provenance.clear();
+        for (k, v) in kw.iter() {
+            let name: String = k.extract()?;
+            match name.as_str() {
+                "generation" => spec.generation = v.extract()?,
+                "device_kind" => spec.device_kind = v.extract()?,
+                "shared_limit" => spec.shared_limit = v.extract()?,
+                "dense_peaks" => {
+                    spec.dense_peaks = extract_named_map(Some(&v), |inner| {
+                        extract_named_map(Some(inner), |x| x.extract::<f64>())
+                    })?;
+                }
+                "aliases" => spec.aliases = v.extract()?,
+                "multiprocessors" => spec.multiprocessors = v.extract()?,
+                "clock_hz" => spec.clock_hz = v.extract()?,
+                "memory_bandwidth" => spec.memory_bandwidth = v.extract()?,
+                "memory" => spec.memory = v.extract()?,
+                "l2_bytes" => spec.l2_bytes = v.extract()?,
+                "l2_partitions" => spec.l2_partitions = v.extract()?,
+                "measured" => spec.measured = extract_named_map(Some(&v), extract_measured)?,
+                "clocked" => spec.clocked = extract_named_map(Some(&v), extract_clocked)?,
+                "int8_triton_gemm" => spec.int8_triton_gemm = v.extract()?,
+                "triton_gemm_fusions" => spec.triton_gemm_fusions = v.extract()?,
+                "dot_merger" => spec.dot_merger = v.extract()?,
+                "vmem_rate" => spec.vmem_rate = v.extract()?,
+                "compile_topology" => spec.compile_topology = v.extract()?,
+                "host_links" => {
+                    spec.host_links = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
+                }
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "TargetHandle.replace() got unexpected keyword argument {other:?}"
+                    )));
+                }
+            }
+        }
         Ok(Self {
             priced: PricedTarget::new(spec).map_err(val_err)?,
         })
@@ -2640,6 +2694,65 @@ impl PyTargetHandle {
 
     fn tensor_rate(&self, mode: &str) -> Option<f64> {
         self.priced.spec().tensor_rate(mode)
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyTargetHandle>>()
+            .is_ok_and(|o| self.priced.spec().semantic_eq(o.priced.spec()))
+    }
+
+    fn __hash__(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let s = self.priced.spec();
+        s.generation.hash(&mut h);
+        s.device_kind.hash(&mut h);
+        s.shared_limit.hash(&mut h);
+        s.aliases.hash(&mut h);
+        s.multiprocessors.hash(&mut h);
+        s.clock_hz.map(|v| hash_f64(&mut h, v));
+        s.memory_bandwidth.map(|v| hash_f64(&mut h, v));
+        s.memory.hash(&mut h);
+        s.l2_bytes.hash(&mut h);
+        s.l2_partitions.hash(&mut h);
+        s.int8_triton_gemm.hash(&mut h);
+        s.triton_gemm_fusions.hash(&mut h);
+        s.dot_merger.hash(&mut h);
+        s.vmem_rate.map(|v| hash_f64(&mut h, v));
+        s.compile_topology.hash(&mut h);
+        h.finish()
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyTargetHandle>();
+        let s = self.priced.spec();
+        let items: Vec<Py<PyAny>> = vec![
+            s.generation.as_str().into_pyobject(py)?.into_any().unbind(),
+            s.device_kind.as_str().into_pyobject(py)?.into_any().unbind(),
+            s.shared_limit.into_pyobject(py)?.into_any().unbind(),
+            self.dense_peaks(py)?.into_any().unbind(),
+            s.aliases.clone().into_pyobject(py)?.into_any().unbind(),
+            s.multiprocessors
+                .map(NonZeroU32::get)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind(),
+            s.clock_hz.into_pyobject(py)?.into_any().unbind(),
+            s.memory_bandwidth.into_pyobject(py)?.into_any().unbind(),
+            s.memory.into_pyobject(py)?.into_any().unbind(),
+            s.l2_bytes.into_pyobject(py)?.into_any().unbind(),
+            s.l2_partitions.into_pyobject(py)?.into_any().unbind(),
+            self.measured(py)?.into_any().unbind(),
+            self.clocked(py)?.into_any().unbind(),
+            s.int8_triton_gemm.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.triton_gemm_fusions.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.dot_merger.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.vmem_rate.into_pyobject(py)?.into_any().unbind(),
+            s.compile_topology.as_deref().into_pyobject(py)?.into_any().unbind(),
+            self.host_links(py)?.into_any().unbind(),
+        ];
+        let args = PyTuple::new(py, items)?;
+        (cls, args).into_pyobject(py)
     }
 
     fn __repr__(&self) -> String {

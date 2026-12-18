@@ -46,6 +46,24 @@ fn parse_hash32(hex: &str) -> PyResult<[u8; 32]> {
     from_hex(hex).ok_or_else(|| val_err(format!("expected 64-char hex digest, got {hex:?}")))
 }
 
+/// Native frozen namespace exposing every `rime_canon::graph::NodeKind` numeric tag directly
+/// from the single Rust `for_each_canon_node_kind!` declaration (zero Python tag duplication).
+#[pyclass(name = "CanonNodeKinds", module = "_rime", frozen)]
+pub struct PyCanonNodeKinds;
+
+macro_rules! impl_py_canon_node_kinds {
+    ( $( $variant:ident => ($const_name:ident, $str_name:literal, $tag:literal) ),* $(,)? ) => {
+        #[pymethods]
+        impl PyCanonNodeKinds {
+            $(
+                #[classattr]
+                const $const_name: u8 = NodeKind::$variant as u8;
+            )*
+        }
+    };
+}
+rime_canon::for_each_canon_node_kind!(impl_py_canon_node_kinds);
+
 /// Stateful per-session arena for unconditional `O(V + E + B)` canonical graph hashing.
 #[pyclass]
 struct CanonSession {
@@ -867,6 +885,8 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
         node_kinds.set_item(name, tag)?;
     }
     m.add("CANON_NODE_KINDS", node_kinds)?;
+    m.add_class::<PyCanonNodeKinds>()?;
+    m.add("NODE_KINDS", Py::new(m.py(), PyCanonNodeKinds)?)?;
 
     m.add_class::<CanonSession>()?;
     m.add_class::<RegionBuilder>()?;

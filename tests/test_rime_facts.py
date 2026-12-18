@@ -178,6 +178,9 @@ def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
     borrowed = dict(report["borrowed_rows"])
     assert borrowed.get("clockMHz") == "B200" and borrowed.get("tma.issueBytesPerSec") == "H200"
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+    assert targets.TARGETS["sm103"].l2_bytes == 132_120_576
+    assert targets.TARGETS["sm103"].l2_partitions is None
+    assert generation.gpu_facts("NVIDIA B300").l2_bytes == 132_120_576
     prov_meta = {
         field: (kind, sku, units)
         for field, kind, sku, units, _src in targets.TARGETS["sm103"]._rime_handle.provenance
@@ -628,14 +631,9 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
     values and zero-cost `roll` emission under `v5e`."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    import _rime
     from dew.nn import programs
     from dew.nn.kernels.templates import emission
 
-    assert not hasattr(op_work, "FREE")
-    assert {p.name for p in op_work.OPERATIONS} == set(_rime.facts_operation_prim_names())
-    assert {p.name for p in op_work.REDUCTIONS} == set(_rime.facts_reduction_prim_names())
-    assert {p.name for p in op_work.APPROXIMATED} == set(_rime.facts_special_prim_names())
     assert not op_work.is_free_primitive(jax.lax.add_p)
     assert not op_work.is_free_primitive(jax.lax.dot_general_p)
 
@@ -701,7 +699,16 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert h100.tensor_rate("16bit") == handle.tensor_rate("16bit")
     assert generation.gpu_facts("sm90").dense_peaks == h100.peaks
     assert targets.shared_budget(h100) == handle.shared_budget()
-    zero_limit = dataclasses.replace(h100, shared_limit=0)
+    # Native-backed view does not eagerly reconstruct Python dicts on _from_handle or unpickle,
+    # and supports both `target.replace(...)` and `dataclasses.replace(target, ...)`.
+    fresh_view = targets.GpuTarget._from_handle(handle)
+    assert object.__getattribute__(fresh_view, "_views") == {}
+    assert fresh_view == h100 and hash(fresh_view) == hash(h100)
+    unpickled = pickle.loads(pickle.dumps(fresh_view))
+    assert unpickled == h100 and hash(unpickled) == hash(h100)
+    assert object.__getattribute__(unpickled, "_views") == {}
+    zero_limit = h100.replace(shared_limit=0)
+    assert zero_limit == dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
 

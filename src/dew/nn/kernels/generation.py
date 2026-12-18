@@ -345,7 +345,7 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
     matches = [(len(prefix), target) for target in TARGETS.values()
                for prefix in target.device_kind_prefixes if identifier.startswith(prefix)]
     if matches:
-        return dataclasses.replace(max(matches, key=lambda entry: entry[0])[1], device_kind=identifier)
+        return max(matches, key=lambda entry: entry[0])[1].replace(device_kind=identifier)
     return GpuTarget(identifier, identifier, host_links={})
 
 
@@ -374,8 +374,10 @@ def built_target(generation: str, multiprocessors: int | None = None, memory: in
         raise ValueError(f"a GPU states a positive count of multiprocessors, not {multiprocessors}")
     if memory is not None and memory <= 0:
         raise ValueError(f"a GPU states a positive count of bytes, not {memory}")
-    return dataclasses.replace(target, multiprocessors=multiprocessors or target.multiprocessors,
-                               memory=memory or target.memory)
+    return target.replace(
+        multiprocessors=multiprocessors or target.multiprocessors,
+        memory=memory or target.memory,
+    )
 
 
 def gpu_mesh(mesh: Mesh | AbstractMesh, generation: str | GpuTarget) -> AbstractMesh:
@@ -624,7 +626,7 @@ def runtime_facts(target: GpuTarget, device, *, read: Callable[[int, int], int |
     ordinal = device.local_hardware_id
     facts = {'multiprocessors': _multiprocessors(device), 'shared_limit': _shared_memory(device),
              **(dict(_driver_facts(ordinal, read)) if ordinal is not None else {})}
-    return dataclasses.replace(target, **{name: value for name, value in facts.items() if value is not None})
+    return target.replace(**{name: value for name, value in facts.items() if value is not None})
 
 
 def fp8_tensor_cores(generation: str) -> bool:
@@ -744,7 +746,7 @@ def _resolved(device, generation: str, real: bool) -> GpuTarget:
     target = gpu_target(kind)
     if target.generation != generation:
         canonical = TARGETS.get(generation, GpuTarget(generation, kind, host_links={}))
-        target = dataclasses.replace(canonical, device_kind=kind) if real else canonical
+        target = canonical.replace(device_kind=kind) if real else canonical
     return runtime_facts(target, device) if real and capability(generation) is not None else target
 
 
