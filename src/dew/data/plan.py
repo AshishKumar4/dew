@@ -554,8 +554,8 @@ def _dependencies(step) -> Mapping[str, object]:
 BALANCE_SHARES = "balance_shares"
 """The derived fact a read balancing among microbatches (`WorkBalance.split`) states the count of shares it
 was read over by, as its order deals a step's rows by share (`dew.data.compile._training_plan`; row 17560):
-a plan states it since; a position a Dew saved before states none, which is no evidence of another count,
-so it is compared only where both a saved plan and this read state one (`Plan.check`)."""
+a plan states it since; a position a Dew saved before states it where the checkpoint holding it does
+(`dew.data.balance.shares_held`) or a share's topology, and is refused where nothing does (`Plan.check`)."""
 
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
@@ -1449,10 +1449,14 @@ class Plan:
         previous = record(saved.get("derived", {}), "saved derived order")
         for name in sorted(set(previous) | set(self.derived)) if edited is None else ():
             if name == BALANCE_SHARES and name not in previous:
-                # Saved before it was stated: no count to hold this read's to, which it resumes over.
-                _log.warning("the saved data position states no count of shares its balance dealt over (one "
-                             "saved before it was stated); it resumes as read over %s",
-                             self.derived.get(name))
+                # Saved before plans stated it: a share's own topology states the count, which its
+                # comparison holds; else the checkpoint holding it does (`dew.data.balance.shares_held`), or
+                # nothing does, and the rows it dealt are unknown (row 17627).
+                if "shares" not in record(saved.get("topology", {}), "saved data plan topology"):
+                    raise PlanChanged((f"derived.{name}",), (
+                        "the saved data position states no count of shares its balance dealt a step's rows "
+                        "among microbatches over (WorkBalance.split), and nothing it was read from states one: "
+                        "resume it from the checkpoint holding it, or relaxed, which starts the data again"))
             elif previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":

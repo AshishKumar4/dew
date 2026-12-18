@@ -198,6 +198,13 @@ class DataPartition:
             raise ValueError(f"batch {batch} must divide across {self.count * self.row_multiple} row shards")
         return rows
 
+    @property
+    def dealt(self) -> DataPartition:
+        """What of the partition deals a global order's rows (its shares, row shards and ramp,
+        `dew.data.balance.dealt_rows`), the rest at its defaults: what a read of phases replays the rows each
+        trained by, and keys them (`dew.data.compile._phased`, row 17633)."""
+        return DataPartition(count=self.count, row_multiple=self.row_multiple, ramp=self.ramp)
+
 
 @functools.cache
 def _partition(mesh: Mesh, rows: tuple[str, ...]) -> DataPartition:

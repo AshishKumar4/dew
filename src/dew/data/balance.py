@@ -27,7 +27,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, integer
+from dew._records import JSON, integer, json_value
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -82,25 +82,23 @@ def row_work(row: Batch, field: str) -> int:
 
 
 def shares_held(position: bytes, count: int) -> bytes:
-    """`position`, a global one a read balancing among microbatches (`WorkBalance.split`) saved before its
-    plan stated the count of shares it was read over (`plan.BALANCE_SHARES`), stating `count`, the shares the
-    processes of the checkpoint holding it read over: the evidence a resume over another count is refused
-    by, as one stating its own is (row 17560); any other position as it is."""
-    import json
-
+    """`position` with each plan it holds of a read balancing among microbatches (`WorkBalance.split`) that a
+    Dew saved before plans stated the count of shares it was read over (`plan.BALANCE_SHARES`) stating
+    `count`, the shares the processes of the checkpoint holding it read over, through every envelope a read
+    writes (`_position.replanned`: a global order's, its phases', an elastic read's, a ramp's read's, a read
+    of phases' own reader's): the evidence a resume over another count is refused by (rows 17560, 17627);
+    any other plan as it is."""
     from dew import _position
     from dew._records import record
     from dew.data.plan import BALANCE_SHARES
 
-    place = _position.decode(position)
-    if place is None or place.plan is None:
-        return position
-    plan = record(place.plan, "saved data plan")
-    derived = record(plan.get("derived", {}), "saved derived order")
-    if BALANCE_SHARES in derived or not _splits(json.loads(place.order)):
-        return position
-    held = {**plan, "derived": {**derived, BALANCE_SHARES: str(count)}}
-    return _position.encode(dataclasses.replace(place, plan=held))
+    def stated(plan: Mapping[str, object]) -> Mapping[str, object]:
+        derived = record(plan.get("derived", {}), "saved derived order")
+        if BALANCE_SHARES in derived or not _splits(json_value(plan.get("order"), "saved plan order")):
+            return plan
+        return {**plan, "derived": {**derived, BALANCE_SHARES: str(count)}}
+
+    return _position.replanned(position, stated)
 
 
 def _splits(order: JSON) -> bool:
@@ -649,16 +647,25 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     balance = stage.balance
     assert balance is not None, "a balanced order's batch states its balance"
     field = work_field(balance, pipeline)
-    # Each window where the steps a ramp takes of the order place it (`DataPartition.ramp`).
-    dealt = dealing(balance, stage.size, partition.ramp)
     dealt_legacy(stage.size, partition.count, balance)
-    shards = 1 if balance.split is not None else partition.row_multiple
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
-        return WorkBalancedRows(given, rows, balance, dealt, field, shares=partition.count, shards=shards)
+        return dealt_rows(given, rows, balance, field, partition, stage.size)
 
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
         return order(rows)
     return released_in_place(rows, order, build.holding(pipeline, pipeline.batch_at, hold, apart=True),
-                             blocks=dealt.block)
+                             blocks=dealing(balance, stage.size, partition.ramp).block)
+
+
+def dealt_rows(given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, field: str,
+               partition: DataPartition, size: int) -> WorkBalancedRows:
+    """A global order's `given` rows balanced whole by block of `rows`' work in batches of `size`, as
+    `partition`'s readers cut them (`WorkBalancedRows`): each window where the steps its ramp takes of the
+    order place it (`dealing`), each share's rows dealt among its row shards, or among its microbatches
+    (`WorkBalance.split`). The one dealing a read of the order (`ordered`) and its twin of draws
+    (`dew.data.compile._drawn_order`) take (row 17633: the twin dealt the rows as one share would)."""
+    shards = 1 if balance.split is not None else partition.row_multiple
+    return WorkBalancedRows(given, rows, balance, dealing(balance, size, partition.ramp), field,
+                            shares=partition.count, shards=shards)
