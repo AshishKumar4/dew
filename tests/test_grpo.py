@@ -141,7 +141,9 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
     assert len(scored) == 3 and any(count < 3 for count, *_ in scored), scored
     for count, recorded, counted, every in scored:
-        assert_rows_near(recorded, counted, f"{count} passes", scaled=1e-3)
+        errors = (float(np.abs(recorded - counted).max()), float(np.abs(recorded - every).max()))
+        assert_rows_near(recorded, counted, f"{count} passes, errors at it and at every pass {errors}",
+                         scaled=1e-3)
         if count < 3:
             with pytest.raises(AssertionError):
                 assert_rows_near(recorded, every, "every pass", scaled=1e-3)

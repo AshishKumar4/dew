@@ -25,6 +25,9 @@ _ABSENT = (-1, -math.inf)
 """A draw's head entry no candidate fills (`Draw.head_ids`, `Draw.head_log_probs`): a sampler keeping fewer
 candidates than its head (a greedy step, a top-k under the head) pads its row so."""
 
+_NULL = (None, None)
+"""An absent head entry as a JSON record holds it (`_heads`)."""
+
 
 def _heads(node, absent, written):
     """`node`, a record's fields (`asdict`'s tree, or a record read back), with each draw's head entries that
@@ -35,7 +38,7 @@ def _heads(node, absent, written):
         fields = {key: _heads(value, absent, written) for key, value in node.items()}
         ids, likelihoods = fields.get("head_ids"), fields.get("head_log_probs")
         if ids is not None and likelihoods is not None:
-            rows = [[(index, likelihood) if (index, likelihood) != absent else written
+            rows = [[written if (index, likelihood) == absent else (index, likelihood)
                      for index, likelihood in zip(row_ids, row_likelihoods, strict=True)]
                     for row_ids, row_likelihoods in zip(ids, likelihoods, strict=True)]
             fields["head_ids"] = [[entry[0] for entry in row] for row in rows]
@@ -54,19 +57,19 @@ def record_json(value: Episode | Draw) -> str:
     fields = asdict(value)
     if isinstance(value, Episode):
         fields["sampling"] = to_record(value.sampling, Sampling)
-    return json.dumps(_heads(fields, _ABSENT, None), allow_nan=False, default=routing_json)
+    return json.dumps(_heads(fields, _ABSENT, _NULL), allow_nan=False, default=routing_json)
 
 
 def draw_record(value: Mapping[str, object], sampling: Sampling) -> Draw:
     """Read a draw `asdict` wrote, through its declaration (`from_record`), checked to end as `sampling`,
     its episode's policy, ends one."""
-    return from_record(Draw, _heads(section(value, "draw"), None, _ABSENT), dtypes=False).checked(sampling)
+    return from_record(Draw, _heads(section(value, "draw"), _NULL, _ABSENT), dtypes=False).checked(sampling)
 
 
 def episode_from_record(value: Mapping[str, object]) -> Episode:
     """Read an episode `asdict` wrote, through its declaration (`from_record`), without reconstructing
     actions from rendered text: each action checked to end as the episode's sampling ends one."""
-    episode = from_record(Episode, _heads(section(value, "episode"), None, _ABSENT), dtypes=False)
+    episode = from_record(Episode, _heads(section(value, "episode"), _NULL, _ABSENT), dtypes=False)
     for transition in episode.transitions:
         transition.action.checked(episode.sampling)
     return episode
