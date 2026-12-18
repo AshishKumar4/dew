@@ -421,9 +421,10 @@ def _nucleus_rows(values: jax.Array, excluded_mass, vocab) -> jax.Array:
     shares = weights / total
 
     def below(scores: jax.Array) -> jax.Array:
-        """Each row's mass below each of its `scores` `[rows, n]`, in one read of its entries."""
-        under = values[:, :, None] < scores[:, None, :]
-        return summed(jnp.sum(jnp.where(under, shares[:, :, None], 0), axis=1))
+        """Each row's mass below each of its `scores` `[rows, n]`, in one read of its entries, each score's
+        sum over the entries' own, minor, dimension (`[rows, n, w]`), a reduction a GPU's runs along it."""
+        under = values[:, None, :] < scores[:, :, None]
+        return summed(jnp.sum(jnp.where(under, shares[:, None, :], 0), axis=-1))
 
     pivots = 2 ** _PIVOT_BITS
 
