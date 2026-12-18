@@ -39,7 +39,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map, resharded_as, rows_on_mesh
+from ..sharding import placed_for_map, resharded_as, rows_on_mesh, whole_along
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -477,17 +477,19 @@ def call_units(inputs: Mapping) -> tuple[jax.Array | None, jax.Array | None, int
 
 def run_heads(segments) -> jax.Array:
     """Each slot's first slot of the run of equal `segments` `[B, S]` that holds it: its document's, a padding
-    run's own."""
-    segments = jnp.asarray(segments)
+    run's own; whole along the slots where an Explicit axis splits them (a sequence axis, `whole_along`), a
+    run's first slot on whichever device holds it (row 17681's witness: a split row's run was cut at it)."""
+    segments = whole_along(jnp.asarray(segments), 1)
     slots = jnp.arange(segments.shape[1], dtype=jnp.int32)
     return jax.lax.cummax(jnp.where(_run_starts(segments), slots, 0), axis=1)
 
 
 def document_any(values: jax.Array, heads: jax.Array | None) -> jax.Array:
     """Whether any slot of each slot's document holds `values` `[B, S]` (its run by its first slot, `heads`;
-    None, its row)."""
+    None, its row), each row's slots whole where heads are (`run_heads`)."""
     if heads is None:
         return jnp.broadcast_to(jnp.any(values, axis=1, keepdims=True), values.shape)
+    values = whole_along(values, 1)
     batch, length = values.shape
     rows = jnp.arange(batch)[:, None]
     held = jnp.zeros((batch, length), bool).at[rows, jnp.where(values, heads, length)].set(True, mode="drop")
@@ -498,8 +500,9 @@ def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.A
     """Each slot's document's mean `[..., B, S, D]` of `values` `[..., B, S, D]` over its real tokens (`real`
     `[B, S]`), each document's slots by their first (`heads`): a row's exit gate pooling each of its
     documents (`gate_logit`). Selected, not weighed: a padding token's state is unspecified, a NaN
-    among them."""
+    among them. Each row's slots whole where heads are (`run_heads`)."""
     rows = jnp.arange(real.shape[0])[:, None]
+    real, values = whole_along(real, 1), whole_along(values, values.ndim - 2)
     held = jnp.where(real[..., None], values, 0)
     sums = jnp.zeros_like(held).at[..., rows, heads, :].add(held)
     counts = jnp.zeros(real.shape, values.dtype).at[rows, heads].add(real.astype(values.dtype))
