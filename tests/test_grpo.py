@@ -560,7 +560,11 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a
     head of another size than its id's tokens, or an id of no mass holding a probability, is refused. A pack
     of none but sessions its truncation masks keeps the heads' columns, of no mass, as a trainable pack's of
-    the same shapes (row 17700: it dropped them, and score centering refused the batch)."""
+    the same shapes (row 17700: it dropped them, and score centering refused the batch). A pack under score
+    centering (`centered`) whose trained call recorded no head, or heads of absent entries alone, is refused,
+    the masked session's heads beside it giving the columns or not, as its ids would read heads of no mass
+    (row 17775: the masked session's heads alone gave the trained ids empty heads, and centering corrected
+    none of them)."""
     from dew.objectives.rl.sessions import Call, Session, Status, pack
 
     heads = ((3, 5, -1), (7, 2, 1))
@@ -577,6 +581,20 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     assert {key: np.shape(value) for key, value in masked.items()} == {
         key: np.shape(value) for key, value in packed.items()}
     assert (masked[HEAD_IDS_KEY] == -1).all() and np.isneginf(masked[HEAD_LOG_PROBS_KEY]).all()
+    truncated = Session("t", "g", 0, 0, (call,), Status.TRUNCATED, 1.0)
+    headless = Session("t", "g", 0, 1, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),),
+                       Status.COMPLETED, 1.0)
+    assert set(pack([truncated], 8, rows=1, centered=True)) == set(masked)
+    assert set(pack([truncated, headless], 8, rows=2)) >= {HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY}
+    absent = ((-1, -1, -1), (-1, -1, -1))
+    massless = Session("t", "g", 0, 2, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, head_ids=absent,
+                                             head_log_probs=((-np.inf,) * 3,) * 2),), Status.COMPLETED, 1.0)
+    for sessions in ([truncated, headless], [headless], [massless]):
+        with pytest.raises(ValueError):
+            pack(sessions, 8, rows=2, centered=True)
+    completed = Session("t", "g", 0, 0, (call,), Status.COMPLETED, 1.0)
+    np.testing.assert_array_equal(pack([completed], 8, rows=1, centered=True)[HEAD_IDS_KEY],
+                                  packed[HEAD_IDS_KEY])
     for wrong in ({"head_ids": heads[:1], "head_log_probs": logs[:1]},
                   {"head_ids": heads, "head_log_probs": ((-0.25, -1.5, -2.0), logs[1])}):
         with pytest.raises(ValueError):
