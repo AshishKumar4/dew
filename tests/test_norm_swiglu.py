@@ -797,10 +797,20 @@ def _split_statistics(formed) -> list:
         parted_sides = tuple(map(parted, formed.sides))
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
                                                    implementation="xla"))
-    # The streams placed as the side holding their parts lies, each split as it was split.
-    held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
-    for sides, (written, _) in zip((featured_sides, parted_sides), split[-2:], strict=True):
-        assert _spec(written) == _spec(sides[formed.sides.index(held)].value), (_spec(written), sides)
+        # The streams replicated, a branch of a row's columns alone feature-split: the streams formed keep
+        # the branch's split.
+        held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
+        branched_sides = tuple(side if side is held else featured(side) for side in formed.sides)
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
+                                                   implementation="xla"))
+    # The streams placed as the side holding their parts lies, each split as it was split; a branch's split
+    # features kept where the streams' own are whole.
+    at = formed.sides.index(held)
+    for sides, (written, _) in zip((featured_sides, parted_sides), split[-3:-1], strict=True):
+        assert _spec(written) == _spec(sides[at].value), (_spec(written), sides)
+    branch = any(side.axes == ("rows", "columns") for side in formed.sides)
+    branched = split[-1][0]
+    assert _spec(branched)[-1] == ("model" if branch else None), _spec(branched)
     return split
 
 

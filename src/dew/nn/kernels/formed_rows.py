@@ -97,10 +97,8 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
     (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
     time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie, and
-    the streams placed as the side holding their parts lies; `refused(why)` raised where a side follows no
-    kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
-    from dew.nn.sharding import placed_like
-
+    the streams' parts split again as they were (`_parts_placed`); `refused(why)` raised where a side follows
+    no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
     if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -124,9 +122,27 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     values = tuple(map(_parts_whole, hook.sides))
     # One row: a leading axis of one beside the sides' own placement, dropped from the streams formed.
     streams = formed(*values) if lead else formed(*(value[None] for value in values))[0]
-    # Placed as the side holding the streams' parts lies (its parts split where they were split), as a
-    # launch's streams are each device's own (`_per_shard`'s kept parts).
-    return placed_like(streams, hook.sides[first].value)
+    return _parts_placed(streams, hook.sides[first])
+
+
+def _parts_placed(streams: jax.Array, held: Side) -> jax.Array:
+    """`streams`, formed of sides read a part whole (`_parts_whole`), their parts axis split again as `held`
+    (the side holding their parts) split it, as a launch's streams are each device's own parts
+    (`_per_shard`'s kept parts); their other axes as their forming placed them (a branch's features split,
+    say), and wholly so where those mesh axes place another of their axes already."""
+    from dew.mesh import mesh_axes
+    from dew.nn.sharding import explicit_spec
+
+    if (placed := explicit_spec(held.value)) is None:
+        return streams
+    split = placed.spec[held.value.ndim - len(held.axes) + held.axes.index("parts")]
+    formed = explicit_spec(streams)
+    entries = [None] * streams.ndim if formed is None else list(formed.spec)
+    if split is None or set(mesh_axes(split)) & {axis for entry in entries for axis in mesh_axes(entry)}:
+        return streams
+    entries[-2] = split
+    return jax.sharding.reshard(streams, jax.sharding.NamedSharding(placed.mesh,
+                                                                   jax.sharding.PartitionSpec(*entries)))
 
 
 def _parts_whole(side: Side) -> jax.Array:
