@@ -816,8 +816,6 @@ pub fn extract_multiple(
     extract_multiple_with(graph, root, max_variants, |nodes| graph.price_chosen(nodes))
 }
 
-/// Result of exact multi-level DAG extraction.
-
 #[cfg(test)]
 mod tests {
     use super::*;

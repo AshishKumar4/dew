@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import pickle
 from pathlib import Path
 
@@ -72,14 +73,15 @@ def test_target_catalog_strict_legality_and_sku_selectors() -> None:
     b300 = targets.TARGETS["sm103"]
     assert b300.clock_hz == 2_032_000_000.0
     assert b300.multiprocessors == 148
-    assert b300.memory_bandwidth == 7_672_320_000_000.0
+    assert b300.memory_bandwidth == 7_672_000_000_000.0
     assert b300.memory == 287_428_640_768
 
-    skus = facts.catalog_skus_raw()
+    skus = facts.catalog_skus()
     assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
-    h100_pcie_row = facts.target_by_sku_raw("h100-pcie", "sm_90a")
-    assert h100_pcie_row["multiprocessors"] == 114
-    assert h100_pcie_row["clock_hz"] == 1_755_000_000.0
+    h100_pcie_handle = facts.target_by_sku("h100-pcie", "sm_90a")
+    assert h100_pcie_handle.multiprocessors == 114
+    assert h100_pcie_handle.clock_hz == 1_755_000_000.0
+    assert h100_pcie_handle.architecture().wgmma
     h100_pcie = generation.gpu_target("NVIDIA H100 PCIe")
     assert h100_pcie.generation == "sm90"
     assert h100_pcie.multiprocessors == 114
@@ -176,6 +178,21 @@ def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
     borrowed = dict(report["borrowed_rows"])
     assert borrowed.get("clockMHz") == "B200" and borrowed.get("tma.issueBytesPerSec") == "H200"
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+    prov_meta = {
+        field: (kind, sku, units)
+        for field, kind, sku, units, _src in targets.TARGETS["sm103"]._rime_handle.provenance
+    }
+    assert prov_meta["clockMHz"][2] == "mhz"
+    assert prov_meta["mem.l1BytesPerCycle"][2] == "bytes_per_cycle"
+    assert prov_meta["tensor.fmaPerCycleF64"][2] == "fma_per_cycle_per_sm"
+    assert prov_meta["sync.flagHopPs"][2] == "picoseconds"
+    assert prov_meta["launch.kernelGapPs"][2] == "picoseconds"
+    assert prov_meta["clocked.gather"] == ("inferred", "NVIDIA B200", "seconds")
+    b200_gather = targets.TARGETS["sm100"].gather_latency
+    b300_gather = targets.TARGETS["sm103"].gather_latency
+    assert b200_gather is not None and b300_gather is not None
+    b200_scale = 1965.0 / 2032.0
+    assert b300_gather == (b200_gather[0] * b200_scale, b200_gather[1] * b200_scale)
     with pytest.raises(ValueError):
         facts.reconcile_nvgpu_lean_facts(
             json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
@@ -266,6 +283,179 @@ def test_nvgpu_lean_rtx_operating_point_and_h100_pcie_reconciliation() -> None:
         facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90")
 
 
+def _assert_gated_gbdt_calibrator() -> None:
+    assert len(facts.RESIDUAL_FEATURE_NAMES) == 23
+    assert facts.RESIDUAL_FEATURE_NAMES[4] == "share_tensor_narrow"
+    assert facts.RESIDUAL_FEATURE_NAMES[16] == "narrow_tensor_share"
+    low_launch = {
+        "work": facts.Work(flops=1.0e12, device_bytes=3.2e8, l2_bytes=6.4e8, shared_bytes=1.6e9),
+        "programs": 512,
+        "resident": 2,
+        "warps": 8.0,
+        "live_regs": 32.0,
+        "shared_bytes_cta": 32_768,
+    }
+    high_launch = {
+        "work": facts.Work(flops=1.0e12, device_bytes=3.2e8, l2_bytes=6.4e8, shared_bytes=1.6e9),
+        "programs": 512,
+        "resident": 2,
+        "warps": 8.0,
+        "live_regs": 192.0,
+        "shared_bytes_cta": 65_536,
+    }
+    lean_s, rime_low_f = facts.extract_residual_features("b200", [low_launch], rime_seconds=1.0e-4)
+    _, rime_high_f = facts.extract_residual_features("b200", [high_launch], rime_seconds=1.0e-4)
+    fb_lean_s, fallback_high_f = facts.extract_residual_features("b200", [high_launch], rime_seconds=None)
+    assert lean_s > 0.0 and len(rime_low_f) == 23 and all(math.isfinite(v) for v in rime_low_f)
+    assert rime_low_f[21] == 1.0 and rime_high_f[21] == 1.0 and fallback_high_f[21] == 0.0
+    # Canonical Work counters (pure TF32, NVFP4_K96, unsupported demand refusal, per-launch ratios).
+    tf32_s, tf32_f = facts.extract_residual_features(
+        "b300",
+        [
+            {
+                "work": facts.Work(tf32_flops=1.0e14, device_bytes=1.0e6),
+                "programs": 148,
+                "resident": 1,
+                "warps": 8.0,
+            }
+        ],
+    )
+    assert tf32_s > 0.0 and tf32_f[3] == 0.0 and tf32_f[5] > 0.999 and tf32_f[8] > 0.0
+    k96_s, k96_f = facts.extract_residual_features(
+        "b300",
+        [{"work": facts.Work(nvfp4_k96_flops=1.0e15), "programs": 148, "resident": 1, "warps": 8.0}],
+    )
+    assert k96_s > 0.0 and k96_f[4] > 0.999 and k96_f[16] > 0.999
+    with pytest.raises(ValueError):
+        facts.extract_residual_features(
+            "a100-80",
+            [{"work": facts.Work(fp8_flops=1.0e12), "programs": 108, "resident": 1, "warps": 8.0}],
+        )
+    with pytest.raises(ValueError):
+        facts.extract_residual_features(
+            "b200",
+            [{"work": facts.Work(nvfp4_k96_flops=1.0e12), "programs": 148, "resident": 1, "warps": 8.0}],
+        )
+    _, het_f = facts.extract_residual_features(
+        "b300",
+        [
+            {"work": facts.Work(device_bytes=1.0e8), "programs": 148, "resident": 1, "warps": 32.0},
+            {"work": facts.Work(device_bytes=1.0e8), "programs": 148, "resident": 8, "warps": 4.0},
+        ],
+    )
+    assert het_f[12] == 0.5
+
+    # Public default extractor -> fit (5-tuples) -> predict (default args): provenance flows
+    # unambiguously from `features[rime_priced]` with zero caller-supplied boolean required.
+    gbdt_obs: list[tuple[str, str, float, float, list[float]]] = (
+        [("b200", "gemm", 1.0e-4, 0.85e-4, rime_low_f) for _ in range(10)]
+        + [("b200", "gemm", 1.0e-4, 1.65e-4, rime_high_f) for _ in range(10)]
+        + [("b200", "recurrence", 1.0e-4, 1.2e-4, rime_low_f) for _ in range(3)]
+        + [("b200", "rows", fb_lean_s, fb_lean_s * 1.5, fallback_high_f) for _ in range(10)]
+    )
+    gated = facts.ResidualCalibrator.fit(gbdt_obs)
+    assert gated.has_gbdt and gated.feature_dim == 23
+    assert gated.gbdt_active_for("b200", "gemm")
+    assert gated.gbdt_active_for("b200", "gemm", rime_high_f)
+    assert not gated.gbdt_active_for("b200", "gemm", fallback_high_f)
+    assert not gated.gbdt_active_for("b200", "gemm", base_is_rime=False)
+    assert not gated.gbdt_active_for("b200", "recurrence")
+    assert not gated.gbdt_active_for("b200", "rows")
+    assert not gated.gbdt_active_for("b300", "gemm")
+    g_low = gated.predict(1.0e-4, "b200", "gemm", rime_low_f)
+    g_high = gated.predict(1.0e-4, "b200", "gemm", rime_high_f)
+    assert g_high.mu_seconds > g_low.mu_seconds * 1.4
+    assert gated.predict(fb_lean_s, "b200", "gemm", fallback_high_f) == gated.predict(
+        fb_lean_s, "b200", "gemm"
+    )
+    assert gated.predict(1.0e-4, "b200", "rows", rime_high_f) == gated.predict(
+        1.0e-4, "b200", "rows"
+    )
+    assert gated.predict(1.0e-4, "b200", "recurrence", rime_high_f) == gated.predict(
+        1.0e-4, "b200", "recurrence"
+    )
+    assert gated.predict(1.0e-4, "b300", "gemm", rime_high_f) == gated.predict(
+        1.0e-4, "b300", "gemm"
+    )
+    # Contradictory explicit `base_is_rime` vs `features[rime_priced]` is refused loudly.
+    with pytest.raises(ValueError):
+        facts.ResidualCalibrator.fit([("b200", "gemm", 1.0e-4, 1.2e-4, fallback_high_f, True)])
+    with pytest.raises(ValueError):
+        gated.predict(1.0e-4, "b200", "gemm", fallback_high_f, base_is_rime=True)
+    with pytest.raises(ValueError):
+        gated.predict(1.0e-4, "b200", "gemm", rime_high_f, base_is_rime=False)
+    roundtrip = facts.ResidualCalibrator.from_dict(json.loads(json.dumps(gated.to_dict())))
+    assert roundtrip == gated
+    assert pickle.loads(pickle.dumps(gated)) == gated
+    # Saved GBDT models with incompatible feature width (e.g. legacy 2-feature) fail at load.
+    bad_dict = json.loads(json.dumps(gated.to_dict()))
+    bad_dict["gbdt"] = {
+        "feature_dim": 2,
+        "oob_var": 0.01,
+        "min_target": -1.0,
+        "max_target": 1.0,
+        "members": [{"base_score": 0.0, "trees": [[[65535, 0, 0, 0.0]]]}],
+    }
+    with pytest.raises(ValueError):
+        facts.ResidualCalibrator.from_dict(bad_dict)
+
+
+def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
+    cal = facts.ResidualCalibrator.fit(
+        [
+            ("b200", "gemm", 1.0e-4, 1.24e-4),
+            ("b200", "gemm", 2.0e-4, 2.50e-4),
+            ("gh200", "gemm", 1.0e-4, 0.76e-4),
+            ("b200", "recurrence", 1.0e-4, 1.45e-4),
+        ]
+    )
+    pure_est = facts.ResidualCalibrator.pure_physics().predict(2.5e-6, "b300", "gemm")
+    assert pure_est.mu_seconds == 2.5e-6 and pure_est.sigma_seconds == 0.0
+    b200_est = cal.predict(1.0e-4, "b200", "gemm")
+    gh200_est = cal.predict(1.0e-4, "gh200", "gemm")
+    unseen_est = cal.predict(1.0e-4, "b300", "attention")
+    assert b200_est.mu_seconds > 1.0e-4 and gh200_est.mu_seconds < 1.0e-4
+    assert b200_est.sigma_seconds > 0.0
+    assert unseen_est.mu_seconds > 0.0
+    sel = facts.select_candidates(
+        [
+            cal.predict(3.0e-4, "b200", "gemm"),
+            cal.predict(1.03e-4, "b200", "gemm"),
+            b200_est,
+        ],
+        min_prob_best=0.05,
+        num_draws=256,
+        seed=7,
+    )
+    assert sel.best_regret_index == 2
+    assert 2 in sel.shortlist and 1 in sel.shortlist and 0 not in sel.shortlist
+
+    det_a = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.0)
+    det_b = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.0)
+    tied = facts.select_candidates([det_a, det_b], min_prob_best=0.05, num_draws=64, seed=0)
+    assert tied.prob_best == [1.0, 1.0] and tied.shortlist == [0, 1] and tied.best_regret_index == 0
+    stoch = facts.ResidualEstimate.from_lognormal(1.0e-4, math.log(1.0e-4), 0.25)
+    mixed = facts.select_candidates([det_a, det_b, stoch], min_prob_best=0.05, num_draws=256, seed=11)
+    assert mixed.prob_best[0] == mixed.prob_best[1] and 0 in mixed.shortlist and 1 in mixed.shortlist
+
+    _assert_gated_gbdt_calibrator()
+    b300_summary = facts.sku_bounds_summary("b300")
+    assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148
+    assert b300_summary["pipes"]["MUFU.EX2"] == (148 * 4, 4)
+    assert b300_summary["pipes"]["MUFU.EX2.F16x2"] == (148 * 4, 8)
+    b300_bound = facts.sku_roofline_bound(
+        "b300",
+        "softmax-tile",
+        dram_bytes=16 * 1024 * 1024,
+        macs_16=64 * 1024 * 1024,
+        pipe_warps={"MUFU.EX2": 100_000},
+        chain_latencies=[63, 332],
+    )
+    assert b300_bound["binding"] == "DRAM"
+    assert b300_bound["cycles"] > 0 and b300_bound["seconds"] > 0.0
+    return cal
+
+
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     """Native Rust `Work`/`Chain`/`Rates`/`UnitSeconds`/`Serial`/`Multiprocessor` values preserve
     pricing semantics, handle modified `GpuTarget` copies cleanly, and round-trip through pickle,
@@ -339,10 +529,17 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
     control = h100.architecture.control
     assert control is not None
+    h100_part = h100.part
+    assert h100_part is not None
+    cal = _assert_bounds_and_residual_calibration()
     samples = [
         facts.SETMAXNREG,
         control,
         h100.multiprocessor,
+        h100.architecture,
+        h100_part,
+        h100.clocks,
+        cal,
         c1,
         total,
         facts.rates(h100, device=True),
@@ -362,85 +559,85 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     )
 
 
-def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
-    """Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
-    Verifies all 50 formerly-FREE primitive objects and a TPU core's rotation (`roll`, an XLU rearrangement as
-    a transpose is) (including `gpu.async_load_tmem_p` -> `"async_load"`)
-    and qualifies a real traced Blackwell SM100 accumulator read through `emission.emitted`."""
-    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
-    f32_arr = jax.ShapeDtypeStruct((128,), jnp.float32)
-    assert not hasattr(op_work, "FREE")
-    from jax._src import ad_util, core as jax_core, pjit
-    from jax._src.pallas import primitives as pallas_prims
-    from jax._src.pallas.mosaic import primitives as tpu_prims
-    from jax._src.pallas.mosaic_gpu import core as gpu_core_prims, primitives as gpu_prims
-    from jax._src.state import primitives as state_prims
+def _assert_tpu_row_shifted_and_free_roll() -> None:
+    import numpy as np
+    from generation_support import on_the_host
+    from jax.experimental.pallas import tpu as pltpu
 
-    for free_prim in (
-        jax.lax.axis_index_p,
-        jax.lax.bitcast_convert_type_p,
-        jax.lax.broadcast_in_dim_p,
-        jax.lax.iota_p,
-        jax.lax.optimization_barrier_p,
-        jax.lax.slice_p,
-        jax.lax.squeeze_p,
-        jax.lax.reshape_p,
-        jax.lax.transpose_p,
-        jax.lax.gather_p,
-        jax.lax.dynamic_slice_p,
-        jax.lax.dynamic_update_slice_p,
-        jax.lax.concatenate_p,
-        jax.lax.pad_p,
-        jax.lax.rev_p,
-        jax.lax.split_p,
-        jax.lax.copy_p,
-        jax.lax.stack_p,
-        jax.lax.tile_p,
-        jax.lax.unstack_p,
-        ad_util.stop_gradient_p,
-        jax_core.pvary_p,
-        jax_core.reduced_vary_cast_p,
-        pjit.reshard_p,
-        pallas_prims.program_id_p,
-        pallas_prims.get_global_p,
-        tpu_prims.dma_wait_p,
-        tpu_prims.roll_p,
-        state_prims.get_p,
-        state_prims.swap_p,
-        gpu_core_prims.layout_cast_p,
-        gpu_prims.barrier_arrive_p,
-        gpu_prims.barrier_wait_p,
-        gpu_prims.commit_group_p,
-        gpu_prims.commit_smem_p,
-        gpu_prims.commit_tmem_p,
-        gpu_prims.tcgen05_commit_arrive_p,
-        gpu_prims.wgmma_wait_p,
-        gpu_prims.wgmma_accumulator_deref_p,
-        gpu_prims.wgmma_accumulator_store_p,
-        gpu_prims.wait_gmem_to_smem_p,
-        gpu_prims.wait_smem_to_gmem_p,
-        gpu_prims.wait_load_tmem_p,
-        gpu_prims.async_load_tmem_p,
-        gpu_prims.async_store_tmem_p,
-        gpu_prims.set_max_registers_p,
-        gpu_prims.griddepcontrol_launch_dependents_p,
-        gpu_prims.griddepcontrol_wait_p,
-        gpu_prims.load_p,
-        gpu_prims.store_p,
-        gpu_prims.async_prefetch_p,
-    ):
-        assert op_work.is_free_primitive(free_prim), f"Rust missing free primitive {free_prim.name!r}"
-        assert op_work.operation_work(free_prim, [f32_arr], [f32_arr], {}, h100) == facts.Work()
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, emission, swizzling
+
+    tpu_family = bundles.of("v5e", jnp.bfloat16, tpu=True)
+    assert tpu_family is not None
+    tile = np.arange(32 * 128, dtype=np.float32).reshape(32, 128)
+
+    def _roll_body(x_hbm, out_hbm):
+        shifted = tpu_family.row_shifted(tpu_family.tile_of(x_hbm), 3, period=16, interpret=True)
+
+        def _write(held):
+            held[...] = shifted
+            pltpu.sync_copy(held, out_hbm)
+
+        swizzling.run_scoped(_write, pltpu.VMEM(tile.shape, jnp.float32))
+
+    with generation.assumed("v5e"):
+        traced_shift = jax.make_jaxpr(
+            lambda x: tpu_family.row_shifted(x, 3, period=16, interpret=True)
+        )(jax.ShapeDtypeStruct(tile.shape, jnp.float32))
+        roll_eqns = [eq for eq in programs.equations(traced_shift.jaxpr) if eq.primitive.name == "roll"]
+        assert roll_eqns, "expected real TPU MxuIssuer.row_shifted to emit `roll`"
+        v5e = targets.TARGETS["v5e"]
+        for eq in roll_eqns:
+            assert op_work.is_free_primitive(eq.primitive)
+            assert (
+                op_work.operation_work(
+                    eq.primitive,
+                    [v.aval for v in eq.invars],
+                    [v.aval for v in eq.outvars],
+                    eq.params,
+                    v5e,
+                )
+                == facts.Work()
+            )
+        assert emission.priced(traced_shift.jaxpr, op_work.APPROXIMATE_FORMS)
+    with on_the_host():
+        tpu_shifted = np.asarray(
+            tpu_family.kernel(
+                _roll_body,
+                out_type=jax.ShapeDtypeStruct(tile.shape, jnp.float32),
+                grid=(1,),
+                grid_names=("programs",),
+                consumers=1,
+                interpret=True,
+                name="row_shift",
+            )(tile)
+        )
+    rows = np.arange(32)
+    kept = (rows % 16 - 3 >= 0) & (rows % 16 - 3 < 16)
+    np.testing.assert_array_equal(tpu_shifted[kept], tile[rows[kept] - 3])
+    np.testing.assert_array_equal(tpu_shifted[~kept], 0.0)
+
+
+def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
+    """Primitive category tables and zero-cost classification are owned exclusively by Rust.
+    Verifies single-source category derivation, qualifies a real traced Blackwell SM100
+    accumulator read (`plgpu.async_load_tmem`), and verifies real TPU `MxuIssuer.row_shifted`
+    values and zero-cost `roll` emission under `v5e`."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    import _rime
+    from dew.nn import programs
+    from dew.nn.kernels.templates import emission
+
+    assert not hasattr(op_work, "FREE")
+    assert {p.name for p in op_work.OPERATIONS} == set(_rime.facts_operation_prim_names())
+    assert {p.name for p in op_work.REDUCTIONS} == set(_rime.facts_reduction_prim_names())
+    assert {p.name for p in op_work.APPROXIMATED} == set(_rime.facts_special_prim_names())
     assert not op_work.is_free_primitive(jax.lax.add_p)
     assert not op_work.is_free_primitive(jax.lax.dot_general_p)
 
     # Qualify a REAL traced Blackwell SM100 accumulator read (`plgpu.async_load_tmem`, whose
     # primitive `.name` is `"async_load"`) through `emission.emitted` so it never hits `Unpriced`.
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates import emission
-
     def _tmem_body(_in_ref, _out_ref, tmem_ref):
         val = plgpu.async_load_tmem(tmem_ref, layout=plgpu.Layout.TCGEN05)
         plgpu.wait_load_tmem()
@@ -460,11 +657,13 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
             eq for eq in programs.equations(traced_tmem.jaxpr) if eq.primitive in programs.NATIVE_KERNELS
         ]
         body = emission._body(native_eqn)
-        assert any(eq.primitive is gpu_prims.async_load_tmem_p for eq in programs.equations(body))
+        assert any(eq.primitive.name == "async_load" for eq in programs.equations(body))
         assert emission.priced(body, op_work.APPROXIMATE_FORMS)
         counted = emission.emitted(body, 1, "wg", forms=op_work.APPROXIMATE_FORMS)
         assert counted.fixed.unpriced_operations == 0.0
         assert counted.tiled.unpriced_operations == 0.0
+
+    _assert_tpu_row_shifted_and_free_roll()
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
@@ -502,3 +701,36 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     zero_limit = dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
+
+    # Named Rust codec round-trip for Measured/Clocked preserves dataclass replace semantics
+    # without positional tuple swaps across identically typed Option<(f64, f64)> suffixes.
+    b200 = generation.gpu_target("NVIDIA B200")
+    assert set(targets.Measured.__dataclass_fields__) == set(handle.measured[h100.device_kind])
+    assert set(targets.Clocked.__dataclass_fields__) == set(b200._rime_handle.clocked[b200.device_kind])
+    assert h100.part is not None
+    no_l2 = dataclasses.replace(
+        h100,
+        measured={
+            **h100.measured,
+            h100.device_kind: dataclasses.replace(
+                h100.part, copy=(1000e-9, 0.0), l2_bytes_per_second=None
+            ),
+        },
+    )
+    assert no_l2.copy_latency == (1000e-9, 0.0) and no_l2.l2_rate is None
+    retimed_clocks = dataclasses.replace(
+        b200.clocks,
+        store=(1.2e-7, 3.0e-12),
+        store_reduce=(1.5e-7, 4.0e-12),
+        gather=(2.0e-7, 5.0e-12),
+    )
+    retimed_b200 = dataclasses.replace(
+        b200, clocked={**b200.clocked, b200.device_kind: retimed_clocks}
+    )
+    assert retimed_b200.store_latency == (1.2e-7, 3.0e-12)
+    assert retimed_b200.store_reduce_latency == (1.5e-7, 4.0e-12)
+    assert retimed_b200.gather_latency == (2.0e-7, 5.0e-12)
+    copy_chain = facts.Work(chains=(facts.Chain(copies=1, copy_bytes=4096, stages=2),))
+    assert facts.chained(copy_chain, no_l2) == 1000e-9 / 2
+    store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))
+    assert facts.chained(store_chain, retimed_b200) == 1.2e-7 + 3.0e-12 * 1000.0

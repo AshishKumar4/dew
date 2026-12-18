@@ -214,8 +214,7 @@ fn search_rule(
 
     let initial_full = cursor_epoch == 0;
     let plan_count = if initial_full { 1 } else { rule.subplans.len() };
-    for plan_idx in 0..plan_count {
-        let steps = &rule.subplans[plan_idx];
+    for steps in &rule.subplans[..plan_count] {
         exec_plan_steps(
             egraph,
             rule_idx,

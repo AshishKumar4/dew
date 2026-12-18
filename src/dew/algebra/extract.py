@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import os
 from collections.abc import Mapping
 from typing import Protocol, Self
 
@@ -77,17 +76,16 @@ def _oracle(options: tuple[tuple[str, float | bool], ...]) -> tuple:
 
 
 def verdict_cache_dirs() -> tuple[str | None, list[str]]:
-    """Returns `(writable_dir, fallback_dirs)` for Rust's BLAKE3 `RIMEMLP1` verdict cache.
+    """Returns `(writable_root, fallback_roots)` configured derivation store roots for Rust's
+    root-anchored BLAKE3 `RIMEMLP1` verdict cache (which opens/creates `verdicts/` handle-relative).
 
     Never writes into the read-only shipped/`DEW_DERIVATIONS` store when both resolve to one directory.
     """
     cache_root = stored.directory()
     shipped_root = stored.shipped()
-    shipped_dir = os.path.join(shipped_root, stored.VERDICTS)
     if stored._one_directory(cache_root, shipped_root):
-        return None, [shipped_dir]
-    writable = os.path.join(cache_root, stored.VERDICTS)
-    return writable, [shipped_dir]
+        return None, [shipped_root]
+    return cache_root, [shipped_root]
 
 
 def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str, int] | None) -> None:

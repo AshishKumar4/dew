@@ -4,6 +4,7 @@ module
 public import Aeneas
 public import Rime.Float.Model
 public import RimeAlgebra.Types
+public import RimeAlgebra.FunsExternal
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -20,9 +21,1014 @@ set_option maxHeartbeats 1000000
 /- You can set the `maxRecDepth` value with the `-max-recdepth` CLI option -/
 set_option maxRecDepth 2048
 
+/- You can remove the following line by using the CLI option `-all-computable`: -/
+noncomputable section
+
 namespace rime_algebra
 variable [Division]
 set_option linter.concreteInstances false
+
+/-- [rime_algebra::validate::choice::rows_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 84:4-86:5 -/
+@[rust_loop_body]
+def validate.choice.rows_of_loop.body
+  (rows : Slice (alloc.vec.Vec F64)) (width : Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len rows
+  if k < i
+  then
+    let v ← Slice.index_usize rows k
+    let i1 := alloc.vec.Vec.len v
+    if i1 = width
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::choice::rows_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 84:4-86:5 -/
+@[rust_loop]
+def validate.choice.rows_of_loop
+  (rows : Slice (alloc.vec.Vec F64)) (width : Std.Usize) (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.choice.rows_of_loop.body rows width k1)
+    k
+
+/-- [rime_algebra::validate::choice::rows_of]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 82:0-88:1 -/
+def validate.choice.rows_of
+  (rows : Slice (alloc.vec.Vec F64)) (width : Std.Usize) : Result Bool := do
+  let k ← validate.choice.rows_of_loop rows width 0#usize
+  let i := Slice.len rows
+  ok (k = i)
+
+/-- [rime_algebra::validate::choice::nonneg]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 93:4-95:5 -/
+@[rust_loop_body]
+def validate.choice.nonneg_loop.body
+  (xs : Slice F64) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len xs
+  if k < i
+  then
+    let fl ← Slice.index_usize xs k
+    if fl >= (F64.ofBits 0#64)
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::choice::nonneg]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 93:4-95:5 -/
+@[rust_loop]
+def validate.choice.nonneg_loop
+  (xs : Slice F64) (k : Std.Usize) : Result Std.Usize := do
+  loop
+    (fun k1 => validate.choice.nonneg_loop.body xs k1)
+    k
+
+/-- [rime_algebra::validate::choice::nonneg]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 91:0-97:1 -/
+def validate.choice.nonneg (xs : Slice F64) : Result Bool := do
+  let k ← validate.choice.nonneg_loop xs 0#usize
+  let i := Slice.len xs
+  ok (k = i)
+
+/-- [rime_algebra::validate::replay::all_below]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1106:4-1108:5 -/
+@[rust_loop_body]
+def validate.replay.all_below_loop.body
+  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len xs
+  if k < i
+  then
+    let i1 ← Slice.index_usize xs k
+    if i1 < n
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::replay::all_below]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1106:4-1108:5 -/
+@[rust_loop]
+def validate.replay.all_below_loop
+  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.replay.all_below_loop.body xs n k1)
+    k
+
+/-- [rime_algebra::validate::replay::all_below]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1104:0-1110:1 -/
+def validate.replay.all_below
+  (xs : Slice Std.Usize) (n : Std.Usize) : Result Bool := do
+  let k ← validate.replay.all_below_loop xs n 0#usize
+  let i := Slice.len xs
+  ok (k = i)
+
+/-- [rime_algebra::validate::kernel::spans_ok]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
+@[rust_loop_body]
+def validate.kernel.spans_ok_loop.body
+  (indptr : Slice Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len indptr
+  if k < i
+  then
+    let i1 ← k - 1#usize
+    let i2 ← Slice.index_usize indptr i1
+    let i3 ← Slice.index_usize indptr k
+    if i2 <= i3
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::kernel::spans_ok]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
+@[rust_loop]
+def validate.kernel.spans_ok_loop
+  (indptr : Slice Std.Usize) (k : Std.Usize) : Result Std.Usize := do
+  loop
+    (fun k1 => validate.kernel.spans_ok_loop.body indptr k1)
+    k
+
+/-- [rime_algebra::validate::kernel::spans_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 643:0-652:1 -/
+def validate.kernel.spans_ok
+  (indptr : Slice Std.Usize) (len : Std.Usize) : Result Bool := do
+  let b ← core.slice.Slice.is_empty indptr
+  if b
+  then ok false
+  else
+    let i ← Slice.index_usize indptr 0#usize
+    if i != 0#usize
+    then ok false
+    else
+      let i1 := Slice.len indptr
+      let i2 ← i1 - 1#usize
+      let i3 ← Slice.index_usize indptr i2
+      if i3 != len
+      then ok false
+      else
+        let k ← validate.kernel.spans_ok_loop indptr 1#usize
+        let i4 := Slice.len indptr
+        ok (k = i4)
+
+/-- [rime_algebra::validate::choice::laid_out]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 100:0-115:1 -/
+def validate.choice.laid_out
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Bool
+  := do
+  let nodes := alloc.vec.Vec.len p.node_owner
+  let i := alloc.vec.Vec.len c.chosen
+  if i = p.num_classes
+  then
+    let i1 := alloc.vec.Vec.len c.rank
+    if i1 = p.num_classes
+    then
+      let s := alloc.vec.Vec.deref p.node_owner
+      let b ← validate.replay.all_below s p.num_classes
+      if b
+      then
+        let s1 := alloc.vec.Vec.deref p.child_indptr
+        let i2 := alloc.vec.Vec.len p.child_classes
+        let b1 ← validate.kernel.spans_ok s1 i2
+        if b1
+        then
+          let i3 := alloc.vec.Vec.len p.child_indptr
+          let i4 ← i3 - 1#usize
+          if i4 = nodes
+          then
+            let s2 := alloc.vec.Vec.deref p.child_classes
+            let b2 ← validate.replay.all_below s2 p.num_classes
+            if b2
+            then
+              let s3 := alloc.vec.Vec.deref p.roots
+              let b3 ← validate.replay.all_below s3 p.num_classes
+              if b3
+              then
+                let s4 := alloc.vec.Vec.deref p.cut_indptr
+                let i5 := alloc.vec.Vec.len p.cut_nodes
+                let b4 ← validate.kernel.spans_ok s4 i5
+                if b4
+                then
+                  let s5 := alloc.vec.Vec.deref p.cut_nodes
+                  let b5 ← validate.replay.all_below s5 nodes
+                  if b5
+                  then
+                    let i6 := alloc.vec.Vec.len p.sums
+                    if i6 = nodes
+                    then
+                      let s6 := alloc.vec.Vec.deref p.sums
+                      let b6 ← validate.choice.rows_of s6 p.sum_width
+                      if b6
+                      then
+                        let i7 := alloc.vec.Vec.len p.maxes
+                        if i7 = nodes
+                        then
+                          let s7 := alloc.vec.Vec.deref p.maxes
+                          validate.choice.rows_of s7 p.max_width
+                        else ok false
+                      else ok false
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [rime_algebra::validate::choice::chosen_fault]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 128:4-130:5 -/
+@[rust_loop_body]
+def validate.choice.chosen_fault_loop.body
+  (c : validate.choice.Choice) (k : Std.Usize) (kids : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (ControlFlow Std.Usize (validate.choice.Choice × Std.Usize))
+  := do
+  let i := Slice.len kids
+  if j < i
+  then
+    let i1 ← Slice.index_usize kids j
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i1
+    let b := core.option.Option.is_some o
+    if b
+    then
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          c.rank i1
+      let i3 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          c.rank k
+      if i2 < i3
+      then let j1 ← j + 1#usize
+           ok (cont j1)
+      else ok (done (c, j))
+    else ok (done (c, j))
+  else ok (done (c, j))
+
+/-- [rime_algebra::validate::choice::chosen_fault]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 128:4-130:5 -/
+@[rust_loop]
+def validate.choice.chosen_fault_loop
+  (c : validate.choice.Choice) (k : Std.Usize) (kids : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (validate.choice.Choice × Std.Usize)
+  := do
+  loop
+    (fun j1 => validate.choice.chosen_fault_loop.body c k kids j1)
+    j
+
+/-- [rime_algebra::validate::choice::chosen_fault]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 119:0-138:1 -/
+def validate.choice.chosen_fault
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) (m : Std.Usize) :
+  Result (Option validate.choice.ChoiceFault)
+  := do
+  let i := alloc.vec.Vec.len p.node_owner
+  if m >= i
+  then ok (some validate.choice.ChoiceFault.Owner)
+  else
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        p.node_owner m
+    if i1 != k
+    then ok (some validate.choice.ChoiceFault.Owner)
+    else
+      let v ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec F64)) p.sums m
+      let s := alloc.vec.Vec.deref v
+      let b ← validate.choice.nonneg s
+      if b
+      then
+        let v1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec F64)) p.maxes m
+        let s1 := alloc.vec.Vec.deref v1
+        let b1 ← validate.choice.nonneg s1
+        if b1
+        then
+          let i2 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              Std.Usize) p.child_indptr m
+          let i3 ← m + 1#usize
+          let i4 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              Std.Usize) p.child_indptr i3
+          let kids ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+              Std.Usize) p.child_classes { start := i2, «end» := i4 }
+          let (c1, j) ← validate.choice.chosen_fault_loop c k kids 0#usize
+          let i5 := Slice.len kids
+          if j = i5
+          then ok none
+          else
+            let i6 ← Slice.index_usize kids j
+            let o ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                (Option Std.Usize)) c1.chosen i6
+            let b2 := core.option.Option.is_none o
+            if b2
+            then ok (some validate.choice.ChoiceFault.Closure)
+            else ok (some validate.choice.ChoiceFault.Order)
+        else ok (some validate.choice.ChoiceFault.Price)
+      else ok (some validate.choice.ChoiceFault.Price)
+
+/-- [rime_algebra::validate::choice::takes]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 141:0-146:1 -/
+def validate.choice.takes
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (m : Std.Usize) :
+  Result Bool
+  := do
+  let i ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      p.node_owner m
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+      Std.Usize)) c.chosen i
+  match o with
+  | none => ok false
+  | some x => ok (x = m)
+
+/-- [rime_algebra::validate::choice::takes_cut]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 152:4-154:5 -/
+@[rust_loop_body]
+def validate.choice.takes_cut_loop.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (nodes : Slice Std.Usize) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i3 := Slice.len nodes
+  if j < i3
+  then
+    let i4 ← Slice.index_usize nodes j
+    let b ←
+      validate.choice.takes
+        {
+          num_classes := i,
+          node_owner := v,
+          child_indptr := v1,
+          child_classes := v2,
+          roots := v3,
+          cut_indptr := v4,
+          cut_nodes := v5,
+          sum_width := i1,
+          sums := v6,
+          max_width := i2,
+          maxes := v7
+        } c i4
+    if b
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::choice::takes_cut]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 152:4-154:5 -/
+@[rust_loop]
+def validate.choice.takes_cut_loop
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (nodes : Slice Std.Usize) (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.choice.takes_cut_loop.body i v v1 v2 v3 v4 v5 i1 v6 i2
+      v7 c nodes j1)
+    j
+
+/-- [rime_algebra::validate::choice::takes_cut]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 149:0-156:1 -/
+def validate.choice.takes_cut
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (q : Std.Usize) :
+  Result Bool
+  := do
+  let i ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      p.cut_indptr q
+  let i1 ← q + 1#usize
+  let i2 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      p.cut_indptr i1
+  let nodes ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize)
+      p.cut_nodes { start := i, «end» := i2 }
+  let j ←
+    validate.choice.takes_cut_loop p.num_classes p.node_owner p.child_indptr
+      p.child_classes p.roots p.cut_indptr p.cut_nodes p.sum_width p.sums
+      p.max_width p.maxes c nodes 0#usize
+  let i3 := Slice.len nodes
+  ok (j = i3)
+
+/-- [rime_algebra::validate::choice::summed]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 162:4-167:5 -/
+@[rust_loop_body]
+def validate.choice.summed_loop.body
+  (c : validate.choice.Choice) (k : Std.Usize)
+  (p : validate.choice.ChoiceProblem) (acc : rime_facts.exact.ExactSum)
+  (i : Std.Usize) :
+  Result (ControlFlow (validate.choice.ChoiceProblem ×
+    rime_facts.exact.ExactSum × Std.Usize) rime_facts.exact.ExactSum)
+  := do
+  let i1 := alloc.vec.Vec.len c.chosen
+  if i < i1
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i
+    let (p1, acc1) ←
+      match o with
+      | none => ok (p, acc)
+      | some m =>
+        do
+        let v ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec F64)) p.sums m
+        let fl ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice F64) v k
+        let acc2 ← rime_facts.exact.ExactSum.add acc fl
+        ok (p, acc2)
+    let i2 ← i + 1#usize
+    ok (cont (p1, acc1, i2))
+  else ok (done acc)
+
+/-- [rime_algebra::validate::choice::summed]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 162:4-167:5 -/
+@[rust_loop]
+def validate.choice.summed_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) (acc : rime_facts.exact.ExactSum) (i : Std.Usize) :
+  Result rime_facts.exact.ExactSum
+  := do
+  loop
+    (fun (p1, acc1, i1) => validate.choice.summed_loop.body c k p1 acc1 i1)
+    (p, acc, i)
+
+/-- [rime_algebra::validate::choice::summed]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 159:0-169:1 -/
+def validate.choice.summed
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) :
+  Result F64
+  := do
+  let acc ← rime_facts.exact.ExactSum.new
+  let acc1 ← validate.choice.summed_loop p c k acc 0#usize
+  rime_facts.exact.ExactSum.finish acc1
+
+/-- [rime_algebra::validate::choice::largest]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 175:4-183:5 -/
+@[rust_loop_body]
+def validate.choice.largest_loop.body
+  (c : validate.choice.Choice) (k : Std.Usize)
+  (p : validate.choice.ChoiceProblem) (best : F64) (i : Std.Usize) :
+  Result (ControlFlow (validate.choice.ChoiceProblem × F64 × Std.Usize) F64)
+  := do
+  let i1 := alloc.vec.Vec.len c.chosen
+  if i < i1
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i
+    let (p1, best1) ←
+      match o with
+      | none => ok (p, best)
+      | some m =>
+        do
+        let v ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec F64)) p.maxes m
+        let v1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice F64) v k
+        let fl ← if v1 > best
+                   then ok v1
+                   else ok best
+        ok (p, fl)
+    let i2 ← i + 1#usize
+    ok (cont (p1, best1, i2))
+  else ok (done best)
+
+/-- [rime_algebra::validate::choice::largest]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 175:4-183:5 -/
+@[rust_loop]
+def validate.choice.largest_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) (best : F64) (i : Std.Usize) :
+  Result F64
+  := do
+  loop
+    (fun (p1, best1, i1) => validate.choice.largest_loop.body c k p1 best1 i1)
+    (p, best, i)
+
+/-- [rime_algebra::validate::choice::largest]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 172:0-185:1 -/
+@[reducible]
+def validate.choice.largest
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (k : Std.Usize) :
+  Result F64
+  := do
+  validate.choice.largest_loop p c k (F64.ofBits 0#64) 0#usize
+
+/-- [rime_algebra::validate::choice::class_fault]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 191:4-199:5 -/
+@[rust_loop_body]
+def validate.choice.class_fault_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (fault : Option validate.choice.ChoiceFault) (k : Std.Usize) :
+  Result (ControlFlow ((Option validate.choice.ChoiceFault) × Std.Usize)
+    ((Option validate.choice.ChoiceFault) × Std.Usize))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    if k < p.num_classes
+    then
+      let o ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+          Std.Usize)) c.chosen k
+      match o with
+      | none => let k1 ← k + 1#usize
+                ok (cont (fault, k1))
+      | some m =>
+        let o1 ← validate.choice.chosen_fault p c k m
+        match o1 with
+        | none => let k1 ← k + 1#usize
+                  ok (cont (fault, k1))
+        | some _ => ok (cont (o1, k))
+    else ok (done (fault, k))
+  else ok (done (fault, k))
+
+/-- [rime_algebra::validate::choice::class_fault]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 191:4-199:5 -/
+@[rust_loop]
+def validate.choice.class_fault_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (fault : Option validate.choice.ChoiceFault) (k : Std.Usize) :
+  Result ((Option validate.choice.ChoiceFault) × Std.Usize)
+  := do
+  loop
+    (fun (fault1, k1) => validate.choice.class_fault_loop.body p c fault1 k1)
+    (fault, k)
+
+/-- [rime_algebra::validate::choice::class_fault]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 188:0-201:1 -/
+@[reducible]
+def validate.choice.class_fault
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result ((Option validate.choice.ChoiceFault) × Std.Usize)
+  := do
+  validate.choice.class_fault_loop p c none 0#usize
+
+/-- [rime_algebra::validate::choice::untaken_root]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 206:4-208:5 -/
+@[rust_loop_body]
+def validate.choice.untaken_root_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (r : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := alloc.vec.Vec.len p.roots
+  if r < i
+  then
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        p.roots r
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen i1
+    let b := core.option.Option.is_some o
+    if b
+    then let r1 ← r + 1#usize
+         ok (cont r1)
+    else ok (done r)
+  else ok (done r)
+
+/-- [rime_algebra::validate::choice::untaken_root]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 206:4-208:5 -/
+@[rust_loop]
+def validate.choice.untaken_root_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (r : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun r1 => validate.choice.untaken_root_loop.body p c r1)
+    r
+
+/-- [rime_algebra::validate::choice::untaken_root]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 204:0-210:1 -/
+@[reducible]
+def validate.choice.untaken_root
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Std.Usize
+  := do
+  validate.choice.untaken_root_loop p c 0#usize
+
+/-- [rime_algebra::validate::choice::wanted]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 216:4-219:5 -/
+@[rust_loop_body]
+def validate.choice.wanted_loop0.body
+  (p : validate.choice.ChoiceProblem) (want : alloc.vec.Vec Bool)
+  (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (Std.Usize ×
+    (alloc.vec.Vec Std.Usize) × (alloc.vec.Vec Std.Usize) × (alloc.vec.Vec
+    Std.Usize) × (alloc.vec.Vec Bool)))
+  := do
+  if k < p.num_classes
+  then
+    let want1 ← alloc.vec.Vec.push want false
+    let k1 ← k + 1#usize
+    ok (cont (want1, k1))
+  else
+    ok (done (p.num_classes, p.child_indptr, p.child_classes, p.roots, want))
+
+/-- [rime_algebra::validate::choice::wanted]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 216:4-219:5 -/
+@[rust_loop]
+def validate.choice.wanted_loop0
+  (p : validate.choice.ChoiceProblem) (want : alloc.vec.Vec Bool)
+  (k : Std.Usize) :
+  Result (Std.Usize × (alloc.vec.Vec Std.Usize) × (alloc.vec.Vec Std.Usize)
+    × (alloc.vec.Vec Std.Usize) × (alloc.vec.Vec Bool))
+  := do
+  loop
+    (fun (want1, k1) => validate.choice.wanted_loop0.body p want1 k1)
+    (want, k)
+
+/-- [rime_algebra::validate::choice::wanted]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 221:4-224:5 -/
+@[rust_loop_body]
+def validate.choice.wanted_loop1.body
+  (v : alloc.vec.Vec Std.Usize) (want : alloc.vec.Vec Bool) (r : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i := alloc.vec.Vec.len v
+  if r < i
+  then
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v r
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool) want
+        i1
+    let r1 ← r + 1#usize
+    let want1 := index_mut_back true
+    ok (cont (want1, r1))
+  else ok (done want)
+
+/-- [rime_algebra::validate::choice::wanted]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 221:4-224:5 -/
+@[rust_loop]
+def validate.choice.wanted_loop1
+  (v : alloc.vec.Vec Std.Usize) (want : alloc.vec.Vec Bool) (r : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (want1, r1) => validate.choice.wanted_loop1.body v want1 r1)
+    (want, r)
+
+/-- [rime_algebra::validate::choice::wanted]: loop body 3:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 229:12-232:13 -/
+@[rust_loop_body]
+def validate.choice.wanted_loop2_loop0.body
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (m : Std.Usize)
+  (want : alloc.vec.Vec Bool) (j : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i ← m + 1#usize
+  let i1 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+  if j < i1
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v1
+        j
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool) want
+        i2
+    let j1 ← j + 1#usize
+    let want1 := index_mut_back true
+    ok (cont (want1, j1))
+  else ok (done want)
+
+/-- [rime_algebra::validate::choice::wanted]: loop 3:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 229:12-232:13 -/
+@[rust_loop]
+def validate.choice.wanted_loop2_loop0
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (want : alloc.vec.Vec Bool) (m : Std.Usize) (j : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (want1, j1) => validate.choice.wanted_loop2_loop0.body v v1 m want1
+      j1)
+    (want, j)
+
+/-- [rime_algebra::validate::choice::wanted]: loop body 2:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 226:4-235:5 -/
+@[rust_loop_body]
+def validate.choice.wanted_loop2.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (c : validate.choice.Choice) (want : alloc.vec.Vec Bool) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  if k < i
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen k
+    match o with
+    | none => let k1 ← k + 1#usize
+              ok (cont (want, k1))
+    | some m =>
+      let j ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v
+          m
+      let want1 ← validate.choice.wanted_loop2_loop0 v v1 want m j
+      let k1 ← k + 1#usize
+      ok (cont (want1, k1))
+  else ok (done want)
+
+/-- [rime_algebra::validate::choice::wanted]: loop 2:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 226:4-235:5 -/
+@[rust_loop]
+def validate.choice.wanted_loop2
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (c : validate.choice.Choice) (want : alloc.vec.Vec Bool) (k : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (want1, k1) => validate.choice.wanted_loop2.body i v v1 c want1 k1)
+    (want, k)
+
+/-- [rime_algebra::validate::choice::wanted]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 213:0-237:1 -/
+def validate.choice.wanted
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  let (i, v, v1, v2, want) ←
+    validate.choice.wanted_loop0 p (alloc.vec.Vec.new Bool) 0#usize
+  let want1 ← validate.choice.wanted_loop1 v2 want 0#usize
+  validate.choice.wanted_loop2 i v v1 c want1 0#usize
+
+/-- [rime_algebra::validate::choice::unwanted]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 243:4-245:5 -/
+@[rust_loop_body]
+def validate.choice.unwanted_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (want : alloc.vec.Vec Bool) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if k < p.num_classes
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        Std.Usize)) c.chosen k
+    let b := core.option.Option.is_none o
+    if b
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else
+      let b1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Bool) want k
+      if b1
+      then let k1 ← k + 1#usize
+           ok (cont k1)
+      else ok (done k)
+  else ok (done k)
+
+/-- [rime_algebra::validate::choice::unwanted]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 243:4-245:5 -/
+@[rust_loop]
+def validate.choice.unwanted_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (want : alloc.vec.Vec Bool) (k : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun k1 => validate.choice.unwanted_loop.body p c want k1)
+    k
+
+/-- [rime_algebra::validate::choice::unwanted]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 240:0-247:1 -/
+def validate.choice.unwanted
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Std.Usize
+  := do
+  let want ← validate.choice.wanted p c
+  validate.choice.unwanted_loop p c want 0#usize
+
+/-- [rime_algebra::validate::choice::whole_cut]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 253:4-255:5 -/
+@[rust_loop_body]
+def validate.choice.whole_cut_loop.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (cuts : Std.Usize) (q : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  if q < cuts
+  then
+    let b ←
+      validate.choice.takes_cut
+        {
+          num_classes := i,
+          node_owner := v,
+          child_indptr := v1,
+          child_classes := v2,
+          roots := v3,
+          cut_indptr := v4,
+          cut_nodes := v5,
+          sum_width := i1,
+          sums := v6,
+          max_width := i2,
+          maxes := v7
+        } c q
+    if b
+    then ok (done q)
+    else let q1 ← q + 1#usize
+         ok (cont q1)
+  else ok (done q)
+
+/-- [rime_algebra::validate::choice::whole_cut]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 253:4-255:5 -/
+@[rust_loop]
+def validate.choice.whole_cut_loop
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (c : validate.choice.Choice)
+  (cuts : Std.Usize) (q : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun q1 => validate.choice.whole_cut_loop.body i v v1 v2 v3 v4 v5 i1 v6 i2
+      v7 c cuts q1)
+    q
+
+/-- [rime_algebra::validate::choice::whole_cut]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 250:0-257:1 -/
+def validate.choice.whole_cut
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result Std.Usize
+  := do
+  let i := alloc.vec.Vec.len p.cut_indptr
+  let cuts ← i - 1#usize
+  validate.choice.whole_cut_loop p.num_classes p.node_owner p.child_indptr
+    p.child_classes p.roots p.cut_indptr p.cut_nodes p.sum_width p.sums
+    p.max_width p.maxes c cuts 0#usize
+
+/-- [rime_algebra::validate::choice::sums_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 263:4-266:5 -/
+@[rust_loop_body]
+def validate.choice.sums_of_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (sums : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  if k < p.sum_width
+  then
+    let fl ← validate.choice.summed p c k
+    let sums1 ← alloc.vec.Vec.push sums fl
+    let k1 ← k + 1#usize
+    ok (cont (sums1, k1))
+  else ok (done sums)
+
+/-- [rime_algebra::validate::choice::sums_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 263:4-266:5 -/
+@[rust_loop]
+def validate.choice.sums_of_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (sums : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (sums1, k1) => validate.choice.sums_of_loop.body p c sums1 k1)
+    (sums, k)
+
+/-- [rime_algebra::validate::choice::sums_of]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 260:0-268:1 -/
+@[reducible]
+def validate.choice.sums_of
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (alloc.vec.Vec F64)
+  := do
+  validate.choice.sums_of_loop p c (alloc.vec.Vec.new F64) 0#usize
+
+/-- [rime_algebra::validate::choice::maxes_of]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 274:4-277:5 -/
+@[rust_loop_body]
+def validate.choice.maxes_of_loop.body
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (maxes : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  if k < p.max_width
+  then
+    let fl ← validate.choice.largest p c k
+    let maxes1 ← alloc.vec.Vec.push maxes fl
+    let k1 ← k + 1#usize
+    ok (cont (maxes1, k1))
+  else ok (done maxes)
+
+/-- [rime_algebra::validate::choice::maxes_of]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 274:4-277:5 -/
+@[rust_loop]
+def validate.choice.maxes_of_loop
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
+  (maxes : alloc.vec.Vec F64) (k : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (maxes1, k1) => validate.choice.maxes_of_loop.body p c maxes1 k1)
+    (maxes, k)
+
+/-- [rime_algebra::validate::choice::maxes_of]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 271:0-279:1 -/
+@[reducible]
+def validate.choice.maxes_of
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (alloc.vec.Vec F64)
+  := do
+  validate.choice.maxes_of_loop p c (alloc.vec.Vec.new F64) 0#usize
+
+/-- [rime_algebra::validate::choice::check_choice]:
+    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 284:0-320:1
+    Visibility: public -/
+def validate.choice.check_choice
+  (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice) :
+  Result (core.result.Result validate.choice.Price
+    validate.choice.ChoiceRejected)
+  := do
+  let b ← validate.choice.laid_out p c
+  if b
+  then
+    let (fault, k) ← validate.choice.class_fault p c
+    match fault with
+    | none =>
+      let r ← validate.choice.untaken_root p c
+      let i := alloc.vec.Vec.len p.roots
+      if r < i
+      then
+        let i1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            p.roots r
+        ok (core.result.Result.Err
+          { «at» := i1, fault := validate.choice.ChoiceFault.Root })
+      else
+        let u ← validate.choice.unwanted p c
+        if u < p.num_classes
+        then
+          ok (core.result.Result.Err
+            { «at» := u, fault := validate.choice.ChoiceFault.Unreached })
+        else
+          let q ← validate.choice.whole_cut p c
+          let i1 := alloc.vec.Vec.len p.cut_indptr
+          let i2 ← i1 - 1#usize
+          if q < i2
+          then
+            ok (core.result.Result.Err
+              { «at» := q, fault := validate.choice.ChoiceFault.Cut })
+          else
+            let v ← validate.choice.sums_of p c
+            let v1 ← validate.choice.maxes_of p c
+            ok (core.result.Result.Ok { sums := v, maxes := v1 })
+    | some fault1 =>
+      ok (core.result.Result.Err { «at» := k, fault := fault1 })
+  else
+    ok (core.result.Result.Err
+      { «at» := 0#usize, fault := validate.choice.ChoiceFault.Layout })
 
 /-- [rime_algebra::validate::kernel::copy_dims]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 13:4-16:5 -/
@@ -835,56 +1841,6 @@ def validate.kernel.dot_shape
               ok (some out1)
             else ok none
           else ok none
-
-/-- [rime_algebra::validate::kernel::spans_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
-@[rust_loop_body]
-def validate.kernel.spans_ok_loop.body
-  (indptr : Slice Std.Usize) (k : Std.Usize) :
-  Result (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i := Slice.len indptr
-  if k < i
-  then
-    let i1 ← k - 1#usize
-    let i2 ← Slice.index_usize indptr i1
-    let i3 ← Slice.index_usize indptr k
-    if i2 <= i3
-    then let k1 ← k + 1#usize
-         ok (cont k1)
-    else ok (done k)
-  else ok (done k)
-
-/-- [rime_algebra::validate::kernel::spans_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
-@[rust_loop]
-def validate.kernel.spans_ok_loop
-  (indptr : Slice Std.Usize) (k : Std.Usize) : Result Std.Usize := do
-  loop
-    (fun k1 => validate.kernel.spans_ok_loop.body indptr k1)
-    k
-
-/-- [rime_algebra::validate::kernel::spans_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 643:0-652:1 -/
-def validate.kernel.spans_ok
-  (indptr : Slice Std.Usize) (len : Std.Usize) : Result Bool := do
-  let b ← core.slice.Slice.is_empty indptr
-  if b
-  then ok false
-  else
-    let i ← Slice.index_usize indptr 0#usize
-    if i != 0#usize
-    then ok false
-    else
-      let i1 := Slice.len indptr
-      let i2 ← i1 - 1#usize
-      let i3 ← Slice.index_usize indptr i2
-      if i3 != len
-      then ok false
-      else
-        let k ← validate.kernel.spans_ok_loop indptr 1#usize
-        let i4 := Slice.len indptr
-        ok (k = i4)
 
 /-- [rime_algebra::validate::kernel::children_before]: loop body 0:
     Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 657:4-659:5 -/
@@ -6538,7 +7494,7 @@ def validate.kernel.sort_dag
       validate.kernel.Rejected) residual
 
 /-- [rime_algebra::validate::replay::rank]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 27:0-35:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 28:0-36:1 -/
 def validate.replay.rank (l : validate.replay.Level) : Result Std.U8 := do
   match l with
   | validate.replay.Level.Exact => ok 0#u8
@@ -6548,7 +7504,7 @@ def validate.replay.rank (l : validate.replay.Level) : Result Std.U8 := do
   | validate.replay.Level.ChunkAlgebraic => ok 4#u8
 
 /-- [rime_algebra::validate::replay::join]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 38:0-40:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 39:0-41:1 -/
 def validate.replay.join
   (a : validate.replay.Level) (b : validate.replay.Level) :
   Result validate.replay.Level
@@ -6560,7 +7516,7 @@ def validate.replay.join
   else ok a
 
 /-- [rime_algebra::validate::replay::children]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 231:0-233:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 244:0-246:1 -/
 def validate.replay.children
   (dag : validate.kernel.CheckedDag) (n : Std.Usize) :
   Result (Slice Std.Usize)
@@ -6576,7 +7532,7 @@ def validate.replay.children
     dag.child_indices { start := i, «end» := i2 }
 
 /-- [rime_algebra::validate::replay::same]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 241:4-243:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 254:4-256:5 -/
 @[rust_loop_body]
 def validate.replay.same_loop.body
   (a : Slice Std.Usize) (b : Slice Std.Usize) (j : Std.Usize) :
@@ -6594,7 +7550,7 @@ def validate.replay.same_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::replay::same]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 241:4-243:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 254:4-256:5 -/
 @[rust_loop]
 def validate.replay.same_loop
   (a : Slice Std.Usize) (b : Slice Std.Usize) (j : Std.Usize) :
@@ -6605,7 +7561,7 @@ def validate.replay.same_loop
     j
 
 /-- [rime_algebra::validate::replay::same]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 236:0-245:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 249:0-258:1 -/
 def validate.replay.same
   (a : Slice Std.Usize) (b : Slice Std.Usize) : Result Bool := do
   let i := Slice.len a
@@ -6618,7 +7574,7 @@ def validate.replay.same
     ok (j = i2)
 
 /-- [rime_algebra::validate::replay::step_args]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 248:0-250:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 261:0-263:1 -/
 def validate.replay.step_args
   (cert : validate.replay.EquationalCert) (i : Std.Usize) :
   Result (Slice Std.Usize)
@@ -6634,7 +7590,7 @@ def validate.replay.step_args
     cert.step_args { start := i1, «end» := i3 }
 
 /-- [rime_algebra::validate::replay::agreement]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 253:0-261:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 266:0-274:1 -/
 def validate.replay.agreement
   (replay : validate.replay.Replay) (i : Std.Usize) (s : Std.Usize) :
   Result (core.result.Result (Std.Usize × Std.Usize × validate.replay.Level)
@@ -6652,9 +7608,12 @@ def validate.replay.agreement
       ok (core.result.Result.Err validate.replay.CertFault.Premise)
 
 /-- [rime_algebra::validate::replay::respects_reals]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 269:0-310:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 285:0-330:1 -/
 def validate.replay.respects_reals
-  (op : validate.kernel.CheckedOp) (j : Std.Usize) : Result Bool := do
+  (op : validate.kernel.CheckedOp) (j : Std.Usize) (real : Bool)
+  (nonzero : Bool) (whole : Bool) :
+  Result Bool
+  := do
   match op with
   | validate.kernel.CheckedOp.IntLit _ => ok false
   | validate.kernel.CheckedOp.FloatLit _ => ok false
@@ -6668,13 +7627,21 @@ def validate.replay.respects_reals
     | validate.kernel.BinaryPrim.Add => ok true
     | validate.kernel.BinaryPrim.Sub => ok true
     | validate.kernel.BinaryPrim.Mul => ok true
-    | validate.kernel.BinaryPrim.Div => ok (j != 1#usize)
+    | validate.kernel.BinaryPrim.Div =>
+      if j != 1#usize
+      then ok true
+      else ok nonzero
     | validate.kernel.BinaryPrim.Max => ok true
     | validate.kernel.BinaryPrim.Min => ok true
     | validate.kernel.BinaryPrim.Atan2 => ok false
     | validate.kernel.BinaryPrim.Rem => ok false
     | validate.kernel.BinaryPrim.Nextafter => ok false
-    | validate.kernel.BinaryPrim.Pow => ok false
+    | validate.kernel.BinaryPrim.Pow =>
+      if j = 1#usize
+      then ok true
+      else if real
+           then ok nonzero
+           else ok false
     | validate.kernel.BinaryPrim.And => ok false
     | validate.kernel.BinaryPrim.Or => ok false
     | validate.kernel.BinaryPrim.Xor => ok false
@@ -6686,7 +7653,12 @@ def validate.replay.respects_reals
   | validate.kernel.CheckedOp.TermUnary p =>
     match p with
     | validate.kernel.UnaryPrim.Sign => ok true
-    | validate.kernel.UnaryPrim.IntegerPow => ok false
+    | validate.kernel.UnaryPrim.IntegerPow =>
+      if nonzero
+      then ok true
+      else if j = 0#usize
+           then ok whole
+           else ok false
     | validate.kernel.UnaryPrim.Square => ok true
     | validate.kernel.UnaryPrim.ErfInv => ok true
     | validate.kernel.UnaryPrim.IsFinite => ok true
@@ -6696,12 +7668,14 @@ def validate.replay.respects_reals
     | validate.kernel.UnaryPrim.Abs => ok true
     | validate.kernel.UnaryPrim.Exp => ok true
     | validate.kernel.UnaryPrim.Exp2 => ok true
-    | validate.kernel.UnaryPrim.Log => ok false
-    | validate.kernel.UnaryPrim.Log2 => ok false
-    | validate.kernel.UnaryPrim.Log1p => ok false
+    | validate.kernel.UnaryPrim.Log => ok real
+    | validate.kernel.UnaryPrim.Log2 => ok real
+    | validate.kernel.UnaryPrim.Log1p => ok real
     | validate.kernel.UnaryPrim.Expm1 => ok true
-    | validate.kernel.UnaryPrim.Sqrt => ok false
-    | validate.kernel.UnaryPrim.Rsqrt => ok false
+    | validate.kernel.UnaryPrim.Sqrt => ok real
+    | validate.kernel.UnaryPrim.Rsqrt => if real
+                                         then ok nonzero
+                                         else ok false
     | validate.kernel.UnaryPrim.Tanh => ok true
     | validate.kernel.UnaryPrim.Logistic => ok true
     | validate.kernel.UnaryPrim.Sin => ok true
@@ -6773,12 +7747,382 @@ def validate.replay.respects_reals
   | validate.kernel.CheckedOp.ChunkDoubled => ok false
   | validate.kernel.CheckedOp.ChunkSubstituted => ok false
 
+/-- [rime_algebra::validate::replay::real_ty]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 334:0-345:1 -/
+def validate.replay.real_ty
+  (sorting : validate.replay.Sorting) (t : validate.kernel.NodeType) :
+  Result Bool
+  := do
+  match sorting with
+  | validate.replay.Sorting.Term c =>
+    match t with
+    | validate.kernel.NodeType.Int _ => ok false
+    | validate.kernel.NodeType.Float => ok false
+    | validate.kernel.NodeType.Str => ok false
+    | validate.kernel.NodeType.Empty => ok false
+    | validate.kernel.NodeType.Ints _ => ok false
+    | validate.kernel.NodeType.Terms _ => ok false
+    | validate.kernel.NodeType.Term a =>
+      let i ← lift (UScalar.cast .Usize a.dtype)
+      let i1 := alloc.vec.Vec.len c.dtypes
+      if i < i1
+      then
+        let i2 ← lift (UScalar.cast .Usize a.dtype)
+        let di ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            validate.kernel.DtypeInfo) c.dtypes i2
+        match di.kind with
+        | validate.kernel.DtypeKind.Bool => ok true
+        | validate.kernel.DtypeKind.Int => ok true
+        | validate.kernel.DtypeKind.Uint => ok true
+        | validate.kernel.DtypeKind.Float => ok true
+        | validate.kernel.DtypeKind.Complex => ok false
+        | validate.kernel.DtypeKind.Extended => ok false
+        | validate.kernel.DtypeKind.Opaque => ok false
+      else ok false
+    | validate.kernel.NodeType.Bundle _ => ok false
+    | validate.kernel.NodeType.Token => ok false
+    | validate.kernel.NodeType.Affine => ok false
+    | validate.kernel.NodeType.Chunk => ok false
+  | validate.replay.Sorting.Lang _ => ok false
+
+/-- [rime_algebra::validate::replay::real_nodes]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 351:4-354:5 -/
+@[rust_loop_body]
+def validate.replay.real_nodes_loop.body
+  (sorting : validate.replay.Sorting) (types : Slice validate.kernel.NodeType)
+  (real : alloc.vec.Vec Bool) (n : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i := Slice.len types
+  if n < i
+  then
+    let nt ← Slice.index_usize types n
+    let b ← validate.replay.real_ty sorting nt
+    let real1 ← alloc.vec.Vec.push real b
+    let n1 ← n + 1#usize
+    ok (cont (real1, n1))
+  else ok (done real)
+
+/-- [rime_algebra::validate::replay::real_nodes]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 351:4-354:5 -/
+@[rust_loop]
+def validate.replay.real_nodes_loop
+  (sorting : validate.replay.Sorting) (types : Slice validate.kernel.NodeType)
+  (real : alloc.vec.Vec Bool) (n : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (real1, n1) => validate.replay.real_nodes_loop.body sorting types
+      real1 n1)
+    (real, n)
+
+/-- [rime_algebra::validate::replay::real_nodes]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 348:0-356:1 -/
+@[reducible]
+def validate.replay.real_nodes
+  (sorting : validate.replay.Sorting) (types : Slice validate.kernel.NodeType)
+  :
+  Result (alloc.vec.Vec Bool)
+  := do
+  validate.replay.real_nodes_loop sorting types (alloc.vec.Vec.new Bool)
+    0#usize
+
+/-- [rime_algebra::validate::replay::nonzero_at]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 363:4-371:5 -/
+@[rust_loop_body]
+def validate.replay.nonzero_at_loop.body
+  (replay : validate.replay.Replay) (i : Std.Usize) (n : Std.Usize)
+  (table : validate.replay.RuleTable) (found : Bool) (s : Std.Usize) :
+  Result (ControlFlow (validate.replay.RuleTable × Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    if s < i
+    then
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.replay.Concl) replay.concls s
+      let (table1, found1) ←
+        match c with
+        | validate.replay.Concl.Eq _ _ _ => ok (table, found)
+        | validate.replay.Concl.Holds kind start «end» =>
+          do
+          let i1 ← lift (UScalar.cast .Usize kind)
+          let i2 := alloc.vec.Vec.len table.nonzero
+          let b ←
+            if i1 < i2
+            then
+              do
+              let i3 ← lift (UScalar.cast .Usize kind)
+              let b1 ←
+                alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                  Bool) table.nonzero i3
+              if b1
+              then
+                let i4 ← «end» - start
+                if i4 = 1#usize
+                then
+                  let i5 ←
+                    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                      Std.Usize) replay.concl_args start
+                  ok (i5 = n)
+                else ok false
+              else ok false
+            else ok false
+          ok (table, b)
+      let s1 ← s + 1#usize
+      ok (cont (table1, found1, s1))
+    else ok (done found)
+
+/-- [rime_algebra::validate::replay::nonzero_at]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 363:4-371:5 -/
+@[rust_loop]
+def validate.replay.nonzero_at_loop
+  (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
+  (i : Std.Usize) (n : Std.Usize) (found : Bool) (s : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (table1, found1, s1) => validate.replay.nonzero_at_loop.body replay i
+      n table1 found1 s1)
+    (table, found, s)
+
+/-- [rime_algebra::validate::replay::nonzero_at]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 360:0-373:1 -/
+@[reducible]
+def validate.replay.nonzero_at
+  (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
+  (i : Std.Usize) (n : Std.Usize) :
+  Result Bool
+  := do
+  validate.replay.nonzero_at_loop table replay i n false 0#usize
+
+/-- [rime_algebra::validate::replay::whole_pow]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 377:0-392:1 -/
+def validate.replay.whole_pow
+  (stmt : validate.replay.Statement) (n : Std.Usize) : Result Bool := do
+  let co ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      validate.kernel.CheckedOp) stmt.terms.ops n
+  match stmt.sorting with
+  | validate.replay.Sorting.Term c =>
+    match co with
+    | validate.kernel.CheckedOp.IntLit _ => ok false
+    | validate.kernel.CheckedOp.FloatLit _ => ok false
+    | validate.kernel.CheckedOp.StrLit _ => ok false
+    | validate.kernel.CheckedOp.VecEmpty => ok false
+    | validate.kernel.CheckedOp.VecOf => ok false
+    | validate.kernel.CheckedOp.TermLeaf => ok false
+    | validate.kernel.CheckedOp.TermLiteral => ok false
+    | validate.kernel.CheckedOp.TermBinary _ => ok false
+    | validate.kernel.CheckedOp.TermCompare _ => ok false
+    | validate.kernel.CheckedOp.TermUnary up =>
+      match up with
+      | validate.kernel.UnaryPrim.Sign => ok false
+      | validate.kernel.UnaryPrim.IntegerPow =>
+        let ch ← validate.replay.children stmt.terms n
+        let i := Slice.len ch
+        if i = 2#usize
+        then
+          let i1 ← Slice.index_usize ch 1#usize
+          let co1 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              validate.kernel.CheckedOp) stmt.terms.ops i1
+          match co1 with
+          | validate.kernel.CheckedOp.IntLit v =>
+            let i2 := alloc.vec.Vec.len c.params
+            let o ← validate.kernel.index_of v i2
+            match o with
+            | none => ok false
+            | some k =>
+              let pc ←
+                alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                  validate.kernel.ParamContract) c.params k
+              ok (pc.exponent >= 0#i64)
+          | validate.kernel.CheckedOp.FloatLit _ => ok false
+          | validate.kernel.CheckedOp.StrLit _ => ok false
+          | validate.kernel.CheckedOp.VecEmpty => ok false
+          | validate.kernel.CheckedOp.VecOf => ok false
+          | validate.kernel.CheckedOp.TermLeaf => ok false
+          | validate.kernel.CheckedOp.TermLiteral => ok false
+          | validate.kernel.CheckedOp.TermBinary _ => ok false
+          | validate.kernel.CheckedOp.TermCompare _ => ok false
+          | validate.kernel.CheckedOp.TermUnary _ => ok false
+          | validate.kernel.CheckedOp.TermSelect => ok false
+          | validate.kernel.CheckedOp.TermClamp => ok false
+          | validate.kernel.CheckedOp.TermConvert => ok false
+          | validate.kernel.CheckedOp.TermShaped _ => ok false
+          | validate.kernel.CheckedOp.TermReduce _ => ok false
+          | validate.kernel.CheckedOp.TermDot => ok false
+          | validate.kernel.CheckedOp.TermState => ok false
+          | validate.kernel.CheckedOp.TermHeld => ok false
+          | validate.kernel.CheckedOp.TermStepped => ok false
+          | validate.kernel.CheckedOp.TermMerged => ok false
+          | validate.kernel.CheckedOp.TermFinished => ok false
+          | validate.kernel.CheckedOp.TermBundle => ok false
+          | validate.kernel.CheckedOp.TokenState => ok false
+          | validate.kernel.CheckedOp.TokenSecond => ok false
+          | validate.kernel.CheckedOp.TokenPair => ok false
+          | validate.kernel.CheckedOp.TokenValue => ok false
+          | validate.kernel.CheckedOp.TokenLiteral => ok false
+          | validate.kernel.CheckedOp.TokenZero => ok false
+          | validate.kernel.CheckedOp.TokenScalar => ok false
+          | validate.kernel.CheckedOp.TokenColumn => ok false
+          | validate.kernel.CheckedOp.TokenRow => ok false
+          | validate.kernel.CheckedOp.TokenTimes => ok false
+          | validate.kernel.CheckedOp.TokenPlus => ok false
+          | validate.kernel.CheckedOp.TokenRead => ok false
+          | validate.kernel.CheckedOp.TokenApplied => ok false
+          | validate.kernel.CheckedOp.TokenExp => ok false
+          | validate.kernel.CheckedOp.TokenExp2 => ok false
+          | validate.kernel.CheckedOp.AffineDecayed => ok false
+          | validate.kernel.CheckedOp.AffineDecayedAcross => ok false
+          | validate.kernel.CheckedOp.AffineCorrected => ok false
+          | validate.kernel.CheckedOp.AffineErasedBefore => ok false
+          | validate.kernel.CheckedOp.AffineCorrectedBefore => ok false
+          | validate.kernel.CheckedOp.AffineCoupled => ok false
+          | validate.kernel.CheckedOp.AffineReadout => ok false
+          | validate.kernel.CheckedOp.AffineApplied => ok false
+          | validate.kernel.CheckedOp.ChunkToken => ok false
+          | validate.kernel.CheckedOp.ChunkEntering => ok false
+          | validate.kernel.CheckedOp.ChunkPrefix => ok false
+          | validate.kernel.CheckedOp.ChunkDecay => ok false
+          | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok false
+          | validate.kernel.CheckedOp.ChunkAcross => ok false
+          | validate.kernel.CheckedOp.ChunkLoop => ok false
+          | validate.kernel.CheckedOp.ChunkPlain => ok false
+          | validate.kernel.CheckedOp.ChunkPair => ok false
+          | validate.kernel.CheckedOp.ChunkOutputs => ok false
+          | validate.kernel.CheckedOp.ChunkState => ok false
+          | validate.kernel.CheckedOp.ChunkGram => ok false
+          | validate.kernel.CheckedOp.ChunkRows => ok false
+          | validate.kernel.CheckedOp.ChunkTimes => ok false
+          | validate.kernel.CheckedOp.ChunkMatmul => ok false
+          | validate.kernel.CheckedOp.ChunkPlus => ok false
+          | validate.kernel.CheckedOp.ChunkMinus => ok false
+          | validate.kernel.CheckedOp.ChunkSpread => ok false
+          | validate.kernel.CheckedOp.ChunkWeighed => ok false
+          | validate.kernel.CheckedOp.ChunkColumns => ok false
+          | validate.kernel.CheckedOp.ChunkApplied => ok false
+          | validate.kernel.CheckedOp.ChunkDecayed => ok false
+          | validate.kernel.CheckedOp.ChunkWritten => ok false
+          | validate.kernel.CheckedOp.ChunkSolve => ok false
+          | validate.kernel.CheckedOp.ChunkDoubled => ok false
+          | validate.kernel.CheckedOp.ChunkSubstituted => ok false
+        else ok false
+      | validate.kernel.UnaryPrim.Square => ok false
+      | validate.kernel.UnaryPrim.ErfInv => ok false
+      | validate.kernel.UnaryPrim.IsFinite => ok false
+      | validate.kernel.UnaryPrim.OptimizationBarrier => ok false
+      | validate.kernel.UnaryPrim.BitcastConvertType => ok false
+      | validate.kernel.UnaryPrim.Neg => ok false
+      | validate.kernel.UnaryPrim.Abs => ok false
+      | validate.kernel.UnaryPrim.Exp => ok false
+      | validate.kernel.UnaryPrim.Exp2 => ok false
+      | validate.kernel.UnaryPrim.Log => ok false
+      | validate.kernel.UnaryPrim.Log2 => ok false
+      | validate.kernel.UnaryPrim.Log1p => ok false
+      | validate.kernel.UnaryPrim.Expm1 => ok false
+      | validate.kernel.UnaryPrim.Sqrt => ok false
+      | validate.kernel.UnaryPrim.Rsqrt => ok false
+      | validate.kernel.UnaryPrim.Tanh => ok false
+      | validate.kernel.UnaryPrim.Logistic => ok false
+      | validate.kernel.UnaryPrim.Sin => ok false
+      | validate.kernel.UnaryPrim.Cos => ok false
+      | validate.kernel.UnaryPrim.Erf => ok false
+      | validate.kernel.UnaryPrim.Floor => ok false
+      | validate.kernel.UnaryPrim.Ceil => ok false
+      | validate.kernel.UnaryPrim.Round => ok false
+      | validate.kernel.UnaryPrim.Not => ok false
+    | validate.kernel.CheckedOp.TermSelect => ok false
+    | validate.kernel.CheckedOp.TermClamp => ok false
+    | validate.kernel.CheckedOp.TermConvert => ok false
+    | validate.kernel.CheckedOp.TermShaped _ => ok false
+    | validate.kernel.CheckedOp.TermReduce _ => ok false
+    | validate.kernel.CheckedOp.TermDot => ok false
+    | validate.kernel.CheckedOp.TermState => ok false
+    | validate.kernel.CheckedOp.TermHeld => ok false
+    | validate.kernel.CheckedOp.TermStepped => ok false
+    | validate.kernel.CheckedOp.TermMerged => ok false
+    | validate.kernel.CheckedOp.TermFinished => ok false
+    | validate.kernel.CheckedOp.TermBundle => ok false
+    | validate.kernel.CheckedOp.TokenState => ok false
+    | validate.kernel.CheckedOp.TokenSecond => ok false
+    | validate.kernel.CheckedOp.TokenPair => ok false
+    | validate.kernel.CheckedOp.TokenValue => ok false
+    | validate.kernel.CheckedOp.TokenLiteral => ok false
+    | validate.kernel.CheckedOp.TokenZero => ok false
+    | validate.kernel.CheckedOp.TokenScalar => ok false
+    | validate.kernel.CheckedOp.TokenColumn => ok false
+    | validate.kernel.CheckedOp.TokenRow => ok false
+    | validate.kernel.CheckedOp.TokenTimes => ok false
+    | validate.kernel.CheckedOp.TokenPlus => ok false
+    | validate.kernel.CheckedOp.TokenRead => ok false
+    | validate.kernel.CheckedOp.TokenApplied => ok false
+    | validate.kernel.CheckedOp.TokenExp => ok false
+    | validate.kernel.CheckedOp.TokenExp2 => ok false
+    | validate.kernel.CheckedOp.AffineDecayed => ok false
+    | validate.kernel.CheckedOp.AffineDecayedAcross => ok false
+    | validate.kernel.CheckedOp.AffineCorrected => ok false
+    | validate.kernel.CheckedOp.AffineErasedBefore => ok false
+    | validate.kernel.CheckedOp.AffineCorrectedBefore => ok false
+    | validate.kernel.CheckedOp.AffineCoupled => ok false
+    | validate.kernel.CheckedOp.AffineReadout => ok false
+    | validate.kernel.CheckedOp.AffineApplied => ok false
+    | validate.kernel.CheckedOp.ChunkToken => ok false
+    | validate.kernel.CheckedOp.ChunkEntering => ok false
+    | validate.kernel.CheckedOp.ChunkPrefix => ok false
+    | validate.kernel.CheckedOp.ChunkDecay => ok false
+    | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok false
+    | validate.kernel.CheckedOp.ChunkAcross => ok false
+    | validate.kernel.CheckedOp.ChunkLoop => ok false
+    | validate.kernel.CheckedOp.ChunkPlain => ok false
+    | validate.kernel.CheckedOp.ChunkPair => ok false
+    | validate.kernel.CheckedOp.ChunkOutputs => ok false
+    | validate.kernel.CheckedOp.ChunkState => ok false
+    | validate.kernel.CheckedOp.ChunkGram => ok false
+    | validate.kernel.CheckedOp.ChunkRows => ok false
+    | validate.kernel.CheckedOp.ChunkTimes => ok false
+    | validate.kernel.CheckedOp.ChunkMatmul => ok false
+    | validate.kernel.CheckedOp.ChunkPlus => ok false
+    | validate.kernel.CheckedOp.ChunkMinus => ok false
+    | validate.kernel.CheckedOp.ChunkSpread => ok false
+    | validate.kernel.CheckedOp.ChunkWeighed => ok false
+    | validate.kernel.CheckedOp.ChunkColumns => ok false
+    | validate.kernel.CheckedOp.ChunkApplied => ok false
+    | validate.kernel.CheckedOp.ChunkDecayed => ok false
+    | validate.kernel.CheckedOp.ChunkWritten => ok false
+    | validate.kernel.CheckedOp.ChunkSolve => ok false
+    | validate.kernel.CheckedOp.ChunkDoubled => ok false
+    | validate.kernel.CheckedOp.ChunkSubstituted => ok false
+  | validate.replay.Sorting.Lang _ => ok false
+
+/-- [rime_algebra::validate::replay::lifts]:
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 399:0-411:1 -/
+def validate.replay.lifts
+  (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
+  (i : Std.Usize) (op : validate.kernel.CheckedOp) (j : Std.Usize)
+  (real : Bool) (whole : Bool) (n : Std.Usize) :
+  Result Bool
+  := do
+  let b ← validate.replay.respects_reals op j real false whole
+  if b
+  then ok true
+  else
+    let b1 ← validate.replay.respects_reals op j real true whole
+    if b1
+    then validate.replay.nonzero_at table replay i n
+    else ok false
+
 /-- [rime_algebra::validate::replay::cong_level]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 326:4-340:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 432:4-457:5 -/
 @[rust_loop_body]
 def validate.replay.cong_level_loop.body
+  (table : validate.replay.RuleTable) (real : Slice Bool)
   (replay : validate.replay.Replay) (i : Std.Usize)
-  (op : validate.kernel.CheckedOp) (left : Slice Std.Usize)
+  (op : validate.kernel.CheckedOp) (whole : Bool) (left : Slice Std.Usize)
   (right : Slice Std.Usize) (args : Slice Std.Usize)
   (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
   (j : Std.Usize) :
@@ -6814,8 +8158,12 @@ def validate.replay.cong_level_loop.body
               | validate.replay.Level.ChunkAlgebraic => ok false
             if b1
             then
-              let b2 ← validate.replay.respects_reals op j
-              if b2
+              let b2 ← Slice.index_usize real i3
+              let b3 ← if b2
+                         then Slice.index_usize real i4
+                         else ok false
+              let b4 ← validate.replay.lifts table replay i op j b3 whole i3
+              if b4
               then
                 let level1 ← validate.replay.join level l
                 let j1 ← j + 1#usize
@@ -6830,38 +8178,40 @@ def validate.replay.cong_level_loop.body
   else ok (done (level, fault))
 
 /-- [rime_algebra::validate::replay::cong_level]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 326:4-340:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 432:4-457:5 -/
 @[rust_loop]
 def validate.replay.cong_level_loop
+  (table : validate.replay.RuleTable) (real : Slice Bool)
   (replay : validate.replay.Replay) (i : Std.Usize)
-  (op : validate.kernel.CheckedOp) (left : Slice Std.Usize)
+  (op : validate.kernel.CheckedOp) (whole : Bool) (left : Slice Std.Usize)
   (right : Slice Std.Usize) (args : Slice Std.Usize)
   (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
   (j : Std.Usize) :
   Result (validate.replay.Level × (Option validate.replay.CertFault))
   := do
   loop
-    (fun (level1, fault1, j1) => validate.replay.cong_level_loop.body replay i
-      op left right args level1 fault1 j1)
+    (fun (level1, fault1, j1) => validate.replay.cong_level_loop.body table
+      real replay i op whole left right args level1 fault1 j1)
     (level, fault, j)
 
 /-- [rime_algebra::validate::replay::cong_level]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 315:0-345:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 418:0-462:1 -/
 def validate.replay.cong_level
+  (table : validate.replay.RuleTable) (real : Slice Bool)
   (replay : validate.replay.Replay) (i : Std.Usize)
-  (op : validate.kernel.CheckedOp) (left : Slice Std.Usize)
+  (op : validate.kernel.CheckedOp) (whole : Bool) (left : Slice Std.Usize)
   (right : Slice Std.Usize) (args : Slice Std.Usize) :
   Result (core.result.Result validate.replay.Level validate.replay.CertFault)
   := do
   let (level, fault) ←
-    validate.replay.cong_level_loop replay i op left right args
-      validate.replay.Level.Exact none 0#usize
+    validate.replay.cong_level_loop table real replay i op whole left right
+      args validate.replay.Level.Exact none 0#usize
   match fault with
   | none => ok (core.result.Result.Ok level)
   | some f => ok (core.result.Result.Err f)
 
 /-- [rime_algebra::validate::replay::op_prim]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 492:0-501:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 623:0-632:1 -/
 def validate.replay.op_prim
   (op : validate.kernel.CheckedOp) : Result Std.U8 := do
   match op with
@@ -6938,7 +8288,7 @@ def validate.replay.op_prim
   | validate.kernel.CheckedOp.ChunkSubstituted => ok 0#u8
 
 /-- [rime_algebra::validate::replay::op_code]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 415:0-489:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 546:0-620:1 -/
 def validate.replay.op_code
   (op : validate.kernel.CheckedOp) : Result Std.U8 := do
   match op with
@@ -7015,7 +8365,7 @@ def validate.replay.op_code
   | validate.kernel.CheckedOp.ChunkSubstituted => ok 70#u8
 
 /-- [rime_algebra::validate::replay::same_ops]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 505:0-512:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 636:0-643:1 -/
 def validate.replay.same_ops
   (a : validate.kernel.CheckedOp) (b : validate.kernel.CheckedOp) :
   Result Bool
@@ -9534,9 +10884,10 @@ def validate.replay.same_ops
     else ok false
 
 /-- [rime_algebra::validate::replay::cong]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 348:0-371:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 466:0-502:1 -/
 def validate.replay.cong
   (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
+  (table : validate.replay.RuleTable) (real : Slice Bool)
   (replay : validate.replay.Replay) (i : Std.Usize) (a : Std.Usize)
   (b : Std.Usize) :
   Result (core.result.Result validate.replay.Concl validate.replay.CertFault)
@@ -9570,7 +10921,10 @@ def validate.replay.cong
           if i3 != i4
           then ok (core.result.Result.Err validate.replay.CertFault.Cong)
           else
-            let r ← validate.replay.cong_level replay i co left right args
+            let whole ← validate.replay.whole_pow stmt a
+            let r ←
+              validate.replay.cong_level table real replay i co whole left
+                right args
             let cf ← core.result.Result.Insts.CoreOpsTry.branch r
             match cf with
             | core.ops.control_flow.ControlFlow.Continue val =>
@@ -9582,7 +10936,7 @@ def validate.replay.cong
       else ok (core.result.Result.Err validate.replay.CertFault.Cong)
 
 /-- [rime_algebra::validate::replay::same_bytes]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 522:4-524:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 653:4-655:5 -/
 @[rust_loop_body]
 def validate.replay.same_bytes_loop.body
   (x : Slice Std.U8) (y : Slice Std.U8) (j : Std.Usize) :
@@ -9604,7 +10958,7 @@ def validate.replay.same_bytes_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::replay::same_bytes]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 522:4-524:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 653:4-655:5 -/
 @[rust_loop]
 def validate.replay.same_bytes_loop
   (x : Slice Std.U8) (y : Slice Std.U8) (j : Std.Usize) :
@@ -9615,7 +10969,7 @@ def validate.replay.same_bytes_loop
     j
 
 /-- [rime_algebra::validate::replay::same_bytes]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 520:0-526:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 651:0-657:1 -/
 def validate.replay.same_bytes
   (x : Slice Std.U8) (y : Slice Std.U8) : Result Bool := do
   let j ← validate.replay.same_bytes_loop x y 0#usize
@@ -9626,7 +10980,7 @@ def validate.replay.same_bytes
   else ok false
 
 /-- [rime_algebra::validate::replay::str_at]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 515:0-517:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 646:0-648:1 -/
 def validate.replay.str_at
   (bytes : Slice Std.U8) (indptr : Slice Std.Usize) (s : Std.U32) :
   Result (Slice Std.U8)
@@ -9640,7 +10994,7 @@ def validate.replay.str_at
     Std.U8) bytes { start := i1, «end» := i4 }
 
 /-- [rime_algebra::validate::replay::same_op]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 530:0-541:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 661:0-672:1 -/
 def validate.replay.same_op
   (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
   (got : validate.kernel.CheckedOp) (want : validate.kernel.CheckedOp) :
@@ -9852,7 +11206,7 @@ def validate.replay.same_op
     validate.replay.same_ops got want
 
 /-- [rime_algebra::validate::replay::pattern_node_binds]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 406:12-408:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 537:12-539:13 -/
 @[rust_loop_body]
 def validate.replay.pattern_node_binds_loop.body
   (bound : Slice Std.Usize) (kids : Slice Std.Usize) (pats : Slice Std.Usize)
@@ -9876,7 +11230,7 @@ def validate.replay.pattern_node_binds_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::replay::pattern_node_binds]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 406:12-408:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 537:12-539:13 -/
 @[rust_loop]
 def validate.replay.pattern_node_binds_loop
   (bound : Slice Std.Usize) (kids : Slice Std.Usize) (pats : Slice Std.Usize)
@@ -9888,7 +11242,7 @@ def validate.replay.pattern_node_binds_loop
     j
 
 /-- [rime_algebra::validate::replay::pattern_node_binds]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 388:0-412:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 519:0-543:1 -/
 def validate.replay.pattern_node_binds
   (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
   (base : Std.Usize) (p : Std.Usize) (bound : Slice Std.Usize) :
@@ -9931,7 +11285,7 @@ def validate.replay.pattern_node_binds
     else ok false
 
 /-- [rime_algebra::validate::replay::binds]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 379:4-382:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 510:4-513:5 -/
 @[rust_loop_body]
 def validate.replay.binds_loop.body
   (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
@@ -9955,7 +11309,7 @@ def validate.replay.binds_loop.body
   else ok (done ok1)
 
 /-- [rime_algebra::validate::replay::binds]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 379:4-382:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 510:4-513:5 -/
 @[rust_loop]
 def validate.replay.binds_loop
   (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
@@ -9968,7 +11322,7 @@ def validate.replay.binds_loop
     (ok1, p)
 
 /-- [rime_algebra::validate::replay::binds]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 376:0-384:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 507:0-515:1 -/
 @[reducible]
 def validate.replay.binds
   (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
@@ -9978,7 +11332,7 @@ def validate.replay.binds
   validate.replay.binds_loop dag table base bound true 0#usize
 
 /-- [rime_algebra::validate::replay::int_of]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 544:0-549:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 675:0-680:1 -/
 def validate.replay.int_of
   (dag : validate.kernel.CheckedDag) (m : Std.Usize) :
   Result (Option Std.I64)
@@ -10060,7 +11414,7 @@ def validate.replay.int_of
   | validate.kernel.CheckedOp.ChunkSubstituted => ok none
 
 /-- [rime_algebra::validate::replay::ints_of]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 560:12-568:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 691:12-699:13 -/
 @[rust_loop_body]
 def validate.replay.ints_of_loop.body
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -10096,7 +11450,7 @@ def validate.replay.ints_of_loop.body
   else ok (done (out, ok1))
 
 /-- [rime_algebra::validate::replay::ints_of]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 560:12-568:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 691:12-699:13 -/
 @[rust_loop]
 def validate.replay.ints_of_loop
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
@@ -10111,7 +11465,7 @@ def validate.replay.ints_of_loop
     (out, ok1, j)
 
 /-- [rime_algebra::validate::replay::ints_of]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 552:0-573:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 683:0-704:1 -/
 def validate.replay.ints_of
   (dag : validate.kernel.CheckedDag) (m : Std.Usize) :
   Result (Option (alloc.vec.Vec Std.I64))
@@ -10201,7 +11555,7 @@ def validate.replay.ints_of
   | validate.kernel.CheckedOp.ChunkSubstituted => ok none
 
 /-- [rime_algebra::validate::replay::removed]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 582:4-584:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 713:4-715:5 -/
 @[rust_loop_body]
 def validate.replay.removed_loop.body
   (v : Slice Std.I64) (out : Slice Std.I64) («at» : Std.Usize)
@@ -10223,7 +11577,7 @@ def validate.replay.removed_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::replay::removed]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 582:4-584:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 713:4-715:5 -/
 @[rust_loop]
 def validate.replay.removed_loop
   (v : Slice Std.I64) (out : Slice Std.I64) («at» : Std.Usize)
@@ -10235,7 +11589,7 @@ def validate.replay.removed_loop
     j
 
 /-- [rime_algebra::validate::replay::removed]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 576:0-586:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 707:0-717:1 -/
 def validate.replay.removed
   (v : Slice Std.I64) (i : Std.I64) (out : Slice Std.I64) : Result Bool := do
   if i < 0#i64
@@ -10259,7 +11613,7 @@ def validate.replay.removed
         ok (j = i7)
 
 /-- [rime_algebra::validate::replay::got]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 589:0-591:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 720:0-722:1 -/
 def validate.replay.got
   (v : Slice Std.I64) (i : Std.I64) (out : Std.I64) : Result Bool := do
   if i >= 0#i64
@@ -10277,7 +11631,7 @@ def validate.replay.got
   else ok false
 
 /-- [rime_algebra::validate::replay::arith]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 651:0-657:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 782:0-788:1 -/
 def validate.replay.arith
   (prim : validate.replay.PrimId) (a : Std.I64) (b : Std.I64) :
   Result (Option Std.I64)
@@ -10304,7 +11658,7 @@ def validate.replay.arith
                                      else ok (some a)
 
 /-- [rime_algebra::validate::replay::prim_holds]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 594:0-647:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 725:0-778:1 -/
 def validate.replay.prim_holds
   (dag : validate.kernel.CheckedDag) (prim : validate.replay.PrimId)
   (args : Slice Std.Usize) :
@@ -10466,7 +11820,7 @@ def validate.replay.prim_holds
     else ok false
 
 /-- [rime_algebra::validate::replay::fact_premise]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 660:0-680:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 791:0-811:1 -/
 def validate.replay.fact_premise
   (replay : validate.replay.Replay) (i : Std.Usize) (s : Std.Usize)
   (kind : Std.U16) (want : Slice Std.Usize) :
@@ -10494,7 +11848,7 @@ def validate.replay.fact_premise
       else ok (core.result.Result.Err validate.replay.CertFault.Premise)
 
 /-- [rime_algebra::validate::replay::cites]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 683:0-685:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 814:0-816:1 -/
 def validate.replay.cites (guard : validate.replay.Guard) : Result Bool := do
   let b ←
     match guard with
@@ -10504,7 +11858,7 @@ def validate.replay.cites (guard : validate.replay.Guard) : Result Bool := do
   ok (¬ b)
 
 /-- [rime_algebra::validate::replay::guard_nodes]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 691:4-694:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 822:4-825:5 -/
 @[rust_loop_body]
 def validate.replay.guard_nodes_loop.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (g : Std.Usize)
@@ -10527,7 +11881,7 @@ def validate.replay.guard_nodes_loop.body
   else ok (done want)
 
 /-- [rime_algebra::validate::replay::guard_nodes]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 691:4-694:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 822:4-825:5 -/
 @[rust_loop]
 def validate.replay.guard_nodes_loop
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (g : Std.Usize)
@@ -10540,7 +11894,7 @@ def validate.replay.guard_nodes_loop
     (want, k)
 
 /-- [rime_algebra::validate::replay::guard_nodes]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 688:0-696:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 819:0-827:1 -/
 def validate.replay.guard_nodes
   (table : validate.replay.RuleTable) (g : Std.Usize) (bound : Slice Std.Usize)
   :
@@ -10553,7 +11907,7 @@ def validate.replay.guard_nodes
     (alloc.vec.Vec.new Std.Usize) k
 
 /-- [rime_algebra::validate::replay::guard_level]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 700:0-727:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 831:0-858:1 -/
 def validate.replay.guard_level
   (dag : validate.kernel.CheckedDag) (replay : validate.replay.Replay)
   (i : Std.Usize) (guard : validate.replay.Guard) (want : Slice Std.Usize)
@@ -10594,7 +11948,7 @@ def validate.replay.guard_level
     else ok (core.result.Result.Err validate.replay.CertFault.Prim)
 
 /-- [rime_algebra::validate::replay::guards_level]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 744:4-757:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 875:4-888:5 -/
 @[rust_loop_body]
 def validate.replay.guards_level_loop.body
   (dag : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Level)
@@ -10604,11 +11958,12 @@ def validate.replay.guards_level_loop.body
   (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
   (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
   (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
-  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
-  (replay : validate.replay.Replay) (i : Std.Usize) (r : Std.Usize)
-  (bound : Slice Std.Usize) (premises : Slice Std.Usize)
-  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
-  (next : Std.Usize) (g : Std.Usize) :
+  (v13 : alloc.vec.Vec Bool) (v14 : alloc.vec.Vec Std.U8)
+  (v15 : alloc.vec.Vec Std.Usize) (replay : validate.replay.Replay)
+  (i : Std.Usize) (r : Std.Usize) (bound : Slice Std.Usize)
+  (premises : Slice Std.Usize) (level : validate.replay.Level)
+  (fault : Option validate.replay.CertFault) (next : Std.Usize) (g : Std.Usize)
+  :
   Result (ControlFlow (validate.replay.Level × (Option
     validate.replay.CertFault) × Std.Usize × Std.Usize)
     (validate.replay.Level × (Option validate.replay.CertFault)))
@@ -10638,8 +11993,9 @@ def validate.replay.guards_level_loop.body
             guard_indptr := v10,
             guard_args := v11,
             facts := v12,
-            str_bytes := v13,
-            str_indptr := v14
+            nonzero := v13,
+            str_bytes := v14,
+            str_indptr := v15
           } g bound
       let g1 ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
@@ -10660,7 +12016,7 @@ def validate.replay.guards_level_loop.body
   else ok (done (level, fault))
 
 /-- [rime_algebra::validate::replay::guards_level]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 744:4-757:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 875:4-888:5 -/
 @[rust_loop]
 def validate.replay.guards_level_loop
   (dag : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Level)
@@ -10670,21 +12026,22 @@ def validate.replay.guards_level_loop
   (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
   (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
   (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
-  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
-  (replay : validate.replay.Replay) (i : Std.Usize) (r : Std.Usize)
-  (bound : Slice Std.Usize) (premises : Slice Std.Usize)
-  (level : validate.replay.Level) (fault : Option validate.replay.CertFault)
-  (next : Std.Usize) (g : Std.Usize) :
+  (v13 : alloc.vec.Vec Bool) (v14 : alloc.vec.Vec Std.U8)
+  (v15 : alloc.vec.Vec Std.Usize) (replay : validate.replay.Replay)
+  (i : Std.Usize) (r : Std.Usize) (bound : Slice Std.Usize)
+  (premises : Slice Std.Usize) (level : validate.replay.Level)
+  (fault : Option validate.replay.CertFault) (next : Std.Usize) (g : Std.Usize)
+  :
   Result (validate.replay.Level × (Option validate.replay.CertFault))
   := do
   loop
     (fun (level1, fault1, next1, g1) => validate.replay.guards_level_loop.body
-      dag v v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 replay i r bound
+      dag v v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 replay i r bound
       premises level1 fault1 next1 g1)
     (level, fault, next, g)
 
 /-- [rime_algebra::validate::replay::guards_level]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 731:0-762:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 862:0-893:1 -/
 def validate.replay.guards_level
   (dag : validate.kernel.CheckedDag) (table : validate.replay.RuleTable)
   (replay : validate.replay.Replay) (i : Std.Usize) (r : Std.Usize)
@@ -10698,15 +12055,15 @@ def validate.replay.guards_level
     validate.replay.guards_level_loop dag table.levels table.heads
       table.head_indptr table.head_args table.pat_rows table.pats
       table.pat_indptr table.pat_children table.guard_rows table.guards
-      table.guard_indptr table.guard_args table.facts table.str_bytes
-      table.str_indptr replay i r bound premises validate.replay.Level.Exact
-      none 0#usize g
+      table.guard_indptr table.guard_args table.facts table.nonzero
+      table.str_bytes table.str_indptr replay i r bound premises
+      validate.replay.Level.Exact none 0#usize g
   match fault with
   | none => ok (core.result.Result.Ok level)
   | some f => ok (core.result.Result.Err f)
 
 /-- [rime_algebra::validate::replay::premise_count]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 768:4-773:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 899:4-904:5 -/
 @[rust_loop_body]
 def validate.replay.premise_count_loop.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec validate.replay.Guard)
@@ -10730,7 +12087,7 @@ def validate.replay.premise_count_loop.body
   else ok (done count)
 
 /-- [rime_algebra::validate::replay::premise_count]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 768:4-773:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 899:4-904:5 -/
 @[rust_loop]
 def validate.replay.premise_count_loop
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec validate.replay.Guard)
@@ -10743,7 +12100,7 @@ def validate.replay.premise_count_loop
     (count, g)
 
 /-- [rime_algebra::validate::replay::premise_count]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 765:0-775:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 896:0-906:1 -/
 def validate.replay.premise_count
   (table : validate.replay.RuleTable) (r : Std.Usize) : Result Std.Usize := do
   let g ←
@@ -10752,14 +12109,14 @@ def validate.replay.premise_count
   validate.replay.premise_count_loop table.guard_rows table.guards r 0#usize g
 
 /-- [rime_algebra::validate::replay::backward]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 778:0-780:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 909:0-911:1 -/
 def validate.replay.backward (dir : validate.replay.Dir) : Result Bool := do
   match dir with
   | validate.replay.Dir.Fwd => ok false
   | validate.replay.Dir.Bwd => ok true
 
 /-- [rime_algebra::validate::replay::survives]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 783:0-786:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 914:0-917:1 -/
 def validate.replay.survives
   (table : validate.replay.RuleTable) (kind : Std.U16)
   (level : validate.replay.Level) :
@@ -10778,7 +12135,7 @@ def validate.replay.survives
   else ok false
 
 /-- [rime_algebra::validate::replay::rule]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 843:12-846:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:12-977:13 -/
 @[rust_loop_body]
 def validate.replay.rule_loop.body
   (bound : Slice Std.Usize) (heads : Slice Std.Usize)
@@ -10797,7 +12154,7 @@ def validate.replay.rule_loop.body
   else ok (done v)
 
 /-- [rime_algebra::validate::replay::rule]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 843:12-846:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:12-977:13 -/
 @[rust_loop]
 def validate.replay.rule_loop
   (v : alloc.vec.Vec Std.Usize) (bound : Slice Std.Usize)
@@ -10809,7 +12166,7 @@ def validate.replay.rule_loop
     (v, k)
 
 /-- [rime_algebra::validate::replay::rule]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 789:0-850:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 920:0-981:1 -/
 def validate.replay.rule
   (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
   (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
@@ -10924,7 +12281,7 @@ def validate.replay.rule
           ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
 
 /-- [rime_algebra::validate::replay::seed]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 860:4-862:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 991:4-993:5 -/
 @[rust_loop_body]
 def validate.replay.seed_loop0.body
   (args : Slice Std.Usize) (n : Std.Usize) (j : Std.Usize) :
@@ -10941,7 +12298,7 @@ def validate.replay.seed_loop0.body
   else ok (done j)
 
 /-- [rime_algebra::validate::replay::seed]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 860:4-862:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 991:4-993:5 -/
 @[rust_loop]
 def validate.replay.seed_loop0
   (args : Slice Std.Usize) (n : Std.Usize) (j : Std.Usize) :
@@ -10952,7 +12309,7 @@ def validate.replay.seed_loop0
     j
 
 /-- [rime_algebra::validate::replay::seed]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 877:12-880:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1008:12-1011:13 -/
 @[rust_loop_body]
 def validate.replay.seed_loop1.body
   (args : Slice Std.Usize) (v : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
@@ -10969,7 +12326,7 @@ def validate.replay.seed_loop1.body
   else ok (done v)
 
 /-- [rime_algebra::validate::replay::seed]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 877:12-880:13 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1008:12-1011:13 -/
 @[rust_loop]
 def validate.replay.seed_loop1
   (v : alloc.vec.Vec Std.Usize) (args : Slice Std.Usize) (k : Std.Usize) :
@@ -10980,7 +12337,7 @@ def validate.replay.seed_loop1
     (v, k)
 
 /-- [rime_algebra::validate::replay::seed]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 853:0-884:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 984:0-1015:1 -/
 def validate.replay.seed
   (stmt : validate.replay.Statement) (replay : validate.replay.Replay)
   (f : Std.Usize) :
@@ -11029,7 +12386,7 @@ def validate.replay.seed
           ok (core.result.Result.Err validate.replay.CertFault.Binding, replay)
 
 /-- [rime_algebra::validate::replay::fact_cong]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 909:4-922:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1040:4-1053:5 -/
 @[rust_loop_body]
 def validate.replay.fact_cong_loop.body
   (v : alloc.vec.Vec validate.replay.Concl) (i : Std.Usize) (start : Std.Usize)
@@ -11068,7 +12425,7 @@ def validate.replay.fact_cong_loop.body
   else ok (done (v1, level, fault))
 
 /-- [rime_algebra::validate::replay::fact_cong]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 909:4-922:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1040:4-1053:5 -/
 @[rust_loop]
 def validate.replay.fact_cong_loop
   (v : alloc.vec.Vec validate.replay.Concl) (v1 : alloc.vec.Vec Std.Usize)
@@ -11084,7 +12441,7 @@ def validate.replay.fact_cong_loop
     (v1, level, fault, j)
 
 /-- [rime_algebra::validate::replay::fact_cong]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 887:0-933:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1018:0-1064:1 -/
 def validate.replay.fact_cong
   (cert : validate.replay.EquationalCert) (table : validate.replay.RuleTable)
   (replay : validate.replay.Replay) (i : Std.Usize) (s : Std.Usize) :
@@ -11127,11 +12484,11 @@ def validate.replay.fact_cong
           ok (core.result.Result.Err f, { replay with concl_args := v })
 
 /-- [rime_algebra::validate::replay::step]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 936:0-969:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1067:0-1101:1 -/
 def validate.replay.step
   (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
-  (table : validate.replay.RuleTable) (replay : validate.replay.Replay)
-  (i : Std.Usize) :
+  (table : validate.replay.RuleTable) (real : Slice Bool)
+  (replay : validate.replay.Replay) (i : Std.Usize) :
   Result ((core.result.Result validate.replay.Concl validate.replay.CertFault)
     × validate.replay.Replay)
   := do
@@ -11189,7 +12546,7 @@ def validate.replay.step
           validate.replay.CertFault) residual
       ok (r1, replay)
   | validate.replay.CertStep.Cong a b =>
-    let r ← validate.replay.cong stmt cert replay i a b
+    let r ← validate.replay.cong stmt cert table real replay i a b
     ok (r, replay)
   | validate.replay.CertStep.Rule r dir =>
     validate.replay.rule stmt cert table replay i r dir
@@ -11197,44 +12554,8 @@ def validate.replay.step
   | validate.replay.CertStep.FactCong s =>
     validate.replay.fact_cong cert table replay i s
 
-/-- [rime_algebra::validate::replay::all_below]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
-@[rust_loop_body]
-def validate.replay.all_below_loop.body
-  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
-  Result (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i := Slice.len xs
-  if k < i
-  then
-    let i1 ← Slice.index_usize xs k
-    if i1 < n
-    then let k1 ← k + 1#usize
-         ok (cont k1)
-    else ok (done k)
-  else ok (done k)
-
-/-- [rime_algebra::validate::replay::all_below]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 974:4-976:5 -/
-@[rust_loop]
-def validate.replay.all_below_loop
-  (xs : Slice Std.Usize) (n : Std.Usize) (k : Std.Usize) :
-  Result Std.Usize
-  := do
-  loop
-    (fun k1 => validate.replay.all_below_loop.body xs n k1)
-    k
-
-/-- [rime_algebra::validate::replay::all_below]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 972:0-978:1 -/
-def validate.replay.all_below
-  (xs : Slice Std.Usize) (n : Std.Usize) : Result Bool := do
-  let k ← validate.replay.all_below_loop xs n 0#usize
-  let i := Slice.len xs
-  ok (k = i)
-
 /-- [rime_algebra::validate::replay::pat_strs_named]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 984:4-989:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1116:4-1121:5 -/
 @[rust_loop_body]
 def validate.replay.pat_strs_named_loop.body
   (t : validate.replay.RuleTable) (ok1 : Bool) (g : Std.Usize) :
@@ -11332,7 +12653,7 @@ def validate.replay.pat_strs_named_loop.body
   else ok (done ok1)
 
 /-- [rime_algebra::validate::replay::pat_strs_named]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 984:4-989:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1116:4-1121:5 -/
 @[rust_loop]
 def validate.replay.pat_strs_named_loop
   (t : validate.replay.RuleTable) (ok1 : Bool) (g : Std.Usize) :
@@ -11343,14 +12664,14 @@ def validate.replay.pat_strs_named_loop
     (ok1, g)
 
 /-- [rime_algebra::validate::replay::pat_strs_named]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 981:0-991:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1113:0-1123:1 -/
 @[reducible]
 def validate.replay.pat_strs_named
   (t : validate.replay.RuleTable) : Result Bool := do
   validate.replay.pat_strs_named_loop t true 0#usize
 
 /-- [rime_algebra::validate::replay::row_args_closed]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 998:4-1001:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1130:4-1133:5 -/
 @[rust_loop_body]
 def validate.replay.row_args_closed_loop.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -11381,7 +12702,7 @@ def validate.replay.row_args_closed_loop.body
   else ok (done ok1)
 
 /-- [rime_algebra::validate::replay::row_args_closed]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 998:4-1001:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1130:4-1133:5 -/
 @[rust_loop]
 def validate.replay.row_args_closed_loop
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -11395,7 +12716,7 @@ def validate.replay.row_args_closed_loop
     (ok1, g)
 
 /-- [rime_algebra::validate::replay::row_args_closed]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 994:0-1003:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1126:0-1135:1 -/
 def validate.replay.row_args_closed
   (t : validate.replay.RuleTable) (r : Std.Usize) : Result Bool := do
   let i ← r + 1#usize
@@ -11428,7 +12749,7 @@ def validate.replay.row_args_closed
   else ok false
 
 /-- [rime_algebra::validate::replay::table_laid]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1024:4-1027:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1157:4-1160:5 -/
 @[rust_loop_body]
 def validate.replay.table_laid_loop.body
   (v : alloc.vec.Vec validate.replay.Level)
@@ -11438,8 +12759,9 @@ def validate.replay.table_laid_loop.body
   (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
   (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
   (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
-  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
-  (rows : Std.Usize) (ok1 : Bool) (r : Std.Usize) :
+  (v13 : alloc.vec.Vec Bool) (v14 : alloc.vec.Vec Std.U8)
+  (v15 : alloc.vec.Vec Std.Usize) (rows : Std.Usize) (ok1 : Bool)
+  (r : Std.Usize) :
   Result (ControlFlow (Bool × Std.Usize) Bool)
   := do
   if ok1
@@ -11462,8 +12784,9 @@ def validate.replay.table_laid_loop.body
             guard_indptr := v10,
             guard_args := v11,
             facts := v12,
-            str_bytes := v13,
-            str_indptr := v14
+            nonzero := v13,
+            str_bytes := v14,
+            str_indptr := v15
           } r
       let r1 ← r + 1#usize
       ok (cont (ok2, r1))
@@ -11471,7 +12794,7 @@ def validate.replay.table_laid_loop.body
   else ok (done ok1)
 
 /-- [rime_algebra::validate::replay::table_laid]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1024:4-1027:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1157:4-1160:5 -/
 @[rust_loop]
 def validate.replay.table_laid_loop
   (v : alloc.vec.Vec validate.replay.Level)
@@ -11481,17 +12804,18 @@ def validate.replay.table_laid_loop
   (v7 : alloc.vec.Vec Std.Usize) (v8 : alloc.vec.Vec Std.Usize)
   (v9 : alloc.vec.Vec validate.replay.Guard) (v10 : alloc.vec.Vec Std.Usize)
   (v11 : alloc.vec.Vec Std.Usize) (v12 : alloc.vec.Vec validate.replay.Level)
-  (v13 : alloc.vec.Vec Std.U8) (v14 : alloc.vec.Vec Std.Usize)
-  (rows : Std.Usize) (ok1 : Bool) (r : Std.Usize) :
+  (v13 : alloc.vec.Vec Bool) (v14 : alloc.vec.Vec Std.U8)
+  (v15 : alloc.vec.Vec Std.Usize) (rows : Std.Usize) (ok1 : Bool)
+  (r : Std.Usize) :
   Result Bool
   := do
   loop
     (fun (ok2, r1) => validate.replay.table_laid_loop.body v v1 v2 v3 v4 v5 v6
-      v7 v8 v9 v10 v11 v12 v13 v14 rows ok2 r1)
+      v7 v8 v9 v10 v11 v12 v13 v14 v15 rows ok2 r1)
     (ok1, r)
 
 /-- [rime_algebra::validate::replay::table_laid]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1008:0-1029:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1140:0-1162:1 -/
 def validate.replay.table_laid
   (t : validate.replay.RuleTable) : Result Bool := do
   let rows := alloc.vec.Vec.len t.levels
@@ -11551,7 +12875,12 @@ def validate.replay.table_laid
                           let i17 := alloc.vec.Vec.len t.head_indptr
                           let i18 ← i17 - 1#usize
                           if i18 = rows
-                          then validate.replay.pat_strs_named t
+                          then
+                            let i19 := alloc.vec.Vec.len t.nonzero
+                            let i20 := alloc.vec.Vec.len t.facts
+                            if i19 = i20
+                            then validate.replay.pat_strs_named t
+                            else ok false
                           else ok false
                         else ok false
                       else ok false
@@ -11566,11 +12895,11 @@ def validate.replay.table_laid
     else ok false
   validate.replay.table_laid_loop t.levels t.heads t.head_indptr t.head_args
     t.pat_rows t.pats t.pat_indptr t.pat_children t.guard_rows t.guards
-    t.guard_indptr t.guard_args t.facts t.str_bytes t.str_indptr rows ok1
-    0#usize
+    t.guard_indptr t.guard_args t.facts t.nonzero t.str_bytes t.str_indptr rows
+    ok1 0#usize
 
 /-- [rime_algebra::validate::replay::claim_level]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1106:0-1120:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1252:0-1266:1 -/
 def validate.replay.claim_level
   (replay : validate.replay.Replay) (claim : validate.replay.Claim)
   (proof : Std.Usize) :
@@ -11593,7 +12922,7 @@ def validate.replay.claim_level
     | validate.replay.Concl.Holds _ _ _ => ok none
 
 /-- [rime_algebra::validate::replay::claims]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1086:4-1094:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1232:4-1240:5 -/
 @[rust_loop_body]
 def validate.replay.claims_loop.body
   (v : alloc.vec.Vec validate.replay.Claim) (v1 : alloc.vec.Vec Std.Usize)
@@ -11624,7 +12953,7 @@ def validate.replay.claims_loop.body
   else ok (done (levels, ok1))
 
 /-- [rime_algebra::validate::replay::claims]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1086:4-1094:5 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1232:4-1240:5 -/
 @[rust_loop]
 def validate.replay.claims_loop
   (v : alloc.vec.Vec validate.replay.Claim) (v1 : alloc.vec.Vec Std.Usize)
@@ -11638,7 +12967,7 @@ def validate.replay.claims_loop
     (levels, ok1, c)
 
 /-- [rime_algebra::validate::replay::claims]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1078:0-1103:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1224:0-1249:1 -/
 def validate.replay.claims
   (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
   (replay : validate.replay.Replay) :
@@ -11658,16 +12987,16 @@ def validate.replay.claims
       { step := i2, fault := validate.replay.CertFault.Claim })
 
 /-- [rime_algebra::validate::replay::check_cert]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1062:4-1070:5
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1208:4-1216:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.replay.check_cert_loop.body
-  (cd : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Seed)
-  (v1 : alloc.vec.Vec Std.Usize) (v2 : alloc.vec.Vec Std.Usize)
-  (v3 : alloc.vec.Vec validate.replay.Claim)
+  (cd : validate.kernel.CheckedDag) (s : validate.replay.Sorting)
+  (v : alloc.vec.Vec validate.replay.Seed) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec validate.replay.Claim)
   (cert : validate.replay.EquationalCert) (table : validate.replay.RuleTable)
-  (replay : validate.replay.Replay) (fault : Option validate.replay.CertFault)
-  (i : Std.Usize) :
+  (real : alloc.vec.Vec Bool) (replay : validate.replay.Replay)
+  (fault : Option validate.replay.CertFault) (i : Std.Usize) :
   Result (ControlFlow (validate.replay.Replay × (Option
     validate.replay.CertFault) × Std.Usize) (validate.replay.EquationalCert ×
     validate.replay.Replay × (Option validate.replay.CertFault) × Std.Usize))
@@ -11678,15 +13007,17 @@ def validate.replay.check_cert_loop.body
     let i1 := alloc.vec.Vec.len cert.steps
     if i < i1
     then
+      let s1 := alloc.vec.Vec.deref real
       let (r, replay1) ←
         validate.replay.step
           {
             terms := cd,
+            sorting := s,
             seeds := v,
             seed_indptr := v1,
             seed_args := v2,
             claims := v3
-          } cert table replay i
+          } cert table s1 replay i
       match r with
       | core.result.Result.Ok c =>
         let v4 ← alloc.vec.Vec.push replay1.concls c
@@ -11697,26 +13028,26 @@ def validate.replay.check_cert_loop.body
   else ok (done (cert, replay, fault, i))
 
 /-- [rime_algebra::validate::replay::check_cert]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1062:4-1070:5
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1208:4-1216:5
     Visibility: public -/
 @[rust_loop]
 def validate.replay.check_cert_loop
-  (cd : validate.kernel.CheckedDag) (v : alloc.vec.Vec validate.replay.Seed)
-  (v1 : alloc.vec.Vec Std.Usize) (v2 : alloc.vec.Vec Std.Usize)
-  (v3 : alloc.vec.Vec validate.replay.Claim)
+  (cd : validate.kernel.CheckedDag) (s : validate.replay.Sorting)
+  (v : alloc.vec.Vec validate.replay.Seed) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec validate.replay.Claim)
   (cert : validate.replay.EquationalCert) (table : validate.replay.RuleTable)
-  (replay : validate.replay.Replay) (fault : Option validate.replay.CertFault)
-  (i : Std.Usize) :
+  (real : alloc.vec.Vec Bool) (replay : validate.replay.Replay)
+  (fault : Option validate.replay.CertFault) (i : Std.Usize) :
   Result (validate.replay.EquationalCert × validate.replay.Replay × (Option
     validate.replay.CertFault) × Std.Usize)
   := do
   loop
-    (fun (replay1, fault1, i1) => validate.replay.check_cert_loop.body cd v v1
-      v2 v3 cert table replay1 fault1 i1)
+    (fun (replay1, fault1, i1) => validate.replay.check_cert_loop.body cd s v
+      v1 v2 v3 cert table real replay1 fault1 i1)
     (replay, fault, i)
 
 /-- [rime_algebra::validate::replay::check_cert]:
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1034:0-1075:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 1167:0-1221:1
     Visibility: public -/
 def validate.replay.check_cert
   (stmt : validate.replay.Statement) (cert : validate.replay.EquationalCert)
@@ -11761,16 +13092,34 @@ def validate.replay.check_cert
       else ok (cert, false)
     if laid_out
     then
-      let (cert2, replay, fault, i) ←
-        validate.replay.check_cert_loop stmt.terms stmt.seeds stmt.seed_indptr
-          stmt.seed_args stmt.claims cert1 table
-          {
-            concls := (alloc.vec.Vec.new validate.replay.Concl),
-            concl_args := (alloc.vec.Vec.new Std.Usize)
-          } none 0#usize
-      match fault with
-      | none => validate.replay.claims stmt cert2 replay
-      | some f => ok (core.result.Result.Err { step := i, fault := f })
+      let (s, types) ←
+        match stmt.sorting with
+        | validate.replay.Sorting.Term c =>
+          do
+          let types1 ← validate.kernel.type_term_dag stmt.terms c
+          ok (stmt.sorting, types1)
+        | validate.replay.Sorting.Lang l =>
+          do
+          let types1 ← validate.kernel.sort_dag stmt.terms l
+          ok (stmt.sorting, types1)
+      match types with
+      | core.result.Result.Ok t =>
+        let s1 := alloc.vec.Vec.deref t
+        let real ← validate.replay.real_nodes s s1
+        let (cert2, replay, fault, i) ←
+          validate.replay.check_cert_loop stmt.terms s stmt.seeds
+            stmt.seed_indptr stmt.seed_args stmt.claims cert1 table real
+            {
+              concls := (alloc.vec.Vec.new validate.replay.Concl),
+              concl_args := (alloc.vec.Vec.new Std.Usize)
+            } none 0#usize
+        match fault with
+        | none =>
+          validate.replay.claims { stmt with sorting := s } cert2 replay
+        | some f => ok (core.result.Result.Err { step := i, fault := f })
+      | core.result.Result.Err _ =>
+        ok (core.result.Result.Err
+          { step := 0#usize, fault := validate.replay.CertFault.Layout })
     else
       ok (core.result.Result.Err
         { step := 0#usize, fault := validate.replay.CertFault.Layout })

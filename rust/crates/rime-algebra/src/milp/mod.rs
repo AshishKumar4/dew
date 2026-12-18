@@ -17,10 +17,13 @@ mod session;
 
 pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
 
+use std::path::{Path, PathBuf};
+
 use rime_canon::framing::to_hex;
 use thiserror::Error;
 
 use crate::engine::AlgebraError;
+use crate::store::{self, StoreError};
 
 /// Magic prefix for compact binary verdict payloads stored inside `RIMEDER1` BLAKE3 frames.
 const VERDICT_PAYLOAD_MAGIC: &[u8; 8] = b"RIMEMLP1";
@@ -318,6 +321,64 @@ pub fn decode_verdict_payload(raw: &[u8], expected_width: usize) -> Option<MilpP
 /// Canonical on-disk verdict entry filename for a 32-byte cache key (`<64-hex>.bin`).
 pub fn verdict_entry_filename(key: &[u8; 32]) -> String {
     format!("{}.bin", to_hex(key))
+}
+
+/// Managed subdirectory beneath each configured derivation store root holding MILP verdicts.
+pub const VERDICTS_SUBDIR: &str = "verdicts";
+
+/// Root-anchored, handle-relative no-follow, 16 MiB bounded `RIMEMLP1` on-disk verdict cache
+/// backed by [`crate::store`].
+///
+/// Stores configured derivation store roots (not pre-joined `verdicts/` paths) and opens/creates
+/// `verdicts/<64-hex>.bin` handle-relative beneath each pinned root so links/reparse points at
+/// either the store root, `verdicts/`, or the verdict file are refused consistently.
+#[derive(Debug, Clone)]
+pub struct DiskVerdictCache {
+    writable_root: Option<PathBuf>,
+    search_roots: Vec<PathBuf>,
+}
+
+impl DiskVerdictCache {
+    pub fn new(writable_root: Option<PathBuf>, fallback_roots: Vec<PathBuf>) -> Self {
+        let mut search_roots = Vec::with_capacity(fallback_roots.len() + 1);
+        if let Some(ref w) = writable_root {
+            search_roots.push(w.clone());
+        }
+        search_roots.extend(fallback_roots);
+        Self {
+            writable_root,
+            search_roots,
+        }
+    }
+}
+
+impl VerdictCache for DiskVerdictCache {
+    fn read(&self, key: &[u8; 32], width: usize) -> VerdictLookup {
+        let rel = Path::new(VERDICTS_SUBDIR).join(verdict_entry_filename(key));
+        for root in &self.search_roots {
+            match store::read_bounded_framed_under(root, &rel, key, store::MAX_VERDICT_BYTES) {
+                Ok(payload) => match decode_verdict_payload(&payload, width) {
+                    Some(proposal) => return VerdictLookup::Held(proposal),
+                    None => return VerdictLookup::Refused,
+                },
+                Err(StoreError::NotFound(_)) => continue,
+                Err(_) => return VerdictLookup::Refused,
+            }
+        }
+        VerdictLookup::Missing
+    }
+
+    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
+        let Some(ref root) = self.writable_root else {
+            return;
+        };
+        let Some(payload) = encode_verdict_payload(proposal) else {
+            return;
+        };
+        let rel = Path::new(VERDICTS_SUBDIR).join(verdict_entry_filename(key));
+        // Best-effort cache write: an unusable/symlinked or oversized verdict never aborts a solve.
+        let _ = store::write_bounded_framed_under(root, &rel, key, &payload, store::MAX_VERDICT_BYTES);
+    }
 }
 
 fn map_milp_error(err: MilpError) -> AlgebraError {

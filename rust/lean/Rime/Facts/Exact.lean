@@ -1222,6 +1222,14 @@ theorem addAll_spec (s : exact.ExactSum) (xs : List F64) :
       · rw [hr2, hn]
         simp only [nonFinite, hnf, List.foldl_cons]
 
+theorem finiteCount_append (xs ys : List F64) :
+    finiteCount (xs ++ ys) = finiteCount xs + finiteCount ys := by
+  simp [finiteCount, List.filter_append, List.map_append, List.sum_append]
+
+theorem nonFinite_append (acc : F64) (xs ys : List F64) :
+    nonFinite acc (xs ++ ys) = nonFinite (nonFinite acc xs) ys := by
+  simp [nonFinite, List.filter_append, List.foldl_append]
+
 theorem finiteCount_abs (xs : List F64) : |finiteCount xs| ≤ xs.length * (countBound : ℤ) := by
   have hB : (0 : ℤ) ≤ countBound := Int.natCast_nonneg _
   induction xs with
@@ -1409,22 +1417,17 @@ theorem nonFinite_nan (xs : List F64) (h : (nonFinite (IEEEFloat.zero false) xs)
     rw [h1] at h
     cases h
 
-/-- Summing fewer than `2^77` summands from empty, in order, and finishing: `exactResult`. -/
-theorem exact_sum_spec (xs : List F64) (hn : xs.length < 2 ^ 77) :
-    (do
-      let s ← exact.ExactSum.new
-      let s ← addAll s xs
-      s.finish) ⦃ r => r = exactResult xs ⦄ := by
-  apply WP.spec_bind exact_new_spec
-  rintro s ⟨h0, hz⟩
-  apply WP.spec_bind (addAll_spec s xs)
-  rintro r ⟨hv, hnf⟩
-  apply WP.spec_mono (exact_finish_spec r)
+/-- A sum holding fewer than `2^77` summands `xs` from empty — their finite count in its limbs,
+their non-finite sum beside — finishes as `exactResult xs`. -/
+theorem exact_finish_of (s : exact.ExactSum) (xs : List F64) (hn : xs.length < 2 ^ 77)
+    (hv : (limbsVal s.limbs.val : ℤ) = finiteCount xs % (limbsMod : ℤ))
+    (hnf : s.non_finite = nonFinite (IEEEFloat.zero false) xs) :
+    s.finish ⦃ r => r = exactResult xs ⦄ := by
+  apply WP.spec_mono (exact_finish_spec s)
   intro y hy
-  rw [hy, hnf, hz, exactResult]
+  rw [hy, hnf, exactResult]
   split_ifs
   · congr 1
-    rw [h0, Nat.cast_zero, zero_add] at hv
     obtain ⟨hb1, hb2⟩ := abs_le.mp (finiteCount_abs xs)
     have hlt : (xs.length : ℤ) * countBound < halfMod := by
       have hl : (xs.length : ℤ) < 2 ^ 77 := by exact_mod_cast hn
@@ -1437,6 +1440,20 @@ theorem exact_sum_spec (xs : List F64) (hn : xs.length < 2 ^ 77) :
   · rename_i hnan
     exact (nonFinite_nan xs hnan).symm
   · rfl
+
+/-- Summing fewer than `2^77` summands from empty, in order, and finishing: `exactResult`. -/
+theorem exact_sum_spec (xs : List F64) (hn : xs.length < 2 ^ 77) :
+    (do
+      let s ← exact.ExactSum.new
+      let s ← addAll s xs
+      s.finish) ⦃ r => r = exactResult xs ⦄ := by
+  apply WP.spec_bind exact_new_spec
+  rintro s ⟨h0, hz⟩
+  apply WP.spec_bind (addAll_spec s xs)
+  rintro r ⟨hv, hnf⟩
+  rw [h0, Nat.cast_zero, zero_add] at hv
+  rw [hz] at hnf
+  exact exact_finish_of r xs hn hv hnf
 
 /-- The order of the summands never changes the result. -/
 theorem exactResult_perm {xs ys : List F64} (h : xs.Perm ys) : exactResult xs = exactResult ys := by

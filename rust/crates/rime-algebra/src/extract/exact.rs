@@ -550,16 +550,14 @@ fn sift_down_nodes<C>(
         if swap == root_rel {
             return;
         }
-        let tmp = nodes[start + root_rel];
-        nodes[start + root_rel] = nodes[start + swap];
-        nodes[start + swap] = tmp;
+        nodes.swap(start + root_rel, start + swap);
         root_rel = swap;
     }
 }
 
 /// Deterministic in-place `O(k log k)` heapsort for e-class candidate ordering over
 /// `nodes[start..end]` with known upper bound `max_len >= end - start` (zero heap
-/// allocations, zero `driftsort`/`slice::swap` pointer intrinsics, Aeneas/Kani-clean).
+/// allocations, zero `driftsort`, Kani-clean).
 fn heapsort_nodes<C>(
     nodes: &mut [usize],
     start: usize,
@@ -576,9 +574,7 @@ fn heapsort_nodes<C>(
     }
     if max_len == 2 || n == 2 {
         if n == 2 && cmp_nodes(nodes[start], nodes[start + 1]) == Ordering::Greater {
-            let tmp = nodes[start];
-            nodes[start] = nodes[start + 1];
-            nodes[start + 1] = tmp;
+            nodes.swap(start, start + 1);
         }
         return;
     }
@@ -595,9 +591,7 @@ fn heapsort_nodes<C>(
     while pop_steps < max_len && heap_end > 1 {
         pop_steps += 1;
         heap_end -= 1;
-        let tmp = nodes[start];
-        nodes[start] = nodes[start + heap_end];
-        nodes[start + heap_end] = tmp;
+        nodes.swap(start, start + heap_end);
         sift_down_nodes(nodes, start, 0, heap_end, cmp_nodes);
     }
 }
