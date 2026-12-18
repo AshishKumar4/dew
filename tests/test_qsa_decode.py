@@ -769,6 +769,41 @@ def test_qsa_forks_of_a_prefix_pool_their_windows_apart(cached, hidden):
                     seeds=SEEDS[label], truth_fn=alone(float64(model)))
 
 
+@COMPILES_ON_CPU
+def test_a_qsa_selection_walks_each_shards_own_rows_back_along_their_keys():
+    """QSA's selection over the keys each query sees (`qsa_selection`, a cached call's over forks or a call
+    observing its indexer's norm) of four rows an Explicit fsdp axis splits, lowered for B300s: its walk back
+    along each key's previous visible key (`_closed_blocks`: its gathers, and the loop carrying each block's
+    member, whose type its placement is) runs on each device's own rows (`row_shards`), each row's alone."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    spec, rows, queries, keys = QSA(2, 16, 8, 2), 4, 8, 64
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+
+    def select(module, query, raw, visible):
+        return qsa_selection(spec, query, raw, visible, lambda blocks, first: blocks, module)
+
+    variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
+                                                    method=lambda module, x: module.pooled(module(x)[1])))
+    shapes = (((rows, queries, 2, 16), jnp.bfloat16), ((rows, keys, 16), jnp.bfloat16),
+              ((rows, queries, keys), jnp.bool_))
+    mesh = Mesh(np.array(compile_only_gpus("sm103", count=4)), ("fsdp",), axis_types=(AxisType.Explicit,))
+    with nn.logical_axis_rules(DEFAULT_RULES), compiling_for("sm103", mesh), jax.set_mesh(mesh):
+        placed, whole = NamedSharding(mesh, PartitionSpec("fsdp")), NamedSharding(mesh, PartitionSpec())
+        weights = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
+                               variables)
+        traced = jax.jit(lambda held, *args: indexer.apply(held, *args, method=select)).trace(weights, *(
+            jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes))
+        traced.lower()
+    walks = [eq for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive.name == "shard_map"
+             and any(inner.primitive.name == "cummax" for inner in programs.equations(eq.params["jaxpr"]))]
+    assert walks and all(eq.params["in_specs"][0][0] == "fsdp" for eq in walks), walks
+
+
 def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close():
     """A QSA decoder keeping one window of four, prefilled with two tokens, then a cached call over forks
     (`dew.batch.Forks`): a root token at slot 2 continuing the row's document and a child of four tokens over
