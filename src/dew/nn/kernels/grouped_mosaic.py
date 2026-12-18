@@ -1152,13 +1152,17 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return resources.plan([launch], family, target, programs=tile.programs) is not None
 
     def _stated(self, ba, config: tiling.Tiles, target) -> dict:
-        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop, and
-        its shared bytes at that tail: one plan (`_tail`) of the call as it runs (`_ran`)."""
+        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop, its
+        shared bytes at that tail and its scale loads: one plan (`_tail`) of the call as it runs (`_ran`), and
+        one allocation (`_allocations`) its bytes count and its emission reads (`Allocations.scale_loads`)."""
         ran = self._ran(ba, config, target)
         registers, plan = self._tail(ba, config, target, ran)
-        shared = None if registers is None else self._staged_bytes(ba, config, target, ran,
-                                                                   tailed=plan is not None)
-        return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared}
+        with generation.as_target(target):
+            allocated = self._allocations(*ran, self.launch_family(*ran, target))
+        shared = (None if registers is None else
+                  self._staged_bytes(ba, config, target, ran, tailed=plan is not None, allocated=allocated))
+        return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared,
+                'scale_loads': allocated.scale_loads}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
         """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
@@ -1538,30 +1542,28 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The kernel's own shared bytes at `config` (`_staged_bytes`), at the tail of the one plan of the
         call as it runs (`_ran`, `_tail`)."""
         ran = self._ran(ba, config, target)
-        plan = self._tail(ba, config, target, ran)[1]
-        return self._staged_bytes(ba, config, target, ran, tailed=plan is not None)
+        tailed = self._tail(ba, config, target, ran)[1] is not None
+        return self._staged_bytes(ba, config, target, ran, tailed=tailed)
 
-    def _staged_bytes(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool) -> int:
-        # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
-        # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
-        # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
-        # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it reuse
-        # shared memory; persistent rings and output staging live together. `planned` and `tailed`, the call
-        # as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
+    def _staged_bytes(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool,
+                      allocated=None) -> int:
+        # The kernel's own allocations at `config` (`allocations.Allocations`, `allocated` where given) as
+        # Mosaic's resource estimate counts them (`resources.shared_bytes`): stages, side and output staging,
+        # every barrier (at a block's edge, a Hopper tile's alone took it 128 bytes past), a scoped walk and
+        # the output staged after it sharing memory; the call as it runs (`planned`), its tail where `tailed`.
         from .templates import resources
 
         family = self.launch_family(ba, config, target)
         ran, tile = planned
         ran_family = self.launch_family(ran, tile, target)
         steps = self._steps(ran, tile, ran_family, tailed=tailed)
-        scope = self._scope(ran, tile, ran_family, steps, target)
+        scope = self._scope(ran, tile, ran_family, steps, target, allocated and (lambda *_: allocated))
         return resources.shared_bytes(family, scope(config.stages))
 
     def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target,
                allocated: Callable | None = None) -> Callable:
-        """The launch's allocations at a ring depth (`_allocations`, or `allocated` where given) on `family`,
-        `steps` deep, the call as it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without
-        the register model."""
+        """The launch's allocations at a ring depth (`_allocations`, or `allocated`'s) on `family`, `steps`
+        deep, the call as it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts."""
 
         from .templates.gemm.hooks import epilogue_scratch
         from .templates.gemm.locality import effective_hooks
