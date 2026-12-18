@@ -675,8 +675,6 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its dtype: the streams
     bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens, empty streams
     and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
     from dew.nn.kernels import formed_rows
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -753,31 +751,41 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         written, summed = norm_swiglu.formed_statistics(one, dtype=bf16, implementation=each)
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams[first]))
         assert_fp32_reduction_bound(summed, squares[first], squares[first], terms=parts * width)
-    # The write's XLA arm over a mesh splitting the tokens (Auto, no axes stated), as chosen and as named.
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
-    with jax.set_mesh(mesh):
-        tokens = NamedSharding(mesh, PartitionSpec("data"))
-        placed = Hook(mixed, tuple(Side(jax.device_put(side.value, tokens), side.axes)
-                                   for side in formed.sides))
-        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, implementation=each)
-                 for each in ("auto", "xla")]
-    features = Mesh(np.asarray(jax.devices()[:2]), ("model",), axis_types=(AxisType.Explicit,))
-    with jax.set_mesh(features):
-        # Each side its features split where it holds a row's columns, replicated elsewhere.
-        def featured(side):
-            spec = (*(None,) * (side.value.ndim - 1), "model") if side.axes[-1] == "columns" else ()
-            return Side(jax.device_put(side.value, NamedSharding(features, PartitionSpec(*spec))), side.axes)
-
-        featured_sides = tuple(map(featured, formed.sides))
-        split.append(norm_swiglu.formed_statistics(Hook(mixed, featured_sides), dtype=bf16,
-                                                   implementation="xla"))
     for written, summed in (norm_swiglu._written_statistics(formed, 0, bf16, kernel="pallas", interpret=True),
-                            norm_swiglu.formed_statistics(formed, dtype=bf16), *split):
+                            norm_swiglu.formed_statistics(formed, dtype=bf16), *_split_statistics(formed)):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
     none = Hook(mixed, tuple(Side(side.value[:0], side.axes) for side in formed.sides))
     written, summed = norm_swiglu.formed_statistics(none, dtype=bf16)
     assert (written.shape, summed.shape) == ((0, *lead[1:], parts, width), (0, *lead[1:]))
+
+
+def _split_statistics(formed) -> list:
+    """`formed`'s streams and squares on XLA's arm over a mesh splitting the tokens (Auto, no axes stated), as
+    chosen and as named, and over an Explicit mesh splitting the features (each side's where it holds a row's
+    columns, replicated elsewhere), named."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16 = jnp.bfloat16
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(mesh):
+        tokens = NamedSharding(mesh, PartitionSpec("data"))
+        placed = Hook(formed.fn, tuple(Side(jax.device_put(side.value, tokens), side.axes)
+                                       for side in formed.sides))
+        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, implementation=each)
+                 for each in ("auto", "xla")]
+    features = Mesh(np.asarray(jax.devices()[:2]), ("model",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(features):
+        def featured(side):
+            spec = (*(None,) * (side.value.ndim - 1), "model") if side.axes[-1] == "columns" else ()
+            return Side(jax.device_put(side.value, NamedSharding(features, PartitionSpec(*spec))), side.axes)
+
+        featured_sides = tuple(map(featured, formed.sides))
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16,
+                                                   implementation="xla"))
+    return split
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
