@@ -810,14 +810,14 @@ def _row_reverse(read: _Read, operands, mixed_bar) -> tuple | None:
     # The programs' partials summed, then spread over the table rows by their weights, and each table row's
     # against them the row weights' terms.
     query_sum = jnp.sum(partials[0], axis=0)
-    terms = query_sum @ queries.T
+    tabled = query_sum @ queries.T
     bias_bar = None
     if read.anchored:
         bias_sum = jnp.sum(partials[1], axis=0)
         bias_bar = jnp.einsum("ar,nd->rnd", weights, bias_sum)
-        terms = terms + jnp.einsum("nd,rnd->r", bias_sum, bias)[None]
+        tabled = tabled + jnp.einsum("nd,rnd->r", bias_sum, bias)[None]
     score_sum, omega_sum = jnp.split(jnp.sum(kept_sums, axis=0), 2)
-    weights_bar, known_bar = _weighed_bars(weights, known, terms, score_sum[None])
+    weights_bar, known_bar = _weighed_bars(weights, known, tabled, score_sum[None])
     return (source_bars, weights_bar, weights.T @ query_sum, omega_sum.reshape(1, n), bias_bar, known_bar,
             None if valid is None else jnp.zeros_like(valid))
 

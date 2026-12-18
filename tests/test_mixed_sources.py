@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from kernel_compile import lowered_for
 from reference_error import assert_rows_near
 
@@ -189,8 +190,9 @@ def _token_rowed_products(jaxpr, rows: int) -> list:
     its last axis: a product over the tokens' rows."""
     from dew.nn import programs as dew_programs
 
-    return [var.aval.shape for eqn in dew_programs.equations(jaxpr) if eqn.primitive.name == "dot_general"
-            for var in eqn.outvars if int(np.prod(var.aval.shape[:-1])) >= rows]
+    return [aval.shape for eqn in dew_programs.equations(jaxpr) if eqn.primitive.name == "dot_general"
+            for var in eqn.outvars
+            if isinstance(aval := var.aval, ShapedArray) and int(np.prod(aval.shape[:-1])) >= rows]
 
 
 def test_a_reads_meaning_forms_each_weight_rows_terms_once():
@@ -248,39 +250,28 @@ def test_a_float64_reads_arithmetic_is_float64s_where_its_walks_run(path):
                          scaled=1e-12)
 
 
-@pytest.mark.parametrize("sources", [3, 4])
-def test_a_partial_offsets_column_walks_each_hold_a_threads_registers(sources, monkeypatch):
-    """A sub-block's read of `sources` (its last the stream's partial offset: two rowed operands and, in its
-    reverse, two cotangents) and sixty-four table rows under a batch row's weights, traced for a B300: every
-    column walk its forward and reverse launch, its last share of the sources among them, holds its tiles
-    within a thread's registers at its narrowest tile (`rows.column_tiles`), the sources and table rows
-    shared out by every walk they emit (row 17745: sized by the first share alone, the partial offset's took
-    240 registers of 239)."""
+def test_a_reads_shares_each_hold_every_walk_they_emit_within_a_threads_registers():
+    """A read's shares of its sources and table rows (`mixed_sources._tiles`) sized for a B300 by every walk
+    they emit (`walk_of`, here a register a table row and a source, its last source, a partial offset, two
+    more): each share's walk within a thread's registers at its narrowest tile (`rows.column_tiles`), every
+    source's every table row in one share (row 17745: sized by the first share alone, a B300's partial
+    offset's took 240 registers of 239)."""
     from dew.nn.kernels.templates import rows
 
-    values, at, operands = _operands("anchored", lead=(2, 32), width=2048, sources=sources, rows=64,
-                                     partial=True)
-    specs = jax.tree.map(lambda value: jax.ShapeDtypeStruct(np.shape(value), jnp.bfloat16), values)
-    read = _read("anchored", at, operands, stream=False, interpret=None, shifted=True)
-    walked = []
-    column_walk = rows.column_walk
+    with generation.assumed("sm103"):
+        budget = rows.column_tiles()
+    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, True, False)
 
-    def recorded(*args, **kwargs):
-        walked.append(args[4].live)  # the walk's `ColumnWalk`
-        return column_walk(*args, **kwargs)
-
-    monkeypatch.setattr(rows, "column_walk", recorded)
-
-    def step(sources):
-        def loss(sources):
-            out, = read(sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
-            return jnp.sum(out.astype(jnp.float32))
-        return jax.grad(loss)(sources)
+    def walk_of(tile) -> rows.ColumnWalk:
+        partial = 2 if read.n - 1 in tile.sources else 0
+        return rows.ColumnWalk(rowed=(1,) * (len(tile.sources) + partial), scalars=(len(tile.rows),),
+                               tables=(), outputs=(), sums=0, accumulated=())
 
     with generation.assumed("sm103"):
-        jax.make_jaxpr(step)(specs)
-        budget = rows.column_tiles()
-    assert walked and max(walked) <= budget, (walked, budget)
+        tiles = mixed_sources._tiles(read, walk_of)
+    assert max(walk_of(tile).live for tile in tiles) <= budget, [walk_of(tile).live for tile in tiles]
+    covered = sorted((s, row) for tile in tiles for s in tile.sources for row in tile.rows)
+    assert covered == [(s, row) for s in range(read.n) for row in range(read.r)]
 
 
 @pytest.mark.parametrize("path", ["meaning", "interpreted walks", "formed", "formed and adapted", "partial"])
