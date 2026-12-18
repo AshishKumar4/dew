@@ -1007,6 +1007,13 @@ def _complete(signature: inspect.Signature, given: int) -> bool:
     return inspect.Parameter.VAR_POSITIONAL not in kinds and given == sum(kind in placed for kind in kinds)
 
 
+def _static_places(nondiff_argnums: Sequence[int]) -> tuple[int, ...]:
+    """A custom rule's static positions in their order (`nondiff_argnums` as named, any order): the order JAX
+    hands its rule's static arguments in and each entry reads their settled places (`Marks`) in, one for
+    every part of the rule."""
+    return tuple(sorted(set(nondiff_argnums)))
+
+
 def _marked(fixed: tuple[int, ...]) -> tuple[int, ...]:
     """A custom rule's static positions (`fixed`) with its call's `Marks` leading them (`_Provenanced`)."""
     return (0, *(at + 1 for at in fixed))
@@ -1053,7 +1060,7 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     is its own (`marked`); the backward, which JAX traces at transposition, under the trace context the call
     stood in (`_Saved`: a block's kernel choices, its numerics). Forward mode refuses it as a bare
     `jax.custom_vjp` does."""
-    fixed = tuple(nondiff_argnums)
+    fixed = _static_places(nondiff_argnums)
     # Each settled argument's places (`Marks`) the leading static of every entry.
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_vjp(
         _SettledEntry(bound_span(kind, primal, static=fixed)), nondiff_argnums=_marked(fixed)))
@@ -1125,7 +1132,7 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     is the binder's to state (`bound_kind`). `rule_kind`, where given, is the rule's own kind apart from the
     primal's: an accurate primal kept `Protected` beside a rule the engine derived (`Algebra`,
     `dew.algebra.tangents.derived`)."""
-    fixed = tuple(nondiff_argnums)
+    fixed = _static_places(nondiff_argnums)
     # Each settled argument's places (`Marks`) the leading static of every entry.
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_jvp(
         _SettledEntry(bound_span(kind, primal, static=fixed)), nondiff_argnums=_marked(fixed)))
