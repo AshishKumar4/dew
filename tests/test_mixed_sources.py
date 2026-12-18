@@ -252,7 +252,7 @@ def test_a_float64_reads_arithmetic_is_float64s_where_its_walks_run(path):
                 with contextlib.nullcontext() if truth else generation.assumed("sm103"):
                     out = attention_residuals.anchored_departure(values, operands["starts"], at, tables,
                                                                  norm_eps=1e-6, valid=operands["valid"],
-                                                                 shifted=True)
+                                                                 state=values[-1].state)
             return jnp.sum(jnp.sin(out)), out
 
         found = {truth: jax.value_and_grad(functools.partial(read, truth=truth), argnums=(0, 1),
