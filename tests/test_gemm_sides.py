@@ -327,3 +327,40 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
         fences = [op[2] for op in _operations(lowered) if op[0] == "stablehlo.optimization_barrier"]
         assert any(((depth, width), "bf16") in held and ((batch, sequence, depth), "f32") in held
                    for held in fences), fences
+
+
+def test_a_gathered_products_fused_matrix_update_leaves_fenced_with_its_rows_cotangent():
+    """A gathered grouped product's pullback with both its gradients live whose matrix's update a step writes
+    beside it (`w - 0.125 * dw`, an optimizer's): the pass runs the update in the kernel gradient's launch
+    (`gemm._matrix_hooked`), and the updated matrix leaves through the one fence the rows' cotangent leaves
+    by (`derivatives.with_gradients_formed`: one barrier holding both), so no layer below runs ahead of the
+    update (row 17789)."""
+    import dew
+    from test_lowering import _operations
+
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    rng = np.random.default_rng(17789)
+    tokens, routed, depth, width = 96, 192, 128, 128
+    x = jnp.asarray(rng.standard_normal((tokens, depth)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((2, depth, width)) / 16, jnp.float32)
+    table = jnp.asarray(rng.integers(0, tokens, routed), jnp.int32)
+    sizes = jnp.asarray([96, 96], jnp.int32)
+    dy = jnp.asarray(rng.standard_normal((routed, width)), jnp.float32)
+
+    def step(x, w, table, sizes, dy):
+        def loss(x, w):
+            out = gemm.gemm(x, w.astype(jnp.bfloat16), sizes, gather=table, out_dtype=jnp.float32)
+            return jnp.sum(out * dy)
+        dx, dw = jax.grad(loss, argnums=(0, 1))(x, w)
+        return dx, w - 0.125 * dw
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launched:
+            lowered = dew.jit(step).trace(x, w, table, sizes, dy).lower()
+    updates = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
+               and each.arguments.arguments["hooks"].epilogue is not None]
+    assert updates, launched
+    fences = [op[2] for op in _operations(lowered) if op[0] == "stablehlo.optimization_barrier"]
+    assert any(((tokens, depth), "bf16") in held and ((2, depth, width), "f32") in held
+               for held in fences), fences
