@@ -241,7 +241,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     from dew.nn.precision import FP32_SUMS, at_least_fp32, float32_matmul, rms_statistics
     from dew.training import MeshSpec
 
-    bf16, f32 = jnp.bfloat16, jnp.float32
+    bf16 = jnp.bfloat16
 
     axes = dict(axes)
     flattened = axes.pop("rows", None) == "flattened"
