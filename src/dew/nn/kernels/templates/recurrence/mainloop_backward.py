@@ -985,7 +985,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
                          rows=0, out_type=out_type, grid=tuple(grid.values()), grid_names=tuple(grid),
                          walks_roles=True, steps=steps,
                          model=2 * (1 + call.walks_values + call.delta) * chunk * key_width * walked_width
-                         * steps, held=modelled, live=walked_live(walks, lanes is not None), **laying)
+                         * steps, held=modelled, live=walked_live(call, walks, lanes is not None), **laying)
 
 
 @lowered_once

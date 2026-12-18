@@ -118,10 +118,12 @@ def _aligned_runs(starts, bound: int, chunk: int) -> jax.Array:
 
 def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=None, *, chunk: int,
             forked: bool = False, aligned: bool = False):
-    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 8], laid, unlaid)`, each
-    chunk's tokens, each sequence's walk (`Walked`; `_states`), and the maps from `[B, T, ...]` to the
-    chunks' rows
-    `[chunks * C, ...]` (a chunk's rows past its tokens zero) and back. An aligned call's chunks are its
+    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 8], laid, unlaid, live)`,
+    each chunk's tokens, each sequence's walk (`Walked`; `_states`), the maps from `[B, T, ...]` to the
+    chunks' rows `[chunks * C, ...]` (a chunk's rows past its tokens zero) and back, and whether every
+    sequence the table lays walks a chunk (`Call.walks_live`): an unpacked call's, one a row of its
+    positive length, where a packed or forked call's table lays as many as its documents' bound, most of
+    them empty. An aligned call's chunks are its
     rows' own, unmoved: one sequence a row, or, a packed call's whose starts are resets (`aligned`,
     `resets`), its rows' runs (`_aligned_runs`). A `forked` call's documents are laid as a packed call's
     are, each from a chunk's edge, and each row walks its documents' chunks in turn, one sequence a row, its
@@ -139,7 +141,8 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
                 np.arange(batch) * (length // chunk), np.full(batch, length // chunk), np.arange(batch),
                 np.ones(batch), np.ones(batch), none, none, np.full(batch, batch)), np), jnp.int32)
         return (chunks, jnp.full((chunks,), chunk, jnp.int32), sequences,
-                lambda x: x.reshape(tokens, *x.shape[2:]), lambda x: x.reshape(batch, length, *x.shape[1:]))
+                lambda x: x.reshape(tokens, *x.shape[2:]), lambda x: x.reshape(batch, length, *x.shape[1:]),
+                not aligned)
     if starts is None:
         spans = chunked_launch.sequences(batch, length, chunk=chunk)
     else:
@@ -176,7 +179,7 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
     def unlaid(x):
         return x[rows].reshape(batch, length, *x.shape[1:])
 
-    return chunks, taken, sequences, laid, unlaid
+    return chunks, taken, sequences, laid, unlaid, starts is None
 
 
 @jax.tree_util.register_dataclass
@@ -555,9 +558,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     if aligned:
         # Each document's start a reset of its token's decay (`RESET`), its rows their own chunks.
         g = jnp.where(starts[..., None], RESET, g)
-    chunks, taken, sequences, laid, unlaid = _layout(batch, length, starts, max_segments, firsts,
-                                                     chunk=tiles.chunk, forked=forked is not None,
-                                                     aligned=aligned)
+    chunks, taken, sequences, laid, unlaid, walks_live = _layout(
+        batch, length, starts, max_segments, firsts, chunk=tiles.chunk, forked=forked is not None,
+        aligned=aligned)
     rows = chunks * tiles.chunk
     given = Operand(rows, _parts(dtype, family, rounded), dtype, stacked=family.copies_in_pieces)
     # What the launches pass between them: the delta rule's in the operands' dtype, as fla's rounds it (the
@@ -585,7 +588,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
                 grouped_terms=tiles.grouped_terms, claims=tiles.claims, alone=not keeps, runs=aligned,
-                rounded=rounded)
+                rounded=rounded, walks_live=walks_live)
     # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
     if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
         observing.append(call)

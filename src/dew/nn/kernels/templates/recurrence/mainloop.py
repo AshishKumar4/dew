@@ -601,6 +601,9 @@ class Call:
     descending: bool = False
     """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
     (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""
+    walks_live: bool = False
+    """Whether every sequence its walks' table lays walks a chunk (`chunk_forward._layout`'s: an unpacked
+    call's, one a row), so a walk program a sequence and tile reads no live count (`walked_live`)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)
@@ -2121,11 +2124,11 @@ def walks_table(first, chunks, row, takes, gives, quiet_first, quiet_last) -> ja
     return tables.packed(Walked._make([*(column[order] for column in columns), count]))
 
 
-def walked_live(table: int, looping: bool) -> Callable:
+def walked_live(call: Call, table: int, looping: bool) -> Callable:
     """A walk launch's programs' liveness (`launch_kernel`'s `live`): every one where its programs loop their
-    turns of the live pairs (`lane_walks`, which walks a program's none where it has none), else
-    `sequence_live`'s."""
-    return (lambda *_: True) if looping else sequence_live(table)
+    turns of the live pairs (`lane_walks`, which walks a program's none where it has none) or every sequence
+    its table lays is live (`Call.walks_live`), else `sequence_live`'s."""
+    return (lambda *_: True) if looping or call.walks_live else sequence_live(table)
 
 
 def sequence_live(table: int) -> Callable:

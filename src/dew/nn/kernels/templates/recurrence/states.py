@@ -519,5 +519,5 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     model = (2 if call.unit_write and not stores_corrected else 4) * chunk * walk_call.width * walked_width
     return launch_kernel(functools.partial(program, lanes, tiled), call, name="recurrence_states", laid=laid,
                          rows=0, out_type=out_type, grid=tuple(grid.values()), grid_names=tuple(grid),
-                         ringed=True, walks_roles=True, live=walked_live(walks, lanes is not None),
+                         ringed=True, walks_roles=True, live=walked_live(call, walks, lanes is not None),
                          steps=steps, model=model * steps, held=modelled, **laying)
