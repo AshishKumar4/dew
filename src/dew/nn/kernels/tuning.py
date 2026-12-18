@@ -1110,7 +1110,10 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     def traced(*values):
                         return calling({**statics, **jax.tree.unflatten(operands, values)})
 
-                    with launch_names.naming() as named, launch_names.reading_launch() as read:
+                    # Its program's calls bind where it is called (`found.bound`), never as it is held:
+                    # a block reading what a program's traces bind (`_cache.KERNEL_BOUND`) reads the call's.
+                    with (launch_names.naming() as named, launch_names.reading_launch() as read,
+                          _cache.KERNEL_BOUND(None)):
                         program = owned_program(traced).trace(*leaves)
                     strays = {kernel_names.kernel_of(took)[0] for *_, took in named if took is not None
                               and builds is not None and kernel_names.kernel_of(took)[0] not in builds}
