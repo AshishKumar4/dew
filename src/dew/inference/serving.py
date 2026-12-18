@@ -76,8 +76,8 @@ import math
 import threading
 import time
 from collections import Counter, deque
-from concurrent.futures import CancelledError
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import Literal
 
