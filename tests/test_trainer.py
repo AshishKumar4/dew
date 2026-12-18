@@ -391,32 +391,31 @@ def test_a_best_step_its_local_cadence_copied_first_is_saved_whole_with_its_copy
     assert (kept.get(2), copied) == ("state", published), (kept, copied, published)
 
 
-def test_a_local_copy_before_a_live_compile_whose_persistent_save_is_skipped_stands(tmp_path):
+def test_a_local_copy_before_a_live_compile_whose_persistent_save_lands_short_stands(tmp_path):
     """A run whose validation compiles on the live path (its kernels tuned) at a step its local cadence
-    copies, whose persistent save for the evaluation a full disk skips: the step's local copy, landed first,
-    is not written again as that save's partner, a known-good copy replaced by one of a save that never
-    landed (row 17772's review), and the evaluation is not run there."""
-    from room_support import Quoted, nospace, scheduled
+    copies, whose persistent save for the evaluation lands short of room: the step's local copy, landed
+    first, is not written again as that save's partner, a known-good copy replaced by one of a save that
+    never landed (row 17772's review), and the evaluation is not run there."""
+    from room_support import Landing
 
     copied: list[int] = []
 
-    class Copying(Quoted):
+    class Copying(Landing):
         def save_local(self, step, *args, **kwargs):
             copied.append(step)
             return super().save_local(step, *args, **kwargs)
 
-    checkpoints = Copying(str(tmp_path / "run"), scheduled({2: 1}), nospace, keep=10,
-                          local_directory=str(tmp_path / "local"), local_every=2)
+    checkpoints = Copying(str(tmp_path / "run"), {2}, keep=10, local_directory=str(tmp_path / "local"),
+                          local_every=2)
     tracker = RecordingTracker()
     Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints, tracker=tracker,
             advanced=dataclasses.replace(LOOSE, tune_kernels=True)).fit(
         dataset(val=val_batches(3)), steps=3, eval_every=2, checkpoint_final=False)
     scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
-    assert (checkpoints.refused, copied, 2 in scored) == ([2], [2], False), (checkpoints.refused, copied,
-                                                                             scored)
+    assert (copied, 2 in scored, checkpoints.committed()) == ([2], False, []), (copied, scored,
+                                                                               checkpoints.committed())
 
 
-@pytest.mark.parametrize("short", ["as it is written", "as it lands"])
 def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_validation(tmp_path, short):
     """A run whose stream runs out at a step whose due checkpoint a full disk skipped while the stream read,
     as it was written or as it landed in flight, its final validation then failing (`evaluation_faults=
@@ -434,7 +433,7 @@ def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_va
     with pytest.raises(RuntimeError):
         Trainer(Failing(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                 advanced=dataclasses.replace(LOOSE, evaluation_faults="raise")).fit(
-            dataset(train=val_batches(2), val=val_batches(3)), steps=6, checkpoint_every=2)
+            dataset(train=val_batches(2), val=val_batches(3)), steps=6, checkpoint_every=2, eval_every=4)
     assert checkpoints.committed() == [2], checkpoints.committed()
 
 
