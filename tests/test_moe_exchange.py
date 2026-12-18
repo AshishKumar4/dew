@@ -306,13 +306,20 @@ def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(rou
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
+SHARED_SHARDS = [[0, 1], [0, 2], [2, 3], [4, 7], [6, 7], [1, 5], [3, 6], [4, 5]]
+"""Eight tokens a device, two slots each of eight experts over four shards: a token's two on one shard
+(reaching it once) or on two."""
+
 COMBINED_ROUTINGS = {
-    # Eight tokens a device, two slots each of eight experts over four shards: a token's two on one shard
-    # (reaching it once) or on two; one round.
-    "shared shards": ([[0, 1], [0, 2], [2, 3], [4, 7], [6, 7], [1, 5], [3, 6], [4, 5]], 1),
+    # Every device's slots `SHARED_SHARDS`: one round.
+    "shared shards": (SHARED_SHARDS, SHARED_SHARDS, 1),
     # Device 0's every slot on shard 1: sixteen slots past a balanced share of four, four rounds of slots
     # over the eight tokens its rows reach shard 1 with once.
-    "skewed": ([[2, 3]] * 8, 4),
+    "skewed": ([[2, 3]] * 8, SHARED_SHARDS, 4),
+    # Three slots a token, device 0's a recorded route naming expert 0 twice, its three slots on shard 0 of
+    # its two experts: twenty-four slots past a balanced share of six, four rounds of two tokens each.
+    "repeated": ([[0, 1, 0]] * 8,
+                 [[0, 2, 4], [1, 3, 5], [2, 4, 6], [3, 5, 7], [0, 4, 7], [1, 2, 6], [3, 4, 5], [0, 6, 7]], 4),
 }
 
 
@@ -323,21 +330,22 @@ def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there
     weights): each token's row sent once to each shard holding any of its experts, its slots projected and
     summed there, one row back a token; each token's output its initial term plus its slots' weighted rows,
     and the gradients of its tokens, the experts' scales, the weights and the initial term those of that
-    sum, exactly (small integers, whose float32 sums are exact in any order), the rounds its slots need taken
-    (row 17329's EP theme: a token's row crossed the wire once a slot)."""
+    sum, exactly (small integers, whose float32 sums are exact in any order), the rounds its slots need taken,
+    a token's slots on a shard as many as its route names there, an expert named twice among them (row
+    17329's EP theme: a token's row crossed the wire once a slot; its review: a pair summed no more slots than
+    its shard's distinct experts)."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn.moe import _exchange_combined
 
     mesh = _exchange_mesh()
-    routed, rounds = COMBINED_ROUTINGS[routing]
+    routed, others, rounds = COMBINED_ROUTINGS[routing]
     calls = []
     rng = np.random.default_rng(17329)
     x, initial, cotangent = (jnp.asarray(rng.integers(-3, 4, (32, 8)), jnp.float32) for _ in range(3))
     scales = jnp.asarray(rng.integers(1, 4, (8,)), jnp.float32)
-    weights = jnp.asarray(rng.integers(1, 3, (32, 2)), jnp.float32)
-    others = np.asarray(COMBINED_ROUTINGS["shared shards"][0], np.int32)
-    indices = jnp.asarray(np.concatenate([np.asarray(routed, np.int32), *([others] * 3)]))
+    indices = jnp.asarray(np.concatenate([np.asarray(each, np.int32) for each in (routed, *[others] * 3)]))
+    weights = jnp.asarray(rng.integers(1, 3, indices.shape), jnp.float32)
 
     def project(rows, sizes, ids, scales):
         jax.debug.callback(lambda: calls.append(1))
@@ -407,7 +415,7 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
                                       np.asarray(held.scales, np.float32))
     landed = landed.astype(jnp.bfloat16)
     banks = jnp.asarray(rng.normal(size=(8, 128, 128)) * 0.1, jnp.bfloat16)
-    indices = jnp.asarray(np.tile(np.asarray(COMBINED_ROUTINGS["shared shards"][0], np.int32), (4, 1)))
+    indices = jnp.asarray(np.tile(np.asarray(SHARED_SHARDS, np.int32), (4, 1)))
     # Weights of one or two, which scale a row's quantization by its power of two (a row exchange's inputs).
     weights = jnp.asarray(rng.integers(1, 3, (32, 2)), jnp.float32)
     cotangent = jnp.asarray(rng.normal(size=(32, 2, 128)), jnp.bfloat16)
@@ -456,6 +464,44 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     for index, name in enumerate(("output", "tokens", "experts"), 1):
         np.testing.assert_array_equal(np.asarray(found["wired"][index], np.float32),
                                       np.asarray(found["as they are"][index], np.float32), err_msg=name)
+
+
+@pytest.mark.mesh(devices=4)
+def test_an_expert_layer_moves_its_rows_wired_in_a_decode_alone():
+    """An expert layer (`ExpertMLP`) exchanging its tokens over an expert-parallel mesh under a recipe whose
+    quantization of a row is its own (`expert_exchange.WIRES`): a call writing a decode cache (a server's
+    step) moves its rows as their codes and scales; a training step's moves them as they are, its gradient
+    taken in the experts' banks alone, so the recipe's weight gradient reads the rows as they are (row 17329's
+    EP review: a step differentiating the banks alone left the exchange's rows unperturbed, which moved them
+    as their codes)."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import read_operations, typed
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+
+    mesh = MeshSpec(expert=4).build(jax.devices()[:4])
+    layer = ExpertMLP(8, 128, 128, dispatch="exchange", dtype=jnp.bfloat16)
+    x = jnp.asarray(np.random.default_rng(17329).normal(size=(4, 8, 128)), jnp.bfloat16)
+    indices = jnp.asarray(np.tile(np.asarray(SHARED_SHARDS, np.int32), (4, 1)).reshape(4, 8, 2))
+    weights = jnp.full(indices.shape, 0.5, jnp.float32)
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                        low_precision=LowPrecision(recipe="blockwise_fp8", roles=("experts",)))
+
+    def moved(operation):
+        # Each array's element type a CPU's exchange moves (`expert_exchange._blocked`'s all-to-all).
+        return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
+
+    def trained(params):
+        return jnp.sum(layer.apply(params, x, weights, indices).astype(jnp.float32))
+
+    def decoded(params):
+        return layer.apply(params, x, weights, indices, mutable=["cache"])[0]
+
+    with generation.run_precision(numerics), jax.set_mesh(mesh):
+        params = jax.jit(layer.init)(jax.random.key(0), x, weights, indices)
+        stepped = read_operations(jax.jit(jax.grad(trained)).lower(params), moved)
+        served = read_operations(jax.jit(decoded).lower(params), moved)
+    assert stepped and "ui8" not in stepped, stepped
+    assert "ui8" in served, served
 
 
 @pytest.mark.mesh(devices=4)

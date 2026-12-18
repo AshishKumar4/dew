@@ -1412,11 +1412,10 @@ def expert_dispatch[Parameters](
     it counts its own, as without them.
 
     `wire`, a low-precision recipe (`WIRES`) whose quantization of each row `project` reads the rows through
-    first (`rows_wire`): an exchange a call takes no derivative of (serving, a rollout's sampling, an
-    evaluation) moves the rows as that quantization's codes and scales, about half a bf16 row's bytes, and the
-    shard's projection reads them decoded, exactly as it would have read them (`Wired`); one differentiated
-    moves them as they are, which the recipe's weight gradient reads, so every gradient is the unwired one's.
-    None moves them as they are.
+    first (`rows_wire`), a decode's (`ExpertMLP` states one where its call writes a decode cache: a server's
+    step, a rollout's draw): an exchange moves the rows as that quantization's codes and scales, about half a
+    bf16 row's bytes, and the shard's projection reads them decoded, exactly as it would have read them
+    (`Wired`); one differentiated in its rows moves them as they are. None moves them as they are.
     """
     if wire is not None and wire not in WIRES:
         raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
@@ -1885,8 +1884,9 @@ def _exchange_combined[Parameters](
     experts = indices.reshape(count, top_k)
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
     share = min(most, exchange_share(slots, shards))
-    # The most slots a token has on one shard, and so the most a round's pairs to a peer hold past its share.
-    reach = min(top_k, per_shard)
+    # The most slots a token has on one shard, its top-k (a route may name an expert twice, a recorded one's),
+    # and so the most a round's pairs to a peer hold past its share.
+    reach = top_k
     paired = _token_pairs(experts, per_shard, shards, share, -(-most // share))
     # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
     # reverse sums a token's routes wide (`_routes`).
@@ -2169,14 +2169,16 @@ class ExpertMLP(nn.Module):
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales))
-        # Its rows moved as the run's recipe quantizes them where its projections read them so and no
-        # derivative is taken (`rows_wire`).
+        # Its rows moved as the run's recipe quantizes them where its projections read them so (`rows_wire`),
+        # in a call writing a decode cache alone (a server's step, a rollout's draw), which no training step
+        # is: a step's recipe reads its weight gradient's rows as they are, whatever it differentiates.
+        decoding = self.is_mutable_collection('cache') and not self.is_initializing()
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
             sizes=sizes, combined=not self.scale_inputs, initial=joined,
-            wire=None if scales else rows_wire(kernels[0], compute, x.dtype))
+            wire=rows_wire(kernels[0], compute, x.dtype) if decoding and not scales else None)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]
