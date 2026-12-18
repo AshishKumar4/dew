@@ -803,12 +803,6 @@ def _split_statistics(formed, table) -> list:
         featured_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16,
                                                             table=table, implementation="xla")
         split.append(featured_statistics)
-    batch = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    with jax.set_mesh(batch):
-        rowed = tuple(Side(jax.device_put(side.value, NamedSharding(batch, PartitionSpec("data"))), side.axes)
-                      for side in formed.sides)
-        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, rowed), dtype=bf16, table=table,
-                                                   implementation="xla"))
 
         # Each side its streams' parts split where it holds them (row 17677), its features whole.
         def parted(side):
@@ -827,7 +821,14 @@ def _split_statistics(formed, table) -> list:
         held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
         replicated = Side(jax.device_put(held.value, NamedSharding(features, PartitionSpec())), held.axes)
         branched_sides = tuple(replicated if side is held else featured(side) for side in formed.sides)
-        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
+        branched_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
+                                                            implementation="xla")
+        split.append(branched_statistics)
+    batch = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(batch):
+        rowed = tuple(Side(jax.device_put(side.value, NamedSharding(batch, PartitionSpec("data"))), side.axes)
+                      for side in formed.sides)
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, rowed), dtype=bf16, table=table,
                                                    implementation="xla"))
     # The streams placed as the side holding their parts lies, each split as it was split; a branch's split
     # features kept where the streams' own are whole.
@@ -835,7 +836,7 @@ def _split_statistics(formed, table) -> list:
     for sides, (written, *_) in ((featured_sides, featured_statistics), (parted_sides, parted_statistics)):
         assert _spec(written) == _spec(sides[at].value), (_spec(written), sides)
     branch = any(side.axes == ("rows", "columns") for side in formed.sides)
-    branched = split[-1][0]
+    branched = branched_statistics[0]
     assert _spec(branched)[-1] == ("model" if branch else None), _spec(branched)
     split.append(_overlapped_statistics(formed, held, branch))
     return split
