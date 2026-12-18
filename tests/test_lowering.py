@@ -923,6 +923,41 @@ def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_a
             segments, valid, prefix, roles=roles, assistant=2, xp=np), err_msg=str(prefix))
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_held_convolution_of_gapped_rows_over_an_explicit_sequence_split_is_their_whole_rows():
+    """A causal convolution of rows whose real tokens hold gaps (`held_conv1d` not right padded: their real
+    tokens gathered to the front by their order, `dew.layout.valid_order`, and back by their rank), in a step
+    whose rows an Explicit data axis splits and whose tokens an Explicit sequence axis splits: its outputs,
+    the history it leaves and its inputs' gradient are the unsplit call's, its outputs laid as its inputs lie
+    (row 17787: the order sorted a split row)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.linear import held_conv1d
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4, 32, 8)).astype(np.float32)
+    kernel = rng.normal(size=(8, 4)).astype(np.float32)
+    places = np.arange(32)
+    valid = np.stack([~np.isin(places, [3, 4, 17, 30])] * 2 + [~np.isin(places, [8, 9, 10, 11, 12])] * 2)
+
+    def convolved(x, valid):
+        def loss(x):
+            return jnp.sum(held_conv1d(x, jnp.asarray(kernel), valid)[0] ** 2)
+
+        out, history = held_conv1d(x, jnp.asarray(kernel), valid)
+        return out, history, jax.grad(loss)(x)
+
+    whole = jax.jit(convolved)(x, valid)
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    with jax.set_mesh(mesh):
+        taken = jax.jit(convolved)(jax.device_put(x, split), jax.device_put(valid, split))
+    for name, one, other in zip(("outputs", "history", "gradient"), taken, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
+    assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
+
+
 def _topology_trainer(topology: str, checkpoints=None):
     """A tiny Llama's language-model trainer over the TPU `topology`'s compile-only devices
     (`compile_only_tpus`), its state sharded whole over them."""

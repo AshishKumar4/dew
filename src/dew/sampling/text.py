@@ -91,6 +91,7 @@ from dew.nn.protocols import (
     logits_width,
     refuse_prefix,
 )
+from dew.nn.scatter import gather_positions
 from dew.nn.visibility import with_served_blocks
 from dew.sampling import decoding, strategies
 from dew.sampling.decoding import (
@@ -571,19 +572,15 @@ def _seeded_depths(ops: DecodeOps, state: DecoderState, states: jax.Array,
     checkpoint's predictor was trained behind.
     """
     order, lengths = valid_order(real)
-    order = order[..., None]
     # Without supplied coordinates a token's position is its rank among
     # the row's real tokens, which is what the cache assigns; the physical
     # slot a padded prompt put it in is not a coordinate.
-    coordinates = (jnp.take_along_axis(logical.astype(jnp.int32), order, axis=1)
-                   if logical is not None and logical.ndim == 3 else
-                   jnp.broadcast_to(jnp.arange(width)[None, :], (batch, width))
-                   if logical is None
-                   else jnp.take_along_axis(logical.astype(jnp.int32), order[..., 0], axis=1))
-    compact = states[jnp.arange(batch)[:, None], order[..., 0]]
+    coordinates = (jnp.broadcast_to(jnp.arange(width)[None, :], (batch, width)) if logical is None
+                   else gather_positions(logical.astype(jnp.int32), order))
+    compact = gather_positions(states, order)
     state, carried = strategies.reseed(
         ops, state, (compact[:, 0],) + (None,) * (ops.depths - 1), compact[:, 1:],
-        jnp.take_along_axis(embeddings, order, axis=1)[:, 1:],
+        gather_positions(embeddings, order)[:, 1:],
         jnp.arange(width - 1)[None, :] < (lengths - 1)[:, None],
         coordinates[:, 1:], jnp.maximum(lengths - 2, 0),
         prior_tokens=jnp.ones(batch, jnp.int32))
