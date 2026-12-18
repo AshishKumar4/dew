@@ -595,9 +595,13 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     spans = template.spans(256, 256, 1, causal=True)
     tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
 
+    # Its accurate natural form: its compensated exponential's live tiles take its consumers past the
+    # warpgroups' even share of the registers, so its SASS reconfigures them (`sass.reconfigured`), where the
+    # fast form's native exponential leaves them within it.
     def forward(q, k, v):
         with _pinned(tiles):
-            return attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.NONE, natural=True)
+            return attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.NONE, natural=True,
+                                            accurate=True)
 
     with generation.assumed("sm90"):
         [record] = kc._compiled_here(
