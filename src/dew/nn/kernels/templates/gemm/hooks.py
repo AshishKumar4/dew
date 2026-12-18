@@ -57,7 +57,8 @@ class Hooks:
     group_tiles: bool = False
     """Whether each tile of the launch is one group's (a kernel gradient's `[depth, width]` matrix): a side
     by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
-    `selected`, row 17738). A launch's binding states it (`_GroupedLaunch.GROUP_TILES`), never a caller."""
+    `selected`, row 17738). A launch's binding states it of an epilogue (`_GroupedLaunch.GROUP_TILES`), never
+    a caller, so a call of no hooks keeps `NO_HOOKS`."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
