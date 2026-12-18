@@ -271,3 +271,43 @@ def test_a_window_commits_once_when_it_fills(split, accumulation, steps):
     label = ("a split step's window committed in a program of its own" if accumulation == 1 else
              f"a window of {accumulation} steps at {split} microbatches committed in a program of its own")
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout=False, reference=True)
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("replicated", [False, True], ids=["splits", "splits and replicas"])
+def test_a_copys_partial_sum_takes_its_parameters_shard_into_its_own_window_alone(replicated):
+    """A handed matrix's copies' partial sums (`with_partials`, a stack of a copy a device) each take the
+    parameter's own gradient's shard the device holds into that shard's window of its copy, once across
+    the shard's replicas (the first's), every other place of the copy as it was, bit for bit; its program
+    makes no value of the whole copy but the copy (no zeros of its size, nor a select or an add over it:
+    three expert stacks of [256, 512, 2048] cost a step 26.4 GB so)."""
+    from test_lowering import _operations
+
+    from dew.training import MeshSpec
+    from dew.training.narrow import HandedCopies
+    from dew.training.transaction import with_partials
+
+    mesh = (MeshSpec(expert=2, fsdp=4) if replicated else MeshSpec(fsdp=8)).build(jax.devices()[:8])
+    axes = tuple(name for name in mesh.axis_names if mesh.shape[name] > 1)
+    full, fsdp = (16, 4), mesh.shape["fsdp"]
+    rng = np.random.default_rng(17)
+    stack = rng.standard_normal((8, *full)).astype(np.float32)
+    own = rng.standard_normal(full).astype(np.float32)
+    split = jax.sharding.PartitionSpec("fsdp")
+    handed, laid = HandedCopies((("w",),), axes, mesh), {"w": jax.sharding.NamedSharding(mesh, split)}
+    with jax.set_mesh(mesh):
+        pooled = jax.jit(lambda own, stack: with_partials({"w": own}, {"w": stack}, handed, laid)["w"])
+        operands = (jax.device_put(own, split), jax.device_put(stack, jax.sharding.PartitionSpec(axes)))
+        lowered = pooled.lower(*operands)
+        got = np.asarray(pooled(*operands))
+    expected, rows = stack.copy(), full[0] // fsdp
+    for copy in range(len(stack)):
+        # The copy of the device at this replica and this shard of the parameter.
+        replica, shard = divmod(copy, fsdp)
+        if replica == 0:
+            expected[copy, shard * rows:(shard + 1) * rows] += own[shard * rows:(shard + 1) * rows]
+    np.testing.assert_array_equal(got, expected)
+    whole = [operation for operation in _operations(lowered)
+             if operation[0] in ("stablehlo.select", "stablehlo.add", "stablehlo.broadcast_in_dim")
+             and any(tuple(shape) in (full, (1, *full)) for shape, _ in operation[3])]
+    assert not whole, whole

@@ -25,7 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import CONSUMED_COUNT, Batch, ConsumedCount
+from dew.batch import CONSUMED_COUNT, TOKENS, TRAINING_FLOPS, Batch, ConsumedCount
 from dew.checkpoints._step_records import (
     COMMITTED_TOKENS,
     CONSUMED_COMMITTED,
@@ -46,7 +46,6 @@ from dew.telemetry.instrumentation import (
 from dew.training.diloco import rated
 from dew.training.display import EXAMPLES_CONSUMED_SCALAR, TrainingDisplay
 from dew.training.inspection import Summaries, logged
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS
 from dew.training.transaction import Committed
 
 # Consecutive non-finite losses that stop a run.

@@ -38,7 +38,7 @@ verification overlaps generation.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
@@ -47,7 +47,7 @@ from uuid import uuid4
 import jax
 
 from dew.inference.engine import settled
-from dew.inference.rollouts import INFRASTRUCTURE, Draw, RolloutServer
+from dew.inference.rollouts import INFRASTRUCTURE, Draw, RolloutServer, counted
 
 from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
 from .rollout import PromptTask, Reward, scored_draw
@@ -117,7 +117,13 @@ class EnvironmentSource:
         self._handles: dict[Future[Session], _Handle] = {}
         self._serial = 0
 
-    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array) -> list[Future[Session]]:
+    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
+               loop_passes: int | None = None) -> list[Future[Session]]:
+        """`samples` episodes of `task` under policy `version`, each turn drawn at a looped model's
+        `loop_passes` where given (`RolloutServer.submit`'s), the count asked of the server only where one is
+        set, refused before any session is numbered or opens where the server takes none
+        (`rollouts.counted`)."""
+        counted_by = counted(self.server.submit, loop_passes, "a rollout server's submit")
         with self._lock:
             serial = self._serial
             self._serial += 1
@@ -126,7 +132,7 @@ class EnvironmentSource:
             handle = _Handle()
             drawn = jax.random.fold_in(key, sample)
             identity = EpisodeId(serial, 0, sample, tuple(int(word) for word in jax.random.key_data(drawn)))
-            future = self._pool.submit(self._run, task, identity, version, drawn, handle)
+            future = self._pool.submit(self._run, task, identity, version, drawn, handle, counted_by)
             with self._lock:
                 self._handles[future] = handle
             future.add_done_callback(self._forget)
@@ -155,27 +161,32 @@ class EnvironmentSource:
         with self._lock:
             self._handles.pop(future, None)
 
-    def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle) -> Future[Draw] | None:
-        """One call on the server, finished, or None when the session is cancelled while it runs."""
+    def _draw(self, context: tuple[int, ...], key: jax.Array, handle: _Handle,
+              counted_by: Mapping[str, int]) -> Future[Draw] | None:
+        """One call on the server, with the count of a looped model's passes `submit` admitted
+        (`counted_by`), finished, or None when the session is cancelled while it runs."""
         handle.wake.clear()
         if handle.cancelled:
             return None
-        pending = self.server.submit(context, self.max_new_tokens, key=key)
+        pending = self.server.submit(context, self.max_new_tokens, key=key, **counted_by)
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
         if handle.cancelled and not pending.done():
+            # Its draw withdrawn too, where the server can (`RolloutServer.submit`'s future).
+            pending.cancel()
             return None
         return pending
 
     def _play(self, episode: EpisodeProgress, environment: Environment, key: jax.Array,
-              handle: _Handle) -> None:
-        """Run the episode's turns, each a draw on the server and an environment step."""
+              handle: _Handle, counted_by: Mapping[str, int]) -> None:
+        """Run the episode's turns, each a draw on the server with its admitted count (`counted_by`) and an
+        environment step."""
         episode.begin(environment.reset())
         for turn in range(self.max_turns):
             context = episode.next_context(max_prompt_tokens=self.max_prompt_tokens)
             if context is None:
                 return
-            drawn = self._draw(context, jax.random.fold_in(key, turn), handle)
+            drawn = self._draw(context, jax.random.fold_in(key, turn), handle, counted_by)
             if drawn is None:
                 episode.stop(EpisodeStatus.CANCELLED, "cancelled by the scheduler")
                 return
@@ -189,14 +200,15 @@ class EnvironmentSource:
             episode.pending = draw
             episode.commit(draw, step_action(environment, draw))
 
-    def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle) -> Session:
+    def _run(self, task: Task, identity: EpisodeId, version: int, key: jax.Array, handle: _Handle,
+             counted_by: Mapping[str, int]) -> Session:
         episode = EpisodeProgress(identity, self.server.sampling)
         binding = uuid4().hex
         broken = False
         try:
             with self.environment(task, identity) as environment:
                 try:
-                    self._play(episode, environment, key, handle)
+                    self._play(episode, environment, key, handle, counted_by)
                 except INFRASTRUCTURE:
                     raise
                 except BaseException:
@@ -251,14 +263,21 @@ class PromptSource:
         self.server, self.reward, self.decode, self.max_new_tokens = server, reward, decode, max_new_tokens
         self._scorers = ThreadPoolExecutor(max_workers=scorers, thread_name_prefix="dew-reward")
 
-    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array) -> list[Future[Session]]:
+    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
+               loop_passes: int | None = None) -> list[Future[Session]]:
+        """`samples` draws of `task`'s prompt under policy `version`, at a looped model's `loop_passes`
+        where given (`RolloutServer.submit`'s)."""
         prompt = PromptTask.of(task)
-        return [self._scored(task, prompt, version, self.server.submit(prompt.ids, self.max_new_tokens,
-                                                                       key=jax.random.fold_in(key, k)))
+        keywords = counted(self.server.submit, loop_passes, "a rollout server's submit")
+        return [self._scored(task, prompt, version, self.server.submit(
+            prompt.ids, self.max_new_tokens, key=jax.random.fold_in(key, k), **keywords))
                 for k in range(samples)]
 
     def cancel(self, futures: Sequence[Future[Session]]) -> None:
-        """Cancel the rollouts' futures. Their draws still finish on the server but are not scored."""
+        """Cancel the rollouts' futures and their draws, none scored: a draw withdrawn where its server can
+        (`RolloutServer.submit`'s future; Dew's own frees its slot and its pages, row 17628: a lookahead
+        batch drawn again at another count left its draws holding them to their budgets' end), and finished
+        on any other server."""
         for future in futures:
             future.cancel()
 
@@ -284,7 +303,9 @@ class PromptSource:
         scored: Future[Session] = Future()
 
         def score() -> None:
-            if scored.cancelled():
+            # Claimed for its reward, or cancelled (`cancel`) and its waiters told: `concurrent.futures.wait`
+            # counts a cancelled future done once told.
+            if not scored.set_running_or_notify_cancel():
                 return
             try:
                 rollout = self._rollout(task, prompt, version, drawn)
@@ -302,5 +323,11 @@ class PromptSource:
                 return
             job.add_done_callback(lambda job: _cancelled_with(job, scored))
 
+        def withdrawn(done: Future[Session]) -> None:
+            # A rollout cancelled (`cancel`) withdraws its draw.
+            if done.cancelled():
+                drawn.cancel()
+
         drawn.add_done_callback(chained)
+        scored.add_done_callback(withdrawn)
         return scored

@@ -48,7 +48,7 @@ from dew.nn.kernels import recurrence_algebra as algebra, tuning
 from dew.nn.kernels.chunked_launch import read_rows, relieving, triton_call, write_rows
 from dew.nn.kernels.fla_gdn import _dot, _issue
 from dew.nn.kernels.templates import axes
-from dew.nn.precision import compensated_add, compensated_difference, compensated_sum, two_sum
+from dew.nn.precision import compensated_add, compensated_difference, compensated_sum, fp32_sum, two_sum
 
 
 @dataclasses.dataclass(frozen=True)
@@ -198,16 +198,24 @@ def _extracted(values):
 
 
 def _read(prefix, index) -> tuple:
-    """The compensated prefix's `(hi, lo)` at `index` (`prefix` its two refs)."""
-    return prefix[0][index], prefix[1][index]
+    """The prefix's words at `index` (`prefix` its refs: a compensated pair's `(hi, lo)` under the accurate
+    forms, mamba_ssm's one fp32 sum under the fast forms, `_chunk_cumsum_kernel`)."""
+    return tuple(word[index] for word in prefix)
+
+
+def _difference(later: tuple, earlier: tuple):
+    """`later - earlier` of the prefix at two positions (broadcasting): a pair's halves' differences summed
+    (`precision.compensated_difference`), or one word's difference, mamba_ssm's."""
+    return compensated_difference(later, earlier) if len(later) == 2 else later[0] - earlier[0]
 
 
 def _to_end(last, rows):
-    return jnp.exp(jnp.minimum(compensated_difference(last, rows), 0.0))
+    return jnp.exp(jnp.minimum(_difference(last, rows), 0.0))
 
 
 def _pair_decay(rows, columns):
-    return jnp.exp(jnp.minimum(algebra.apart(*rows, *columns), 0.0))
+    return jnp.exp(jnp.minimum(_difference(tuple(word[:, None] for word in rows),
+                                           tuple(word[None, :] for word in columns)), 0.0))
 
 
 def _limit(c, length: int, chunk: int):
@@ -249,14 +257,14 @@ def _documents(batch: int, padded: int):
     return pl.BlockSpec((None, padded), lambda i, bc, h: (bc % batch, 0))
 
 
-def _chunk_cumsum_kernel(dt_ref, a_ref, *refs, length: int, chunk: int, bh: int):
+def _chunk_cumsum_kernel(dt_ref, a_ref, *refs, length: int, chunk: int, bh: int, exact_sums: bool):
     """mamba_ssm's `_chunk_cumsum_fwd_kernel` (ssd_chunk_state.py:39-86) without the step's bias,
     softplus and limit, for one chunk of `BH` heads: the step, zero past the row's end, and `A dt`
-    cumulated over the chunk as a pair `(hi, lo)`, the running sums of its exactly summed high parts and
-    of its low parts (`_extracted`), all fp32 in mamba_ssm's heads-first layout: every decay a kernel reads
-    is a difference of two of these sums (`precision.compensated_difference`, `algebra.apart` pairwise),
-    which the rounded sum alone gave 530 times the recurrence's distance from float64 after a steep step
-    (row 2066).
+    cumulated over the chunk, all fp32 in mamba_ssm's heads-first layout, every decay a kernel reads a
+    difference of two of these sums (`_difference`): under the fast forms mamba_ssm's one fp32 running sum,
+    one word; under the accurate forms (`exact_sums`, `generation.exact_sums`) a pair `(hi, lo)`, the running
+    sums of its exactly summed high parts and of its low parts (`_extracted`): the rounded sum alone gave 530
+    times the recurrence's distance from float64 after a steep step (row 2066).
 
     With documents, each document in the chunk cumulates its own steps alone, the others' zeroed,
     where mamba_ssm's sum runs on from the chunk's first step: every decay a kernel reads is a
@@ -264,18 +272,24 @@ def _chunk_cumsum_kernel(dt_ref, a_ref, *refs, length: int, chunk: int, bh: int)
     otherwise enter and leave in rounding, so that a token's output moved with another document's
     values (tests/test_mixers.py, `test_no_token_reaches_another_document`). A chunk inside one
     document takes one sum, as without them."""
-    *seq, step_ref, (hi_ref, lo_ref) = refs
+    *seq, step_ref, prefix = refs
     c, h = pl.program_id(1), pl.program_id(2)
     heads = pl.ds(h * bh, bh)
     start = c * chunk
     steps = pl.ds(start, chunk)
     dt = read_rows(dt_ref.at[steps, heads], _limit(c, length, chunk)).astype(jnp.float32).T
     step_ref[:, steps] = dt
-    # Each step's decay split so its high parts' running sum is exact (`_extracted`): the prefix's rounded
-    # half, and its low parts' sum the compensation.
-    parts = _extracted(dt * a_ref[heads].astype(jnp.float32)[:, None])
+    # Under the accurate forms each step's decay split so its high parts' running sum is exact
+    # (`_extracted`): the prefix's rounded half, and its low parts' sum the compensation.
+    decays = dt * a_ref[heads].astype(jnp.float32)[:, None]
+    parts = _extracted(decays) if exact_sums else (decays,)
+
+    def written(sums):
+        for word, value in zip(prefix, two_sum(*sums) if exact_sums else sums, strict=True):
+            word[:, steps] = value
+
     if not seq:
-        hi_ref[:, steps], lo_ref[:, steps] = two_sum(*(jnp.cumsum(part, axis=1) for part in parts))
+        written(tuple(jnp.cumsum(part, axis=1) for part in parts))
         return
     documents = seq[0][steps][None, :]
 
@@ -284,11 +298,10 @@ def _chunk_cumsum_kernel(dt_ref, a_ref, *refs, length: int, chunk: int, bh: int)
         return tuple(total + jnp.where(mine, jnp.cumsum(jnp.where(mine, part, 0.0), axis=1), 0.0)
                      for total, part in zip(summed, parts, strict=True))
 
-    # The documents count up along a row, from the chunk's first step's to its last's; the pair rounded
-    # once to its sum and what that dropped (`two_sum`).
+    # The documents count up along a row, from the chunk's first step's to its last's; under the accurate
+    # forms the pair rounded once to its sum and what that dropped (`two_sum`).
     zero = jnp.zeros(parts[0].shape, jnp.float32)
-    hi_ref[:, steps], lo_ref[:, steps] = two_sum(*jax.lax.fori_loop(
-        seq[0][start], seq[0][start + chunk - 1] + 1, document, (zero, zero)))
+    written(jax.lax.fori_loop(seq[0][start], seq[0][start + chunk - 1] + 1, document, (zero,) * len(parts)))
 
 
 class _Cumsum(_Launch):
@@ -309,13 +322,13 @@ class _Passing(_Launch):
 
 def _passing_blocks(states: jax.Array, da: jax.Array, seq: jax.Array | None, size: int) -> tuple:
     """The `[NC, size]` block of a head's chunk states (`rows`), its `[size]` block of one state
-    (`whole`), and the specs of what follows them: `da`'s two cumulative sums, the state, and `seq`
-    where documents are told by their ids."""
+    (`whole`), and the specs of what follows them: `da`'s cumulative sums (`_read`'s words), the state, and
+    `seq` where documents are told by their ids."""
     chunks, padded = states.shape[1], da[0].shape[-1]
     rows = pl.BlockSpec((None, chunks, None, size), lambda i, b, h: (b, 0, h, i))
     whole = pl.BlockSpec((None, None, size), lambda i, b, h: (b, h, i))
     tail = [whole, *([] if seq is None else [pl.BlockSpec((None, padded), lambda i, b, h: (b, 0))])]
-    return rows, whole, [(pl.BlockSpec((None, None, padded), lambda i, b, h: (b, h, 0)),) * 2, *tail]
+    return rows, whole, [(pl.BlockSpec((None, None, padded), lambda i, b, h: (b, h, 0)),) * len(da), *tail]
 
 
 class _StateGradient(_Launch):
@@ -342,33 +355,34 @@ class ChunkCumsum(_Cumsum):
     NAME = "chunk_cumsum"
 
     def _fwd(self, dt: jax.Array, A: jax.Array, seq: jax.Array | None, *, chunk: int, interpret: bool,
-             config: Tiles, return_residuals: bool = False):
+             exact_sums: bool, config: Tiles, return_residuals: bool = False):
         batch, length, heads = dt.shape
         padded = axes.whole(length, chunk)
         bh = config.bm
         out = pl.BlockSpec((None, bh, padded), lambda b, c, h: (b, h, 0))
         step, da = triton_call(
             config, interpret,
-            functools.partial(_chunk_cumsum_kernel, length=length, chunk=chunk, bh=bh),
+            functools.partial(_chunk_cumsum_kernel, length=length, chunk=chunk, bh=bh, exact_sums=exact_sums),
             grid=(batch, padded // chunk, heads // bh),
             in_specs=[pl.BlockSpec((None, length, heads), lambda b, c, h: (b, 0, 0)),
                       pl.BlockSpec((heads,), lambda b, c, h: (0,)),
                       *([] if seq is None else [pl.BlockSpec((None, padded), lambda b, c, h: (b, 0))])],
-            out_specs=[out, (out, out)],
+            out_specs=[out, (out,) * (1 + exact_sums)],
             out_shape=[jax.ShapeDtypeStruct((batch, heads, padded), jnp.float32),
-                       (jax.ShapeDtypeStruct((batch, heads, padded), jnp.float32),) * 2],
+                       (jax.ShapeDtypeStruct((batch, heads, padded), jnp.float32),) * (1 + exact_sums)],
             name="mamba_chunk_cumsum_fwd",
         )(dt, A, *([] if seq is None else [seq]))
         return (step, da), None
 
 
 def _chunk_cumsum_bwd_kernel(dacs_ref, ddt_ref, dt_ref, a_ref, out_ref, da_ref, *, length: int,
-                             chunk: int, bh: int):
+                             chunk: int, bh: int, exact_sums: bool):
     """mamba_ssm's `_chunk_cumsum_bwd_kernel` (ssd_chunk_state.py:101-174) without the step's bias,
     softplus and limit, for one chunk of `BH` heads: the step's gradient `ddA A + ddt` back in Dew's
-    `[T, H]`, and `A`'s `sum ddA dt` over the chunk for XLA to sum, its high parts summed exactly
-    (`_extracted`): summed plainly, a steep-then-mild chunk's rate gradient was 2.79 times the
-    recurrence's distance from float64, 1.20 compensated (row 2066)."""
+    `[T, H]`, and `A`'s `sum ddA dt` over the chunk for XLA to sum: under the fast forms mamba_ssm's one
+    fp32 sum; under the accurate forms (`exact_sums`) its high parts summed exactly (`_extracted`): summed
+    plainly, a steep-then-mild chunk's rate gradient was 2.79 times the recurrence's distance from float64,
+    1.20 compensated (row 2066)."""
     c, h = pl.program_id(1), pl.program_id(2)
     heads = pl.ds(h * bh, bh)
     steps = pl.ds(c * chunk, chunk)
@@ -377,6 +391,9 @@ def _chunk_cumsum_bwd_kernel(dacs_ref, ddt_ref, dt_ref, a_ref, out_ref, da_ref, 
     ddt = dacs * a_ref[heads].astype(jnp.float32)[:, None] + ddt_ref[:, steps]
     write_rows(out_ref.at[steps, heads], limit, ddt.T)
     dt = read_rows(dt_ref.at[steps, heads], limit).astype(jnp.float32).T
+    if not exact_sums:
+        da_ref[...] = jnp.sum(dacs * dt, axis=1)
+        return
     high, low = _extracted(dacs * dt)
     da_ref[...] = jnp.sum(high, axis=1) + jnp.sum(low, axis=1)
 
@@ -388,7 +405,7 @@ class ChunkCumsumBwd(_Cumsum):
     NAME = "chunk_cumsum_bwd"
 
     def _fwd(self, dacs: jax.Array, ddt: jax.Array, dt: jax.Array, A: jax.Array, *, chunk: int,
-             interpret: bool, config: Tiles, return_residuals: bool = False):
+             interpret: bool, exact_sums: bool, config: Tiles, return_residuals: bool = False):
         batch, length, heads = dt.shape
         padded = dacs.shape[-1]
         bh = config.bm
@@ -396,7 +413,8 @@ class ChunkCumsumBwd(_Cumsum):
         rows = pl.BlockSpec((None, length, heads), lambda b, c, h: (b, 0, 0))
         out, da = triton_call(
             config, interpret,
-            functools.partial(_chunk_cumsum_bwd_kernel, length=length, chunk=chunk, bh=bh),
+            functools.partial(_chunk_cumsum_bwd_kernel, length=length, chunk=chunk, bh=bh,
+                              exact_sums=exact_sums),
             grid=(batch, padded // chunk, heads // bh),
             in_specs=[first, first, rows, pl.BlockSpec((heads,), lambda b, c, h: (0,))],
             out_specs=[rows, pl.BlockSpec((None, None, bh), lambda b, c, h: (b, c, h))],
@@ -463,7 +481,7 @@ class ChunkState(_Launch):
                                    lambda mn, bc, h: (bc % batch, 0, h, mn // columns)),
                       pl.BlockSpec((None, length, None, bn),
                                    lambda mn, bc, h: (bc % batch, 0, h // ratio, mn % columns)),
-                      _token(batch, padded), (_token(batch, padded),) * 2,
+                      _token(batch, padded), (_token(batch, padded),) * len(da),
                       *([] if seq is None else [_documents(batch, padded)])],
             out_specs=pl.BlockSpec((None, None, None, bm, bn),
                                    lambda mn, bc, h: (bc % batch, bc // batch, h, mn // columns,
@@ -600,11 +618,14 @@ class BmmChunk(_Launch):
 
 def _chunk_scan_kernel(cb_ref, vector_ref, dt_ref, da_ref, side_ref, states_ref, d_ref, *refs,
                        batch: int, length: int, chunk: int, width: int, bm: int, bn: int, bk: int,
-                       exact: bool, reverse: bool):
+                       exact: bool, reverse: bool, exact_sums: bool = False):
     """A row block of the SSD read or its input transpose (ssd_chunk_scan.py and ssd_combined.py).
     Read the entering memory through C in the forward, the leaving gradient through B in
     reverse. The same triangle of scores is traversed by rows or columns. Each step scales
-    its column before the forward dot and its row after the reverse dot.
+    its column before the forward dot and its row after the reverse dot. In reverse, D's gradient: under
+    the fast forms the block's tile summed, its rows' sums then theirs, one partial a block as mamba_ssm's
+    kernel stores it (`tl.sum`'s tree; interpreted, `precision.fp32_sum`'s); under the accurate forms
+    (`exact_sums`) each token's, which the launch sums compensated.
     """
     if reverse:
         seq, out_ref = refs[1:-3], refs[-3]
@@ -651,14 +672,22 @@ def _chunk_scan_kernel(cb_ref, vector_ref, dt_ref, da_ref, side_ref, states_ref,
     if reverse:
         x_ref, ddt_ref, dd_ref = refs[0], refs[-2], refs[-1]
         x = read_rows(x_ref.at[rows], taken).astype(jnp.float32)
-        dd_ref[rows] = jnp.sum(vector * x, axis=1)
+        terms = jnp.sum(vector * x, axis=1)
+        if exact_sums:
+            dd_ref[rows] = terms
+        else:
+            # Interpreted, the sum a GPU's reduction tree meets (`fp32_sum`), as its dots are exact there.
+            block = fp32_sum(terms, (0,)) if exact else jnp.sum(terms)
+            dd_ref[pl.ds(c * (chunk // bm) + m, 1)] = block[None]
         ddt_ref[rows] = jnp.sum(accumulated * x, axis=1)
         accumulated = accumulated * dt_ref[rows][:, None]
     write_rows(out_ref.at[rows], taken, accumulated + vector * d_ref[h])
 
 
-def _scan_rows(cb, vector, dt, da, side, states, d, seq, *, chunk, interpret, config, primal=None):
-    """Bind the same grid, state slices and grouped score blocks in both directions."""
+def _scan_rows(cb, vector, dt, da, side, states, d, seq, *, chunk, interpret, config, primal=None,
+               exact_sums: bool = False):
+    """Bind the same grid, state slices and grouped score blocks in both directions; in reverse D's gradient
+    a partial a block, or a token where `exact_sums` (`_chunk_scan_kernel`)."""
     batch, length, heads, width = vector.shape
     groups, state = side.shape[2:]
     padded = dt.shape[-1]
@@ -669,7 +698,7 @@ def _scan_rows(cb, vector, dt, da, side, states, d, seq, *, chunk, interpret, co
     headed = pl.BlockSpec((None, length, None, bn), lambda mn, bc, h: (bc % batch, 0, h, mn % columns))
     inputs = [pl.BlockSpec((None, None, None, chunk, chunk),
                            lambda mn, bc, h: (bc % batch, bc // batch, h // ratio, 0, 0)),
-              headed, _token(batch, padded), (_token(batch, padded),) * 2,
+              headed, _token(batch, padded), (_token(batch, padded),) * len(da),
               pl.BlockSpec((None, length, None, state), lambda mn, bc, h: (bc % batch, 0, h // ratio, 0)),
               pl.BlockSpec((None, None, None, bn, state),
                            lambda mn, bc, h: (bc % batch, bc // batch, h, mn % columns, 0)),
@@ -680,14 +709,18 @@ def _scan_rows(cb, vector, dt, da, side, states, d, seq, *, chunk, interpret, co
     if reverse:
         operands.append(primal)
         inputs.append(headed)
-        outputs.extend([pl.BlockSpec((None, None, None, padded),
-                                     lambda mn, bc, h: (mn % columns, bc % batch, h, 0))] * 2)
-        shapes.extend([jax.ShapeDtypeStruct((columns, batch, heads, padded), jnp.float32)] * 2)
+        partials = padded if exact_sums else padded // bm
+        outputs.extend([pl.BlockSpec((None, None, None, extent),
+                                     lambda mn, bc, h: (mn % columns, bc % batch, h, 0))
+                        for extent in (padded, partials)])
+        shapes.extend([jax.ShapeDtypeStruct((columns, batch, heads, extent), jnp.float32)
+                       for extent in (padded, partials)])
     if seq is not None:
         inputs.append(_documents(batch, padded))
         operands.append(seq)
     kernel = functools.partial(_chunk_scan_kernel, batch=batch, length=length, chunk=chunk, width=width,
-                               bm=bm, bn=bn, bk=config.bk, exact=interpret, reverse=reverse)
+                               bm=bm, bn=bn, bk=config.bk, exact=interpret, reverse=reverse,
+                               exact_sums=exact_sums)
     name = "mamba_chunk_scan_chunk_state_bwd_dx" if reverse else "mamba_chunk_scan_fwd"
     grid = (chunk // bm * columns, batch * (padded // chunk), heads)
     return triton_call(config, interpret, kernel, grid=grid,
@@ -763,7 +796,8 @@ class ChunkScanBwdDstates(_Launch):
                                    lambda mn, bc, h: (bc % batch, 0, h, mn // columns)),
                       pl.BlockSpec((None, length, None, bn),
                                    lambda mn, bc, h: (bc % batch, 0, h // ratio, mn % columns)),
-                      (_token(batch, padded),) * 2, *([] if seq is None else [_documents(batch, padded)])],
+                      (_token(batch, padded),) * len(da),
+                      *([] if seq is None else [_documents(batch, padded)])],
             out_specs=pl.BlockSpec((None, None, None, bm, bn),
                                    lambda mn, bc, h: (bc % batch, bc // batch, h, mn // columns,
                                                       mn % columns)),
@@ -798,14 +832,17 @@ class ChunkScanChunkStateBwdDx(_Launch):
 
     def _fwd(self, x: jax.Array, cb: jax.Array, dout: jax.Array, dt: jax.Array, da: jax.Array, d: jax.Array,
              b: jax.Array, dstates: jax.Array, seq: jax.Array | None, *, chunk: int, interpret: bool,
-             config: Tiles, return_residuals: bool = False):
+             exact_sums: bool, config: Tiles, return_residuals: bool = False):
         dx, ddt, dd = _scan_rows(cb, dout, dt, da, b, dstates, d, seq, chunk=chunk, interpret=interpret,
-                                config=config, primal=x)
-        # D's gradient each token's, summed over the tokens, rows and column blocks rounding once
-        # (`compensated_sum`): one fp32 sum of every token's put D 1.60 times mamba_ssm's distance from
-        # float64 (wide-state-documents, 1280 seeds), whose sum is a block's and then torch's over the
-        # blocks (ssd_combined.py:335-337).
-        return (dx, jnp.sum(ddt, axis=0), compensated_sum(dd, (0, 1, 3))), None
+                                config=config, primal=x, exact_sums=exact_sums)
+        # D's gradient: under the fast forms a block's partial `[columns, B, H, T / bm]` each, summed over the
+        # blocks, rows and column blocks as torch sums mamba_ssm's (ssd_combined.py:335-337), the backend's
+        # reduction (`fp32_sum`); one fp32 sum of every token's put D 1.60 times mamba_ssm's distance from
+        # float64 (wide-state-documents, 1280 seeds), as did XLA:CPU's loops over a block's tokens and over
+        # the blocks (1.54 times; 1.99 at whole chunks). Under the accurate forms (`exact_sums`) each token's
+        # `[columns, B, H, T]`, summed rounding once (`compensated_sum`).
+        summed = compensated_sum(dd, (0, 1, 3)) if exact_sums else fp32_sum(dd, (0, 1, 3))
+        return (dx, jnp.sum(ddt, axis=0), summed), None
 
 
 def _heads_of(s, g, *, ratio: int, heads: int):
@@ -898,7 +935,7 @@ def _state_gradient(left, states, mat, dt, da, seq, *, chunk: int, groups: int, 
                   pl.BlockSpec((None, length, None, bn),
                                lambda mn, bc, sg: (bc % batch, 0, sg % groups, mn % columns)),
                   *[_token(batch, padded, heads=heads)] * len(steps),
-                  (_token(batch, padded, heads=heads),) * 2,
+                  (_token(batch, padded, heads=heads),) * len(da),
                   *([] if seq is None else [_documents(batch, padded)])],
         out_specs=[pl.BlockSpec((None, length, None, None, bn),
                                 lambda mn, bc, sg: (bc % batch, 0, sg // groups, sg % groups, mn % columns)),
@@ -1007,7 +1044,7 @@ class ChunkScanBwdDcb(_Launch):
                               ratio=ratio, heads=config.heads, bm=bm, bn=bn, exact=interpret),
             grid=(chunk // bm * columns, batch * chunks, splits * groups),
             in_specs=[rows, rows, _token(batch, padded, heads=heads),
-                      (_token(batch, padded, heads=heads),) * 2,
+                      (_token(batch, padded, heads=heads),) * len(da),
                       *([] if seq is None else [_documents(batch, padded)])],
             out_specs=pl.BlockSpec((None, None, None, None, bm, bn),
                                    lambda mn, bc, sg: (bc % batch, bc // batch, sg // groups, sg % groups,
@@ -1136,7 +1173,7 @@ class ChunkScanBwdDdacsStable(_Launch):
             functools.partial(_ddacs_kernel, batch=batch, length=length, chunk=chunk, bm=bm, bn=config.bn,
                               exact=interpret),
             grid=(chunk // bm, batch * chunks, heads),
-            in_specs=[headed, headed, _token(batch, padded), (_token(batch, padded),) * 2,
+            in_specs=[headed, headed, _token(batch, padded), (_token(batch, padded),) * len(da),
                       pl.BlockSpec((None, None, None, chunk, chunk),
                                    lambda m, bc, h: (bc % batch, bc // batch, h // ratio, 0, 0))],
             out_specs=pl.BlockSpec((None, None, None, None, chunk),
@@ -1225,16 +1262,16 @@ def _flat(states):
     return states.reshape(*states.shape[:-2], -1)
 
 
-def _scan(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
-    return _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk, interpret)[0]
+def _scan(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool, exact_sums: bool):
+    return _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk, interpret, exact_sums)[0]
 
 
-def _boundaries(x, dt, A, b, c, h0, seq, launch, dtype):
+def _boundaries(x, dt, A, b, c, h0, seq, launch, dtype, exact_sums: bool):
     """Replay the same prefix, states and scores for both directions. Forward reads states
     stored in C's dtype, the reverse state walk reads their unrounded fp32 values.
     """
     seqp = _documents_padded(seq, launch["chunk"])
-    dtp, da = _CHUNK_CUMSUM(dt, A, seqp, **launch)
+    dtp, da = _CHUNK_CUMSUM(dt, A, seqp, exact_sums=exact_sums, **launch)
     states = _CHUNK_STATE(x, b, dtp, da, seqp, groups=b.shape[2], **launch)
     states, final = _STATE_PASSING(_flat(states), da, _flat(h0).astype(jnp.float32), seqp,
                                    dtype=jnp.dtype(dtype).name, **launch)
@@ -1242,16 +1279,16 @@ def _boundaries(x, dt, A, b, c, h0, seq, launch, dtype):
     return seqp, dtp, da, cb, states, final
 
 
-def _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
+def _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool, exact_sums: bool):
     """The training forward retains the inputs alone."""
     launch = {"chunk": chunk, "interpret": interpret}
-    seqp, dtp, da, cb, states, final = _boundaries(x, dt, A, b, c, h0, seq, launch, c.dtype)
+    seqp, dtp, da, cb, states, final = _boundaries(x, dt, A, b, c, h0, seq, launch, c.dtype, exact_sums)
     y = _CHUNK_SCAN(cb, x, dtp, da, c, states.reshape(*states.shape[:3], *h0.shape[2:]),
                     d.astype(jnp.float32), seqp, **launch)
     return (y, final.reshape(h0.shape)), (x, dt, A, b, c, d, h0, seq)
 
 
-def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
+def _scan_bwd(chunk: int, interpret: bool, exact_sums: bool, residual, cotangent):
     """mamba_ssm's `_mamba_chunk_scan_combined_bwd` (ssd_combined.py:397-516): the states and `C B^T`
     recomputed, the entered states' gradient, the reverse state passing, then `x`'s, `B`'s, `C`'s and
     `C B^T`'s gradients, `C B^T`'s carried into `B` and `C`, and the decay's from its three parts,
@@ -1261,18 +1298,19 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
     groups = b.shape[2]
     shape = h0.shape
     launch = {"chunk": chunk, "interpret": interpret}
-    seqp, dtp, da, cb, states, _ = _boundaries(x, dt, A, b, c, h0, seq, launch, jnp.float32)
+    seqp, dtp, da, cb, states, _ = _boundaries(x, dt, A, b, c, h0, seq, launch, jnp.float32, exact_sums)
     dy = dy.astype(x.dtype)
     dentered = _DSTATES(dy, c, da, seqp, **launch)
     dstates, dtotal, dh0, states = _STATE_PASSING_BWD(
         _flat(dentered), states, da, _flat(dfinal).astype(jnp.float32), seqp, dtype=jnp.dtype(x.dtype).name,
         **launch)
     dstates, states = (s.reshape(*s.shape[:3], *shape[2:]) for s in (dstates, states))
-    dx, ddt, dd = _DX(x, cb, dy, dtp, da, d.astype(jnp.float32), b, dstates, seqp, **launch)
+    dx, ddt, dd = _DX(x, cb, dy, dtp, da, d.astype(jnp.float32), b, dstates, seqp, exact_sums=exact_sums,
+                      **launch)
     db, dc, _, dprev, dnext, dintra = _read_gradients(x, dy, dtp, da, b, c, cb, (dstates,), (states,), seqp,
                                                       groups=groups, launch=launch)
     dacs = _decay_gradient(dnext, dprev, dtotal, dintra, chunk)
-    ddt, dA = _CHUNK_CUMSUM_BWD(dacs, ddt, dt, A, **launch)
+    ddt, dA = _CHUNK_CUMSUM_BWD(dacs, ddt, dt, A, exact_sums=exact_sums, **launch)
     # The inputs' cotangents leave only with A's and D's gradients formed (`with_gradients_formed`).
     (dx, ddt, db, dc, dh0), (dA, dd) = derivatives.with_gradients_formed(
         (dx, ddt.astype(dt.dtype), db, dc, dh0.reshape(shape).astype(h0.dtype)),
@@ -1282,15 +1320,16 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
 
 ssd_scan = derivatives.bind(
     derivatives.Statement("test_the_ssd_port_holds_its_orders",
-                          law=derivatives.Reverse(_scan_fwd, _scan_bwd), nondiff_argnums=(8, 9)),
+                          law=derivatives.Reverse(_scan_fwd, _scan_bwd), nondiff_argnums=(8, 9, 10)),
     derivatives.Realization(_scan, kind=derivative_kinds.KernelGlue()))
 """mamba_ssm's chunked SSD scan on the ported kernels: `(y, final)` for `x` `[B, T, H, P]`, the step
 `dt` `[B, T, H]` through its bias, softplus and limit, `A` `[H]`, `B` and `C` `[B, T, G, N]` in `x`'s
 dtype, `D` `[H]`, each row's initial state `h0` `[B, H, P, N]` and each token's document `seq` `[B, T]`
 int32 (mamba_ssm's `seq_idx`, counted from 0 at the initial state's) or None, over chunks of `chunk`
-tokens. A forked call (`recurrence_chunk.Chunk.loads`) it takes none of: its state passing takes a memory
-at a sequence's first chunk alone, where a forked document takes its own mid-chunk. `y` and the final state
-are fp32. P, N and the chunk are powers of two of at least 16. Its numbers are mamba_ssm's: operands in
+tokens, its decay's and D's sums exact where `exact_sums` (the accurate forms', `generation.exact_sums`), else
+mamba_ssm's. A forked call (`recurrence_chunk.Chunk.loads`) it takes none of: its state passing takes a
+memory at a sequence's first chunk alone, where a forked document takes its own mid-chunk. `y` and the final
+state are fp32. P, N and the chunk are powers of two of at least 16. Its numbers are mamba_ssm's: operands in
 their own dtype into fp32 accumulation, the states the chunks enter in the operands' dtype, the decay and
 the states across chunks in fp32; the output's cotangent is rounded to the operands' dtype for its
 products, as mamba_ssm's arrives."""

@@ -6,6 +6,7 @@ so its rows are one reader's and its position, the same on every reader, resumes
 pool's own resume is tests/test_multiprocess.py's
 (`test_an_elastic_filtered_stream_resumes_on_another_process_count`)."""
 
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -830,11 +831,12 @@ def test_a_per_share_read_refuses_a_damaged_elastic_position_and_takes_a_whole_o
 
 
 @pytest.mark.parametrize("saved", ["ramp", "phases", "global", "whole global", "phases unpositioned",
-                                   "phases unencoded"])
+                                   "phases unencoded", "phases unbased", "phases damaged within"])
 def test_an_elastic_read_refuses_another_reads_damaged_position_and_takes_a_whole_one_as_its_change(saved):
     """An elastic read handed a position of another read Dew writes: a ramp's, phases' or a global order's
     holding no record of its own, or phases' written by their read but for the position of their phase's
-    reader or how it is encoded, it is damage (`ValueError`), never the lowering's change (`PlanChanged`) a
+    reader, how it is encoded, or that position itself (row 17501: no base64, or no reader's), it is
+    damage (`ValueError`), never the lowering's change (`PlanChanged`) a
     relaxed resume starts the data again past; a global order's whole, written by its read, it is that
     change (row 17475: a recognized key was taken for the whole position)."""
     from saved_positions_support import SAVED
@@ -847,7 +849,13 @@ def test_an_elastic_read_refuses_another_reads_damaged_position_and_takes_a_whol
             for _ in range(steps):
                 next(written)
             held = json.loads(written.get_state())
-        del held[_position.STEP_PHASES]["position" if saved == "phases unpositioned" else "encoded"]
+        phases = held[_position.STEP_PHASES]
+        if saved == "phases unbased":
+            phases["position"] = "a position! of no base64"
+        elif saved == "phases damaged within":
+            phases["position"] = base64.b64encode(b"\x00 a reader's position cut short").decode()
+        else:
+            del phases["position" if saved == "phases unpositioned" else "encoded"]
         state = json.dumps(held).encode()
     elif saved == "whole global":
         with contextlib.closing(compile(Pipeline(Memory({"id": np.arange(96)})).repeat().batch(BATCH),

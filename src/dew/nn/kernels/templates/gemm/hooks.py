@@ -45,8 +45,8 @@ class Hooks:
     else `(divisor, transposed)`: one value a row each `divisor` columns, stored `[columns // divisor, rows]`
     where transposed (`stores.Output`; a next product's 1 x `divisor` scales, its rows contiguous, as a
     blockwise FP8 product reads them; row 8547). Its epilogue returns such an output broadcast across each
-    of its blocks' columns, so a block's row maximum is its value (`quantized.reduced`); a summed form's
-    (`quantized.Form.summed`) its own values, each block's row sum stored (`quantized.summed_blocks`)."""
+    of its blocks' columns, so a block's row maximum is its value (`quantized.BlockRows`); a summed form's
+    (`quantized.Form.summed`) its own values, each block's row sum stored (`quantized.BlockRows`)."""
     depth_masked: bool = False
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
     (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned_operands`)."""
@@ -400,12 +400,54 @@ class PulledPrologue:
             acc, tiles = acc + tiles[0], tiles[1:]
         live = None
         if self.grouped:
+            # Each row's mask, a row vector of a column-local side or a rows launch's value a row.
             *tiles, active = tiles
-            live = active[:, None] != 0
+            live = jnp.reshape(active, (active.shape[0], 1)) != 0
         operand, pull = jax.vjp(self._formed, *tiles)
         gradients = pull(acc.astype(self.dtype))
         outputs = (*gradients, operand) if self.emit_operand else gradients
         return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
+
+
+@dataclasses.dataclass(frozen=True)
+class RowsCotangent:
+    """A pullback's hook on its rows' cotangent as its input gradient's epilogue (`gemm`'s
+    `Realization.hooked`, the algebra pass's fill of the cotangent's consumers): `fn(dx, *sides)` given the
+    accumulator rounded to `dtype` (the cotangent the pullback stores without it), each side as the
+    algebra's hook reads it, spread over the tile from the cotangent's dimensions it spans (`dims`, as
+    `pulled_sides` lays it: a row's value over the row), its results stored in their own dtypes: a tuple of
+    them where `several`, else its one (a launch's one output, `gemm._gemm`'s `several`)."""
+
+    fn: Callable
+    dtype: str
+    dims: tuple[tuple[int, ...], ...] = ()
+    several: bool = True
+
+    def __call__(self, acc, *sides):
+        spread = tuple(jax.lax.broadcast_in_dim(side, acc.shape, dims)
+                       for side, dims in zip(sides, self.dims, strict=True))
+        made = self.fn(acc.astype(self.dtype), *spread)
+        made = made if isinstance(made, tuple) else (made,)
+        return made if self.several else made[0]
+
+
+PULLED_SIDE_AXES = {(0, 1): ("rows", "columns"), (0,): ("rows",), (1,): ("columns",)}
+"""A rows' cotangent's side's epilogue axes by the cotangent's dimensions it spans (`[rows, depth]`'s):
+a tile, a value a row, a value a column."""
+
+
+def pulled_sides(sides: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] | None:
+    """`sides` (`Side(array, dims)`, `dims` the dimensions of a rows' cotangent of `shape` it spans) as an
+    input gradient's epilogue reads them: their arrays and epilogue axes (`PULLED_SIDE_AXES`); None where one
+    spans no such dimensions or lies on none of them."""
+    arrays, axes = [], []
+    for side in sides:
+        dims = tuple(side.axes)
+        if dims not in PULLED_SIDE_AXES or tuple(side.value.shape) != tuple(shape[dim] for dim in dims):
+            return None
+        arrays.append(side.value)
+        axes.append(PULLED_SIDE_AXES[dims])
+    return tuple(arrays), tuple(axes)
 
 
 def column_local(hook) -> bool:

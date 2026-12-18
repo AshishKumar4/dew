@@ -9,6 +9,7 @@ over a batch split into data shares."""
 
 import dataclasses
 import functools
+from concurrent.futures import Future
 
 import jax
 import jax.numpy as jnp
@@ -185,6 +186,87 @@ def test_a_run_drawing_further_batches_resumes_after_the_last_it_drew(tmp_path):
     assert [tasks for tasks, _ in whole] == batches[:3]
     checkpoints = str(tmp_path / "run")
     assert fit(1, Checkpoints(checkpoints)) + fit(2, Checkpoints(checkpoints)) == whole
+
+
+class Served:
+    """An asynchronous scheduler's session source and the weights it serves (`Asynchronous`): each task
+    answered at once with its scripted sessions, each call stamped with the served version, each
+    submission's task and its count of a looped model's passes (`loop_passes`) recorded."""
+
+    def __init__(self, sessions):
+        self.sessions, self.submitted, self.version = sessions, [], -1
+
+    def load(self, variables, updates):
+        del variables
+        self.version = updates
+
+    def submit(self, task, samples, *, version, key, loop_passes=None):
+        del key
+        self.submitted.append((task.id, loop_passes))
+        futures = []
+        for drawn in self.sessions[task.id][:samples]:
+            future = Future()
+            future.set_result(dataclasses.replace(drawn, calls=tuple(
+                dataclasses.replace(call, version=version) for call in drawn.calls)))
+            futures.append(future)
+        return futures
+
+    def cancel(self, futures):
+        del futures
+
+
+def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_its_steps_count():
+    """An asynchronous run of a looped policy drawing its pass count (`TrainerAdvanced(sampled_passes=)`)
+    whose step draws the stream's next batch to fill its groups (`generation_batches`): the batch opened
+    ahead behind the one drawn trains a step sooner than the draw placed it, and it is submitted at the
+    run's count at that step before it opens, every submission at a count; each step's rows at its own
+    (row 17616: the batch exposed by the further draw opened at every pass, and its rows were labelled at the
+    count its step drew later)."""
+    from model_support import TINY_DECODER
+
+    from dew.batch import LOOP_PASSES
+    from dew.data.dataset import Loader, replayed
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.rl.scheduler import Asynchronous
+    from dew.training import Layout
+    from dew.training.phase_passes import SampledPasses
+
+    sessions = {str(task): (agreeing if task == 0 else varying)(task) for task in range(5)}
+    # The step's batch admits two groups of the four it takes and draws the next for the other two; the
+    # batch opened ahead behind that one trains at the second step.
+    batches = [[0, 0, 0, 0, 1, 1, 0, 0], [2, 3, 2, 3, 0, 0, 0, 0], [4, 1, 4, 1, 4, 1, 4, 1],
+               [2, 3, 2, 3, 2, 3, 2, 3]]
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    objective, rollout = composed("dapo", model, 15, behavior_importance=2.0)
+    served, packed = Served(sessions), []
+
+    class Recorded(RolloutScheduler):
+        def __call__(self, state, batch, key, further=None, *, objective):
+            rows = super().__call__(state, batch, key, further, objective=objective)
+            packed.append((int(state.step), rows.get(LOOP_PASSES)))
+            return rows
+
+    scheduler = Recorded(Asynchronous(served, served, objective, width=16, rows=16), groups=2, admit=4,
+                         generation_batches=2, **rollout)
+    stream = scheduler.tasks(Loader(train=replayed(lambda partition: ({"task_id": np.asarray(batch, np.int32)}
+                                                                      for batch in batches)),
+                                    val=None, records=None, batch=8))
+    sampled = SampledPasses(2.0, 0.5, 3)
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(3),
+                      advanced=TrainerAdvanced(rollout=scheduler, sampled_passes=sampled,
+                                               layout=Layout(min_shard=1, tolerance=1.0)))
+    try:
+        trainer.fit(stream, steps=2, log_every=2)
+    finally:
+        scheduler.close()
+    words = tuple(int(word) for word in np.asarray(jax.random.key_data(trainer.key)).ravel())
+    assert [passes for _, passes in served.submitted if passes is None] == [], served.submitted
+    assert [step for step, _ in packed] == [0, 1]
+    for step, counts in packed:
+        assert counts is not None, step
+        np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
 
 
 def test_a_run_drawing_further_batches_past_its_orders_end_trains_the_groups_it_admitted():

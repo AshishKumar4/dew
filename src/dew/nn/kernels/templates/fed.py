@@ -94,7 +94,7 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         return resources.entry_registers(consumers, programs)
 
 
-    def stream(self, streams, views: dict, lo, hi, *, again=None) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, again=None, counted=0) -> None:
         raise NotImplementedError(f"{self.name}'s consumers feed their own rings (`fed`)")
 
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:

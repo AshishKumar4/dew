@@ -417,19 +417,22 @@ def unit_restored_grads(grads, kinds, rows: jax.Array) -> list[jax.Array]:
 def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax.Array,
               shares: tuple[jax.Array, jax.Array], peak: jax.Array, anchor: jax.Array, delta: jax.Array, *,
               accurate: bool, offset: jax.Array | None = None):
-    """Finalize `dQ`, one-step refined `(delta, lost)`, denominator, key weight share, and hook gradients."""
+    """Finalize `dQ`, one-step refined `(delta, lost)`, denominator, key weight share, and hook gradients:
+    `lost`, what the refined D's roundings lost, compensated (`two_sum`) in an `accurate` call alone, zero in
+    a fast one, whose D is its plain sum (the reference's)."""
     total, ratio = dq_denominator(prior, state_total, sums.mass)
     over = inverse(total)
     mass, residual = sums.mass * over, sums.residual * ratio
-    refined, below = refinement(residual, mass, peak0, shares, peak, total, anchor, delta)
+    refined, below = refinement(residual, mass, peak0, shares, peak, total, anchor, delta, accurate=accurate)
     if offset is not None:
         refined = refined - offset
     grads = tuple(grad * ratio - refined * (weighed * over)
                   for grad, weighed in zip(sums.grads, sums.weighed, strict=True))
+    if not accurate:
+        return (sums.dq * expand(ratio, sums.dq), delta + refined, jnp.zeros_like(delta), total, mass,
+                grads)
     refined_delta, lost = two_sum(delta, refined)
     lost = lost + below
-    if not accurate:
-        return sums.dq * expand(ratio, sums.dq), refined_delta, lost, total, mass, grads
     # refined · mass · 2^shift · keyed, each factor's mantissa and exponent apart (`_split`), so no partial
     # product overflows or flushes where the correction is in range.
     refined_mantissa, refined_exponent = _split(refined)
@@ -467,15 +470,20 @@ def dropped_products(products: jax.Array, multiplier: jax.Array | None) -> jax.A
 
 
 def refinement(residual: jax.Array, mass: jax.Array, peak0: jax.Array, shares: tuple[jax.Array, jax.Array],
-               peak: jax.Array, total: jax.Array, anchor: jax.Array, delta: jax.Array
+               peak: jax.Array, total: jax.Array, anchor: jax.Array, delta: jax.Array, *, accurate: bool
                ) -> tuple[jax.Array, jax.Array]:
-    """One-step refinement `(delta_shift, lost_ulp)` driving total score cotangents (keys + state) to 0."""
+    """One-step refinement `(delta_shift, lost_ulp)` driving total score cotangents (keys + state) to 0: the
+    state's share of the residual added compensated (`two_sum`, its low part `lost_ulp`) in an `accurate`
+    call alone, a fast one's its plain sum, losing none it states."""
     carried = jnp.where(peak0 == -jnp.inf, 0.0, jnp.exp(jnp.minimum(peak0 - peak, 0.0)))
     weight = (shares[0] * carried) * inverse(total)
-    whole_residual, below = two_sum(residual, (shares[1] - (anchor + delta)) * weight)
+    state = (shares[1] - (anchor + delta)) * weight
     whole_mass = mass + weight
     held = whole_mass > 0
     divisor = jnp.where(held, whole_mass, 1.0)
+    if not accurate:
+        return jnp.where(held, (residual + state) / divisor, 0.0), jnp.zeros_like(residual)
+    whole_residual, below = two_sum(residual, state)
     return jnp.where(held, whole_residual / divisor, 0.0), jnp.where(held, below / divisor, 0.0)
 
 
