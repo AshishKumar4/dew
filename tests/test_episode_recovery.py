@@ -45,3 +45,153 @@ def test_a_journaled_cohort_asked_at_another_count_of_its_policys_passes_is_refu
     with pytest.raises(ValueError):
         collector.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
     assert collect(collector, state) == episodes
+
+
+def test_a_journal_an_earlier_dew_wrote_recovers_its_cohort_as_collected(tmp_path):
+    """A journal a Dew wrote before a cohort's count of a looped policy's passes named it (its one cohort of
+    four turns, `fixtures/episode_journal`), collected at every pass: the same cohort asked again recovers
+    under the signature it recorded, a default cohort's controls stating no count, and reads back the
+    episodes it recorded, adding no cohort (row 17568: a signature naming the unset count refused every
+    journal written before it)."""
+    import contextlib
+    import json
+    import shutil
+    import sqlite3
+    from pathlib import Path
+
+    from dew.objectives.rl.records import episode_from_record
+
+    journal = tmp_path / "journal"
+    shutil.copytree(Path(__file__).with_name("fixtures") / "episode_journal", journal)
+
+    def read(query: str) -> list:
+        with contextlib.closing(sqlite3.connect(journal / "rank-0.sqlite")) as connection:
+            return connection.execute(query).fetchall()
+
+    recorded = tuple(episode_from_record(json.loads(episode))
+                     for (episode,) in read("SELECT episode FROM turns ORDER BY sample"))
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(journal)))
+    assert collect(collector, trainer.initial_state()) == recorded
+    assert read("SELECT COUNT(*) FROM cohorts") == [(1,)]
+
+
+class _Drawn:
+    """A policy's draws as the protocol before a looped model's counts stated them (`EpisodeInference`, no
+    `loop_passes`), each call the bound policy's own."""
+
+    def __init__(self, bound):
+        self.bound = bound
+
+    def __call__(self, inputs, max_new_tokens, /, *, key, sampling):
+        return self.bound(inputs, max_new_tokens, key=key, sampling=sampling)
+
+    def __getattr__(self, name):
+        return getattr(self.bound, name)
+
+
+class _Policy:
+    """A policy whose draws are the protocol's before counts (`_Drawn`)."""
+
+    def __init__(self, policy):
+        self.policy = policy
+
+    def bind(self, variables, progress):
+        return _Drawn(self.policy.bind(variables, progress))
+
+    def __getattr__(self, name):
+        return getattr(self.policy, name)
+
+
+def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_refused_a_counted_one():
+    """A policy whose draws take no `loop_passes` (the `EpisodeInference` protocol before a looped model's
+    counts) draws a cohort at no count as Dew's own policy draws it (each episode's draws; its environment's
+    observations are its own process's), each draw called as the protocol states it, and a cohort asked at a
+    count of passes is refused before any environment opens
+    (`rollouts.counted`, row 17569: every draw was passed `loop_passes=None` and refused)."""
+
+    def draws(episodes) -> tuple:
+        return tuple(tuple(transition.action for transition in episode.transitions) for episode in episodes)
+
+    trainer, collector = build(environment())
+    state = trainer.initial_state()
+    episodes = collect(collector, state)
+    before = replace(collector, policy=_Policy(collector.policy))
+    assert draws(collect(before, state)) == draws(episodes)
+    with pytest.raises(TypeError):
+        before.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
+
+
+class _Counted(_Drawn):
+    """A policy's draws that take a count of a looped policy's passes, drawn as every pass is drawn (the
+    tests' policy loops none)."""
+
+    def __call__(self, inputs, max_new_tokens, /, *, key, sampling, loop_passes=None):
+        del loop_passes
+        return self.bound(inputs, max_new_tokens, key=key, sampling=sampling)
+
+
+class _CountedPolicy(_Policy):
+    """A policy whose draws take a count (`_Counted`)."""
+
+    def bind(self, variables, progress):
+        return _Counted(self.policy.bind(variables, progress))
+
+
+def test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_and_recovered(tmp_path):
+    """A journaled cohort collected at a count of a looped policy's passes (`Snapshot.loop_passes`) records
+    that count on each of its episodes' actions, as collected and as its journal recovers them (row 17699:
+    each action stated every pass, its count dropped where the draw was read)."""
+    import contextlib
+    import json
+    import sqlite3
+
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)))
+    counting = replace(collector, policy=_CountedPolicy(collector.policy))
+    snapshot = replace(cohort_snapshot(trainer.initial_state()), loop_passes=2)
+    live = counting.episodes(snapshot, [Task("31")], GROUPS)
+    recovered = counting.episodes(snapshot, [Task("31")], GROUPS)
+    assert {transition.action.loop_passes for episode in live for transition in episode.transitions} == {2}
+    assert recovered == live
+    # Its journal as a Dew before draws stated their count wrote it, each action stating none: recovered at
+    # the cohort's count (row 17699's review: they were read back at every pass).
+    with contextlib.closing(sqlite3.connect(next(tmp_path.rglob("*.sqlite")))) as connection, connection:
+        rows = connection.execute("SELECT cohort, sample, episode FROM turns").fetchall()
+        for cohort, sample, episode in rows:
+            fields = json.loads(episode)
+            for transition in fields["transitions"]:
+                transition["action"].pop("loop_passes")
+            connection.execute("UPDATE turns SET episode=? WHERE cohort=? AND sample=?",
+                               (json.dumps(fields), cohort, sample))
+    assert counting.episodes(snapshot, [Task("31")], GROUPS) == live
+
+
+def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_path):
+    """A journaled collection whose sampler keeps fewer candidates than its head (`Sampling(head=4)` over a
+    top-2 sampler) pads each draw's head with absent entries (an id of -1 at a likelihood of -inf), which its
+    journal writes as JSON null and reads back as they were, its committed episodes and a pending action
+    alike (row 17694: the padding refused the journal's write)."""
+    import json
+
+    from dew.objectives.rl.records import episode_from_record, record_json
+
+    sampling = replace(SAMPLING, head=4)
+    trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)), sampling=sampling)
+    state = trainer.initial_state()
+    episodes = collect(collector, state)
+    assert collect(collector, state) == episodes
+    action = episodes[0].transitions[0].action
+    assert action.head_ids is not None and -1 in {index for row in action.head_ids for index in row}
+    # A real draw saved pending beside its episode, its journal reopened: the pending draw read back whole.
+    pending = EpisodeJournal(str(tmp_path / "pending"))
+    episode = episodes[0]
+    with pending.open("a cohort", "its signature", episode._binding_id) as run:
+        run.save(episode, action, b"state")
+    with pending.open("a cohort", "its signature", episode._binding_id) as run:
+        saved = run.load(episode.identity)
+    assert saved is not None and saved.pending == action and saved.episode == episode
+    # A tool's own JSON naming head fields beside the draws, a flat list and nested nulls among them, kept as
+    # it is (its review: every mapping holding them was read as a draw's).
+    opaque = {"head_ids": [1, 2], "head_log_probs": [0.5, 0.25],
+              "nested": {"head_ids": [[None]], "head_log_probs": [[None]]}}
+    marked = replace(episodes[0], initial=replace(episodes[0].initial, request=opaque))
+    assert episode_from_record(json.loads(record_json(marked))) == marked

@@ -74,7 +74,7 @@ def _keys_cotangent_0(x1, x2, x3, x4, x5):
 
 
 def _online_softmax_step_0(x1, x2, x3, x4, x5):
-    v10, v11, v14 = shared_component_29(x4, x1, x2, (1,))
+    v10, v11, v14 = shared_component_29(x4, x2, x1, (1,))
     v15 = _generated.bound(lax.mul_p, x3, v14, out_dtype=None)
     v16 = lax.broadcast_in_dim_p.bind(v11, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
     v17 = _generated.bound(lax.sub_p, x4, v16)

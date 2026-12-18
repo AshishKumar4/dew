@@ -27,7 +27,7 @@ from dew.distributed.batches import batch_layout, batch_shardings, batch_signatu
 from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
-from dew.nn.backbones.looping import stream_axes
+from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.kernels.generation import assumed, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -64,6 +64,7 @@ from dew.training._candidates import (
     copies_narrow,
     forget,
     forget_program,
+    head_templated,
     lowered_for,
 )
 from dew.training._lowering import Lowered, routed
@@ -90,6 +91,7 @@ from dew.training.memory import (
     remat_topmost,
     rung_record,
     step_options,
+    tiled_start,
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
 from dew.training.narrow import handed_in, holds_copies, narrowing
@@ -1410,6 +1412,16 @@ class StepCompiler[L, E](Ladder[L, E]):
         # start's shapes split no parameter, and its search compiled the collective default's programs).
         gathered = layer_gathers(self.objective, state.variables if placed is None else placed,
                                  mesh.devices.size)
+        index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
+        cold = recorded is None and resumed is None and self.ahead is None
+        templated = functools.partial(head_templated, stepping, state, batch, placement, candidates[index])
+        start = tiled_start(self.objective, templated) if cold else None
+        if start is not None and self._base_rung is not None:
+            # Its head starts at its tile, read off its start's loss trace before any step is lowered
+            # (`memory.tiled_start`): its search's base, and each later layout's start.
+            (tile, fused), (rung, fields) = start, self._base_rung
+            self._base_rung = (dataclasses.replace(rung, tile=tile, fused=fused), {
+                **fields, 'head_tile': None if tile is None else list(tile), 'head_fused': fused})
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh, gathered),
@@ -1427,14 +1439,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
             self._settle = functools.partial(search.released_unplanned, settled=True)
         try:
-            index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
-            cold = recorded is None and resumed is None and self.ahead is None
             planned, probes = search.admitted(candidates, index, cold=cold)
-            if search.tiled_start is not None and self._base_rung is not None:
-                # Its head started at its tile (`memory.tiled_start`): each later layout starts there.
-                (tile, fused), (rung, fields) = search.tiled_start, self._base_rung
-                self._base_rung = (dataclasses.replace(rung, tile=tile, fused=fused), {
-                    **fields, 'head_tile': None if tile is None else list(tile), 'head_fused': fused})
         except PlanRefused as refused:
             # Begun where a record or a checkpoint named, which a search of other shardings may not read.
             refused.recorded_start = recorded is not None or resumed is not None
@@ -1639,7 +1644,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         cpu_batch = moved(batch, batch_shardings(cpu, batch))
         with stepping.traced_on(cpu) as schedule:
             micro = microbatch_shapes(cpu_batch, split)
-            _, shapes, records = stepping.loss_shape(state, micro, window, split)
+            _, shapes, records, _ = stepping.loss_shape(state, micro, window, split)
             stepping.staging.refuse_unpipelined(schedule, self.objective)
             prepared = window_shapes(state, micro, shapes, records, window=window, split=split,
                                      objective=self.objective, sampled=stepping.sampled_passes,

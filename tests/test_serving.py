@@ -600,22 +600,32 @@ def test_a_server_that_prefills_on_a_mesh_of_its_own_scores_its_draws_as_a_full_
                            seeds=(PREFILL_MESH_SEEDS,) * 2)
 
 
-@pytest.mark.parametrize("temperature, decode_steps, keys", [(0.0, 1, None), (1.0, 4, None), (1.0, 4, "rbg")],
-                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg"])
-def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys):
+@pytest.mark.parametrize("temperature, decode_steps, keys, drafter",
+                         [(0.0, 1, None, "depth"), (1.0, 4, None, "depth"), (1.0, 4, "rbg", "depth"),
+                          (0.0, 1, None, "loop")],
+                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg", "greedy-loop"])
+def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys, drafter):
     """A task whose strategy is speculative blocks (`Speculative`) serves them: each iteration every row
-    drafts with the model's prediction depth, verifies and emits a block, rows of different widths and
-    budgets beside one another, seated mid-flight, ending inside a call, and every request draws what its
-    lone task call draws, greedy or sampled, the sampled ones under counter-based row keys too, as the
-    RBG implementation keys them (3617: every row's own stream, whatever slot it sits in, where vmap would
-    draw them all from the first), served outside the context that made RBG the default, as an engine's
-    thread serves it (3943). Speculation over paged or chunked rows is refused by name, and so is a
-    reload with a row running, whose next block would open on the old weights' logits."""
-    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1)
+    drafts with the model's prediction depth, or a looped model's first passes (`draft_passes`), verifies and
+    emits a block, rows of different widths and budgets beside one another, seated mid-flight, ending inside
+    a call, and every request draws what its lone task call draws, greedy or sampled, the sampled ones under
+    counter-based row keys too, as the RBG implementation keys them (3617: every row's own stream, whatever
+    slot it sits in, where vmap would draw them all from the first), served outside the context that made
+    RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
+    seated beside drafted ones, held no pending token's leaf). Speculation over paged or chunked rows is
+    refused by name, and so is a reload with a row running, whose next block would open on the old
+    weights' logits."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    if drafter == "depth":
+        model, plan = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1), Speculative(block=3)
+    else:
+        model = decoder().clone(max_seq_len=128, loop=Loop(3, step_norm=False))
+        plan = Speculative(block=3, draft_passes=2)
     # Drawn under one compile: op by op, the draw was 22 s of the greedy case's 122 (row 12454).
     params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     bound = TextGeneration(model, params, RunProcessor(Digits()),
-                           sampling=Sampling(temperature=temperature, strategy=Speculative(block=3)))
+                           sampling=Sampling(temperature=temperature, strategy=plan))
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         alone = workload(bound)
         server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
@@ -855,22 +865,171 @@ def test_a_rollout_server_serves_its_policys_eos_ids_however_many_criteria_hold_
         served(3)
 
 
+WITHDRAWN_BUDGET = 40
+"""The tokens a request draws that another withdraws as it draws: three pages of 16 with its prompt, which a
+pool of four holds once."""
+
+
+def withdrawing_server(sampling: Sampling) -> Server:
+    """A server of three slots over a pool of four pages of 16, which holds one request's pages at a time."""
+    return Server.from_task(task(sampling), slots=3, capacity=128, cache=PagedKV(page_size=16, pages=4))
+
+
+def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
+    """A request withdrawn as it draws (`Server.cancel`; row 17628: a rollout its scheduler cancelled kept its
+    slot and its pages to its budget's end): the next step retires it, its ticket settled cancelled, and the
+    request waiting for its pages seats in them and draws what it draws alone, no later call writing the
+    withdrawn row's keys there; the server steps none of the budget the withdrawn row no longer draws. A
+    request withdrawn as it waits never seats, and a wait on every ticket ends (its review: a cancelled
+    future's waiters were never told). A request of two continuations withdrawn with one seated retires both;
+    a failure after it settles every other request and leaves the withdrawn one's outcome (its review: the
+    waiting continuation's ticket was settled twice, the sweep raising); the step retiring them seats the
+    request waiting behind in the slot they left, its call driving it (row 17684: a call that drove no row
+    ran first, the slot held until it was read). A one-slot server's only request
+    withdrawn and the server run to its end: the next request seats at its first step and draws there (row
+    17650: the slot stayed held until a step ran, an empty call the next request waited through)."""
+    from concurrent.futures import CancelledError, wait
+
+    sampling = Sampling(temperature=0.0)
+    lone = task(sampling)
+    server = withdrawing_server(sampling)
+    running, waiting, dropped = (server.submit(prompt, WITHDRAWN_BUDGET, key=key)
+                                 for key, prompt in enumerate(PROMPTS[2:5]))
+    server.step()
+    server.step()
+    assert running.running() and (server.occupancy, server.queued) == (1, 2)
+    server.cancel(dropped)
+    server.cancel(running)
+    server.run()
+    with pytest.raises(CancelledError):
+        running.result()
+    assert dropped.cancelled() and not wait([running, waiting, dropped], timeout=0).not_done
+    assert_same_draws(waiting.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
+    assert server.steps < 2 * WITHDRAWN_BUDGET, server.steps
+
+    paired = Server.from_task(dataclasses.replace(lone, n=2), slots=1, capacity=128)
+    both, behind = (paired.submit(prompt, WITHDRAWN_BUDGET, key=key)
+                    for key, prompt in enumerate(PROMPTS[2:4]))
+    paired.step()
+    paired.step()
+    # One continuation of the first seated, its other and both of the second's waiting.
+    assert both.running() and (paired.occupancy, paired.queued) == (1, 3)
+    paired.cancel(both)
+    paired.step()
+    # Both of the first's retired, and one of the second's seated in the slot its row left, the other waiting.
+    assert behind.running() and (paired.occupancy, paired.queued) == (1, 1)
+    failure = RuntimeError("a device check failed")
+    paired.fail(failure)
+    with pytest.raises(CancelledError):
+        both.result()
+    assert behind.exception() is failure
+
+    single = Server.from_task(lone, slots=1, capacity=128)
+    alone = single.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
+    single.step()
+    single.step()
+    assert alone.running()
+    single.cancel(alone)
+    single.run()
+    after = single.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
+    single.step()
+    assert after.running() and (single.occupancy, single.queued) == (1, 0)
+    single.run()
+    assert_same_draws(after.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
+
+    # Its running request withdrawn and the one queued behind it cancelled, the step runs no call (row
+    # 17725: the queue read before the seating dropped the cancelled request launched a call of no row).
+    emptied = Server.from_task(lone, slots=1, capacity=128)
+    running = emptied.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
+    emptied.step()
+    emptied.step()
+    queued = emptied.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
+    emptied.cancel(running)
+    queued.cancel()
+    steps = emptied.steps
+    emptied.step()
+    assert emptied.steps == steps and (emptied.occupancy, emptied.queued) == (0, 0), emptied.steps
+
+
+def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
+    """A one-slot server of a hybrid decoder keeping prefix states (`PagedKV(prefix_states=)`): its request of
+    one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
+    after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
+    ran first with no row, the request seated a step later)."""
+    from dew.inference.serving import PagedKV, Server
+
+    server = Server.from_task(hybrid_task(), slots=1, capacity=64,
+                              cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
+    first = server.submit((1, 2, 3, 4), 1, key=0)
+    second = server.submit((5, 6, 7), 4, key=1)
+    server.step()
+    server.step()
+    assert first.done() and not second.running()
+    server.step()
+    assert second.running() and server.occupancy == 1
+    server.run()
+    assert second.result() is not None
+
+
+def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
+    """A prompt rollout its scheduler cancels (`PromptSource.cancel`, as a lookahead batch drawn again at
+    another count is, row 17628) withdraws its draw from Dew's own server (`NativeRolloutServer`), whose
+    pages a rollout submitted after it then draws in: the server steps none of the cancelled draw's budget
+    past its withdrawal, where the draw had run on unscored, holding them to its budget's end; a wait on the
+    cancelled rollout, or on a draw cancelled on the server, ends."""
+    from concurrent.futures import wait
+
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.objectives.rl.sessions import Status, Task
+    from dew.objectives.rl.sources import PromptSource
+
+    served = withdrawing_server(Sampling(temperature=0.0))
+    server = NativeRolloutServer(served)
+    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=WITHDRAWN_BUDGET)
+    cancelled, later = (Task(name, {"prompt": prompt, "record": PromptRecord()})
+                        for name, prompt in (("cancelled", (1, 2, 3, 4, 5, 6, 7)), ("later", (9, 8))))
+    try:
+        rollouts = source.submit(cancelled, 1, version=0, key=jax.random.key(0))
+        source.cancel(rollouts)
+        (drawn,) = source.submit(later, 1, version=0, key=jax.random.key(1))
+        # Drawn to its budget, no policy's EOS ending it.
+        assert drawn.result().status is Status.TRUNCATED
+        # A cancelled rollout's waiters, and a cancelled draw's, are told.
+        draw = server.submit((1, 2, 3), WITHDRAWN_BUDGET, key=2)
+        draw.cancel()
+        assert not wait([*rollouts, draw], timeout=60).not_done
+    finally:
+        source.close()
+        server.close()
+    assert served.steps < 2 * WITHDRAWN_BUDGET, served.steps
+
+
 def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
     """A greedy request (temperature 0) takes its argmax, which no top-k or min-p truncation moves, so an
     OpenAI completion takes a policy naming them and sends neither; a sampled request, which they would
-    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax."""
+    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax. A policy recording
+    its sampler's head (`Sampling.head`), which no remote engine or transformers generation config records,
+    is refused by an OpenAI-compatible completion, an Ollama one and the config's export alike, before any
+    request (row 17695: each dropped it)."""
     from openai import OpenAI
 
-    from dew.inference.clients import OpenAICompletion
+    from dew.inference.clients import OpenAICompletion, _ollama_budget
+    from dew.interop.generation_config import generation_config_of
 
+    headed = Sampling(temperature=0.0, head=4)
     with OpenAI(api_key="test") as client:
         completion = OpenAICompletion("a-model", client=client, provider="openai")
         fields = completion._parameters({"sampling": Sampling(temperature=0.0, top_k=5, min_p=0.1)})
         assert fields["temperature"] == 0.0 and not {"top_k", "min_p", "extra_body"} & fields.keys()
         for refused in (Sampling(temperature=1.0, top_k=5),
-                        Sampling(temperature=0.0, repetition_penalty=1.2)):
+                        Sampling(temperature=0.0, repetition_penalty=1.2), headed):
             with pytest.raises(ValueError):
                 completion._parameters({"sampling": refused})
+    with pytest.raises(ValueError):
+        _ollama_budget(None, 4, None, headed)
+    with pytest.raises(ValueError):
+        generation_config_of(headed)
 
 
 def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():

@@ -18,7 +18,9 @@ outside the checkout so nothing of it is importable:
 - a two-layer grouped-query decoder's jitted forward, on its default attention route, gives finite logits
   of its shape;
 - a tiny language model trains two steps through `Trainer.fit` on token
-  stores exported here, and its parameters stay finite.
+  stores exported here, and its parameters stay finite;
+- a real native Rime e-graph saturation and exact in-process HiGHS MILP solve
+  succeeds and returns a positive optimal cost.
 
 Exits nonzero on the first failure. The release workflow runs this on the
 artifact it then uploads; CI's package job runs it on every push.
@@ -89,6 +91,27 @@ with dew.kernels.use(attention="xla"):
 assert int(state.step) == 2, int(state.step)
 assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(state.variables["params"]))
 print("trained", int(state.step), "steps")
+# A real native Rime e-graph saturation + exact in-process HiGHS MILP solve inside the installed wheel.
+import _rime
+from dew._rime.algebra import TypedJobBuilder
+from dew.algebra import cost as _alg_cost, engine as _alg_engine, extract as _alg_extract
+from dew.algebra import setting as _alg_setting, terms as _alg_terms
+_closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
+    *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
+_region = _alg_terms.region(_closed)
+_target = _alg_setting.target("sm90")
+_leaves, _params = _alg_cost.region_payload(_region, _target)
+_builder = TypedJobBuilder()
+_alg_engine.emit_bundle(_builder, _region)
+_outcome = _rime.native_algebra_saturate_and_extract(
+    *_builder.build(), _region.equations, _region.depth, ["identities"], _target, "fused",
+    _leaves, _params, exact=True, exact_step_budget=0,
+    oracle_options=[("mip_rel_gap", 0.0), ("presolve", False)],
+)
+assert _outcome["verdict_telemetry"]["solved"] >= 1, _outcome["verdict_telemetry"]
+_form, _levels, *_ = _alg_extract.resolve_native_outcome(_outcome)
+assert _form is not None and float(_levels[0]["valued"]) > 0.0, _levels
+print("milp solved", _outcome["verdict_telemetry"], "cost", float(_levels[0]["valued"]))
 """
 
 

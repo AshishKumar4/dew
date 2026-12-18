@@ -195,10 +195,13 @@ def _operand(value) -> Hashable:
         # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
         # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
         return structural((type(value).__name__, _flat_fields(value)))
-    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, marks.Taken,
-                       gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
+    # A mark's class (a subclass's own: `after_walk.Stepwise`'s, a `Rare`) and an effect's are the key's
+    # already (`terms.parameter_key`'s "object" part names its class): its instance adds nothing a lowering
+    # reads. An exact type's test refused a subclass, its kernel's lowering kept by none (row 17564).
+    if isinstance(value, (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, gpu.MemoryEffect,
+                          gpu.PdlEffect, gpu._WGMMAPipelineEffect)):
         return ()
-    if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
+    if isinstance(value, (state.ReadEffect, state.WriteEffect, state.AccumEffect)):
         # The owning equation records the operand positions below in canonical order.
         return ()
     if type(value) is linear_util.WrappedFun:
@@ -272,12 +275,18 @@ def owned_body(template):
 
 
 def _hook_key(body) -> tuple[Hashable, bool]:
+    from jax._src.interpreters import partial_eval
     from jax._src.pallas.mosaic_gpu import primitives
     from jax._src.state import types as state
 
     from dew.algebra import terms
     from dew.nn import programs
 
+    # Each high-level operation (`hijax.HiPrim`: `generation.linear_map`'s, an MX decode's) expanded at its
+    # call site as JAX lowers it (`partial_eval.lower_jaxpr2`): the program the kernel's lowering runs, which
+    # the walk below checks and keys whole; its derivative and transpose rules, which no lowered body reads,
+    # stated by none (row 17655).
+    body = partial_eval.lower_jaxpr2(body) if body.is_high else body
     key = terms.parameter_key(body)
     # One walk of each program within the body, however many equations call it (the key states the calls):
     # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).

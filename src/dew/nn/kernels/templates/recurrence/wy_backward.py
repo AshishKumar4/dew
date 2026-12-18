@@ -250,13 +250,16 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
                 *((terms, terms) * call.decayed))
     # A value head's key block's products through `w` and the system, and (where decayed) its keys' own pairs.
     model = 2 * chunk * chunk * ((3 + call.decayed) * block) * group
-    grid, (streamed, once) = (blocks, call.chunks, call.heads // group), walked_once(call, tiles, _KEYED)
+    # A chunk and key head's key blocks adjacent in the launch's order (its last axis the fastest), each
+    # reading its value heads' inverse and system gradient whole, the block after its first while L2 holds
+    # them (`_query_key`'s order).
+    grid, (streamed, once) = (call.chunks, call.heads // group, blocks), walked_once(call, tiles, _KEYED)
     # Each kind's sum at its fragments' swizzle (`summed_memory`) where it lands through the products' tile,
     # else plain, as a family copying rows out of it reads it (`_keys_summed`).
     sum_tile = (summed_memory(call.family, (chunk, block)) if lands
                 else plain_memory(call.family, (chunk, block), jnp.float32))
     return launch_kernel(program, call, rows=1, out_type=out_type, grid=grid,
-                         grid_names=("blocks", "chunks", "heads"), blocks=streamed, once=once or None,
+                         grid_names=("chunks", "heads", "blocks"), blocks=streamed, once=once or None,
                          stages=_keys_stages(call), live=chunk_liveness(5 + len(prefix)), steps=group,
                          model=model, held=_keys_back_held(call, block, reading),
                          staging=(staging_tiles(call.family, held,

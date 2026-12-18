@@ -83,7 +83,7 @@ from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, d
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
-from dew.nn.backbones.looping import gathered_axes, stream_axes
+from dew.nn.backbones.loop_gathering import gathered_axes, stream_axes
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
@@ -104,6 +104,7 @@ from dew.objectives.base import (
     taken_record,
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
+from dew.objectives.lm.chunked import templated_heads
 from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
 from dew.optim_schedules import ScheduleBase, schedule_states, settable_rates, with_rates
 from dew.registry import Unrecordable
@@ -725,7 +726,7 @@ class Trainer(Generic[Loss, Effects]):
             mesh, gathered_axes(stream_axes(self.layout.axis_rules)))))
         if handed is not None:
             # A window's handed copies of its looped block, stacked over the gathered axes' devices
-            # (`looping.handed_copy`).
+            # (`loop_gathering.handed_copy`).
             copies = jax.tree.map(lambda _: stacked, handed)
             placed = dataclasses.replace(placed, compute={**(placed.compute or {}), GATHERED_COPY: copies})
         for path, tree, sites in frozen:
@@ -988,14 +989,17 @@ class Trainer(Generic[Loss, Effects]):
 
     def _loss_shape(self, state: TrainState, batch: Batch, window: int, split: int = 1, *,
                     objective: Objective[Loss, Effects], device: tuple[DeviceStep, ...]):
-        """Trace the model inputs once for both the loss and its window. Drawing uses generic kernels."""
+        """Trace the model inputs once for both the loss and its window, and whether its heads scored whole
+        would take the template's gradients tiled (`chunked.templated_heads`), which a cold fit search reads
+        before it lowers a step (`dew.training.memory.tiled_start`). Drawing uses generic kernels."""
         from dew.nn.kernels.generation import drawing
 
         loss, (variables, *rest) = traced_loss(objective, state, window, split)
         with drawing():
             records = model_shapes(device, batch)
-            program, shapes = jax.make_jaxpr(loss, return_shape=True)(variables, records, *rest)
-        return program, shapes, records
+            (program, shapes), templated = templated_heads(
+                lambda: jax.make_jaxpr(loss, return_shape=True)(variables, records, *rest))
+        return program, shapes, records, templated
 
     @contextlib.contextmanager
     def _traced_on(self, mesh: Mesh | AbstractMesh,
@@ -1031,7 +1035,7 @@ class Trainer(Generic[Loss, Effects]):
             return
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
-        warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
+        warm = functools.partial(self._evaluator().warmed, run, plan, rung, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
         run.startup.warm.start(warm)
@@ -2029,20 +2033,10 @@ class Trainer(Generic[Loss, Effects]):
         paused = not ending and pausing
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
-        if saving and (evaluation_due or scored) and checkpoints is not None:
-            # Its save landed before the evaluation scoring it, which then loses no training if it fails.
-            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
-            checkpoints.wait()
         if not ending and (evaluation_due or scored):
-            run.wait_for_evaluation(interval)
-            read_taken(self, run)
-            with run.outside_window(), run.held(), region("evaluate"):
-                ranked = plan.saved_suites(paused=paused) if scored else ()
-                names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
-                scored, state = self._evaluator().midway(
-                    run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
-                    examples=self._consumed(interval))
-                evaluation_due = scored and evaluation_due
+            evaluation_due, state = self._midway(plan, run, interval, state, shardings, position, due,
+                                                 evaluation_due=evaluation_due, scored=scored, saving=saving,
+                                                 paused=paused)
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
@@ -2115,6 +2109,49 @@ class Trainer(Generic[Loss, Effects]):
         run.taken = interval.take(run.current, loss, aux, accepted, copied(state),
                                   {} if self.rollout is None else dict(_rollout_metrics(self.rollout)),
                                   {**plan.dataset.statistics(), **interval.consumption(self._shape.examples)})
+
+    def _midway(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
+                shardings: Placement[TrainState], position, due: Sequence[str], *, evaluation_due: bool,
+                scored: bool, saving: bool, paused: bool) -> tuple[bool, TrainState]:
+        """The step's midway evaluation, of the suites `due` and those its save's scores read (`scored`),
+        after the save that lands before it where one falls (`saving`): whether it scored a due evaluation
+        (`evaluation_due`), and the state back. An evaluation of suites whose programs no warm or earlier
+        evaluation compiled at this rung compiles them on the live path, beside the step's buffers and the
+        communicators' outside XLA's pool, where no warm beside training could (`_warmed`; row 17535: an 8 x
+        B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and landed
+        first, else not run."""
+        checkpoints, current = self.checkpoints, run.current
+        ranked = plan.saved_suites(paused=paused) if scored else ()
+        names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
+        rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
+        if checkpoints is not None and (saving or run.local_due):
+            # A save due here lands before anything that may fail, the wait for a warm beside training
+            # raising its failure among them (`evaluation_faults="raise"`, row 17617): a persistent
+            # cadence's or a pause's, and a local cadence's, kept local (`_saves`).
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
+            checkpoints.wait()
+        run.wait_for_evaluation(interval)
+        live = not run.scores_compiled(rung, suites)
+        if checkpoints is not None and live:
+            # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
+            # due save above where it was one.
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
+            checkpoints.wait()
+            if live and (interval.resumable != current or checkpoints.lost(current)):
+                # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
+                # waits for one, the run training on unscored here.
+                _log.warning("step %d's evaluation would compile on the live path with no checkpoint of the "
+                             "step landed; it is not run, the next evaluation trying again", current)
+                return False, state
+        read_taken(self, run)
+        with run.outside_window(), run.held(), region("evaluate"):
+            scored, state = self._evaluator().midway(
+                run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
+                examples=self._consumed(interval))
+        if scored:
+            # Its suites' programs compiled at this rung, which later evaluations read again.
+            run.scored_compiled(rung, suites)
+        return scored and evaluation_due, state
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,

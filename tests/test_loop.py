@@ -678,8 +678,8 @@ split the step's key apart)."""
 FIRST_EXIT = "a block before its coda, its first pass's exit scored, its last two passes trained"
 SCORED_FIRST = {FIRST_EXIT: {"layers": (1, 3), "exits": (0,), "backprop_steps": 2}}
 """The loop a loss scoring its first pass's exit beside its last runs (`Loop.exits` of `(0,)`, a pass weight
-of zero at every other earlier pass), its exit run once after the passes (`looping.first_exit_apart`), its
-gradient cut to a window of two passes."""
+of zero at every other earlier pass), its exit run once after the passes (`loop_gathering.first_exit_apart`),
+its gradient cut to a window of two passes."""
 
 
 def _scored(model, *, counted: bool):
@@ -1189,8 +1189,8 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
     """Only eligible loop layers gather. Scoring every pass adds the coda and the embedding a tied head
     multiplies by. A loop passing messages gathers its block as any other, its merges held whole, each
-    read replicated, as a residual read's (`looping.summed_reads`)."""
-    from dew.nn.backbones.looping import gatherable
+    read replicated, as a residual read's (`loop_gathering.summed_reads`)."""
+    from dew.nn.backbones.loop_gathering import gatherable
 
     model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)))
     assert model.loop_gathered() is False and model.gathered_span() == (1, 3)
@@ -1286,10 +1286,10 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
 @pytest.mark.mesh(devices=4)
 def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_matrices():
     """A bf16 looped decoder over four devices reading its block gathered (`Loop.gathered`), a refinement
-    toward its best pass querying its own gathered block (`looping.query_weights`), its step one microbatch,
-    so no window hands the block, its leaves held whole, its compute copies on: the query hands each
-    matrix's copy stacked as it hands the matrix (`COPIES` at a handed path, `sharding.handed_over`), so the
-    step after the first, whose state holds the copies, runs and its loss is finite."""
+    toward its best pass querying its own gathered block (`loop_gathering.query_weights`), its step one
+    microbatch, so no window hands the block, its leaves held whole, its compute copies on: the query hands
+    each matrix's copy stacked as it hands the matrix (`COPIES` at a handed path, `sharding.handed_over`), so
+    the step after the first, whose state holds the copies, runs and its loss is finite."""
     import optax
     from token_support import repeated_token_batch
 
@@ -1999,7 +1999,7 @@ def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
 @pytest.mark.parametrize("sum_", ["reduced", "unreduced", "handed"])
 def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     """Return explicit sums to the outer mesh. Partial sums and direct gradients combine once."""
-    from dew.nn.backbones.looping import handed_copy
+    from dew.nn.backbones.loop_gathering import handed_copy
     from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import explicit_over, gathered_over, handed_over, typed_on
     from dew.training import MeshSpec
@@ -2165,14 +2165,14 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
 @pytest.mark.mesh(devices=2)
 def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
     """A gathered loop's region whose caller hands it a copy of every matrix its passes sum (`GATHERED_COPY`,
-    as an accumulating split step's window does) reads each as handed and holds no reading of a pass traced
-    to learn how its passes compute them (`looping.read_dtypes`, its readings `looping._READS`, row 16599);
-    handed none, it holds the one reading of its pass. Rows of four, which no other step here reads, so no
-    reading held before stands in for this one's, split over the two devices."""
+    as an accumulating split step's window does) reads each as handed and holds no reading of a pass traced to
+    learn how its passes compute them (`loop_gathering.read_dtypes`, its readings `loop_gathering._READS`, row
+    16599); handed none, it holds the one reading of its pass. Rows of four, which no other step here reads,
+    so no reading held before stands in for this one's, split over the two devices."""
     from dew.batch import unboxed
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
-    from dew.nn.backbones import looping
+    from dew.nn.backbones import loop_gathering
     from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import placing
     from dew.training import MeshSpec
@@ -2185,15 +2185,15 @@ def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
     def read(handed: bool) -> int:
         def loss(params, other):
             if handed:
-                other = {**other, GATHERED_COPY: looping.handed_copies(params, ("fsdp",), mesh,
+                other = {**other, GATHERED_COPY: loop_gathering.handed_copies(params, ("fsdp",), mesh,
                                                                        model.summed_reads)}
             return jnp.mean(model.apply({**other, "params": params}, ids, train=True))
 
-        held = set(looping._READS)
+        held = set(loop_gathering._READS)
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
             tree = jax.device_put(variables, layout.shardings(mesh, variables))
             jax.jit(jax.grad(loss)).trace(tree.pop("params"), tree)
-        return len(set(looping._READS) - held)
+        return len(set(loop_gathering._READS) - held)
 
     assert read(handed=True) == 0
     assert read(handed=False) == 1
@@ -2361,12 +2361,12 @@ def _steps_as_one_device(case: str, count: int | None, gathered: bool) -> None:
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     """A bf16 step over fp32 parameters in a gathered block, a layer of experts reading the keys and values
     the layer before the block published (row 16568) and a layer of a dense feed-forward, on `devices`
-    devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
-    gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
-    dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
-    added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
-    (`looping.read_dtypes`); an exchange reads each device's own experts of the copy. Each step on par with
-    one device's. Its two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+    devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it gathers each matrix every read
+    of which computes it in bf16 once, in bf16 (each bank, each attention and dense feed-forward kernel), and
+    reduce-scatters its gradient once, in fp32, every pass's partial sum added first, and the router's fp32
+    kernel, which its gate reads in fp32, moves in fp32 (`loop_gathering.read_dtypes`); an exchange reads each
+    device's own experts of the copy. Each step on par with one device's. Its two-GPU flow runs it over NCCL
+    (tests/test_gpu_models.py)."""
     from jax.core import ShapedArray
     from sharded import between_devices
 

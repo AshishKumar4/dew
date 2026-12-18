@@ -51,7 +51,7 @@ from dew.interop.families.qwen import (
 from dew.interop.layouts import ConfigLayout, ConfigPart, Nested, Route, Slot, Table, constant, one_of, unread
 from dew.interop.unread import Stored, equal
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_predictions import prediction_kind
+from dew.nn.backbones.decoder_predictions import prediction_kind, unstated_prediction_kind
 from dew.nn.engram import Engram
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers.attention import QSAAttentionMixer
@@ -170,11 +170,13 @@ def _indexer_heads(hf_config: Mapping[str, object], used: set[str], record: Deco
 
 
 def _prediction(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    """The prediction layer's own config (`mtp`), both ways with `_prediction_written`: its count the depth
-    `mtp_num_hidden_layers` states, reading the trunk's last streams (`mtp_use_hidden_state_from_layer`
-    null), a hybrid block of one layer kind (`layer_types`, `mtp_layer_type`) rotating as the trunk does
-    (`rope_theta`), its streams the trunk's where it has a depth (`mtp_hyper_connections`); a field Dew
-    builds none of refused."""
+    """The prediction layer's own config (`mtp`), read once, both ways with `_prediction_written`, where the
+    trunk's rotation is read and the kinds' mixers are not yet (`qwen_hybrid`'s `prediction`): its count
+    the depth `mtp_num_hidden_layers` states, reading the trunk's last streams
+    (`mtp_use_hidden_state_from_layer` null), a hybrid block of one layer kind (`layer_types`, its kind
+    `mtp_layer_type`, whose mixer a kind no trunk layer holds is then read too) rotating as the trunk does
+    (`rope_theta`); a field Dew builds none of refused. Its streams are the trunk's
+    (`_prediction_streams`)."""
     used.add('mtp')
     own = _records.record(hf_config.get('mtp') or {}, 'mtp')
     depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
@@ -194,33 +196,30 @@ def _prediction(hf_config: Mapping[str, object], used: set[str], record: Decoder
     if theta is not None and _records.number(theta, 'mtp.rope_theta') != record.get('rope_theta'):
         refuse(f'mtp.rope_theta={theta!r}', f"the prediction layer rotates as the trunk does, at "
                f"{record.get('rope_theta')}")
-    if depth:
-        streams = record['hyper_connections']
-        if not isinstance(streams, NativeFields):
-            refuse(f'mtp_num_hidden_layers {depth}',
-                   "the prediction layer reads the trunk's residual streams")
-        record['mtp_hyper_connections'] = streams.copy()
-        # The depth's kind left unstated where it is the one a depth takes so (`prediction_kind`).
-        types = _records.strings(record['layer_types'], 'layer_types')
-        if record.get('mtp_layer_type') == ('full_attention' if 'full_attention' in types else types[0]):
-            record['mtp_layer_type'] = None
-    return record
-
-
-def _prediction_kind(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    """The prediction layer's kind (`mtp.layer_types`, one kind for its every layer), read before the kinds'
-    mixers are (`kind_mixer`), which read a kind's fields where a layer or a prediction step is of it: a
-    depth of a kind no trunk layer holds has its mixer read too (`_prediction` leaves it unstated where it
-    is the one a depth takes so)."""
-    used.add('mtp')
-    own = _records.record(hf_config.get('mtp') or {}, 'mtp')
-    depth = _records.integer(record.get('num_nextn_predict_layers') or 0, 'mtp_num_hidden_layers')
     kinds = [_KIND_SPELLINGS.get(kind, kind) for kind in
              _records.strings(own.get('layer_types', ['full_attention'] * depth), 'mtp.layer_types')]
     if len(kinds) < depth or len(set(kinds[:depth])) > 1:
         refuse(f'mtp.layer_types={kinds!r}', f'its {depth} prediction layers are of one kind')
     if depth:
         record['mtp_layer_type'] = kinds[0]
+    return record
+
+
+def _prediction_streams(hf_config: Mapping[str, object], used: set[str], record: DecoderFields
+                        ) -> DecoderFields:
+    """A prediction layer's streams, the trunk's once read (`hyper_connections`), and its kind (`_prediction`)
+    left unstated where it is the one a depth takes so (`unstated_prediction_kind`); none where the record
+    holds no depth. It reads the record alone."""
+    if record.get('mtp_layer_type') is None:
+        return record
+    streams = record['hyper_connections']
+    if not isinstance(streams, NativeFields):
+        refuse(f"mtp_num_hidden_layers {record.get('num_nextn_predict_layers')}",
+               "the prediction layer reads the trunk's residual streams")
+    record['mtp_hyper_connections'] = streams.copy()
+    types = _records.strings(record['layer_types'], 'layer_types')
+    if record['mtp_layer_type'] == unstated_prediction_kind(types):
+        record['mtp_layer_type'] = None
     return record
 
 
@@ -241,16 +240,17 @@ _KIND_SPELLINGS = {'qwen_sparse_attention': 'full_attention'}
 
 
 QWEN4_EXP_CONFIG = ConfigLayout(
-    # The prediction layer's count and kind first, which the kinds' mixers read beside the layers' own.
+    # The prediction layer's count first; its own config (the module doc) where the trunk's rotation is
+    # read, before the kinds' mixers, which read its kind beside the layers' own.
     single_depth('mtp_num_hidden_layers'),
-    ConfigPart(_prediction_kind, lambda model: {}),
     # Every layer routes its MLP, so the block's width is the experts'. Qwen4ExpTextConfig spells its
     # attention layers either way (configuration_qwen4_exp.py:180-184).
     qwen_hybrid(spelling=DecoderSpelling(qk_norm=True, scale_after_cast=False,
                                          keys={'intermediate_size': 'moe_intermediate_size'},
                                          kinds=_KIND_SPELLINGS),
                 delta_net=ConfigLayout(DELTA_NET_FIELDS, ConfigPart(_output_gate, lambda mixer: {
-                    'output_gate_type': mixer.output_gate_type}))),
+                    'output_gate_type': mixer.output_gate_type})),
+                prediction=ConfigPart(_prediction, _prediction_written, keys=('mtp',))),
     ConfigPart(_indexer_heads, lambda model: {'indexer_kv_heads': 1}),
     kind_mixer('full_attention', 'qsa_attention', QSAAttentionMixer,
                ConfigLayout(*(integer(name, name) for name in _QSA_FIELDS))),
@@ -260,10 +260,10 @@ QWEN4_EXP_CONFIG = ConfigLayout(
            lambda model: model.hyper_connections),
     qwen_experts(count=512, top_k=10, width=512, shared=512, normalized=True, scheduled=False),
     ConfigPart(_engram, _engram_written),
-    # The prediction layer (the module doc), over the streams; the cache's slot count transformers derives
-    # from the PLE (configuration_qwen4_exp.py:172), and the delta net's state dtype, Dew's fp32 already (as
-    # Qwen3.5's, `QWEN35_TEXT`).
-    ConfigPart(_prediction, _prediction_written, keys=('mtp',)),
+    # The prediction layer's streams, the trunk's; the cache's slot count transformers derives from the PLE
+    # (configuration_qwen4_exp.py:172), and the delta net's state dtype, Dew's fp32 already (as Qwen3.5's,
+    # `QWEN35_TEXT`).
+    ConfigPart(_prediction_streams, lambda model: {}),
     inert('mtp_use_dedicated_embeddings', 'the released prediction layer shares embeddings and head',
           neutral=False),
     unread('number_of_conv_states', 'mamba_ssm_dtype'),

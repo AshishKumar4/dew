@@ -19,6 +19,7 @@ from dew.nn.kernels.templates import axes, refusals
 
 from . import generation, targets, tuning
 from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides, walked_rows
+from .grouped_mosaic_registers import consumer_registers
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -88,29 +89,6 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
         return None  # a dense hook's tile of a call of no rows (`dense_hook_shape`): no value's work
     work = emission.emitted(jaxpr, 1, None, forms=hook_forms(family)).fixed
     return cost.repeated(work, 1 / (rows * columns))
-
-
-def _held_tiles(hooks: Hooks) -> int | None:
-    """The most tiles a launch's prologue holds at once (`hooks.held_tiles`: each side tile read at its first
-    use, `hooks.lazily_called`), traced at the tile its launch's key traces it at (`TRACED_TILE`), once a
-    kernel call's making; None where no tile calls it (`locality.tile_callable`)."""
-    from dew.nn import programs
-
-    from .grouped_launch import hook_operands
-    from .templates.gemm.hooks import held_tiles
-    from .templates.gemm.locality import tile_callable
-    from .templates.hooks import TRACED_TILE
-
-    if hooks.prologue is None or not tile_callable(hooks.prologue):
-        return None
-
-    def counted() -> int:
-        hook = hooks.before()
-        with programs.meshless():
-            return held_tiles(hook, hook_operands(hook, hooks.prologue_axes, hooks.prologue_dtypes, 1,
-                                                  TRACED_TILE))
-
-    return tuning.once_a_call(hooks, ('held tiles',), counted)
 
 
 def _rows_bytes(ba) -> int:
@@ -408,174 +386,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return mosaic_gpu.launch_roles(config, family, self.rewritten(ba, family), self.KERNEL)
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
-        # Consumer live set (`resources.tile_registers`) beside max non-overlapping phase (staged/prologue/
-        # merge/epilogue); compile gate tests actual launch/residency caps (`compiling.compiled`).
-        from .templates import across, resources, stores, swizzling
-        from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import column_local
-
-        dtype = ba.arguments['tokens'].dtype
-        family = self.launch_family(ba, config, target)
-        columns = pricing.tile_columns(config, family)
-        block = (config.block_m, columns, config.block_k)
-        if not family.budgets_registers or targets.tpu(target):
-            return None
-        stored = _stored_dtypes(ba)
-        hooks = ba.arguments['hooks']
-        # The columns its epilogue reads out at once (`pricing.read_out_columns`, its kernel's `read_out`): a
-        # tensor-memory accumulator's consumer loads those alone, both accumulators of a pair alike; one held
-        # in registers stays whole, and an exact sum's promotion reads the issuer's native chunk (row 14311).
-        native = family.chunk_columns(columns)
-        read = pricing.read_out_columns(family, columns, config.staging,
-                                        quantized.forms_of(hooks.out_forms, stored),
-                                        local=hooks.epilogue is not None and column_local(hooks.after()))
-        held_columns = min(native, read) if self._reads_out_narrow(family, columns) else native
-        plain = resources.tile_registers(family, config.sharing, block, dtype,
-                                         accumulator_columns=held_columns, stored=stored,
-                                         rhs_transposed=self._matrix_transposed(ba),
-                                         lhs_retained=ba.arguments.get('paired') is not None)
-        if not self.STAGED_ROWS:
-            plain += pricing.prefetch_registers(family, config, ba=ba, target=target)
-        elif not merging:
-            # A merging tail's walk is no dense call's stated one, so it prefetches nothing (`tgmm`).
-            plain += pricing.tgmm_prefetch_registers(family, config, ba=ba, target=target)
-        plain += pricing.bounded_registers(family, config, dtype, dense=bool(ba.arguments.get('dense')),
-                                           staged_rows=self.STAGED_ROWS)
-        if (self.STAGED_ROWS and family.feeds_itself and family.operands_in_registers
-                and (self._steps(ba, config, family, tailed=merging) or 0) > 1):
-            # A consumer-fed bundle's kernel gradient whose walk states its steps (static trips, a dense
-            # call's untailed walk, `mosaic_tgmm.tgmm_states_steps`) and has a step after its first holds
-            # that next step's right block beside a step's fragments, as its compiled kernels do; its
-            # grouped walk, its trips traced, holds none.
-            cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
-            plain += -(-config.block_k * columns * cotangent // (4 * resources.THREADS))
-        accumulator = -(-config.share * columns // resources.THREADS)
-        # Kernel gradient prepares its depth half of each step's rows stage (`_staged_halves`, row 3117).
-        staged = rewritten = 0
-        if self.STAGED_ROWS and not family.operands_in_registers and not family.tensor_columns(columns, 1):
-            chunk = stores.output_staging(
-                columns, stored, config.staging, piece=family.chunk_columns(columns))[0]
-            tgmm_tiles = [((1,), jnp.int32)] * 6 + [((config.share, chunk), stored[0])]
-            plain += family.scalar_registers(tgmm_tiles) - family.scalar_registers()
-        if self.STAGED_ROWS and not family.operands_in_registers and not self.unstaged(ba):
-            words = -(-config.block_k * config.block_m // config.warpgroups * jnp.dtype(dtype).itemsize
-                      // 4 // resources.THREADS)
-            atom = (config.block_k, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES))
-            tiles = [((config.block_k, config.block_m // config.warpgroups), dtype)] + [(atom, dtype)] * 3
-            rewritten = family.scalar_registers(tiles) - family.scalar_registers()
-            staged = max(0, words - family.scalar_registers()) + rewritten
-        prologue = self._prologue_registers(ba, config, target)
-        prologue += rewritten if prologue else 0
-        if (prologue and config.warpgroups == 1 and self.STAGED_ROWS and not family.operands_in_registers
-                and not family.rewrites_in_persist and not self.unstaged(ba)):
-            # One consumer prepares each step whole (`mosaic_tgmm._staged_halves`): beside its rewrite it
-            # zeroes the neighbouring groups' rows of the cotangent's every atom, no other consumer to meet
-            # halfway (`_zero_neighbours_of`'s aligned skip), the cotangent stage held with the prologue's.
-            # Under JAX 0.12.1.post4 an H100's gated kernel gradient at 64 x 256 so spilled past its model,
-            # where 64 x 128 one consumer, the unhooked 64 x 256 and two consumers' 128 x 256 (each the same
-            # share of rows) compiled spill-free (row 14297).
-            cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
-            prologue += -(-config.block_k * config.block_n * cotangent // (4 * resources.THREADS))
-        merged = min(accumulator, across.MERGED_REGISTERS) if merging else 0
-        rewrite_role = self._prologue_rewritten(ba, family)
-        phases = [staged, 0 if rewrite_role else prologue, merged,
-                  self._epilogue_registers(ba, config, stored, target)]
-        rewrite_need = family.scalar_registers() + prologue if rewrite_role else 0
-        held_second = -(-config.share * held_columns // resources.THREADS)
-        paired = ba.arguments.get('paired') is not None
-        second = held_second if paired else 0
-        # A paired hook read out of tensor memory a chunk at a time (`Tcgen05Issuer.chunks`) runs on one chunk
-        # of both accumulators while the next chunk's are loaded: under JAX 0.12.1.post4's ptxas an sm100
-        # SwiGLU pair at 128 x 128 (two chunks of 64) spilled past its register model, where one chunk (128 x
-        # 64), the unhooked pair at two and the pair read out 32 columns at a time compiled spill-free.
-        loading = 2 * held_second if paired and hooks.epilogue is not None and read < columns else 0
-        plain += second + loading
-        if ba.arguments.get('exact_sums') and family.sums_in_persist:
-            chunk = -(-config.share * native // resources.THREADS)
-            return max(2 * chunk + resources.CONTROL_REGISTERS, plain + max(phases), rewrite_need)
-        if ba.arguments.get('exact_sums'):
-            held = plain + (accumulator if family.operands_in_registers else 0)
-            # An fp32 product's rows' parts are held beside both sums as its step's products run (`_formed`).
-            parts = prologue if self._formed(ba) is not None else 0
-            return max(2 * (accumulator + second) + parts + resources.CONTROL_REGISTERS, held + max(phases),
-                       rewrite_need)
-        return max(plain + max(phases), rewrite_need)
-
-    def _reads_out_narrow(self, family: mosaic.Family, columns: int) -> bool:
-        """Whether the launch's finish reads its tensor-memory accumulators out at a hook's narrowed read-out
-        (`hooks.read_out`, `mosaic_gpu._finished`), which its register model then holds (row 14311): a
-        product's on a family keeping them in tensor memory; a kernel gradient's finish reads its issuer's
-        native chunks whatever its hook (`mosaic_tgmm._stored_chunks`)."""
-        return not self.STAGED_ROWS and bool(family.tensor_columns(columns, 1))
-
-    def _prologue_registers(self, ba, config: tiling.Tiles, target=None) -> int:
-        """A prologue's transform of a consumer's share of the rows' stage: that share and each side tile of
-        its shape widened to fp32 as the hook computes them, and its result in the stage's dtype (as
-        sm90's compiles of a norm's, a cast's and SwiGLU's gate tile held them). Vector
-        sides are a share's broadcasts, held within it. The forward's products take the result from
-        registers (`mosaic_gpu._gmm_step`), each step's held until its products are done, so beside it each
-        step its family keeps in flight (`Family.in_flight`) still holds its own; the kernel gradient
-        rewrites its stage (`STAGED_ROWS`) and holds none; a family's own role rewriting it
-        (`_prologue_rewritten`) transforms a role's rows of the stage at a time (`mosaic_gpu._prologue_stage`)
-        and holds none past it; an fp32 product's rows' parts (`_formed`) as its value, past its step none."""
-        from .templates import resources
-        from .templates.axes import held as held_axes
-        from .templates.gemm import pricing
-        from .templates.gemm.locality import effective_hooks
-
-        hooks, formed = ba.arguments['hooks'], self._formed(ba)
-        if hooks.prologue is None and formed is None:
-            return 0
-        # Its tile and side tiles, as many as its program holds at once where fewer (`_held_tiles`: a sum of
-        # many ranges, each read at its first use).
-        tiles = 1 + sum(len(held_axes(axes)) > 1 for axes in hooks.prologue_axes)
-        tiles = min(tiles, _held_tiles(effective_hooks(ba)) or tiles)
-        stored = jnp.dtype(ba.arguments['tokens'].dtype).itemsize if formed is None else 2 * formed
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        rewritten = self._prologue_rewritten(ba, family)
-        # A role's rows of the stage at a time: a product's `[rows, depth]`, a gradient's `[rows, width]`.
-        share = (family.rewriting.role_rows * (config.block_m if self.STAGED_ROWS else config.block_k)
-                 if rewritten else config.share * config.block_k)
-        in_flight = 0 if self.STAGED_ROWS or rewritten or formed is not None else family.in_flight
-        # A family whose products read registers casts the result into its left operand's fragments
-        # (`MmaIssuer._left`) beside the result itself: a cast forward on sm80 at 64 x 128 x 64 spilled under
-        # a cap its model, without the cast's copy, held enough.
-        copies = 1 + in_flight + (family.operands_in_registers and not self.STAGED_ROWS)
-        return -(-share * (tiles * 4 + copies * stored) // (4 * resources.THREADS))
-
-    def _epilogue_registers(self, ba, config: tiling.Tiles, stored: tuple, target=None) -> int:
-        """The epilogue's values beyond the mainloop's held set, delegated to `pricing.epilogue_registers`
-        (row 11982)."""
-        from .templates.axes import held as held_axes, run_index
-        from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import epilogue_live_registers, read_out
-
-        hooks = ba.arguments['hooks']
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        columns = pricing.tile_columns(config, family)
-        if hooks.epilogue is None:
-            return pricing.epilogue_registers(family, config.share, columns, stored, staging=config.staging)
-        out_dtypes = hooks.out_dtypes or stored
-        forms = quantized.forms_of(hooks.out_forms, out_dtypes)
-        hooked = read_out(family, (config.share, columns), out_dtypes, forms, config.staging, hooks.after())
-        # A column side's slice the hook reads beside each read-out (row 14311); a pair's allowance whole.
-        sliced = (hooked.columns if hooked.columns is not None and self._reads_out_narrow(family, columns)
-                  else columns)
-        vectors = sum(family.column_registers(sliced, side.dtype)
-                      for side, axes in zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
-                                            strict=True) if held_axes(axes) == ('columns',))
-        vectors += family.column_registers(columns, jnp.float32) if hooks.accumulators > 1 else 0
-        # A `runs` side's runs together one tile (`axes.run_axis`: each a `runs`-th of its columns).
-        tiles = tuple(side.dtype for side, axes in zip(ba.arguments.get('epilogue_operands', ()),
-                                                       hooks.epilogue_axes, strict=True)
-                      if len(held_axes(axes)) > 1 and run_index(axes) == 0)
-        traced = epilogue_live_registers(hooks, family, config, out_dtypes, target)
-        # A reduced or summed output's write masks the slices a block's columns touch, a chunk at a time.
-        written = quantized.written_registers(forms, config.share, (config.staging or (columns,))[0],
-                                              family.sliced_columns)
-        return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
-                                          tiles=tiles, has_hook=True, staging=config.staging,
-                                          hooked=hooked.columns, traced=traced, written=written)
+        # A consumer thread's registers at `config` (`grouped_mosaic_registers.consumer_registers`).
+        return consumer_registers(self, ba, config, merging=merging, target=target)
 
     def _step_sizes(self, ba) -> tuple[int, ...] | None:
         del ba
@@ -680,7 +492,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 and (not tabled or (family.gathers_rows and family.gathers_alone))
                 and (family.issues_in_consumers or not prepared)
                 and (family.takes_prologue_tiles or not _prologue_tiled(ba))
-                and (family.takes_pairs or ba.arguments.get('paired') is None))
+                and (family.takes_pairs or ba.arguments.get('paired') is None)
+                and (family.takes_exact_sums or not ba.arguments.get('exact_sums')))
 
     @abc.abstractmethod
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
@@ -752,11 +565,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs as its epilogue reads them out: a column-local hook
-        (`hooks.ColumnLocal`) reading tensor memory a narrower chunk of each tile it holds
-        (`pricing.hook_staging`: its accumulators and its side tiles of the tile's shape), where the call
-        takes the tile so (`candidate`: a grouped call's rows stored from its group's first take whole
-        128-byte rows, row 14182); then outputs a form reduces a block a chunk (`quantized.formed`); then, a
-        plain walk's, chunks that divide its block's parts (`_parts_staged`)."""
+        (`hooks.ColumnLocal`) reading tensor memory a narrower chunk of each tile it holds, as narrow as its
+        live set asks (`_read_out`, `pricing.hook_stagings`), where the call takes the tile so (`candidate`);
+        then outputs a form reduces a block a chunk (`quantized.formed`); then, a plain walk's, chunks that
+        divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import column_local
@@ -767,10 +579,24 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            if ((staging := pricing.hook_staging(tile, family, held, forms)) is not None
-                    and self.candidate(ba, narrowed := dataclasses.replace(tile, staging=staging), target)):
-                tile = narrowed
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
+
+    def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
+        """`tile` at the widest of a column-local hook's `stagings` (`pricing.hook_stagings`, None its own)
+        the call takes (`candidate`) whose consumer's registers hold the hook's traced live set there
+        (`_registers`, `hooks.epilogue_live_registers`; `_holds`), else the narrowest it takes: the read-out
+        narrowed as far as the hook's own work asks, not its tiles' count alone."""
+        taken = None
+        for staging in stagings:
+            config = tile if staging is None else dataclasses.replace(tile, staging=staging)
+            if staging is not None and not self.candidate(ba, config, target):
+                continue
+            taken = config
+            ran, at = self._ran(ba, config, target)
+            if self._holds(ran, at, self._registers(ran, at, merging=False, target=target), target):
+                break
+        return tile if taken is None else taken
 
     def _parts_staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs in chunks that divide its block's parts (`allocations.parts_staging`)
@@ -1053,18 +879,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
                                       turns_walk=turned, fits=fits, placed=placed)
 
-        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
-        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken; a gathered
-        # call's pair's and one CTA's tiles each, its pair's products' too (a fused gate and up's), the one
-        # its walk prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most
-        # 256 columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection
-        # priced 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie.
+        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
+        # CTA's 64-row layouts first where they fill no 128-row one (`derivation.paired_first`), each its own
+        # derivation, the first that holds a tile taken; a gathered call's pair's and one CTA's tiles each,
+        # its pair's products' too (a fused gate and up's), the one its walk prices less (a pair's CTA gathers
+        # its rows once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512
+        # at one turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128,
+        # 317 on one CTA's 128 x 512), the pair's of a tie.
         apart = call.arguments.get('beside') or call.arguments.get('chained')
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
                   if self._gathered(ba) is not None and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
-            for tried in derivation.paired_first(layouts, rows):
+            for tried in derivation.paired_first(layouts, rows, narrower=True):
                 if (tile := derive(tried)) is not None:
                     tiles.append(tile)
                     if ranked is None:
@@ -1079,11 +906,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tiles in (`derivation.derived`'s `units`)."""
         from .templates.axes import held as held_axes
 
-        by_axis = self.BLOCKS
         units = {'block_m': 1, 'block_n': 1, 'block_k': 1}
         hooks = ba.arguments['hooks']
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
         for name, axes_of in sides:
+            by_axis = self.side_blocks(name)
             for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True):
                 if len(held_axes(side_axes)) == 1 and held_axes(side_axes)[0] in by_axis:
                     block = by_axis[held_axes(side_axes)[0]]
@@ -1152,13 +979,17 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return resources.plan([launch], family, target, programs=tile.programs) is not None
 
     def _stated(self, ba, config: tiling.Tiles, target) -> dict:
-        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop, and
-        its shared bytes at that tail: one plan (`_tail`) of the call as it runs (`_ran`)."""
+        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop, its
+        shared bytes at that tail and its scale loads: one plan (`_tail`) of the call as it runs (`_ran`), and
+        one allocation (`_allocations`) its bytes count and its emission reads (`Allocations.scale_loads`)."""
         ran = self._ran(ba, config, target)
         registers, plan = self._tail(ba, config, target, ran)
-        shared = None if registers is None else self._staged_bytes(ba, config, target, ran,
-                                                                   tailed=plan is not None)
-        return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared}
+        with generation.as_target(target):
+            allocated = self._allocations(ran[0], ran[1], self.launch_family(ran[0], ran[1], target))
+        shared = (None if registers is None else
+                  self._staged_bytes(ba, config, target, ran, tailed=plan is not None, allocated=allocated))
+        return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared,
+                'scale_loads': allocated.scale_loads}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
         """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
@@ -1292,35 +1123,25 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         whole = bool(ba.arguments.get('dense')) or (ba.arguments.get('scatter') is None and (
             row_tiles.whole_tiles(ba.arguments['sizes'], config.block_m * config.cluster)))
         if not self._granular(ba, config, family, target) or config.staging_refusal(
-                outputs, family.specialized(config.share, columns),
-                first=None if self._stores_group_rows(staged, family) and not whole else 0,
-                extent=self._output_rows(staged, config, family)) is not None:
+                outputs, family.specialized(config.share, columns)) is not None:
             return False
         if config.warpgroups > family.consumers and not _stages_for(family, outputs, config):
             return False
-        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(hooks.out_forms, config,
-                                                                                  whole=whole)):
+        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
+                hooks.out_forms, config, whole=whole, scattered=ba.arguments.get('scatter') is not None)):
             return False
         if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
                                    family):
             return False
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
-        vectors = {(axis, jnp.dtype(side.dtype)) for name, axes_of in sides
+        vectors = {(self.extents(config, name)[axis], jnp.dtype(side.dtype)) for name, axes_of in sides
                    for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)
                    if len(held_axes(side_axes)) == 1 for axis in held_axes(side_axes)}
         # A vector's block along its axis is at most one copy's and whole units of its family's
         # (`mosaic.Transport.vector_unit`).
         extent = family.copy_extent
-        return all((extent is None or self.extents(config)[axis] <= extent)
-                   and self.extents(config)[axis] % family.vector_unit(dtype) == 0
-                   for axis, dtype in vectors)
-
-    def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
-        """The rows of the call's outputs a tile's transposed output stores its shares over
-        (`Tiles.staging_refusal`'s `extent`) as a launch at `config` allocates them: a product's
-        (`MosaicGmm`); None where its outputs take no transposed form."""
-        del ba, config, family
-        return None
+        return all((extent is None or block <= extent) and block % family.vector_unit(dtype) == 0
+                   for block, dtype in vectors)
 
     @property
     def _scaled(self) -> bool:
@@ -1333,14 +1154,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether the call carries scales a pair's product refuses (`mosaic_gpu.pair_refuses`' `scaled`):
         `_scaled`'s, but those a launch's pair streams."""
         return self._scaled
-
-    def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
-        """Whether the call's tile stores each group's rows by TMA from its group's first, a row known only
-        as it runs (`mosaic_gpu._stored_rows`): a grouped product's on a family staging its outputs in chunks
-        it stores by TMA (`Transport.stores_chunks`, `stores.staged_chunks`), not a dense one's (from row 0),
-        nor a scattered one's (its rows landing a lane at a time), nor one through registers (`CpAsync`)."""
-        return (family.stores_chunks and not ba.arguments.get('dense')
-                and ba.arguments.get('scatter') is None)
 
     def _pingpong_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a ping-pong tile (`Tiles.pingpong`) is one the launch does not run: on a family that takes
@@ -1538,28 +1351,28 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The kernel's own shared bytes at `config` (`_staged_bytes`), at the tail of the one plan of the
         call as it runs (`_ran`, `_tail`)."""
         ran = self._ran(ba, config, target)
-        plan = self._tail(ba, config, target, ran)[1]
-        return self._staged_bytes(ba, config, target, ran, tailed=plan is not None)
+        tailed = self._tail(ba, config, target, ran)[1] is not None
+        return self._staged_bytes(ba, config, target, ran, tailed=tailed)
 
-    def _staged_bytes(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool) -> int:
-        # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
-        # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
-        # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
-        # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it reuse
-        # shared memory; persistent rings and output staging live together. `planned` and `tailed`, the call
-        # as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
+    def _staged_bytes(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool,
+                      allocated=None) -> int:
+        # The kernel's own allocations at `config` (`allocations.Allocations`, `allocated` where given) as
+        # Mosaic's resource estimate counts them (`resources.shared_bytes`): stages, side and output staging,
+        # every barrier (at a block's edge, a Hopper tile's alone took it 128 bytes past), a scoped walk and
+        # the output staged after it sharing memory; the call as it runs (`planned`), its tail where `tailed`.
         from .templates import resources
 
         family = self.launch_family(ba, config, target)
         ran, tile = planned
         ran_family = self.launch_family(ran, tile, target)
         steps = self._steps(ran, tile, ran_family, tailed=tailed)
-        scope = self._scope(ran, tile, ran_family, steps, target)
+        scope = self._scope(ran, tile, ran_family, steps, target, allocated and (lambda *_: allocated))
         return resources.shared_bytes(family, scope(config.stages))
 
-    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target) -> Callable:
-        """The launch's allocations at a ring depth (`_allocations`) on `family`, `steps` deep, the call as
-        it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
+    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target,
+               allocated: Callable | None = None) -> Callable:
+        """The launch's allocations at a ring depth (`_allocations`, or `allocated`'s) on `family`, `steps`
+        deep, the call as it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts."""
 
         from .templates.gemm.hooks import epilogue_scratch
         from .templates.gemm.locality import effective_hooks
@@ -1568,7 +1381,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
-            allocations = dataclasses.replace(self._allocations(ba, staged, family),
+            allocations = dataclasses.replace((allocated or self._allocations)(ba, staged, family),
                                               carried=bool(ba.arguments.get('exact_sums')))
             # Its family's scratch as `target` holds it (a TPU core's copy of a deep left block is a v5e's,
             # `mosaic_tpu._copied`), whatever target the call is priced under: one bundle serves every TPU.
@@ -1592,10 +1405,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     BLOCKS: ClassVar[dict[str, str]]
     """Each launch axis's block field of a tile (`extents`, `_vector_units`)."""
 
+    EPILOGUE_BLOCKS: ClassVar[dict[str, str] | None] = None
+    """Its epilogue sides' axes' block fields (a kernel gradient's, `sides.GRADIENT_AXES`), or `BLOCKS`."""
+
     @classmethod
-    def extents(cls, tile: tiling.Tiles) -> dict:
-        """The block each launch axis takes at `tile`."""
-        return {axis: getattr(tile, block) for axis, block in cls.BLOCKS.items()}
+    def side_blocks(cls, operands: str) -> dict[str, str]:
+        """Each axis's block field of a tile as the side operands of `operands` (`prologue_operands`,
+        `epilogue_operands`) lie on them: its epilogue's `EPILOGUE_BLOCKS` where stated, else `BLOCKS`."""
+        return (cls.EPILOGUE_BLOCKS if operands == 'epilogue_operands' else None) or cls.BLOCKS
+
+    @classmethod
+    def extents(cls, tile: tiling.Tiles, operands: str = 'prologue_operands') -> dict:
+        """The block each axis of `operands`' sides takes at `tile` (`side_blocks`)."""
+        return {axis: getattr(tile, block) for axis, block in cls.side_blocks(operands).items()}
 
     def _programs(self, config: tiling.Tiles, target) -> int:
         """The programs the persistent kernel's schedule spreads its tiles over: the tile's programs on each
@@ -1654,6 +1476,10 @@ class MosaicGmm(_Mosaic):
                         quantized.forms_of(hooks.out_forms, stored), config.staging, hooks.after()).columns
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        return self._allocated(ba, config, family, None)
+
+    def _allocated(self, ba, config: tiling.Tiles, family, scale_loads) -> allocations.Allocations:
+        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them (none of its own)."""
         from .templates.gemm import allocations, quantized
 
         hooks, stored, formed = ba.arguments['hooks'], _stored_dtypes(ba), self._formed(ba)
@@ -1666,7 +1492,7 @@ class MosaicGmm(_Mosaic):
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
             dtypes=stored, forms=quantized.forms_of(hooks.out_forms, stored),
             read=self._read(ba, config, family), paired=ba.arguments.get('paired') is not None,
-            step_scaled=self.STEP_SCALED,
+            step_scaled=self.STEP_SCALED, scale_loads=scale_loads,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
             whole=self._whole(ba, config, family), parts=self._parts(ba, config, family), ranges=hooks.ranges)
@@ -2002,6 +1828,7 @@ class MosaicGmm(_Mosaic):
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
         (`_operand_bytes`)."""
+        from .templates import rings
         from .templates.gemm import mosaic_gpu, pricing, row_tiles
 
         _, depth, width = self._generated_extents(ba)
@@ -2038,7 +1865,12 @@ class MosaicGmm(_Mosaic):
                 held = rows
             else:
                 active = min(groups, rows)
-                operand_bytes = depth * active * (tile.block_m * itemsizes[0] + width * itemsizes[1])
+                # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
+                flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
+                live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
+                                                  rows=rows, groups=groups, **flags)
+                read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
+                operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width

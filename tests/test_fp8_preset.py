@@ -652,7 +652,7 @@ def test_a_recipe_projection_of_decode_rows_maps_them_on_every_axis_splitting_th
 
 
 def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_share_of_each_group():
-    """Row 4859: `projections._local_sizes`, cutting sizes that count every device's rows to its share.
+    """Row 4859: `projections.local_sizes`, cutting sizes that count every device's rows to its share.
     Integers: every quantization and sum exact."""
     rng = np.random.default_rng(31)
     sizes = np.asarray([300, 0, 450, 150])

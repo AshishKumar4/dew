@@ -23,7 +23,7 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
     """The words `[B, W, Q]` (int32, bit `b` of word `w` key `32 w + b`) of a selection `chosen` `[B, Q, T]`:
     key `k`'s bit its entry's choice (`entry` `[B, 32 W]`, outside `[0, T)` none), or within its query's own
     run (`own` `[B, Q, 2]`, where given), and where `documents` `([B, Q], [B, 32 W])` are given, only for the
-    queries of its id, a key of id 0 none's (`sparse_selection._row_selected_bits`' bits)."""
+    queries of its id, a key of id 0 none's (`sparse_selection._packed_xla`'s bits)."""
     rows, queries, entries = chosen.shape
     words = entry.shape[-1] // 32
     operands = (chosen.astype(jnp.int8), entry.astype(jnp.int32),

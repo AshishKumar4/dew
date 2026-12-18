@@ -24,6 +24,7 @@ likelihood, which only the trainer's rescoring has.
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -345,11 +346,34 @@ def check_ending(tokens: Sequence[int], terminated: bool, sampling: Sampling) ->
                          "stop strings, and this policy has no stop strings")
 
 
+def counted(call: Callable, passes: int | None, what: str) -> dict[str, int]:
+    """The keywords a call into `what` (a policy's draws, a session source's or a rollout server's `submit`,
+    each a protocol an implementation written before a looped model's counts may hold without
+    `loop_passes`) takes for a looped model's count of `passes`: none where no count is set, so such an
+    implementation takes the call as it always did; `loop_passes` where one is, refused (`TypeError`, at the
+    call admitting the counted request) where `call` takes no such keyword: it names `loop_passes` as a
+    keyword, or names none and takes any keywords; a positional-only `loop_passes` takes none, the keyword
+    passing it by into the others (row 17569: a default rollout passed `loop_passes=None` to every one and
+    failed on such an implementation)."""
+    if passes is None:
+        return {}
+    parameters = inspect.signature(call).parameters
+    named = parameters.get("loop_passes")
+    keyword = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    if not (named.kind in keyword if named is not None
+            else any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
+        raise TypeError(f"a request at {passes} passes of a looped model needs {what} that takes "
+                        f"loop_passes by keyword; {call!r} takes none")
+    return {"loop_passes": passes}
+
+
 class RolloutServer(Protocol):
     """Samples continuations of token prompts under a versioned policy whose weights can be reloaded.
 
     `submit` returns a future without waiting for generation, at a looped
-    model's `loop_passes` where given (`Draw.loop_passes`). `load`
+    model's `loop_passes` where given (`Draw.loop_passes`); cancelling it
+    withdraws the draw where the server can (Dew's own, `NativeRolloutServer`,
+    frees its slot and its pages). `load`
     replaces the served weights and sets `version`, and draws submitted
     after it report that version.
     """
@@ -480,7 +504,8 @@ class NativeRolloutServer:
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None) -> Future[Draw]:
         """Queue one draw and return its future, at a looped model's `loop_passes` where given
-        (`Server.submit`'s).
+        (`Server.submit`'s). Cancelling the future withdraws the draw (`Server.cancel`): one waiting never
+        seats, and one running gives its slot and its pages back at the server's next step.
 
         A request the server refuses raises here, and the other requests keep
         running.
@@ -522,7 +547,16 @@ class NativeRolloutServer:
                 return
             settled(future, draw)
 
+        def withdrawn(done: Future[Draw]) -> None:
+            # Cancelled by its caller (a rollout its scheduler cancelled, `PromptSource.cancel`): this owner
+            # of the future tells its waiters (`concurrent.futures.wait` counts a cancelled future done once
+            # told), and withdraws its request from the server, which no later step settles here.
+            if done.cancelled() and self._claimed(done):
+                done.set_running_or_notify_cancel()
+                server.cancel(ticket)
+
         ticket.add_done_callback(resolve)
+        future.add_done_callback(withdrawn)
         return future
 
     def _claimed(self, future: Future[Draw]) -> bool:

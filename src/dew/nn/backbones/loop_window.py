@@ -32,7 +32,8 @@ from dew.layout import coordinates as build_coordinates
 
 from ..dropout import adapter_dropout
 from ..inputs import AttentionMetadata
-from ..kv_cache import AdmittedRows
+from ..kv_cache import AdmittedRows, holding
+from ..kv_retention import kept_rows
 from ..pass_rules import (
     exit_buffers,
     exits_filled,
@@ -69,7 +70,8 @@ def counted_passes(looped, x, bank, passes, walk=None):
     cache its passes share as the first pass found it (`SharedPassView`, an operand of the switch); a token
     past its count taking no part in either. The state, bank and publications of the last pass each count
     reaches, every entry of a pass it does not as it stands, and of a shared cache each row's last pass's
-    (`_Passes.kept_rows`): one program for every count.
+    (`kv_retention.kept_rows`, the later passes writing no entry of a row past its count, `kv_cache.holding`):
+    one program for every count.
 
     A sampled loop's walk (`walk`, `(first, plan, rows, reads)` of `_Passes.sampled`, `bank` its `(latest,
     slope)`) runs the whole plan so, each evaluation at its own time reading its point of the walk and
@@ -79,7 +81,9 @@ def counted_passes(looped, x, bank, passes, walk=None):
     model, shared = looped.model, looped.shared
     own = jnp.ndim(passes) > 0
     counts = _token_counts(looped.inputs, passes, x.shape[1]) if own else passes
+    bound = _counted_bound(looped.inputs, counts) if own else passes
     kept = looped.block_cache(model) if shared is not None and own and looped.decode else None
+    retains = kept is not None
     entering = None if shared is None else shared.entering
 
     def skip(module, carry):
@@ -87,8 +91,10 @@ def counted_passes(looped, x, bank, passes, walk=None):
     carry = ((x, bank, looped.left), entering)
     for step in range(1, looped.loop.steps):
         reached = step < counts if own else None
+        # Under a cache its passes share, each row past its count writes none of this pass's entries.
+        past = passes <= step if retains else None
 
-        def run(module, carry, step=step, reached=reached):
+        def run(module, carry, step=step, reached=reached, past=past):
             (held, entering), exited, normed = carry, None, None
             x, bank, left = held
             inputs = looped.inputs if reached is None else _tokens_held(looped.inputs, reached, x.shape[:2])
@@ -104,8 +110,9 @@ def counted_passes(looped, x, bank, passes, walk=None):
                 theta = reads.row_weights(index=step - 1, tau=plan[step - 1].tau)
             view = (looped.own_view(step) if entering is None
                     else dataclasses.replace(shared, entering=entering))
-            (x, offsets), _, left = looped.stepped(module, (x, point), theta, step=step, view=view,
-                                                   normed=normed, operands=given, exits=False)
+            with holding(past):
+                (x, offsets), _, left = looped.stepped(module, (x, point), theta, step=step, view=view,
+                                                       normed=normed, operands=given, exits=False)
             moved = (offsets if walk is None
                      else walked_moved(_walk_row(walk, step), walk[0], bank[0], bank[1], offsets))
             if reached is not None:
@@ -113,11 +120,11 @@ def counted_passes(looped, x, bank, passes, walk=None):
                                     _rows_kept(reached, moved, held[1], axis=0 if walk is None else 1))
             return ((x, moved, left), entering), exited
 
-        carry, exited = sown_switch(counted_branch(step, jnp.max(passes), None), (skip, run), model, carry)
+        carry, exited = sown_switch(counted_branch(step, bound, None), (skip, run), model, carry)
         if exited is not None:
             looped.sown(model, *exited, ran=step < counts)
         if kept is not None:
-            kept = looped.kept_rows(kept, looped.block_cache(model), passes <= step)
+            kept = kept_rows(kept, looped.block_cache(model), passes <= step)
         if walk is not None and looped.mid is not None:
             # A shortcut query's midpoint, the walk where it stands at its step (`_Passes.remember`).
             take = step == looped.mid_step
@@ -145,6 +152,19 @@ def _token_counts(inputs: Mapping, passes: jax.Array, tokens: int) -> jax.Array:
     layout = AdmittedRows.of(admitted, passes.shape[0], tokens)
     pieces = passes[jnp.minimum(admitted.slots, passes.shape[0] - 1)]
     return layout.joined(passes[:, None], jnp.broadcast_to(pieces[:, None], (layout.pieces, layout.width)))
+
+
+def _counted_bound(inputs: Mapping, counts: jax.Array) -> jax.Array:
+    """The most passes a real token's count reaches (`counted_passes`' bound: a pass past it skipped for every
+    row): each real token's count (`_token_counts`: a row's `[B]`, each token at its row's, or a mixed call's
+    `[1, T]`), a token the call holds out (`AttentionMetadata.valid`: a finished slot's, a padding piece's)
+    counting none, whatever count its slot last held (row 17544: a finished slot's count of four ran every
+    later request's step through four passes)."""
+    metadata = inputs.get("attention_metadata")
+    valid = None if metadata is None else metadata.valid
+    if valid is None:
+        return jnp.max(counts)
+    return jnp.max(jnp.where(valid, counts[:, None] if counts.ndim == 1 else counts, 0))
 
 
 def _walk_row(walk, step: int):

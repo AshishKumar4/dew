@@ -151,24 +151,33 @@ _WHOLE_TEMPLATED: contextvars.ContextVar[list[bool] | None] = _cache.untraced(
     contextvars.ContextVar("whole_templated", default=None))
 
 
-def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None, bool]:
-    """`trace()`'s result, the product the head it scored took (`_head_product` over the states its
+def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
+    """`trace()`'s result and the product the head it scored took (`_head_product` over the states its
     table reads, where `chunked_cross_entropy` or `fused_head_loss` decides it): None where it scored none
     through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
-    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed; and whether
-    each head it scored whole would take the template's gradients tiled (`_noted_template`), none whole
-    reading False."""
+    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
     observed: list[jax.lax.PrecisionLike | None] = []
-    templated: list[bool] = []
-    tokens = _HEAD_PRODUCTS.set(observed), _WHOLE_TEMPLATED.set(templated)
+    token = _HEAD_PRODUCTS.set(observed)
     try:
         traced = trace()
     finally:
-        _HEAD_PRODUCTS.reset(tokens[0])
-        _WHOLE_TEMPLATED.reset(tokens[1])
+        _HEAD_PRODUCTS.reset(token)
     # A head scored through its exact logits notes None, which leaves no one product either way.
     taken = set(observed)
-    return traced, next(iter(taken)) if len(taken) == 1 else None, bool(templated) and all(templated)
+    return traced, next(iter(taken)) if len(taken) == 1 else None
+
+
+def templated_heads[T](trace: Callable[[], T]) -> tuple[T, bool]:
+    """`trace()`'s result and whether each head it scored whole would take the template's gradients tiled
+    (`_noted_template`), none whole or none traced anew (JAX's trace cache) reading False: what a cold fit
+    search reads off its start's loss trace before it lowers any step (`dew.training.memory.tiled_start`)."""
+    templated: list[bool] = []
+    token = _WHOLE_TEMPLATED.set(templated)
+    try:
+        traced = trace()
+    finally:
+        _WHOLE_TEMPLATED.reset(token)
+    return traced, bool(templated) and all(templated)
 
 
 
@@ -758,14 +767,17 @@ def _fused_gradients(states, table, labels, operands, excluded, softcap, columns
 
 def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns, precision,
                     temperature: float, picked: bool, group: tuple[str, ...]) -> None:
-    """Note, where a trace observes its heads (`head_products`), whether this head scored whole would take
+    """Note, where a trace observes its heads (`templated_heads`), whether this head scored whole would take
     the template's gradients tiled (`_fused_gradients`, its tiled backward's own selector, on the operands
-    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`)."""
+    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`). Asked as the
+    step's trace selects, which draws nothing: the loss's shape-only trace it is read off draws
+    (`dew.training.trainer.Trainer._loss_shape`), where every selector takes its generic program."""
     if (held := _WHOLE_TEMPLATED.get()) is not None:
         operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
-        held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
-                                     operands, excluded, softcap, columns, precision, temperature, picked,
-                                     group))
+        with _cache.DRAWING(0):
+            held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
+                                         operands, excluded, softcap, columns, precision, temperature, picked,
+                                         group))
 
 
 def _live(cotangents, live: tuple[int, ...]) -> tuple:
@@ -1392,9 +1404,12 @@ class _Table(NamedTuple):
 def _read_table(head: OutputTable, states: jax.Array) -> _Table:
     """`head`'s table as its products over `states` read it (`_Table`): every head's one read of its table
     (row 17397: a distillation read the stored fp32 matrix past the narrow read and gathered it whole; its
-    review: the narrow read gathered, its ranks' cotangents rounded before they met)."""
+    review: the narrow read gathered, its ranks' cotangents rounded before they met), gathered in the dtype
+    its product takes its operands in (`_operand_dtype`), an untied fp32 table's under the bf16 algorithm
+    bf16 (row 17558: it read no narrow copy, and was gathered in fp32, twice the bytes its product reads)."""
     read, stored = head.product_matrix(states), head.scored_matrix()
-    narrow = read.dtype if narrower(read.dtype, stored.dtype) else None
+    gathered = jnp.dtype(_operand_dtype(_head_product(head, states), read.dtype))
+    narrow = gathered if narrower(gathered, stored.dtype) else None
     if not head.vocab_major:
         read, stored = read.T, stored.T
     return _Table(read, stored, narrow)
@@ -1423,7 +1438,12 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
     if hidden.shape[:-1] != targets.shape or reference.shape[:-1] != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {targets.shape} targets")
-    held, other = _read_table(head, hidden), _read_table(reference_head, reference).read
+    held, reference_read = _read_table(head, hidden), _read_table(reference_head, reference)
+    # The frozen reference's table in the dtype its product reads it in, before a mesh's map gathers it: it
+    # takes no gradient, so no adjoint reads it wider (row 17558's review: an untied fp32 teacher gathered
+    # fp32 to be read in bf16).
+    other = (reference_read.read if reference_read.narrow is None
+             else reference_read.read.astype(reference_read.narrow))
     if held.read.shape[0] != other.shape[0]:
         raise ValueError(f"the KL compares two distributions column by column, and the head scores "
                          f"{held.read.shape[0]} ids where the reference's scores {other.shape[0]}")

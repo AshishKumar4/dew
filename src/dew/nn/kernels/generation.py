@@ -149,6 +149,9 @@ class Choice(enum.StrEnum):
     GEMM_EPILOGUE = 'gemm_epilogue'
     GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
+    INDEXER_SCORES = 'indexer_scores'
+    """A lightning indexer's heads' relus of a query's agreements with every key its queries share, summed
+    over its heads, in a launch of their own (`dew.nn.sparse_selection.INDEXER_SCORES`)."""
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
     "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain", the
@@ -182,6 +185,9 @@ class Choice(enum.StrEnum):
     """A token's routes' rows read at their slots and summed in route order, weighed or not: an expert
     dispatch's combine and its routes' reverse (`dew.nn.kernels.routed.ROUTED`)."""
     ROUTER = 'router'
+    SELECTED_BITS = 'selected_bits'
+    """A selection of a row's entries packed as each query's keys' bits, the words the attention's walks read
+    (`dew.nn.sparse_selection.SELECTED_BITS`)."""
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
     SINKHORN = 'sinkhorn'
@@ -1060,6 +1066,20 @@ def _lanes_tangent(stated: Callable, residual_axes, moving_axes, mapped: dict) -
     return batched
 
 
+def _stated_function(function: Callable, at: str) -> str:
+    """`function`, one of a linear map's (`params`), by every binding of it (`dew._stated.stated`: its code,
+    the globals it reads and its closure by value, its defaults and keyword defaults), as a key of the map
+    reads it (`dew.algebra.terms.StatedFunctions`); `terms.Unstated` where no statement holds it (a value of
+    a trace it closes over)."""
+    from dew._stated import Unestablished, stated
+    from dew.algebra import terms
+
+    try:
+        return str(stated(function, at))
+    except Unestablished as unstated:
+        raise terms.Unstated(at) from unstated
+
+
 @functools.cache
 def _linear_primitive() -> type:
     """`linear_map`'s primitive, defined at its first call: this module imports no JAX of its own."""
@@ -1068,9 +1088,10 @@ def _linear_primitive() -> type:
     from jax._src.core import unmapped_aval
     from jax.experimental import hijax
 
+    from dew.algebra import terms
     from dew.nn.kernels import lanes
 
-    class Linear(hijax.HiPrim):
+    class Linear(hijax.HiPrim, terms.StatedFunctions):
         apply: Callable
         pullback: Callable
         zero_cotangents: bool
@@ -1079,9 +1100,8 @@ def _linear_primitive() -> type:
         residual_tangent: Callable | None
         carried: Callable | None
         """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
-        tangent in its residuals (`residual_tangent`) and the trace context it was called in (`carried`,
-        `_cache.Carried`, entered as each rule traces; None within a launch's body), `params` that `HiPrim`
-        makes attributes."""
+        tangent in its residuals (`residual_tangent`) and the context it was called in (`carried`, entered as
+        each rule traces; None within a launch's body), `params` that `HiPrim` makes attributes."""
 
         def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
                      traced_tangent=False, summed_first=False, residual_tangent=None):
@@ -1090,6 +1110,8 @@ def _linear_primitive() -> type:
                            "traced_tangent": traced_tangent, "summed_first": summed_first,
                            "residual_tangent": residual_tangent, "carried": carried}
             super().__init__()
+
+        stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
             """The trace context the map was called in (`carried`), entered; none within a launch's body."""

@@ -30,14 +30,16 @@ from jax.sharding import NamedSharding
 
 from dew.batch import COORDINATES_FIELD
 from dew.layout import Coordinates, coordinates as built_coordinates, real_slots
-from dew.mesh import row_axes
+from dew.mesh import explicit_placement, mesh_axes
 
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
+from ..inputs import AttentionMetadata
 from ..kernels import generation
 from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
-from ..protocols import EXIT_PASSES
+from ..protocols import EXIT_PASSES, ReadsRows
+from ..sharding import placed_for_map, rows_on_mesh
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -172,8 +174,11 @@ class Stopping:
     A token of no real row (`real`, a pass's padding) is never waited for. A pass compacting the call runs
     its documents still looping alone (`compacted`): each slot's document by its first slot (`heads`,
     `document_units`; None, each row its one unit), at most `cap` a source row, their real tokens first in a
-    right-padded call (`trimmed`, its valid tokens; None otherwise, `call_units`), repacked within each of
-    `groups` groups of rows (`device_groups`: a device's each)."""
+    right-padded call (`trimmed`, its valid tokens; None otherwise, `call_units`), repacked within each group
+    of rows the mesh axes `axes` split them into (`group_axes`: a device's each). Where `whole_rows` (a
+    layer of the pass reads a document's row beyond it, `dew.nn.protocols.ReadsRows`), a pass runs each row
+    holding a document still looping whole, every document beside it with it: a document moved beside
+    another row's would read that row (row 17626)."""
 
     stop: RowStop
     steps: int
@@ -181,7 +186,8 @@ class Stopping:
     heads: jax.Array | None = None
     cap: int = 1
     trimmed: jax.Array | None = None
-    groups: int = 1
+    axes: tuple[str, ...] = ()
+    whole_rows: bool = False
     kept: jax.Array | None = None
     logits: jax.Array | None = None
     history: list[PassExit] = dataclasses.field(default_factory=list)
@@ -191,8 +197,9 @@ class Stopping:
     chosen: jax.Array = dataclasses.field(init=False)
 
     def __post_init__(self):
-        self.exited = jnp.zeros(self.real.shape, bool)
-        self.chosen = jnp.full(self.real.shape, self.steps - 1, jnp.int32)
+        # Placed as the call's real tokens are (an Explicit row placement kept).
+        self.exited = jnp.zeros_like(self.real, bool)
+        self.chosen = jnp.full_like(self.real, self.steps - 1, jnp.int32)
 
     def reads(self, step: int) -> bool:
         """Whether the stop reads pass `step`'s exit (from 0)."""
@@ -215,15 +222,16 @@ class Stopping:
         """Whether every real token has stopped: no later pass runs."""
         return jnp.all(self.exited | ~self.real)
 
-    @property
-    def looping(self) -> jax.Array:
-        """Each slot whose document (its row, where the call packs none) holds a real token not stopped
-        `[B, S]`: the slots a compacted pass runs (`compacted`)."""
-        return document_any(self.real & ~self.exited, self.heads)
-
     def repacked(self) -> Repack:
-        """Where a compacted pass runs each document still looping (`repacked`)."""
-        return repacked(self.looping, self.heads, self.cap, self.groups, self.trimmed)
+        """Where a compacted pass runs each document still looping (`repacked`), each row whole where the
+        pass reads a document's row beyond it (`whole_rows`): each slot whose document holds a real token not
+        stopped (`document_any`), or where rows go whole, the real tokens not stopped as they lie, a row
+        looping where any does (row 17665: each slot's document was found, by a scatter and a gather of every
+        token, for a plan reading its row's alone)."""
+        stopped = self.real & ~self.exited
+        if self.whole_rows or self.heads is None:
+            return repacked(stopped, None, self.cap, self.axes, self.trimmed)
+        return repacked(document_any(stopped, self.heads), self.heads, self.cap, self.axes, self.trimmed)
 
     def passes[State](self, model, state: State, steps: range, *, run: Callable[..., State],
                       exiting: Callable[..., tuple[jax.Array, PassExit, jax.Array | None]],
@@ -253,11 +261,17 @@ class Stopping:
                         normed) -> State:
         """Later pass `step` (static, or a scan's traced step), run only where some real token has not
         stopped, skipped where none (`sown_switch`), over the rows still looping alone where `compact`
-        (`compacted`), its batch rows counted (`count`)."""
-        plan = self.repacked() if compact else None
-        self.count(plan)
-        running = functools.partial(run, step=step, rows=plan, normed=normed)
-        return sown_switch((~self.done).astype(jnp.int32), (_held_carry, running), model, state)
+        (`compacted`), planned within the pass it runs (`repacked`: a skipped pass plans none, row 17631),
+        its batch rows counted (`widths`: each group's least halving holding its documents still looping
+        where it compacts, the batch where not, none where skipped)."""
+        def running(module, state: State) -> tuple[State, jax.Array]:
+            plan = self.repacked() if compact else None
+            width = self.real.shape[0] if plan is None else plan.width
+            return run(module, state, step=step, rows=plan, normed=normed), jnp.asarray(width, jnp.int32)
+
+        state, width = sown_switch((~self.done).astype(jnp.int32), (_held_pass, running), model, state)
+        self.widths.append(width)
+        return state
 
     def read(self, model, state, step, *, exiting: Callable, reading=True):
         """Read pass `step`'s exit (static, or a scan's traced step) where `reading` (a scan's flag of the
@@ -269,7 +283,7 @@ class Stopping:
             if not self.stop.slotted:
                 return selected, read, normed, self.stop.rule((*history, read))
             if logits is None and read.logit is not None:
-                logits = jnp.full((self.steps - 1, *read.logit.shape), NEVER_EXITS, read.logit.dtype)
+                logits = _unread_logits(read.logit, self.steps)
             earlier = tuple(PassExit(None, None if logits is None else logits[index])
                             for index in range(self.steps - 1))
             return selected, read, normed, self.stop.rule((*earlier, read))
@@ -290,7 +304,7 @@ class Stopping:
                 ran, read.logit, NEVER_EXITS).astype(read.logit.dtype)))
         if read.logit is not None:
             if self.logits is None:
-                self.logits = jnp.full((self.steps - 1, *read.logit.shape), NEVER_EXITS, read.logit.dtype)
+                self.logits = _unread_logits(read.logit, self.steps)
             self.logits = self.logits.at[step].set(
                 jnp.where(ran, read.logit, NEVER_EXITS).astype(read.logit.dtype))
         newly = now & ~self.exited
@@ -308,14 +322,6 @@ class Stopping:
     def restored(self, carry: tuple) -> None:
         self.exited, self.chosen, self.kept, self.logits = carry
 
-    def count(self, plan: Repack | None) -> None:
-        """Count a later pass about to run: none where every real token has stopped, else the rows a compacted
-        pass runs where it compacts the call (`plan`, `compacted`: each group's least halving holding its
-        documents still looping), the batch where not."""
-        batch = self.real.shape[0]
-        width = batch if plan is None else plan.width
-        self.widths.append(jnp.where(self.done, 0, width).astype(jnp.int32))
-
     def stopped(self) -> Stopped:
         assert self.kept is not None, "a stop reads the exit of some pass before the last (`RowStop.after`)"
         # A pass's count alone, or a scan's of its passes at once.
@@ -323,9 +329,23 @@ class Stopping:
                        jnp.concatenate([jnp.atleast_1d(width) for width in self.widths]))
 
 
-def _held_carry(module, carry):
-    """A pass a stop skips: its carry as it stands."""
-    return carry
+def _unread_logits(logit: jax.Array, steps: int) -> jax.Array:
+    """Every exit before a loop's last of `steps` unread (`NEVER_EXITS`), `[steps - 1, *logit.shape]`, placed
+    as an exit's gate logit `logit` is."""
+    return jnp.broadcast_to(jnp.full_like(logit, NEVER_EXITS), (steps - 1, *logit.shape))
+
+
+def every_token(x: jax.Array, rows: int = 0) -> jax.Array:
+    """Every token of `x` real `[B, S]`, its rows and tokens its dimensions `rows` and `rows + 1`, placed as
+    `x` places them: a whole mask beside rows an Explicit axis places would meet them in each operation."""
+    index = tuple(slice(None) if axis in (rows, rows + 1) else 0 for axis in range(x.ndim))
+    return jnp.ones_like(x[index], bool)
+
+
+def _held_pass(module, carry):
+    """A pass a stop skips (`Stopping.ran_pass`): its carry as it stands, its rows none (zero, as
+    `sown_switch` shapes them)."""
+    return carry, None
 
 
 def _unread(module, state, logits, history):
@@ -350,6 +370,13 @@ def compactable(model, held, batch: int, length: int) -> bool:
     loop's carry) holds its `batch` rows' `length` tokens beside them (`_token_aligned`)."""
     return (model.scope is not None and _writes_exit_passes_alone(model.scope.mutable)
             and _token_aligned(held, batch, length))
+
+
+def reads_rows(model, layers: tuple[int, int]) -> bool:
+    """Whether a stopping pass over `model`'s block `layers` ([first, end)) runs each row holding a document
+    still looping whole (`Stopping.whole_rows`): where a layer of it may compute a token from tokens of its
+    row beyond its own document (`ReadsRows`: a capacity)."""
+    return isinstance(model, ReadsRows) and model.reads_rows(layers)
 
 
 def _writes_exit_passes_alone(mutable) -> bool:
@@ -453,9 +480,7 @@ def run_heads(segments) -> jax.Array:
     run's own."""
     segments = jnp.asarray(segments)
     slots = jnp.arange(segments.shape[1], dtype=jnp.int32)
-    begins = jnp.concatenate([jnp.ones_like(segments[:, :1], bool), segments[:, 1:] != segments[:, :-1]],
-                             axis=1)
-    return jax.lax.cummax(jnp.where(begins, slots, 0), axis=1)
+    return jax.lax.cummax(jnp.where(_run_starts(segments), slots, 0), axis=1)
 
 
 def document_any(values: jax.Array, heads: jax.Array | None) -> jax.Array:
@@ -492,35 +517,29 @@ def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Arr
     # Over the tokens' axis, a scan's passes stacked before it alike.
     wide = at_least_fp32(output.dtype)
     if heads is not None:
-        real = jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool)
+        real = every_token(output, output.ndim - 3) if valid is None else valid.astype(bool)
         pooled = document_mean(output.astype(wide), real, heads)
         return model.early_exit_gate(pooled.astype(output.dtype))
     # Selected, not weighed: a padding token's state is unspecified (`AttentionMetadata.valid`), a NaN among
     # them, whose product with zero is NaN.
-    real = (jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool))[..., None]
+    real = (every_token(output, output.ndim - 3) if valid is None else valid.astype(bool))[..., None]
     pooled = jnp.sum(jnp.where(real, output.astype(wide), 0), axis=-2, keepdims=True) / jnp.maximum(
         jnp.sum(real, axis=-2, keepdims=True).astype(wide), 1)
     return jnp.broadcast_to(model.early_exit_gate(pooled.astype(output.dtype)), (*output.shape[:-1], 1))
 
 
-def group_axes(batch: int) -> tuple[str, ...]:
-    """The mesh axes in context that split a call's `batch` rows into the groups a compacted pass repacks
-    apart (`dew.mesh.row_axes`), each group one device's rows; none where it splits none, splits them
-    unevenly, or holds one of them manual already (its rows a device's own)."""
-    mesh = jax.sharding.get_abstract_mesh()
-    if mesh.empty:
+def group_axes(rows: jax.Array) -> tuple[str, ...]:
+    """The mesh axes in context that split a call's rows (the leading axis of `rows`, its stream or any
+    array of its rows `[B, S, ...]`) into the groups a compacted pass repacks apart, each group one device's
+    rows, so no document moves between devices: as the call lays its rows on the mesh (`rows_on_mesh`), the
+    Explicit axes its type places them on (whatever axis it names, row 17632: a row axis no logical rule
+    names left every document free to move between the devices) and the Auto axes the logical rules split
+    the rows those leave a device over (row 17659: two rows an Explicit axis of two placed beside an Auto data
+    axis of two, which the rows' whole count was split over, split unevenly, so neither grouped them); none
+    where none splits them."""
+    if jax.sharding.get_abstract_mesh().empty:
         return ()
-    axes = row_axes(batch, mesh=mesh)
-    if any(axis in mesh.manual_axes for axis in axes) or batch % math.prod(mesh.shape[a] for a in axes):
-        return ()
-    return axes
-
-
-def device_groups(batch: int) -> int:
-    """The groups of a call's `batch` rows a compacted pass repacks apart (`compacted`): each one device's
-    rows (`group_axes`), so no document moves between devices; one where none splits them."""
-    axes = group_axes(batch)
-    return math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in axes) if axes else 1
+    return mesh_axes(rows_on_mesh(rows)[0])
 
 
 class Repack(NamedTuple):
@@ -573,7 +592,8 @@ class Repack(NamedTuple):
         ...]`: each slot its document's (a slot no document fills, its group's first row's)."""
         groups, rows, length = self.source.shape
         slots = jnp.arange(length)
-        grouped = jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:])
+        grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
+                                 self.source)
         picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(grouped,
                                                                                    self.source[:, :size])
         return picked.reshape(groups * size, length, *picked.shape[3:])
@@ -584,10 +604,11 @@ class Repack(NamedTuple):
         return jnp.max(jnp.sum(_runs_begun(self, self.source.shape[1], trimmed), axis=1))
 
 
-def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int,
+def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[str, ...] = (),
              trimmed: jax.Array | None = None) -> Repack:
-    """Where a compacted pass runs the documents of `looping`'s slots `[B, S]` (`Stopping.looping`), each
-    document by its first slot (`heads`), within each of `groups` groups of rows: each document keeps its own
+    """Where a compacted pass runs the documents of `looping`'s slots `[B, S]` (`Stopping.repacked`), each
+    document by its first slot (`heads`), within each group of rows the mesh axes `axes` split them into
+    (`group_axes`, a device's rows each, each group placed on its own device): each document keeps its own
     slots and goes to the first compacted row whose documents' slots it overlaps none of, the documents taken
     by their first slot (first fit over intervals by their start, as many rows as most documents overlap at
     one slot, however many a row then holds; where FlashAttention is named (`generation.chosen`), a row
@@ -602,16 +623,18 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int,
     (`_runs_begun`): where none does (a named FlashAttention's whose source rows' runs alone pass it), every
     row runs as it is."""
     batch, length = looping.shape
+    mesh = jax.sharding.get_abstract_mesh()
+    groups = math.prod(mesh.shape[axis] for axis in axes)
     rows = batch // groups
     if heads is None:
         return _ranked(looping, groups, cap)
-    slots = jnp.arange(length, dtype=jnp.int32)
-    owner = jnp.broadcast_to(jnp.arange(rows, dtype=jnp.int32)[:, None], (rows, length))
     budget = FLASH_PACKED_SEGMENTS if _flash_named() else None
-    real = (jnp.ones((batch, length), bool) if trimmed is None else jnp.asarray(trimmed, bool)).reshape(
-        groups, rows, length)
+    real = jnp.ones((batch, length), bool) if trimmed is None else jnp.asarray(trimmed, bool)
 
     def group(looping: jax.Array, heads: jax.Array, real: jax.Array):
+        # Made within the group's own program: a map over Explicit axes takes no array it closes over.
+        slots = jnp.arange(length, dtype=jnp.int32)
+        owner = jnp.broadcast_to(jnp.arange(rows, dtype=jnp.int32)[:, None], (rows, length))
         begins = heads == slots
         # Each document's end: the next one's first slot in its row, past its last slot where none follows;
         # and past its last real slot, where its runs end (`_runs_begun`).
@@ -650,15 +673,20 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int,
         missed = jnp.any(looping & (placed < 0))
         return source, placed, jnp.where(missed, rows, jnp.sum(row_end > 0))
 
-    # Each group placed on its own devices (`group_axes`): a loop over its documents of its own count, no
-    # device waiting on another's.
-    placing = jax.vmap(group)
-    if groups > 1 and (axes := group_axes(batch)):
+    def placing(*operands: jax.Array):
+        # A device's rows `[B / groups, S]` (every row, off a mesh), its groups' each.
+        return jax.vmap(group)(*(each.reshape(-1, rows, length) for each in operands))
+
+    operands = (looping, heads, real)
+    if groups > 1:
+        # Each group placed on its own device (`group_axes`): a loop over its documents of its own count, no
+        # device waiting on another's. An operand an Explicit axis places otherwise is placed as the map takes
+        # it (`placed_for_map`: a row's every slot real, typed whole).
         spec = jax.sharding.PartitionSpec(axes)
         placing = jax.shard_map(placing, in_specs=(spec,) * 3, out_specs=(spec,) * 3, axis_names=set(axes),
                                 check_vma=False)
-    source, placed, used = placing(looping.reshape(groups, rows, length), heads.reshape(groups, rows, length),
-                                   real)
+        operands = placed_for_map((spec,) * 3, operands, axes)
+    source, placed, used = placing(*operands)
     plan = Repack(source, placed, jnp.max(used), heads, cap)
     capacities = plan.capacities
     fitted = jnp.sum(jnp.asarray(capacities) < plan.runs(trimmed))
@@ -694,14 +722,14 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     scattered back slot by slot: a pass over fewer rows computes fewer, a document that stopped none (rows
     12927, 17536). `ran` returns the pass's carry and what the pass leaves beside it (its publications), each
     slot's scattered into `whole` (the last pass's) where given. The call's coordinates gather as each
-    compacted row holds its documents (`_coordinates_repacked`). A slot no document fills, and a row in the
+    compacted row holds its documents (`_coordinates_repacked`), a block router's blocks numbered along it
+    again (`_blocks_repacked`). A slot no document fills, and a row in the
     bucket beside them, runs the pass too, its state no output reads. A call holding a row-holding array
     beside them runs its passes over every row (`compactable`). A messaged loop's memory lanes and pending
     total (`MemoryBank`) gather and scatter by their rows and tokens, their second and third axes."""
     groups, rows, _ = plan.source.shape
     batch = groups * rows
     slots = jnp.arange(length)
-
     def axis_of(leaf) -> int | None:
         # A row's array: its leading axes the call's rows and tokens (a state, its bank, an input, a mask, a
         # publication), not a table of the tokens' (a position's rotation), whatever its sizes.
@@ -711,7 +739,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 
     def grouped(leaf, axis: int, held: int) -> jax.Array:
         moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
-        return moved.reshape(groups, held, length, *moved.shape[2:])
+        return _placed_groups(moved.reshape(groups, held, length, *moved.shape[2:]), plan.placed)
 
     def ungrouped(leaf, axis: int) -> jax.Array:
         return jnp.moveaxis(leaf.reshape(-1, length, *leaf.shape[3:]), (0, 1), (axis, axis + 1))
@@ -738,9 +766,14 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                 point = 0 if axis_of(leaf.point) == 0 else 1
                 return MemoryBank(gathered(leaf.point, size, point), gathered(leaf.lanes, size, 1),
                                   gathered(leaf.pending, size, 1))
+            if _numbers_blocks(leaf):
+                # A block router's blocks numbered again along each compacted row (`_blocks_repacked`), every
+                # other field taken as any other.
+                held = taken(dataclasses.replace(leaf, blocks=None), size, capacity)
+                return dataclasses.replace(held, blocks=_blocks_repacked(leaf.blocks, plan, size))
             return leaf if axis_of(leaf) is None else gathered(leaf, size)
-        return jax.tree.map(row_of, tree,
-                            is_leaf=lambda node: _coordinates(node) or isinstance(node, MemoryBank))
+        return jax.tree.map(row_of, tree, is_leaf=lambda node: (
+            _coordinates(node) or isinstance(node, MemoryBank) or _numbers_blocks(node)))
 
     def put(full_tree, part, size: int):
         def placed(full, each):
@@ -786,8 +819,64 @@ def _runs_begun(plan: Repack, size: int, trimmed: jax.Array | None) -> jax.Array
     owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     real = held if trimmed is None else held & gathered(jnp.asarray(trimmed, bool))
     # Each slot's document by its row and first slot, a hole's -1: a run begins where it changes.
-    document = jnp.where(real, gathered(owner) * length + gathered(plan.heads), -1)
-    return jnp.concatenate([jnp.ones_like(held[:, :1]), document[:, 1:] != document[:, :-1]], axis=1)
+    return _run_starts(jnp.where(real, gathered(owner) * length + gathered(plan.heads), -1))
+
+
+def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
+    """`grouped` `[groups, ...]` with its groups placed as `like`'s are where an Explicit axis splits `like`'s
+    (a compacted pass's plan, `Repack`), each other dimension where it lies: an array of every row whole (a
+    row index) read beside the plan's split groups, in one vmap over them; as it is otherwise."""
+    target, held = explicit_placement(jax.typeof(like)), explicit_placement(jax.typeof(grouped))
+    if target is None or held is None:
+        return grouped
+    lead = (*target.spec.partitions, None)[0]
+    own = (*held.spec.partitions, *(None,) * grouped.ndim)[:grouped.ndim]
+    if mesh_axes(own[0]) == mesh_axes(lead):
+        return grouped
+    return jax.sharding.reshard(grouped, jax.sharding.PartitionSpec(lead, *own[1:]))
+
+
+def _numbers_blocks(node) -> bool:
+    """Whether `node` is a call's metadata numbering a block router's blocks (`AttentionMetadata.blocks`),
+    each row's from 0: `compacted` numbers them again along its rows (`_blocks_repacked`)."""
+    return isinstance(node, AttentionMetadata) and node.blocks is not None
+
+
+def _blocks_repacked(blocks: jax.Array, plan: Repack, size: int) -> jax.Array:
+    """A block router's blocks `[B, S]` (`AttentionMetadata.blocks`, `dew.nn.inputs.numbered_blocks`: each
+    row's numbered from 0, its padding -1) over a compacted pass's `size` rows a group `[groups * size, S]`
+    (`compacted`): each compacted row's numbered from 0 again, one number for each source row's block it
+    holds, wherever its slots lie, so a document routes its blocks as in its own row (row 17629: two rows'
+    documents in one, their blocks numbered alike, chose their experts as one block; and its review: a block
+    across a document's hole of padding, numbered as two runs, chose its experts as two); a slot no document
+    fills, and its source row's padding, -1, a block of none (`dew.nn.moe.Router.block_mask`). Where each
+    compacted row is one source row whole (`Repack.heads` None, `_ranked`), its blocks as that row numbered
+    them (row 17661: numbered again, by a sort of every row's slots, to the same numbers)."""
+    groups, rows, length = plan.source.shape
+    batch = groups * rows
+    held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
+    source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
+    if plan.heads is None:
+        return jnp.where(held, source, -1)
+    owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
+    return _ranked_keys(jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1))
+
+
+def _ranked_keys(keys: jax.Array) -> jax.Array:
+    """Each slot's key's rank among the distinct keys of its row `[R, S]` (non-negative, -1 none), from 0 in
+    their order, wherever along the row each key's slots lie; -1 where none."""
+    order = jnp.argsort(keys, axis=1)
+    ordered = jnp.take_along_axis(keys, order, axis=1)
+    ranks = jnp.cumsum(_run_starts(ordered) & (ordered >= 0), axis=1, dtype=jnp.int32) - 1
+    rows = jnp.arange(keys.shape[0])[:, None]
+    numbered = jnp.zeros_like(keys).at[rows, order].set(ranks, unique_indices=True)
+    return jnp.where(keys >= 0, numbered, -1)
+
+
+def _run_starts(values: jax.Array) -> jax.Array:
+    """Where each run of equal `values` `[R, S]` begins along its row: its first slot, and each slot whose
+    value differs from the slot's before."""
+    return jnp.concatenate([jnp.ones_like(values[:, :1], bool), values[:, 1:] != values[:, :-1]], axis=1)
 
 
 def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, capacity: int | None
@@ -803,7 +892,8 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     kept by slot, a row's gathered."""
     groups, rows, _ = plan.source.shape
     if plan.heads is None:
-        picked = jnp.arange(groups)[:, None] * rows + jnp.maximum(plan.source[:, :size, 0], 0)
+        firsts = _placed_groups(jnp.arange(groups)[:, None] * rows, plan.source)
+        picked = firsts + jnp.maximum(plan.source[:, :size, 0], 0)
         return _coordinates_of_rows(coordinates, picked.reshape(-1))
     padded = coordinates.right_padded and coordinates.valid is not None
     begun = _runs_begun(plan, size, coordinates.valid if padded else None)

@@ -11,7 +11,7 @@ Interpreted, the scan is XLA's (`lax.associative_scan`)."""
 import dataclasses
 import functools
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import jax
 import jax.numpy as jnp
@@ -92,6 +92,12 @@ def scratch():
     return plgpu.SMEM((2, THREADS // WARP), jnp.float32)
 
 
+def together_scratch(count: int):
+    """The shared memory `summed_together`'s warps exchange `count` sums' aggregates through, a warp's
+    each."""
+    return plgpu.SMEM((count, THREADS // WARP), jnp.float32)
+
+
 def ranked_scratch(bits: int):
     """The shared memory `ranked`'s warps exchange their counts through: a decision's `2^bits - 1`
     candidates' counts two to a word (`_count_words`) a warp, two decisions' apart (`Ranked.parity`), so one
@@ -133,8 +139,8 @@ def ranked(held: jax.Array, base: jax.Array, bound: jax.Array, exchanged, decisi
     it), int32 `[T]` in `blocked(T)`'s layout, every position the same: `held` the row's int32 keys, `base`
     and `bound` each a value every position holds. Each thread counts its own positions against every
     candidate in its registers, its warp's by its hardware reduction (`redux.sync`), and the four warps'
-    through `exchanged` (`ranked_scratch`) across one barrier: a decision of `bits` bits, against a barrier
-    and an exchange each bit (`summed`'s)."""
+    through `exchanged` (`ranked_scratch`) across one barrier (`counted`'s counts): a decision of `bits` bits,
+    against a barrier and an exchange each bit (`summed`'s)."""
     if interpret:
         met = [jnp.sum(held >= base ^ offset) >= bound[0] for offset in decision.offsets]
         return jnp.full(held.shape, sum(m.astype(jnp.int32) for m in met), jnp.int32)
@@ -146,28 +152,70 @@ def ranked(held: jax.Array, base: jax.Array, bound: jax.Array, exchanged, decisi
     return found(held, base, bound, exchanged)
 
 
+def counted(held: jax.Array, base: jax.Array, exchanged, decision: Ranked, *,
+            interpret: bool = False) -> tuple[jax.Array, ...]:
+    """The keys of `held` at or above each of `decision`'s candidates `base ^ (v << shift)`, v from 1, each an
+    int32 scalar every thread holds: `ranked`'s counts before its bound, of a block's keys, which a row
+    walked in blocks sums over them before its decision (`rows.map_row_tiles`). `held` the block's int32 keys
+    `[T]` in `blocked(T)`'s layout, `base` a value every position holds; its warps' counts exchanged through
+    `exchanged` (`ranked_scratch`) at `decision`'s parity, which successive calls alternate."""
+    if interpret:
+        return tuple(jnp.sum(held >= base ^ offset, dtype=jnp.int32) for offset in decision.offsets)
+    layout, scalar = blocked(held.shape[0]), plgpu.Layout.WG_SPLAT(())
+    found: Callable[..., tuple[jax.Array, ...]] = plgpu.inline_mgpu(
+        arg_types=(layout, layout, plgpu.RefType()),
+        return_type=tuple(plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar)
+                          for _ in decision.offsets),
+    )(Counted(decision))
+    return found(held, base, exchanged)
+
+
+@dataclasses.dataclass(frozen=True)
+class Counted:
+    """`counted`'s body (`plgpu.inline_mgpu`'s): its decision's counts (`_counts`), each a scalar. A form of
+    its own type, keyed by its fields (`kept_lowerings`)."""
+
+    decision: Ranked
+
+    def __call__(self, ctx, held, base, exchanged):
+        del ctx
+        return tuple(fa.FragmentedArray.splat(count, (), is_signed=True)
+                     for count in _counts(held, base, exchanged, self.decision))
+
+
 def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.FragmentedArray, exchanged,
             decision: Ranked):
-    """`ranked` in Mosaic GPU's terms. A candidate `base ^ (v << shift)` is `base + (v << shift)`, its bits
-    below `shift + bits` `base`'s zeros: a key at or above `base` meets it where `(key - base) >> shift`,
-    unsigned (past `2^bits - 1` where its bits above are past `base`'s), is `v` or more. Each thread adds
-    each of its keys' candidates met, a byte a candidate, as one 64-bit thermometer (`v` bytes of ones from
-    the lowest); its warp sums the bytes two to a word by its hardware reduction (`redux.sync`, one
-    instruction a word where a butterfly shuffles five times), and the four warps' through `exchanged`
-    (`ranked_scratch`) across one barrier. Its keys compared signed: their difference is their
-    offset order's (the sign bit flipped), so no flipped copy of the row's keys is held across decisions."""
+    """`ranked` in Mosaic GPU's terms: the candidates whose count (`_counts`) reaches `bound`."""
+    i32 = ir.IntegerType.get_signless(32)
+    [keys] = held.registers.flat
+    limit = vector.extract(bound.registers.flat[0], [], [0])
+    met = native.i32(0)
+    for reaching in _counts(held, base, exchanged, decision):
+        met = arith.addi(met, arith.extui(i32, arith.cmpi(arith.CmpIPredicate.sge, reaching, limit)))
+    spread = vector.broadcast(ir.VectorType(keys.type), met)
+    return fa.FragmentedArray(_registers=np.array([spread], dtype=object).reshape(held.registers.shape),
+                              _layout=held.layout, _is_signed=True)
+
+
+def _counts(held: fa.FragmentedArray, base: fa.FragmentedArray, exchanged,
+            decision: Ranked) -> list[ir.Value]:
+    """The warpgroup's count of `held`'s keys at or above each of `decision`'s candidates, an i32 each every
+    thread holds, v from 1. A candidate `base ^ (v << shift)` is `base + (v << shift)`, its bits below
+    `shift + bits` `base`'s zeros: a key at or above `base` meets it where `(key - base) >> shift`, unsigned
+    (past `2^bits - 1` where its bits above are past `base`'s), is `v` or more. Each thread adds each of its
+    keys' candidates met, a byte a candidate, as one 64-bit thermometer (`v` bytes of ones from the lowest);
+    its warp sums the bytes two to a word by its hardware reduction (`redux.sync`, one instruction a word
+    where a butterfly shuffles five times), and the four warps' through `exchanged` (`ranked_scratch`) across
+    one barrier. Its keys compared signed: their difference is their offset order's (the sign bit flipped),
+    so no flipped copy of the row's keys is held across decisions."""
     i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
     [keys] = held.registers.flat
-    vec = ir.VectorType(keys.type)
-    count = vec.shape[0]
+    count = ir.VectorType(keys.type).shape[0]
     candidates = (1 << decision.bits) - 1
-    # A thread's count of a candidate's keys a byte of its thermometers' sum.
-    assert count < 256 and candidates < 8, (count, decision.bits)
+    # A thread's count of a candidate's keys a byte of its thermometers' sum; a block's a 16-bit half word.
+    assert count < 256 and candidates < 8 and count * THREADS < 1 << 16, (count, decision.bits)
 
-    def first(array: fa.FragmentedArray) -> ir.Value:
-        return vector.extract(array.registers.flat[0], [], [0])
-
-    limit, origin = first(bound), first(base)
+    origin = vector.extract(base.registers.flat[0], [], [0])
     ones = arith.constant(i64, sum(1 << (8 * at) for at in range(candidates)))
     summed = arith.constant(i64, 0)
     for i in range(count):
@@ -189,22 +237,18 @@ def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.Fragme
     warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
     for slot, word in enumerate(words):
         total = utils.redux(word, native.i32(-1), fa.ReductionKind.ADD)
-        # Every lane of a warp holds its total; each writes it, the same word.
-        memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
+        # Every lane of a warp holds its total; one of them writes it, the word's one writer.
+        with utils.single_thread(utils.ThreadSubset.WARP):
+            memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
     utils.warpgroup_barrier()
-    met = native.i32(0)
+    reached = []
     for slot in range(len(words)):
         total = memref.load(exchanged, native.indexed(decision.parity, slot, 0))
         for other in range(1, THREADS // WARP):
             total = arith.addi(total, memref.load(exchanged, native.indexed(decision.parity, slot, other)))
-        for half in range(2):
-            v = 2 * slot + half + 1
-            if v <= candidates:
-                reaching = arith.andi(arith.shrui(total, native.i32(16 * half)), native.i32(0xFFFF))
-                met = arith.addi(met, arith.extui(i32, arith.cmpi(arith.CmpIPredicate.sge, reaching, limit)))
-    spread = vector.broadcast(vec, met)
-    return fa.FragmentedArray(_registers=np.array([spread], dtype=object).reshape(held.registers.shape),
-                              _layout=held.layout, _is_signed=True)
+        reached.extend(arith.andi(arith.shrui(total, native.i32(16 * half)), native.i32(0xFFFF))
+                       for half in range(2) if 2 * slot + half + 1 <= candidates)
+    return reached
 
 
 def log_scratch():
@@ -523,6 +567,67 @@ class Summed:
     def __call__(self, ctx, x, ref):
         del ctx
         return _summed(x, ref)
+
+
+def summed_together(values: Iterable[jax.Array], exchanged, *, interpret: bool = False
+                    ) -> tuple[jax.Array, ...]:
+    """The sums of each of `values` (fp32 `[T]`s in `blocked(T)`'s layout, taken one at a time: a generator's
+    each staged before the next is made, none held beside the others), scalars, through one exchange: each
+    warp's sum of each staged at its row of `exchanged` (`together_scratch`) as it is made, with no
+    barrier, then one warpgroup barrier, each sum its warps' aggregates `(w0 + w1) + (w2 + w3)`, and one
+    barrier more before `exchanged` is written again. `summed` takes a barrier pair a sum: a row's every sum
+    (an anchored read's two a source) one pair together. Interpreted, each in `summed`'s order
+    (`_tree_summed`), the order the kernel sums in."""
+    if interpret:
+        return tuple(_tree_summed(each) for each in values)
+    count = 0
+    for slot, value in enumerate(values):
+        plgpu.inline_mgpu(arg_types=(blocked(value.shape[0]), plgpu.RefType()), return_type=())(
+            WarpStaged(slot))(value, exchanged)
+        count = slot + 1
+    scalar = plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=plgpu.Layout.WG_SPLAT(()))
+    totals: Callable[..., tuple[jax.Array, ...]] = plgpu.inline_mgpu(
+        arg_types=(plgpu.RefType(),), return_type=tuple(scalar for _ in range(count)))(StagedTotals(count))
+    return totals(exchanged)
+
+
+@dataclasses.dataclass(frozen=True)
+class WarpStaged:
+    """`summed_together`'s staging of one sum (`plgpu.inline_mgpu`'s): each thread's positions summed in
+    turn, its warp's lanes by their butterfly (`utils.warp_tree_reduce`), the warp's sum stored at its row
+    `slot` of the exchange by one of its lanes (every lane holds it), with no barrier."""
+
+    slot: int
+
+    def __call__(self, ctx, array, exchanged) -> None:
+        del ctx
+        [held] = array.registers.flat
+        own = vector.extract(held, [], [0])
+        for position in range(1, ir.VectorType(held.type).shape[0]):
+            own = arith.addf(own, vector.extract(held, [], [position]))
+        warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
+        total = utils.warp_tree_reduce(own, arith.addf, WARP)
+        with utils.single_thread(utils.ThreadSubset.WARP):
+            memref.store(total, exchanged, native.indexed(self.slot, warp))
+
+
+@dataclasses.dataclass(frozen=True)
+class StagedTotals:
+    """`summed_together`'s totals of its `count` staged sums (`plgpu.inline_mgpu`'s): one barrier past every
+    warp's staging, each its warps' aggregates, and one barrier before the exchange is staged again."""
+
+    count: int
+
+    def __call__(self, ctx, exchanged) -> tuple[fa.FragmentedArray, ...]:
+        del ctx
+        utils.warpgroup_barrier()
+        totals = []
+        for slot in range(self.count):
+            warps = [memref.load(exchanged, native.indexed(slot, each)) for each in range(THREADS // WARP)]
+            total = arith.addf(arith.addf(warps[0], warps[1]), arith.addf(warps[2], warps[3]))
+            totals.append(fa.FragmentedArray.splat(total, (), is_signed=None))
+        utils.warpgroup_barrier()
+        return tuple(totals)
 
 
 def grouped_summed(values: jax.Array, group: int, *, interpret: bool = False) -> jax.Array:

@@ -73,9 +73,11 @@ import functools
 import hashlib
 import logging
 import math
+import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -216,9 +218,10 @@ class Ticket(Timed):
     request from them; the last value is the generation's own, and it is
     set before the result.
 
-    A request can be cancelled (`cancel`) while it waits in the queue: the
-    server drops it when it would seat it. A seated request runs to its end
-    and can no longer be cancelled."""
+    A request is withdrawn by `Server.cancel`: one waiting in the queue
+    (cancelled, `cancel`) is dropped when the server would seat it, and one
+    seated is retired at the server's next step, its slots drawing nothing
+    more and its pages back, its ticket settled with `CancelledError`."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -977,6 +980,12 @@ class Server:
         that entry, so the capture comes first."""
         self._holding: set[int] = set()
         """The slots of finished rows whose state `_finished` keeps, seated again once it has."""
+        self._retiring: set[int] = set()
+        """The slots of rows withdrawn while they ran (`_retired`), seated again once the draws a call in
+        flight made there are read (`_settle`), which the step retiring them does on either of its exits."""
+        self._withdrawing: set[Ticket] = set()
+        """The requests withdrawn while they ran (`cancel`), which the next step retires (`_retired`)."""
+        self._withdrawal = threading.Lock()
         rows = self.rows
         if isinstance(rows, PagedRows) and rows.stateful:
             entries = rows.states * self.groups
@@ -1252,6 +1261,18 @@ class Server:
         # One row's key, folded the way `RowPlan.keys` folds row zero.
         return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter, loop_passes)
 
+    def cancel(self, ticket: Ticket) -> None:
+        """Withdraw `ticket`'s request, from any thread: one still waiting is dropped where it would seat
+        (the ticket's own `cancel`), and one running is retired at the next step, each of its rows' slots
+        drawing nothing more from that step and its pages back before any request seated after reads them
+        (`_retired`), its ticket settled with `CancelledError` (row 17628: a rollout its scheduler cancelled
+        kept its slot and its pages to its budget's end). A finished request is left as it is."""
+        if ticket.done() or ticket.cancel():
+            return
+        with self._withdrawal:
+            self._withdrawing.add(ticket)
+        self.arrived()
+
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None, passes: int | None = None) -> Ticket:
         """One ticket covers every continuation in draw order. Each continuation has its own pages. Every
@@ -1371,8 +1392,8 @@ class Server:
         """A request's count of a looped model's passes (`submit`'s `loop_passes`), None where it runs every
         pass, the loop's own count among them, which every model and cache runs; refused for a model that
         loops none of its layers, a count outside one to the loop's, and a fewer one its decode runs none of
-        (`dew.sampling.text.passes_floor`) or whose passes share a cache over a pool of pages, which keeps
-        no row's last pass apart (`looping._Passes.kept_rows`)."""
+        (`dew.sampling.text.passes_floor`); over a pool of pages too, whose slots of a row's tokens keep its
+        last pass's entries where the loop's passes share a cache (`kv_retention.kept_rows`, row 17480)."""
         if passes is None:
             return None
         loop = self.model.loop if isinstance(self.model, Looped) else None
@@ -1383,12 +1404,8 @@ class Server:
             raise ValueError(f"loop_passes runs from 1 to the loop's {loop.steps} passes, got {passes!r}")
         if passes == loop.steps:
             return None
-        paged = loop.shared_cache and isinstance(self.rows, PagedRows)
         floor, refusal = passes_floor(self.model, self.rows.placement.plan)
-        refusal = (refusal if passes < floor else None) or (
-            "its passes share one cache, whose rows each keep their last pass's entries, which a pool of "
-            "pages holds no row of: serve it over a dense cache" if paged else None)
-        if refusal is not None:
+        if passes < floor:
             raise ValueError(f"loop_passes={passes} runs no count of passes here: {refusal}")
         return passes
 
@@ -1446,11 +1463,37 @@ class Server:
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
         stepping. The previous call's device results can overlap the current call."""
-        (pending, _), said = self._agreed("serving step", self._seated, lambda held: held[1])
-        if not any(held["busy"] for held in said):
-            # Nothing to run anywhere: the host reads the last call's draws.
+        while True:
+            (pending, _), said = self._agreed("serving step", self._seated, lambda held: held[1])
+            retired = sorted({slot for held in said for slot in held["retired"]})
+            if retired:
+                self._stopped(retired)
+            if not any(held["busy"] for held in said):
+                # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
+                # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
+                # call a request seated after paid first).
+                self._settle()
+                self._retiring.clear()
+                return
+            if any(held["running"] for held in said):
+                break
+            holding = any(held["holding"] for held in said)
+            if not (holding or any(held["retiring"] for held in said)):
+                # Work is left that no seating took (a request queued after the seating read the queue) and
+                # no slot a step frees: the next step seats it, no call driving no row (row 17725's review).
+                self._settle()
+                return
+            # Requests wait, and no row runs anywhere, the slots they would take held only until the last
+            # call's draws there are read or a finished row's state is kept: read them, keep those states,
+            # free the slots and seat again, never an empty call first (row 17684: a one-slot server's
+            # replacement queued as its occupant was withdrawn waited through a whole call that drove no row;
+            # row 17726: a continuation queued behind a finished row's capture hold alike).
             self._settle()
-            return
+            self._retiring.clear()
+            if holding:
+                finished = self._agreed("serving captures", self._finished_said, lambda held: held)[1]
+                with self._context():
+                    self._kept_states([(slot, entry) for held in finished for slot, entry in held])
         restores = [tuple(pair) for held in said for pair in held["restores"]]
 
         def admitted() -> tuple[Admission | None, dict]:
@@ -1473,14 +1516,8 @@ class Server:
             [tuple(pair) for held in booked for pair in held[name]]
             for name in ("spills", "uploads", "state_spills", "state_uploads"))
         with self._context():
-            # A finished row's state first, before a spill reads its entry or a restore seats it: an
-            # admission's width of them a call, the capture's one program.
-            for start in range(0, len(finished), self.admission):
-                self._states = self._captured(self._states, self._resident, self._carried,
-                                              *_padded(finished[start:start + self.admission],
-                                                       self.admission, 1))
-            self._finished = []
-            self._holding.clear()
+            # A finished row's state first, before a spill reads its entry or a restore seats it.
+            self._kept_states(finished)
             # Spills read reclaimed pages before anything writes them.
             self._transferred(spills, uploads)
             # A state giving way goes to the host, and one a seated row reads comes back, before restores.
@@ -1507,7 +1544,38 @@ class Server:
                 self._captures = []
         self.steps += self.decode_steps
         self._settle()
+        # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
+        # been read: the slot is free for the next seating.
+        self._retiring.clear()
         self._pending = (error, draws)
+
+    def _finished_said(self) -> JSON:
+        """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
+        each, as every process agrees on them (`_agreed`)."""
+        return [[slot, entry] for slot, entry in self._finished]
+
+    def _kept_states(self, finished: list[tuple[int, int]]) -> None:
+        """Keep each finished row's state at the entry its history names (`finished`, every process's `(slot,
+        entry)`, `_kept_history`), an admission's width of them a call of the capture's one program, and free
+        the slots their capture held (`_holding`)."""
+        for start in range(0, len(finished), self.admission):
+            self._states = self._captured(self._states, self._resident, self._carried,
+                                          *_padded(finished[start:start + self.admission], self.admission, 1))
+        self._finished = []
+        self._holding.clear()
+
+    def _stopped(self, slots: list[int]) -> None:
+        """The device's `slots`, every process's retired rows' (`_retired`), drawing nothing more from the
+        next call on (`Slots.active`), none of their tokens unfed (`DecoderState.pending`, a free slot's): a
+        call after writes none of the pages their rows gave back, which a request seated after them reads."""
+        carried = self._carried
+        held = np.zeros(carried.active.shape, bool)
+        held[slots] = True
+        stopped = jax.device_put(held, carried.active.sharding)
+        decoder = carried.decoder
+        if decoder.pending is not None:
+            decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))
+        self._carried = dataclasses.replace(carried, decoder=decoder, active=carried.active & ~stopped)
 
     def _admitted_types(self) -> StateTypes:
         """The recurrent state leaves a row carries between prefill and decode."""
@@ -1725,12 +1793,15 @@ class Server:
         on before the step (`_agreed`): whether this process has work, its most pieces a group and its
         widest piece, its pieces' group fields and the states it restores. A piece is the rest of the
         prompt, or at most `chunk` tokens when the rows prefill in pieces, but for a prefix block the cut
-        would split, which goes whole (`_piece_end`)."""
-        busy = self._busy()
+        would split, which goes whole (`_piece_end`); the slots of the rows it retired (`_retired`), which
+        every process stops before the step (`step`); and whether a row runs here, and whether a slot here
+        waits only for the call in flight to be read (`_retiring`), which `step` reads and seats again."""
+        retired = self._retired()
+        self._waiting.check()
         size, share = self.slots // self.groups, self.admission // self.groups
         # Another process's groups hold no slot this one seats.
         free = [[slot for slot in range(group * size, (group + 1) * size)
-                 if slot not in self._rows and slot not in self._holding]
+                 if slot not in self._rows and slot not in self._holding and slot not in self._retiring]
                 if group in self._local else [] for group in range(self.groups)]
         seated = self.rows.seat(self._waiting.queue, free, share, self._claimed)
         # After seating: a request another thread submitted while the queue
@@ -1753,8 +1824,34 @@ class Server:
         fields = sorted({name for waiting in pending for _, row in waiting for name in row.groups})
         # Whether a seated row runs a count of a looped model's passes of its own (`_Row.passes`).
         counted = any(row.passes is not None for row in self._rows.values())
+        # Whether work is left once the seating dropped each request cancelled as it waited (row 17725: read
+        # before it, a cancelled request's place in the queue launched a call that drove no row).
+        busy = self._busy()
         return pending, {"busy": busy, "waiting": max(map(len, pending)), "widest": widest, "fields": fields,
-                         "restores": [list(pair) for pair in self._restores], "counted": counted}
+                         "restores": [list(pair) for pair in self._restores], "counted": counted,
+                         "retired": retired, "running": bool(self._rows), "retiring": bool(self._retiring),
+                         "holding": bool(self._holding)}
+
+    def _retired(self) -> list[int]:
+        """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of
+        its seated rows leaves its slot, held unseated until the draws a call in flight made there are read
+        (`_retiring`), its pages back (`release`); each still waiting leaves the queue, holding none yet; its
+        ticket settled with `CancelledError`. The slots its rows left, which no call after drives (`step`)."""
+        with self._withdrawal:
+            withdrawn, self._withdrawing = self._withdrawing, set()
+        if not withdrawn:
+            return []
+        left = [slot for slot, row in self._rows.items() if row.ticket in withdrawn]
+        for slot in left:
+            self.rows.release(self._rows.pop(slot))
+            self._retiring.add(slot)
+        self._waiting.withdrawn(lambda row: row.ticket in withdrawn)
+        for ticket in withdrawn:
+            self._gathering.pop(ticket, None)
+            # One whose rows all finished before the step read its withdrawal keeps its generation.
+            if not ticket.done():
+                settled(ticket, CancelledError("the request was withdrawn while it ran"))
+        return left
 
     def _admit(self, pending: list[list[tuple[int, _Row]]], waiting_most: int, longest: int,
                grouped: list[str]) -> Admission | None:
@@ -1930,7 +2027,9 @@ class Server:
         told = set(self._dropped)
         self._dropped.clear()
         for ticket in dict.fromkeys(row.ticket for row in waiting):
-            if ticket not in told:
+            # One settled already (a withdrawn request's, `_retired`) keeps its outcome; a cancelled one's
+            # waiters are told (`settled`).
+            if ticket not in told and not (ticket.done() and not ticket.cancelled()):
                 settled(ticket, failure)
 
     def _finish(self, row: _Row, *, terminated: bool) -> None:
@@ -1947,7 +2046,10 @@ class Server:
             # Each drawn slot's head, a slot past the row's draws none (`strategies.Head`).
             ids = np.full((1, budget, self.sampling.head), -1, np.int32)
             log_probs = np.full((1, budget, self.sampling.head), -np.inf, np.float32)
-            ids[0, :count], log_probs[0, :count] = row.head_ids, row.head_log_probs
+            # As arrays of the head's width: a row of no draws (a zero budget) holds none, its slots -1, -inf.
+            shape = (count, self.sampling.head)
+            ids[0, :count] = np.asarray(row.head_ids, np.int32).reshape(shape)
+            log_probs[0, :count] = np.asarray(row.head_log_probs, np.float32).reshape(shape)
             heads = {"head_ids": ids, "head_log_probs": log_probs}
         generation = Generation(np.concatenate([row.prompt[None], drawn], axis=1),
                                 np.array([count], np.int32), np.array([terminated]), behavior, raw, rows=1,

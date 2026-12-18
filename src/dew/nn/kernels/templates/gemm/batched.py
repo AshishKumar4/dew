@@ -160,19 +160,21 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
                    prologue: tuple = (None, ())) -> Callable:
     """Wrap `_gemm_t`'s dispatched call with `custom_vmap` so vmapped dense kernel gradients fold into one
     grouped `gemm_t` launch (row 6104) where its `prologue` (and its sides' axes) may be called at the
-    folded rows (`_folded_hook`, `batched_gemm`'s rule); unfolded otherwise."""
+    folded rows (`_folded_hook`, `batched_gemm`'s rule); unfolded otherwise, as is a call whose epilogue
+    reads side operands (its last operand, `epilogue_arrays`)."""
     hook, hook_axes = prologue
     @jax.custom_batching.custom_vmap
-    def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables):
-        return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables)
+    def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays):
+        return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
 
     @dispatched.def_vmap
-    def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, tables):
-        args = (lhs, rhs, group_sizes, prologue_arrays, tables)
+    def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, tables,
+                  epilogue_arrays):
+        args = (lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
         if not any(jax.tree.leaves(in_batched)):
             return dispatch_fn(*args), False
-        lhs_b, rhs_b, sizes_b, pro_b, _ = in_batched
-        if dense and not sizes_b and all(table is None for table in tables):
+        lhs_b, rhs_b, sizes_b, pro_b, _, _ = in_batched
+        if dense and not sizes_b and all(table is None for table in tables) and not epilogue_arrays:
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each)
             if before is not None:

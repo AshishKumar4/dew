@@ -14,7 +14,7 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
@@ -33,7 +33,7 @@ from dew._coordination import (
 from dew._records import JSON, integer, integers, text
 from dew.batch import Variables, token_id
 from dew.data.dataset import DataPartition
-from dew.inference.rollouts import Draw
+from dew.inference.rollouts import Draw, counted
 from dew.layout import token_validity
 from dew.nn.inputs import ModelInputs, mesh_of, pad_token_rows
 from dew.nn.progress import Progress
@@ -348,6 +348,15 @@ class EpisodeProgress:
                        self.status, self.detail, self.reward, _binding_id=binding_id)
 
 
+def _counted(draw: Draw, loop_passes: int | None) -> Draw:
+    """`draw`, recovered from a cohort's journal, at the count of passes the cohort was verified to draw at
+    (`loop_passes`) where it states none: a journal written before draws stated their count holds them at
+    none (row 17699's review); a cohort at every pass keeps them so."""
+    if loop_passes is None or draw.loop_passes is not None:
+        return draw
+    return replace(draw, loop_passes=loop_passes)
+
+
 def _halted(slot: EpisodeProgress) -> None:
     """Abort the cohort at an explicit error or cancellation, instead of sampling another turn."""
     if slot.status in (EpisodeStatus.ERROR, EpisodeStatus.CANCELLED):
@@ -454,11 +463,13 @@ class EpisodeCollector:
             slot.invoke(run.save, slot.episode(policy_step, binding), slot.pending, snapshot)
 
     def _open(self, slots: list[EpisodeProgress], stack: ExitStack, run: JournalRun | None,
-              policy_step: int, binding: str) -> None:
+              policy_step: int, binding: str, loop_passes: int | None) -> None:
         """Enter every slot's environment and put it at its starting observation.
 
         A journalled slot with a saved turn restores that snapshot instead
-        of resetting, so a resumed cohort never repeats a completed call.
+        of resetting, so a resumed cohort never repeats a completed call; its
+        draws at the count of passes the cohort was verified to draw at
+        (`loop_passes`) where they state none (`_counted`).
         """
         for slot in slots:
             slot.environment = slot.invoke(
@@ -475,8 +486,11 @@ class EpisodeCollector:
                     raise TypeError("EpisodeJournal requires get_state/set_state on the environment")
                 slot.invoke(slot.environment.set_state, saved.snapshot)
                 episode = saved.episode
-                slot.initial, slot.transitions = episode.initial, list(episode.transitions)
-                slot.pending, slot.reward = saved.pending, episode.reward
+                slot.initial = episode.initial
+                slot.transitions = [replace(transition, action=_counted(transition.action, loop_passes))
+                                    for transition in episode.transitions]
+                slot.pending = None if saved.pending is None else _counted(saved.pending, loop_passes)
+                slot.reward = episode.reward
                 slot.observation = (
                     episode.transitions[-1].observation if episode.transitions else episode.initial
                 )
@@ -502,8 +516,10 @@ class EpisodeCollector:
         return ModelInputs(jnp.asarray(tokens), {name: jnp.asarray(value) for name, value in fields.items()})
 
     def _advance(self, slots: list[EpisodeProgress], generation: Generation, policy_step: int,
-                 binding_id: str, turn: int, run: JournalRun | None, sampling: Sampling) -> None:
-        """Record this turn's draws, then step each slot's environment with them.
+                 binding_id: str, turn: int, run: JournalRun | None, sampling: Sampling,
+                 loop_passes: int | None) -> None:
+        """Record this turn's draws, each at the count of a looped policy's passes it was drawn at
+        (`loop_passes`, None for every pass), then step each slot's environment with them.
 
         A model turn that stopped on its token limit instead of EOS or a stop
         string truncates the episode rather than calling the environment.
@@ -524,7 +540,7 @@ class EpisodeCollector:
                 observation = slot.observation
                 assert observation is not None
                 slot.pending = slot.invoke(self._action, rows, row, observation.context, policy_step,
-                                           sampling)
+                                           sampling, loop_passes)
                 self._persist(slot, run, policy_step, binding_id)
         for slot in slots:
             action = slot.pending
@@ -588,9 +604,11 @@ class EpisodeCollector:
         context: tuple[int, ...],
         policy_step: int,
         sampling: Sampling,
+        loop_passes: int | None,
     ) -> Draw:
         """Read one cohort row as a `Draw`, validating its provenance first, against `sampling`, the policy
-        the cohort drew under (`_effective`).
+        the cohort drew under (`_effective`), at the count of passes it was drawn at (`loop_passes`; row
+        17699: every action stated every pass).
 
         The environment acts on this record, so the row has to carry back
         the exact context that was requested.
@@ -615,7 +633,7 @@ class EpisodeCollector:
             raise ValueError("inference must record raw and behavior likelihoods for every output slot")
         if ended.shape != lengths.shape or ended.dtype != np.bool_:
             raise ValueError("inference must record a boolean EOS termination flag")
-        return Draw.generated(context, generation, row, policy_step).checked(sampling)
+        return Draw.generated(context, generation, row, policy_step, loop_passes).checked(sampling)
 
     def _effective(self, policy: EpisodeInference) -> Sampling:
         """The policy the cohort draws under and its draws are checked against: the collector's sampling over
@@ -674,9 +692,9 @@ class EpisodeCollector:
 
     def _turns(self, slots: list[EpisodeProgress], policy: EpisodeInference, key: jax.Array,
                run: JournalRun | None, policy_step: int, binding_id: str, sampling: Sampling,
-               passes: int | None = None) -> None:
+               counted_by: Mapping[str, int]) -> None:
         """Run the cohort turn by turn until every rank's slots are finished, each generation at a looped
-        model's `passes` where given (`Snapshot.loop_passes`).
+        model's count of passes where one is set (`counted_by`, `rollouts.counted`'s keywords).
 
         A turn packs the contexts, agrees on whether any slot is still
         running, generates for the whole cohort and steps the environments.
@@ -684,7 +702,8 @@ class EpisodeCollector:
         the slots are verified once the loop ends.
         """
         with ExitStack() as stack:
-            agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id))
+            agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id,
+                                                      counted_by.get("loop_passes")))
             for turn in range(self.max_turns):
                 inputs = agreed("episode context preparation",
                                 lambda turn=turn: self._inputs(slots, turn, sampling.pad))
@@ -693,9 +712,10 @@ class EpisodeCollector:
                     break
                 generation = agreed("episode generation", lambda inputs=inputs, turn=turn: policy(
                     inputs, self.max_new_tokens,
-                    key=jax.random.fold_in(key, turn), sampling=sampling, loop_passes=passes))
+                    key=jax.random.fold_in(key, turn), sampling=sampling, **counted_by))
                 agreed("episode tool step", lambda generation=generation, turn=turn: self._advance(
-                    slots, generation, policy_step, binding_id, turn, run, sampling))
+                    slots, generation, policy_step, binding_id, turn, run, sampling,
+                    counted_by.get("loop_passes")))
             agreed("episode verification", lambda: self._verify(slots, policy_step, binding_id, run))
 
     def collect(self, snapshot: Snapshot, tasks: Sequence[Task], samples: int) -> list[list[Session]]:
@@ -734,12 +754,16 @@ class EpisodeCollector:
             # one process keeps it in memory alone and a notebook's function, which has none, draws (the
             # models review).
             stated = jax.process_count() > 1 or self.journal is not None
-            # The count of a looped model's passes the cohort draws at among what names it, so a journal keeps
-            # a cohort of another count apart (`Snapshot.loop_passes`).
+            # The count of a looped model's passes the cohort draws at and the head each draw records, where
+            # either is set, among what names it, so a journal keeps a cohort of another count or head apart
+            # (`Snapshot.loop_passes`, `Sampling.head`); a cohort setting neither names itself as a Dew
+            # before them named it, so a journal one wrote recovers (row 17568).
+            controls = tuple((name, value) for name, value in (("loop_passes", snapshot.loop_passes),
+                                                               ("head", sampling.head)) if value)
             signature = (ids.size, samples, self.max_turns, self.max_prompt_tokens, self.max_new_tokens,
                          policy_identity(sampling) if stated else None, sampling.pad, sampling.stop,
                          snapshot.step, snapshot.updates, key_words, self.journal is not None,
-                         snapshot.loop_passes)
+                         *((controls,) if controls else ()))
             return ids, policy, sampling, repr(signature)
         try:
             ids, policy, sampling, described = agreed("episode preparation", prepare)
@@ -747,6 +771,11 @@ class EpisodeCollector:
                                     lambda: described)
             if self.cache is not None:
                 policy = _ServedTurns.over(policy, self, sampling, rows=ids.size * samples)
+            # A count asked of the policy that draws alone where one is set (the cohort's, agreed above),
+            # refused on every process before any environment opens where one's takes none
+            # (`rollouts.counted`, row 17569); a default cohort asks none and agrees nothing more.
+            counted_by = {} if snapshot.loop_passes is None else agreed(
+                "episode count admission", lambda: counted(policy, snapshot.loop_passes, "an episode policy"))
         except BaseException:
             # Every process meets a failed or differing preparation or server: none holds a server for a
             # later cohort, which every process then makes alike.
@@ -764,8 +793,7 @@ class EpisodeCollector:
                 if self.journal is not None:
                     run, binding_id = self._bound_journal(
                         journal_stack, snapshot, ids, signature, processes, rank, binding_id)
-                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling,
-                            snapshot.loop_passes)
+                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling, counted_by)
         except BaseException as failure:
             error = failure
         try:
@@ -1011,16 +1039,23 @@ class _ServedTurns:
         raw = np.zeros((len(drawn), max_new_tokens), np.float32)
         lengths = np.zeros(len(drawn), np.int32)
         ended = np.zeros(len(drawn), bool)
+        # Each drawn slot's head where the policy asks for one (`Sampling.head`), -1 and -inf past a row's
+        # draws, as the server's rows hold theirs.
+        heads = {} if not sampling.head else {
+            "head_ids": np.full((len(drawn), max_new_tokens, sampling.head), -1, np.int32),
+            "head_log_probs": np.full((len(drawn), max_new_tokens, sampling.head), -np.inf, np.float32)}
         for row, generation in enumerate(drawn):
             count = int(np.asarray(generation.lengths)[0])
             response = np.asarray(generation.tokens)[0, -np.asarray(generation.raw_log_probs).shape[1]:]
             out[row, :count] = response[:count]
             behavior[row, :count] = np.asarray(generation.behavior_log_probs)[0, :count]
             raw[row, :count] = np.asarray(generation.raw_log_probs)[0, :count]
+            for name, held_heads in heads.items():
+                held_heads[row, :count] = np.asarray(getattr(generation, name))[0, :count]
             lengths[row], ended[row] = count, bool(np.asarray(generation.terminated)[0])
             # The history the server named: the prompt and every draw its cache holds, all but the last.
             if not (len(contexts[row]) == 1 and int(contexts[row][0]) == sampling.pad):
                 self.histories[row] = np.concatenate([contexts[row], response[:max(count - 1, 0)]])
         return Generation(*(jnp.asarray(value) for value in (
             np.concatenate([tokens.astype(np.int32), out], axis=1), lengths, ended, behavior, raw)),
-            rows=len(drawn))
+            rows=len(drawn), **{name: jnp.asarray(value) for name, value in heads.items()})
