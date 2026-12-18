@@ -374,11 +374,12 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
         (dx,) = pull(dy)
         return dx, dx.reshape(-1, sequence, depth)
 
-    # The innermost map the pullback's, each around it over its own axis, its rows that axis's.
+    # The innermost map the pullback's, each around it over its own axis, its rows that axis's, each over
+    # the mesh the step runs on (`jax.set_mesh`), the inner one's its outer one's manual view of it.
     mapped = pulled
     for axis in reversed(split):
         rows = jax.sharding.PartitionSpec(axis)
-        mapped = jax.shard_map(mapped, mesh=mesh, in_specs=(rows, whole, rows), out_specs=(rows, rows),
+        mapped = jax.shard_map(mapped, in_specs=(rows, whole, rows), out_specs=(rows, rows),
                                axis_names={axis})
 
     def step(x, w, dy, residual, scale):
