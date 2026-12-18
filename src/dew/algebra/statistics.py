@@ -304,17 +304,11 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     streams, out = jaxpr.eqns[flattened].invars[0], jaxpr.eqns[laid_out].outvars[0]
     held_shape, wide = shape_of(streams), shape_of(laid)[0 if flipped else 1]
-    if (not isinstance(streams, jcore.Var) or held_shape != shape_of(out) or len(held_shape) != rows + 2
-            or forms.aval(streams).dtype != forms.aval(out).dtype or shape_of(vector) != held_shape[:rows]
-            or math.prod(held_shape[rows:]) != wide):
-        return None
-    from dew.algebra import shards
-
-    # The kernel places the launch by the streams' own type where every axis splitting values automatically
-    # is Explicit (each device's rows whole however the type splits them, a replicated stream's too); under
-    # an Auto axis, which no type states, by the rows' split the program's layout gives (`value_split`).
-    typed = _placed_by_type(streams)
-    if (split := None if typed else shards.value_split(streams, rows)) is None and not typed:
+    # Streams laid as a residual's `[batch, length, streams, width]` (`sharding.STREAMS`), the logical
+    # layout the kernel places them by beside their type (`stream_map.mixes_reverse`'s `axes`).
+    if (not isinstance(streams, jcore.Var) or held_shape != shape_of(out) or rows != 2
+            or len(held_shape) != rows + 2 or forms.aval(streams).dtype != forms.aval(out).dtype
+            or shape_of(vector) != held_shape[:rows] or math.prod(held_shape[rows:]) != wide):
         return None
     gradient = _gradient(index, scaled, row, rows, held)
     places = tuple(sorted({place, summed, rounded, laid_out, *made,
@@ -326,20 +320,10 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
     at = max((index.producer[var] + 1 for var in inputs if var in index.producer), default=0)
     if any(reader < at for var in outputs for reader in index.readers.get(var, ()) if reader not in places):
         return None
-    call = functools.partial(_reverse_call, scale, forms.aval(out).dtype, split, flipped,
+    call = functools.partial(_reverse_call, scale, forms.aval(out).dtype, flipped,
                              None if gradient is None else gradient[2])
     return Written(places, inputs, outputs, at, call,
                    ("mixes reverse", scale, flipped, index.structure(inputs, places, outputs)))
-
-
-def _placed_by_type(value: jcore.Var) -> bool:
-    """Whether every axis of `value`'s mesh splitting values automatically (`sharding.automatic_axes`) is
-    Explicit, so its type states how they place it (`placement.explicit_axes`)."""
-    from dew.distributed.placement import explicit_axes
-    from dew.nn.sharding import automatic_axes
-
-    with forms.meshed((value,)):
-        return set(automatic_axes()) <= set(explicit_axes(jax.sharding.get_abstract_mesh()))
 
 
 def _whole_fp32(product: jcore.JaxprEqn) -> bool:
@@ -379,20 +363,20 @@ def _gradient(index: Index, scaled, row, rows: int, held: set[int]
     return None
 
 
-def _reverse_call(scale: float, dtype, split: jax.sharding.PartitionSpec | None, flipped: bool,
-                  transposed: bool | None, *values):
+def _reverse_call(scale: float, dtype, flipped: bool, transposed: bool | None, *values):
     """The map's reverse over the region's values (`_reversed`: the streams, the scaled cotangent, the rows'
     vector, the table as the product reads it, laid back where `flipped`, and the widened row, which the
     launch walks the streams in place of): the streams' cotangent and, where the program makes it
     (`transposed` not None), the map's gradient as it lays it (`[parts * columns, mixes]` where
     `transposed`), one launch planning that alone (`stream_map.mixes_reverse`'s `gradient`) on each device's
-    own rows, the table whole on each and its gradient summed over them: placed by the streams' type, or
-    where an Auto axis splits them by `split`, their rows' split (its `rows`)."""
+    own rows, the table whole on each and its gradient summed over them, placed by the streams' type and
+    their residual's logical layout (`sharding.STREAMS`, its `axes`)."""
     from dew.nn.kernels import stream_map
+    from dew.nn.sharding import STREAMS
 
     streams, scaled, vector, laid = values[:4]
     dstreams, dtable = stream_map.mixes_reverse(streams, scaled, vector * scale, laid.T if flipped else laid,
-                                                dtype=dtype, gradient=transposed is not None, rows=split)
+                                                dtype=dtype, axes=STREAMS, gradient=transposed is not None)
     if dtable is None:
         return (dstreams,)
     return dstreams, dtable.T if transposed else dtable

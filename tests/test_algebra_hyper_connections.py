@@ -175,10 +175,14 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
         assert_equal(dew.jit(step)(*operands), jax.jit(step)(*operands))
 
 
-@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("products", ["fp32", "tf32"])
-@pytest.mark.parametrize("placed", ["one device", "tokens split", "replicated on an Explicit mesh"])
-def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient(placed,
+@pytest.mark.parametrize("axes", [
+    {}, pytest.param({"fsdp": 2}, marks=pytest.mark.mesh(devices=2)),
+    pytest.param({"fsdp": 2, "explicit": ("fsdp",)}, marks=pytest.mark.mesh(devices=2)),
+    pytest.param({"fsdp": 2, "tensor": 2, "explicit": ("tensor",)}, marks=pytest.mark.mesh(devices=4))],
+    ids=["one device", "tokens split", "replicated on an Explicit mesh",
+         "tokens split, replicated on an Explicit tensor axis"])
+def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient(axes,
                                                                                                     products):
     """The next site's mapping (`hyper_connections.stream_mixes`: each token's streams widened, flattened and
     mapped, over their norm's inverse deviation) pulled back through its compile point (`dew.jit`): on an
@@ -186,12 +190,14 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     no product writing the widened row's cotangent `[*rows, parts * columns]` in fp32 left to XLA; on a CPU
     (the reverse's XLA arm, its sums of the map's gradient ordered by the rows it walks) holding check 1
     against the step as written; on two devices splitting the tokens, each device's own rows, the map's
-    gradient summed over them; on two devices of an Explicit mesh holding every operand replicated, the
-    launch placed by their types, each device's rows whole. Pulled back along the streams alone (a frozen
-    map), its launch plans no gradient: its only output the streams' bf16 cotangent (`mixes_reverse`'s
-    `gradient`). Its float32 products summed in float32 (`precision.FP32_SUMS`), as an accelerator sums
-    them; the same map stating TF32's products (each product's table rounded first, which the launch
-    multiplies whole) takes no launch, its products as written (`statistics._whole_fp32`)."""
+    gradient summed over them; on two devices of an Explicit mesh holding every operand replicated, or four
+    splitting the tokens on an Auto axis and replicating them on an Explicit tensor axis, the launch placed
+    by their types and their residual's logical layout (`sharding.STREAMS`), each device's rows whole.
+    Pulled back along the streams alone (a frozen map), its launch plans no gradient: its only output the
+    streams' bf16 cotangent (`mixes_reverse`'s `gradient`). Its float32 products summed in float32
+    (`precision.FP32_SUMS`), as an accelerator sums them; the same map stating TF32's products (each
+    product's table rounded first, which the launch multiplies whole) takes no launch, its products as
+    written (`statistics._whole_fp32`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -225,9 +231,9 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
         return pull(cotangent)
 
     streamed = (2, 8, 4, 64)
-    split = placed != "one device"
-    spec = MeshSpec(fsdp=2, explicit=("fsdp",) if placed == "replicated on an Explicit mesh" else ())
-    mesh = spec.build(jax.devices()[:2]) if split else None
+    spec = MeshSpec(**axes)
+    count = math.prod(size for size in axes.values() if isinstance(size, int))
+    mesh = spec.build(jax.devices()[:count]) if axes else None
 
     def drawn(seed):
         keys = jax.random.split(jax.random.key(17575 + seed), 3)
@@ -236,7 +242,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
                     jax.random.normal(keys[2], (*streamed[:2], 24)))
         return operands if mesh is None else jax.device_put(operands, NamedSharding(mesh, P()))
 
-    hopper = (spec if split else MeshSpec()).build(compile_only_gpus("sm90", 2 if split else 1))
+    hopper = spec.build(compile_only_gpus("sm90", count))
     typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
                   for each in drawn(0))
     with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
