@@ -1336,7 +1336,10 @@ def capacity_positions(indices: jax.Array, num_experts: int,
     starts = jnp.cumsum(counts, axis=-1) - counts
     places = jnp.arange(length * top_k) - jnp.take_along_axis(starts, queued, axis=-1)
     rows = jnp.arange(flat.shape[0])[:, None]
-    positions = jnp.zeros_like(flat).at[rows, order].set(places, unique_indices=True)
+    # Each sequence's places where its slots lie, as an Explicit placement of its rows lays them.
+    placed = explicit_placement(jax.typeof(flat))
+    spec = None if placed is None else placed.spec
+    positions = jnp.zeros_like(flat).at[rows, order].set(places, unique_indices=True, out_sharding=spec)
     return positions.reshape(indices.shape), capacity
 
 
