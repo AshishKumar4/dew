@@ -2217,7 +2217,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         lends = splits_scores(family, accurate=self.accurate, dropped=dropped, hooked=bool(self.score_kinds))
         folded = folds(family, dtype, accurate=self.accurate, dropped=dropped, hooked=hooked)
         # A fused launch keys first in the folded form reads its logits from its queries (no stream of them
-        # by the power: `_Backward.streams_logits`) and streams two statistics (`streamed_statistics`).
+        # by the power: `_Backward.streams_logits`) and streams its two rows as one (`streamed_statistics`).
         dkv_folded = config.fused and folds(dkv_family, dtype, accurate=self.accurate, dropped=dropped,
                                             hooked=hooked)
 

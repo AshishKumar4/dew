@@ -65,7 +65,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     score_views,
     split_queries,
     stages_after_walks,
-    streamed_statistics_order,
     transposed_swizzles,
     walk_held,
 )
@@ -151,7 +150,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
         # the queries by the power, or as the call took them where it takes each score by the power itself
         # (`_Backward.unscaled_logits`, the folded form's).
         blocks["logits"] = ((block_q, width), dtype)
-    blocks |= {name: ((block_q,), STATISTICS[name]) for name in streamed_statistics(family, folded=folded)}
+    blocks |= {name: _statistic_block(name, block_q) for name in streamed_statistics(family, folded=folded)}
     if family.pairs_product:
         blocks = _paired_blocks(blocks, family.cluster, columns)
     if tiled:
@@ -175,7 +174,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
         # A pass of a launch apart by output streams what its products read (`placed.by_output`:
         # dV's no queries for dK, dK's every other) beside its rows' statistics.
         read = {product.right for product in products}
-        blocks = {name: block for name, block in blocks.items() if name in read or name in STATISTICS}
+        blocks = {name: block for name, block in blocks.items() if name in read or _streams_rows(name)}
     swizzles = {**swizzles, **dict.fromkeys(hooked, swizzling.UNSWIZZLED),
                 **(placed.walked_swizzles(products, dtype, block_q, blocks) if family.places_on_role else {})}
     streams = walk_streams(family, blocks, hooked, stages, consumers, swizzles, products)
@@ -277,7 +276,7 @@ def _paired_blocks(blocks: dict, pair: int, columns: int) -> dict:
     return {"logits": ((rows // pair, width), dtype), "douts": ((rows // pair, value_width), dtype),
             "queries": ((rows, width // columns // pair), dtype),
             DOUT_COLUMNS: ((rows, value_width // columns // pair), dtype),
-            **{name: block for name, block in blocks.items() if name in STATISTICS}}
+            **{name: block for name, block in blocks.items() if _streams_rows(name)}}
 
 
 def _paired_views(views: dict, shares: tuple) -> dict:
@@ -295,7 +294,7 @@ def _paired_views(views: dict, shares: tuple) -> dict:
     return {"logits": along("logits", 0), "douts": along("douts", 0),
             "queries": along("queries", 1, (q_first, q_share)),
             DOUT_COLUMNS: along("douts", 1, (v_first, v_share)),
-            **{name: view for name, view in views.items() if name in STATISTICS}}
+            **{name: view for name, view in views.items() if _streams_rows(name)}}
 
 
 def _stores_whole(family: mosaic.Family) -> bool:
@@ -970,12 +969,13 @@ def _graded(kinds: tuple, shares: tuple, shape: tuple, keys_padded: int, params:
     return graded, buffers, stacked.groups(buffers)
 
 
-def _dkv_refs(refs, treedef, leaves: int, graded: list[Kind], groups: tuple, *, widths: bool, split: bool,
-              fused: bool, after: bool, vectors: bool, unioned: bool = False) -> tuple:
-    """Unpack the dK/dV program's refs by role: inputs, unflattened spans/params, `(dq, dk, dv)` outputs,
+def _dkv_refs(refs, treedef, leaves: int, graded: list[Kind], groups: tuple, *, inputs: int, widths: bool,
+              split: bool, fused: bool, after: bool, vectors: bool, unioned: bool = False) -> tuple:
+    """Unpack the dK/dV program's refs by role: its `inputs` operands (its queries, keys, values, output
+    cotangents and statistics, `_launch_statistics`), unflattened spans/params, `(dq, dk, dv)` outputs,
     scoped allocations (`k_smem, v_smem, dk_stage, dv_stage, rows_stage, *rest`; `unioned`, its output
     stages over its resident keys and values, `_dkv_allocations`'), and grouped hook grads."""
-    inputs, refs = refs[:9], refs[9:]
+    inputs, refs = refs[:inputs], refs[inputs:]
     unflattened, refs = treedef.unflatten(refs[:leaves]), refs[leaves:]
     dq_ref, refs = (refs[0], refs[1:]) if fused else (None, refs)
     grad_refs, refs = refs[:len(groups)], refs[len(groups):]
@@ -1160,33 +1160,78 @@ def _keys_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple
         after(lambda *scoped: stored(_output_stages(scoped, widths=widths, vectors=family.stages_vectors)))
 
 
+FOLDED_ROWS = "rows"
+"""The stream of a placed walk's folded rows (`streamed_statistics`): each query's normalizer above its centre
+(`folded_rows`), a query tile's `[2, block_q]` a step, stacked in device memory (`_launch_statistics`) so a
+step's are one copy into one ring, where a ring each took a slot of 1024 bytes (`SMEM_ALIGNMENT`) and a
+barrier pair, which a B200's fused width-128 pair walk held 348 bytes past its block."""
+
+
+def _streams_rows(name: str) -> bool:
+    """Whether a stream of a dK/dV walk is its rows' statistics' (`streamed_statistics`)."""
+    return name in STATISTICS or name == FOLDED_ROWS
+
+
+def _statistic_block(name: str, block_q: int) -> tuple:
+    """A statistics stream's block of a query tile of `block_q` queries (`streamed_statistics`): the folded
+    rows' two (`FOLDED_ROWS`), else the statistic's own."""
+    if name == FOLDED_ROWS:
+        return (2, block_q), jnp.float32
+    return (block_q,), STATISTICS[name]
+
+
 def streamed_statistics(family: mosaic.Family, *, folded: bool) -> tuple[str, ...]:
     """The row statistics (`STATISTICS`' names) a dK/dV walk streams through its rings beside its queries, a
     query tile's a step, loaded a step ahead: a TPU core's every one (a family budgeting no registers), which
     reads an array in device memory by a blocking copy (`mosaic_tpu._read`), five a step that stall its
     walk; a placed walk's in the folded form (`folded`) the two it reads (`_read_rows`: its normalizer and
-    centre), which its compute warpgroups read from device memory a step at a time, each step's first use
-    of them waiting on the load (a B300's tcgen05 walk at 32 query heads over 8, S=32768: long scoreboard
-    63% of its warps' samples); none elsewhere, each read from its array."""
+    centre) as one stream (`FOLDED_ROWS`), which its compute warpgroups read from device memory a step at a
+    time, each step's first use of them waiting on the load (a B300's tcgen05 walk at 32 query heads over
+    8, S=32768: long scoreboard 63% of its warps' samples); none elsewhere, each read from its array."""
     if not family.budgets_registers:
         return tuple(STATISTICS)
     if family.places_on_role and folded:
-        return streamed_statistics_order(anchored=False, folded=True)
+        return (FOLDED_ROWS,)
     return ()
 
 
-def _stat_rows(family: mosaic.Family, stat_refs, row, head, streamed: tuple[str, ...] = ()):
-    """Per-query-tile row-statistic loader bound to `(row, head)` for `attention_dkv`: each statistic the
-    walk streams (`streamed`, `streamed_statistics`) from its stream's slot of the step (`slots`; its `rows`
-    from column `at` where a step reads its tile a part at a time, a placed walk's), else from its array."""
-    def rows_of(q_first, rows: int, slots: Mapping | None = None, at: int | None = None) -> tuple:
-        def row_of(name: str, ref):
-            if slots is not None and name in streamed:
-                slot = slots[name]
-                return functools.partial(family.columns_of, slot if at is None else slot.at[pl.ds(at, rows)])
-            return functools.partial(family.columns_of, ref.at[row, head, pl.ds(q_first, rows)])
+def _launch_statistics(streamed: tuple[str, ...], peak, total, anchor, delta, key_index) -> tuple:
+    """A dK/dV launch's statistics operands (`_stat_refs`' order): a walk streaming its folded rows
+    (`FOLDED_ROWS`) its normalizer and centre stacked `[B, H, 2, Q]` (the folded form's `peak` and `anchor`,
+    `folded_rows`) and its anchors' indices; else its four rows and the indices."""
+    if FOLDED_ROWS in streamed:
+        return jnp.stack((peak, anchor), axis=-2), key_index
+    return peak, total, anchor, delta, key_index
 
-        return tuple(row_of(name, ref) for name, ref in zip(STATISTICS, stat_refs, strict=True))
+
+def _stat_rows(family: mosaic.Family, stat_refs, row, head, streamed: tuple[str, ...] = ()):
+    """Per-query-tile row-statistic loader bound to `(row, head)` for `attention_dkv`, its statistics in
+    `STATISTICS`' order: each the walk streams (`streamed`, `streamed_statistics`) from its stream's slot of
+    the step (`slots`; its `rows` from column `at` where a step reads its tile a part at a time, a placed
+    walk's), else from its array; a walk's folded rows (`FOLDED_ROWS`, `_launch_statistics`) its normalizer
+    in `peak`'s and `total`'s places and its centre in `anchor`'s and `delta`'s, as the folded form reads
+    them (`folded_rows`)."""
+    def read(ref, slot_of, q_first, rows: int, slots: Mapping | None, at: int | None):
+        if slots is not None and slot_of is not None:
+            slot = slot_of(slots)
+            return functools.partial(family.columns_of, slot if at is None else slot.at[pl.ds(at, rows)])
+        return functools.partial(family.columns_of, ref.at[row, head, pl.ds(q_first, rows)])
+
+    if FOLDED_ROWS in streamed:
+        stacked, key_index = stat_refs
+
+        def folded_of(q_first, rows: int, slots: Mapping | None = None, at: int | None = None) -> tuple:
+            normalizer, centre = (read(stacked.at[:, :, index], lambda held, index=index:
+                                       held[FOLDED_ROWS].at[index], q_first, rows, slots, at)
+                                  for index in (0, 1))
+            return normalizer, normalizer, centre, centre, read(key_index, None, q_first, rows, slots, at)
+
+        return folded_of
+
+    def rows_of(q_first, rows: int, slots: Mapping | None = None, at: int | None = None) -> tuple:
+        return tuple(read(ref, (lambda held, name=name: held[name]) if name in streamed else None, q_first,
+                          rows, slots, at)
+                     for name, ref in zip(STATISTICS, stat_refs, strict=True))
 
     return rows_of
 
@@ -1335,6 +1380,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     pair, count = holders(family, consumers) * block_k, block_q // consumers if split else block_q
     q_steps, stages = queries // block_q, min(program.tiles.stages, queries // block_q)
     query_first, group = _query_first_grad(family, kinds), heads // kv_heads
+    stat_names = streamed_statistics(family, folded=walk.folded)
+    statistics = _launch_statistics(stat_names, peak, total, anchor, delta, key_index)
+    operands = 4 + len(statistics)
     graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params,
                                       query_first=query_first,
                                       copies=key_copies(family, walk.consumers))
@@ -1353,8 +1401,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                    "k_tiles", causal=walk.spec.form == "causal", working_bytes=working)
     def body(*refs, streams, after=None):
         inputs, unflattened, outputs, held, (key_refs, tile_refs, band_refs) = _dkv_refs(
-            refs, treedef, len(leaves), graded, groups, widths=value_width == width, split=split,
-            fused=walk.fused, after=after is not None, vectors=family.stages_vectors,
+            refs, treedef, len(leaves), graded, groups, inputs=operands, widths=value_width == width,
+            split=split, fused=walk.fused, after=after is not None, vectors=family.stages_vectors,
             unioned=_stores_whole(family) and not split and after is None)
         spans_of, score_refs, drop_of, l_ref = unflattened
         banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
@@ -1371,7 +1419,6 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         pair_first = family.program_index("k_tiles") * pair
         streamed, tile = _program_walk(walk, spans_of, row, pair_first, q_steps)
         named = {"queries": q_ref, "douts": do_ref, **_logits_named(family, q_ref, l_ref)}
-        stat_names = streamed_statistics(family, folded=walk.folded)
         viewed = functools.partial(_query_views, family, named, (score_refs, kinds), row, heads=heads,
                                    shares=shares, statistics=_streamed_refs(stat_names, stat_refs), tile=tile)
         views = {} if group_dkv else viewed(head * walked)
@@ -1436,7 +1483,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         summed = family.scoped(functools.partial(body, *refs), *scoped, streams=allocated,
                                after_walks=tuple(after), **products)
         if summed is not None:
-            first = 9 + len(leaves) + walk.fused
+            first = operands + len(leaves) + walk.fused
             grads = stacked.views(refs[first:first + len(groups)], groups)
             outputs = refs[first + len(groups):first + len(groups) + 2]
             _summed_stored(family, summed, _shared_views(
@@ -1445,8 +1492,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
                          by_key=by_key, asymmetric=group_dkv,
                          tmem=family.product_columns(products.get("products")))
-    return _dkv_launched(walk, launch, (query, key, value, dout, peak, total, anchor, delta, key_index,
-                                        *leaves), graded, buffers, groups, query_first=query_first,
+    return _dkv_launched(walk, launch, (query, key, value, dout, *statistics, *leaves), graded, buffers,
+                         groups, query_first=query_first,
                          dq_shape=query.shape, dkv_heads=kv_heads if by_key else heads)
 
 
@@ -1483,7 +1530,7 @@ def _keys_first_issued(walk: _Backward, streams, streamed: tuple, walked: placed
     elif walk.fused:
         lefts, fused = lefts | {"staged": staged[0]}, FUSED_DQ
     walked.issuing(streams, keys_first(walked) + fused, *streamed, first=streamed[0], lefts=(lefts,),
-                   ready=tuple(ready), given_back=tuple(name for name in STATISTICS if name in streams),
+                   ready=tuple(ready), given_back=tuple(name for name in streams if _streams_rows(name)),
                    shares={} if walked.pairs_product else {placed.DK: shares[0], placed.DV: shares[1]})
 
 
@@ -1520,7 +1567,10 @@ def _pair_keys_loaded(family: mosaic.Family, k_ref, scoped: tuple, place: tuple,
 
 def _streamed_refs(streamed: tuple[str, ...], stat_refs) -> dict:
     """The arrays of the row statistics a walk streams (`streamed`, `streamed_statistics`) by name, of its
-    every one's `stat_refs` (`STATISTICS`' order)."""
+    statistics operands `stat_refs` (`_launch_statistics`'): its folded rows' stacked array, or each of
+    `STATISTICS`' its own."""
+    if FOLDED_ROWS in streamed:
+        return {FOLDED_ROWS: stat_refs[0]}
     return {name: ref for name, ref in zip(STATISTICS, stat_refs, strict=True) if name in streamed}
 
 
@@ -1543,7 +1593,9 @@ def _query_views(family: mosaic.Family, named: dict, score: tuple, row, head, *,
     query tile `tile`'s where the walk is indexed (`indexed_views`, `_Program.reader_walk`)."""
     refs, kinds = score
     views = _views_of(family, named, row, head, heads=heads)
-    views |= {name: (ref.at[row, head], lambda j: (j,)) for name, ref in statistics.items()}
+    # A step's query tile of each statistic, the folded rows' both (`FOLDED_ROWS`, `[2, Q]` a row's head).
+    views |= {name: (ref.at[row, head], (lambda j: (0, j)) if name == FOLDED_ROWS else (lambda j: (j,)))
+              for name, ref in statistics.items()}
     if family.pairs_product:
         views = _paired_views(views, shares)
     if riding(family, kinds, "queries"):
