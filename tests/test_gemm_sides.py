@@ -447,13 +447,12 @@ def test_a_gathered_products_fused_matrix_update_leaves_fenced_with_its_rows_cot
     w = jnp.asarray(rng.standard_normal((2, depth, width)) / 16, jnp.float32)
     table = jnp.asarray(rng.integers(0, tokens, routed), jnp.int32)
     sizes = jnp.asarray([96, 96], jnp.int32)
-    dy = jnp.asarray(rng.standard_normal((routed, width)), jnp.float32)
+    dy = jnp.asarray(rng.standard_normal((routed, width)), jnp.bfloat16)
 
     def step(x, w, table, sizes, dy):
-        def loss(x, w):
-            out = gemm.gemm(x, w.astype(jnp.bfloat16), sizes, gather=table, out_dtype=jnp.float32)
-            return jnp.sum(out * dy)
-        dx, dw = jax.grad(loss, argnums=(0, 1))(x, w)
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w.astype(jnp.bfloat16), sizes, gather=table,
+                                                 out_dtype=jnp.bfloat16), x, w)
+        dx, dw = pull(dy)
         return dx, w - 0.125 * dw
 
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
