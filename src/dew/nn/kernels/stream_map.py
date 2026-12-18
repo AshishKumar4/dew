@@ -28,7 +28,8 @@ import jax.numpy as jnp
 from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import whole_rows
 from dew.nn.kernels.templates import rows
-from dew.nn.precision import float32_matmul
+from dew.mesh import explicit_placement
+from dew.nn.precision import float32_dot_general
 from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
 
 
@@ -43,14 +44,13 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradi
     docstring's); `table` `[mixes, parts * width]`. On a GPU its walks (`_plan`), elsewhere XLA's arithmetic
     of the same. On a mesh, each shard walks its whole rows, those the streams' logical `axes` and their own
     placement place (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the
-    gradient whole. XLA's arithmetic, which lays the rows flat, runs so too where an Explicit axis splits the
-    streams (JAX refuses that flattening of a split row), else over the mesh as it is."""
+    gradient whole. XLA's arithmetic runs over the mesh as it is (`_arithmetic`)."""
     parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
     walked = interpret is not None or generation.backend() == "gpu"
     reverse = functools.partial(_reverse, parts=parts, width=width, out=out, walked=walked,
                                 gradient=gradient, interpret=interpret)
-    if not automatic_axes() or (not walked and explicit_spec(streams) is None):
+    if not walked or not automatic_axes():
         return reverse(streams, scaled, coeff, table)
     return _per_shard(reverse, (streams, scaled, coeff, table), axes, gradient)
 
@@ -83,7 +83,10 @@ def _per_shard(reverse, operands, axes, gradient: bool) -> tuple[jax.Array, jax.
 
 def _reverse(streams, scaled, coeff, table, *, parts: int, width: int, out, walked: bool, gradient: bool,
              interpret) -> tuple[jax.Array, jax.Array | None]:
-    """`mixes_reverse` on one shard's tokens: its walk where `walked`, else XLA's arithmetic."""
+    """`mixes_reverse` on one shard's tokens: its walk where `walked`, else XLA's arithmetic
+    (`_arithmetic`)."""
+    if not walked:
+        return _arithmetic(streams, scaled, coeff, table, out=out, gradient=gradient)
     lead = streams.shape[:-2]
     count = 1
     for extent in lead:
@@ -93,13 +96,29 @@ def _reverse(streams, scaled, coeff, table, *, parts: int, width: int, out, walk
     scaled = scaled.reshape(count, mixes).astype(jnp.float32)
     coeff = coeff.reshape(count, 1).astype(jnp.float32)
     table = table.astype(jnp.float32)
-    if not walked:
-        wide = flat.astype(jnp.float32)
-        dstreams = (float32_matmul(scaled, table) + coeff * wide).astype(out)
-        return dstreams.reshape(*lead, parts, width), float32_matmul(scaled.T, wide) if gradient else None
     dstreams, dtable = _walked(flat, scaled, coeff, table, parts=parts, width=width, out=out,
                                gradient=gradient, interpret=interpret)
     return dstreams.reshape(*lead, parts, width), dtable
+
+
+def _arithmetic(streams, scaled, coeff, table, *, out, gradient: bool) -> tuple[jax.Array, jax.Array | None]:
+    """`mixes_reverse` in XLA's arithmetic, its tokens' leading axes kept as the mesh places them (no merge of
+    them, which JAX refuses of an Explicit split's, whichever of the streams and their cotangents' scalars
+    it splits): each token's cotangent its weights' product with the map over its mixes alone, plus its
+    coefficient's term, placed as the streams are; the map's gradient a contraction over every leading
+    axis, which `float32_dot_general` places where the mesh splits them on both sides."""
+    lead = tuple(range(streams.ndim - 2))
+    mixes, (parts, width) = table.shape[0], streams.shape[-2:]
+    wide, weights = streams.astype(jnp.float32), scaled.astype(jnp.float32)
+    mapped = float32_dot_general(weights, table.astype(jnp.float32).reshape(mixes, parts, width),
+                                 (((len(lead),), (0,)), ((), ())))
+    dstreams = (mapped + coeff.astype(jnp.float32)[..., None, None] * wide).astype(out)
+    if (placed := explicit_placement(jax.typeof(streams))) is not None:
+        dstreams = jax.sharding.reshard(dstreams, placed)
+    if not gradient:
+        return dstreams, None
+    dtable = float32_dot_general(weights, wide, ((lead, lead), ((), ())))
+    return dstreams, dtable.reshape(mixes, parts * width)
 
 
 def _walked(flat, scaled, coeff, table, *, parts: int, width: int, out, gradient: bool, interpret
