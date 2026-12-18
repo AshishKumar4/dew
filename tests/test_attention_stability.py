@@ -635,9 +635,10 @@ def _jitted_mainloop(name: str, spans_key: tuple, options_key: tuple, *, droppin
             pins = {attention_mosaic.MosaicBackward: TWO_LAUNCHES}
     else:
         raise KeyError(name)
-    # The Mosaic forward's form as the backward's: an accurate call's rescues its 16-bit sums
-    # (`attention_mosaic.rescues`), which the other mainloops' forwards take no flag for.
-    forms = ("natural", "scale", "interpret", *(("accurate",) if name.startswith("mosaic") else ()))
+    # Each forward's form as the backward's, as the route states it (`attention_route.run_forms`): an
+    # accurate call's compensates its natural rescale (`attention_algebra.natural_carried`) and the Mosaic
+    # forward's rescues its 16-bit sums (`attention_mosaic.rescues`).
+    forms = ("natural", "scale", "interpret", "accurate")
     ahead = {key: value for key, value in options.items() if key in forms}
 
     def run(query, key, value, extra, dout):

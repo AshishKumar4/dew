@@ -512,8 +512,8 @@ def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Fam
     registers (`forward_registers`, `resources.thread_programs`) and its shared memory, the direct walk where
     they tie. Its walk of global memory (`staged` None) holds its next turn's loads in its registers
     (`ahead_turns`), a walk of one turn its own, which it takes; where the family copies asynchronously
-    (`Family.copy_extent`) and its tokens take turns, a walk of each of `STAGES` whose program's tokens span
-    two stages at least (its last a part of one where they do not divide) holds a stage's copies in flight
+    (`Family.copy_extent`) and its tokens take turns, a walk of each stage of its tokens (`_forward_stages`,
+    two at least, its last a part of one where they do not divide) holds a stage's copies in flight
     beside the one it walks (`_staged_forward`): its stage tile (`_stage_tile`, the backward's inputs' tile)
     in each of its ring's two slots beside its scan's exchange, priced once, its registers reading a stage's
     slot.
@@ -535,8 +535,7 @@ def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Fam
     if extent is not None and tokens > unrolled:
         with generation.as_target(target):
             budget = targets.shared_budget(target)
-            # A stage with a successor to copy while it walks.
-            for stage in (stage for stage in STAGES if stage < tokens):
+            for stage in _forward_stages(tokens, count, extent):
                 tile = _stage_tile(length, lanes_, extent, stage + count - 1, x.dtype)
                 shared = resources.shared_bytes(family, resources.Scope(program=(scan.scratch(),
                                                                                   _stage_ring(tile))))
@@ -547,6 +546,16 @@ def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Fam
                     plans.append((resident * chunks * rows * chunk * itemsize, Staged(stage, tile), resident))
     _, staged, resident = max(plans, key=lambda plan: plan[0])
     return staged, resident
+
+
+def _forward_stages(tokens: int, count: int, extent: int) -> list[int]:
+    """The stages a forward program of `tokens` may walk staged (`_forward_planned`): its tokens halved, and
+    halved again, each a stage with a successor to copy while it walks (its last a part of one where they do
+    not divide), whose tile (the stage and the K-1 before it) one copy moves (`Family.copy_extent` rows).
+    The backward's widest (`STAGES`) capped them at 16 tokens: on an H100 a 32-token stage of Qwen3.5's
+    packed bf16 conv holds three programs' slots of 35 KiB in flight against five of 19 KiB."""
+    halved = (tokens >> shift for shift in range(1, tokens.bit_length()))
+    return [stage for stage in halved if stage + count - 1 <= extent]
 
 
 def _staged_forward(piece: _Piece, *, ring: rings.Ring, stage: int, activation: bool, emit: Callable) -> None:
@@ -663,9 +672,8 @@ def _resized(x: fa.FragmentedArray, width: int) -> fa.FragmentedArray:
 
 
 STAGES = (16, 8, 4)
-"""The tokens a stage walks, the widest first: a backward's, the widest that a program's share of shared
-memory holds (`_planned`; four, four programs' rings within a Hopper's or a Blackwell's); a forward's, the one
-holding the most input bytes in flight (`_forward_planned`). A backward program walks its tokens a
+"""The tokens a backward stage walks, the widest first that a program's share of shared memory holds
+(`_planned`; four, four programs' rings within a Hopper's or a Blackwell's): a program walks its tokens a
 stage at a time, each stage's inputs (with the K-1 before them) and output gradients copied into shared
 memory while the stage before it walks, where the family copies
 asynchronously (`mosaic.Family.copy_extent`: a ring of two slots, `_staging`), its normalised piece's norm

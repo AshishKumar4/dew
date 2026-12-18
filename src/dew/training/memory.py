@@ -363,18 +363,16 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
 def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
                                  narrow: bool, ns_group: int | None = None, gathered: bool = False,
                                  loop_gathered: bool = False) -> dict[str, JSON]:
-    """The rung of the fit ladder a step compiles at, as a checkpoint records
-    it: the objective's head tile and whether that head is fused, its trained
-    modules' remat (`recompute_record`), whether the step keeps XLA's
-    default options, beside each head (`dew.training.planning.FitSearch.ladder`),
-    whether it reads the parameters through narrow copies
-    (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz joins at a time where the run
-    states none (`ns_group`, `dew.newton_schulz.released`: None joins them all), and, where it does, that it
-    keeps each layer's gathered compute weights from its forward for its backward (`gathered`,
-    `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it), and, where it
-    does, that its looped decoder reads its block gathered once (`loop_gathered`,
-    `dew.nn.backbones.looping.planned_gathering`; absent where it does not). Each decides the program a step
-    runs."""
+    """The rung of the fit ladder a step compiles at, as a checkpoint records it: the objective's head tile
+    and whether that head is fused, its trained modules' remat (`recompute_record`), whether the step keeps
+    XLA's default options, beside each head (`dew.training.planning.FitSearch.ladder`), whether it reads the
+    parameters through narrow copies (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz
+    joins at a time where the run states none (`ns_group`, `dew.newton_schulz.released`: None joins them all),
+    and, where it does, that it keeps each layer's gathered compute weights from its forward for its backward
+    (`gathered`, `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it),
+    and, where it does, that its looped decoder reads its block gathered once (`loop_gathered`,
+    `dew.nn.backbones.loop_gathering.planned_gathering`; absent where it does not). Each decides the program a
+    step runs."""
     tile = head_tile_of(objective)
     found: dict[str, JSON] = {'head_tile': None if tile is None else list(tile),
                               'head_fused': head_fused_of(objective), 'remat': recompute_record(objective),
@@ -1321,16 +1319,17 @@ def refuse_wide_floats(state: TrainState, mesh: Mesh) -> None:
 
 
 
-def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: bool, *,
-                                 cold: bool) -> tuple[tuple[int, int] | None, bool] | None:
+def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: Callable[[], bool]
+                                 ) -> tuple[tuple[int, int] | None, bool] | None:
     """Move a cold fit search's start, `objective`'s head, to its tile (`Objective.tile_head`, fused where its
-    loss fuses) where the start's first lowering found the head it scores whole would take the template's
-    gradients tiled (`templated`, `dew.objectives.lm.chunked.head_products`): the fused linear-CE tile,
+    loss fuses) where the start's loss trace found the head it scores whole would take the template's
+    gradients tiled (`templated`, `dew.training._candidates.head_templated`), before the search lowers any
+    step (row 16062: it lowered the whole head's step to read it, then let it go): the fused linear-CE tile,
     faster than the whole logits and holding a tile of them, which the template's selector decides per head,
-    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`). The
-    head it moved to, its tile and fusion, its search's base and its compiler's later layouts' start from
-    then (`FitSearch.tiled_start`); None where it moved none."""
-    if not (cold and objective.tiles_first(templated)):
+    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`, which
+    asks `templated` of a head it would move alone). The head it moved to, its tile and fusion, its search's
+    base and its compiler's later layouts' start from then; None where it moved none."""
+    if not objective.tiles_first(templated):
         return None
     _log.info("starting at %s: the head's tiled gradients take the template", objective.tile_head())
     return head_tile_of(objective), head_fused_of(objective)

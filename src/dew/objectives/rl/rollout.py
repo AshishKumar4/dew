@@ -161,7 +161,7 @@ class PolicyCollector:
                              f"snapshot holds {type(trained).__name__}")
         progress = Progress(jnp.asarray(snapshot.updates, jnp.int32))
         generated = trained.policy(snapshot.variables, self.sampling, progress)(
-            inputs, self.max_new_tokens, key=snapshot.key, n=samples).host()
+            inputs, self.max_new_tokens, key=snapshot.key, n=samples, loop_passes=snapshot.loop_passes).host()
         if mesh is not None and DataPartition.of(mesh).reader != 0:
             # A share's later reader drew its part of the program; the first reader scores the share.
             return []
@@ -171,7 +171,8 @@ class PolicyCollector:
             sessions = []
             for sample in range(samples):
                 # A prompt's `samples` continuations are consecutive rows (`Generation`).
-                draw = Draw.generated(prompt.ids, generated, row * samples + sample, snapshot.updates)
+                draw = Draw.generated(prompt.ids, generated, row * samples + sample, snapshot.updates,
+                                      snapshot.loop_passes)
                 text = self.decode(list(response(draw.tokens, self.sampling)))
                 sessions.append(scored_draw(task.id, sample, Call.of(draw), text, prompt.record, self.reward))
             collected.append(sessions)

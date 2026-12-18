@@ -1,7 +1,6 @@
 """The engine's e-graph bridge (docs/design/algebra.md §6.6): emits a region's terms and facts once via
-iterative O(V+E) postorder `ProgramBuilder` and executes saturation, `rime-facts` pricing, and DAG
-extraction natively in Rust (`_rime`, `rime-algebra`) with fresh per-job e-graphs and zero Python
-per-node callbacks."""
+iterative O(V+E) postorder `TypedJobBuilder` and executes saturation, `rime-facts` pricing, in-process
+HiGHS MILP/B&B extraction, and `CheckedDag` validation natively in Rust (`_rime`, `rime-algebra`)."""
 
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ from jax._src import ad_util
 
 import _rime
 from dew._rime import algebra_proofs as _rime_proofs
-from dew._rime.algebra import ArenaValue, ProgramBuilder, shape_sexpr
+from dew._rime.algebra import ArenaValue, TypedJobBuilder, TypedNodeEntry, TypedSeedEntry
 from dew.algebra import cost, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -83,15 +82,15 @@ class Saturated:
     limited: bool
 
 
-def split_rulesets(
+def split_native_rulesets(
     admitted: Sequence[rules.Rules],
-) -> tuple[list[str], list[tuple[str, str, str]]]:
-    """Splits built-in Rust ruleset names from runtime-declared `Rules.declared(...)` rulesets."""
+) -> tuple[list[str], list[tuple[str, _rime.RimeCompiledRuleset]]]:
+    """Splits built-in Rust ruleset names from runtime-compiled `Rules.declared(...)` rulesets."""
     builtin: list[str] = []
-    extra: list[tuple[str, str, str]] = []
+    extra: list[tuple[str, _rime.RimeCompiledRuleset]] = []
     for group in admitted:
-        if group.egglog_source is not None:
-            extra.append((group.name, group.ruleset, group.egglog_source))
+        if group.compiled is not None:
+            extra.append((group.name, group.compiled))
         else:
             builtin.append(group.name)
     return builtin, extra
@@ -159,8 +158,13 @@ def dtype_parameter(
     return ("set", ("param_dtype", index), _rime_proofs._dtype_name(dtype))
 
 
-def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed: bool = False) -> None:
-    """Emits `region`'s terms and facts into `builder` via iterative postorder `(let ...)` sharing."""
+def emit_region(
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    *,
+    include_summed: bool = False,
+) -> None:
+    """Emits `region`'s terms and facts into `builder` via iterative postorder sharing."""
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
         if primitive in arithmetic and params.get("out_dtype") is None:
@@ -189,7 +193,7 @@ def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed
             continue
         seen_terms.add(named)
         builder.bind(term)
-        builder.emit_set("shape", (term,), shape_sexpr(tuple(extent)))
+        builder.emit_set("shape", (term,), tuple(extent))
         magnitude = region.magnitudes.get(named)
         dtype = region.dtypes.get(named)
         cast = terms.args_of(term, terms.Term.convert) if dtype == jnp.float32 else None
@@ -229,7 +233,7 @@ def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed
 
 
 def emit_bundle(
-    builder: ProgramBuilder,
+    builder: TypedJobBuilder,
     region: terms.Region,
     roots: Sequence[terms.Term] | None = None,
     *,
@@ -240,12 +244,72 @@ def emit_bundle(
     resolved = list(region.roots()) if roots is None else list(roots)
     emit_region(builder, region, include_summed=include_summed)
     bundle = terms.Term.bundle(resolved)
-    builder.emit_root("rime_root", root_name, bundle)
+    builder.emit_root(root_name, bundle)
     return bundle, resolved
 
 
-def price_traced_fused(
-    region_program: str,
+def saturate_and_extract_native(
+    nodes: Sequence[TypedNodeEntry],
+    seeds: Sequence[TypedSeedEntry],
+    roots: Sequence[tuple[str, int]],
+    region: terms.Region,
+    admitted: Sequence[rules.Rules],
+    target: targets.GpuTarget,
+    schedule: str,
+    leaves_payload: Mapping[int, Mapping[str, object]],
+    params_payload: Sequence[Mapping[str, object]],
+    *,
+    saturation: Saturation,
+    root_name: str = "main",
+    compute_before: bool = False,
+    also_extract_stable: bool = False,
+    exact: bool = False,
+    exact_if_fired: str | None = None,
+    checked: bool = False,
+    exact_step_budget: int = 50_000,
+    per_root_variants: int = 0,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    verdict_writable_dir: str | None = None,
+    verdict_fallback_dirs: Sequence[str] = (),
+) -> _rime.NativeExtractedRegionDict:
+    """Runs native Rust saturation and extraction for one typed region."""
+    builtin, extra = split_native_rulesets(admitted)
+    return _rime.native_algebra_saturate_and_extract(
+        list(nodes),
+        list(seeds),
+        list(roots),
+        region.equations,
+        region.depth,
+        builtin,
+        target,
+        schedule,
+        leaves_payload,
+        params_payload,
+        growth=saturation.growth,
+        iter_depth=saturation.depth,
+        exact=exact,
+        exact_if_fired=exact_if_fired,
+        checked=checked,
+        exact_step_budget=exact_step_budget,
+        extra_rulesets=extra,
+        root_name=root_name,
+        compute_before=compute_before,
+        also_extract_stable=also_extract_stable,
+        per_root_variants=per_root_variants,
+        literals=literals,
+        expected_roots=expected_roots,
+        oracle_options=oracle_options,
+        verdict_writable_dir=verdict_writable_dir,
+        verdict_fallback_dirs=list(verdict_fallback_dirs),
+    )
+
+
+def price_traced_fused_native(
+    nodes: Sequence[TypedNodeEntry],
+    seeds: Sequence[TypedSeedEntry],
+    roots: Sequence[tuple[str, int]],
     target: targets.GpuTarget,
     leaves_payload: Mapping[int, Mapping[str, object]],
     params_payload: Sequence[Mapping[str, object]],
@@ -253,9 +317,11 @@ def price_traced_fused(
     literals: Sequence[tuple[Sequence[int], str]] | None = None,
     expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
 ) -> cost.Seconds:
-    """Prices an already-emitted unsaturated `region_program` under the fused schedule."""
-    traced = _rime.algebra_price_traced_region(
-        region_program,
+    """Prices an already-emitted unsaturated typed region under the fused schedule."""
+    traced = _rime.native_algebra_price_traced_region(
+        list(nodes),
+        list(seeds),
+        list(roots),
         target,
         "fused",
         leaves_payload,
@@ -271,15 +337,21 @@ def price_fused_unsaturated(
     region: terms.Region,
     target: targets.GpuTarget,
     roots: Sequence[terms.Term] | None = None,
+    *,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
 ) -> cost.Seconds:
     """Prices `region` (or `roots`) on `target` under the fused schedule without running rewrite rules."""
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     _, resolved = emit_bundle(builder, region, roots=roots, root_name="main", include_summed=True)
+    nodes, seeds, root_bindings = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, target)
-    literals_contract, expected_roots = cost.region_contract(region, roots=resolved)
-    return price_traced_fused(
-        builder.build(), target, leaves_payload, params_payload,
-        literals=literals_contract, expected_roots=expected_roots,
+    literals_contract, inferred_roots = cost.region_contract(
+        region, roots=None if expected_roots is not None else resolved
+    )
+    return price_traced_fused_native(
+        nodes, seeds, root_bindings, target, leaves_payload, params_payload,
+        literals=literals_contract,
+        expected_roots=expected_roots if expected_roots is not None else inferred_roots,
     )
 
 
@@ -333,7 +405,7 @@ def _sums_exactly(params: Mapping, dtype) -> bool:
             or programs.canonical_precision(precision) == programs.own_preset(dtype))
 
 
-def _emit_summed(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_summed(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits `summed_*` facts for 16-bit products that sum exactly in float32."""
     planned = {terms.key(term): args for term, _ in region.shapes
                if (args := terms.args_of(term, terms.Term.dot)) is not None}
@@ -344,9 +416,9 @@ def _emit_summed(builder: ProgramBuilder, region: terms.Region) -> None:
             continue
         shapes = tuple(region.shape(operand) for operand in args[:2])
         plan = sums_plan(region.params[index][1]["dimension_numbers"], *shapes)
-        key = (index, shape_sexpr(shapes[0]), shape_sexpr(shapes[1]))
-        builder.emit_set("summed_extent", key, shape_sexpr(plan.extent))
-        builder.emit_set("summed_axes", key, shape_sexpr(plan.axes))
+        key = (index, tuple(shapes[0]), tuple(shapes[1]))
+        builder.emit_set("summed_extent", key, tuple(plan.extent))
+        builder.emit_set("summed_axes", key, tuple(plan.axes))
         builder.emit_set(
             "summed_sum",
             key,
@@ -373,7 +445,7 @@ def _emit_summed(builder: ProgramBuilder, region: terms.Region) -> None:
             builder.emit_set(
                 "summed_laid_extent",
                 (*key, side),
-                shape_sexpr(tuple(shape[axis] for axis in permutation)),
+                tuple(shape[axis] for axis in permutation),
             )
 
 
@@ -406,7 +478,7 @@ def sums_plan(dimension_numbers, left: tuple[int, ...], right: tuple[int, ...]) 
     )
 
 
-def _emit_products(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_products(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits product, matrix, lifted-broadcast, and positive/unit literal facts for `region`."""
     for term, extent in region.shapes:
         if len(extent) == 2:
@@ -435,11 +507,10 @@ def _emit_products(builder: ProgramBuilder, region: terms.Region) -> None:
                         builder.emit_relation("exact_int8_product", term)
     matrices = {tuple(extent) for _, extent in region.shapes if len(extent) == 2}
     for extent in sorted(matrices):
-        lifted_shape = shape_sexpr(extent)
         for axis in (0, 1):
             region.params.append((jax.lax.broadcast_in_dim_p, {
                 "shape": extent, "broadcast_dimensions": (axis,), "sharding": None}))
-            builder.emit_set("lifted", (lifted_shape, axis), len(region.params) - 1)
+            builder.emit_set("lifted", (extent, axis), len(region.params) - 1)
     for index, value in enumerate(region.literals):
         if terms.typed_key(value):
             continue

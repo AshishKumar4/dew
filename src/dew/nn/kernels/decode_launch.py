@@ -13,7 +13,7 @@ from dew.nn.kernels import launches
 
 from . import tuning
 from .decode_attention import WARPS, Split, _spans, page_steps, step_block, step_pages
-from .generation import gpu_target
+from .generation import gpu_target, numerics
 from .templates.attention import Capped, kernel_dot, prescaled
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ def _spec(scale: float, power: float, softcap: float | None, dtype, sinks: bool,
     return algebra.Forward("spans", 0, ids=False, scale=scale,
                            score_mod=None if softcap is None else Capped(softcap),
                            natural=jnp.dtype(dtype) == jnp.float32,
+                           accurate=numerics().forms == "accurate",
                            headroom=algebra.headroom(dtype), initial=sinks,
                            prescale=power, subtracted=True,
                            largest=dtype, narrowed=algebra.narrowed_of(stored))

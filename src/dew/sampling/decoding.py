@@ -393,16 +393,22 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
                          out_specs=split, axis_names=frozenset(spec_axes(split)), check_vma=False)(scores)
 
 
+_PIVOT_BITS = 4
+"""The bits of a score's order one pass of `_nucleus_rows` settles: `2 ** 4 - 1` orders weighed at once, in
+one read of the vocabulary and one sum over its shards, whose compares an entry stays under that read (row
+17592: a halving read the vocabulary and summed over its shards a bit at a time, 33 times a float32 row)."""
+
+
 def _nucleus_rows(values: jax.Array, excluded_mass, vocab) -> jax.Array:
     """`nucleus_kept` of the rows `values` `[rows, w]`, the vocabulary's entries a shard holds over the axes
     `vocab` names (None: the whole vocabulary). In ascending order, ties by place, an entry's mass is that
     of every score below its own and of its tied entries up to it, each one's share `exp(x - top) / total`:
     the first entry of a score `t` lies in the tail where `below(t) + share(t) <= excluded`, which rises
-    with `t`, so the last score present at or below the largest `t` it holds for, found by halving the
-    scores' order (their bits, `_ordered`: one sum over the vocabulary a halving), bounds the tail: every
-    score below it out, and of its own the lowest places its share fits, never the row's last entry (as
-    `nucleus_tail` keeps it). A row whose total is no number (a NaN, an infinity) leaves out nothing, as
-    `TopP`'s mass of NaN does."""
+    with `t`, so the last score present at or below the largest `t` it holds for, found by cutting the
+    scores' order (their bits, `_ordered`) at `2 ** _PIVOT_BITS - 1` orders a pass (one sum over the
+    vocabulary a pass), bounds the tail: every score below it out, and of its own the lowest places its
+    share fits, never the row's last entry (as `nucleus_tail` keeps it). A row whose total is no number (a
+    NaN, an infinity) leaves out nothing, as `TopP`'s mass of NaN does."""
     def summed(rows: jax.Array) -> jax.Array:
         return rows if vocab is None else lax.psum(rows, vocab)
 
@@ -414,25 +420,34 @@ def _nucleus_rows(values: jax.Array, excluded_mass, vocab) -> jax.Array:
     total = summed(jnp.sum(weights, axis=1, keepdims=True))
     shares = weights / total
 
-    def below(score: jax.Array) -> jax.Array:
-        return summed(jnp.sum(jnp.where(values < score, shares, 0), axis=1, keepdims=True))
+    def below(scores: jax.Array) -> jax.Array:
+        """Each row's mass below each of its `scores` `[rows, n]`, in one read of its entries, each score's
+        sum over the entries' own, minor, dimension (`[rows, n, w]`), a reduction a GPU's runs along it."""
+        under = values[:, None, :] < scores[:, :, None]
+        return summed(jnp.sum(jnp.where(under, shares[:, None, :], 0), axis=-1))
 
-    def reached(key: jax.Array) -> jax.Array:
-        score = _ordered(key, values.dtype, back=True)
-        return below(score) + jnp.exp(score - top) / total <= excluded_mass
+    pivots = 2 ** _PIVOT_BITS
 
-    def halved(_, bounds):
+    def cut(_, bounds):
         # The largest order in (low, high] the tail reaches, `low` one it does (or none, below the row's),
-        # still where they meet.
+        # still where they meet: the span cut at `pivots - 1` orders, the `j`th past `low` by
+        # `ceil(span * j / pivots)` (in whole parts, so no product of the span overflows), the tail reaching
+        # a prefix of them, between the last it reaches and the first it does not.
         low, high = bounds
-        going = high > low
-        middle = high - (high - low) // 2
-        taken = going & reached(middle)
-        return jnp.where(taken, middle, low), jnp.where(going & ~taken, middle - 1, high)
+        span, parts = high - low, jnp.arange(1, pivots, dtype=low.dtype)
+        keys = low + span // pivots * parts + (span % pivots * parts + pivots - 1) // pivots
+        scores = _ordered(keys, values.dtype, back=True)
+        reached = (below(scores) + jnp.exp(scores - top) / total <= excluded_mass) & (span > 0)
+        taken = jnp.sum(reached, axis=1, keepdims=True, dtype=jnp.int32)
+        edges = jnp.concatenate([low, keys, high + 1], axis=1)
+        return (jnp.take_along_axis(edges, taken, axis=1),
+                jnp.where(span > 0, jnp.take_along_axis(edges, taken + 1, axis=1) - 1, high))
 
     lowest = -most(jnp.max(-values, axis=1, keepdims=True))
     orders = (_ordered(lowest, values.dtype) - 1, _ordered(top, values.dtype))
-    low, _ = lax.fori_loop(0, 8 * jnp.dtype(values.dtype).itemsize + 1, halved, orders)
+    # Each pass leaves at most a `pivots`th of its span, which starts within the order's bits and one.
+    passes = -(-(8 * jnp.dtype(values.dtype).itemsize + 1) // _PIVOT_BITS)
+    low, _ = lax.fori_loop(0, passes, cut, orders)
     bound = _ordered(low, values.dtype, back=True)
     score = most(jnp.max(jnp.where(values <= bound, values, -jnp.inf), axis=1, keepdims=True))
     tied = values == score
@@ -1266,6 +1281,10 @@ class LogitsChain:
     """
 
     transforms: tuple[LogitsTransform, ...]
+    head: int = 0
+    """How many of the drawing distribution's likeliest tokens a draw records at each slot beside the one it
+    draws, with their log-probabilities (`strategies.Draws.head_ids`, `head_log_probs`), which score
+    centering reads of a sampler (`dew.rl.surrogate.score_centering_terms`); 0 records none."""
 
     @property
     def greedy(self) -> bool:
@@ -1285,9 +1304,10 @@ class LogitsChain:
         return logits
 
 
-def chain(transforms: Sequence[LogitsTransform]) -> LogitsChain:
-    """The transforms as one callable, applied in order."""
-    return LogitsChain(tuple(transforms))
+def chain(transforms: Sequence[LogitsTransform], head: int = 0) -> LogitsChain:
+    """The transforms as one callable, applied in order, its draws recording `head` of its likeliest tokens
+    (`LogitsChain.head`)."""
+    return LogitsChain(tuple(transforms), head)
 
 
 class Finish(NamedTuple):

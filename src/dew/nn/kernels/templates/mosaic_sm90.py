@@ -60,6 +60,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     role_rows = 64
     widest_product = 256
     operands_in_registers = False
+    staged_ordered = True
     products_overlap = True
     in_flight = 1
     retires_register_products = True

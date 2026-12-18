@@ -156,12 +156,12 @@ def test_each_walk_takes_the_issuer_chosen_for_its_own_kernel(generation_name):
 
 
 def test_a_packed_walks_states_ring_is_staged_on_the_issuer_its_walk_runs_on():
-    """Qwen3-Next's gated delta net trained over a packed 32k-token row (512 documents at most) on a B200: its
-    walks run on mma.sync, the candidate whose launches price least (`Mosaic.derived`), its ring derived on
-    mma.sync's states launch (`Issuers.walks`): as many programs a multiprocessor as one stage's, in as few
-    waves, with more of its loads in flight, where tcgen05's plan at that depth holds fewer. Staged on
-    tcgen05's plan and run on mma.sync, it trained two roles three deep, 2.2-2.9% slower over 1, 8 and 64
-    documents than one role two deep (REC-walkers-ab2-b200)."""
+    """Qwen3-Next's gated delta net trained over a packed 32k-token row (512 documents at most) on a B200, its
+    walks on mma.sync (`Issuers.walks`, one of `Mosaic.derived`'s candidates, `_derived_on`): its ring derived
+    on mma.sync's states launch: as many programs a multiprocessor as one stage's, in as few waves, with more
+    of its loads in flight, where tcgen05's plan at that depth holds fewer. Staged on tcgen05's plan and run
+    on mma.sync, it trained two roles three deep, 2.2-2.9% slower over 1, 8 and 64 documents than one role
+    two deep (REC-walkers-ab2-b200). Which candidate trains the call is its launches' prices', not this."""
     q = k = jax.ShapeDtypeStruct((1, 32768, 16, 128), jnp.bfloat16)
     v = jax.ShapeDtypeStruct((1, 32768, 32, 128), jnp.bfloat16)
     g = jax.ShapeDtypeStruct((1, 32768, 32), jnp.float32)
@@ -172,7 +172,8 @@ def test_a_packed_walks_states_ring_is_staged_on_the_issuer_its_walk_runs_on():
     synchronous = bundles.groups('sm100', jnp.bfloat16, scoped=True)[1][0].name
     with generation.assumed('sm100'):
         target = generation.gpu_target()
-        trained = template.MOSAIC.derived(bound, target).product(training=True)
+        walked = template.MOSAIC._derived_on(bound, target, mainloop.Issuers(walks=synchronous), {})
+        trained = walked.product(training=True)
 
         def states(at: mainloop.Tiles) -> mainloop.Launch:
             launches = template.MOSAIC._product_launches(bound, at, target, training=True)

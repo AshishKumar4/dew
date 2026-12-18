@@ -138,6 +138,34 @@ def test_a_multimodal_cache_continues_each_row_where_its_response_does():
                                   np.asarray(response.token_fields["positions"])[:, -1])
 
 
+def test_a_multimodal_prefill_padded_either_way_continues_where_its_real_tokens_end():
+    """A multimodal wrapper's cached prefill of a row whose last two slots are padding, laid out as its
+    documents' 0 (`coordinates(segments=..., max_segments=1)`, no mask) or masked (`valid`), keeps the
+    language model's next position where the row alone does, past its last real token, and its next step
+    draws what the unpadded row's does (the wrapper's cursor read its trunk's real slots,
+    `layout.cached_coordinates`, where it counted the padding's slot and stood one place short)."""
+    from dew.layout import coordinates
+
+    model = multimodal()
+    tokens = jnp.asarray([[2, 3, 0, 0]], jnp.int32)
+    variables = model.init(jax.random.key(0), tokens, decode=True)
+    padded = {"segments": coordinates(segments=jnp.asarray([[1, 1, 0, 0]]), max_segments=1),
+              "masked": coordinates(valid=jnp.asarray([[True, True, False, False]]))}
+
+    def stepped(prompt, laid):
+        _, state = model.apply(variables, prompt, coordinates=laid, decode=True, mutable=["cache"])
+        logits, _ = model.apply({**variables, **state}, jnp.asarray([[4]], jnp.int32), decode=True,
+                                mutable=["cache"])
+        return np.asarray(state["cache"]["next_position"]), np.asarray(logits)
+
+    position, alone = stepped(tokens[:, :2], None)
+    np.testing.assert_array_equal(position, [2])
+    for name, laid in padded.items():
+        held, logits = stepped(tokens, laid)
+        np.testing.assert_array_equal(held, position, err_msg=name)
+        np.testing.assert_array_equal(logits, alone, err_msg=name)
+
+
 REGROUPED = {
     "attention": lambda: CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=3, num_heads=2,
                                            head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32"),
