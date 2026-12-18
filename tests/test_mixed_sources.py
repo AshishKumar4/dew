@@ -217,18 +217,18 @@ def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
     values, at, operands = _operands(kind, lead, valid=valid, shared=lead == (9,))
     given = {name: operands[name] for name in ("bias", "known", "valid") if operands[name] is not None}
 
-    def inputs(values, at, operands, interpret):
+    def inputs(values, at, operands, *, interpret):
         return mixed_sources.adapter_inputs(values, at, operands["queries"], starts=operands["starts"],
                                             norm_eps=1e-6, scaled=True, dtype=jnp.float32,
                                             interpret=interpret, **{name: operands[name] for name in given})
 
     with generation.assumed("sm90", interpreted=True):
-        got = inputs(values, at, operands, True)
-    meaning = inputs(values, at, operands, None)
+        got = inputs(values, at, operands, interpret=True)
+    meaning = inputs(values, at, operands, interpret=None)
     with jax.enable_x64(new_val=True):
         wide = functools.partial(np.asarray, dtype=np.float64)
         truth = inputs(tuple(map(wide, values)), wide(at),
-                       {name: None if x is None else wide(x) for name, x in operands.items()}, None)
+                       {name: None if x is None else wide(x) for name, x in operands.items()}, interpret=None)
     for found in (got, meaning):
         for g, t in zip(found, truth, strict=True):
             g, t = np.asarray(g, np.float64), np.asarray(t)

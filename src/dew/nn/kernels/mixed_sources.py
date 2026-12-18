@@ -872,6 +872,7 @@ def _row_reverse(read: _Read, operands, mixed_bar) -> tuple | None:
         (*leaves, mixed_bar, *tables), held, summed, finished, walk, width=width,
         name=f"mixed_{read.kind}_reverse", interpret=read.interpret, keeping=(2 * n, kept), per_row=terms)
     partials, kept_sums = walked.partials, walked.kept
+    assert kept_sums is not None  # a walk keeping its score and start sums
     places = iter(walked.outputs)
     source_bars = tuple(Partial(next(places), next(places)) if isinstance(source, Partial) else next(places)
                         for source in sources)
