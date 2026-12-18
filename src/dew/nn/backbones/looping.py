@@ -974,9 +974,7 @@ def _refuse_count(model, passes, *, decode: bool):
     if (refusal := count_refusal(loop, known=known)) is not None:
         raise ValueError(refusal)
     # A traced count records a drafter's taps where its request was checked no fewer (`CheckedPasses`).
-    records = model.is_mutable_collection('prediction_inputs')
-    drafter = model if isinstance(model, VisitDrafting) else None
-    fewest = drafter.drafted_passes if drafter is not None and records else 1
+    fewest = _drafted_passes(model) if model.is_mutable_collection('prediction_inputs') else 1
     if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and floor >= fewest)):
         raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
@@ -1963,6 +1961,12 @@ class _Passes:
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(
             counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)
+
+
+def _drafted_passes(model) -> int:
+    """The fewest passes recording every visit a looped `model`'s block drafter reads (`VisitDrafting`), one
+    for a model whose drafter reads none."""
+    return model.drafted_passes if isinstance(model, VisitDrafting) else 1
 
 
 def _draws(module: nn.Module) -> int:
