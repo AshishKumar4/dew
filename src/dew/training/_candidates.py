@@ -31,7 +31,7 @@ from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
 from dew.held_updates import holds_back
-from dew.nn.backbones.looping import planned_gathering
+from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
     compiler_options,
@@ -166,8 +166,8 @@ class StepSettings[LossT, EffectsT]:
     step, not again in the recompute (row 14441)."""
     loop_gathered: bool = False
     """Whether the step's looped decoder reads its block gathered once, its plan's choice
-    (`Rung.loop_gathered`, `dew.nn.backbones.looping.planned_gathering`): its gradient reduced once a layer,
-    not once a pass (row 15418)."""
+    (`Rung.loop_gathered`, `dew.nn.backbones.loop_gathering.planned_gathering`): its gradient reduced once a
+    layer, not once a pass (row 15418)."""
 
     @property
     def optimizer(self) -> optax.GradientTransformation:
@@ -706,7 +706,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     their paths in the objective, so other modules' gradients retain their normal placement.
     Every matrix its passes sum: `prepared_for` keeps none the loss reads beside its rows
     (`HandedCopies.apart`)."""
-    from dew.nn.backbones.looping import gathered_axes, gathered_passes, stream_axes
+    from dew.nn.backbones.loop_gathering import gathered_axes, gathered_passes, stream_axes
 
     settings = stepping.settings
     watched = None if settings.inspection is None else settings.inspection.watched

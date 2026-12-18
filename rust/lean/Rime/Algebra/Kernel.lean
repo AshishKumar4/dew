@@ -43,6 +43,11 @@ theorem deref_dims (v : alloc.vec.Vec Std.Usize) : dims (alloc.vec.Vec.deref v) 
   show (alloc.vec.Vec.deref v).val.map (·.val) = v.val.map (·.val)
   rw [alloc.vec.Vec.deref, Slice.from_val]
 
+theorem deref_length {α : Type} (v : alloc.vec.Vec α) :
+    (alloc.vec.Vec.deref v).length = v.length := by
+  show (alloc.vec.Vec.deref v).val.length = v.val.length
+  rw [alloc.vec.Vec.deref, Slice.from_val]
+
 theorem eq_len_iff {α : Type} (i : Std.Usize) (s : Slice α) :
     i = Slice.len s ↔ i.val = s.length := by
   rw [usize_eq_iff, Slice.len_val]

@@ -892,7 +892,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     loop_gathered: bool = False
     """Whether the step it lowers reads its looped decoder's block gathered once (`Rung.loop_gathered`)."""
     token_axes: tuple[str, ...] = ()
-    """The mesh axes the run's layout may split a step's tokens over (`looping.stream_axes`), which a gathered
+    """The mesh axes the run's layout may split a step's tokens over (`loop_gathering.stream_axes`), which a
+    gathered
     loop's passes may hold its block whole over beside FSDP's: what `gathered_copy` prices over."""
     staged: bool = False
     """Whether the run's state holds a stacked run of the objective's layers on its stages
@@ -1953,8 +1954,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`summed_reads`), past the shard each holds: what they raise `profile`'s peak by (`gathered_rise`, a
         bound below, for an ask; whole without one, as a jump prices it). None where the search may not read
         it gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops
-        no block twice, or its passes may not gather (`looping.gatherable`)."""
-        from dew.nn.backbones.looping import gatherable, gathered_axes
+        no block twice, or its passes may not gather (`loop_gathering.gatherable`)."""
+        from dew.nn.backbones.loop_gathering import gatherable, gathered_axes
 
         prepared = candidate.prepared
         looped = None if self.loop_gathered or self.staged else self.objective.looped(prepared.variables)

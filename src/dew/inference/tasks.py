@@ -521,12 +521,9 @@ class SavedRun:
         """Whether the variables `variables(ema=ema)` reads are the run's average: never where its average is
         its frozen reference (`Objective.ema_is_reference`), else `ema` where given, else whether the step
         stored one."""
-        from dew.checkpoints import Checkpoints
-
         if self.objective.ema_is_reference or ema is not None:
             return self._averaged(ema, None)
-        with Checkpoints(self.directory) as checkpoints:
-            return self._averaged(ema, checkpoints.stored(self.step))
+        return self._averaged(ema, self._held)
 
     def _averaged(self, ema: bool | None, stored: Mapping[str, object] | None) -> bool:
         """`averaged`, from the step's stored fields where it reads them."""
@@ -539,10 +536,8 @@ class SavedRun:
         stored in (`jax.ShapeDtypeStruct`), read off the step's metadata, no value read: the storage a load
         compares its own with (`_NativeTextTask._restored`)."""
         from dew.batch import merge, without
-        from dew.checkpoints import Checkpoints
 
-        with Checkpoints(self.directory) as checkpoints:
-            stored = checkpoints.stored(self.step)
+        stored = self._held
         variables = without(stored["variables"], self.unread)
         averages = (without(stored["ema"], self.unread) if self._averaged(ema, stored) and stored.get("ema")
                     else None)
@@ -628,26 +623,39 @@ class SavedRun:
         return self._legacy.migration
 
     @functools.cached_property
+    def _held(self) -> Variables:
+        """The step's stored leaves' shapes and dtypes (`Checkpoints.stored`), its average's among them, read
+        off its metadata once for every read of them: its average, its stored shapes and how an earlier Dew
+        held them (`averaged`, `stored`, `_legacy`; row 17436: each opened the step again)."""
+        from dew.checkpoints import Checkpoints
+
+        with Checkpoints(self.directory) as checkpoints:
+            return checkpoints.stored(self.step)
+
+    @functools.cached_property
     def _legacy(self) -> _Legacy:
         """How the step holds the model's leaves an earlier Dew wrote otherwise
         (`checkpoints._legacy.migration`) and, for each leaf it holds more rows of, its path in the step and
         the model's shape of it: read off the step's metadata once, the model drawn as shapes
         (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
-        from dew.checkpoints import Checkpoints
-        from dew.checkpoints._legacy import Migration, holds_legacy, migrated, migration
+        from dew.checkpoints._legacy import Migration, holds_legacy, migrated_paths, migration
         from dew.checkpoints._packed import _names
         from dew.interop.drawn import initialized
 
-        with Checkpoints(self.directory) as checkpoints:
-            stored = checkpoints.stored(self.step)["variables"]
+        stored = self._held["variables"]
         held = self.objective.model_tree(stored)
         if not holds_legacy(held):
             return _Legacy(Migration({}, {}, {}), {})
         model = saved_model(self.record, None).build()
-        shapes = jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0))
+        # Its key drawn inside the shapes' trace: a load reading metadata runs nothing on a device.
+        shapes = jax.eval_shape(lambda: initialized(model, jax.random.key(0)))
         found = migration(shapes, held)
-        # Each model leaf's path in the step, carried through the model's projection of it and the migration.
-        where = migrated(self.objective.model_tree(
+        if not found.rows:
+            # Renames and drops alone: no leaf it holds more rows of to find in the step.
+            return _Legacy(found, {})
+        # Each model leaf's path in the step, carried through the model's projection of it and the migration's
+        # paths alone (`migrated_paths`): no value migration runs over a path.
+        where = migrated_paths(self.objective.model_tree(
             jax.tree_util.tree_map_with_path(lambda path, _: _StepPath(path), stored)), found)
         at = {_names(path): step.path for path, step in jax.tree_util.tree_flatten_with_path(where)[0]}
         return _Legacy(found, {names: (at[names], leaf) for path, leaf

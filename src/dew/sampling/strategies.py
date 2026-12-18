@@ -119,9 +119,13 @@ class Head(NamedTuple):
     @classmethod
     def of(cls, scores: jax.Array, count: int) -> Head:
         """The `count` likeliest tokens of the distribution `scores` draws from (`draw`'s, after the chain),
-        in float32 as it draws."""
-        values, ids = lax.top_k(categorical.log_probs(scores.astype(jnp.float32)), count)
-        return cls(jnp.where(jnp.isfinite(values), ids, -1).astype(jnp.int32), values)
+        in float32 as it draws: every token a vocabulary holds where it holds fewer, and -1 and -inf past
+        them (row 17549: a top-k of more entries than the scores hold failed its trace)."""
+        taken = min(count, scores.shape[-1])
+        values, ids = lax.top_k(categorical.log_probs(scores.astype(jnp.float32)), taken)
+        past = [(0, 0)] * (values.ndim - 1) + [(0, count - taken)]
+        ids = jnp.where(jnp.isfinite(values), ids, -1).astype(jnp.int32)
+        return cls(jnp.pad(ids, past, constant_values=-1), jnp.pad(values, past, constant_values=-jnp.inf))
 
     @classmethod
     def point(cls, tokens: jax.Array, count: int) -> Head:

@@ -27,7 +27,7 @@ from dew.distributed.batches import batch_layout, batch_shardings, batch_signatu
 from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
-from dew.nn.backbones.looping import stream_axes
+from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.kernels.generation import assumed, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -286,7 +286,7 @@ class Building:
                                           handed)(state.variables))
                 jax.block_until_ready(made[-1])
             except jax.errors.JaxRuntimeError as error:
-                if error.error_code_string != "RESOURCE_EXHAUSTED":
+                if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
                     raise
                 return None
             return made[-1], *allocation(made[-1])

@@ -73,7 +73,7 @@ from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, d
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
-from dew.nn.backbones.looping import gathered_axes, stream_axes
+from dew.nn.backbones.loop_gathering import gathered_axes, stream_axes
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
@@ -715,7 +715,7 @@ class Trainer(Generic[Loss, Effects]):
             mesh, gathered_axes(stream_axes(self.layout.axis_rules)))))
         if handed is not None:
             # A window's handed copies of its looped block, stacked over the gathered axes' devices
-            # (`looping.handed_copy`).
+            # (`loop_gathering.handed_copy`).
             copies = jax.tree.map(lambda _: stacked, handed)
             placed = dataclasses.replace(placed, compute={**(placed.compute or {}), GATHERED_COPY: copies})
         for path, tree, sites in frozen:

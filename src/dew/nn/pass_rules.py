@@ -1048,10 +1048,10 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     parameters wrote a zero cotangent of each that a skipped pass does not read, every one a copy (an sm103
     looped step's hundreds). Each leaf of the layers `views` run (a pass's block and, exiting, its coda) and
     of no layer, floating and typed on the trace's mesh: inside an explicit region (`sharding.explicit_over`)
-    a leaf typed on the mesh outside it is one the region reads where it lies (`looping._placed_passes`: the
-    embedding and the head, which no pass reads). A leaf untapped, such a one or integer codes (a frozen
-    low-precision bank's), the passes read as it is, None in its place, no tap of it carried across them,
-    beside its layer's tapped leaves; None while the parameters are made."""
+    a leaf typed on the mesh outside it is one the region reads where it lies
+    (`loop_gathering._placed_passes`: the embedding and the head, which no pass reads). A leaf untapped, such
+    a one or integer codes (a frozen low-precision bank's), the passes read as it is, None in its place, no
+    tap of it carried across them, beside its layer's tapped leaves; None while the parameters are made."""
     from .backbones.decoder_stack import PassView
     from .backbones.layer_names import group_layers
 

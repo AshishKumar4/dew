@@ -267,8 +267,10 @@ class PhasePasses[L, E]:
         checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
         which a resume compares apart (`numerics_differs`). Where the run counts passes, the looped modules
         that run their own whatever its count (`ProgramModule.counted`, a frozen teacher's) by their places
-        among `objective`'s (`own_passes`): a checkpoint written before row 17327 holds none, and its run
-        ran them at its count, which a resume refuses as another computation (row 17351)."""
+        among `objective`'s (`own_passes`), which a resume compares as it compares any setting, where both
+        records state it (`differing_records`): a checkpoint naming other modules ran another computation
+        (row 17351), and one naming none was written by a run that ran them so, row 17327's, which resumes
+        (row 17392: a resume refused it)."""
         own: list[JSON] = [place for place, entry in enumerate(objective.program_key())
                            if not entry.counted and _looped(entry.module)]
         counting = self.sampled is not None or bool(self.counts)
@@ -294,11 +296,15 @@ class PhasePasses[L, E]:
         (`prepare_counts`); None for any other run."""
         return None if self.sampled is None else self.sampled.cap
 
-    def counted(self) -> list[Objective[L, E]] | None:
+    def counted(self) -> list[Objective[L, E] | None] | None:
         """The run's objective at each count from 1 to its cap where it draws one per microbatch, whose work
-        a batch counts at each (`prepare_counts`'s `counts`); None for any other run."""
-        return None if self.sampled is None else [self.objective_for(count)
-                                                  for count in range(1, self.sampled.cap + 1)]
+        a batch counts at each (`prepare_counts`'s `counts`), None at a count its law never draws
+        (`SampledPasses.drawn`), whose work no microbatch reads; None for any other run."""
+        if self.sampled is None:
+            return None
+        drawn = set(self.sampled.drawn)
+        return [self.objective_for(count) if count in drawn else None
+                for count in range(1, self.sampled.cap + 1)]
 
     def begins(self, programs: Collection[Hashable]) -> bool:
         """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
@@ -515,6 +521,16 @@ class SampledPasses:
         draws = np.random.Generator(np.random.Philox(np.random.SeedSequence([*map(int, key), int(position)])))
         return 1 + int(np.searchsorted(self.cumulative, draws.random(), side="right"))
 
+    @property
+    def drawn(self) -> tuple[int, ...]:
+        """The counts the law draws at a chance above 0, what a run counts a step's work at
+        (`PhasePasses.counted`): a discrete law's choices of positive weight, a log-normal Poisson law's
+        every count from 1 to its cap (row 17414)."""
+        if self.law == "discrete":
+            return tuple(choice for choice, weight in zip(self.choices, self.weights, strict=True)
+                         if weight > 0)
+        return tuple(range(1, self.cap + 1))
+
     @functools.cached_property
     def cumulative(self) -> np.ndarray:
         """The bounded law's cumulative probability at each count 1 to `cap`, its last 1, from each count's
@@ -530,6 +546,8 @@ class SampledPasses:
         if self.law == "discrete":
             chances = np.zeros(self.cap)
             chances[np.asarray(self.choices) - 1] = self.weights
+            # Over the largest weight first, so finite weights however large sum finite (row 17413).
+            chances /= chances.max()
             cumulative = np.cumsum(chances / chances.sum())
             # From the last count drawn on, 1 but for the sum's rounding, which no uniform draw may pass to a
             # count of no weight.

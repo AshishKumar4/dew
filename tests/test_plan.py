@@ -1510,32 +1510,68 @@ SCALE = 2
 """A module setting the wrapped function below reads."""
 
 
-def autotuned(*failures: str) -> str:
-    """A GPU GEMM autotuner's NOT_FOUND message listing `failures`, as XLA's `PickBestConfig` writes it."""
-    return ("All configs failed during profiling or were excluded from selection.\n"
-            f"Failures ({len(failures)}):\n" + "\n".join(failures))
+def autotuned(*candidates: tuple[str, bool]) -> dict[str, bytes]:
+    """A GPU GEMM autotuner's NOT_FOUND payloads, each config it tried by its outcome and whether it ran out
+    of device memory (XLA's `AutotuneExhausted`, as `PickBestConfig` states it)."""
+    from dew.nn.kernels.templates import compiling
+
+    exhausted = compiling.payload_type(compiling.AUTOTUNE_EXHAUSTED)()
+    for outcome, out_of_memory in candidates:
+        exhausted.candidates.add(config=f"config {len(exhausted.candidates)}",
+                                 outcome=exhausted.Outcome.Value(outcome), out_of_memory=out_of_memory)
+    return {compiling.AUTOTUNE_EXHAUSTED: exhausted.SerializeToString()}
 
 
-OUT_OF_MEMORY = "EXECUTION FAILED: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 7.83GiB."
-"""A GPU GEMM autotuner's config that ran out of device memory, as XLA's `ConfigRunner` lists it."""
+def allocation(*, host: bool) -> dict[str, bytes]:
+    """XLA's RESOURCE_EXHAUSTED payloads for an allocation that failed for want of the device's memory, or the
+    host's (`MemoryAllocationFailure`; the CUDA driver's out of memory states one of the device)."""
+    from dew.nn.kernels.templates import compiling
+
+    failure = compiling.payload_type(compiling.MEMORY_ALLOCATION_FAILURE)(
+        device_ordinal=-1, requested_bytes=0, host=host, allocator="CUDA driver")
+    return {compiling.MEMORY_ALLOCATION_FAILURE: failure.SerializeToString()}
 
 
-@pytest.mark.parametrize("code, message, refused", [
-    ("RESOURCE_EXHAUSTED", "Out of memory while trying to allocate 7.83GiB.", True),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
-    # Protobuf's ceiling on the executable's proto, which a compile's audit reached (row 16010).
-    ("RESOURCE_EXHAUSTED", "Failed to serialize message: GpuExecutableProto is 2.28GiB, past 2GiB", False),
-    ("NOT_FOUND", autotuned(OUT_OF_MEMORY, "COMPILATION FAILED: INTERNAL: ptxas exited non-zero"), False),
-], ids=["out of memory", "every autotuned config out of memory", "too large to serialize",
-        "an autotuned config that failed to compile"])
-def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(code, message, refused):
-    """A fit candidate's compile XLA refuses for device memory (RESOURCE_EXHAUSTED, or a GPU GEMM autotuner
-    whose every config ran out of it) is a miss, which the search keeps and goes on from
-    (`compiled_if_it_fits`); any other failure is raised, a program too large to serialize among them, which
-    holds no less memory at a rung that holds less (row 16010: it sent a search down the remat ladder)."""
-    from dew.training.memory import refused_for_memory
+def block_exceeded() -> dict[str, bytes]:
+    """XLA's RESOURCE_EXHAUSTED payloads for a kernel asking more shared memory than a block holds
+    (`KernelResourceExceeded`)."""
+    from dew.nn.kernels.templates import compiling
 
-    assert refused_for_memory(code, message) is refused
+    exceeded = compiling.payload_type(compiling.KERNEL_RESOURCE_EXCEEDED)()
+    exceeded.needs.add(resource=exceeded.SHARED_MEMORY_BYTES, requested=300_000, available=232_448)
+    return {compiling.KERNEL_RESOURCE_EXCEEDED: exceeded.SerializeToString()}
+
+
+OUT_OF_MEMORY = ("EXECUTION_FAILED", True)
+"""A GPU GEMM autotuner's config that ran out of device memory as it ran."""
+
+
+@pytest.mark.parametrize("backend, code, payloads, refused", [
+    ("gpu", "RESOURCE_EXHAUSTED", allocation(host=False), True),
+    ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
+    ("tpu", "RESOURCE_EXHAUSTED", {}, True),
+    ("gpu", "RESOURCE_EXHAUSTED", {}, False),
+    ("gpu", "RESOURCE_EXHAUSTED", allocation(host=True), False),
+    ("gpu", "RESOURCE_EXHAUSTED", block_exceeded(), False),
+    ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, ("COMPILATION_FAILED", False)), False),
+    ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, ("BACKEND_EXCLUDED", False)), False),
+    ("gpu", "NOT_FOUND", autotuned(), False),
+    ("gpu", "NOT_FOUND", {}, False),
+], ids=["the device's allocation", "every autotuned config out of memory", "a TPU past its HBM",
+        "a GPU kernel's registers", "the host's allocation", "a kernel past a block",
+        "an autotuned config that failed to compile", "a backend excluded", "no config tried",
+        "no autotuner's"])
+def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(
+        backend, code, payloads, refused):
+    """A fit candidate's compile XLA refuses for device memory is a miss, which the search keeps and goes on
+    from (`compiled_if_it_fits`): an allocation of the device that failed, a GPU GEMM autotuner whose every
+    config ran out of it, or a TPU's RESOURCE_EXHAUSTED, whose runtime states no cause. Any other failure is
+    raised: a GPU kernel's registers (RESOURCE_EXHAUSTED, no allocation stated), the host's allocation, a
+    kernel asking more of a block than its GPU holds. Each is read from the causes XLA states beside its
+    message (`JaxRuntimeError.payloads`), never the message."""
+    from dew.nn.kernels.templates import compiling
+
+    assert compiling.out_of_device_memory(code, payloads, backend=backend) is refused
 
 
 @pytest.mark.parametrize("width, between", [

@@ -644,8 +644,8 @@ traces, leaving out its own tie, so a program traced under a stack's tie is neve
 
 LOOP_GATHERED = _context(default_value=False, priced=False)
 """Whether the step traced reads a looped decoder's block gathered once by its plan's choice
-(`dew.nn.backbones.looping.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its loop
-reads it as it traces, so a program traced reading the block where it lies is never run where the plan
+(`dew.nn.backbones.loop_gathering.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its
+loop reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
 REPLICAS_APART = _context(default_value=(), priced=False)
