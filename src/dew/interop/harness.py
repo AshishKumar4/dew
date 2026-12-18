@@ -242,8 +242,12 @@ class HarnessSource:
         # interpreter exit this hook cancels every record and stops every live trial.
         self._exit_hook = functools.partial(_stop_all, self._records, self._lock, grace)
 
-    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array) -> list[Future[Session]]:
+    def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
+               loop_passes: int | None = None) -> list[Future[Session]]:
         del key  # the agent's own requests draw through the gateway, which takes no key
+        if loop_passes is not None:
+            raise ValueError(f"loop_passes={loop_passes} runs a looped model's block that many passes, which "
+                             "the agent's requests through the gateway's engine do not take")
         if not SESSION.fullmatch(task.id):
             raise ValueError(f"a harness task id is URL-path safe (letters, digits and ._-); got {task.id!r}")
         self._harness.check(task)

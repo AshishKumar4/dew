@@ -602,6 +602,108 @@ def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pa
                                   greedy_walk(model, params, prompts, 6))
 
 
+def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
+    """A looped decoder drafting its blocks with a Markov block drafter (`MarkovBlockDraft`, whose speculative
+    decode records its target's visits) asked for every pass of its loop (`generate`'s `loop_passes`, a
+    server's request's) speculates as one asked for none (row 17291's review: every pass asked of
+    `generate` was refused as a count skipping them)."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.block_draft import MarkovBlockDraft
+
+    # Two layers looped thrice: six visits, the drafter reading the second and the final states.
+    draft = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=1, head_dim=16, mlp_features=32,
+                             block_size=3, taps=(1, 6), markov_rank=4, rope_theta=10000.0, norm_eps=1e-6)
+    model = predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=Loop(3, step_norm=False),
+                      block_draft=draft)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+    sampling = Sampling(temperature=0, strategy=Speculative(block=3))
+    drawn = [np.asarray(generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling,
+                                 loop_passes=asked).tokens) for asked in (None, 3, [3, 3])]
+    for tokens in drawn[1:]:
+        np.testing.assert_array_equal(tokens, drawn[0])
+    server = Server.from_task(TextGeneration(model, params, sampling=sampling), slots=2, capacity=16)
+    tickets = [server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=asked) for asked in (None, 3)]
+    server.run()
+    whole, every = (ticket.result().host().tokens for ticket in tickets)
+    np.testing.assert_array_equal(every, whole)
+
+
+@pytest.mark.parametrize(("taps", "fewest"), [((1, 6), 1), ((3, 6), 2)],
+                         ids=["the first pass's second layer", "the second pass's"])
+def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_walks(taps, fewest):
+    """A looped decoder drafting its blocks with a Markov block drafter, whose taps name its target's visits
+    in a forward's order (`MarkovBlockDraft`, two layers looped thrice: six visits), speculates at each count
+    of its passes from the fewest whose forward records every tapped visit (`drafted_passes`: the pass a
+    tapped looped layer's visit runs in, its final states at every count), a row's own count among them, as
+    it walks a token at a time at that count (`generate`'s `loop_passes`, a server's request's), at zero
+    temperature its shortened target's walk; a fewer count is refused as it is asked (row 17499: every count
+    fewer than the loop's was refused as skipping the visits the drafter reads). A cached forward at traced
+    counts checked no fewer than the floor (`CheckedPasses`) records each row's drafter context as one of
+    every row at that row's count does; one program traced so refuses a raw count, or one checked at a
+    lower floor, where a row's could skip a tapped visit (its review: a row below the floor recorded a
+    skipped pass's visit as its own, a raw count trusted as checked)."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.block_draft import CheckedPasses, MarkovBlockDraft
+    from dew.sampling import Sample
+
+    draft = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=1, head_dim=16, mlp_features=32,
+                             block_size=3, taps=taps, markov_rank=4, rope_theta=10000.0, norm_eps=1e-6)
+    model = predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=Loop(3, step_norm=False),
+                      block_draft=draft)
+    assert model.drafted_passes == fewest
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+
+    def recorded(passes) -> jax.Array:
+        # The drafter's context a cached forward of the prompts at `passes` records (`draft_context`).
+        _, updated = model.apply(params, prompts, decode=True, loop_passes=passes,
+                                 mutable=["cache", "prediction_inputs"])
+        return model.apply(params, updated["prediction_inputs"], method="draft_context")
+
+    mixed, traced = jnp.asarray([fewest, 3], jnp.int32), jax.jit(recorded)
+    held = np.asarray(traced(CheckedPasses(mixed, fewest)))
+    # Each row's context as the one program records it for every row at one count, bit for bit: a prompt's at
+    # the short count apart from its own at every pass, so each row's is its own count's.
+    short, every = (np.asarray(traced(CheckedPasses(jnp.full((2,), count, jnp.int32), fewest)))
+                    for count in (fewest, 3))
+    assert not any(np.array_equal(short[row], every[row]) for row in range(2))
+    np.testing.assert_array_equal(held[0], short[0])
+    np.testing.assert_array_equal(held[1], every[1])
+    if fewest > 1:
+        with pytest.raises(ValueError):
+            recorded(fewest - 1)
+        # The program the checked counts traced, called again: its floor no proof of these.
+        for unchecked in (mixed, CheckedPasses(mixed, fewest - 1)):
+            with pytest.raises(ValueError):
+                traced(unchecked)
+    speculating, walking = (Sampling(temperature=0, strategy=strategy)
+                            for strategy in (Speculative(block=3), Sample()))
+
+    def drawn(sampling, asked) -> np.ndarray:
+        return np.asarray(generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling,
+                                   loop_passes=asked).tokens)
+
+    for asked in (fewest, [fewest, 3]):
+        np.testing.assert_array_equal(drawn(speculating, asked), drawn(walking, asked), err_msg=str(asked))
+    if fewest > 1:
+        with pytest.raises(ValueError):
+            drawn(speculating, fewest - 1)
+    server = Server.from_task(TextGeneration(model, params, sampling=speculating), slots=2, capacity=16)
+    ticket = server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=fewest)
+    server.run()
+    served = ticket.result().host()
+    np.testing.assert_array_equal(served.tokens[0, served.prompt_width:],
+                                  drawn(walking, fewest)[0, prompts.shape[1]:])
+    if fewest > 1:
+        with pytest.raises(ValueError):
+            server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=fewest - 1)
+
+
 def looped_predictor():
     """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
     no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""
@@ -736,3 +838,46 @@ def test_a_draft_of_a_loops_first_passes_writes_their_caches_alone():
     with pytest.raises(ValueError):
         generate(plain, jax.jit(plain.init)(jax.random.key(0), prompts), prompts, 4, key=jax.random.key(0),
                  sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=1)))
+
+
+def test_a_head_wider_than_the_vocabulary_holds_every_token_then_none():
+    """A head asking for more tokens than the vocabulary holds (`Sampling(head=...)` past a small
+    vocabulary) records every token, likeliest first, then -1 and -inf (`strategies.Head.of`; row 17549: its
+    top-k asked for more entries than the scores hold, and its trace failed)."""
+    from dew.sampling.strategies import Head
+
+    scores = jnp.log(jnp.asarray([[0.2, 0.5, 0.3]], jnp.float32))
+    head = jax.jit(Head.of, static_argnums=1)(scores, 5)
+    np.testing.assert_array_equal(np.asarray(head.ids), [[1, 2, 0, -1, -1]])
+    log_probs = np.asarray(head.log_probs)
+    assert np.isfinite(log_probs[0, :3]).all() and np.isneginf(log_probs[0, 3:]).all(), log_probs
+
+
+def test_a_draws_head_is_its_distributions_likeliest_tokens_whichever_strategy_draws():
+    """A policy asking for a head (`Sampling.head`) records at each drawn slot the likeliest tokens of the
+    distribution that drew it and their log-probabilities (`strategies.Head`), -1 and -inf past those it
+    gives mass and at every slot past a row's draws: at zero temperature its one drawn token at zero, a
+    speculative walk's as the plain walk's; under a top-k of three, the three it keeps, the drawn token among
+    them (row 17291: score centering reads a sampler's head)."""
+    model = predictor("attention")
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+
+    def drawn(**options):
+        sampling = Sampling(head=4, **options)
+        drew = generate(model, params, prompts, 6, key=jax.random.key(1), sampling=sampling)
+        tokens, lengths = np.asarray(drew.tokens)[:, prompts.shape[1]:], np.asarray(drew.lengths)
+        valid = np.arange(tokens.shape[1]) < lengths[:, None]
+        return tokens, valid, np.asarray(drew.head_ids), np.asarray(drew.head_log_probs)
+
+    tokens, valid, ids, log_probs = drawn(temperature=0.0)
+    np.testing.assert_array_equal(ids[..., 0], np.where(valid, tokens, -1))
+    np.testing.assert_array_equal(log_probs[..., 0], np.where(valid, 0.0, -np.inf))
+    assert (ids[..., 1:] == -1).all() and np.isneginf(log_probs[..., 1:]).all()
+    for plain, speculated in zip((ids, log_probs), drawn(temperature=0.0, strategy=Speculative(block=2))[2:],
+                                 strict=True):
+        np.testing.assert_array_equal(speculated, plain)
+    tokens, valid, ids, log_probs = drawn(temperature=1.0, top_k=3)
+    assert ((ids[..., :3] >= 0) == valid[..., None]).all() and (ids[..., 3] == -1).all(), ids
+    assert (np.any(ids == tokens[..., None], axis=-1) == valid).all()
+    assert (np.diff(log_probs[..., :3], axis=-1)[valid] <= 0).all(), log_probs

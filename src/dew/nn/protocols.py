@@ -1524,6 +1524,12 @@ class BlockDrafting(Protocol):
     @property
     def drafts_blocks(self) -> bool: ...
 
+    @property
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its drafter's taps name (a Markov
+        block drafter's, `CausalTransformer.visits`), one where they name none (a DSpark drafter's layers)."""
+        ...
+
 
 @runtime_checkable
 class Generating(Protocol):
