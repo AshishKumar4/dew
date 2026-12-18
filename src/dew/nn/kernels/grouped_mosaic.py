@@ -77,9 +77,7 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     epilogue = name == 'epilogue'
     hook = hooks.after() if epilogue else hooks.before()
     assert callable(hook), name
-    operands = hook_operands(hook, hooks.epilogue_axes if epilogue else hooks.prologue_axes,
-                             hooks.epilogue_dtypes if epilogue else hooks.prologue_dtypes,
-                             hooks.accumulators if epilogue else 1,
+    operands = hook_operands(hooks, name, hooks.accumulators if epilogue else 1,
                              epilogue_extent(hooks) if epilogue else TRACED_TILE)
     # Traced in no mesh, as a launch's key traces it (`tuning.program`): a hook computes tile by tile.
     with programs.meshless():

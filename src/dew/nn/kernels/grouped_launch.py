@@ -85,20 +85,18 @@ def epilogue_extent(hooks: Hooks) -> int:
         hooks.out_forms, hooks.out_dtypes or ()) if form is not None and form.narrowed))
 
 
-def hook_operands(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
+def hook_operands(hooks: Hooks, name: str, tiles: int = 1,
                   extent: int = TRACED_TILE) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """The operands a kernel traces `hook` on at an `extent` square tile (`_GroupedLaunch.traced`'s, a
-    launch's walk's pricing of its hooks): its `tiles` tiles of `dtypes`' first, then each side tile as its
-    axes (`axes_of`) lay it out there, of the dtypes after."""
-    from .templates.gemm.hooks import side_shape
+    """The operands a kernel traces `hooks`' `name` hook ('prologue', 'epilogue') on at an `extent` square
+    tile (`_GroupedLaunch.traced`'s, a launch's walk's pricing of its hooks): its `tiles` tiles of its first
+    dtype, then each side tile as the hook takes it there (`Hooks.side_tiles`), of the dtypes after."""
     from .templates.gemm.locality import dense_hook_shape
 
-    tile, *sides = dtypes
+    hook = hooks.after() if name == 'epilogue' else hooks.before()
+    tile, *sides = getattr(hooks, name + '_dtypes')
     rows, columns = dense_hook_shape(hook, (extent, extent))
     sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
-    return ((jax.ShapeDtypeStruct((rows, columns), tile),) * tiles
-            + tuple(jax.ShapeDtypeStruct(side_shape(axes, sizes), dtype)
-                    for axes, dtype in zip(axes_of, sides, strict=True)))
+    return (jax.ShapeDtypeStruct((rows, columns), tile),) * tiles + hooks.side_tiles(name, sizes, sides)
 
 
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
@@ -247,8 +245,8 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
         traced = epilogue_extent(value)
 
-        def program(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
-                    extent: int = TRACED_TILE) -> str | None:
+        def program(name: str, tiles: int = 1, extent: int = TRACED_TILE) -> str | None:
+            hook = value.after() if name == 'epilogue' else value.before()
             if hook is None:
                 return None
             if not tile_callable(hook):
@@ -256,14 +254,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 # is never called at a tile's shape (row 15228), nor keyed by its code: an unbound hook
                 # keys alike, its sides' axes and dtypes beside; its restriction keys the launch it emits.
                 return 'unbound hook'
-            return tuning.program(hook, *hook_operands(hook, axes_of, dtypes, tiles, extent))
+            return tuning.program(hook, *hook_operands(value, name, tiles, extent))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than
         # the same hook read out whole: keyed apart, every other hook's key as it was.
         local = ('column-local',) if column_local(value.epilogue) else ()
-        return "hooks:" + repr((program(value.before(), value.prologue_axes, value.prologue_dtypes),
-                                program(value.after(), value.epilogue_axes, value.epilogue_dtypes,
-                                        value.accumulators, traced),
+        return "hooks:" + repr((program('prologue'), program('epilogue', value.accumulators, traced),
                                 value.prologue_axes, value.epilogue_axes, value.out_dtypes,
                                 value.prologue_broadcast, value.epilogue_broadcast, value.accumulators,
                                 value.out_forms, *local))
