@@ -36,7 +36,7 @@ from __future__ import annotations
 import functools
 import math
 import weakref
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -86,12 +86,13 @@ class _Side(NamedTuple):
 
 def written(index: Index, held: set[int], base, *, products: bool = False) -> list[Written]:
     """Each pullback span of `index`'s body stating its call with a hook (`KernelGlue.hooked`), none of its
-    equations `held`, its first result's consumers in its hook (`_hooked`), where the program lowers as
+    equations `held`, its hooked result's consumers in its hook (`_hooked`), where the program lowers as
     rewritten (`LOWERED_AS_REWRITTEN`: the hook's call states no derivative of its own) and the launch lays
-    the hook (`fusion._held_trace`, a `KernelRefused` keeping the program as written); with `products`, only
-    those forming a side of the hook (`_formed`) or the pullback's operand (`_operand`) from a product, which
-    the pass takes before XLA's products (`xla_dots.written`, whose dot written to the value's dtype would
-    leave the launch its result to read)."""
+    the hook (`fusion._held_trace`): each operand's candidate in turn (`_hooked`'s), one the launch refuses
+    (`KernelRefused`) passed for the next, the program kept as written where it refuses all; with `products`,
+    only those forming a side of the hook (`_formed`) or the pullback's operand (`_operand`) from a product,
+    which the pass takes before XLA's products (`xla_dots.written`, whose dot written to the value's dtype
+    would leave the launch its result to read)."""
     from dew.algebra import fusion
     from dew.nn.kernels.selection import KernelRefused
 
@@ -101,16 +102,17 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
     for place in range(len(index.jaxpr.eqns)):
         # Its sides formed in its hook where its launch lays that; else read as the program makes them.
         for forming in (True, False):
-            if place in held or (region := _hooked(index, place, held, forming=forming)) is None or (
-                    products and not any(index.jaxpr.eqns[at].primitive in fusion.PRODUCTS
-                                         for at in region.places)):
-                continue
-            try:
-                fusion._held_trace(region, base)
-            except KernelRefused:
-                continue
-            held.update(region.places)
-            found.append(region)
+            for region in () if place in held else _hooked(index, place, held, forming=forming):
+                if products and not any(index.jaxpr.eqns[at].primitive in fusion.PRODUCTS
+                                        for at in region.places):
+                    continue
+                try:
+                    fusion._held_trace(region, base)
+                except KernelRefused:
+                    continue
+                held.update(region.places)
+                found.append(region)
+                break
     return found
 
 
@@ -127,13 +129,13 @@ class _Reached(NamedTuple):
     *inputs, *side values, *formed sides' values, *operand's sides' values)`: the hook's outputs, then
     `rest`'s; `formed` the plan of the sides its hook forms, `_Parted`, None for none; `operand` its formed
     first operand's region, `parted.Forming`, which `inputs` then omit, None for none), what keys that call
-    beside the region's structure (`identity`), whether it takes a hook (`hooked`), the value it may form
-    in its pass (`formed`, its first operand, None for none) and whether its hook takes a scalar as a side
-    of no dimension (`scalars`, `KernelGlue.hooked_scalars`); `viewed` where the call returns its rank-2
-    result through its rows' view (`views.row_view`: a projection's rows flattened in a manual mesh's map and
-    laid back in it), its consumers that view's; `stores_first` where the call returns its result before
-    that view too (or before a sum of `_passed`'s), which the hook then stores as the result itself, that
-    return read from its store."""
+    beside the region's structure (`identity`), whether it takes a hook (`hooked`), the value it may form in
+    its pass (`formed`, its first operand, None for none) and whether its hook takes a scalar as a side of no
+    dimension (`scalars`: its operand among `KernelGlue.hooked_scalars`); `viewed` where the call returns its
+    rank-2 result through its rows' view (`views.row_view`: a projection's rows flattened in a manual mesh's
+    map and laid back in it), its consumers that view's; `stores_first` where the call returns its result
+    before that view too (or before a sum of `_passed`'s), which the hook then stores as the result itself,
+    that return read from its store."""
 
     first: jcore.Var
     rest: tuple[jcore.Var, ...]
@@ -222,7 +224,8 @@ def _operand_reached(kind: KernelGlue, live, operand: int, placed: Sequence[tupl
                              operand, at)
     return _Reached(first[0], tuple(var for var, _ in rest), (*variables, *unread), call,
                     ("spanned", kind.hooked, kind.formed, given, operand), kind.hooked is not None,
-                    variables[given.index(formed)] if formed in given else None, kind.hooked_scalars)
+                    variables[given.index(formed)] if formed in given else None,
+                    operand in kind.hooked_scalars)
 
 
 def _formed_place(kind: KernelGlue) -> int | None:
@@ -353,8 +356,9 @@ class _Step(NamedTuple):
     fence: views.Fence | None = None
 
 
-def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Written | None:
-    """The region of the pullback at `place` (`_reached`) and its first result's consumers (`written`):
+def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Iterator[Written]:
+    """Each region of the pullback at `place` (`_reached`), one for each operand its hook may take, in their
+    order, and its hooked result's consumers (`written`, which admits the first its launch lays):
     each equation after it, entrywise, of that result's shape or of its rows' one view (`views.row_view`, the
     reshape laying it so among them, and a call of the identity they read it through, `views.fence`, each
     its `_Step`), reading it or a value the region made and otherwise a literal, a value of its shape or a
@@ -362,11 +366,10 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
     reader of what it makes outside it (`_region`: a later consumer's side made from the pullback's other
     results waits for them); with `forming`, only where a side of them its hook forms (`_formed`); and the
     region making its first operand where its launch forms that (`_operand`), then none of them where none
-    is. None where no region is."""
+    is."""
     for pullback in _reached(index.jaxpr.eqns[place]):
         if (region := _hooked_on(index, place, pullback, held, forming=forming)) is not None:
-            return region
-    return None
+            yield region
 
 
 def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,

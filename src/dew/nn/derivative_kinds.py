@@ -128,9 +128,9 @@ class KernelGlue:
     hooked_operands: tuple[int, ...] = dataclasses.field(default=(0,), compare=False)
     """The operands whose cotangent its hook may take (`dew.nn.derivatives.Realization.hooked_operands`):
     the first, a product's matrix too, whose kernel gradient its launch forms."""
-    hooked_scalars: bool = dataclasses.field(default=False, compare=False)
-    """Whether its hook takes a scalar as a side of no dimension (`Realization.hooked_scalars`), else a
-    broadcast of one at the cotangent's shape."""
+    hooked_scalars: tuple[int, ...] = dataclasses.field(default=(), compare=False)
+    """The operands of `hooked_operands` whose hook takes a scalar as a side of no dimension
+    (`Realization.hooked_scalars`); any other's takes a broadcast of one at its cotangent's shape."""
 
     def given(self, types: Sequence) -> tuple[int, ...] | None:
         """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:

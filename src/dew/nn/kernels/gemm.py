@@ -256,7 +256,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     pulled = _grouped_bound(backward)
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
         selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, hooked_operands=(0, 1),
-        hooked_scalars=True, zero_cotangents=True, unread=(9,) if retained is None else (),
+        hooked_scalars=(1,), zero_cotangents=True, unread=(9,) if retained is None else (),
         nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside, gathered)

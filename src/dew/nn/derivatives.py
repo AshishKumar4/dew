@@ -487,7 +487,7 @@ class Realization:
     default, a product's matrix's kernel gradient at 1) before its store (`hooked(saved, operands, cotangent,
     live, *, hook, stored_as, operand) -> (fused, rest)`: `operand` the one whose cotangent the hook takes,
     the hook's results in `stored_as`' dtypes, and the pullback's other results as it returns them, that
-    one's dropped; a scalar a side of no dimension where `hooked_scalars`;
+    one's dropped; a scalar a side of no dimension where that operand is among `hooked_scalars`;
     `KernelGlue.hooked`, which the algebra pass fills with that result's consumers where it writes the
     program as it lowers), `formed` that
     pullback with its first operand formed in its pass (`formed(saved, operands, cotangent, live, *, formed)`:
@@ -541,7 +541,7 @@ class Realization:
     hooked: Callable | None = None
     formed: Callable | None = None
     hooked_operands: tuple[int, ...] = (0,)
-    hooked_scalars: bool = False
+    hooked_scalars: tuple[int, ...] = ()
     differentiated_meaning: bool = False
     tile: Tiling | None = None
     """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
@@ -567,6 +567,9 @@ class Realization:
                              "(pulled)")
         if self.hooked is None and (self.hooked_operands != (0,) or self.hooked_scalars):
             raise ValueError("the operand a hook takes and its scalar sides are its hook's (hooked)")
+        if not set(self.hooked_scalars) <= set(self.hooked_operands):
+            raise ValueError(f"a hook takes scalar sides on operands it hooks ({self.hooked_operands}), not "
+                             f"{self.hooked_scalars}")
         if self.differentiated_meaning and (self.launch or self.pulled is not None):
             raise ValueError("a differentiated meaning's value is the binder's, no launch's or stated "
                              "reverse's")
