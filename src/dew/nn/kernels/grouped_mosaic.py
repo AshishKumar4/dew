@@ -1158,7 +1158,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         ran = self._ran(ba, config, target)
         registers, plan = self._tail(ba, config, target, ran)
         with generation.as_target(target):
-            allocated = self._allocations(*ran, self.launch_family(*ran, target))
+            allocated = self._allocations(ran[0], ran[1], self.launch_family(ran[0], ran[1], target))
         shared = (None if registers is None else
                   self._staged_bytes(ba, config, target, ran, tailed=plan is not None, allocated=allocated))
         return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared,
