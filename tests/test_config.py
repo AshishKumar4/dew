@@ -189,16 +189,18 @@ def test_a_tracked_run_previews_by_default_only_an_objective_that_draws_one():
 
 def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_otherwise():
     """A run's loop's block read gathered once or where it lies (`Loop.gathered`), memory alone as its
-    passes' recompute is, resumes a run that read it otherwise (`DecoderRunConfig._resumed_as`), where a loop
-    of other passes does not (row 17557: a run stating its block gathered could not resume one whose plan
-    read it where it lay)."""
+    passes' recompute is, resumes the record of a run that read it otherwise (`RunConfig.check_resume` of
+    the run's saved `record`), where a loop of other passes is refused by name (row 17557: a run stating its
+    block gathered could not resume one whose plan read it where it lay)."""
     from dew.config.lm import LMRunConfig
     from dew.nn.backbones.decoder_stack import Loop
 
-    def resumed(loop):
+    def run(loop: Loop) -> LMRunConfig:
         # A run's loop runs a pretrained decoder's block.
-        return LMRunConfig(pretrained="decoder", loop=loop)._resumed_as()._fields_record()
+        return LMRunConfig(pretrained="decoder", loop=loop)
 
-    assert resumed(Loop(2, layers=(0, 1), gathered=True)) == resumed(Loop(2, layers=(0, 1)))
-    assert resumed(Loop(2, layers=(0, 1), gathered="sharded")) == resumed(Loop(2, layers=(0, 1)))
-    assert resumed(Loop(3, layers=(0, 1))) != resumed(Loop(2, layers=(0, 1)))
+    saved = run(Loop(2, layers=(0, 1))).record()
+    for gathered in (True, "sharded"):
+        run(Loop(2, layers=(0, 1), gathered=gathered)).check_resume(saved)
+    with pytest.raises(ValueError, match="trained other loop"):
+        run(Loop(3, layers=(0, 1))).check_resume(saved)
