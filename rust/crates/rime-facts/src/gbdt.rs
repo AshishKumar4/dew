@@ -283,13 +283,13 @@ impl Default for GbdtConfig {
     fn default() -> Self {
         Self {
             num_members: 16,
-            max_trees: 120,
+            max_trees: 160,
             learning_rate: 0.05,
             max_leaf_nodes: 15,
-            max_depth: 4,
+            max_depth: 6,
             min_samples_leaf: 8,
             l2_regularization: 1.0,
-            max_bins: 32,
+            max_bins: 64,
             min_cell_rows: 8,
             seed: 0,
         }
@@ -489,6 +489,7 @@ struct ActiveLeaf {
     rows: Vec<usize>,
     sum_g: f64,
     sum_h: f64,
+    best_split: Option<(usize, usize, f64, f64)>,
 }
 
 struct BestSplit {
@@ -581,20 +582,22 @@ fn fit_one_tree(
         right: 0,
         value: leaf_val(root_g, root_h),
     }];
-    let mut leaves = vec![ActiveLeaf {
+    let mut root_leaf = ActiveLeaf {
         node_idx: 0,
         depth: 0,
         rows: in_bag_rows.to_vec(),
         sum_g: root_g,
         sum_h: root_h,
-    }];
+        best_split: None,
+    };
+    root_leaf.best_split = find_best_split(data, &root_leaf, grads, weights, cfg);
+    let mut leaves = vec![root_leaf];
 
     let mut did_split = false;
     while leaves.len() < cfg.max_leaf_nodes && nodes.len() + 2 <= usize::from(u16::MAX) {
         let mut best_all: Option<BestSplit> = None;
         for (pos, leaf) in leaves.iter().enumerate() {
-            if let Some((feature, bin, threshold, gain)) =
-                find_best_split(data, leaf, grads, weights, cfg)
+            if let Some((feature, bin, threshold, gain)) = leaf.best_split
                 && best_all.as_ref().is_none_or(|b| gain > b.gain)
             {
                 best_all = Some(BestSplit {
@@ -647,20 +650,26 @@ fn fit_one_tree(
             right: 0,
             value: leaf_val(rg, rh),
         });
-        leaves.push(ActiveLeaf {
+        let mut left_leaf = ActiveLeaf {
             node_idx: left_idx,
             depth: leaf.depth + 1,
             rows: left_rows,
             sum_g: lg,
             sum_h: lh,
-        });
-        leaves.push(ActiveLeaf {
+            best_split: None,
+        };
+        left_leaf.best_split = find_best_split(data, &left_leaf, grads, weights, cfg);
+        let mut right_leaf = ActiveLeaf {
             node_idx: right_idx,
             depth: leaf.depth + 1,
             rows: right_rows,
             sum_g: rg,
             sum_h: rh,
-        });
+            best_split: None,
+        };
+        right_leaf.best_split = find_best_split(data, &right_leaf, grads, weights, cfg);
+        leaves.push(left_leaf);
+        leaves.push(right_leaf);
     }
 
     if !did_split {

@@ -635,13 +635,13 @@ class ResidualCalibrator:
         var_prior_weight: float = 4.0,
         min_gbdt_cell_rows: int = 8,
         gbdt_members: int = 16,
-        gbdt_max_trees: int = 120,
+        gbdt_max_trees: int = 160,
         gbdt_learning_rate: float = 0.05,
         gbdt_max_leaf_nodes: int = 15,
-        gbdt_max_depth: int = 4,
+        gbdt_max_depth: int = 6,
         gbdt_min_samples_leaf: int = 8,
         gbdt_l2: float = 1.0,
-        gbdt_max_bins: int = 32,
+        gbdt_max_bins: int = 64,
         gbdt_seed: int = 0,
     ) -> ResidualCalibrator: ...
     def gbdt_active_for(

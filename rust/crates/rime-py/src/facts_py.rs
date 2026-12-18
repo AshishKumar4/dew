@@ -2002,13 +2002,13 @@ impl PyResidualCalibrator {
         var_prior_weight=4.0,
         min_gbdt_cell_rows=8,
         gbdt_members=16,
-        gbdt_max_trees=120,
+        gbdt_max_trees=160,
         gbdt_learning_rate=0.05,
         gbdt_max_leaf_nodes=15,
-        gbdt_max_depth=4,
+        gbdt_max_depth=6,
         gbdt_min_samples_leaf=8,
         gbdt_l2=1.0,
-        gbdt_max_bins=32,
+        gbdt_max_bins=64,
         gbdt_seed=0
     ))]
     fn fit(

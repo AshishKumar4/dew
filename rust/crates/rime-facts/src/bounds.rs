@@ -1119,12 +1119,12 @@ impl ResidualCalibrator {
                 "physics_seconds must be strictly positive and finite".into(),
             ));
         }
-        let (l1_bias, l1_var) = if self.global_count == 0
+        let (l1_bias, l1_var, l1_count) = if self.global_count == 0
             && self.sku_cells.is_empty()
             && self.family_cells.is_empty()
             && self.pair_cells.is_empty()
         {
-            (self.global_bias, self.global_var)
+            (self.global_bias, self.global_var, self.global_count)
         } else {
             let pair_hit = match (sku, family) {
                 (Some(s), Some(f)) => self
@@ -1163,7 +1163,7 @@ impl ResidualCalibrator {
                 ),
             };
             let scale = 1.0 + 1.0 / (n_eff as f64 + 1.0);
-            (raw_bias, (raw_var * scale).max(0.0))
+            (raw_bias, (raw_var * scale).max(0.0), n_eff)
         };
 
         let (bias, pred_var) = match (self.gbdt.as_ref(), features) {
@@ -1171,7 +1171,8 @@ impl ResidualCalibrator {
                 let (delta_mu, gbdt_var) = ensemble.predict_mean_and_var(x)?;
                 let (support_lo, support_hi) = self.prior_support();
                 let total_bias = (l1_bias + delta_mu).clamp(support_lo - 0.5, support_hi + 0.5);
-                (total_bias, gbdt_var.max(0.0))
+                let mean_est_var = l1_var / (l1_count as f64 + 1.0);
+                (total_bias, (gbdt_var + mean_est_var).max(0.0))
             }
             _ => (l1_bias, l1_var),
         };
