@@ -1571,9 +1571,10 @@ def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_
         with tuning.seen() as launches:
             hooked = dew.jit(step)(*operands)
         written = jax.jit(step)(*operands)
-    sides = {each.arguments.arguments["side_parts"] for each in launches
-             if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
-    assert {len(roles) for roles in sides} == ({2} if gate == "a token's" else {1}), sides
+    # Each hooked reverse's sides (`formed_rows.Cotangent.sides`, a row's own side its rows' tiles).
+    sides = {len(cotangent.sides) for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
+             and (cotangent := each.arguments.arguments.get("cotangent")) is not None}
+    assert sides == ({2} if gate == "a token's" else {1}), sides
     assert_equal(hooked, written)
 
 
