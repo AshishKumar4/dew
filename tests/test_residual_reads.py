@@ -1061,14 +1061,14 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
                          ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
 def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers):
     """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=4)`, its time rows a batch
-    row's, `TimeReads`) differentiated, on an sm90's template interpreted: each read's shift is its adapters'
-    second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts, wherever
+    row's, `TimeReads`) differentiated, on an sm90 (its template interpreted), each launch its selector's: each
+    read's shift is its adapters' second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts, wherever
     the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among them), a
     pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row) and a sub-block's later layers
     one bank (`ReadBank`), forward and reverse (row 17674)."""
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
-    rule = ResidualReads(block, TimeReads(3), adapter_rank=4)
+    rule = ResidualReads(block, TimeReads(3), adapter_rank=8)
     looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
         num_layers=8, emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
     tokens = ids(length=16)
@@ -1077,8 +1077,8 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     def loss(params):
         return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
 
-    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
-          tuning.seen() as launched):
+    # Each launch its selector's (no kernel named for the step's every product).
+    with generation.assumed("sm90", interpreted=True), tuning.seen() as launched:
         jax.eval_shape(jax.grad(loss), tree["params"])
     shifts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
               and each.arguments.arguments["hooks"].epilogue is not None
@@ -1089,7 +1089,7 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     """An adapted residual-read loop's step (`ResidualReads(adapter_rank=4)`, its time rows a batch row's),
-    lowered for H100s with the template named, on one device and on an automatic data axis splitting its
+    lowered for H100s, each launch its selector's, on one device and on an automatic data axis splitting its
     rows: each read's shift is its adapters' second product's launch on its shard's own rows, its batch rows
     its groups (`mixed_sources.rows_per_shard`, as a mixed read's own), forward and reverse (row
     17674), not XLA's program of the whole rows."""
@@ -1098,7 +1098,7 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
 
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
-    rule = ResidualReads(1, TimeReads(3), adapter_rank=4)
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=8)
     looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128)
     tokens = ids(length=16)
     variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
@@ -1106,8 +1106,8 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
              jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
     placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
                                                                  PartitionSpec("data")), frozenset())
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          tuning.seen() as launched):
+    # Each launch its selector's (no kernel named for the step's every product).
+    with generation.assumed("sm90"), tuning.seen() as launched:
         lowered_for(_stepped(looped), specs, "sm90", placed)
     shifts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
               and each.arguments.arguments["hooks"].epilogue is not None
