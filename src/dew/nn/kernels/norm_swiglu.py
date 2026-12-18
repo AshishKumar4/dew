@@ -1,50 +1,38 @@
-"""Row RMSNorm, its residual seam and its gated form, and elementwise SwiGLU,
-with hand-written reverse passes.
+"""Row RMSNorm, its residual seam and its gated form, and elementwise SwiGLU, with hand-written reverses.
 
-The kernels follow linkedin/Liger-Kernel's ops/rms_norm.py, ops/fused_add_rms_norm.py
-and ops/swiglu.py: save only a row's mean square, accumulate weight gradients
-per program, and recompute sigmoid from the two narrow SwiGLU inputs in
-reverse. The gated norm is Qwen3-Next's output norm (fla's FusedRMSNormGated
-computes the same function).
+The kernels follow linkedin/Liger-Kernel's ops/rms_norm.py, ops/fused_add_rms_norm.py and ops/swiglu.py: save
+only a row's mean square, accumulate weight gradients per program, and recompute sigmoid from the two narrow
+SwiGLU inputs in reverse. The gated norm is Qwen3-Next's output norm (fla's FusedRMSNormGated computes the
+same function).
 
-The norm alone lost to XLA's fusions in a Qwen3.5-0.8B full fine-tune (bf16,
-4 x 3072 rows, an A100): its reverse pass ran far below HBM
-bandwidth, the residual stream's gradient joined it in a separate pass that
-XLA had fused into its own reverse fusion, and a latency-bound third kernel
-summed the weight gradient. So the norm owns a pre-norm block's seam
-(`stream_rms_norm`): its forward reads the stream and the branch once and
-writes their sum beside the norm, and its reverse adds the stream's own
-cotangent to the norm's in the one pass. Each program keeps its
-weight-gradient sums in a register tile, elementwise, and XLA sums the
-programs' sums.
+The norm alone lost to XLA's fusions in a Qwen3.5-0.8B full fine-tune (bf16, 4 x 3072 rows, an A100): its
+reverse pass ran far below HBM bandwidth, the residual stream's gradient joined it in a separate pass that XLA
+had fused into its own reverse fusion, and a latency-bound third kernel summed the weight gradient. So the
+norm owns a pre-norm block's seam (`stream_rms_norm`): its forward reads the stream and the branch once and
+writes their sum beside the norm, and its reverse adds the stream's own cotangent to the norm's in the one
+pass. Each program keeps its weight-gradient sums in a register tile, elementwise, and XLA sums the programs'
+sums.
 
-At Qwen3.5-0.8B's shapes (4 x 3072 rows of 1024, bf16; the gated norm over 16
-heads of 128) the fused seam, gated norm and SwiGLU ran ahead of XLA's fusions
-of the same math on an A100 and an H100, level with torch's Inductor and Liger,
-the gated norm's reverse alone behind its bar (fla 0.5.2's FusedRMSNormGated).
+At Qwen3.5-0.8B's shapes (4 x 3072 rows of 1024, bf16; the gated norm over 16 heads of 128) the fused seam,
+gated norm and SwiGLU ran ahead of XLA's fusions of the same math on an A100 and an H100, level with torch's
+Inductor and Liger, the gated norm's reverse alone behind its bar (fla 0.5.2's FusedRMSNormGated).
 
-A packed projection's `[..., 2, H]` output takes SwiGLU's own launch
-(`packed_swiglu`), which reads both halves and writes their gradient where
-the projection put them, so a joined gate and up GEMM costs no copy.
+A packed projection's `[..., 2, H]` output takes SwiGLU's own launch (`packed_swiglu`), which reads both
+halves and writes their gradient where the projection put them, so a joined gate and up GEMM costs no copy.
 
-Dew's portable rounded_to also rounds cotangents. These fused VJPs instead
-use Liger's numerical contract: fp32 intermediate gradients and one cast at
-each gradient output, the stream's cotangent included. Forwards retain the
-model's cast sites, including cast-before-scale RMSNorm and SiLU rounded
-before the up product, and the seam's sum rounds as the block's own add does.
-RMSNorm's weight gradient reads that forward's rounded activation; SwiGLU's
-backward recomputes SiLU in fp32, as Liger does. At c53's [257,127] bf16
-shape, Liger's norm dx was 1.26e-3 RMS from float64 against the rounded VJP's
-1.78e-3; SwiGLU's gate gradient was 1.00e-3 against 1.45e-3 (A100).
+Dew's portable rounded_to also rounds cotangents. These fused VJPs instead use Liger's numerical contract:
+fp32 intermediate gradients and one cast at each gradient output, the stream's cotangent included. Forwards
+retain the model's cast sites, including cast-before-scale RMSNorm and SiLU rounded before the up product, and
+the seam's sum rounds as the block's own add does. RMSNorm's weight gradient reads that forward's rounded
+activation; SwiGLU's backward recomputes SiLU in fp32, as Liger does. At c53's [257,127] bf16 shape, Liger's
+norm dx was 1.26e-3 RMS from float64 against the rounded VJP's 1.78e-3; SwiGLU's gate gradient was 1.00e-3
+against 1.45e-3 (A100).
 
-The fp32 activation/input-gradient tests hold relative differences below
-1e-5. Every output and gradient keeps the project's 2x-XLA float64 budget.
-Weight-gradient accumulation is separately judged by the exact float64 sum
-of the identical rounded factors, within XLA's sum error plus one final
-rounding, at 24,576 rows too: each program's plain fp32 sums elementwise
-over its rows, the programs' sums met once. The bf16 tests compare
-outputs and every gradient against float64, not bitwise against XLA's
-differently rounded autodiff.
+The fp32 activation/input-gradient tests hold relative differences below 1e-5. Every output and gradient keeps
+the project's 2x-XLA float64 budget. Weight-gradient accumulation is separately judged by the exact float64
+sum of the identical rounded factors, within XLA's sum error plus one final rounding, at 24,576 rows too: each
+program's plain fp32 sums elementwise over its rows, the programs' sums met once. The bf16 tests compare
+outputs and every gradient against float64, not bitwise against XLA's differently rounded autodiff.
 """
 import dataclasses
 import functools
@@ -1708,18 +1696,15 @@ def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, inter
     (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same, `kernel` 'xla'."""
     out = jnp.dtype(out)
     if kernel == 'xla':
-        # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
-        # which a launch's operands merge with their parts (row 17621), or their tokens, which it flattens.
-        # The squares summed over each token's parts where they are whole, the streams' parts split again
-        # after (row 17727).
+        # The sides read on their own axes (`formed_rows.whole`: no split features merged with their parts nor
+        # split tokens flattened, row 17621); the squares summed where each token's parts are whole (17727).
         streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
         wide = streams.astype(jnp.float32)
         squares = jnp.sum(jnp.square(wide), axis=(-2, -1))
         placed = formed_rows.parts_placed(streams, formed.sides[at])
         if table is None:
             return placed, squares
-        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`): each
-        # token's streams parts-major against each of the table's rows, over its parts and features.
+        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`).
         mixes, parts, width = table.shape[0], *streams.shape[-2:]
         sums = float32_dot_general(wide, table.astype(jnp.float32).reshape(mixes, parts, width),
                                    (((wide.ndim - 2, wide.ndim - 1), (1, 2)), ((), ())))
@@ -1738,15 +1723,13 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
     """A hyper-connection's written streams and each token's fp32 sum of their squares: `(streams, squares)`,
     the streams `[..., parts, width]` formed by `formed` (a `Hook`, `fn(*reads)` the streams' `parts` tiles,
     as the program forming them rounds each, from its sides' reads, each side's kind by its axes,
-    `formed_rows.KINDS`: the streams it mixes, a mix's weights a pair of parts a token, the write's a value a
-    part, its branch a token's columns) rounded to `dtype` and written once, `squares` `[...]` their sum of
-    squares, each value rounded first (`hyper_connections.stream_mixes`'); with `table` (`[mixes, parts *
-    width]`, the next site's map) `(streams, squares, sums)`, `sums` `[..., mixes]` each token's fp32 written
-    streams flattened parts-major against each of its rows, unscaled (the norm's scale and finish the
-    caller's). One launch where its selector takes the streams' rows (`WRITTEN`; `implementation` as a
-    norm's), else XLA's program of the same. `axes`, the streams' features' logical axes: a mesh's split of
-    the tokens runs a shard each (`_per_shard`), the table whole on each, XLA's program over the mesh as it
-    is. Forward alone: the algebra pass's form of a differentiated step's write."""
+    `formed_rows.KINDS`) rounded to `dtype` and written once, `squares` `[...]` their sum of squares, each
+    value rounded first (`hyper_connections.stream_mixes`'); with `table` (`[mixes, parts * width]`, the next
+    site's map) `(streams, squares, sums)`, `sums` `[..., mixes]` each token's fp32 written streams flattened
+    parts-major against each of its rows, unscaled. One launch where its selector takes the streams' rows
+    (`WRITTEN`; `implementation` as a norm's), else XLA's program of the same. `axes`, the streams'
+    features' logical axes: a mesh's split of the tokens runs a shard each (`_per_shard`), the table whole on
+    each, XLA's program over the mesh as it is. Forward alone: the algebra pass's form of a step's write."""
     at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
     kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
