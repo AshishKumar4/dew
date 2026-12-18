@@ -221,7 +221,7 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     # Each row's coordinates laid out as its tokens are, their rows over the data axis and slots over the
     # sequence axis.
     placed = jax.device_put(ids, split)
-    laid = jax.tree.map(lambda leaf: jax.device_put(leaf, split) if jnp.ndim(leaf) == 2 else leaf,
+    laid = jax.tree.map(lambda leaf: jax.device_put(leaf, split) if jnp.shape(leaf) == ids.shape else leaf,
                         coordinates(segments=segments, max_segments=2))
 
     def scored(opened):
