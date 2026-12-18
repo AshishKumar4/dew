@@ -256,7 +256,9 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
     """A looped decoder's run at its fixed count of passes resumed drawing its count per microbatch by a
     discrete law, and one drawing it resumed at its fixed count: each is another computation, which a resume
     refuses, where a run resumed as it ran resumes (row 17412: the fixed run's record named no law, and a
-    resume drawing one differed on no key both records held)."""
+    resume drawing one differed on no key both records held); and the drawing run, its steps split in two
+    microbatches, resumed by a trainer of another key draws the counts it drew, so it ends where its run
+    uninterrupted ends, bit for bit (row 17696: the resumed run drew them under its own trainer's key)."""
     import itertools
 
     from dew.data.dataset import Loader, replayed
@@ -268,8 +270,8 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
     law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
     model, optimizer = looped(steps=CAP), optax.sgd(0.1)
 
-    def trainer(name: str, sampled: SampledPasses | None) -> Trainer:
-        return Trainer(LMObjective(model, 16), optimizer, key=jax.random.key(0),
+    def trainer(name: str, sampled: SampledPasses | None, key: int = 0) -> Trainer:
+        return Trainer(LMObjective(model, 16), optimizer, key=jax.random.key(key), split=2,
                        checkpoints=Checkpoints(str(tmp_path / name)),
                        advanced=TrainerAdvanced(sampled_passes=sampled))
 
@@ -278,6 +280,10 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
         with pytest.raises(ValueError):
             trainer(name, resumed).fit(data, steps=2, resume="require", log_every=100)
     assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
+    whole = trainer("whole", law).fit(data, steps=4, log_every=100)
+    resumed_apart = trainer("drawn", law, key=7).fit(data, steps=4, resume="require", log_every=100)
+    jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed_apart.variables),
+                 jax.device_get(whole.variables))
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):

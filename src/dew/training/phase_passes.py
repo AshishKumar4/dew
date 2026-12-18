@@ -127,15 +127,34 @@ class PhasePasses[L, E]:
     its step one program a count from 1 to its cap, its cap the count the objective holds, whatever phase
     its data reads (`count`), with no later phase's step of its own (`counts` none)."""
 
+    drawn_under: tuple[int, ...] | None = None
+    """The words of the key the run draws its pass counts under, where the checkpoint its fit resumes
+    recorded them (`resumed`, `drawn_record`): a resume under another key draws the counts its run drew (row
+    17696: they were drawn under the resuming trainer's key, its state's restored). None for a fit started
+    afresh, and for one resuming a checkpoint an earlier Dew wrote, whose run drew them under its trainer's
+    own key, before its state's split (`draw`)."""
+
     def draw(self, key: jax.Array) -> Callable[[int], int] | None:
-        """The run's sampled pass count at a global position under the run's `key` (`SampledPasses.count`),
-        the one draw its drawing step reads at each microbatch's position
+        """The run's sampled pass count at a global position (`SampledPasses.count`) under its key's words
+        (`drawn_words`), the one draw its drawing step reads at each microbatch's position
         (`dew.training.compiler.DrawingStep`) and a rollout at each of its batches'
         (`dew.training.rollout.PassDrawing`); None where the run draws none."""
         if self.sampled is None:
             return None
-        return functools.partial(self.sampled.count, tuple(int(word) for word in
-                                                           np.asarray(jax.random.key_data(key)).ravel()))
+        return functools.partial(self.sampled.count, self.drawn_words(key))
+
+    def drawn_words(self, key: jax.Array) -> tuple[int, ...]:
+        """The words of the key the run's pass counts draw under: those its resumed checkpoint recorded
+        (`drawn_under`), else `key`'s, its trainer's own."""
+        if self.drawn_under is not None:
+            return self.drawn_under
+        return tuple(int(word) for word in np.asarray(jax.random.key_data(key)).ravel())
+
+    def drawn_record(self, key: jax.Array) -> dict[str, JSON]:
+        """What a checkpoint records of the key its run's pass counts draw under (`drawn_words` of its
+        trainer's `key`), which a resume adopts (`resumed`) and compares with nothing, the counts its run
+        drew its own; none where the run draws none."""
+        return {} if self.sampled is None else {"passes_key": list(self.drawn_words(key))}
     trained: frozenset[int] = frozenset()
     """The phases the fit's state was trained in, by index, where the run fixes their counts: as its fit
     starts (`began`), none for a fresh state, those the checkpoint it resumes recorded (`resumed`), every one
@@ -330,15 +349,21 @@ class PhasePasses[L, E]:
 
     def began(self, *, handed: bool) -> None:
         """Starts a fit's phases trained (`trained`): every phase for a state it was `handed`, none
-        otherwise, which a resume's checkpoint then adds to (`resumed`)."""
+        otherwise, which a resume's checkpoint then adds to (`resumed`); and its pass counts drawn under its
+        trainer's key (`drawn_under`), which a resume's checkpoint may replace."""
         self.trained = frozenset(range(len(self.counts))) if handed else frozenset()
+        self.drawn_under = None
 
     def resumed(self, record: JSON) -> None:
         """Holds the phases the checkpoint a run resumes recorded passes of (its `training_record`; an older
-        checkpoint's full list, or a prefix, each of its phases) as trained (`trained`)."""
+        checkpoint's full list, or a prefix, each of its phases) as trained (`trained`), and draws its pass
+        counts under the key it recorded them drawn under (`drawn_record`), where it records one."""
         match record:
             case {"phase_passes": list() as counts}:
                 self.trained |= {index for index, count in enumerate(counts) if count is not None}
+        match record:
+            case {"passes_key": list() as words}:
+                self.drawn_under = tuple(int(word) for word in words)
 
     def key(self, signature: Hashable) -> Hashable:
         """The compiled step's key for a batch's `signature`: with what it runs beside it (`program`), one
