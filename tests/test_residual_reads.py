@@ -1263,6 +1263,59 @@ def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 
+def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no_layer_draws():
+    """A training step of a residual-read loop whose first pass spans its sub-blocks (`spanned.spanned_run`),
+    a count of its passes given per call under a cut (`Loop.backprop_steps`), handed a dropout and a
+    stochastic-rounding stream no layer of it draws from (no dropout rate, no quantizer): its later passes run
+    as held passes and a window (`loop_window.window_taken`), as the same step handed no stream does, its
+    compiled temporaries within a tenth of theirs, its loss and every gradient theirs (row 17641: the span's draw of a key a
+    row of each stream it held counted as its passes' draw, and the step ran one scan of every pass, keeping
+    each pass's residuals)."""
+    from test_loop import tiny, tokens
+
+    loop = Loop(8, layers=(0, 6), step_norm=False, backprop_steps=1, rule=ResidualReads(3, TimeReads(3)))
+    model = tiny(num_layers=6, dtype="float32", loop=loop)
+    ids = tokens(jax.random.key(1))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    params, count = variables["params"], jnp.int32(6)
+
+    def step(streams):
+        def loss(params, count):
+            logits = model.apply({**variables, "params": params}, ids, train=True, rngs=streams,
+                                 loop_passes=count)
+            return jnp.mean(jnp.square(logits))
+        return jax.jit(jax.value_and_grad(loss))
+
+    handed = step({"dropout": jax.random.key(17641), "stochastic_rounding": jax.random.key(17642)})
+    bare = step(None)
+    (value, gradients), (bare_value, bare_gradients) = handed(params, count), bare(params, count)
+    np.testing.assert_array_equal(np.asarray(value), np.asarray(bare_value))
+    assert_leaves_equal(gradients, bare_gradients)
+    streamed, unstreamed = (run.lower(params, count).compile().memory_analysis().temp_size_in_bytes
+                            for run in (handed, bare))
+    assert streamed < 1.1 * unstreamed, (streamed, unstreamed)
+
+
+def test_a_counted_loop_reads_variables_handed_frozen_as_it_reads_them_thawed():
+    """A count of passes given per call (`loop_passes`) over variables a caller hands as Flax's frozen
+    mapping (`flax.core.freeze`, the form a lifted transform hands an enclosing model's parameters in): the
+    taps its passes read their parameters through (`pass_rules.gradient_taps`) take the form those reads
+    take them in, thawed (`nn.map_variables`), so its logits are those of the same variables handed thawed
+    (row 17641's review: the taps kept the frozen form, whose tree the reads' refused)."""
+    from flax.core import freeze
+    from test_loop import tiny, tokens
+
+    loop = Loop(4, layers=(1, 3), step_norm=False, backprop_steps=1)
+    model = tiny(num_layers=4, dtype="float32", loop=loop)
+    ids = tokens(jax.random.key(1))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+    def logits(given):
+        return model.apply(given, ids, train=True, loop_passes=jnp.int32(3))
+
+    np.testing.assert_array_equal(np.asarray(logits(freeze(variables))), np.asarray(logits(variables)))
+
+
 @attending("reference")
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):

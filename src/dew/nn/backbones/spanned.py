@@ -34,7 +34,7 @@ from ..attention_residuals import SpanCarry, SpanReads, SpanState, span_reading
 from ..derivatives import Realization, Statement, bind
 from ..programs import holes
 from ..protocols import fixed_remat
-from ..scoped import applied_in_scope, row_streams
+from ..scoped import applied_in_scope
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
 
@@ -152,9 +152,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
                          kv_store=None, per_layer_input=None, attention_metadata=metadata_of(given),
                          prior_bank=reads)
 
-    rngs = row_streams(run, count)
-
-    def spanning(apply):
+    def spanning(apply, rngs):
         row = functools.partial(sub_block, apply)
         if policy is not None:
             row = jax.checkpoint(fixed_remat(row), policy=policy, prevent_cse=False)
@@ -201,7 +199,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             Realization(value, forward=forward, nested=False, pulled=reverse))
         return spanned(*operands, arrays, list(hoisted))
 
-    endpoints, sown = applied_in_scope(run, spanning)
+    endpoints, sown = applied_in_scope(run, spanning, rows=count)
     for name, tree in with_stacked_axes(sown, 1).items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
