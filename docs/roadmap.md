@@ -10,7 +10,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17056, 17057, 17175, 17177]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17526, 17574]
@@ -54,14 +54,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- P1 findings. [17658, 17698]
+- P1 findings. [17658]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Diffusion solvers on par with their sources under check 1. [13657]
 
 ## Data
 
-- P0 findings. [16800, 17696]
+- P0 findings. [16800]
 - The saved data plan as recorded rules, one last version, and the resume modes. [17579, 17581]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
@@ -94,7 +94,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17534, 17555, 17576]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17534, 17555]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117, 17577, 17589, 17590]
