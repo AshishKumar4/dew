@@ -464,8 +464,10 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     # groups names no buffer's last store: every group drained before a buffer is written again (row 17739).
     counted = _counted(smem, ref, registers, threaded=threaded, partial=partial, transposed=transposed)
     for chunk, (start, piece) in enumerate(chunks):
-        if registers is None and (not counted or waits is not None):
-            plgpu.wait_smem_to_gmem(waits[chunk] if counted else 0, wait_read_only=True)
+        if registers is None and not counted:
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+        elif registers is None and waits is not None:
+            plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
         elif registers is None:
             _scheduled_wait(scheduled, offset + chunk)
         elif chunk == 0 or buffers == 1:
@@ -506,7 +508,7 @@ def _counted(smem, ref, registers, *, threaded: bool, partial: bool, transposed:
     return clipped_rows(ref, buffer.shape[-1], buffer.shape[0], registers) is False
 
 
-def _scheduled_wait(scheduled: tuple[int, ...], index: jax.Array) -> None:
+def _scheduled_wait(scheduled: tuple[int, ...], index: jax.Array | int) -> None:
     """A chunk's wait at its traced place `index` in its tile (a rolled read-out's, `staged`): the count its
     place takes in the tile's schedule (`buffer_waits`), each count a branch of one switch on the place, so
     no chunk waits on stores its own place leaves in flight (a 192-column tile's three chunks over two

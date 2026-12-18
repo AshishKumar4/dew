@@ -1135,12 +1135,16 @@ def _swiglu_pulled(acc, gate, up, wide=jnp.float32):
     return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
 
 
-def _gate_pulled(acc, gate, wide=jnp.float32):
-    """A gated product's pullback through its rows' cotangent `acc` (rounded to bf16 first, as its stored
-    product is) beside its gate's side tile, its two cotangents in bf16, computed in `wide`."""
-    d = acc.astype(jnp.bfloat16).astype(wide)
+def _gate_pulled(acc, gate, wide=None):
+    """A gated product's pullback through its rows' cotangent `acc` beside its gate's side tile: its two
+    cotangents in bf16, `acc` rounded to bf16 first as its stored product is, computed in fp32; with `wide`
+    (a float64 truth's), its formula in `wide` throughout, no rounding."""
+    rounded = wide is None
+    wide = jnp.float32 if rounded else wide
+    d = (acc.astype(jnp.bfloat16) if rounded else acc).astype(wide)
     s = jax.nn.sigmoid(gate.astype(wide))
-    return (d * s).astype(jnp.bfloat16), (d * (1 - s)).astype(jnp.bfloat16)
+    out = jnp.bfloat16 if rounded else wide
+    return (d * s).astype(out), (d * (1 - s)).astype(out)
 
 
 def _rolled_product(tile, width: int, *, interpret: bool = False):
@@ -1179,7 +1183,7 @@ def test_a_tcgen05_epilogues_chunks_run_in_a_loop_as_one_chunks_program(width):
     def plain(*, truth: bool = False):
         def run(x, w, gate):
             wide = jnp.float64 if truth else jnp.float32
-            return _gate_pulled(jnp.dot(x.astype(wide), w[0].astype(wide)), gate, wide)
+            return _gate_pulled(jnp.dot(x.astype(wide), w[0].astype(wide)), gate, wide if truth else None)
         return run
 
     def logistics(tile) -> int:
