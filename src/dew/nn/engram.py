@@ -57,7 +57,7 @@ from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv,
 from .norms import RMSNorm
 from .precision import at_least_fp32, float32_dot_general, rms_statistics
 from .scatter import gather_positions, token_placed
-from .sharding import RESIDUAL, declared, whole_along
+from .sharding import RESIDUAL, declared, rows_like, whole_along
 
 __all__ = ["Engram", "PLELayer", "compressed_token_map"]
 
@@ -274,12 +274,12 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None, 
     `kv_cache.staged`).
     """
     batch = compressed.shape[0]
+    laid = jnp.asarray(compressed)
     if history is None:
-        history = jnp.full((batch, size - 1), _DEAD, jnp.int32)
+        history = rows_like(jnp.full((batch, size - 1), _DEAD, jnp.int32), laid)
     # The valid tokens packed to the front, after the history they follow: the row read whole where an
     # Explicit axis splits it, every gather of it along the whole row, a shared `[S]` vector of positions
     # along its one axis, and each token's ids laid back as its row lies (`token_placed`, row 17787).
-    laid = jnp.asarray(compressed)
     compressed, valid = whole_along(laid, 1), whole_along(jnp.asarray(valid), 1)
     positions = whole_along(positions, positions.ndim - 1)
     order, _ = valid_order(valid)

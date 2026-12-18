@@ -322,9 +322,13 @@ def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_
                               activation=activation, each=each)
     valid = None if valid is None else jnp.asarray(valid, bool)
     read = _stream(x, width, valid, held, segments, right_padded=True)
-    convolved = _behind(x, kernel=kernel, held=held, bias=bias, valid=valid, segments=segments, parts=parts,
-                        dtype=dtype, activation=activation)
-    return convolved, stream_histories(read, width, valid) if each else read.history
+    # The row convolved as it stands, read whole where an Explicit axis splits it as its stream is, each
+    # output laid back as `x` lies (row 17787).
+    whole = [None if field is None else whole_along(jnp.asarray(field), 1) for field in (x, valid, segments)]
+    convolved = _behind(whole[0], kernel=kernel, held=held, bias=bias, valid=whole[1], segments=whole[2],
+                        parts=parts, dtype=dtype, activation=activation)
+    laid = jax.tree.map(lambda piece: token_placed(piece, x), convolved)
+    return laid, stream_histories(read, width, valid) if each else read.history
 
 
 class _Stream(NamedTuple):
