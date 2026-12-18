@@ -153,6 +153,8 @@ def test_a_hyper_connected_models_streams_only_map_reverse_writes_their_cotangen
     (32768 tokens, streams of 2048), compiled for a compile-only B300: the cotangent's walk alone, one launch
     whose only output is the streams' bf16 cotangent (no partial rows of the map's gradient, nor any sum of
     them), its binary unspilled, and no gradient returned."""
+    from jax._src import core as jax_core
+
     from dew.nn import programs
 
     specs = (jax.ShapeDtypeStruct((32768, streams, 2048), jnp.bfloat16),
@@ -172,6 +174,6 @@ def test_a_hyper_connected_models_streams_only_map_reverse_writes_their_cotangen
     assert (dstreams.shape, dstreams.dtype, dtable) == (specs[0].shape, jnp.bfloat16, None)
     written = [(math.prod(out.aval.shape), out.aval.dtype) for eqn in programs.equations(traced.jaxpr)
                if eqn.primitive in programs.NATIVE_KERNELS for out in eqn.outvars
-               if isinstance(out.aval, jax.core.ShapedArray)]
+               if isinstance(out.aval, jax_core.ShapedArray)]
     assert calls == ["stream_map_reverse"] and written == [(32768 * streams * 2048, jnp.bfloat16)], written
     assert not [(b.kernel, b.frame) for b in binaries if b.frame], binaries
