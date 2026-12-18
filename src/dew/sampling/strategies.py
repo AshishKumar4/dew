@@ -893,7 +893,7 @@ def refuse_undrafted(ops: DecodeOps) -> None:
                          "with MTP or DSpark weights or choose another strategy")
 
 
-def drafting_state(state: DecoderState, strategy: object) -> DecoderState:
+def drafting_state(state: DecoderState, strategy: _Speculating | None) -> DecoderState:
     """`state` as a decode under `strategy` carries it from its prefill on: where it drafts speculative
     blocks (`Speculative`, `TreeSpeculative`), its rows holding no token unfed yet (`DecoderState.pending`,
     -1), so every block's carry is one structure; as it is otherwise, an ordinary decode holding no such
@@ -1262,6 +1262,7 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     active, rows = step.active, step.rows
     state = drafting_state(state, plan)
     pending = state.pending
+    assert pending is not None
     held = pending >= 0
     # The response place of the block's first slot: a pending token's, the row's last emitted.
     origin = step.step - held.astype(jnp.int32)
