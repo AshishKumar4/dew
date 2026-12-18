@@ -1342,8 +1342,8 @@ class ColumnWalk:
     its body `held` of its own beside its outputs (each a column tile of fp32, past its two); and its
     `groups`: the rowed operands' parts, the tables' and accumulated tables' rows and the outputs' parts
     each split into that many equal shares, a program a share (a walk whose parts are independent of one
-    another, too many to hold at once), the scalars every share's; a split walk sums nothing along its
-    rows (each share would write a row's sums at one address)."""
+    another, too many to hold at once), the scalars every share's, and each share's row sums placed in its
+    own `[R, groups * tiles, sums]` slice."""
 
     rowed: tuple[int, ...]
     scalars: tuple[int, ...]
@@ -1355,10 +1355,6 @@ class ColumnWalk:
     groups: int = 1
 
     def __post_init__(self) -> None:
-        # A row's sums are a value a column tile, every share's at one address: shares own disjoint outputs.
-        if self.groups > 1 and self.sums:
-            raise ValueError("a column walk split into shares of its parts sums nothing along its rows: "
-                             "every share's sums would land at one address")
         counts = (*self.rowed, *self.tables, *self.accumulated, *(parts for parts, _ in self.outputs))
         if any(count % self.groups for count in counts):
             raise ValueError(f"a column walk's parts and rows {counts} split into {self.groups} shares "
@@ -1710,7 +1706,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     m = outputs.axis(reference, 0)
     out_type = (*(outputs.output(dtype, m, outputs.axis(reference, 1).sized(parts * width))
                   for parts, dtype in walk.outputs),
-                *((outputs.output(jnp.float32, m, tiles, walk.sums),) if walk.sums else ()),
+                *((outputs.output(jnp.float32, m, tiles * walk.groups, walk.sums),) if walk.sums else ()),
                 *(outputs.output(jnp.float32, programs, rows, width) for rows in walk.accumulated))
     pers = tuple(size // array.shape[0] for array in scalars)
 
@@ -1743,7 +1739,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
                 for part, value in zip(range(parts), tiles_out, strict=True):
                     at.store(ref, row, (group * parts + part) * width, value)
             for k, summand in enumerate(summands):
-                at.total(sums_ref, row, tile, k, summand)
+                at.total(sums_ref, row, group * tiles + tile, k, summand)
             return tuple(a + at.down(row, c) for a, c in zip(accumulated, contributions, strict=True))
 
         zero = (gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns)) if direct
