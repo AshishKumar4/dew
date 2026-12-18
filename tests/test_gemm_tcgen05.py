@@ -277,18 +277,23 @@ def _mx_gradient():
 
 
 def _column_local_gradient():
-    """A dense kernel gradient (8192 rows of 2048 by 2048) through a column-local epilogue of a column side,
-    pinned at a 32-column staging: its finish reads tensor memory out 32 columns at a time, the read-out
-    its pricing plans (row 17765)."""
-    tile = dataclasses.replace(TILE, staging=(32, 2))
+    """A dense kernel gradient (8192 rows of 2048 by 2048) through a column-local momentum update (a
+    momentum tile, decay and scale columns, a depth row's scale, `test_gemm_template._momentum`) at a
+    three-stage tile staged 32 columns wide: its finish reads tensor memory out 32 columns at a time, each
+    side tile's same columns beside it, the read-out its pricing plans (row 17765)."""
+    from test_gemm_template import _momentum
 
-    def gradient(x, dy, scale):
+    tile = dataclasses.replace(TILE, stages=3, staging=(32, 2))
+
+    def gradient(x, dy, momentum, decay, scale, rows):
+        sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                 Side(scale, ("columns",)), Side(rows, ("rows",)))
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
-                               epilogue=Hook(ColumnLocal(jnp.multiply), (Side(scale, ("columns",)),)))
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=Hook(ColumnLocal(_momentum), sides))
 
-    rows = jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16)
-    return gradient, (rows, rows, jax.ShapeDtypeStruct((2048,), jnp.float32))
+    rows, f32 = jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16), functools.partial(jax.ShapeDtypeStruct,
+                                                                                     dtype=jnp.float32)
+    return gradient, (rows, rows, f32((1, 2048, 2048)), f32((2048,)), f32((2048,)), f32((2048,)))
 
 
 def _mxfp8_pair():
@@ -1095,42 +1100,6 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
     with generation.assumed("sm100"):
         assert_as_exact(jax.jit(launched), jax.jit(plain()), draw,
                         "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
-
-
-@INTERPRETS
-def test_a_b300s_kernel_gradient_runs_its_column_local_epilogue_at_the_read_out_it_prices():
-    """A B300's grouped kernel gradient through a column-local epilogue of a column side at a 32-column
-    staging (`mosaic_tgmm._read_out_columns`, row 17765): its launch reads its tensor memory out 32 columns
-    at a time, the read-out its pricing traces its hook at for its scratch and registers
-    (`hooks.read_out`), never tcgen05's 64-column chunk; interpreted, every tile the hook takes of a
-    consumer's rows that read-out's, the gradient so scaled bitwise its plain program's."""
-    tile = dataclasses.replace(TILE, staging=(32, 2))
-    sizes = jnp.asarray([128, 200, 56], jnp.int32)
-    starts = np.cumsum([0, *np.asarray(sizes)])
-    taken = []
-
-    def scaled(sums, scale):
-        taken.append(sums.shape)
-        return sums * scale
-
-    def ints(key, shape):
-        return jax.random.randint(jax.random.key(key), shape, -1, 2).astype(jnp.bfloat16)
-
-    x, dy = ints(0, (384, 256)), ints(1, (384, 256))
-    scale = jnp.asarray(np.arange(256) % 4 / 4 + 0.25, jnp.float32)
-
-    def launched():
-        with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"),
-              tuning.pinned({grouped_matmul.MosaicTgmm: tile})):
-            return gemm.gemm_t(x, dy, sizes, out_dtype=jnp.float32, precision="default",
-                               epilogue=Hook(ColumnLocal(scaled), (Side(scale, ("columns",)),)),
-                               interpret_on_cpu=True)
-
-    got = np.asarray(jax.jit(launched)())
-    assert {shape for shape in taken if shape[0] == tile.share} == {(tile.share, 32)}, taken
-    expected = np.stack([np.asarray(x[starts[g]:starts[g + 1]], np.float32).T
-                         @ np.asarray(dy[starts[g]:starts[g + 1]], np.float32) for g in range(3)])
-    np.testing.assert_array_equal(got, expected * np.asarray(scale))
 
 
 @COMPILES_ON_CPU

@@ -1141,8 +1141,9 @@ def _momentum(dw, momentum, decay, scale, rows):
 @pytest.mark.parametrize(("kernel", "dense", "tile", "gpu"), [
     ("mosaic", False, COOPERATIVE, "sm90"), ("mosaic", True, COOPERATIVE, "sm90"),
     ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma"), "sm90"),
-    ("xla", False, None, "sm90"), ("mosaic", False, None, "sm80")],
-    ids=["grouped", "dense", "grouped split", "xla", "an A100's fp32 parts"])
+    ("xla", False, None, "sm90"), ("mosaic", False, None, "sm80"),
+    ("mosaic", False, tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", staging=(32, 2)), "sm103")],
+    ids=["grouped", "dense", "grouped split", "xla", "an A100's fp32 parts", "a B300's narrowed read-out"])
 def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile(kernel, dense, tile, gpu):
     """`gemm.gemm_t`'s `epilogue` a `Hook` of side operands on the gradient's axes (`sides.gradient_sides`):
     a matrix's momentum updated from its kernel gradient as each tile is stored (the momentum a tile, its
@@ -1153,7 +1154,9 @@ def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile
     exact. A depth row's value a row on every route (row 17735), and the launch's tuning key its sides at
     their own extents, their 'rows' the gradient's depth, never the tokens' bucket (row 17737). An A100's
     fp32 gradient at the highest precision its bf16 parts' launches, none handed the epilogue's sides, the
-    epilogue once on their sum (row 17764)."""
+    epilogue once on their sum (row 17764). A B300's tile staged 32 columns wide reads its tensor memory out
+    a narrowed chunk at a time through the column-local update, each side tile's same columns beside it,
+    the read-out its pricing plans (row 17765)."""
     sizes, groups = (None, 1) if dense else (SIZES, len(SIZES))
     pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
     wide = gpu == "sm80"
@@ -1169,8 +1172,9 @@ def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile
                 jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32))
 
     def updated(x, dy, momentum, decay, scale, rows):
-        epilogue = Hook(_momentum, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
-                                    Side(scale, ("columns",)), Side(rows, ("rows",))))
+        update = hooks.ColumnLocal(_momentum) if gpu == "sm103" else _momentum
+        epilogue = Hook(update, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                                 Side(scale, ("columns",)), Side(rows, ("rows",))))
         with generation.assumed(gpu), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
             return gemm.gemm_t(x, dy, None if dense else jnp.asarray(SIZES), out_dtype=jnp.float32,
                                epilogue=epilogue, interpret_on_cpu=True,
