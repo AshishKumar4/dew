@@ -42,7 +42,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.algebra.scan import RESET_DECAY
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
-from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, logical_spec, mesh_axes
+from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, logical_spec, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
 from dew.nn.kv_cache import (
@@ -672,33 +672,36 @@ def forked_conv(x, kernel, coordinates: Coordinates, *, history=None, bias=None,
     zero. Where the coordinates state each document's real tokens a run (every token real, or each row's
     real tokens its first, `right_padded`), the taps read them in place; otherwise the real tokens are
     gathered to the front first (`_stream_order`), as `held_conv1d` gathers a row stated otherwise.
-    `parts`, `dtype` and `activation` are `causal_conv1d`'s."""
+    `parts`, `dtype` and `activation` are `causal_conv1d`'s. Its documents' histories scatter and gather
+    along the row by its documents' tables, which no Explicit placement of a split row takes: an Explicit
+    axis splitting the row is left to the partitioner for the call, its output placed as `x` lies
+    (`inferred_like`, as `Forks` derives its tables; row 17787)."""
+    conv = functools.partial(_forked_conv, parts=parts, dtype=dtype, activation=activation)
+    return inferred_like(conv, x)(x, kernel, coordinates, history, bias)
+
+
+def _forked_conv(x, kernel, coordinates: Coordinates, history, bias, *, parts, dtype, activation: bool):
     forks = coordinates.forks
     assert forks is not None and coordinates.segments is not None
-    # The row read whole where an Explicit axis splits it, as `_stream` reads it, each output laid back as
-    # `x` lies (row 17787).
-    stream = whole_along(x, 1)
-    segments = whole_along(jnp.asarray(coordinates.segments, jnp.int32), 1)
-    real = segments > 0
-    if coordinates.valid is not None:
-        real = real & whole_along(jnp.asarray(coordinates.valid, bool), 1)
+    segments = jnp.asarray(coordinates.segments, jnp.int32)
+    real = (jnp.ones(segments.shape, bool) if coordinates.valid is None
+            else jnp.asarray(coordinates.valid, bool)) & (segments > 0)
     entered = jnp.asarray(forks.parents, jnp.int32) + 1
     width = kernel.shape[1] - 1
     if coordinates.valid is None or coordinates.right_padded:
-        held = fork_histories(stream, segments, real, forks, width, history)
+        held = fork_histories(x, segments, real, forks, width, history)
         # Each document enters its parent's history, the row's start's at slot 1 (`entered_conv1d`).
-        convolved = entered_conv1d(stream, kernel, real, segments, held, entered, bias=bias, parts=parts,
-                                   dtype=dtype, activation=activation)
-        return jax.tree.map(lambda piece: token_placed(piece, x), convolved)
+        return entered_conv1d(x, kernel, real, segments, held, entered, bias=bias, parts=parts, dtype=dtype,
+                              activation=activation)
     rank, source = _stream_order(real)
-    compact = gather_positions(stream, source, fill=0)
+    compact = gather_positions(x, source, fill=0)
     documents = gather_positions(segments, source, fill=0)
     held = fork_histories(compact, documents, documents > 0, forks, width, history)
     wide = at_least_fp32(x.dtype) if dtype is None else jnp.promote_types(at_least_fp32(x.dtype), dtype)
     convolved = entered_conv1d(compact, kernel, documents > 0, documents, held, entered, bias=bias,
                                dtype=wide, activation=activation)
     assert isinstance(convolved, jax.Array), "a conv of no parts is one array"
-    output = gather_positions(convolved, jnp.where(real, rank, real.shape[1]), fill=0, like=x)
+    output = gather_positions(convolved, jnp.where(real, rank, real.shape[1]), fill=0)
     return short_conv.conv_pieces(output, parts, x.dtype if dtype is None else dtype)
 
 
