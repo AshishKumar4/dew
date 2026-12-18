@@ -1475,10 +1475,14 @@ class Server:
                 self._settle()
                 self._retiring.clear()
                 return
-            holding = any(held["holding"] for held in said)
-            freed = holding or any(held["retiring"] for held in said)
-            if any(held["running"] for held in said) or not freed:
+            if any(held["running"] for held in said):
                 break
+            holding = any(held["holding"] for held in said)
+            if not (holding or any(held["retiring"] for held in said)):
+                # Work is left that no seating took (a request queued after the seating read the queue) and
+                # no slot a step frees: the next step seats it, no call driving no row (row 17725's review).
+                self._settle()
+                return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,
             # free the slots and seat again, never an empty call first (row 17684: a one-slot server's
