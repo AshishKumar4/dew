@@ -572,9 +572,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         return awaited
 
-    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False, optimized: bool = True) -> None:
         # Ordered, a write `stores.stored` brackets with its own barrier and commit (`stores.written`).
-        written(smem, value, ordered=ordered)
+        written(smem, value, ordered=ordered, optimized=optimized)
 
     def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # An add still reading `smem` (`added`) done first, unless the caller defers and so waits itself

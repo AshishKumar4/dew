@@ -688,7 +688,7 @@ def test_a_stored_tile_waits_for_its_reads_alone_and_a_kept_or_reduced_one_for_i
     launches); a tile kept for the program's own loads (`Family.kept`, its proxy fence in
     `RingFamily.visible`) or one a reduction adds into next (`store_wait`'s `landed`: a recurrence backward's
     first step's sums, which its later steps add into) still waits for its writes, the invalidate with it."""
-    from dew.nn.kernels.templates import assembled, mosaic_sm100, sass, stores, swizzling
+    from dew.nn.kernels.templates import mosaic_sm100, stores, swizzling
 
     tile = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
     staging = plgpu.SMEM(tile.shape, tile.dtype, transforms=swizzling.swizzle_transforms(tile.dtype, 128))
@@ -703,35 +703,50 @@ def test_a_stored_tile_waits_for_its_reads_alone_and_a_kept_or_reduced_one_for_i
             if after == "reduced":
                 mosaic_sm100.RINGS.store_wait(0, landed=True)
 
-        launch = plgpu.kernel(body, out_type=tile, scratch_types=[staging])
-        executable = lowered_for(launch, (), "sm100").compile()
-        elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
-            executable)) if entry.kind == "mosaic_gpu")
-        listing = sass.sass_listing(elf)
-        assert listing is not None
-        return listing.count("CCTL.IVALL")
+        return _sass_count(plgpu.kernel(body, out_type=tile, scratch_types=[staging]), "sm100", "CCTL.IVALL")
 
     assert invalidates("stored") == 0 < min(invalidates("kept"), invalidates("reduced"))
 
 
+def _sass_count(launch, generation_name: str, instruction: str) -> int:
+    """How often `instruction` occurs in the SASS of `launch`'s Mosaic GPU kernel compiled for a compile-only
+    `generation_name`."""
+    from dew.nn.kernels.templates import sass
+
+    executable = lowered_for(launch, (), generation_name).compile()
+    elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(executable))
+               if entry.kind == "mosaic_gpu")
+    listing = sass.sass_listing(elf)
+    assert listing is not None
+    return listing.count(instruction)
+
+
 STORED_TILE = (64, 128)
-"""A tile `_stored_tiles` stores, bf16, staged at the 128-byte swizzle."""
+"""A tile `_stored_tiles` stores, bf16, staged at the 128-byte swizzle (or, plain, as it lies)."""
 
 
-def _stored_tiles(parts: int, *, apart: bool, interpret=False, pending: int | None = None):
+def _stored_tiles(parts: int, *, apart: bool, interpret=False, pending: int | None = None,
+                  plain: bool = False):
     """A launch storing `parts` bf16 tiles (`STORED_TILE`, the first all ones, the next all twos) by a
     B200's family (`RingFamily.stored`) to the consecutive rows of its output, through one staging tile in
     turn or, `apart`, a tile each (`stores.stored`'s tuple); with `pending`, deferred (`wait=False`) behind
-    its own wait for at most that many stores in flight, the launch's last wait its own."""
-    from dew.nn.kernels.templates import mosaic_sm100, swizzling
+    its own wait for at most that many stores in flight, the launch's last wait its own. `plain`: through
+    plain tiles, each part's writer writing it as it lies, ordered within the store's barriers
+    (`Family.stage_output`'s unoptimized write in a `stores.StagedWriter`, an fp32 keys-back's sums',
+    `wy_backward._keys_summed`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
 
     rows, columns = STORED_TILE
-    swizzled = swizzling.swizzle_transforms(jnp.bfloat16, 128)
+    swizzled = () if plain else swizzling.swizzle_transforms(jnp.bfloat16, 128)
     staging = plgpu.SMEM(STORED_TILE, jnp.bfloat16, transforms=swizzled)
 
     def body(o_ref, *tiles):
         values = [plgpu.layout_cast(jnp.full(STORED_TILE, part + 1.0, jnp.bfloat16), plgpu.Layout.WGMMA)
                   for part in range(parts)]
+        if plain:
+            staged = functools.partial(mosaic_sm100.RINGS.stage_output, ordered=True, optimized=False)
+            written = (functools.partial(staged, value) for value in values)
+            values = [stores.StagedWriter(write, ordered=True) for write in written]
         views = [o_ref.at[pl.ds(part * rows, rows)] for part in range(parts)]
         if parts:
             mosaic_sm100.RINGS.stored(values, views, smem=tuple(tiles[:parts]) if apart else tiles[0],
@@ -753,20 +768,26 @@ def test_a_stores_writes_meet_no_barrier_of_their_own_and_parts_apart_share_one_
     through a tile each (`smem` a tuple) as many as one: both written before one fence, copied as one store
     group. A deferred store stating the stores it leaves in flight (`pending`) meets its own wait's barrier
     and its commit's, the wait after it the launch's own: no barrier past a wait its caller made apart."""
-    from dew.nn.kernels.templates import assembled, sass
-
     def barriers(parts: int, *, apart: bool = False, pending: int | None = None) -> int:
-        executable = lowered_for(lambda: _stored_tiles(parts, apart=apart, pending=pending), (),
-                                 "sm100").compile()
-        elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
-            executable)) if entry.kind == "mosaic_gpu")
-        listing = sass.sass_listing(elf)
-        assert listing is not None
-        return listing.count("BAR.SYNC")
+        return _sass_count(lambda: _stored_tiles(parts, apart=apart, pending=pending), "sm100", "BAR.SYNC")
 
     none, one = barriers(0), barriers(1)
     assert (one - none, barriers(2) - one, barriers(2, apart=True) - one) == (3, 2, 0)
     assert barriers(1, pending=0) - barriers(0, pending=0) == 2
+
+
+@COMPILES_ON_CPU
+def test_a_plain_tiles_ordered_writer_meets_a_register_parts_barriers():
+    """Parts stored through a plain tile by a writer writing each as it lies (`Family.stage_output`'s
+    unoptimized write, ordered: `stores.StagedWriter.ordered`), an fp32 keys-back's sums' through their own
+    tiles (`wy_backward._keys_summed`), compiled for a compile-only B200: the first meets the three warpgroup
+    barriers a register part's does, each after it two more, its write none of its own (row 17653: the
+    keys-back's writer met Pallas's two a piece)."""
+    def barriers(parts: int) -> int:
+        return _sass_count(lambda: _stored_tiles(parts, apart=False, plain=True), "sm100", "BAR.SYNC")
+
+    none, one = barriers(0), barriers(1)
+    assert (one - none, barriers(2) - one) == (3, 2)
 
 
 @COMPILES_ON_CPU
@@ -778,7 +799,7 @@ def test_a_staged_blocks_stores_meet_one_barrier_entering_it_and_its_publishs_le
     stores' proxy fences; its stores take none of their own (`Issuer.staged_ordered`), which with its
     publish's met a GDN reverse walk's two-part operand three times (row 16802). One tile staged alone
     (`Family.staged`) is a block of its own."""
-    from dew.nn.kernels.templates import assembled, mosaic_sm90, mosaic_sm100, sass, swizzling
+    from dew.nn.kernels.templates import mosaic_sm90, mosaic_sm100, swizzling
 
     family = mosaic_sm90.WGMMA if generation_name == "sm90" else mosaic_sm100.RINGS
     swizzled = swizzling.swizzle_transforms(jnp.bfloat16, 128)
@@ -801,24 +822,21 @@ def test_a_staged_blocks_stores_meet_one_barrier_entering_it_and_its_publishs_le
 
         out = jax.ShapeDtypeStruct((2, *STORED_TILE), jnp.bfloat16)
         launch = plgpu.kernel(body, out_type=out, scratch_types=[staging, staging])
-        executable = lowered_for(launch, (), generation_name).compile()
-        elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
-            executable)) if entry.kind == "mosaic_gpu")
-        listing = sass.sass_listing(elf)
-        assert listing is not None
-        return listing.count("BAR.SYNC")
+        return _sass_count(launch, generation_name, "BAR.SYNC")
 
     none = barriers(0)
     assert (barriers(1) - none, barriers(2) - none) == (2, 2)
 
 
 @INTERPRETS
-@pytest.mark.parametrize("apart", [False, True], ids=["one tile", "a tile each"])
-def test_a_stores_parts_land_each_at_its_view(apart):
+@pytest.mark.parametrize(("apart", "plain"), [(False, False), (True, False), (False, True)],
+                         ids=["one tile", "a tile each", "one plain tile by its writer"])
+def test_a_stores_parts_land_each_at_its_view(apart, plain):
     """Interpreted by Mosaic GPU's interpreter (its warpgroups, barriers and shared memory): two tiles
-    stored through one staging tile in turn or a tile each (`stores.stored`), the second's writes taking no
-    barrier of their own, land each at its rows of the output."""
-    got = np.asarray(_stored_tiles(2, apart=apart, interpret=INTERPRETED), np.float32)
+    stored through one staging tile in turn or a tile each (`stores.stored`), or through one plain tile by
+    an ordered writer (`_stored_tiles`' `plain`), the second's writes taking no barrier of their own, land
+    each at its rows of the output."""
+    got = np.asarray(_stored_tiles(2, apart=apart, interpret=INTERPRETED, plain=plain), np.float32)
     rows = STORED_TILE[0]
     np.testing.assert_array_equal(got[:rows], 1.0)
     np.testing.assert_array_equal(got[rows:], 2.0)

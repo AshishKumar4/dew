@@ -192,14 +192,16 @@ def into_next_column(columns: int, rows: int, extent: int | None) -> bool:
     return columns == 1 and extent is not None and extent % rows != 0
 
 
-def written(smem, value: jax.Array, *, ordered: bool = False) -> None:
-    """`value` written to the shared buffer `smem` in its dtype by an optimized transfer from its layout;
-    `ordered`, taking none of the warpgroup barriers Pallas puts before and after a store
-    (`unsafe_no_auto_barrier`), where its caller orders every other access of `smem` around it: a wait's
-    barrier before it, past every earlier read of `smem`, and `plgpu.commit_smem`'s fence and barrier after
-    it, before any copy or thread reads it (`stored`, `staged`)."""
-    if ordered:
-        plgpu.store(smem, value.astype(smem.dtype), unsafe_no_auto_barrier=True)
+def written(smem, value: jax.Array, *, ordered: bool = False, optimized: bool = True) -> None:
+    """`value` written to the shared buffer `smem` in its dtype: by an optimized transfer from its layout
+    where `optimized`, else as it lies (a plain tile, which no optimized transfer takes the warpgroup's
+    layout into: a scratch tile's rows, a split row's halves, an fp32 sum's own tile); `ordered`, taking none
+    of the warpgroup barriers Pallas puts before and after a store (`unsafe_no_auto_barrier`), where its
+    caller orders every other access of `smem` around it: a wait's barrier before it, past every earlier
+    read of `smem`, and `plgpu.commit_smem`'s fence and barrier after it, before any copy or thread reads it
+    (`stored`, `staged`)."""
+    if ordered or not optimized:
+        plgpu.store(smem, value.astype(smem.dtype), optimized=optimized, unsafe_no_auto_barrier=ordered)
     else:
         smem[...] = value.astype(smem.dtype)
 
