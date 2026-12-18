@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 
 from . import tuning
-from .templates.hooks import Hook
+from .templates.hooks import Hook, Side
 
 if TYPE_CHECKING:
     from .templates import rows as row_engine
@@ -90,7 +90,7 @@ def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, wi
 
 def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     """The streams `[..., parts, width]` `hook` forms (`fn(*reads)` the streams' `parts` tiles) of its sides
-    read whole on their own axes, as a launch's tiles read them (`Formed.whole`): a stream's parts each
+    read whole on their own axes, as a launch's tiles read them (`Formed`'s): a stream's parts each
     `[rows, width]`, a value a row a part `[rows, 1]` each (a pair's `tiles[j][k]`), a row's columns as they
     lie, a value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows'
     last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
@@ -240,6 +240,12 @@ def layout(stored: Stored) -> Tile:
     return stored if isinstance(stored, Tile) else Tile(jnp.dtype(stored).name)
 
 
+def layouts(stored_as: Sequence[Stored]) -> tuple[Tile, ...]:
+    """Each of `stored_as` as its layout (`layout`): the one form a row launch's call states its outputs in,
+    so a dtype and its `Tile` key one launch (row 17678)."""
+    return tuple(map(layout, stored_as))
+
+
 def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
     """A hooked row launch's stored outputs as it writes them (each `Tile.written`): those it writes
     (`rows.reduce_rows`' `dtypes`), and each sum along the row (its `along`, `rows.Along`), its `parts` a row
@@ -377,17 +383,6 @@ class Formed:
         return tuple(self.fn(*(jax.tree.map(lambda leaf, dtype=self.dtypes[at]: leaf.astype(dtype), given[at])
                                for at in range(len(self.kinds)))))
 
-    def whole(self, *arrays):
-        """The streams `[rows, parts, width]` the launch forms of its laid operands `arrays` (`formed_sides`),
-        each read whole as the launch reads its tiles: a part's columns, a value a row `[rows, 1]`."""
-        def read(array, role):
-            if role == "rows":
-                return tuple(jnp.split(array, self.parts, axis=1))
-            if role == "values":
-                return tuple(array[:, part, None] for part in range(self.parts))
-            return array[:, None] if array.ndim == 1 else array
-        return jnp.stack(self(*map(read, arrays, self.roles)), axis=1)
-
 
 def taken(formed) -> Formed:
     """The `Formed` a launch takes as `formed`, itself or the source of its prepared form
@@ -439,5 +434,10 @@ def formed_sides(hook: Hook, lead: tuple[int, ...], parts: int,
     formed = Formed(hook.fn, kinds, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides), "float32",
                     parts, first)
     operands_laid = tuple(each for at in formed.order for each in groups[at])
-    dtype = jax.eval_shape(formed.whole, *operands_laid).dtype
+    # The streams' dtype as the mix forms them on a launch's tiles (`whole`'s, its one reading of the sides).
+    def streams(*values):
+        return whole(Hook(hook.fn, tuple(Side(value, side.axes) for value, side in zip(values, hook.sides,
+                                                                                     strict=True))), refused)
+
+    dtype = jax.eval_shape(streams, *(side.value for side in hook.sides)).dtype
     return dataclasses.replace(formed, dtype=jnp.dtype(dtype).name), operands_laid

@@ -1167,7 +1167,7 @@ class RmsBackward(_Relieved):
              collapse: jax.Array | None = None, sides: tuple = (), formed_sides: tuple = (), *, offset: bool,
              stored: str, after_cast: bool, inverse_rounded: bool, activation: str, interpret: bool,
              config: ReverseConfig, weight_first: bool = False, epilogue=None, gate_first: bool = False,
-             rounded: bool = False, cotangent=None, stored_as: tuple[formed_rows.Stored, ...] = (),
+             rounded: bool = False, cotangent=None, stored_as: tuple[formed_rows.Tile, ...] = (),
              side_parts: tuple[str | None, ...] = (), formed=None, return_residuals: bool = False):
         return _reverse_rows(
             x, scale, gate, mean_square, dy, ds, branch, collapse, tuple(sides), tuple(formed_sides),
@@ -1309,7 +1309,8 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, br
         None, sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, stream.shape).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as))
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent,
+        stored_as=formed_rows.layouts(stored_as))
     # The programs' sums summed over programs, a periodic weight's each of its rows'.
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale,
@@ -1370,7 +1371,7 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
                       "collapsed norm's reverse")
     dtype = jnp.dtype(streams.dtype if made is None else made.dtype)
     if dy is None:
-        whole = streams if made is None else made.whole(x, *formed_sides).reshape(shape)
+        whole = streams if made is None else formed_rows.whole(formed, refused)
         read = jnp.zeros((*lead, width), jnp.float32) if dread is None else dread.astype(jnp.float32)
         dstreams = (pre.astype(jnp.float32)[..., None] * read[..., None, :]).astype(dtype)
         dpre = jnp.sum(whole.astype(jnp.float32) * read[..., None, :], axis=-1)
@@ -1396,8 +1397,8 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         formed_sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, (*lead, width)).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as),
-        side_parts=roles, formed=made)
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent,
+        stored_as=formed_rows.layouts(stored_as), side_parts=roles, formed=made)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
             tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
