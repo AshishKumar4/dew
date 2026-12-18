@@ -766,12 +766,17 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     from dew.checkpoints import Checkpoints
     from dew.config.lm import LMRunConfig
 
-    timing, local, _ = SAVED_TIMINGS[case]
+    timing, local, pretrained = SAVED_TIMINGS[case]
     configured, directory, first = _saved_untimed(tmp_path, monkeypatch, case)
     named = run_named(str(directory / "run.json"), ())
+    other = "writer" if timing == "reader" else "reader"
     if local:
         with pytest.raises(ValueError):
-            configured("writer" if timing == "reader" else "reader", "earlier", 2).run()
+            configured(other, "earlier", 2).run()
+    if local and pretrained:
+        # A timing an override states is the run's, the default's value too, refused the step it resumes.
+        with pytest.raises(ValueError):
+            named.override({"trainer.steps": 2, "loop.rule.memory_timing": other}).run()
     else:
         assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
         _assert_served_and_fit_at(configured, directory, first, timing)
