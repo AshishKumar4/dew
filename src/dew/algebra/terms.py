@@ -1,4 +1,4 @@
-"""The term language Dew's rewrite holds a program in (docs/design/algebra.md §6.2): one egglog sort, `Term`,
+"""The term language Dew's rewrite holds a program in (docs/design/algebra.md §6.2): one e-graph sort, `Term`,
 a constructor for each kind of equation of the language, and the conversion of a jaxpr's equations into terms
 and of an extracted term back into equations.
 
@@ -1288,7 +1288,7 @@ program around the input proves of it (`Proven`)."""
 
 
 class Analysis(NamedTuple):
-    """An equation walk before any egglog terms are needed."""
+    """An equation walk before any e-graph terms are needed."""
 
     closed: jcore.Jaxpr
     equations: list[tuple[jcore.JaxprEqn, Operation | None]]
@@ -1333,7 +1333,7 @@ def _merge_proven(out_var: jcore.Var, bound: Magnitude | None, proved: Apart,
 
 
 def materialized(proof: Analysis) -> Region:
-    """Write an analyzed program into egglog's language once a rule can use it."""
+    """Write an analyzed program into the e-graph's term language once a rule can use it."""
     closed = proof.closed
     jaxpr = closed.jaxpr
     params: list[tuple[jcore.Primitive, Mapping]] = []

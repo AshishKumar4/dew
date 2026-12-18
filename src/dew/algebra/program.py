@@ -411,9 +411,9 @@ def rewrite(closed: jcore.Jaxpr, arguments: list, *, accurate: bool, saturation:
 
 
 CLUSTER = 64
-"""The most equations windows that share one join into, so no term is deeper than a few hundred frames of
-egglog's recursion however a program chains its heads: windows past it are held apart, the values one reads
-of another read from outside it."""
+"""The most equations windows that share one join into, so no term grows past a bounded depth however a
+program chains its heads: windows past it are held apart, the values one reads of another read from outside
+it."""
 
 
 def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
@@ -864,7 +864,7 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     of the rewrite. A region no admitted set may change (`rules.firing`: one no reordering may touch, where
     no exact set past the saturation aids is admitted) builds no e-graph. The saturated
     graph's forms are extracted first; only where one differs from its root is the region as traced
-    extracted too, from the graph as it stood (egglog's `push`, `pop`): a region whose forms are its roots'
+    extracted too, from the graph as it stood (via `push`, `pop`): a region whose forms are its roots'
     (commutativity's alone) takes one extraction."""
     began = time.perf_counter()
     admitted = rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
