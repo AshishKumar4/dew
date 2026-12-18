@@ -1095,6 +1095,25 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     _assert_shifts_launch(launched, tokens.size, 3 * 8, looped.emb_features, jnp.bfloat16)
 
 
+def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_named():
+    """An adapted residual-read loop's step (`ResidualReads(adapter_rank=128)`, its time rows a batch row's)
+    on a v5e, the grouped launches named: each read's shift is its adapters' second product's launch on the
+    MXU, its epilogue reading the stream it shifts, forward and reverse (`attention_residuals._shift_launches`:
+    the product's own capability, not the GPU row walks' its inputs may take), as on a GPU (row 17674)."""
+    from dew.nn.kernels import generation, tuning
+
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=128)
+    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128, dtype=jnp.bfloat16,
+                                                                residual_in_fp32=False)
+    tokens = ids(length=16)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    with generation.assumed("v5e"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        jax.eval_shape(_stepped(looped), *specs)
+    _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
+
+
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     """An adapted residual-read loop's step (`ResidualReads(adapter_rank=8)`, its time rows a batch row's),

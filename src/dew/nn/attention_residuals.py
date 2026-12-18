@@ -798,11 +798,11 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     with `state`, the stream it departs from (that offset's own, or one its whole sources are read beside),
     the read hands on that stream plus the departure (and the adapters' term), in its dtype, rounded once:
     an adapted read whose time rows weigh each batch row's tokens alike in its second product's epilogue
-    (`_adapted_shift`), whichever form its sources take, where its launches run. A read of one and no adapters
-    is one pass over the sources where its walks run (`kernels.mixed_sources`, `mixed_sources.walks`: a GPU's,
-    its sources in a dtype they compute), the offset formed where it walks it and the shifted stream its one
-    write; any other (a CPU's or a TPU's, or a float64 read's at its own width, row 17743) is XLA's arithmetic
-    (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses into the read and its
+    (`_adapted_shift`), whichever form its sources take, where its launches run (`_shift_launches`). A read of
+    one and no adapters is one pass over the sources where its walks run (`kernels.mixed_sources`,
+    `mixed_sources.walks`: a GPU's, its sources in a dtype they compute), the offset formed where it walks it
+    and the shifted stream its one write; any other (a CPU's or a TPU's, or a float64 read's at its own
+    width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses into the read and its
     consumers as it fuses the adapters' products: a kernel's operands and fp32 departure formed around them
     moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
     from .kernels import mixed_sources
@@ -811,9 +811,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    # An adapted read by time rows its second product's epilogue where its launches run (a GPU's, its sources
-    # a dtype they compute, `mixed_sources.walks`); a CPU's, a TPU's or a float64 read's XLA's arithmetic.
-    if adapted and _batch_rows(at, _leaf(values[0])) is not None and mixed_sources.walks(values):
+    if adapted and _batch_rows(at, _leaf(values[0])) is not None and _shift_launches(values):
         formed = tuple(_formed(value) for value in values)
         # A site's starts, its stated floats, a constant of the shift's program; an array of them (a scan's
         # layer row, concrete or traced) an operand of its map.
@@ -909,6 +907,20 @@ def _batch_rows(at, value) -> int | None:
     if any(extent != 1 for extent in weights[1:-1]) or value.shape[0] != weights[0]:
         return None
     return weights[0]
+
+
+def _shift_launches(values) -> bool:
+    """Whether an adapted read by time rows its departure and shift in its second product's epilogue
+    (`_adapted_shift`): where that product's launches run, a GPU's or a TPU's (`generation.backend`, as
+    `gemm` dispatches its epilogue, `xla_products._on_platform`), its first product's inputs choosing their
+    own arithmetic (`mixed_sources.adapter_inputs`); a CPU's, or a float64 read's at its own width (row
+    17743), XLA's arithmetic (`_formed_departure`), no portable program of the hooked product a source's
+    equations each."""
+    from .kernels import generation
+
+    wide = jnp.dtype(jnp.float64)
+    return (generation.backend() != "cpu"
+            and all(jnp.dtype(leaf.dtype) != wide for leaf in jax.tree.leaves(values)))
 
 
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
