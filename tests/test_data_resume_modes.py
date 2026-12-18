@@ -103,7 +103,7 @@ def every(row) -> bool:
     return True
 
 
-def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_refused(tmp_path):
+def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_refused(tmp_path, monkeypatch):
     """A run of batches of 32 ramping from 8 records a step to 32 at once, checkpointed at its first step's 8
     records by a Dew before plans stated a ramp's steps (`RAMP_STEPS`), resumed under a ramp from 8 by 8, a
     step of which ends there, its next another: nothing the position holds states the ramp that saved it, so
@@ -124,7 +124,7 @@ def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_re
                           advanced=TrainerAdvanced(data_resume=data_resume))
         return trainer.fit(ramped(read, Ramp(*ramp)), steps=steps, log_every=1, checkpoint_every=1)
 
-    with stating_no_ramp_steps():
+    with stating_no_ramp_steps(monkeypatch):
         fit((8, 24, 8), 1, "relaxed")
     for ramp in ((8, 8, 24), (8, 24, 8)):
         with pytest.raises(PlanChanged):

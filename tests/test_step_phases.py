@@ -98,7 +98,7 @@ def test_a_resume_into_phases_that_moved_an_end_the_run_passed_is_refused():
     moved.close()
 
 
-def test_a_finished_phase_saved_before_plans_stated_a_ramps_steps_resumes_as_read():
+def test_a_finished_phase_saved_before_plans_stated_a_ramps_steps_resumes_as_read(monkeypatch):
     """A streamed read of two phases, saved in its second, its finished phase identified as a Dew stated it
     before plans stated a ramp's steps (`dew.data.plan.RAMP_STEPS`), resumed on the same loader, reads what
     the read never stopped reads: a read of no ramp states none, its phases' identities as they were (row
@@ -108,7 +108,7 @@ def test_a_finished_phase_saved_before_plans_stated_a_ramps_steps_resumes_as_rea
     loader = compile(chain(3), read="streamed", loading=READ)
     with own_streams(loader, DataPartition()) as stream:
         whole = read(loader, 7, stream)[0]
-    with stating_no_ramp_steps(), own_streams(loader, DataPartition()) as stream:
+    with stating_no_ramp_steps(monkeypatch), own_streams(loader, DataPartition()) as stream:
         first = read(loader, 5, stream)[0]
         saved = stream.get_state()
     with own_streams(loader, DataPartition()) as stream:

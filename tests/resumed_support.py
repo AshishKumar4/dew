@@ -48,21 +48,19 @@ def resumed_as_read(open_loader: Callable[[], Loader], steps: int, saved: bytes,
 
 
 @contextlib.contextmanager
-def stating_no_ramp_steps() -> Iterator[None]:
+def stating_no_ramp_steps(monkeypatch) -> Iterator[None]:
     """Reads planned within the block as a Dew planned them before plans stated a ramp's steps
     (`dew.data.plan.RAMP_STEPS`): what a position such a Dew saved holds."""
     from dew.data.plan import RAMP_STEPS
 
     compiled = importlib.import_module("dew.data.compile")
-    made = compiled._training_plan
+    made = vars(compiled)["_training_plan"]
 
     def earlier(*args, **kwargs):
         plan = made(*args, **kwargs)
         return dataclasses.replace(plan, derived={name: fact for name, fact in plan.derived.items()
                                                   if name != RAMP_STEPS})
 
-    compiled._training_plan = earlier
-    try:
+    with monkeypatch.context() as patched:
+        patched.setattr(compiled, "_training_plan", earlier)
         yield
-    finally:
-        compiled._training_plan = made
