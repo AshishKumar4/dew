@@ -356,8 +356,9 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     layer, row 17642). Its largest magnitudes take no derivative (`moe.admitted_amax`'s); its forward mode
     and every order past the first are the loop over `most_rounds` rounds, each past the routing's
     skipped."""
-    start = jnp.int32(1)
-    runs, runs_held = _staged(runs_of, start)
+    # The first round past the first, made in each trace that counts from it: one made here, a value of the
+    # enclosing trace, is one a rule closing over it leaks.
+    runs, runs_held = _staged(runs_of, jax.ShapeDtypeStruct((), jnp.int32))
     projecting, projected_held = _staged(projected, landed[0], leaves, wide, landed[1])
     landing_rows = landed[0].shape[0]
     rebuilt, rebuilt_held = _staged(routed)
@@ -376,7 +377,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             return index + 1, *folded(payload, index, total, observed, send, leaves, wide, runs_held,
                                       projected_held)
 
-        carry = (start, *_varying((total, observed), send))
+        carry = (jnp.int32(1), *_varying((total, observed), send))
         _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of, carry)
         return total, observed
 
@@ -432,9 +433,12 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
             return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
 
-        zeros = (jnp.zeros(send.shape, send.dtype), [jnp.zeros_like(leaf) for leaf in moving])
+        # Each sum typed as its operand is, which each round's pullback returns its share as (the rows' own
+        # varying axes summed away); the sent rows' as they are.
+        zeros = (_varying(jnp.zeros(send.shape, send.dtype), send),
+                 [_varying(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
         _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
-                                             (start, *_varying(zeros, send)))
+                                             (jnp.int32(1), *zeros))
         _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
         d_leaves, d_wide, d_projected = formed(sums)
         # The total's own passes through every round; each operand no round reads past its value none.
