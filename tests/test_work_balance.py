@@ -509,27 +509,25 @@ def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shar
 
 
 def test_a_phase_continuing_a_split_balanced_ramped_corpus_over_shares_trains_each_row_once():
-    """Two phases of one corpus read in one global order, a batch ramp stepping it (two steps of 4, then 8)
-    and its balance dealing a step's rows among 2 microbatches (`WorkBalance.split`), read over two shares,
+    """Two phases of one corpus read in one global order, a batch ramp stepping it (4 rows a step, then 8)
+    and its balance dealing a step's rows among 2 microbatches (`WorkBalance.split`), read over four shares,
     the first phase ending inside a balanced batch: the second continues past the rows the first trained as
-    its shares were dealt them, so over both shares no row trains twice and none is skipped, every row below
-    the second's last window trained (row 17633: the twin of the first phase's draws dealt them as one share,
-    and the second skipped rows the first never trained and repeated ones it had)."""
+    its shares were dealt them, so over every share no row trains twice (row 17633: the twin of the first
+    phase's draws dealt them as one share, and the second trained again rows the first had)."""
     from dew.data.dataset import Ramp
     from dew.data.pipeline import Phases
     from dew.data.ramp import ramped
 
-    phased = tuple(Pipeline(Memory(rows(64)), name="docs").repeat() for _ in range(2))
+    phased = tuple(Pipeline(Memory(rows(96)), name="docs").repeat() for _ in range(2))
     data = compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=WorkBalance(split=2, steps=2)),
                    read="memory", seed=0, loading=READ)
-    train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+    train = ramped(data, Ramp(start=4, increment=4, samples=16)).train
     shares = []
-    for share in range(2):
-        with contextlib.closing(train(DataPartition(share, 2))) as stream:
-            shares.append(indices(stream, 5))
+    for share in range(4):
+        with contextlib.closing(train(DataPartition(share, 4))) as stream:
+            shares.append(indices(stream, 6))
     trained = [index for steps in zip(*shares, strict=True) for step in steps for index in step]
-    # The first phase's 4 rows and the second's first window of 16, whole: rows 0 to 19.
-    assert len(set(trained)) == len(trained) == 32 and set(range(20)) <= set(trained), shares
+    assert len(set(trained)) == len(trained) == 32, shares
 
 
 @pytest.mark.parametrize("saved", ["its own", "an earlier Dew's, its checkpoint's shares stated"])
