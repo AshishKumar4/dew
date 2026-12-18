@@ -91,7 +91,7 @@ pub fn extract_residual_features_from_facts(
     let tensor8_flops_per_s = opt_res_per_s(bounds.tensor_macs_8.as_ref()).map(|v| 2.0 * v);
     let tensor_tf32_flops_per_s = opt_res_per_s(bounds.tensor_macs_tf32.as_ref()).map(|v| 2.0 * v);
     let arch = facts
-        .target
+        .target_isa
         .as_deref()
         .and_then(crate::catalog::architecture_for);
     let arch_tensor_flops_per_s = |mode: &str| -> Option<f64> {

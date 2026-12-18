@@ -1202,10 +1202,67 @@ def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.Compi
             img_a.kernels[0].frame_bytes,
         )
 
+def _assert_shared_cubin_multi_record_cache(
+    linked_cubin: bytes, tmp_path: Path
+) -> tuple[str, str, bytes]:
+    """Two exported kernels and two recipes sharing ONE CUBIN deduplicate `.rimecubin` on disk
+    and in `KernelBundle` while preserving every schedule's exact symbol and recipe on cold reopen."""
+    shared_cache = tmp_path / "shared_cubin_cache"
+    prev_loc = _rime.persistent_cache_location()
+    try:
+        _rime.set_persistent_cache_dir(str(shared_cache), "rime_images")
+        recipe_a1, recipe_b, recipe_a2 = "22" * 32, "44" * 32, "55" * 32
+        sched_a1, sched_b, sched_a2 = "a1" * 32, "b1" * 32, "a2" * 32
+        id_a1 = _rime.install_verified_image(
+            linked_cubin, recipe_a1, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        id_b = _rime.install_verified_image(
+            linked_cubin, recipe_b, "sm_90a", "rime_second_kernel_", 0, 16, 0
+        )
+        id_a2 = _rime.install_verified_image(
+            linked_cubin, recipe_a2, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        assert len({id_a1, id_b, id_a2}) == 3
+        _rime.install_schedule_ref(sched_a1, id_a1)
+        _rime.install_schedule_ref(sched_b, id_b)
+        _rime.install_schedule_ref(sched_a2, id_a2)
+
+        img_dir = shared_cache / "rime_images"
+        assert len(list(img_dir.glob("*.rimecubin"))) == 1
+        assert len(list(img_dir.glob("*.rimekb"))) == 3
+        assert len(list(img_dir.glob("*.rimeref"))) == 3
+
+        shared_bundle = _rime.export_kernel_bundle([id_a1, id_b, id_a2])
+        assert len(shared_bundle) < len(linked_cubin) * 2
+        _rime.clear_image_registry()
+        refs = _rime.install_bundle_refs(shared_bundle)
+        assert {(r.image_digest, r.entry_symbol, r.recipe_key) for r in refs} == {
+            (id_a1, "rime_entry_kernel_", recipe_a1),
+            (id_b, "rime_second_kernel_", recipe_b),
+            (id_a2, "rime_entry_kernel_", recipe_a2),
+        }
+
+        _rime.clear_image_registry()
+        cold_a1 = _rime.lookup_schedule_ref_verified(sched_a1)
+        cold_b = _rime.lookup_schedule_ref_verified(sched_b)
+        cold_a2 = _rime.lookup_schedule_ref_verified(sched_a2)
+        assert cold_a1 is not None and cold_b is not None and cold_a2 is not None
+        assert (cold_a1["entry_symbol"], cold_a1["recipe_key"]) == ("rime_entry_kernel_", recipe_a1)
+        assert (cold_b["entry_symbol"], cold_b["recipe_key"]) == ("rime_second_kernel_", recipe_b)
+        assert (cold_a2["entry_symbol"], cold_a2["recipe_key"]) == ("rime_entry_kernel_", recipe_a2)
+        assert cold_a1["cubin_digest"] == cold_b["cubin_digest"] == cold_a2["cubin_digest"]
+
+        linked_bundle = _rime.export_kernel_bundle([id_a1])
+        assert _rime.install_kernel_bundle(linked_bundle) == 1
+        return recipe_a1, id_a1, linked_bundle
+    finally:
+        _restore_persistent_cache(prev_loc)
+
+
 def _assert_multi_function_cubin_entry_verification(tmp_path: Path) -> None:
     """Real ptxas multi-function CUBINs (both whole-program ET_EXEC and separate-compilation
-    `.text.<callee>` layouts): accept the exported kernel entry (`STO_CUDA_ENTRY`) and reject its
-    device-only callee at both install and bundle restore."""
+    `.text.<callee>` layouts): accept exported kernel entries (`STO_CUDA_ENTRY`), deduplicate shared
+    CUBINs across distinct launch records, and reject device-only callees and unlinked ET_REL."""
     ptxas_path, _ = _rime.resolve_cuda_tools()
     multi_ptx = """.version 8.0
 .target sm_90a
@@ -1252,9 +1309,6 @@ L_base:
     ret;
 }
 """
-    # 1. Linked executable CUBIN (`ET_EXEC`, no `--compile-only`): inspect all three symbols,
-    # accept both exported kernel entries + multiple recipes sharing ONE deduplicated CUBIN across
-    # cold reopen and bundle restore, and reject the device-only callee at install and restore.
     linked_cubin = _rime.assemble_and_inspect(
         multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), []
     )["cubin"]
@@ -1264,71 +1318,19 @@ L_base:
     assert linked_by_name["rime_second_kernel_"]["is_kernel_entry"] is True
     assert linked_by_name[linked_callee]["is_kernel_entry"] is False
 
-    shared_cache = tmp_path / "shared_cubin_cache"
-    prev_loc = _rime.persistent_cache_location()
-    try:
-        _rime.set_persistent_cache_dir(str(shared_cache), "rime_images")
-        recipe_a1, recipe_b, recipe_a2 = "22" * 32, "44" * 32, "55" * 32
-        sched_a1, sched_b, sched_a2 = "a1" * 32, "b1" * 32, "a2" * 32
-        id_a1 = _rime.install_verified_image(
-            linked_cubin, recipe_a1, "sm_90a", "rime_entry_kernel_", 0, 16, 0
-        )
-        id_b = _rime.install_verified_image(
-            linked_cubin, recipe_b, "sm_90a", "rime_second_kernel_", 0, 16, 0
-        )
-        id_a2 = _rime.install_verified_image(
-            linked_cubin, recipe_a2, "sm_90a", "rime_entry_kernel_", 0, 16, 0
-        )
-        assert len({id_a1, id_b, id_a2}) == 3
-        _rime.install_schedule_ref(sched_a1, id_a1)
-        _rime.install_schedule_ref(sched_b, id_b)
-        _rime.install_schedule_ref(sched_a2, id_a2)
-
-        img_dir = shared_cache / "rime_images"
-        assert len(list(img_dir.glob("*.rimecubin"))) == 1
-        assert len(list(img_dir.glob("*.rimekb"))) == 3
-        assert len(list(img_dir.glob("*.rimeref"))) == 3
-
-        # Exported bundle stores the shared CUBIN ONCE across all 3 launch records.
-        shared_bundle = _rime.export_kernel_bundle([id_a1, id_b, id_a2])
-        assert len(shared_bundle) < len(linked_cubin) * 2
-        _rime.clear_image_registry()
-        refs = _rime.install_bundle_refs(shared_bundle)
-        assert {(r.image_digest, r.entry_symbol, r.recipe_key) for r in refs} == {
-            (id_a1, "rime_entry_kernel_", recipe_a1),
-            (id_b, "rime_second_kernel_", recipe_b),
-            (id_a2, "rime_entry_kernel_", recipe_a2),
-        }
-
-        # Cold reopen from disk preserves each schedule's exact symbol and recipe without collision.
-        _rime.clear_image_registry()
-        cold_a1 = _rime.lookup_schedule_ref_verified(sched_a1)
-        cold_b = _rime.lookup_schedule_ref_verified(sched_b)
-        cold_a2 = _rime.lookup_schedule_ref_verified(sched_a2)
-        assert cold_a1 is not None and cold_b is not None and cold_a2 is not None
-        assert (cold_a1["entry_symbol"], cold_a1["recipe_key"]) == ("rime_entry_kernel_", recipe_a1)
-        assert (cold_b["entry_symbol"], cold_b["recipe_key"]) == ("rime_second_kernel_", recipe_b)
-        assert (cold_a2["entry_symbol"], cold_a2["recipe_key"]) == ("rime_entry_kernel_", recipe_a2)
-        assert cold_a1["cubin_digest"] == cold_b["cubin_digest"] == cold_a2["cubin_digest"]
-
-        linked_bundle = _rime.export_kernel_bundle([id_a1])
-        assert _rime.install_kernel_bundle(linked_bundle) == 1
-    finally:
-        _restore_persistent_cache(prev_loc)
+    recipe_a1, id_a1, linked_bundle = _assert_shared_cubin_multi_record_cache(linked_cubin, tmp_path)
 
     with pytest.raises(ValueError):
         _rime.install_verified_image(
             linked_cubin, recipe_a1, "sm_90a", linked_callee, 0, 16, 0
         )
-    # 1a. Mutating entry_symbol alone breaks the authenticated launch-record digest.
     old_field = len("rime_entry_kernel_").to_bytes(8, "little") + b"rime_entry_kernel_"
     new_field = len(linked_callee).to_bytes(8, "little") + linked_callee.encode("ascii")
     assert old_field in linked_bundle
-    tampered_sym_bundle = linked_bundle.replace(old_field, new_field, 1)
     with pytest.raises(ValueError):
-        _rime.install_kernel_bundle(tampered_sym_bundle)
-    # 1b. Recomputing the launch-record digest for the device-only callee keeps framing and digests
-    # valid so restore must reject specifically for missing STO_CUDA_ENTRY.
+        _rime.install_kernel_bundle(linked_bundle.replace(old_field, new_field, 1))
+    # Recompute the launch-record digest for the device-only callee so framing and digests pass
+    # and restore must reject specifically for missing STO_CUDA_ENTRY.
     old_id_bytes = bytes.fromhex(id_a1)
     rec_off = linked_bundle.index(old_id_bytes)
     new_meta = linked_bundle[rec_off + 32 :].replace(old_field, new_field, 1)
@@ -1339,9 +1341,6 @@ L_base:
     with pytest.raises(ValueError):
         _rime.install_bundle_refs(callee_bundle)
 
-    # 2. Relocatable object (`--compile-only`, `ET_REL`): symbol inspection still distinguishes the
-    # kernel entry from its `.text.rime_device_callee` callee, but verified installation refuses
-    # unlinked relocatable code before it can enter the registry or a launch bundle.
     reloc_cubin = _rime.assemble_and_inspect(
         multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), ["--compile-only"]
     )["cubin"]
