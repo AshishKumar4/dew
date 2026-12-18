@@ -1192,13 +1192,14 @@ class StepCompiler[L, E](Ladder[L, E]):
         keep()
         return planned, compiled
 
-    def drawing(self, compiled: Compiled, key: jax.Array) -> CompiledStep:
+    def drawing(self, compiled: Compiled, words: tuple[int, ...]) -> CompiledStep:
         """`compiled`'s step, or where the run draws its pass count per microbatch (`PhasePasses.sampled`)
-        its every count's step at its cap's plan, drawing under the run's `key` (`sampled_step`)."""
+        its every count's step at its cap's plan, drawing under the key `words` its state's placement draws
+        under (`sampled_step`)."""
         assert compiled.step is not None
         if self.phase_passes.sampled is None:
             return compiled.step
-        return self.sampled_step(compiled, key)
+        return self.sampled_step(compiled, words)
 
     @staticmethod
     def drawn(held: tuple[CompiledStep, StepFlops | None], interval: Interval,
@@ -1210,15 +1211,15 @@ class StepCompiler[L, E](Ladder[L, E]):
             flops = compiled.drawn(interval, step)
         return compiled, flops
 
-    def sampled_step(self, cap: Compiled, key: jax.Array) -> DrawingStep:
+    def sampled_step(self, cap: Compiled, words: tuple[int, ...]) -> DrawingStep:
         """The step of a run that draws its pass count per microbatch (`PhasePasses.sampled`): `cap`, the one
         program at its cap (`compile`, which plans it with a count a microbatch, `_plan`), drawing under the
-        run's `key`. A window that replays its microbatches replays each at the count it drew, which its
-        held batch carries (`dew.batch.LOOP_PASSES`), as one that pools them by their mean; statistics of a
-        step's whole batch read each part at its own count, cut from the whole batch that carries them
-        (`Transaction._step_attempt`'s `part_at`; row 12867, where both were refused, rows 7884 and
-        10770)."""
-        draw, planned = self.phase_passes.draw(key), cap.planned
+        key `words` its state's placement draws under. A window that replays its microbatches replays each at
+        the count it drew, which its held batch carries (`dew.batch.LOOP_PASSES`), as one that pools them by
+        their mean; statistics of a step's whole batch read each part at its own count, cut from the whole
+        batch that carries them (`Transaction._step_attempt`'s `part_at`; row 12867, where both were refused,
+        rows 7884 and 10770)."""
+        draw, planned = self.phase_passes.draw(words), cap.planned
         assert draw is not None and planned is not None and cap.step is not None
         return DrawingStep(planned.split, draw, cap.step_flops, run=cap.step)
 

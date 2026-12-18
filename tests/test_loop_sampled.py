@@ -260,7 +260,8 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     microbatches, resumed by a trainer of another key draws the counts it drew, so it ends where its run
     uninterrupted ends, bit for bit (row 17696: the resumed run drew them under its own trainer's key); and
     that trainer placing a checkpoint an earlier Dew wrote, which records no key, after it draws under its
-    own again (its review: a placement kept the last one's key)."""
+    own again for that state, and still under the first's for the first's (its review: a placement kept the
+    last one's key; row 17806: a placement rebound the state another placed)."""
     import itertools
 
     from dew.data.dataset import Loader, replayed
@@ -289,20 +290,20 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     from dew.training.phase_passes import PhasePasses
 
     with monkeypatch.context() as patched:
-        patched.setattr(PhasePasses, "drawn_record", lambda self, key: {})
+        patched.setattr(PhasePasses, "drawn_record", lambda self, words: {})
         trainer("earlier", law).fit(data, steps=1, checkpoint_every=1, log_every=100)
     placing = trainer("drawn", law, key=7)
-
-    def drawn() -> list[int]:
-        draw = placing.phase_passes.draw(placing.key)
-        assert draw is not None
-        return [draw(position) for position in range(16)]
-
-    for directory, key in (("drawn", 0), ("earlier", 7)):
+    placed = {}
+    for directory in ("drawn", "earlier"):
         placing.checkpoints = Checkpoints(str(tmp_path / directory))
-        placing.place()
+        placed[directory] = placing.place()[0]
+    # Each placed state draws as its own placement bound it, the later one's binding none of the earlier's
+    # (row 17806: a second placement's key was drawn under by the first's state).
+    for directory, key in (("drawn", 0), ("earlier", 7)):
+        draw = placing.phase_passes.draw(placing.passes_words(placed[directory]))
+        assert draw is not None
         expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
-        assert drawn() == expected, directory
+        assert [draw(position) for position in range(16)] == expected, directory
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
