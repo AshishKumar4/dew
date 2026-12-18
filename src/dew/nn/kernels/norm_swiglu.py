@@ -131,10 +131,13 @@ engine's warpgroup walk at four ran slower than both at 2560 and 4096, a plain n
 alike (the seam's training step 0.287 to 0.231 ms at 2560 wide, against QuACK's prenorm 0.307)."""
 
 
-def _row_warps(width: int) -> int:
-    """An ungated norm's one-row program's warps on its masked launch: the fewer of two and `WARPS`' most
-    (four are the row engine's warpgroup walk, `rows.reduce_rows`) whose threads, a warp's 32 each, hold at
-    most `ROW_SHARE` of the row's elements apiece."""
+def _row_warps(width: int, target=None) -> int:
+    """An ungated norm's one-row program's warps when `rows.whole_programs` admits a warpgroup walk: on
+    Blackwell (`tcgen05`), take the 4-warp Mosaic GPU direct walk (deriving tile/staging/wave from hardware
+    resources in `rows.reduce_rows` at any eligible width, row 17769); on earlier GPUs (H100 `sm90`), keep
+    the masked Triton schedule (2 warps up to 2560, 8 warps above)."""
+    if target is not None and "tcgen05" in target.architecture.issuers:
+        return 4
     least = 2
     return least if width <= ROW_SHARE * least * 32 else WARPS[1]
 
@@ -1154,9 +1157,13 @@ class RmsForward(_Relieved):
         # it stages its two sources.
         target = generation.interpreted_target() if interpret else generation.gpu_target()
         ungated = ba.arguments['gate'] is None
-        walked = ungated and rows == 1 and row_engine.warpgroups(target, _warpgroup_lowers(
-            ba.arguments.get('epilogue'), reverse=False, interpret=interpret))
-        return RowsConfig(rows, _row_warps(width) if walked else 4)
+        scale = ba.arguments['scale']
+        period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+        mosaic = _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=False, interpret=interpret)
+        walked = ungated and rows == 1 and row_engine.warpgroups(target, mosaic)
+        direct = (walked and row_engine.whole_programs(
+            target, ba.arguments['x'].shape[0], width, period, 1, mosaic=mosaic) is not None)
+        return RowsConfig(rows, _row_warps(width, target if direct else None) if walked else 4)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         return _rows_variants(ba.heuristics_config, _row_width(ba))
@@ -1222,8 +1229,7 @@ class RmsBackward(_Relieved):
                 # An ungated norm's reverse (a stream's own cotangent too) on the masked launch at its own
                 # warps (`_row_warps`), as its forward: the walk ran slower on an H100 at 2560 and 4096 wide,
                 # a stream seam's by a quarter, and spilled at 2048.
-                if ungated:
-                    warps = _row_warps(width)
+                if ungated and (warps := _row_warps(width, target)) != 4:
                     return ReverseConfig(1, _resident(programs, warps, period, target), warps)
                 # The walk's one wave, which it derives from the registers and shared memory it holds
                 # (`rows._wave`); a pinned or measured count it launches as stated.

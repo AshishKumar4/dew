@@ -923,7 +923,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     held = sum(parts if parted else 1 for array, (_, scalar, parted) in zip(arrays, spread, strict=True)
                if array is not None and not scalar) + (parts if formed is not None else 0)
     live = held + sum(parts if isinstance(dt, Parted) else dt is not None for dt in (weight, *dtypes)) + int(
-        partial)
+        partial) + int(reverse)
     capacity = _capacity(target, live)
     height = row_block or max(1, min(capacity, scan.THREADS) // pl.next_power_of_2(width))
     threads = _warps() if warps is None else warps
