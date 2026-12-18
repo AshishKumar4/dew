@@ -284,8 +284,8 @@ def _region(index: Index, place: int, pullback: _Reached,
     hooked, laying = [], None
     for at, _ in chain:
         equation = jaxpr.eqns[at]
-        if equation.primitive is jax.lax.reshape_p:
-            viewed[equation.outvars[0]], laying = equation.invars[0], equation
+        if equation.primitive is jax.lax.reshape_p and isinstance(operand := equation.invars[0], jcore.Var):
+            viewed[equation.outvars[0]], laying = operand, equation
         else:
             hooked.append(equation.replace(invars=[viewed.get(var, var) if isinstance(var, jcore.Var) else var
                                                    for var in equation.invars]))
@@ -338,13 +338,13 @@ def _merged(value, start: int, count: int):
                                    *shape[start + count:]))
 
 
-def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], result: tuple[int, ...]) -> _Side | None:
+def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, ...]) -> _Side | None:
     """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`):
     a broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
     either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a
     gate's `[t, h, 1]`, however laid out, read as `[t, h]`); a broadcast of a scalar, which no launch lays as
-    a side, by its result. Beside the result's rows' view (`shape`, not the `result`'s), the dimensions of
-    the view's rows it spans merged as the result's rows (`_Side.merged`). None where `var` spreads over
+    a side, by its result. Beside the result's rows' view (`shape`, not the result's `own`), the dimensions
+    of the view's rows it spans merged as the result's rows (`_Side.merged`). None where `var` spreads over
     `shape` by no unit dimensions alone, or spans some of a view's rows and not the others."""
     held = shape_of(var)
     if len(held) != len(shape) or any(size not in {1, whole}
@@ -357,7 +357,7 @@ def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], result: tuple[in
         value, dims = operand, tuple(equation.params["broadcast_dimensions"])
     spans = tuple(None if size == 1 and shape[dim] != 1 else dim
                   for size, dim in zip(shape_of(value), dims, strict=True))
-    if shape == result:
+    if shape == own:
         return _Side(value, spans, var)
     # The view's row dimensions, each of the value's spanning one in order, merged as the result's rows.
     rows = len(shape) - 1

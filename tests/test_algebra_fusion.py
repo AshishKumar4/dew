@@ -1547,7 +1547,7 @@ def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_
     bf16, f32 = jnp.bfloat16, jnp.float32
     batch, sequence, hidden = 2, 8, 256
     split = placed == "tokens split"
-    seam = fused_seam(1e-6, bf16, True, False,
+    seam = fused_seam(1e-6, bf16, offset=True, after_cast=False,
                       axes=("activation_batch", "activation_embed") if split else None)
 
     def step(x, branch, scale, residual, weights):
