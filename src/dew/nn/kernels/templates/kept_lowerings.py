@@ -195,10 +195,13 @@ def _operand(value) -> Hashable:
         # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
         # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
         return structural((type(value).__name__, _flat_fields(value)))
-    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, marks.Taken,
-                       gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
+    # A mark's class (a subclass's own: `after_walk.Stepwise`'s, a `Rare`) and an effect's are the key's
+    # already (`terms.parameter_key`'s "object" part names its class): its instance adds nothing a lowering
+    # reads. An exact type's test refused a subclass, its kernel's lowering kept by none (row 17564).
+    if isinstance(value, (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, gpu.MemoryEffect,
+                          gpu.PdlEffect, gpu._WGMMAPipelineEffect)):
         return ()
-    if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
+    if isinstance(value, (state.ReadEffect, state.WriteEffect, state.AccumEffect)):
         # The owning equation records the operand positions below in canonical order.
         return ()
     if type(value) is linear_util.WrappedFun:
