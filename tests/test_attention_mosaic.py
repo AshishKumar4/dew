@@ -1306,10 +1306,10 @@ def test_a_wide_inference_forwards_output_chunks_are_written_within_its_stores_b
         traced = jax.make_jaxpr(lambda q_, k_, v_: attention_mosaic.forward(
             q_, k_, v_, spans, None, residuals=template.Kept.NONE))(q, k, k)
     # Its kernel's writes into shared memory, at any depth of the program (`programs.equations`).
-    written = [(eq.primitive.name, eq.invars[1].aval.shape) for eq in programs.equations(traced.jaxpr)
+    written = [(eq.primitive.name, shape) for eq in programs.equations(traced.jaxpr)
                if eq.primitive.name in ("swap", "store") and len(eq.invars) > 1
                and getattr(eq.invars[1].aval, "dtype", None) == jnp.bfloat16
-               and eq.invars[1].aval.shape[-1:] == (64,)]
+               and (shape := tuple(getattr(eq.invars[1].aval, "shape", ())))[-1:] == (64,)]
     assert written and all(name == "store" for name, _ in written), written
 
 
