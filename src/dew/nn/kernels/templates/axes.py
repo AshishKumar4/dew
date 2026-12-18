@@ -193,10 +193,19 @@ def _rows_groups(sizes: jax.Array, rows: int) -> jax.Array:
     return jnp.cumsum(marks) - 1
 
 
+def hook_axes(axes: Sequence[str]) -> tuple[str, ...]:
+    """A side's axes as its hook takes its tile: along `GROUPS` each of the tile's rows (a product's side by
+    group, its value at each of its rows, `by_rows`), or, a side spanning rows of its own beside its groups (a
+    kernel gradient's, `gemm.sides.GRADIENT_AXES`: the gradient's groups and depth rows, a tile at its
+    group), the groups indexed away as the launch holds it."""
+    return tuple(axis for axis in axes if axis != GROUPS) if 'rows' in axes else tuple(axes)
+
+
 def by_rows(tile: jax.Array, axes: Sequence[str], rows: int) -> jax.Array:
-    """A side tile read at one group (`held`) as the hook takes it: along `GROUPS`, each of `rows` rows the
-    group's value, a broadcast of the held tile (a vector's, as every launch's lowering takes one)."""
-    if GROUPS not in axes:
+    """A side tile read at one group (`held`) as the hook takes it (`hook_axes`): along `GROUPS`, each of
+    `rows` rows the group's value, a broadcast of the held tile (a vector's, as every launch's lowering
+    takes one); a side spanning rows of its own, as held."""
+    if GROUPS not in axes or 'rows' in axes:
         return tile
     kept = tuple(i for i, axis in enumerate(axes) if axis != GROUPS)
     shape = tuple(rows if axis == GROUPS else tile.shape[kept.index(i)] for i, axis in enumerate(axes))

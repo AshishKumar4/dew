@@ -56,10 +56,12 @@ from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, Span
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
-from ..kv_retention import CallTokens, kept_rows
+from ..kv_cache import holding
+from ..kv_retention import kept_rows
 from ..moe import passed_with
 from ..pass_rules import (
     MemoryBank,
+    PassRule,
     ResidualReads,
     TimedStep,
     TimeReads,
@@ -79,6 +81,7 @@ from ..pass_rules import (
     plan_steps,
     refuse_refined,
     relay,
+    residual_reads,
     scan_left,
     state_times,
     taps_read,
@@ -90,7 +93,7 @@ from ..pass_rules import (
     walked_point,
 )
 from ..precision import at_least_fp32
-from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks
+from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
 from .layer_names import group_layers
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -130,7 +133,7 @@ def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=
     x = _stopped(x, stop)
     if loop.reinject:
         x = model.norm(x + injected)
-    if theta is not None and loop.rule is not None and not isinstance(loop.rule, ResidualReads):
+    if theta is not None and isinstance(loop.rule, PassRule):
         # A rule's input (`Loop.rule`): the pass's θ and its own parameters (`_theta`).
         theta, own = theta
         x = loop.rule.entered(injected, x, theta, own)
@@ -352,11 +355,6 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
             return module.stack(x, span=span, train=train, decode=decode, prior_bank=read, kv_store=store,
                                 **inputs)
         return (*message_pass(module, x, bank, block or (0, module.num_layers), stacked), store)
-
-
-def residual_reads(loop: Loop | None) -> ResidualReads | None:
-    """`loop`'s residual reads (`Loop.rule`), None where it moves its later passes some other way."""
-    return loop.rule if loop is not None and isinstance(loop.rule, ResidualReads) else None
 
 
 def _forms_offsets(module) -> bool:
@@ -976,7 +974,7 @@ def _refuse_count(model, passes, *, decode: bool):
     if (refusal := count_refusal(loop, known=known)) is not None:
         raise ValueError(refusal)
     # A traced count records a drafter's taps where its request was checked no fewer (`CheckedPasses`).
-    fewest = model.drafted_passes if model.is_mutable_collection('prediction_inputs') else 1
+    fewest = _drafted_passes(model) if model.is_mutable_collection('prediction_inputs') else 1
     if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and floor >= fewest)):
         raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
@@ -1593,8 +1591,10 @@ class _Passes:
 
         def run(module, state, *, step, rows, normed, theta=None):
             carry, left = state
-            return self.stopped_pass(module, carry, left, step=step, normed=normed if normed_output else None,
-                                     rows=rows, theta=theta)
+            # Under a cache, each row that exited at a pass before writes none of this one's entries.
+            with holding(None if chosen is None else stopping.exited[:, 0]):
+                return self.stopped_pass(module, carry, left, step=step,
+                                         normed=normed if normed_output else None, rows=rows, theta=theta)
 
         def exiting(module, state, *, step):
             (x, _), _ = state
@@ -1611,11 +1611,13 @@ class _Passes:
 
         def ran(state):
             # The publications the pass left, which its exit's coda reads (`exit_of`), and under a cache the
-            # block's entries each row's exiting pass leaves.
+            # block's entries each row's exiting pass leaves (its rows' own; no store's entry of a row the
+            # pass held, `kv_retention.kept_rows`): one cache beside the working one, never one a pass (row
+            # 13059).
             nonlocal chosen
             _, self.left = state
             if chosen is not None:
-                chosen = self.kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0], x.shape[:2])
+                chosen = kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0])
 
         state = ((x, bank), self.left)
         # The passes after the stop's first read under one scan (`stop_scanned`), but where a pass's writes
@@ -1704,21 +1706,6 @@ class _Passes:
         return jax.tree.map(lambda leaf: leaf, {
             name: value for name, value in module.variables.get('cache', {}).items()
             if (run := group_layers(name)) is not None and first <= run.start and run.stop <= end})
-
-    def kept_rows(self, chosen: dict, latest: dict, exited: jax.Array, tokens: tuple[int, int]) -> dict:
-        """The block cache each row's own last pass leaves (its exiting pass, `exit_choice`, one pass a row
-        under `exit_by='row'`; the last its count reaches over a cache its passes share,
-        `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
-        already `exited` (or past their count), `latest`'s, this pass's, for the rest, a pool of pages at the
-        slots the call's `tokens` `[B, S]` of those rows took (`kv_retention.kept_rows`, a slot leaf's at the
-        entries they wrote as the model's cache states them); a later call's tokens read each earlier row's
-        last pass's keys, values and states. One cache beside the working one, never one a pass (row
-        13059)."""
-        metadata = self.inputs.get('attention_metadata')
-        call = CallTokens(tokens, self.valid, None if metadata is None else metadata.admitted,
-                          self.model.kv_cache.groups)
-        return kept_rows(chosen, latest, exited, None if self.shared is None else self.shared.entering, call,
-                         functools.partial(self.model.cache_spec, tokens[0]))
 
     def own_view(self, step: int):
         first, end = self.span
@@ -1963,6 +1950,12 @@ class _Passes:
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(
             counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)
+
+
+def _drafted_passes(model) -> int:
+    """The fewest passes recording every visit a looped `model`'s block drafter reads (`VisitDrafting`), one
+    for a model whose drafter reads none."""
+    return model.drafted_passes if isinstance(model, VisitDrafting) else 1
 
 
 def _draws(module: nn.Module) -> int:

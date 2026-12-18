@@ -782,6 +782,7 @@ def _split_statistics(formed, table) -> list:
     the features (each side's where it holds a row's columns, replicated elsewhere), the tokens (each side's
     first row axis) or the streams' parts (each side's first parts axis, row 17677), named."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from sharded import collectives
 
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -816,6 +817,15 @@ def _split_statistics(formed, table) -> list:
         parted_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
                                                           table=table, implementation="xla")
         split.append(parted_statistics)
+
+        # Each token's squares summed where its parts are whole, before they are split again: no sum
+        # between devices (row 17727).
+        def statistics(*values):
+            sides = tuple(Side(value, side.axes) for value, side in zip(values, parted_sides, strict=True))
+            return norm_swiglu.formed_statistics(Hook(formed.fn, sides), dtype=bf16, implementation="xla")
+
+        moved = collectives(jax.jit(statistics).lower(*(side.value for side in parted_sides)).compile())
+        assert not [op for op, _ in moved if op == "all-reduce"], moved
         # The streams placed replicated, a branch of a row's columns alone feature-split: the streams formed
         # keep the branch's split.
         held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
@@ -1496,15 +1506,18 @@ def test_a_norms_reverse_launches_the_grid_its_config_states(rows, pinned):
                          for count in found), found
 
 
+@pytest.mark.parametrize("width", [128, 80], ids=["128-wide heads", "80-wide heads, a 128-wide tile"])
 @pytest.mark.parametrize("chip", ["sm90", "sm103"])
-def test_a_linear_attentions_gated_norm_reverse_holds_a_threads_registers_within_128(chip):
-    """A linear attention's output norm's reverse (a silu-gated norm over 128-wide heads, `[tokens * heads,
-    128]` bf16, sixteen rows a program on Triton's masked launch) at its derived config, compiled for a
-    compile-only H100 and B300: its threads within 128 registers, none spilled, so a multiprocessor holds a
-    quarter of its warps; at four warps it held past 128, an eighth (the B300 step's slowest norm launch)."""
+def test_a_linear_attentions_gated_norm_reverse_holds_a_threads_registers_within_128(chip, width):
+    """A linear attention's output norm's reverse (a silu-gated norm over its heads, `[tokens * heads,
+    width]` bf16, sixteen rows a program on Triton's masked launch) at its derived config, compiled for a
+    compile-only H100 and B300 as it lowers (no spill relief's second lowering): its threads within 128
+    registers, none spilled, so a multiprocessor holds a quarter of its warps; at four warps it held past
+    128, an eighth (the B300 step's slowest norm launch). An 80-wide head's rows pad to the 128-wide tile,
+    its warps those the tile takes."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import assembled, compiling
+    from dew.nn.kernels.templates import assembled
 
     def step(x, gate, scale, cotangent):
         _, pull = jax.vjp(lambda x, gate, scale: gated_rms_normalized(x, gate, scale, 1e-6, jnp.bfloat16,
@@ -1512,13 +1525,10 @@ def test_a_linear_attentions_gated_norm_reverse_holds_a_threads_registers_within
                           x, gate, scale)
         return pull(cotangent)
 
-    rows = jax.ShapeDtypeStruct((32768, 128), jnp.bfloat16)
-    specs = (rows, rows, jax.ShapeDtypeStruct((128,), jnp.float32), rows)
+    rows = jax.ShapeDtypeStruct((32768, width), jnp.bfloat16)
+    specs = (rows, rows, jax.ShapeDtypeStruct((width,), jnp.float32), rows)
     with generation.assumed(chip):
-        def lower():
-            return lowered_for(step, specs, chip)
-
-        binaries = assembled.binaries(compiling.compiled(lower(), relower=lower))
+        binaries = assembled.binaries(lowered_for(step, specs, chip).compile())
     reverse = [(b.registers, b.frame) for b in binaries if b.kernel.startswith("rms_norm_backward")]
     assert reverse and all(registers <= 128 and not frame for registers, frame in reverse), reverse
 
