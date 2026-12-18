@@ -198,13 +198,16 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
     # A question its call's launches answer, which no program emits as traced: they certify nothing
     # (`_cache.trial`), the call `_gemm` makes after it certifying its own.
     side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
+    found = []
     with _cache.trial():
-        plain = _case(lhs, rhs, group_sizes, (None, (), (), outs[0]), summed_as, options)
-        try:
-            hooked = _case(lhs, rhs, group_sizes, (hook, sides, side_axes, outs[1]), summed_as, options)
-        except selection.KernelRefused:
-            return None
-    return (plain[0], hooked[0]), (plain[1], hooked[1])
+        for hooks in ((None, (), (), outs[0]), (hook, sides, side_axes, outs[1])):
+            try:
+                found.append(_case(lhs, rhs, group_sizes, hooks, summed_as, options))
+            except selection.KernelRefused:
+                if hooks[0] is None:
+                    raise
+                return None
+    return tuple(kernel for kernel, _ in found), tuple(case for _, case in found)
 
 
 def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) -> tuple:
@@ -247,7 +250,8 @@ def _weight_block(d, matrix, group_sizes, width: int, stored, summed, options: d
         try:
             tile = template.taken(ba)
         except tuning.Unpinnable:
-            return None
+            # A pin the call refuses: no tile its hooked launch keeps (`_keeps_tile`), so no block.
+            tile = None
     if not isinstance(tile, tiling.Tiles):
         return None
     family = pricing.family_of(tile, ba.arguments['tokens'].dtype, case.call.target)

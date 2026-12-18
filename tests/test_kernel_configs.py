@@ -35,15 +35,7 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
-from dew.nn.kernels.templates import (
-    assembled,
-    bundles,
-    compiling,
-    refusals,
-    report,
-    resources,
-    swizzling,
-)
+from dew.nn.kernels.templates import assembled, bundles, compiling, refusals, report, resources, swizzling
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 

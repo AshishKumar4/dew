@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 from generation_support import COMPILES_ON_CPU
 
-from dew.nn.kernels import generation, gemm, grouped_matmul, tuning
+from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import tiling
 
 
