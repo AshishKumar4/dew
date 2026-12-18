@@ -317,14 +317,15 @@ def test_an_anchored_reads_valid_sources_take_no_cotangent(path):
 
 
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
-    """A looped model's anchored read with its stream and every cotangent of its operands, its rows placed by
-    their logical `axes` where given."""
-    def read(sources, queries, starts, bias, known):
+    """A looped model's anchored read with its stream and every cotangent of its operands, its row weights'
+    among them (a time read's hat weights, live in a training step: row 17742), its rows placed by their
+    logical `axes` where given."""
+    def read(sources, at, queries, starts, bias, known):
         out, flowing = mixed_sources.mixed_sources(sources, at, queries, kind="anchored", starts=starts,
                                                    bias=bias, known=known, norm_eps=1e-6, scaled=True,
                                                    stream=True, axes=axes)
         return jnp.sum(out) + jnp.sum(flowing)
-    return jax.value_and_grad(read, argnums=(0, 1, 2, 3, 4))(sources, queries, starts, bias, known)
+    return jax.value_and_grad(read, argnums=(0, 1, 2, 3, 4, 5))(sources, at, queries, starts, bias, known)
 
 
 def _looped(lead: tuple, n: int, r: int, width: int = 2048) -> tuple:
@@ -359,9 +360,10 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
     """A looped model's anchored read at its widths (sources of 2048, a batch row's weights, four streams a
     token): six sources of eight table rows, a core read's seventeen of sixteen (`ResidualReads(2,
     TimeReads(8, shortcut=True), core_read=True)` over sixteen layers) and a read of sixty-four
-    (`TimeReads(32, shortcut=True)`), its forward and reverse compiled for a compile-only B200 and B300: its
-    four walks, the wider ones' each a share of the sources and table rows at a time (`_tiles`), none
-    spilling a register."""
+    (`TimeReads(32, shortcut=True)`), its forward and reverse in every operand, its row weights too,
+    compiled for a compile-only B200 and B300: its four walks, the wider ones' each a share of the sources
+    and table rows at a time (`_tiles`), the row weights' sums among the reverse's, none spilling a
+    register."""
     with generation.assumed(chip), refusals.scope():
         def lower():
             return lowered_for(_anchored_step, _looped((2, 64, 4), sources, rows), chip)
@@ -376,6 +378,44 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
     spilled = [(binary.kernel, binary.registers, binary.frame)
                for binary in binaries if binary.kernel.startswith("mixed_")]
     assert len(spilled) >= len(LAUNCHES) and not any(frame for _, _, frame in spilled), spilled
+
+
+WEIGHED_PARTIALS = {
+    # A time read's every row's weights (`TimeReads(3)`) over five sources and the stream's partial offset.
+    "a time read's six sources, every row's weights": ((2, 64, 4), 6, 3, True),
+    # A batch row's weights over sixty-four table rows, the partial offset the last share's source.
+    "three sources and a partial offset of sixty-four rows": ((2, 64, 4), 4, 64, False),
+}
+
+
+@pytest.mark.parametrize("chip", ["sm100", "sm103"], ids=["a B200's", "a B300's"])
+@pytest.mark.parametrize("case", list(WEIGHED_PARTIALS))
+def test_a_partial_offsets_reverse_in_its_row_weights_compiles_unspilled(case, chip):
+    """A sub-block's read of the stream's partial offset, shifting its stream, at a looped model's widths
+    (2048, four streams a token), differentiated in its row weights beside every other operand (row 17742),
+    compiled for a compile-only B200 and B300: its reverse its walks' (one row walk under every row's
+    weights, its sums and map column walks under a batch row's, the row weights' sums among theirs, a share
+    of the table rows at a time), no launch refused and none spilling a register."""
+    lead, n, r, shared = WEIGHED_PARTIALS[case]
+    leaves = tuple(jax.ShapeDtypeStruct((*lead, 2048), jnp.bfloat16) for _ in range(n + 1))
+    specs = (leaves, jax.ShapeDtypeStruct((r,) if shared else (lead[0], 1, 1, r), jnp.float32),
+             jax.ShapeDtypeStruct((r, 2048), jnp.float32), jax.ShapeDtypeStruct((n,), jnp.float32),
+             jax.ShapeDtypeStruct((r, n, 2048), jnp.float32), jax.ShapeDtypeStruct((r, n), jnp.float32))
+
+    def read(leaves, at, queries, starts, bias, known):
+        values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
+        out, = mixed_sources.mixed_sources(values, at, queries, kind="anchored", starts=starts, bias=bias,
+                                           known=known, norm_eps=1e-6, scaled=True, shifted=True)
+        return jnp.sum(out.astype(jnp.float32))
+
+    with generation.assumed(chip), refusals.scope():
+        executable = lowered_for(jax.grad(read, argnums=(0, 1, 2, 3, 4, 5)), specs, chip).compile()
+        assert not refusals.misses()
+        binaries = assembled.binaries(executable)
+    launched = [(b.kernel.split("__")[0], b.registers, b.frame) for b in binaries
+                if b.kernel.startswith("mixed_")]
+    assert "mixed_anchored_reverse" in {name for name, *_ in launched}, launched
+    assert not any(frame for *_, frame in launched), launched
 
 
 @pytest.mark.parametrize("adapters", [0, 4], ids=["its reads", "its adapted reads"])
