@@ -10,9 +10,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from test_loop import VOCAB, tiny
 
 from dew.layout import coordinates
+from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.protocols import EXIT_PASSES, EXITS
 
@@ -27,9 +29,11 @@ def _bucket(count: int, rows: int) -> int:
 
 @pytest.mark.parametrize("layout", ["documents", "shared", "padded"],
                          ids=["positions by document", "positions shared", "right-padded"])
-@pytest.mark.parametrize("devices", [pytest.param(1, id="one device"),
-                                     pytest.param(2, id="two devices", marks=pytest.mark.mesh(devices=2))])
-def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, layout):
+@pytest.mark.parametrize(("devices", "axis"), [
+    pytest.param(1, None, id="one device"),
+    pytest.param(2, None, id="two devices", marks=pytest.mark.mesh(devices=2)),
+    pytest.param(2, "tokens", id="two devices an Explicit axis places", marks=pytest.mark.mesh(devices=2))])
+def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, axis, layout):
     """A looped decoder whose exit gate pools each document of its packed rows (`Loop.exit_by='row'`, its
     documents' tokens deciding none of another's passes), scoring at a threshold: each later pass runs over
     the documents still looping alone, each at its own slots, a row's first document and another row's last
@@ -38,7 +42,9 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, l
     its logits those of the call running every pass over every row (one opening a collection beside the exit
     passes, `compactable`): its positions each document's own, or one `[S]` vector every row shares, kept by
     slot; or its rows padded on the right (`Coordinates.right_padded`), each row's last slot padding, its
-    real tokens' logits."""
+    real tokens' logits. Its rows split over the devices by the axis the logical rules name, or placed by an
+    Explicit axis none names (`group_axes`; row 17632: such rows' documents were repacked across the
+    devices)."""
     from dew.mesh import DEFAULT_RULES
     from dew.training import MeshSpec
 
@@ -75,18 +81,83 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, l
     threshold = next(middle for middle in middles if widths(middle)[0] < widths(middle)[1])
     expected, _ = widths(threshold)
     looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold))
-    mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
+    if axis is None:
+        mesh, placed = MeshSpec(fsdp=devices).build(jax.devices()[:devices]), (ids, packed)
+    else:
+        mesh = jax.make_mesh((devices,), (axis,), axis_types=(AxisType.Explicit,),
+                             devices=jax.devices()[:devices])
+        rows = NamedSharding(mesh, PartitionSpec(axis))
+        # Each array of the call's rows placed by them, a vector of places every row shares whole.
+        placed = jax.tree.map(lambda leaf: jax.device_put(leaf, rows) if jnp.ndim(leaf) > 1 else leaf,
+                              (ids, packed))
 
     def scored(opened):
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            return jax.jit(lambda values: looped.apply(values, ids, coordinates=packed,
-                                                       mutable=opened))(variables)
+            return jax.jit(lambda values, ids, packed: looped.apply(values, ids, coordinates=packed,
+                                                                    mutable=opened))(variables, *placed)
 
     (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
     (ran,) = compacted[EXIT_PASSES]["widths"]
     assert int(np.asarray(ran)[0]) == expected, (np.asarray(ran), expected)
     # A padding slot's state no output reads.
     np.testing.assert_array_equal(np.asarray(logits)[real], np.asarray(whole)[real])
+
+
+ROUTED = {"a capacity": (Mixture(experts=4, top_k=2, capacity_factor=0.5), 2),
+          "block routing": (Mixture(experts=4, top_k=1, routing_block=4, block_experts=1), 1)}
+"""Each mixture a looped decoder's layers route by (`Mixture`), and the rows its compacted passes run over
+the two documents still looping of `test_a_compacted_pass_routes_each_document_as_its_own_row_does`."""
+
+
+@pytest.mark.parametrize("routed", list(ROUTED))
+def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
+    """A looped decoder of routed experts scoring packed rows under a threshold no document's gate reaches
+    (`Loop.exit_by='row'`): one row's document at slots 1-3, another's at slots 4-7, the rest of their rows
+    and two more rows padding. Its later passes run over the rows holding them alone (`compacted`), each
+    planned within the pass it runs (no loop over the documents outside the switch skipping it, row 17631:
+    a skipped pass planned its rows all the same), its logits those of the call running every pass over every
+    row (`compactable`). Under a capacity, which bounds each expert's slots by the row's tokens routed before
+    each (`moe.capacity_positions`), each row runs whole, two rows (row 17626: one row held both documents,
+    the second admitted after the first's tokens); under block routing (`Mixture.routing_block`) the two
+    share one row, each its block numbered again along it (row 17629: both numbered 1 in their own rows,
+    their blocks chose their experts as one)."""
+    from jax.extend.core import jaxprs_in_params
+
+    mixture, width = ROUTED[routed]
+    loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
+    looped = tiny(num_layers=4, dtype="float32", loop=loop, mixture=mixture)
+    segments = jnp.asarray([[1, 2, 2, 2, 3, 3, 3, 3], [1, 1, 1, 1, 2, 2, 2, 2]] + [[1] * 8] * 2)
+    real = np.zeros(segments.shape, bool)
+    real[0, 1:4] = real[1, 4:] = True
+    packed = coordinates(segments=segments, valid=jnp.asarray(real), max_segments=3)
+    ids = jnp.asarray(np.random.default_rng(0x17626).integers(0, VOCAB, real.shape), jnp.int32)
+    drawn = looped.init(jax.random.key(0), ids, coordinates=packed)
+    # A gate whose every document's chance of exiting rounds to none: each loops on through the last pass.
+    variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
+        "kernel": jnp.zeros((looped.emb_features, 1)), "bias": jnp.full((1,), -20.0)}}}
+
+    def scored(opened):
+        return jax.jit(lambda values: looped.apply(values, ids, coordinates=packed, mutable=opened)).trace(
+            variables)
+
+    def unswitched(program, switched=False):
+        # Each loop of the program (a plan's over its documents) outside every switch, a kernel's own apart.
+        for equation in program.eqns:
+            if equation.primitive.name == "while" and not switched:
+                yield equation
+            if equation.primitive.name == "pallas_call":
+                continue
+            for inner in jaxprs_in_params(equation.params):
+                yield from unswitched(inner, switched or equation.primitive.name == "cond")
+
+    traced = scored([EXIT_PASSES])
+    (logits, compacted), (whole, _) = traced.lower().compile()(variables), scored(
+        [EXIT_PASSES, "intermediates"]).lower().compile()(variables)
+    (ran,) = compacted[EXIT_PASSES]["widths"]
+    assert set(np.asarray(ran).tolist()) == {width}, np.asarray(ran)
+    assert np.isfinite(np.asarray(logits)[real]).all()
+    np.testing.assert_allclose(np.asarray(logits)[real], np.asarray(whole)[real], rtol=1e-6, atol=1e-6)
+    assert not list(unswitched(traced.jaxpr.jaxpr))
 
 
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
@@ -105,12 +176,12 @@ def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
         looping[row, start:end] = True
         heads[row, start:end] = start
         heads[row, end:] = end
-    plan = repacked(jnp.asarray(looping), jnp.asarray(heads, jnp.int32), 2, 1)
+    plan = repacked(jnp.asarray(looping), jnp.asarray(heads, jnp.int32), 2)
     assert int(plan.used) == 2
     placed = np.asarray(plan.placed)[0]
     # First fit by start: the first three end to end in one row, the last overlapping the third in another.
     assert [int(placed[row, start]) for row, (start, _) in enumerate(spans)] == [0, 0, 0, 1]
-    rows = repacked(jnp.asarray(np.array([[False] * length, [True] * length] * 2)), None, 1, 1)
+    rows = repacked(jnp.asarray(np.array([[False] * length, [True] * length] * 2)), None, 1)
     assert int(rows.used) == 2
     np.testing.assert_array_equal(np.asarray(rows.source)[0, :2, 0], [1, 3])
 
@@ -132,7 +203,7 @@ def test_a_compacted_rows_layout_bounds_the_runs_its_documents_lay_out(padded):
     slots = jnp.arange(128)
     heads = jnp.broadcast_to(slots // 4 * 4, (2, 128)).astype(jnp.int32)
     trimmed = jnp.stack([slots >= 0, slots < 127]) if padded else None
-    fused = repacked(jnp.stack([slots < 64, slots >= 64]), heads, 32, 1, trimmed)
+    fused = repacked(jnp.stack([slots < 64, slots >= 64]), heads, 32, trimmed=trimmed)
     assert int(fused.used) == 1 and int(fused.runs(trimmed)) == 32 + padded
     assert fused.capacities[int(fused.fitted)] == FLASH_PACKED_SEGMENTS
 
@@ -145,7 +216,7 @@ def test_a_compacted_rows_layout_bounds_the_runs_its_documents_lay_out(padded):
 
     def plan(**named):
         with generation.chosen(**named):
-            return repacked(looping, heads, 41, 1)
+            return repacked(looping, heads, 41)
 
     wide, flash = plan(), plan(attention="flash")
     assert int(wide.used) == 1 and wide.capacities[int(wide.fitted)] == 160
@@ -153,28 +224,39 @@ def test_a_compacted_rows_layout_bounds_the_runs_its_documents_lay_out(padded):
     assert int(flash.runs(None)) <= FLASH_PACKED_SEGMENTS == flash.capacities[int(flash.fitted)]
 
 
-def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_alone():
-    """A compacted pass's plan (`loop_stopping.repacked`) of 32 packed rows split over two H100s' data axis
-    (sm90, compile-only), each device's rows a group (`device_groups`): compiled, its placement loop over a
-    group's documents holds no collective, each device placing its own documents (`group_axes`), its one
-    collective the rows and runs every group's plan holds at most (row 17536's review: a loop over every
-    group's documents at once agreed on its condition across the devices at each document placed)."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
+@pytest.mark.parametrize("kind", [AxisType.Auto, AxisType.Explicit],
+                         ids=["a data axis the rules name", "an Explicit axis no rule names"])
+def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_alone(kind):
+    """A compacted pass's plan (`loop_stopping.repacked`) of 32 packed rows split over two H100s (sm90,
+    compile-only) by the data axis the logical rules name, or by an Explicit axis none names
+    (`PartitionSpec('tokens')`), each device's rows a group (`group_axes`, by where its rows are placed; row
+    17632: rows an Explicit axis no rule names placed were planned as one group, their documents moved across
+    the devices): compiled, its placement loop over a group's documents holds no collective, each device
+    placing its own documents, its one collective the rows and runs every group's plan holds at most (row
+    17536's review: a loop over every group's documents at once agreed on its condition across the devices
+    at each document placed)."""
+    from jax.sharding import Mesh
+    from kernel_compile import compiling_for
 
-    from dew.nn.backbones.loop_stopping import device_groups, repacked, run_heads
+    from dew.nn.backbones.loop_stopping import group_axes, repacked, run_heads
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
 
     rows, length = 32, 136
+    axis = "data" if kind is AxisType.Auto else "tokens"
+    mesh = Mesh(np.array(compile_only_gpus("sm90", count=2)), (axis,), axis_types=(kind,))
+    split = NamedSharding(mesh, PartitionSpec(axis))
 
     def plan(looping, segments):
-        made = repacked(looping, run_heads(segments), 2, device_groups(rows))
+        made = repacked(looping, run_heads(segments), 2, group_axes(looping))
         return made.used, made.fitted, made.source
 
-    arguments = (jax.ShapeDtypeStruct((rows, length), bool), jax.ShapeDtypeStruct((rows, length), jnp.int32))
-    expected = Expected((("data", 2),), (PartitionSpec("data"),) * 2, frozenset())
-    compiled = lowered_for(plan, arguments, "sm90", expected).compile()
+    arguments = (jax.ShapeDtypeStruct((rows, length), bool, sharding=split),
+                 jax.ShapeDtypeStruct((rows, length), jnp.int32, sharding=split))
+    with compiling_for("sm90", mesh):
+        lowered = jax.jit(plan).trace(*arguments).lower()
+    compiled = lowered.compile()
     # Each collective by the ops it was traced from: none within a loop's.
     traced = [sorted(name.op_name for name in each.traced) for each in hlo_instructions(compiled).values()
               if collective(each.op)]

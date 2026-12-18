@@ -105,6 +105,7 @@ from ..protocols import (
     BankedStacks,
     Looped,
     LoopGathering,
+    ReadsRows,
 )
 from ..sharding import (
     RESIDUAL,
@@ -130,11 +131,11 @@ from .loop_stopping import (
     call_units,
     compactable,
     compacted,
-    device_groups,
     exit_choice,
     exit_log_distribution,
     gate_logit,
     gate_stop,
+    group_axes,
     packs_documents,
     sown_switch,
     stopped_on,
@@ -2014,7 +2015,8 @@ class _Passes:
         assert halt is not None, "a loop stops by a stop (`stops`)"
         _, end = self.span
         real = jnp.ones(x.shape[:2], bool) if self.valid is None else self.valid.astype(bool)
-        stopping = Stopping(halt, loop.steps, real, *self.units[1:], groups=device_groups(x.shape[0]))
+        stopping = Stopping(halt, loop.steps, real, *self.units[1:], axes=group_axes(x),
+                            whole_rows=isinstance(model, ReadsRows) and model.reads_rows(self.span))
         # A cached call's block cache as each row's exiting pass left it, chosen as its rows exit
         # (`kept_rows`).
         chosen = self.block_cache(model) if self.decode else None
