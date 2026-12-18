@@ -765,12 +765,16 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
     assert int(resumed.step) == 2 and [entry is None for entry in recorded] == [named, True], recorded
     # A trainer placing the step, then placed afresh with no checkpoint, binds the objective it was handed
     # again, its teacher in no recipe (its review: a placement kept the step's).
+    from dew.training.distributed import under_numerics
+
     placing = trainer("run")
     placed = []
     for checkpoints in (placing.checkpoints, None):
         placing.checkpoints = checkpoints
         placing.place()
-        placed.append(placing.phase_passes.training_record(placing.objective)["teacher_recipe"] is None)
+        # Its record as the run's own numerics state it, which a step records under.
+        with under_numerics(placing.numerics):
+            placed.append(placing.phase_passes.training_record(placing.objective)["teacher_recipe"] is None)
     assert placed == [named, True], placed
 
 
