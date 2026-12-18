@@ -48,7 +48,8 @@ SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa
          "served qsa, paged in threes, its prefixes shared": 16,
          "served qsa, prompts within its budget": 16,
          "served qsa, paged, its prefix spilled to the host and read back": 16,
-         "qsa packed documents, cached past its slots": 16}
+         "qsa packed documents, cached past its slots": 16, "qsa hidden key, decoded": 16,
+         "qsa hidden key, blocks of four": 16, "qsa hidden key, blocks of eight": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -457,35 +458,40 @@ def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keep
     assert not rebuilt, rebuilt
 
 
-@attending("reference")
-@pytest.mark.parametrize("queries", [4, 8])
-def test_a_cached_qsa_call_hiding_a_key_selects_over_the_keys_it_sees(queries):
-    """Row 17613: a QSA layer's cached call of `queries` tokens over 32 slots past its budget, prefilled with
-    ten, hiding a key it sees (`attention_key_valid`): bit for bit the call over the pairwise mask it means
-    (its causal keys, the hidden one out), whose windows pool the keys it sees (`qsa_selection`), and not the
-    call hiding none. Four queries' kept keys gather (`_gathered`) and eight's pack as bits (`_bits_kept`),
-    each over the windows its cache keeps, the hidden key among them, where the call hid nothing."""
-    from dew.nn.inputs import AttentionMetadata, MixerCall
-    from dew.nn.mixers import MixerContext
+@pytest.mark.parametrize("label", ["qsa hidden key, decoded", "qsa hidden key, blocks of four",
+                                   "qsa hidden key, blocks of eight"])
+def test_a_qsa_decoder_hiding_a_key_decodes_on_par_with_its_full_pass(label):
+    """Row 17613: a decoder of QSA layers over 32 slots past its budget (windows of two, two kept), each call
+    hiding its third key from every query (`attention_key_valid`), prefilled with ten tokens and continued a
+    token at a time (its decode step's kept keys gathered), or by cached calls of four (each query's kept
+    keys gathered) or of eight (its selections packed as bits): on par with its full pass hiding the same
+    key (check 1), whose windows pool the keys it sees (`qsa_bits`), as the cached calls' do (`_seen`),
+    where they pooled the cache's windows, the hidden key among them, or refused the validity."""
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32)
+    prompt, length = 10, 18
+    block = 1 if "decoded" in label else 8 if "eight" in label else 4
 
-    prefill, capacity = 10, 32
-    context = MixerContext(emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=capacity)
-    layer = mixers.build("qsa_attention", **QSA_FIELDS).build(context)()
-    x = jax.random.normal(jax.random.key(23), (2, prefill + queries, 32))
-    variables = layer.init(jax.random.key(22), x[:, :1], MixerCall(decode=True))
-    _, held = layer.apply(variables, x[:, :prefill], MixerCall(decode=True), mutable=["cache"])
-    valid = jnp.ones((2, capacity), bool).at[:, 2].set(False)
-    slots = jnp.arange(capacity)
-    seen = (slots[None, None, :] <= prefill + jnp.arange(queries)[None, :, None]) & valid[:, None, :]
+    def hidden(rows: int, keys: int):
+        return jnp.ones((rows, keys), bool).at[:, 2].set(False)
 
-    def call(**metadata):
-        out, _ = layer.apply({**variables, "cache": held["cache"]}, x[:, prefill:],
-                             MixerCall(AttentionMetadata(**metadata), decode=True), mutable=["cache"])
-        return np.asarray(out)
+    def blocked(params, ids):
+        rows = ids.shape[0]
+        cache = allocated_cache(model, params, rows)
+        out, held = model.apply({**params, "cache": cache}, ids[:, :prompt], decode=True,
+                                attention_key_valid=hidden(rows, 32), mutable=["cache"])
+        logits = [out[:, -1:]]
+        for begin in range(prompt, length, block):
+            out, held = model.apply({**params, "cache": held["cache"]}, ids[:, begin:begin + block],
+                                    decode=True, attention_key_valid=hidden(rows, 32), mutable=["cache"])
+            logits.append(out)
+        return jnp.concatenate(logits, axis=1)
 
-    hidden = call(key_valid=valid)
-    assert hidden.tobytes() == call(pairwise_mask=seen).tobytes()
-    assert hidden.tobytes() != call().tobytes()
+    def full(model):
+        return jax.jit(lambda params, ids: model.apply(
+            params, ids, attention_key_valid=hidden(*ids.shape))[:, prompt - 1:])
+
+    assert_as_exact(jax.jit(blocked), full(model), drawn(model, batch=4, length=length), label,
+                    seeds=SEEDS[label], truth_fn=full(float64(model)))
 
 
 @attending("reference")
