@@ -331,6 +331,10 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
                     and isinstance(numerics := training.get("numerics"), dict)):
                 saved = {**saved, "teacher_recipe": numerics.get("low_precision")}
             saved = predated(saved, now)
+        case None:
+            # A step saved before Dew recorded its training states none of it, each setting read as such a
+            # run's (`predated`): only those whose value then is known compare.
+            dropped, saved = [], predated({}, now)
         case _:
             dropped, saved = [], training
     return (differing_records(None, None, saved, now) + dropped
@@ -340,15 +344,18 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
 def predated(saved: JSON, now: JSON) -> JSON:
     """`saved`, an objective's training record, with each setting a record written before it states none of
     read as the value such a run had (`dew.objectives.lm.objective.RECORDED_SINCE`), where this run's record
-    states it, at every depth of it (a distillation's student's), so a resume setting it otherwise is another
-    computation and one leaving it as it was resumes."""
+    states it, at every depth of it (a distillation's student's, one the record predates whole alike), so a
+    resume setting it otherwise is another computation and one leaving it as it was resumes."""
     from dew.objectives.lm.objective import RECORDED_SINCE
 
     if not (isinstance(saved, dict) and isinstance(now, dict)):
         return saved
     held = {name: predated(value, now[name]) if name in now else value for name, value in saved.items()}
+    # A record holding none of an objective this run's holds predates its settings as a whole.
+    nested = {name: predated({}, value) for name, value in now.items()
+              if isinstance(value, dict) and name not in held and name not in RECORDED_SINCE}
     return {**{name: RECORDED_SINCE[name] for name in now.keys() & RECORDED_SINCE.keys() - held.keys()},
-            **held}
+            **{name: value for name, value in nested.items() if value}, **held}
 
 
 def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",

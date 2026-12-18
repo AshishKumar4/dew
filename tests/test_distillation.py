@@ -399,14 +399,18 @@ def test_a_run_resumes_a_checkpoint_whose_teacher_ran_its_own_passes_and_no_othe
         trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100)
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["no weighting", "no training"])
 @pytest.mark.parametrize("distilled", [False, True], ids=["its own", "a distillation's student's"])
 def test_a_checkpoint_recording_no_weighting_of_its_targets_resumes_unweighed_and_refuses_a_weighing(
-        tmp_path, monkeypatch, distilled):
+        tmp_path, monkeypatch, distilled, recorded):
     """A checkpoint whose training record states no weighting of its targets (`token_weights`), as one a Dew
-    wrote before records stated it, of a language model's loss or of a distillation's student's, resumes a
-    run that weighs none and refuses one weighing its targets by their probability (`ProbabilityWeights`) as
-    another computation (row 17658's review: a record stating none was compared on no key both held, and a
-    run weighing its targets resumed it)."""
+    wrote before records stated it, of a language model's loss or of a distillation's student's, or that
+    holds no training record at all, as one a Dew wrote before it recorded any, resumes a run that weighs
+    none and refuses one weighing its targets by their probability (`ProbabilityWeights`) as another
+    computation (row 17658's reviews: a record stating none was compared on no key both held, and a record
+    held by none on no key at all, and a run weighing its targets resumed it)."""
+    import dew.checkpoints
+    from dew.checkpoints._step_records import step_record
     from dew.objectives.base import Objective
     from dew.objectives.lm import ProbabilityWeights
 
@@ -424,10 +428,17 @@ def test_a_checkpoint_recording_no_weighting_of_its_targets_resumes_unweighed_an
         written = Objective.training_record(self)
         return {name: value for name, value in written.items() if name != "token_weights"}
 
+    def unrecorded(*fields) -> dict:
+        return {name: value for name, value in step_record(*fields).items() if name != "training"}
+
     tokens = {TEXT_KEY: jax.random.randint(jax.random.key(1), (jax.device_count(), 9), 1, 64, jnp.int32)}
     with monkeypatch.context() as patched:
-        patched.setattr(LMObjective, "training_record", earlier)
+        if recorded:
+            patched.setattr(LMObjective, "training_record", earlier)
+        else:
+            patched.setattr(dew.checkpoints, "step_record", unrecorded)
         trainer().fit(fixed(tokens), steps=1, checkpoint_every=1, log_every=100)
+    assert (Checkpoints(str(tmp_path)).training(1) is None) is not recorded
     with pytest.raises(ValueError):
         trainer(ProbabilityWeights()).fit(fixed(tokens), steps=2, resume="require", log_every=100)
     assert int(trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100).step) == 2
