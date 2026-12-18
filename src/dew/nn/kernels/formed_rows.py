@@ -12,13 +12,16 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Sequence
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
 
 from . import tuning
 from .templates.hooks import Hook
+
+if TYPE_CHECKING:
+    from .templates import rows as row_engine
 
 KINDS = {("rows", "parts", "columns"): "rows", ("rows", "parts"): "values",
          ("rows", "parts", "parts"): "pairs", ("rows", "columns"): "tile", ("rows",): "value"}
@@ -136,13 +139,13 @@ class Tile:
     """How a hooked row launch stores one of its consumers' outputs (`stored_as`' layout, `layout`): its
     hook's tiles a part as they are, in `dtype`, the streams' shape. The one description its write
     (`written`), its tiles' reduction (`laid`), its slot among the launch's outputs (`along`: a sum along
-    the row, else a written output) and its logical shape (`shape`) are read from."""
+    the row, else a written output) and its logical shape (`logical`) are read from."""
 
     dtype: str
     along: ClassVar[bool] = False
     """Whether the launch sums it along each part's row (`rows.reduce_rows`' `along`), else writes it."""
 
-    def written(self, parted: bool, parts: int):
+    def written(self, parted: bool, parts: int) -> "jnp.dtype | row_engine.Parted | row_engine.Along":
         """How the launch writes it (`rows.reduce_rows`' `dtypes`, or its `along`'s `rows.Along`): a dtype's
         tile a part (`rows.Parted`) where its rows are `parted` of `parts` streams."""
         from .templates import rows
@@ -150,11 +153,11 @@ class Tile:
         del parts
         return rows.Parted(jnp.dtype(self.dtype)) if parted else jnp.dtype(self.dtype)
 
-    def laid(self, tiles: tuple):
+    def laid(self, tiles: tuple) -> tuple | jax.Array:
         """Its hook's `tiles` a part as the launch writes or sums them."""
         return tiles
 
-    def shape(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
+    def logical(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
         """Its logical shape over streams `[*lead, parts, width]`."""
         return (*lead, parts, width)
 
@@ -165,14 +168,14 @@ class Row(Tile):
     cotangents times their weights): the hook's tiles a part summed in fp32, rounded once to `dtype` as the
     launch stores it, one tile a row."""
 
-    def written(self, parted: bool, parts: int):
+    def written(self, parted: bool, parts: int) -> "jnp.dtype | row_engine.Parted | row_engine.Along":
         del parted, parts
         return jnp.dtype(self.dtype)
 
-    def laid(self, tiles: tuple):
+    def laid(self, tiles: tuple) -> tuple | jax.Array:
         return functools.reduce(jnp.add, (tile.astype(jnp.float32) for tile in tiles))
 
-    def shape(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
+    def logical(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
         return (*lead, width)
 
 
@@ -184,13 +187,13 @@ class RowSums(Tile):
 
     along: ClassVar[bool] = True
 
-    def written(self, parted: bool, parts: int):
+    def written(self, parted: bool, parts: int) -> "jnp.dtype | row_engine.Parted | row_engine.Along":
         from .templates import rows
 
         del parted
         return rows.Along(jnp.dtype(self.dtype), parts)
 
-    def shape(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
+    def logical(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
         return (*lead, parts)
 
 

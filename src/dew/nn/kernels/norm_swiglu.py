@@ -1400,7 +1400,7 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         side_parts=roles, formed=made)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
-            tuple(out.reshape(formed_rows.layout(each).shape(tuple(lead), parts, width))
+            tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
                   for out, each in zip(fused[0], stored_as, strict=True)) if fused else ())
 
 
