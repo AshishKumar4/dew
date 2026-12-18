@@ -1,6 +1,7 @@
 """Dew: a GEMM's hooks' side operands (`templates.hooks.Side`) as its launches take them: each checked against
 the launch axes its hook's operands follow (`split`), read at each row by XLA's program (`rows`), squeezed of
-its dimensions of one for a launch (`launchable`), or taken as an output's tiles (`finished`)."""
+its dimensions of one for a launch (`launchable`), or taken as an output's tiles (`finished`); a kernel
+gradient's epilogue's over its gradient (`gradient_sides`, `gradient_whole`)."""
 
 from collections.abc import Callable
 
@@ -131,3 +132,81 @@ def finished(epilogue: Hook) -> tuple[Callable, tuple[jax.Array, ...]]:
         raise ValueError(f"a finished product's epilogue takes side tiles on {LAUNCH_AXES['epilogue']}, not "
                          f"{[side.axes for side in epilogue.sides]}")
     return epilogue.fn, tuple(side.value for side in epilogue.sides)
+
+
+GRADIENT_AXES = (GROUPS, 'rows', 'columns')
+"""A kernel gradient's axes (`gemm.gemm_t`'s `[groups, depth, width]`), its depth its launch's tile's rows."""
+
+
+def gradient_sides(sides: tuple[Side, ...]) -> tuple[tuple, tuple]:
+    """A kernel gradient's epilogue's side operands (`gemm.gemm_t`'s `Hook` sides, each on some of
+    `GRADIENT_AXES` in their order, a dimension each, as `mosaic_tgmm.tgmm` reads its tile's): their arrays
+    and axes; refused (`ValueError`) on any other axes."""
+    for side in sides:
+        axes = tuple(side.axes)
+        if (not axes or len(axes) != side.value.ndim or any(axis not in GRADIENT_AXES for axis in axes)
+                or list(axes) != sorted(axes, key=GRADIENT_AXES.index)):
+            raise ValueError(f"a kernel gradient's epilogue side lies on {GRADIENT_AXES} in order, a "
+                             f"dimension each, not {axes} of shape {side.value.shape}")
+    return tuple(side.value for side in sides), tuple(tuple(side.axes) for side in sides)
+
+
+def gradient_whole(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -> tuple:
+    """A kernel gradient's epilogue's side operands (`gradient_sides`') each broadcast across the whole
+    gradient of `shape` (`[groups, depth, width]`): as XLA's program and a split's runs read them, where a
+    launch reads each tile's."""
+    return tuple(jnp.broadcast_to(jnp.reshape(array, tuple(
+        array.shape[axes.index(name)] if name in axes else 1 for name in GRADIENT_AXES)), shape)
+        for array, axes in zip(arrays, axes_of, strict=True))
+
+
+def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) -> jax.Array:
+    """A kernel gradient's `epilogue` over its whole gradient `sums` (`[groups, depth, width]`) as a launch
+    runs it a tile at a time: each group's matrix one tile, its group axis mapped apart (`jax.vmap`), never
+    merged with its depth, which a mesh may split (`P(None, 'tensor', None)`), and each of its side operands
+    (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`gradient_tile`: a tile, a row's
+    value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735)."""
+    laid = []
+    for whole, axes in zip(gradient_whole(arrays, axes_of, sums.shape), axes_of, strict=True):
+        rowed, columned = _held(axes)
+        laid.append(whole if rowed and columned else whole[:, :, 0] if rowed else whole[:, 0, :])
+    return jax.vmap(epilogue)(sums, *laid)
+
+
+def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
+    """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
+    gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
+    or a column's a column (row 17735)."""
+    rowed, columned = _held(axes)
+    return tile if rowed and columned else (tile[0],) if rowed else (tile[1],)
+
+
+def _held(axes: tuple) -> tuple[bool, bool]:
+    """Whether a kernel gradient's epilogue side on `axes` holds a value a row and a value a column of its
+    hook's tile (`axes.hook_axes`)."""
+    held = side_axes_of.hook_axes(axes)
+    return bool({'rows', GROUPS} & set(held)), 'columns' in held
+
+
+def matrix_sides(sides: tuple[Side, ...], shape: tuple[int, ...]) -> tuple[tuple, tuple] | None:
+    """A matrix's cotangent's sides (`Side(array, dims)`, `dims` the dimensions of the matrix of `shape`,
+    `[depth, width]` or `[groups, depth, width]`, it spans in order; none, a scalar's) as its kernel
+    gradient's epilogue reads them (`gradient_sides`' arrays and axes, `GRADIENT_AXES` by the matrix's
+    dimensions, a scalar a value each column, a predicate's or an integer's as int32 and a narrow float's as
+    fp32, which a launch stages: `hooks.MatrixCotangent` casts each back); None where one spans other
+    dimensions or other extents."""
+    names = GRADIENT_AXES[len(GRADIENT_AXES) - len(shape):]
+    arrays, axes_of = [], []
+    for side in sides:
+        dims = tuple(side.axes)
+        if not dims and side.value.ndim == 0:
+            staged = jnp.float32 if jnp.issubdtype(side.value.dtype, jnp.floating) else jnp.int32
+            arrays.append(jnp.broadcast_to(side.value.astype(staged), (shape[-1],)))
+            axes_of.append(('columns',))
+            continue
+        if (list(dims) != sorted(set(dims)) or any(dim not in range(len(shape)) for dim in dims)
+                or tuple(side.value.shape) != tuple(shape[dim] for dim in dims)):
+            return None
+        arrays.append(side.value)
+        axes_of.append(tuple(names[dim] for dim in dims))
+    return tuple(arrays), tuple(axes_of)

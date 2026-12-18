@@ -142,22 +142,52 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     return lambda *args: _with_committed(dispatched, *args)
 
 
+def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, tuple, tuple[int, ...]]:
+    """A vmapped dense kernel gradient's epilogue's side operands as the grouped launch its fold runs takes
+    them (`batched_gemm_t`): each a mapped matrix's (`mapped`, its batch axis leading) on the folded
+    gradient's groups, its axes led by 'groups' (its own one group, where it states it, its batch's); each
+    shared one whole, as it is. Last, the places of the mapped column vectors, whose group the launch hands
+    a tile of (its rows alike), which the matrix's own call handed a column (`folded_epilogue`)."""
+    folded, laid, columned = [], [], []
+    for at, (array, axes, held) in enumerate(zip(arrays, axes_of, mapped, strict=True)):
+        if held and 'groups' in axes:
+            array = array.reshape(-1, *array.shape[2:])
+        elif held and tuple(axes) == ('columns',):
+            columned.append(at)
+        folded.append(array)
+        laid.append(('groups', *axes) if held and 'groups' not in axes else tuple(axes))
+    return tuple(folded), tuple(laid), tuple(columned)
+
+
+def folded_epilogue(epilogue, columned: tuple[int, ...]):
+    """A vmapped dense kernel gradient's `epilogue` as its fold's grouped launch calls it: each side at
+    `columned` (`_folded_sides`) its tile's first row, the column the matrix's own call handed it, so the
+    epilogue sees each side at the rank it was written for (row 17738)."""
+    return epilogue if not columned else functools.partial(_columns_restored, epilogue, columned)
+
+
+def _columns_restored(epilogue, columned: tuple[int, ...], acc, *sides):
+    return epilogue(acc, *(side[0] if at in columned else side for at, side in enumerate(sides)))
+
+
 def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Callable, *, dense: bool,
-                   prologue: tuple = (None, ())) -> Callable:
+                   prologue: tuple = (None, ()), epilogue_axes: tuple = ()) -> Callable:
     """Wrap `_gemm_t`'s dispatched call with `custom_vmap` so vmapped dense kernel gradients fold into one
     grouped `gemm_t` launch (row 6104) where its `prologue` (and its sides' axes) may be called at the
-    folded rows (`_folded_hook`, `batched_gemm`'s rule); unfolded otherwise."""
+    folded rows (`_folded_hook`, `batched_gemm`'s rule), its epilogue's sides (`epilogue_axes`) folded too:
+    one a mapped matrix's each group's, one shared whole (`_folded_sides`, row 17738); unfolded otherwise."""
     hook, hook_axes = prologue
     @jax.custom_batching.custom_vmap
-    def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables):
-        return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables)
+    def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays):
+        return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
 
     @dispatched.def_vmap
-    def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, tables):
-        args = (lhs, rhs, group_sizes, prologue_arrays, tables)
+    def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, tables,
+                  epilogue_arrays):
+        args = (lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
         if not any(jax.tree.leaves(in_batched)):
             return dispatch_fn(*args), False
-        lhs_b, rhs_b, sizes_b, pro_b, _ = in_batched
+        lhs_b, rhs_b, sizes_b, pro_b, _, epilogue_b = in_batched
         if dense and not sizes_b and all(table is None for table in tables):
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each)
@@ -165,7 +195,9 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
                 sizes_in = np.full((axis_size,), rows_each, np.int32)
-                return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, dense=False)[:, None, :, :], True
+                after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
+                return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, after,
+                                  dense=False)[:, None, :, :], True
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, dense=dense)
 
     return lambda *args: _with_committed(dispatched, *args)

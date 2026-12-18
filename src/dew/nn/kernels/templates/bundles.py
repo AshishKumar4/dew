@@ -109,9 +109,10 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
     # walk also over a pair (`placed.PAIRED_KEYS`; at 64 key rows a CTA, `placed.PAIRED_KEYS_64`, a walked
     # launch's alone, never another's). A launch stating neither takes the next issuer. A launch
     # stating its accumulators also takes the pair (`mosaic_sm100.PAIR`, a cluster of two each product spans),
-    # by its tile's config, after the one CTA's.
+    # by its tile's config, after the one CTA's, and one CTA's 64-row tiles (`mosaic_sm100.RINGS_64`).
     mosaic_sm100.RINGS.name: (Composition(lambda dtype: mosaic_sm100.RINGS, lambda launch: launch.stated),
                               Composition(lambda dtype: mosaic_sm100.PAIR, lambda launch: launch.stated),
+                              Composition(lambda dtype: mosaic_sm100.RINGS_64, lambda launch: launch.stated),
                               Composition(lambda dtype: mosaic_sm100.CHUNKS,
                                           lambda launch: launch.scoped and not launch.stated),
                               Composition(lambda dtype: placed.ROWS,

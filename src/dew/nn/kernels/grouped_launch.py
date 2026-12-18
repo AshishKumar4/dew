@@ -183,6 +183,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         return admitted(hooks, epilogue=self.binds_epilogue(ba))
 
     ROWS: ClassVar[tuple[str, ...]]
+    TOKEN_SIDES: ClassVar[tuple[str, ...]] = ('prologue_operands', 'epilogue_operands')
+    """The hooks' side operands whose 'rows' are the tokens' (`keyed` buckets them with the tokens): a
+    product's prologue's and epilogue's; a kernel gradient's prologue's alone, its epilogue's 'rows' the
+    gradient's depth (row 17737)."""
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's
     `tokens` and `cotangent`."""
 
@@ -278,7 +282,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         hooks = ba.arguments.get('hooks', NO_HOOKS)
         for name, axes_of in (('prologue_operands', hooks.prologue_axes),
                               ('epilogue_operands', hooks.epilogue_axes)):
-            if name in arguments:
+            if name in arguments and name in self.TOKEN_SIDES:
                 arguments[name] = tuple(
                     jax.ShapeDtypeStruct(tuple(rows if axis == 'rows' else extent
                                                for axis, extent in zip(axes, side.shape, strict=True)),
