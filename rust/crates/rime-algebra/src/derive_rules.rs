@@ -986,7 +986,8 @@ pub fn decoupled_ruleset(rescaling: bool) -> RulesetSpec {
         slotted,
     ];
 
-    let forms: [(Expr, Expr, Option<(Expr, Expr)>); 3] = [
+    type SteppedForm = (Expr, Expr, Option<(Expr, Expr)>);
+    let forms: [SteppedForm; 3] = [
         (
             x.clone().term_reduce(Expr::str_lit("sum"), axes.clone(), p.clone()),
             x.clone()

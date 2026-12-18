@@ -95,9 +95,11 @@ def neg(a: Iv) -> Iv:
 
 
 def mul(a: Iv, b: Iv) -> Iv:
-    """The exact products' range, outward but where it is an exact zero."""
-    ends = np.stack(np.broadcast_arrays(a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi))
-    lo, hi = ends.min(0), ends.max(0)
+    """The exact products' range, outward but where it is an exact zero: its four ends' least and greatest
+    taken pairwise, no stack of them copied (a witness's every tile product)."""
+    ends = (a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi)
+    lo = np.minimum(np.minimum(ends[0], ends[1]), np.minimum(ends[2], ends[3]))
+    hi = np.maximum(np.maximum(ends[0], ends[1]), np.maximum(ends[2], ends[3]))
     return Iv(np.where(lo == 0, lo, np.nextafter(lo, -np.inf)),
               np.where(hi == 0, hi, np.nextafter(hi, np.inf)))
 

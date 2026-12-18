@@ -255,3 +255,35 @@ def on_a_v5e():
     with on_the_host(), generation.assumed("v5e"), jax.sharding.use_abstract_mesh(
             AbstractMesh((1,), ("data",), abstract_device=device)):
         yield
+
+
+def pulled_across_forms(fn, primals: tuple, cotangent) -> dict:
+    """`fn`'s pullback of `cotangent` at `primals`, formed (`jax.vjp`) under each of the run's forms
+    (`numerics.Numerics.forms`) and called under each, as a program calls a pullback wherever it holds it:
+    `{(formed, called): gradients}`."""
+    from dew.nn.numerics import Numerics
+
+    found = {}
+    for formed in ("fast", "accurate"):
+        with generation.run_precision(Numerics(forms=formed)):
+            _, pullback = jax.vjp(fn, *primals)
+        for called in ("fast", "accurate"):
+            with generation.run_precision(Numerics(forms=called)):
+                found[formed, called] = jax.device_get(pullback(cotangent))
+    return found
+
+
+def assert_pulled_as_formed(found: dict) -> None:
+    """Each pullback of `pulled_across_forms` the one its primal's forms give, bit for bit, wherever it is
+    called; the two forms' pullbacks apart, so the check reads a difference the forms make."""
+    import numpy as np
+
+    def leaves(key):
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(found[key])]
+
+    for formed, other in (("fast", "accurate"), ("accurate", "fast")):
+        for got, want in zip(leaves((formed, other)), leaves((formed, formed)), strict=True):
+            np.testing.assert_array_equal(got, want, err_msg=f"formed {formed}, called {other}")
+    assert any(not np.array_equal(fast, accurate) for fast, accurate in
+               zip(leaves(("fast", "fast")), leaves(("accurate", "accurate")), strict=True)), (
+        "the forms' pullbacks agree: the draw reads no difference they make")

@@ -328,7 +328,7 @@ def stored(name: str, region: terms.Region, params_from: int, literals_from: int
     try:
         record = record_of(region, params_from, literals_from, shapes_from, encoded)
         written(name, record)
-    except (Unstated, OSError) as unstated:
+    except (Unstated, OSError, _rime.StoreTornError) as unstated:
         _log.info("a derivation not stored: %s", unstated)
         records.record_stored("unstorable")
         return record

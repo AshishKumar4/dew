@@ -121,37 +121,43 @@ def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_re
         before.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
 
 
-class _Counted(_Drawn):
-    """A policy's draws that take a count of a looped policy's passes, drawn as every pass is drawn (the
-    tests' policy loops none)."""
-
-    def __call__(self, inputs, max_new_tokens, /, *, key, sampling, loop_passes=None):
-        del loop_passes
-        return self.bound(inputs, max_new_tokens, key=key, sampling=sampling)
-
-
-class _CountedPolicy(_Policy):
-    """A policy whose draws take a count (`_Counted`)."""
-
-    def bind(self, variables, progress):
-        return _Counted(self.policy.bind(variables, progress))
-
-
 def test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_and_recovered(tmp_path):
-    """A journaled cohort collected at a count of a looped policy's passes (`Snapshot.loop_passes`) records
-    that count on each of its episodes' actions, as collected and as its journal recovers them (row 17699:
-    each action stated every pass, its count dropped where the draw was read)."""
+    """A journaled cohort of a looped policy (`LoopedToolPolicy`) collected at a count of its passes
+    (`Snapshot.loop_passes`) draws each action as the policy whose loop runs that many passes draws it at
+    every pass, another draw than every pass's, and records that count on each of its episodes' actions, as
+    collected and as its journal recovers them (row 17699: each action stated every pass, its count dropped
+    where the draw was read; row 17776: a policy looping none dropped the count it was handed, so a draw
+    taking none passed)."""
     import contextlib
     import json
     import sqlite3
 
+    from tool_policy import LoopedToolPolicy
+
+    from dew.inference import TextGeneration
+    from dew.nn.backbones.decoder_stack import Loop
+
+    def drawn(episodes) -> tuple:
+        return tuple((transition.action.tokens, transition.action.behavior_log_probs)
+                     for episode in episodes for transition in episode.transitions)
+
+    looped = LoopedToolPolicy()
     trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)))
-    counting = replace(collector, policy=_CountedPolicy(collector.policy))
-    snapshot = replace(cohort_snapshot(trainer.initial_state()), loop_passes=2)
+    state = trainer.initial_state()
+
+    def policy(model) -> TextGeneration:
+        return TextGeneration(model, state.variables)
+
+    counting = replace(collector, policy=policy(looped))
+    snapshot = replace(cohort_snapshot(state), loop_passes=2)
     live = counting.episodes(snapshot, [Task("31")], GROUPS)
     recovered = counting.episodes(snapshot, [Task("31")], GROUPS)
     assert {transition.action.loop_passes for episode in live for transition in episode.transitions} == {2}
     assert recovered == live
+    _, two = build(environment(), policy=policy(looped.clone(loop=Loop(2))))
+    _, every = build(environment(), policy=policy(looped))
+    assert drawn(live) == drawn(collect(two, state))
+    assert drawn(live) != drawn(collect(every, state))
     # Its journal as a Dew before draws stated their count wrote it, each action stating none: recovered at
     # the cohort's count (row 17699's review: they were read back at every pass).
     with contextlib.closing(sqlite3.connect(next(tmp_path.rglob("*.sqlite")))) as connection, connection:

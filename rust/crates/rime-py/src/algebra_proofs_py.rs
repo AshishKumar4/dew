@@ -597,6 +597,14 @@ fn algebra_transfer_equation_proof(
     Ok((b, PyApart { inner: a }))
 }
 
+type PyNanGuardTuple<'a> = (
+    PyRef<'a, PyApart>,
+    Option<Magnitude>,
+    PyRef<'a, PyApart>,
+    Option<Magnitude>,
+    bool,
+);
+
 #[pyfunction]
 #[pyo3(signature = (
     op_tag,
@@ -616,13 +624,7 @@ fn algebra_refine_equation_proof(
     out_dtype: Option<&str>,
     src_apart: Option<PyRef<'_, PyApart>>,
     select_false_apart: Option<PyRef<'_, PyApart>>,
-    nan_guard: Option<(
-        PyRef<'_, PyApart>,
-        Option<Magnitude>,
-        PyRef<'_, PyApart>,
-        Option<Magnitude>,
-        bool,
-    )>,
+    nan_guard: Option<PyNanGuardTuple<'_>>,
     src_is_logistic: bool,
 ) -> PyResult<(Option<Magnitude>, PyApart)> {
     let op = proofs::RefineProofOp::from_tag(op_tag).map_err(val_err)?;
