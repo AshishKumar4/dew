@@ -1384,7 +1384,8 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
 
             single = read(0) if tiles == 1 else None
             zero = gpu.layout_cast(jnp.zeros(columns, jnp.float32), blocked)
-            accumulated = (tuple(summed(single, values)) if single is not None
+            # One tile's summands each staged as it is made; several tiles' summed into their accumulators.
+            accumulated = (summed(single, values) if single is not None
                            else lax.fori_loop(0, tiles, summing_tile, (zero,) * walk.sums))
             totals = scan.summed_together(accumulated, exchanged, interpret=bool(interpret))
             # Its kept values from the row's sums alone, summed in registers.
@@ -1410,20 +1411,11 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
                 assert kept_ref is not None  # a walk keeping values writes them
                 kept_ref[program, k] = value
 
-        # Every program's whole trips, then the first `rest` programs' one row more.
+        # Every program's whole trips and the first `rest` programs' one row more: its loop's bound its own,
+        # uniform across its threads, every row a marked step (no branch a count cannot see into).
         whole_trips, rest = divmod(size, programs)
-        started = tuple(jnp.float32(0.0) for _ in range(kept))
-        sums = lax.fori_loop(0, whole_trips, step, started) if whole_trips else started
-        if rest:
-            @pl.when(program < rest)
-            def last_row():
-                keep(step(whole_trips, sums))
-
-            @pl.when(program >= rest)
-            def no_last_row():
-                keep(sums)
-        else:
-            keep(sums)
+        trips = whole_trips + (program < rest).astype(jnp.int32) if rest else whole_trips
+        keep(lax.fori_loop(0, trips, step, tuple(jnp.float32(0.0) for _ in range(kept))))
 
         def flush(c, _) -> None:
             for t, (out, place) in enumerate(slots):
@@ -1498,7 +1490,7 @@ class _Columns:
         """A row's summands each summed along the tile, written at its tile's sums: on the warpgroups all
         through one exchange (`scan.summed_together`, `exchanged`), one barrier pair a row."""
         if self.direct:
-            for k, total in enumerate(scan.summed_together(tuple(summands), exchanged, interpret=interpret)):
+            for k, total in enumerate(scan.summed_together(summands, exchanged, interpret=interpret)):
                 ref[row, tile, k] = total
             return
         for k, summand in enumerate(summands):

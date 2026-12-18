@@ -339,16 +339,18 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
                          "partial offset", scaled=8e-3)
 
 
-def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count():
-    """An anchored read's forward (one row walk, `rows.row_walk`) and its reverse's sums (a column walk), each
-    a row's sums (each source's square and query dot, and their cotangents' sums) exchanged together
-    (`scan.summed_together`), compiled for a compile-only B300: each launch's warpgroup barriers (`BAR.SYNC`)
-    as many over four sources as over two, where a barrier pair a sum grew with them; its forward one launch,
-    no sums launch of its own (row 17647)."""
+@pytest.mark.parametrize("shared", [False, True], ids=["a batch row's weights", "every row's weights"])
+def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(shared):
+    """An anchored read's forward and reverse compiled for a compile-only B300, each walk's row sums (each
+    source's square and query dot, and their cotangents' sums) exchanged together (`scan.summed_together`):
+    its forward one row walk (`rows.row_walk`), no sums launch of its own; its reverse a batch row's weights'
+    sums column walk and map, or every row's weights' one row walk. Each summing launch's warpgroup barriers
+    (`BAR.SYNC`) as many over four sources as over two, where a barrier pair a sum grew with them (row
+    17647)."""
     from dew.nn.kernels.templates import sass
 
     def barriers(sources: int) -> dict[str, int]:
-        values, at, operands = _operands("anchored", lead=(64,), width=WIDTH, sources=sources, shared=True)
+        values, at, operands = _operands("anchored", lead=(64,), width=WIDTH, sources=sources, shared=shared)
         specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
         read = _read("anchored", at, operands, stream=False, interpret=None)
 
@@ -356,11 +358,11 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count()
             def loss(sources, queries):
                 out, = read(sources, queries, operands["starts"], operands["bias"], operands["known"])
                 return jnp.sum(out)
-            return jax.grad(loss, argnums=(0, 1))(sources, operands["queries"])
+            return jax.value_and_grad(loss, argnums=(0, 1))(sources, operands["queries"])
 
         with generation.assumed("sm103"), refusals.scope():
             executable = lowered_for(step, specs, "sm103").compile()
-        counted = {}
+        counted: dict[str, int] = {}
         for binary, elf in assembled.carried_entries(assembled.executable_thunks(executable)):
             listing = sass.sass_listing(elf)
             assert listing is not None
@@ -369,7 +371,10 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count()
         return counted
 
     two, four = barriers(2), barriers(4)
-    assert set(two) == set(four) == ROW_LAUNCHES and two == four, (two, four)
+    summing = {"mixed_anchored", "mixed_anchored_reverse" if shared else "mixed_anchored_reverse_sums"}
+    launched = {"mixed_anchored", "mixed_anchored_reverse"} if shared else ROW_LAUNCHES
+    assert set(two) == set(four) == launched, (two, four)
+    assert {name: two[name] for name in summing} == {name: four[name] for name in summing}, (two, four)
 
 
 def test_a_mixed_reads_walk_counts_every_row_it_walks():
