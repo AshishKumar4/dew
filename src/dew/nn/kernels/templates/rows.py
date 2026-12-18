@@ -920,7 +920,7 @@ def _wave(target, size: int, width: int, period: int, columns: int, live: int, s
     residue's share of them; a reverse's grid its config states (`asked`, row 17622: a pinned 1024 clamped to
     one wave changed its partial sums' order unreported), a whole walk's of it."""
     if asked is not None:
-        # A grid a config states (a pin's, a tuner's measured one) launches as stated, where the walk takes it.
+        # A grid a config states (a pin's, a tuner's measured one) launches as stated where the walk takes it.
         found = whole_programs(target, size, width, period, asked, mosaic=mosaic)
         assert found is not None  # a warpgroup walk's (`reduce_rows`' `warpgroup`)
         return found
@@ -1143,7 +1143,8 @@ class _Reduction:
         def step(i, accumulated):
             # A row a walk step (`mosaic.step_index`): emission counts the loop's trip as one, the launch's
             # stated steps the rows.
-            i = mosaic.step_index(i) if self.direct else i
+            # A trip of one walks no loop: its row the program's alone, no step to mark.
+            i = mosaic.step_index(i) if self.direct and not isinstance(i, int) else i
             first = (i * self.groups + group) * self.height * self.period + residue
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
