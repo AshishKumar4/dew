@@ -118,6 +118,114 @@ theorem ucode_inj {p q : UnaryPrim} (h : ucode p = ucode q) : p = q := by
 
 instance : Inhabited UnaryPrim := ⟨.Sign⟩
 
+/-- `binary_code`'s value. -/
+def bcode : BinaryPrim → Std.U8
+  | .Add => 0#u8
+  | .Sub => 1#u8
+  | .Mul => 2#u8
+  | .Div => 3#u8
+  | .Max => 4#u8
+  | .Min => 5#u8
+  | .Atan2 => 6#u8
+  | .Rem => 7#u8
+  | .Nextafter => 8#u8
+  | .Pow => 9#u8
+  | .And => 10#u8
+  | .Or => 11#u8
+  | .Xor => 12#u8
+  | .Fadd => 13#u8
+  | .Fsub => 14#u8
+  | .Fmul => 15#u8
+  | .Rescale => 16#u8
+
+theorem binary_code_eq (p : BinaryPrim) : binary_code p = ok (bcode p) := by
+  cases p <;> rfl
+
+/-- `bcode`'s left inverse. -/
+def binaryOfCode : ℕ → BinaryPrim
+  | 0 => .Add
+  | 1 => .Sub
+  | 2 => .Mul
+  | 3 => .Div
+  | 4 => .Max
+  | 5 => .Min
+  | 6 => .Atan2
+  | 7 => .Rem
+  | 8 => .Nextafter
+  | 9 => .Pow
+  | 10 => .And
+  | 11 => .Or
+  | 12 => .Xor
+  | 13 => .Fadd
+  | 14 => .Fsub
+  | 15 => .Fmul
+  | _ => .Rescale
+
+theorem binaryOfCode_bcode (p : BinaryPrim) : binaryOfCode (bcode p).val = p := by
+  cases p <;> rfl
+
+/-- `compare_code`'s value. -/
+def ccode : ComparePrim → Std.U8
+  | .Lt => 0#u8
+  | .Le => 1#u8
+  | .Eq => 2#u8
+  | .Ne => 3#u8
+  | .Ge => 4#u8
+  | .Gt => 5#u8
+
+theorem compare_code_eq (p : ComparePrim) : compare_code p = ok (ccode p) := by
+  cases p <;> rfl
+
+/-- `ccode`'s left inverse. -/
+def compareOfCode : ℕ → ComparePrim
+  | 0 => .Lt
+  | 1 => .Le
+  | 2 => .Eq
+  | 3 => .Ne
+  | 4 => .Ge
+  | _ => .Gt
+
+theorem compareOfCode_ccode (p : ComparePrim) : compareOfCode (ccode p).val = p := by
+  cases p <;> rfl
+
+/-- `shaped_code`'s value. -/
+def scode : ShapedPrim → Std.U8
+  | .BroadcastInDim => 0#u8
+  | .Reshape => 1#u8
+  | .Transpose => 2#u8
+  | .Squeeze => 3#u8
+
+theorem shaped_code_eq (p : ShapedPrim) : shaped_code p = ok (scode p) := by
+  cases p <;> rfl
+
+/-- `scode`'s left inverse. -/
+def shapedOfCode : ℕ → ShapedPrim
+  | 0 => .BroadcastInDim
+  | 1 => .Reshape
+  | 2 => .Transpose
+  | _ => .Squeeze
+
+theorem shapedOfCode_scode (p : ShapedPrim) : shapedOfCode (scode p).val = p := by
+  cases p <;> rfl
+
+/-- `reduce_code`'s value. -/
+def rcode : ReducePrim → Std.U8
+  | .Sum => 0#u8
+  | .Max => 1#u8
+  | .Min => 2#u8
+
+theorem reduce_code_eq (p : ReducePrim) : reduce_code p = ok (rcode p) := by
+  cases p <;> rfl
+
+/-- `rcode`'s left inverse. -/
+def reduceOfCode : ℕ → ReducePrim
+  | 0 => .Sum
+  | 1 => .Max
+  | _ => .Min
+
+theorem reduceOfCode_rcode (p : ReducePrim) : reduceOfCode (rcode p).val = p := by
+  cases p <;> rfl
+
 theorem vlt_len_iff {α : Type} (i : Std.Usize) (v : alloc.vec.Vec α) :
     i < alloc.vec.Vec.len v ↔ i.val < v.length := by
   constructor
@@ -369,21 +477,28 @@ theorem term_ty (o : Option (alloc.vec.Vec Std.Usize)) (d : Std.U32) :
       ty = (o.map vdims).map fun dims => .term (dims, d.val) := by
   cases o <;> rfl
 
+theorem names_str_spec (ip : Slice Std.Usize) (s : Std.U32) (h : 0 < ip.length) :
+    names_str ip s ⦃ b => b = decide (s.val < ip.length - 1) ⦄ := by
+  unfold names_str
+  simp only [lift, bind_ok]
+  have h1 : 1 ≤ (Slice.len ip).val := by
+    rw [Slice.len_val]; omega
+  step as ⟨i2, hi2⟩
+  rw [Slice.len_val] at hi2
+  simp only [decide_eq_decide]
+  rw [UScalar.lt_equiv, u32_usize, hi2]
+
 theorem str_atom_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.length) :
     str_atom dag s ⦃ r =>
       r = if s.val < dag.str_indptr.length - 1 then .Ok .Str else .Err .Str ⦄ := by
   unfold str_atom
-  simp only [lift, bind_ok]
-  have h1 : 1 ≤ (alloc.vec.Vec.len dag.str_indptr).val := by
-    rw [alloc.vec.Vec.len_val]; omega
-  step as ⟨i2, hi2⟩
-  rw [alloc.vec.Vec.len_val] at hi2
+  step with names_str_spec (alloc.vec.Vec.deref dag.str_indptr) s (by rw [deref_length]; exact h)
+    as ⟨b, hb⟩
+  rw [deref_length] at hb
   by_cases hl : s.val < dag.str_indptr.length - 1
-  · rw [if_pos' ((UScalar.lt_equiv _ _).mpr (by rw [u32_usize, hi2]; exact hl)), if_pos' hl]
+  · rw [if_pos' (by rw [hb]; exact decide_eq_true hl), if_pos' hl]
     simp only [WP.spec_ok]
-  · rw [if_neg' (fun e => hl (by
-        have := (UScalar.lt_equiv _ _).mp e; rwa [u32_usize, hi2] at this)),
-      if_neg' hl]
+  · rw [if_neg' (by rw [hb]; exact fun e => hl (of_decide_eq_true e)), if_neg' hl]
     simp only [WP.spec_ok]
 
 theorem convert_target_eq (p : ParamContract) :

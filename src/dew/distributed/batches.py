@@ -29,7 +29,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _position
 from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, stop_at_exit
-from dew.batch import Batch
+from dew.batch import ROW_COUNTS, Batch
 from dew.data.dataset import (
     Budgeted,
     Checkpointable,
@@ -112,9 +112,13 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
     `activation_batch` (`batch_axes`): data, expert and fsdp by default. A
     leaf of rank 2 or 3 holds a sequence per row: token ids, segment ids,
     positions, encoded tokens. Its second dimension splits over the sequence
-    axis when the mesh has one that divides it, and otherwise stays whole,
-    the way `logical_spec` drops a name no dimension can split. An image or
-    a video is not a sequence, so only its rows split.
+    axis when the mesh has one of more than one device that divides it, and
+    otherwise stays whole, the way `logical_spec` drops a name no dimension
+    can split and an axis of one device (which splits nothing, where an
+    Explicit one would type every token leaf as split; row 17460). An image or
+    a video is not a sequence, so only its rows split, nor a row's counts the
+    trainer holds beside it (`ROW_COUNTS`: a row's two-word token count, which
+    a sequence axis of two devices split; row 17460).
 
     This only decides placement and never changes values. Until a model
     constrains its attention to the sequence axis, a sequence split here is
@@ -122,18 +126,22 @@ def batch_shardings(mesh: Mesh | AbstractMesh, batch: Batch) -> Placement[Batch]
     already a global array costs no transfer.
     """
     rows = batch_axes(mesh) or None
-    sequence = SEQUENCE_AXIS if SEQUENCE_AXIS in mesh.axis_names else None
     sequence_size = mesh.shape.get(SEQUENCE_AXIS, 1)
+    sequence = SEQUENCE_AXIS if sequence_size > 1 else None
 
-    def leaf_sharding(leaf):
+    def leaf_sharding(path, leaf):
         shape = np.shape(leaf)
         if not shape:
             return NamedSharding(mesh, P())
-        if sequence is not None and len(shape) in (2, 3) and shape[1] % sequence_size == 0:
+        counts = bool(path) and isinstance(path[0], jax.tree_util.DictKey) and path[0].key in ROW_COUNTS
+        if sequence is not None and not counts and len(shape) in (2, 3) and shape[1] % sequence_size == 0:
             return NamedSharding(mesh, P(rows, sequence))
         return NamedSharding(mesh, P(rows))
 
-    return jax.tree.map(leaf_sharding, batch)
+    if sequence is None:
+        # Nothing splits but rows: no leaf's field read.
+        return jax.tree.map(lambda leaf: leaf_sharding((), leaf), batch)
+    return jax.tree_util.tree_map_with_path(leaf_sharding, batch)
 
 
 def _placed_rows(mesh: Mesh) -> Callable[[tuple[int, ...]], tuple[int, ...]]:

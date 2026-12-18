@@ -11,7 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime.algebra import ProgramBuilder, RawSExpr, shape_sexpr
+import _rime
+from dew._rime.algebra import NodeArg, TypedJobBuilder, func_id
 from dew.algebra import terms
 from dew.algebra.terms import Term
 
@@ -39,7 +40,7 @@ def may_have_moments(region: terms.Region) -> bool:
     return len(sum_reduces) >= 2 and has_div and has_sub
 
 
-def emit_moment_facts(builder: ProgramBuilder, region: terms.Region) -> None:
+def emit_moment_facts(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits parameter, term, and literal facts read exclusively by `moment_walking`."""
     layouts = region.layouts
     for index, (primitive, params) in enumerate(region.params):
@@ -76,12 +77,16 @@ def emit_moment_facts(builder: ProgramBuilder, region: terms.Region) -> None:
             builder.emit_relation("positive_guard", literal)
 
 
-def register_moment_resources(session, builder: ProgramBuilder, region: terms.Region,
-                              reductions: tuple[Term, ...]) -> None:
+def register_moment_resources(
+    session: _rime.RimeNativeSession,
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    reductions: tuple[Term, ...],
+) -> None:
     """Registers the moment rules' resources (`comp_gt`, `zero_of`, `one_of`, `filled`, `unreduced`) in
     deterministic first-reached order."""
     def registered(
-        func_name: str, args: tuple[int | Term | RawSExpr, ...], primitive, params: dict
+        func_name: str, args: tuple[NodeArg, ...], primitive, params: dict
     ) -> None:
         region.params.append((primitive, params))
         builder.emit_set(func_name, args, len(region.params) - 1)
@@ -97,30 +102,31 @@ def register_moment_resources(session, builder: ProgramBuilder, region: terms.Re
                     region.literals.append(np.asarray(value, dtype))
                     literal = Term.literal(len(region.literals) - 1)
                     region.shaped(literal, ())
-                    builder.emit_set("shape", (literal,), shape_sexpr(()))
+                    builder.emit_set("shape", (literal,), ())
                 held[dtype] = (len(region.literals) - 2, len(region.literals) - 1)
             for rel_name, index in zip(("zero_of", "one_of"), held[dtype], strict=True):
                 builder.emit_set(rel_name, (reduction,), index)
         if (to := tuple(region.shape(reduction))) not in filled_shapes:
             filled_shapes.add(to)
-            registered("filled", (shape_sexpr(to),), jax.lax.broadcast_in_dim_p,
+            registered("filled", (to,), jax.lax.broadcast_in_dim_p,
                        {"shape": to, "broadcast_dimensions": (), "sharding": None})
-    if prog := builder.take_program():
-        session.run(prog)
+    if builder.has_pending():
+        session.ingest_delta(*builder.take_delta())
+    walked_func = func_id("walked")
     lifted: set[tuple[tuple[int, ...], int]] = set()
     for term, extent in list(region.shapes):
         handle = builder.handle_of(term)
         if handle is None:
             continue
-        axis = session.lookup_i64(f"(walked {handle})")
+        axis = session.lookup_i64(walked_func, [handle])
         if axis is None:
             continue
         to = tuple(extent)
         if (to, axis) in lifted:
             continue
         lifted.add((to, axis))
-        registered("unreduced", (shape_sexpr(to), axis), jax.lax.broadcast_in_dim_p,
+        registered("unreduced", (to, axis), jax.lax.broadcast_in_dim_p,
                    {"shape": to, "broadcast_dimensions": tuple(p for p in range(len(to)) if p != axis),
                     "sharding": None})
-    if prog := builder.take_program():
-        session.run(prog)
+    if builder.has_pending():
+        session.ingest_delta(*builder.take_delta())

@@ -517,6 +517,71 @@ theorem slice_children (dag : CheckedDag) (i : ℕ) (s0 s1 : Std.Usize)
     dims ch = childrenOf dag i := by
   simp only [dims, hch, childrenOf, List.slice, ← h0, ← h1, vdims, List.map_take, List.map_drop]
 
+/-- Span `j` of the entries `xs` under well formed spans `ip`, sliced, then handed to `k`. -/
+theorem spanned_bind_spec {α β : Type} [Inhabited α] (ip : alloc.vec.Vec Std.Usize)
+    (xs : alloc.vec.Vec α) (hsp : SpansOk (vdims ip) xs.length) (j : Std.Usize)
+    (hj : j.val + 1 < ip.length) (k : Slice α → Result β) (Q : β → Prop)
+    (hk : ∀ s : Slice α, s.val = xs.val.slice (vdims ip)[j.val]! (vdims ip)[j.val + 1]! →
+      k s ⦃ Q ⦄) :
+    (do
+      let s0 ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) ip j
+      let j1 ← j + 1#usize
+      let s1 ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) ip j1
+      let s ← alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice α) xs
+        { start := s0, «end» := s1 }
+      k s) ⦃ Q ⦄ := by
+  have hipl : ip.length = ip.val.length := rfl
+  have hipv : (vdims ip).length = ip.length := by simp [vdims]
+  have hget : ∀ k, k < ip.length → (ip.val[k]!).val = (vdims ip)[k]! := by
+    intro k hk
+    rw [getElem!_pos ip.val k hk, getElem!_pos (vdims ip) k (by rw [hipv]; omega)]
+    simp [vdims]
+  step with alloc.vec.Vec.index_usize_spec as ⟨s0, hs0⟩
+  step as ⟨j1, hj1⟩
+  step with alloc.vec.Vec.index_usize_spec as ⟨s1, hs1⟩
+  have hs0v : s0.val = (vdims ip)[j.val]! := by
+    rw [← hget j.val (by omega), getElem!_pos ip.val j.val (by omega), hs0]
+  have hs1v : s1.val = (vdims ip)[j.val + 1]! := by
+    rw [← hj1, ← hget j1.val (by omega), getElem!_pos ip.val j1.val (by omega), hs1]
+  have hle : s0.val ≤ s1.val := by
+    rw [hs0v, hs1v]; exact spans_mono hsp _ (by rw [hipv]; omega)
+  have hend : s1.val ≤ xs.length := by
+    rw [hs1v]; exact spans_le_last hsp _ (by rw [hipv]; omega)
+  step with alloc.vec.Vec.index_Range_spec as ⟨s, hs, _⟩
+  exact hk s (by rw [hs, hs0v, hs1v])
+
+/-- Span `j` of the entries `xs` under well formed spans `ip`, sliced. -/
+theorem spanned_spec {α : Type} [Inhabited α] (ip : alloc.vec.Vec Std.Usize) (xs : alloc.vec.Vec α)
+    (hsp : SpansOk (vdims ip) xs.length) (j : Std.Usize) (hj : j.val + 1 < ip.length) :
+    (do
+      let s0 ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) ip j
+      let j1 ← j + 1#usize
+      let s1 ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) ip j1
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice α) xs
+        { start := s0, «end» := s1 }) ⦃ s =>
+      s.val = xs.val.slice (vdims ip)[j.val]! (vdims ip)[j.val + 1]! ⦄ := by
+  have h := spanned_bind_spec ip xs hsp j hj ok
+    (fun s => s.val = xs.val.slice (vdims ip)[j.val]! (vdims ip)[j.val + 1]!)
+    (fun s hs => by rw [WP.spec_ok]; exact hs)
+  simpa only [Std.bind_pure] using h
+
+/-- Node `j`'s children span of a well laid out DAG, sliced: its children. -/
+theorem span_spec (dag : CheckedDag) (hlay : Layout dag) (j : Std.Usize)
+    (hj : j.val < dag.ops.length) :
+    (do
+      let s0 ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        dag.child_indptr j
+      let j1 ← j + 1#usize
+      let s1 ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        dag.child_indptr j1
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize)
+        dag.child_indices { start := s0, «end» := s1 }) ⦃ ch =>
+      dims ch = childrenOf dag j.val ⦄ := by
+  obtain ⟨-, hsp, hlen, -, -⟩ := hlay
+  apply WP.spec_mono (spanned_spec dag.child_indptr dag.child_indices hsp j (by omega))
+  intro ch hch
+  simp only [dims, hch, childrenOf, List.slice, vdims, List.map_take, List.map_drop]
+
 /-- One step of a pass's loop, as both passes' extracted loops take it, `node` the pass's check of
 one node against its children. -/
 def passBody (dag : CheckedDag)

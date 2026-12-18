@@ -225,7 +225,7 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     (row 17288's review: a map over the rows alone gathered every row's vocabulary onto each device; row
     17384: a map over every axis gathered the Auto axis's rows; row 17387: the tied tail's places were found
     by a search a vocabulary scan and a collective a step; row 17468: what it left out was scattered into a
-    mask its shard wide)."""
+    mask its shard wide; row 17660: the check was dropped with the top-p alone's, whose order's cut loops)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.telemetry import hlo
@@ -251,6 +251,30 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     assert not [each.opcode for each in ops if each.opcode in ("while", "scatter")]
 
 
+def _summed_over_shards(jaxpr) -> tuple[int, int]:
+    """The sums over a mesh's shards (`psum`) a call of `jaxpr` runs, those its loops' steps run and the rest
+    apart: a scan's body's as many times as it steps, a branch's the most of its branches', any other
+    program's within it once."""
+    from jax.extend.core import Jaxpr
+
+    looped = once = 0
+    for equation in jaxpr.eqns:
+        name = equation.primitive.name
+        if name.startswith("psum"):
+            once += 1
+        elif name == "scan":
+            looped += equation.params["length"] * sum(_summed_over_shards(equation.params["jaxpr"].jaxpr))
+        else:
+            programs = ([each.jaxpr for each in equation.params["branches"]] if name == "cond"
+                        else [program for value in equation.params.values()
+                              if isinstance(program := getattr(value, "jaxpr", value), Jaxpr)])
+            counts = [_summed_over_shards(program) for program in programs]
+            if counts:
+                taken = max(counts, key=sum) if name == "cond" else tuple(map(sum, zip(*counts, strict=True)))
+                looped, once = looped + taken[0], once + taken[1]
+    return looped, once
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
 def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(rows_axis):
@@ -261,7 +285,10 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
     float32 rounds alike kept apart as `TopP` keeps them, and of bfloat16 rows of one tied score at a top-p
     of zero the last entry kept; its collectives gather no row's vocabulary (row 17469: its sort of the row
     was refused the split axis; its review: the fused filter's every entry a candidate gathered each row's
-    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry)."""
+    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry); and
+    over the shards it sums once a pass of the cut of its scores' order, 8 passes of a float32 order's 32 bits
+    4 at a time, and four times besides, the row's total and its tied tail (row 17592: a halving summed once a
+    bit, each sum after a read of the whole shard; row 17662: a ninth pass cut nothing)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.sampling import Sampling
@@ -281,6 +308,9 @@ def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(
         got = step(rows)
     # Its top-k keeping every entry, `TopP` alone off the mesh.
     _assert_as_in_turn(jax.device_get(got), logits, width, 0.8, "top-p alone, split")
+    with jax.set_mesh(mesh):
+        graph = jax.make_jaxpr(lambda logits: chained(None, logits))(rows)
+    assert _summed_over_shards(graph.jaxpr) == (8, 4), _summed_over_shards(graph.jaxpr)
     ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
 
     # A shard's vocabulary is half the row's: no gather holds as many.

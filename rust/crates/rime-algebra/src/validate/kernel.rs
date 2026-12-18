@@ -640,7 +640,7 @@ pub struct Rejected {
 }
 
 /// Whether `indptr` starts at 0, never decreases, and ends at `len`.
-fn spans_ok(indptr: &[usize], len: usize) -> bool {
+pub(super) fn spans_ok(indptr: &[usize], len: usize) -> bool {
     if indptr.is_empty() || indptr[0] != 0 || indptr[indptr.len() - 1] != len {
         return false;
     }
@@ -805,7 +805,7 @@ fn is_float(k: DtypeKind) -> bool {
     matches!(k, DtypeKind::Float)
 }
 
-fn binary_code(p: BinaryPrim) -> u8 {
+pub(super) fn binary_code(p: BinaryPrim) -> u8 {
     match p {
         BinaryPrim::Add => 0,
         BinaryPrim::Sub => 1,
@@ -827,7 +827,7 @@ fn binary_code(p: BinaryPrim) -> u8 {
     }
 }
 
-fn compare_code(p: ComparePrim) -> u8 {
+pub(super) fn compare_code(p: ComparePrim) -> u8 {
     match p {
         ComparePrim::Lt => 0,
         ComparePrim::Le => 1,
@@ -838,7 +838,7 @@ fn compare_code(p: ComparePrim) -> u8 {
     }
 }
 
-fn unary_code(p: UnaryPrim) -> u8 {
+pub(super) fn unary_code(p: UnaryPrim) -> u8 {
     match p {
         UnaryPrim::Sign => 0,
         UnaryPrim::IntegerPow => 1,
@@ -869,7 +869,7 @@ fn unary_code(p: UnaryPrim) -> u8 {
     }
 }
 
-fn shaped_code(p: ShapedPrim) -> u8 {
+pub(super) fn shaped_code(p: ShapedPrim) -> u8 {
     match p {
         ShapedPrim::BroadcastInDim => 0,
         ShapedPrim::Reshape => 1,
@@ -878,7 +878,7 @@ fn shaped_code(p: ShapedPrim) -> u8 {
     }
 }
 
-fn reduce_code(p: ReducePrim) -> u8 {
+pub(super) fn reduce_code(p: ReducePrim) -> u8 {
     match p {
         ReducePrim::Sum => 0,
         ReducePrim::Max => 1,
@@ -1287,9 +1287,14 @@ fn vec_of(types: &[NodeType], ch: &[usize]) -> Result<NodeType, Fault> {
     }
 }
 
+/// Whether `s` names one of the strings `str_indptr` lays out (laid out, so never empty).
+pub(crate) fn names_str(str_indptr: &[usize], s: u32) -> bool {
+    (s as usize) < str_indptr.len() - 1
+}
+
 /// A string atom: its index names one of the DAG's strings.
 fn str_atom(dag: &CheckedDag, s: u32) -> Result<NodeType, Fault> {
-    if (s as usize) < dag.str_indptr.len() - 1 {
+    if names_str(&dag.str_indptr, s) {
         Ok(NodeType::Str)
     } else {
         Err(Fault::Str)

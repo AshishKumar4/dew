@@ -60,6 +60,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     role_rows = 64
     widest_product = 256
     operands_in_registers = False
+    staged_ordered = True
     products_overlap = True
     in_flight = 1
     retires_register_products = True
@@ -207,12 +208,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         if not (isinstance(acc, state_types.TransformedRef)
                 or isinstance(jax.typeof(acc), state_types.AbstractRef)):
             return super().issued_when(issuing, acc, issue)
-
-        @pl.when(issuing)
-        def _():
-            issuer.predicated(issue)  # into `acc` in place; its returned ref no branch's value
-
-        return acc
+        return issuer.issued_in_place(issuing, acc, issue)
     def read(self, acc, *, first: int = 0, columns: int | None = None, pending: int = 0) -> jax.Array:
         # A scoped warpgroup accumulator read once at most `pending` of the warpgroup's product groups are in
         # flight, the later ones running on; interpreted, its value.

@@ -1130,6 +1130,9 @@ class RunConfig:
 
         if isinstance(fields.get("model"), Mapping):
             fields = {**fields, "model": earlier_model({"model": fields["model"]})["model"]}
+        # A discrete pass law saved beside a mean and a dispersion, as it was before it took neither.
+        fields = {name: SampledPasses.normalize_saved(value) if isinstance(value, dict | list) else value
+                  for name, value in fields.items()}
         with _records.reading_saved():
             return cls.from_dict(fields)
 
@@ -2047,11 +2050,12 @@ class DecoderRunConfig(RunConfig):
         return {}
 
     def _resumed_as(self) -> Self:
-        """`RunConfig._resumed_as`: its loop's passes recomputed in its backward or held (`Loop.remat`),
-        memory alone, read as held, and its θ's start (`Loop.theta_init`), which the checkpoint's θ replaces,
-        as the default."""
-        loop = (dataclasses.replace(self.loop, remat=False, theta_init=0.0) if isinstance(self.loop, Loop)
-                else self.loop)
+        """`RunConfig._resumed_as`: its loop's passes recomputed in its backward or held (`Loop.remat`) and
+        its block read gathered once or where it lies (`Loop.gathered`), memory alone, read as held and as the
+        plan's choice, and its θ's start (`Loop.theta_init`), which the checkpoint's θ replaces, as the
+        default (row 17557: a run stating its loop's block gathered resumed none read where it lay)."""
+        loop = (dataclasses.replace(self.loop, remat=False, theta_init=0.0, gathered=False)
+                if isinstance(self.loop, Loop) else self.loop)
         return dataclasses.replace(self, loop=loop)
 
     def looped(self, start: "Pretrained") -> "Pretrained":

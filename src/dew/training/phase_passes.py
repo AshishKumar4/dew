@@ -16,10 +16,11 @@ import functools
 import inspect
 import itertools
 import math
-from collections.abc import Collection, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
+import jax
 import numpy as np
 from flax import linen as nn
 
@@ -125,6 +126,16 @@ class PhasePasses[L, E]:
     """The law a run draws its pass count from per microbatch, in place of a count a phase (`SampledPasses`):
     its step one program a count from 1 to its cap, its cap the count the objective holds, whatever phase
     its data reads (`count`), with no later phase's step of its own (`counts` none)."""
+
+    def draw(self, key: jax.Array) -> Callable[[int], int] | None:
+        """The run's sampled pass count at a global position under the run's `key` (`SampledPasses.count`),
+        the one draw its drawing step reads at each microbatch's position
+        (`dew.training.compiler.DrawingStep`) and a rollout at each of its batches'
+        (`dew.training.rollout.PassDrawing`); None where the run draws none."""
+        if self.sampled is None:
+            return None
+        return functools.partial(self.sampled.count, tuple(int(word) for word in
+                                                           np.asarray(jax.random.key_data(key)).ravel()))
     trained: frozenset[int] = frozenset()
     """The phases the fit's state was trained in, by index, where the run fixes their counts: as its fit
     starts (`began`), none for a fresh state, those the checkpoint it resumes recorded (`resumed`), every one
@@ -285,11 +296,15 @@ class PhasePasses[L, E]:
         (`prepare_counts`); None for any other run."""
         return None if self.sampled is None else self.sampled.cap
 
-    def counted(self) -> list[Objective[L, E]] | None:
+    def counted(self) -> list[Objective[L, E] | None] | None:
         """The run's objective at each count from 1 to its cap where it draws one per microbatch, whose work
-        a batch counts at each (`prepare_counts`'s `counts`); None for any other run."""
-        return None if self.sampled is None else [self.objective_for(count)
-                                                  for count in range(1, self.sampled.cap + 1)]
+        a batch counts at each (`prepare_counts`'s `counts`), None at a count its law never draws
+        (`SampledPasses.drawn`), whose work no microbatch reads; None for any other run."""
+        if self.sampled is None:
+            return None
+        drawn = set(self.sampled.drawn)
+        return [self.objective_for(count) if count in drawn else None
+                for count in range(1, self.sampled.cap + 1)]
 
     def begins(self, programs: Collection[Hashable]) -> bool:
         """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
@@ -422,9 +437,30 @@ MODE_NODES = 64
 mode over the count, whose integrand is analytic there."""
 
 
+def _written_discrete(saved: dict[str, JSON]) -> bool:
+    """Whether `saved` is a discrete pass law's record as the law wrote it beside a mean and a dispersion,
+    before it took neither (`SampledPasses.normalize_saved`): its mean its choices' weighted mean, its
+    dispersion 0 and its cap its largest choice."""
+    mean, spread, cap = saved.get("mean"), saved.get("dispersion"), saved.get("cap")
+    choices, weights = saved.get("choices"), saved.get("weights")
+    if not (saved.get("law") == "discrete" and isinstance(mean, int | float)
+            and isinstance(spread, int | float) and isinstance(cap, int) and isinstance(choices, list)
+            and isinstance(weights, list)):
+        return False
+    counts = [each for each in choices if isinstance(each, int) and not isinstance(each, bool)]
+    chances = [float(each) for each in weights
+               if isinstance(each, int | float) and not isinstance(each, bool)]
+    if not (counts and len(counts) == len(choices) == len(chances) == len(weights) and sum(chances) > 0):
+        return False
+    weighed = sum(count * chance for count, chance in zip(counts, chances, strict=True)) / sum(chances)
+    return (math.isfinite(mean) and spread == 0.0 and cap == max(counts)
+            and math.isclose(mean, weighed, rel_tol=1e-12))
+
+
 @dataclass(frozen=True)
 class SampledPasses:
-    """A looped model's pass count drawn afresh for each microbatch a run steps (`count`), from a named law
+    """A looped model's pass count drawn afresh for each microbatch a run steps (`count`), or for each batch a
+    rollout draws, which every microbatch of it trains at (`dew.training.rollout.PassDrawing`), from a law
     bounded to `cap` (row 7660): `law` 'lognormal-poisson', the count `1 + N`, `N ~ Poisson(Λ)`,
     `log Λ ~ Normal(log(mean - 1) - dispersion² / 2, dispersion²)`, so `mean` is the count's mean before its
     bound, conditioned on 1 to `cap`, as recurrent-depth training draws it (Geiping et al. 2025, arXiv
@@ -432,7 +468,8 @@ class SampledPasses:
     the unbounded law's mass the cap holds. A draw is a function of the run's key and the microbatch's global
     position alone,
     its place among every microbatch the run dispatched: every process draws alike, and a resume, a replan
-    or a step of another split draws on as the run would have. `law` 'discrete' draws each of `choices`
+    or a step of another split draws on as the run would have; a rollout's batch draws at the step it
+    trains at, which a resume restores. `law` 'discrete' draws each of `choices`
     (counts 1 to `cap`) with chance its `weight` over their sum (row 17375: `{1, 2, 4}` at weights of one's
     choosing). Each law takes its own parameters alone: a log-normal Poisson count its `mean` and
     `dispersion`, in their places as written before the discrete law (`SampledPasses(4.0, 0.5, 8)`), a
@@ -489,6 +526,22 @@ class SampledPasses:
             raise ValueError(f"a discrete pass count's weights are finite and not negative, their sum above "
                              f"0, not {self.weights}")
 
+    @classmethod
+    def normalize_saved(cls, saved: JSON) -> JSON:
+        """`saved`, a saved run's record, each discrete law it holds at any depth, as its class's record
+        (`{"class", "fields"}`) or its fields alone, read as the law records itself since it took no mean or
+        dispersion (`_discrete`) where it was written before, beside them: its mean its choices' weighted
+        mean, its dispersion 0 and its cap its largest choice, as that law wrote them (row 17559: such a
+        saved run was refused). Any other record as it is, which the law then reads or refuses."""
+        match saved:
+            case dict() if _written_discrete(saved):
+                return {name: value for name, value in saved.items() if name not in ("mean", "dispersion")}
+            case dict():
+                return {name: cls.normalize_saved(value) for name, value in saved.items()}
+            case list():
+                return [cls.normalize_saved(value) for value in saved]
+        return saved
+
     def record(self) -> dict[str, JSON]:
         """The law as a checkpoint's training record holds it (`PhasePasses.passes_record`): its cap and law
         and the parameters it draws by alone, a log-normal Poisson count's mean and dispersion, as its runs
@@ -503,6 +556,16 @@ class SampledPasses:
         `jax.random.key_data`): the bounded law's inverse cumulative (`cumulative`) at one uniform draw."""
         draws = np.random.Generator(np.random.Philox(np.random.SeedSequence([*map(int, key), int(position)])))
         return 1 + int(np.searchsorted(self.cumulative, draws.random(), side="right"))
+
+    @property
+    def drawn(self) -> tuple[int, ...]:
+        """The counts the law draws at a chance above 0, what a run counts a step's work at
+        (`PhasePasses.counted`): a discrete law's choices of positive weight, a log-normal Poisson law's
+        every count from 1 to its cap (row 17414)."""
+        if self.law == "discrete":
+            return tuple(choice for choice, weight in zip(self.choices, self.weights, strict=True)
+                         if weight > 0)
+        return tuple(range(1, self.cap + 1))
 
     @functools.cached_property
     def cumulative(self) -> np.ndarray:
@@ -519,6 +582,8 @@ class SampledPasses:
         if self.law == "discrete":
             chances = np.zeros(self.cap)
             chances[np.asarray(self.choices) - 1] = self.weights
+            # Over the largest weight first, so finite weights however large sum finite (row 17413).
+            chances /= chances.max()
             cumulative = np.cumsum(chances / chances.sum())
             # From the last count drawn on, 1 but for the sum's rounding, which no uniform draw may pass to a
             # count of no weight.

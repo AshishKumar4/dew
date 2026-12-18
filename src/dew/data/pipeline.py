@@ -967,6 +967,13 @@ class WorkBalance:
     steps: int = 8
     field: str | None = None
     seed: int = 0
+    split: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """The microbatches a balance dealt each step's rows among before it dealt them by row shard, which a
+    run that balance saved stated (row 17560): set, it deals as it did then (`dew.data.balance
+    .balanced_order`), each microbatch of a step a stratum of its rows by work at every `split`th place of a
+    share, over the read's whole batch whatever steps a ramp takes, its batch a whole count of `split` rows
+    a share (`dealt_legacy`), so a position that run saved resumes into the rows it would have read; its
+    plan names no dealing (`DEALING`), as that run's did. None, the default, deals by row shard."""
 
     DEALING: ClassVar[str] = "row-shard-strata"
     """How a balance deals a window's rows (docs/design/data.md, the rules): each step one row of each
@@ -976,6 +983,15 @@ class WorkBalance:
     def __post_init__(self) -> None:
         if self.steps < 1:
             raise ValueError(f"a balance deals a window of at least one step's rows, not steps={self.steps}")
+        if self.split is not None and self.split < 1:
+            raise ValueError(f"a balance deals a step's rows among at least one microbatch, not "
+                             f"split={self.split}")
+
+    @property
+    def rule(self) -> str | None:
+        """The dealing a plan of a read this balance balances names (`rules.balance`): `DEALING`, or none for
+        one dealing among microbatches (`split`), as its run's plan named none."""
+        return None if self.split is not None else self.DEALING
 
 
 @dataclasses.dataclass(frozen=True)

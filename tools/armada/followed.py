@@ -47,6 +47,10 @@ thresh's annotations), each the input of the files that read it alone; any other
 environment, a cache) is none."""
 READS = {"open", "os.listdir", "os.scandir"}
 """Audit events of a read: a file opened, a directory listed."""
+LOADED = "import"
+"""The audit event of an import, which names a file only where the import system loads a native extension
+(the dynamic loader opens it, so no `open` names it): rust/'s extension under src/ among them, whose loaders
+are then keyed by what it is built from (digests.py's `native_build`)."""
 LINKER_CACHE = "linker-cache:"
 """The input of a run that listed the environment's linker cache (`ldconfig -p`, as Dew's nvJitLink inventory
 and ctypes' `find_library` do), by the path that named its program (`linker_cache`): the file that path
@@ -191,6 +195,13 @@ def reads_backend(code: types.CodeType) -> bool:
                 and steps[index - 1].argval in ("sys", "platform")))
             for index, step in enumerate(steps))
     return decided[code]
+
+
+def loaded(args: tuple, root: str) -> str | None:
+    """The checkout's native extension an import loaded (`LOADED`'s file), relative to `root`, or None: an
+    import that names no file (any module's first event) or a file outside the checkout (the environment's)."""
+    path = args[1]
+    return placed(os.fsdecode(path), root) if isinstance(path, (str, bytes)) else None
 
 
 def read(event: str, args: tuple, root: str) -> str | None:
@@ -742,6 +753,9 @@ def follow() -> None:
         if event in READS:
             name = read(event, args, root)
             if name is not None:
+                write("file", name)
+        elif event == LOADED:
+            if (name := loaded(args, root)) is not None:
                 write("file", name)
         elif event == TAKEN:
             if (taken := coded(event, args, root)) is not None:

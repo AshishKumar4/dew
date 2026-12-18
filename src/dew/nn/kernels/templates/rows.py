@@ -10,7 +10,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -73,20 +73,31 @@ def warp_threads() -> int:
     return _target().multiprocessor.warp_threads
 
 
-def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1):
-    target = _target()
+def held_programs(target, width: int, vectors: int, *, scalars: int = 0, scratch=()) -> int:
+    """The programs of a warpgroup launch a multiprocessor of `target` holds at once: by its registers (a
+    vector a thread's share of the `width`, a scalar a register whatever it, one live set of operands and
+    results) and by its shared memory (its `scratch` beside a reduction's)."""
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     if family is None:
-        raise ValueError(f"{name} requires a GPU family for {target.generation}")
-    # A vector occupies its thread's share of the width. Allow for one live set
-    # of operands and results, and cap residency at the number of programs issued.
-    words = resources.peak_registers(width * vectors, overhead=resources.CONTROL_REGISTERS)
+        raise ValueError(f"a warpgroup launch requires a GPU family for {target.generation}")
+    words = resources.peak_registers(width * vectors, overhead=resources.CONTROL_REGISTERS + scalars)
     reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
     with generation.as_target(target):
         blocks = resources.thread_programs(target, scan.THREADS, words)
         shared = resources.scratch_bytes(family, resources.Scope(program=scratch))
-        available = resources.shared_programs(blocks, shared + resources.allocated(reduction),
-                                               targets.shared_budget(target))
+        return resources.shared_programs(blocks, shared + resources.allocated(reduction),
+                                         targets.shared_budget(target))
+
+
+def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1,
+               scalars: int = 0, stated: "cost.Stated | None" = None):
+    target = _target()
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
+    if family is None:
+        raise ValueError(f"{name} requires a GPU family for {target.generation}")
+    reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
+    available = held_programs(target, width, vectors, scalars=scalars, scratch=scratch)
+    # Residency capped at the programs issued.
     resident = max(1, min(available, pl.cdiv(math.prod(grid), target.multiprocessors or 1)))
     compiled = mosaic.compiler_params(reduction_scratch=reduction, resident=resident)
     # A missing gate, weight or stream is a structural None. Only actual refs occupy
@@ -103,7 +114,8 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
     # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call.
     kernel = mosaic.kernel(issue, out_type=tuple(written), grid=grid, grid_names=axes, warpgroups=1,
                            interpret=interpret, family=family.name, compiled=compiled, scratch=scratch,
-                           name=name, cluster=cluster, cost=cost.Stated(math.prod(grid)))
+                           name=name, cluster=cluster,
+                           cost=cost.Stated(math.prod(grid)) if stated is None else stated)
     return structure.unflatten(kernel(*given))
 
 
@@ -140,14 +152,23 @@ class Row:
         through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
         return scan.ranked(held, base, bound, self.exchanged, decision, interpret=self.interpret)
 
+    def counted(self, held, base, decision: "scan.Ranked"):
+        """The keys of `held` at or above each of a rank decision's candidates (`scan.counted`), int32
+        scalars, through the shared memory `map_rows` and `map_row_tiles` allocate for its decisions."""
+        return scan.counted(held, base, self.exchanged, decision, interpret=self.interpret)
+
     def counted_before(self, mask):
-        """Each position's count of `mask`'s positions before it, fp32: a warpgroup scan of their indicators
-        (`scan.linear_scan`, exclusive, every decay one) through the scan's own shared memory."""
+        """Each position's count of `mask`'s positions before it, fp32 (`counted_through`'s from none)."""
+        return self.counted_through(mask, jnp.zeros((), jnp.float32))[0]
+
+    def counted_through(self, mask, before):
+        """Each position's count of `mask`'s positions before it, from `before` (an fp32 scalar, a walk's
+        count of the tiles before this one), and the count past the block: a warpgroup scan of their
+        indicators (`scan.linear_scan`, exclusive, every decay one, `before` its carry) through the scan's
+        own shared memory, `(prefix, last)`."""
         indicators = jnp.where(mask, 1.0, 0.0).astype(jnp.float32)
-        states, _ = scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators,
-                                     jnp.zeros((), jnp.float32), self.held, exclusive=True,
-                                     interpret=self.interpret)
-        return states
+        return scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators, before, self.held,
+                                exclusive=True, interpret=self.interpret)
 
 
 def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
@@ -186,6 +207,73 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
     vectors = len(given) + len(declared) if held is None else held
     return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width, vectors=vectors,
                             interpret=interpret, scratch=scratch))
+
+
+@dataclasses.dataclass(frozen=True)
+class Tiles:
+    """A row's tiles as `map_row_tiles`' transform walks them: `count` tiles of `width` entries, each loaded
+    whole into the warpgroup's registers (`load`) and its output's written whole (`store`), at a tile index
+    a Python value or a runtime loop's (`lax.fori_loop`)."""
+
+    source: Any
+    destination: Any
+    staged: Any
+    """The shared memory the row's tiles are kept in past its first pass, or None: a row wider than a
+    block's shared memory holds beside its scratch reloaded from global memory at each pass."""
+    width: int
+    count: int
+
+    def load(self, at, *, staging: bool = False):
+        """Tile `at`, `[width]` in `scan.blocked`'s layout. The transform's first pass over the row reads it
+        from the row and stages it where the row is staged (`staging`, as `_Reduction.tile`'s first pass
+        does); every later pass reads the stage. Each thread reads and stages its own positions, so the stage
+        takes no barrier."""
+        if self.staged is not None and not staging:
+            return gpu.load(self.staged.at[at], layout=scan.blocked(self.width), optimized=False)
+        tile = gpu.load(self.source.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
+                        optimized=False)
+        if self.staged is not None:
+            scan.owned_store(self.staged.at[at], tile)
+        return tile
+
+    def store(self, at, value) -> None:
+        """Write `value` `[width]` as tile `at` of the row's output."""
+        gpu.store(self.destination.at[pl.ds(at * self.width, self.width)], value, optimized=False)
+
+
+def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, ranked: int = 0,
+                  held: int = 3):
+    """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries (a width `holds` keeps `held` rows
+    of): `transform(row, tiles)` walks the row's tiles as many passes as it needs, each a runtime loop over
+    them (`Tiles.load`, a tile at a time in the registers, its first pass `staging`), and writes its
+    output's (`Tiles.store`), a row of any width, its padding past `T` `pad`. The row is staged in shared
+    memory where it fits a block's beside the scratch, so a pass past the first reads no global memory; a
+    wider row's passes read the row again (its L2's). With `ranked`, the bits a rank decision takes
+    (`Row.ranked`, `Row.counted`), the shared memory their counts exchange through. Its output `out_dtype`
+    `[R, T]`."""
+    rows, size = x.shape
+    count = pl.cdiv(size, tile)
+    width = count * tile
+    if width != size:
+        x = jnp.pad(x, ((0, 0), (0, width - size)), constant_values=pad)
+    declared = (outputs.output(out_dtype, outputs.axis(x, 0), outputs.axis(x, 1)),)
+    interpret = generation.backend() != "gpu"
+    target = _target()
+    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
+    stage = gpu.SMEM((count, tile), x.dtype)
+    staging = family is not None and _fits(family, target, (*scratch, stage))
+
+    def entry(source, destination, *refs):
+        held_scratch, *exchanged = refs[:len(scratch)]
+        staged = refs[len(scratch)] if staging else None
+        index = lax.axis_index("rows")
+        transform(Row(held_scratch, interpret, *exchanged),
+                  Tiles(source.at[index], destination.at[index], staged, tile, count))
+
+    (out,) = _warpgroup(entry, (x,), declared, name=name, grid=(rows,), width=tile, vectors=held,
+                        interpret=interpret, scratch=(*scratch, *((stage,) if staging else ())))
+    return out[:, :size]
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
@@ -453,6 +541,47 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
 
 
+class _Span(NamedTuple):
+    """A program's `columns` columns of a row, as either launch reads and writes them: a warpgroup's whole
+    tile (`direct`, in `scan.blocked`'s layout), or a masked launch's, its columns past the row's width read
+    as zeros and written none (`_masked`); its place and its predicate made once (`of`)."""
+
+    direct: bool
+    place: Any
+    """The columns: a slice where `direct`, else their indices."""
+    mask: Any
+    """Which of `place` lie within the row's width; None where `direct`."""
+    columns: int
+
+    @classmethod
+    def of(cls, direct: bool, start, columns: int, width: int) -> "_Span":
+        """The `columns` columns of a `width`-wide row from `start`."""
+        if direct:
+            return cls(direct=True, place=pl.ds(start, columns), mask=None, columns=columns)
+        at = start + jnp.arange(columns)
+        return cls(direct=False, place=at, mask=at < width, columns=columns)
+
+    def load(self, ref, row=None) -> jax.Array:
+        """The span of `ref`'s row `row`, or of `ref` itself where None (a vector a row reads whole)."""
+        source = ref.at[self.place] if row is None else ref.at[row, self.place]
+        if self.direct:
+            return gpu.load(source, layout=scan.blocked(self.columns), optimized=False)
+        return triton.load(source, mask=self.mask, other=0)
+
+    def store(self, ref, row, value: jax.Array) -> None:
+        """`value` written as the span of `ref`'s row `row`, in `ref`'s dtype."""
+        if self.direct:
+            gpu.store(ref.at[row, self.place], value.astype(ref.dtype), optimized=False)
+        else:
+            triton.store(ref.at[row, self.place], value.astype(ref.dtype), mask=self.mask)
+
+
+def _program(direct: bool, axis: int):
+    """This program's index along its grid's `axis`, as a warpgroup's launch (`direct`) or a masked one names
+    it."""
+    return lax.axis_index(("rows", "columns")[axis]) if direct else pl.program_id(axis)
+
+
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
                initial: jax.Array | None = None, name: str, interpret: bool,
                mosaic: bool = True) -> jax.Array:
@@ -489,64 +618,32 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
     columns = _dividing(width, most) if width % scan.THREADS == 0 else None
     out_type = outputs.output(operands[0].dtype, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
 
-    def summed(load: Callable, weight: Callable | None, first: Callable | None) -> jax.Array:
+    direct = warpgroups(target, mosaic) and columns is not None
+    tile = columns if direct and columns is not None else most
+
+    def entry(source, table_ref, *refs):
+        *inputs, out = refs
+        scale, first = (inputs[0] if scaled else None), (inputs[-1] if started else None)
+        t = _program(direct, 0)
+        span = _Span.of(direct, _program(direct, 1) * tile, tile, width)
+
         def term(k: int) -> jax.Array:
-            value = load(k).astype(wide)
-            return value if weight is None else value * weight(k).astype(wide)
+            value = span.load(source, table_ref[t, k]).astype(wide)
+            return value if scale is None else value * scale[t, k].astype(wide)
 
         # From the initial row where given, then route by route from the first: the sum the order of `k`
         # states, never a tree's.
-        total = term(0) if first is None else first().astype(wide) + term(0)
+        total = term(0) if first is None else span.load(first, t).astype(wide) + term(0)
         for k in range(1, routes):
             total = total + term(k)
-        return total
+        span.store(out, t, total)
 
-    def split(refs: tuple) -> tuple:
-        """A launch's refs past the source and the table: its weights', its initial rows' (None where not
-        given) and its output's."""
-        *inputs, out = refs
-        return (inputs[0] if scaled else None), (inputs[-1] if started else None), out
-
-    if warpgroups(target, mosaic) and columns is not None:
-        tile = columns
-
-        def entry(source, table_ref, *refs):
-            scale, first, out = split(refs)
-            t, start = lax.axis_index("rows"), lax.axis_index("columns") * tile
-
-            def load(k):
-                return gpu.load(source.at[table_ref[t, k], pl.ds(start, tile)],
-                                layout=scan.blocked(tile), optimized=False)
-
-            def started_from():
-                return gpu.load(first.at[t, pl.ds(start, tile)], layout=scan.blocked(tile), optimized=False)
-
-            total = summed(load, None if scale is None else (lambda k: scale[t, k]),
-                           None if first is None else started_from)
-            gpu.store(out.at[t, pl.ds(start, tile)], total.astype(out.dtype), optimized=False)
-
-        (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens, width // tile),
-                                    width=tile, vectors=live, interpret=interpret)
+    grid = (tokens, pl.cdiv(width, tile))
+    if direct:
+        (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=grid, width=tile,
+                                    vectors=live, interpret=interpret)
         return summed_rows
-
-    def masked(source, table_ref, *refs):
-        scale, first, out = split(refs)
-        t = pl.program_id(0)
-        cols = pl.program_id(1) * most + jnp.arange(most)
-        within = cols < width
-
-        def load(k):
-            return triton.load(source.at[table_ref[t, k], cols], mask=within, other=0)
-
-        def started_from():
-            return triton.load(first.at[t, cols], mask=within, other=0)
-
-        total = summed(load, None if scale is None else (lambda k: scale[t, k]),
-                       None if first is None else started_from)
-        triton.store(out.at[t, cols], total.astype(out.dtype), mask=within)
-
-    return _masked(masked, operands, out_type, name=name, grid=(tokens, pl.cdiv(width, most)),
-                   warps=_warps(), interpret=interpret)
+    return _masked(entry, operands, out_type, name=name, grid=grid, warps=_warps(), interpret=interpret)
 
 
 def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, name: str, interpret: bool,
@@ -573,49 +670,30 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, 
     columns = _dividing(width, most) if width % scan.THREADS == 0 else None
     out_type = outputs.output(dtype, outputs.axis(operands[1], 0), outputs.axis(operands[1], 1))
 
-    if warpgroups(target, mosaic) and columns is not None:
-        tile, tiles = columns, width // columns
+    direct = warpgroups(target, mosaic) and columns is not None
+    tile = columns if direct and columns is not None else most
+    tiles = pl.cdiv(width, tile)
 
-        def entry(source, table_ref, against_ref, out):
-            t = lax.axis_index("rows")
-            indices = [table_ref[t, k] for k in range(routes)]
-
-            def walked(c, sums):
-                start = c * tile
-                row = gpu.load(against_ref.at[t, pl.ds(start, tile)], layout=scan.blocked(tile),
-                               optimized=False).astype(wide)
-                return tuple(total + jnp.sum(gpu.load(source.at[index, pl.ds(start, tile)],
-                                                      layout=scan.blocked(tile), optimized=False)
-                                             .astype(wide) * row)
-                             for total, index in zip(sums, indices, strict=True))
-
-            started = tuple(jnp.zeros((), wide) for _ in range(routes))
-            sums = walked(0, started) if tiles == 1 else lax.fori_loop(0, tiles, walked, started)
-            for k, total in enumerate(sums):
-                out[t, k] = total.astype(out.dtype)
-
-        (dots,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens,), width=tile,
-                             vectors=live, interpret=interpret)
-        return dots
-
-    def masked(source, table_ref, against_ref, out):
-        t = pl.program_id(0)
+    def entry(source, table_ref, against_ref, out):
+        t = _program(direct, 0)
         indices = [table_ref[t, k] for k in range(routes)]
 
         def walked(c, sums):
-            cols = c * most + jnp.arange(most)
-            within = cols < width
-            row = triton.load(against_ref.at[t, cols], mask=within, other=0).astype(wide)
-            return tuple(total + jnp.sum(triton.load(source.at[index, cols], mask=within, other=0)
-                                         .astype(wide) * row)
+            span = _Span.of(direct, c * tile, tile, width)
+            row = span.load(against_ref, t).astype(wide)
+            return tuple(total + jnp.sum(span.load(source, index).astype(wide) * row)
                          for total, index in zip(sums, indices, strict=True))
 
         started = tuple(jnp.zeros((), wide) for _ in range(routes))
-        sums = lax.fori_loop(0, pl.cdiv(width, most), walked, started)
+        sums = walked(0, started) if direct and tiles == 1 else lax.fori_loop(0, tiles, walked, started)
         for k, total in enumerate(sums):
             out[t, k] = total.astype(out.dtype)
 
-    return _masked(masked, operands, out_type, name=name, grid=(tokens,), warps=_warps(), interpret=interpret)
+    if direct:
+        (dots,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens,), width=tile,
+                             vectors=live, interpret=interpret)
+        return dots
+    return _masked(entry, operands, out_type, name=name, grid=(tokens,), warps=_warps(), interpret=interpret)
 
 
 LEAF_CHUNK = 4096
@@ -773,18 +851,36 @@ class Parted:
     dtype: Any
 
 
+@dataclasses.dataclass(frozen=True)
+class Along:
+    """An output of sums a row reduction's map holds along each of its rows (`reduce_rows`' `along`): `count`
+    of `finish`'s summands a row, each summed in fp32 over the row's tiles and rounded once to `dtype` as the
+    map writes its row, side by side `[rows, count]` (a value a row a part: each stream's weight's
+    cotangent), or one a row `[rows]` where `count` is None (an injection's cotangent)."""
+
+    dtype: Any = jnp.float32
+    count: int | None = None
+
+    @property
+    def summands(self) -> int:
+        """The summands of `finish` it sums."""
+        return 1 if self.count is None else self.count
+
+
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
-                warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0,
+                warps: int | None = None, programs: int | None = None, mosaic: bool = True,
+                along: tuple[Along, ...] = (),
                 parts: int = 1, parted: tuple[str | None, ...] = (),
                 formed: tuple[Callable, int] | None = None):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
     summands and a carry. finish(carry, sums) returns the row outputs followed by one saved
-    statistic per row, or in reverse the weight-gradient contributions, and with `along` that many tiles of
-    summands more, each row's summed over its tiles as the map writes them into an fp32 output a value a row
-    (a reduction of the mapped rows: an injection's cotangent, of the input's). Each reverse program
+    statistic per row, or in reverse the weight-gradient contributions, and with `along` (`Along`) its
+    outputs' tiles of summands more, each row's summed over its tiles as the map writes them, a value a row
+    or several side by side in each's dtype (a reduction of the mapped rows: an injection's cotangent, of
+    the input's; each stream's weight's). Each reverse program
     owns one residue of a periodic weight and writes one row of fp32 partials. `mosaic`, whether the hooks
     lower on Mosaic GPU (`_warpgroups`).
 
@@ -830,32 +926,19 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     groups = pl.cdiv(size, height * period)
     one_row = height == 1 and threads == _warps()
     if reverse:
-        groups = min(groups, programs or (target.multiprocessors or 1))
-        # The most programs up to it at which the warpgroup's walk takes the rows, where any does.
-        whole = whole_programs(target, size, width, period, groups, mosaic=mosaic) if one_row else None
-        groups = whole or groups
-    count = groups * period
-    trips = pl.cdiv(size, count * height)
-    # A warpgroup's launch, where it holds the rows (one a program, whole programs) at the warps a caller
-    # asks (another count a masked launch's: a spill's relief).
-    warpgroup = (one_row and size % count == 0
-                 and whole_programs(target, size, width, period, groups, mosaic=mosaic) is not None)
+        # A stated grid launched whole (programs past the rows walk none, their partials zero); the rows
+        # bound a derived count alone (row 17622).
+        groups = programs if programs else min(groups, target.multiprocessors or 1)
+    asked = programs if reverse else None
+    # A warpgroup's launch, where it walks the rows (one a step) at the warps a caller asks (another count a
+    # masked launch's: a spill's relief).
+    warpgroup = one_row and whole_programs(target, size, width, period, groups, mosaic=mosaic) is not None
     if warpgroup and width % columns:
         # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
         # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
         # takes the warpgroup's path and its staging rather than masking off part of each tile.
         columns = _dividing(width, columns) or columns
     direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
-    m, joined = outputs.axis(x, 0), outputs.axis(x, 1)
-    n = joined.sized(width)
-    # A parted output a row's parts side by side, as a stream side lies, else sized so from a row's columns.
-    joined = joined if role == "rows" else joined.sized(parts * width)
-    side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
-            None if reverse else outputs.output(jnp.float32, m))
-    out_type = (*(None if dt is None else outputs.output(dt.dtype, m, joined) if isinstance(dt, Parted)
-                  else outputs.output(dt, m, n) for dt in dtypes),
-                *(outputs.output(jnp.float32, m) for _ in range(along)), side)
-
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
     # its map reading them back, where they fit beside the reduction's scratch; a parted source's row its
     # parts' columns side by side, as it lies.
@@ -873,15 +956,70 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
                   *across.pair_totaling(PAIRED_TILE).values())
         scratch = halves if _fits(family, target, halves) else ()
     paired = bool(scratch) and not staging
+    if direct:
+        groups = _wave(target, size, width, period, columns, live, scratch, paired=paired,
+                       asked=asked, mosaic=mosaic)
+    count = groups * period
+    # A warpgroup's programs each walk their residue's rows in turn, the first ones a row more where they
+    # take them unevenly (`_Reduction.uneven`): one wave whatever the rows' count.
+    trips = pl.cdiv(size // period, groups) if direct else pl.cdiv(size, count * height)
+    uneven = direct and (size // period) % groups != 0
+    m, joined = outputs.axis(x, 0), outputs.axis(x, 1)
+    n = joined.sized(width)
+    # A parted output a row's parts side by side, as a stream side lies, else sized so from a row's columns.
+    joined = joined if role == "rows" else joined.sized(parts * width)
+    side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
+            None if reverse else outputs.output(jnp.float32, m))
+    out_type = (*(None if dt is None else outputs.output(dt.dtype, m, joined) if isinstance(dt, Parted)
+                  else outputs.output(dt, m, n) for dt in dtypes),
+                *(outputs.output(each.dtype, m) if each.count is None
+                  else outputs.output(each.dtype, m, each.count) for each in along),
+                side)
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
                        staged=len(rowed) if scratch else 0, scratched=len(scratch), paired=paired,
-                       spread=spread, along=along, parts=parts, formed=formed)
+                       spread=spread, along=along, parts=parts, formed=formed, uneven=uneven)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
+        # Its steps every row's, a pair's CTAs each its half (each a marked step, `_Reduction.run`), its
+        # longest program's its trips: the walk's work as emission counts it, not a row a program (17654).
+        stated = walked_rows(size * (2 if paired else 1), trips)
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
-                          interpret=interpret, scratch=scratch, cluster=2 if paired else 1)
+                          interpret=interpret, scratch=scratch, cluster=2 if paired else 1, stated=stated)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+def row_step(index):
+    """A persistent row walk's step index through the walk-step mark (`mosaic.step_index`), so emission counts
+    its loop's trip as one step of the launch's stated steps (`walked_rows`); a trip of one walks no loop, its
+    index as given (row 17623)."""
+    return index if isinstance(index, int) else mosaic.step_index(index)
+
+
+def walked_rows(steps: int, longest: int) -> "cost.Stated":
+    """A persistent row walk's launch cost statement: every program's row steps (`row_step`) summed, and its
+    longest program's: the work emission counts a step, times the walk's own steps, not a row a program."""
+    return cost.Stated(steps, longest=longest)
+
+
+def _wave(target, size: int, width: int, period: int, columns: int, live: int, scratch: tuple, *,
+          paired: bool, asked: int | None, mosaic: bool) -> int:
+    """A warpgroup row walk's programs a residue of `period`: those its device holds at once, one wave, each
+    reading its weight row once and walking its residue's rows (`_Reduction.run`), at most as many as they
+    are: the device's CTA slots (`held_programs`), then a pair's two CTAs a program each (a pair staging half
+    of a 65536-wide row's 128 KiB holds one CTA a multiprocessor: half its multiprocessors' programs), a
+    residue's share of them; a reverse's grid its config states (`asked`, row 17622: a pinned 1024 clamped to
+    one wave changed its partial sums' order unreported), a whole walk's of it."""
+    if asked is not None:
+        # A grid a config states (a pin's, a tuner's measured one) launches as stated, the walk taking it
+        # (`whole_programs` of as many as the rows hold): its programs past the rows walk none.
+        assert whole_programs(target, size, width, period, asked, mosaic=mosaic) is not None
+        return asked
+    slots = (target.multiprocessors or 1) * max(1, held_programs(target, columns, live, scratch=scratch))
+    most = max(1, slots // (2 if paired else 1) // period)
+    found = whole_programs(target, size, width, period, most, mosaic=mosaic)
+    assert found is not None  # a warpgroup walk's (`reduce_rows`' `warpgroup`)
+    return found
 
 
 PAIRED_TILE = (64, 8)
@@ -890,15 +1028,15 @@ the product layout distributed shared memory stores move whole (64 rows of 8 fp3
 
 
 def whole_programs(target, size: int, width: int, period: int, most: int, *, mosaic: bool) -> int | None:
-    """The most programs a residue of `period`, at most `most` and more than half of it, at which
-    `reduce_rows` walks `size` rows of `width` on the warpgroup, one row a program at the default warps: a
-    warpgroup launch on `target` (`warpgroups`), a tile of `scan.THREADS` columns times a power of two
-    dividing the width (`_dividing`), each residue's rows whole programs; None where it walks none. The one
-    statement of that walk's eligibility, which a caller choosing its warps reads (a norm's reverse)."""
-    if not (warpgroups(target, mosaic) and width % scan.THREADS == 0 and size % period == 0):
+    """The programs a residue of `period` at which `reduce_rows` walks `size` rows of `width` on the
+    warpgroup, a row a step at the default warps: `most`, at most the residue's rows (a decode's few, a
+    program each); on a warpgroup launch of `target` (`warpgroups`), a tile of `scan.THREADS` columns times
+    a power of two dividing the width (`_dividing`), every residue's rows as many; None where it walks none.
+    The one statement of that walk's eligibility, which a caller choosing its warps reads (a norm's
+    reverse)."""
+    if not (warpgroups(target, mosaic) and width % scan.THREADS == 0 and size % period == 0 and size):
         return None
-    rows = size // period
-    return next((groups for groups in range(most, most // 2, -1) if rows % groups == 0), None)
+    return max(1, min(most, size // period))
 
 
 def _dividing(width: int, most: int) -> int | None:
@@ -932,8 +1070,8 @@ class _Reduction:
     stages each tile it reads, its map reads them back. A `paired` program is a CTA pair, each CTA its half
     of each row's tiles, the halves' sums totaled across the pair (`across.total_across_pair`); `scratched`,
     the launch's scratch refs past its outputs; `spread`, how each source is read along the rows
-    (`_spread`); `along`, the sums of its mapped rows `finish` states beside its outputs, each written a value
-    a row."""
+    (`_spread`); `along`, the outputs of the sums of its mapped rows `finish` states beside its outputs
+    (`Along`), each written a value a row or several."""
 
     size: int
     width: int
@@ -949,25 +1087,17 @@ class _Reduction:
     staged: int = 0
     scratched: int = 0
     paired: bool = False
-    along: int = 0
+    along: tuple[Along, ...] = ()
     parts: int = 1
     formed: tuple[Callable, int] | None = None
+    uneven: bool = False
+    """Whether a warpgroup's programs walk their residue's rows unevenly: each its own count of them, the
+    first ones a row more, its loop's bound the program's own (every thread of it, and a pair's CTAs, alike),
+    so no program walks a row another does (`run`)."""
 
-    def load(self, ref, row, start):
-        if self.direct:
-            span = pl.ds(start, self.columns)
-            source = ref.at[span] if row is None else ref.at[row, span]
-            return gpu.load(source, layout=scan.blocked(self.columns), optimized=False)
-        cols = start + jnp.arange(self.columns)
-        source = ref.at[cols] if row is None else ref.at[row, cols]
-        return triton.load(source, mask=cols < self.width, other=0)
-
-    def write(self, ref, row, start, value):
-        if self.direct:
-            gpu.store(ref.at[row, pl.ds(start, self.columns)], value.astype(ref.dtype), optimized=False)
-        else:
-            cols = start + jnp.arange(self.columns)
-            triton.store(ref.at[row, cols], value.astype(ref.dtype), mask=cols < self.width)
+    def span(self, start) -> _Span:
+        """The tile of a row's columns from `start` (`_Span`)."""
+        return _Span.of(self.direct, start, self.columns, self.width)
 
     def summed(self, values, mask):
         """A tile's summands summed along each of its rows in fp32, its masked columns none."""
@@ -976,17 +1106,17 @@ class _Reduction:
         return jnp.sum(jnp.where(mask, values, 0), axis=1, dtype=jnp.float32)
 
     def tile(self, sources, scale, saved, row, residue, c, stages=None, staging: bool = False,
-             held_from: jax.Array | int = 0):
+             held_from: jax.Array | int = 0, weights=None):
         start = c * self.columns
+        span = self.span(start)
         if self.direct:
             # Keep the hook's [1, columns] tile at both boundaries. Reshaping each blocked
             # input to add a row exhausted Mosaic's layout search on a norm's reverse.
-            at, mask = (pl.ds(row, 1), pl.ds(start, self.columns)), None
+            at, mask = (pl.ds(row, 1), span.place), None
             statistic = None if saved is None else saved[row][None]
         else:
-            cols = start + jnp.arange(self.columns)
-            at = row[:, None], cols[None, :]
-            mask = (at[0] < self.size) & (at[1] < self.width)
+            at = row[:, None], span.place[None, :]
+            mask = (at[0] < self.size) & span.mask[None, :]
             statistic = None if saved is None else triton.load(saved.at[row], mask=row < self.size, other=1)
 
         def loaded(ref, place, stage, column: int | jax.Array):
@@ -1038,10 +1168,9 @@ class _Reduction:
         given = iter(stages or ())
         held_stages = [None if ref is None or scalar or not stages else next(given)
                        for ref, (_, scalar, _) in zip(sources, self.spread, strict=True)]
-        weights = None
-        if scale is not None:
+        if weights is None and scale is not None:
             weight_row = None if len(scale.shape) == 1 else residue
-            weights = self.load(scale, weight_row, start).astype(jnp.float32)
+            weights = span.load(scale, weight_row).astype(jnp.float32)
         reads = tuple(map(read, sources, held_stages, self.spread))
         if self.formed is not None:
             # The formed operand's parts from its sides' reads, in fp32 as a read source is.
@@ -1054,6 +1183,34 @@ class _Reduction:
                                    mask=True if mask is None else mask)
         return self.summed(values, mask), carry, start, at, mask
 
+    def held_weights(self, scale, saved, residue, steps: int):
+        """A forward's weight row where its row is one tile, read once a program, its every row its own;
+        None elsewhere (a reverse's registers hold its gradient's partial row beside it instead: held across
+        its rows, the weight spilled a 2048-wide gated norm's reverse at its 128)."""
+        if scale is None or steps != 1 or saved is not None:
+            return None
+        return self.span(0).load(scale, None if len(scale.shape) == 1 else residue).astype(jnp.float32)
+
+    def wrote_along(self, alongs, sums, row) -> None:
+        """The map's sums along a row (`along`) written at it: each rounded once to its output's dtype, at
+        its row (and its place among the row's)."""
+        sums = iter(sums)
+        for out, each in zip(alongs, self.along, strict=True):
+            for place in ((row,) if each.count is None else ((row, k) for k in range(each.count))):
+                value = next(sums).astype(out.dtype)
+                if self.direct:
+                    out[place] = value[0]
+                else:
+                    triton.store(out.at[place], value, mask=row < self.size)
+
+    def walks(self, group):
+        """The trips a program of `group` walks: its residue's rows' share of the programs', the first
+        `rest` a row more on an uneven walk (a bound uniform across the program and its pair)."""
+        if not self.uneven:
+            return self.trips
+        whole, rest = divmod(self.size // self.period, self.groups)
+        return whole + (group < rest).astype(jnp.int32)
+
     def run(self, inputs, *refs):
         *sources, scale, saved = refs[:inputs + 2]
         scratch = refs[len(refs) - self.scratched:]
@@ -1061,24 +1218,35 @@ class _Reduction:
         totaling = dict(zip(across.pair_totaling(PAIRED_TILE), scratch[self.staged:], strict=True)
                         ) if self.paired else None
         *written, extra = refs[inputs + 2:len(refs) - self.scratched]
-        destinations, alongs = written[:len(written) - self.along], written[len(written) - self.along:]
+        cut = len(written) - len(self.along)
+        destinations, alongs = written[:cut], written[cut:]
         index = lax.axis_index("rows") if self.direct else pl.program_id(0)
         group, residue = index // self.period, index % self.period
         steps = pl.cdiv(self.width, self.columns)
         partial = saved is not None and scale is not None
         # A pair's CTA walks its half of each row's tiles, staged from the half's first column.
         rank = lax.axis_index(rings.CLUSTER) if self.paired else 0
-        lo, hi = (rank * (steps // 2), (rank + 1) * (steps // 2)) if self.paired else (0, steps)
+        # Its tiles' count static whatever its rank, its first tile its own: a loop of the CTA's own trips,
+        # which emission counts each (a rank's bounds left the count one trip, row 17654).
+        walked = steps // 2 if self.paired else steps
+        lo = rank * walked if self.paired else 0
         held_from = lo * self.columns
 
+        weights = self.held_weights(scale, saved, residue, steps)
+
         def step(i, accumulated):
+            # A row a walk step (`mosaic.step_index`): emission counts the loop's trip as one, the launch's
+            # stated steps the rows.
+            # A trip of one walks no loop: its row the program's alone, no step to mark.
+            i = row_step(i) if self.direct else i
             first = (i * self.groups + group) * self.height * self.period + residue
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
-                                     held_from=held_from)
+                                     held_from=held_from, weights=weights)
             single = tile(0) if steps == 1 else None
             total = (single[0] if single is not None else lax.fori_loop(
-                lo, hi, lambda c, a: a + tile(c, staging=True)[0], jnp.zeros((self.height,), jnp.float32)))
+                0, walked, lambda c, a: a + tile(lo + c, staging=True)[0],
+                jnp.zeros((self.height,), jnp.float32)))
             if totaling is not None:
                 # The pair's halves' sums, each spread over a tile a store across the pair moves whole.
                 spread = gpu.layout_cast(jnp.full(PAIRED_TILE, total[0], jnp.float32), gpu.Layout.WGMMA)
@@ -1089,20 +1257,23 @@ class _Reduction:
                 _, carry, start, at, mask = single if single is not None else tile(c)
                 values, other, *mapped = self.finish(carry, total)
                 sums = tuple(s + self.summed(each, mask) for s, each in zip(sums, *mapped, strict=True))
-                for out, value in zip(destinations, values, strict=True):
-                    # A parted output's tile a part, each at its part's own columns.
-                    for part, each in (enumerate(value) if isinstance(value, tuple) else ((0, value),)):
-                        if out is None:
-                            continue
-                        shift = part * self.width
-                        columns = (pl.ds(start + shift, self.columns) if self.direct
-                                   else (start + shift + jnp.arange(self.columns))[None, :])
-                        place = (at[0], columns) if part else at
-                        if self.direct:
-                            gpu.store(out.at[place], each.astype(out.dtype), optimized=False)
-                        else:
-                            triton.store(out.at[place], each.astype(out.dtype), mask=mask)
-                if saved is None:
+
+                def outputs() -> None:
+                    for out, value in zip(destinations, values, strict=True):
+                        # A parted output's tile a part, each at its part's own columns.
+                        for part, each in (enumerate(value) if isinstance(value, tuple) else ((0, value),)):
+                            if out is None:
+                                continue
+                            shift = part * self.width
+                            columns = (pl.ds(start + shift, self.columns) if self.direct
+                                       else (start + shift + jnp.arange(self.columns))[None, :])
+                            place = (at[0], columns) if part else at
+                            if self.direct:
+                                gpu.store(out.at[place], each.astype(out.dtype), optimized=False)
+                            else:
+                                triton.store(out.at[place], each.astype(out.dtype), mask=mask)
+                    if saved is not None:
+                        return
                     if self.direct and self.paired:
                         # A pair's two CTAs hold the row's statistic alike: its leader writes it.
                         @pl.when(rank == 0)
@@ -1112,27 +1283,27 @@ class _Reduction:
                         extra[row] = other[0]
                     else:
                         triton.store(extra.at[row], other, mask=row < self.size)
-                elif partial:
+
+                outputs()
+                if saved is not None and partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
                         return held + (contribution[0] if self.direct else contribution), sums
-                    earlier = self.load(extra, index, start)
+                    span = self.span(start)
                     update = contribution[0] if self.direct else contribution.sum(axis=0)
-                    self.write(extra, index, start, earlier + update)
+                    span.store(extra, index, span.load(extra, index) + update)
                 return held, sums
 
-            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in alongs))
-            held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
-            for out, value in zip(alongs, sums, strict=True):
-                if self.direct:
-                    out[row] = value[0]
-                else:
-                    triton.store(out.at[row], value, mask=row < self.size)
+            summands = sum(each.summands for each in self.along)
+            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in range(summands)))
+            held, sums = (store(0, started) if single is not None
+                          else lax.fori_loop(0, walked, lambda c, carried: store(lo + c, carried), started))
+            self.wrote_along(alongs, sums, row)
             return held
 
         if partial and steps > 1:
             def clear(c, _):
-                self.write(extra, index, c * self.columns, jnp.zeros((self.columns,), jnp.float32))
+                self.span(c * self.columns).store(extra, index, jnp.zeros((self.columns,), jnp.float32))
             lax.fori_loop(0, steps, clear, None)
         initial = None
         if partial and steps == 1:
@@ -1140,6 +1311,8 @@ class _Reduction:
             # every trip, rather than a rank-two value that needs a layout change.
             initial = (gpu.layout_cast(jnp.zeros(self.columns, jnp.float32), scan.blocked(self.columns))
                        if self.direct else jnp.zeros((self.height, self.columns), jnp.float32))
-        values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
+        trips = self.walks(group)
+        values = step(0, initial) if isinstance(trips, int) and trips == 1 else lax.fori_loop(
+            0, trips, step, initial)
         if initial is not None:
-            self.write(extra, index, 0, values if self.direct else values.sum(axis=0))
+            self.span(0).store(extra, index, values if self.direct else values.sum(axis=0))

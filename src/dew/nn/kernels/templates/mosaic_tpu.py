@@ -457,8 +457,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def as_tile(self, value: jax.Array) -> jax.Array:
         return value
 
-    def written(self, smem, value: jax.Array, *, optimized: bool = True) -> None:
-        del optimized  # a core's store is its one transfer
+    def written(self, smem, value: jax.Array, *, optimized: bool = True, ordered: bool = False) -> None:
+        del optimized, ordered  # a core's store is its one transfer, ordered by its program
         smem[...] = value.astype(smem.dtype)
 
     def products(self, acc: jax.Array, lhs, rhs, *, accumulate: bool = True, support=None) -> jax.Array:
@@ -724,9 +724,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # A core's scalar is its own: no lanes to read alike.
         return value
 
-    def stream(self, streams, views, lo, hi, *, again=None) -> None:
+    def stream(self, streams, views, lo, hi, *, again=None, counted=0) -> None:
         # No producer role: the walk issues its own copies.
-        del streams, views, lo, hi, again
+        del streams, views, lo, hi, again, counted
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
@@ -838,7 +838,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             # outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
             raise ValueError(f"a TPU core stores whole {unit}-row tiles of a {staged.dtype} output, "
                              f"not {ref.shape[0]} rows")
-        if _static(first, 0) and _static(stored, rows):
+        if stores.stored_whole(first, stored, rows):
             # A tile storing every row of its window (a dense call's whole tile) stages and copies it whole,
             # nothing read back, its value written as computed: where a read-back ran first, the value waited
             # for it beside it in VMEM, its tile once more.
@@ -987,10 +987,15 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # Its products read VMEM by its own loads: nothing to publish.
         pass
 
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         # Each part staged in `smem` and copied out, each copy awaited before the next part is staged, the
         # last left in flight where `wait` is false and `smem` is a tile its program scope defers the copies
         # of (`_Landings`), whose copy in flight is awaited before `smem` is written.
+        if isinstance(smem, tuple):
+            self.stored_apart(parts, views, smem, wait=wait, pending=pending)
+            return
+        if pending is not None:
+            self.store_wait(pending)
         _refused_in_flight("stores")
         landings, slot = _landing(smem)
         started = None
@@ -1102,12 +1107,6 @@ def _merged(tile, back, shift, first, stored, unit: int) -> None:
         return carry
 
     lax.fori_loop((shift + first) // unit, (shift + first + stored + unit - 1) // unit, slab, 0)
-
-
-def _static(value, expected: int) -> bool:
-    """Whether `value` is the Python int `expected`, known as the kernel traces (a store's first row and its
-    rows)."""
-    return isinstance(value, int) and value == expected
 
 
 def _one(consumers: int, *, clustered: bool = False) -> None:

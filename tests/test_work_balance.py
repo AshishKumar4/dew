@@ -383,6 +383,88 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
     assert "rules.balance" in refused.value.differs, refused.value.differs
 
 
+LEGACY_SPLIT = json.loads((Path(__file__).parent / "fixtures" / "work_balance_legacy_split.json").read_text())
+"""What a balance dealing a step's rows among 2 microbatches (`WorkBalance(split=2, steps=3)`) gave at the
+Dew before it dealt by row shard (6758815556's parent): its orders of 26 rows' works `7i mod 13` in steps of
+8 (seed 5) at each count of shares and window, the first 9 batches of 4 of `rows(40)` each read gave, and the
+position each read saved after its 4th; each of two shares' first 5 batches of 8 of `rows(48)` and its
+position after its 2nd; and a ramp's (`ramped_split`) first 6 steps and its position after its 3rd."""
+
+
+def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before_row_shards():
+    """A balance stating the microbatches it dealt a step's rows among (`WorkBalance.split`), as a run saved
+    before balances dealt by row shard states it, orders each window, at any count of shares, and reads its
+    batches as that Dew did, and a position that Dew saved inside a window resumes into the rows it would
+    have read, over one share or two, and under a ramp (row 17560: such a run's position was refused, its
+    balance's field unknown, its order dealt by row shard, and a position its plan predates stated no count
+    of shares, which no position that Dew saved states)."""
+    from dew.data.balance import balanced_order
+
+    works = [(index * 7) % 13 for index in range(26)]
+    balance = WorkBalance(split=2, steps=3, seed=5)
+    for held in LEGACY_SPLIT["orders"]:
+        order = balanced_order(works, 8, balance, held["window"], shares=held["shares"])
+        assert order == held["order"], held
+    split = Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3))
+    for read in ("memory", "streamed"):
+        given, data = LEGACY_SPLIT["batches"][read], compile(split, read=read, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)] == given
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(json.dumps(LEGACY_SPLIT["positions"][read]).encode())
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 5)] == (
+                given[4:]), read
+    # Over two shares, each share's batches as that Dew gave them, a position it saved resumed over the same
+    # shares; a ramp's alike.
+    shared = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="memory",
+                     loading=READ)
+    for share, held in LEGACY_SPLIT["shares"].items():
+        with contextlib.closing(shared.train(DataPartition(int(share), 2))) as stream:
+            assert indices(stream, 5) == held["batches"], share
+        with contextlib.closing(shared.train(DataPartition(int(share), 2))) as resumed:
+            resumed.set_state(json.dumps(held["position"]).encode())
+            assert indices(resumed, 3) == held["batches"][2:], share
+    ramped = ramped_split()
+    with contextlib.closing(ramped(DataPartition())) as stream:
+        assert indices(stream, 6) == LEGACY_SPLIT["ramp"]["batches"]
+    with contextlib.closing(ramped(DataPartition())) as resumed:
+        resumed.set_state(json.dumps(LEGACY_SPLIT["ramp"]["position"]).encode())
+        assert indices(resumed, 3) == LEGACY_SPLIT["ramp"]["batches"][3:]
+
+
+def ramped_split():
+    """`rows(48)` read by index in steps of 8 balanced among 2 microbatches, ramped from 4 records a step
+    (`Ramp`: two steps of 4, then 8): its training read's opener."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    data = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="indexed",
+                   loading=READ)
+    return ramped(data, Ramp(start=4, increment=4, samples=8)).train
+
+
+@pytest.mark.parametrize("saved", ["its own", "an earlier Dew's, its checkpoint's shares stated"])
+def test_a_microbatch_balanced_position_resumed_over_another_count_of_shares_is_refused(saved):
+    """A position a read balancing among microbatches (`WorkBalance.split`) saved over two shares deals its
+    rows by share, so resumed over one it is refused (`derived.balance_shares`, row 17560): one it saved
+    states its shares, and one an earlier Dew saved, which states none, holds those its checkpoint's
+    processes read over (`balance.shares_held`, as a checkpoint's position table hands it on)."""
+    from dew.data.balance import shares_held
+    from dew.data.plan import PlanChanged
+
+    shared = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="memory",
+                     loading=READ)
+    if saved == "its own":
+        with contextlib.closing(shared.train(DataPartition(0, 2))) as saving:
+            assert len(list(itertools.islice(saving, 2))) == 2
+            state = saving.get_state()
+    else:
+        state = shares_held(json.dumps(LEGACY_SPLIT["shares"]["0"]["position"]).encode(), 2)
+    with contextlib.closing(shared.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
+        resumed.set_state(state)
+    assert "derived.balance_shares" in refused.value.differs, refused.value.differs
+
+
 def ramped_read(lengths, elastic: bool):
     """A balanced read of `rows` of `lengths` batched 8 a step, by index or elastic, ramped from 4 records a
     step (`Ramp`: two steps of 4, then 8): its training read's opener."""
@@ -750,11 +832,68 @@ def test_the_delivered_batches_resume_a_position_whose_batches_gained_a_field_as
     from dew.data.balance import _WholeBatches
 
     delivered = _WholeBatches(Growing(pygrain.MapDataset.source(
-        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2)
+        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2, owned=False)
     read, again = delivered.__iter__(), delivered.__iter__()
     next(read)
     again.set_state(read.get_state())
     assert next(again) == next(read)
+
+
+class BufferingRead(pygrain.DatasetIterator):
+    """Its parent's batches as they come, its position naming where it stands in a buffer once it has read
+    one, the fields Grain's flat map writes, as a Grain stage of a chain's own may (`Pipeline.grain`)."""
+
+    def __init__(self, parent: pygrain.DatasetIterator):
+        super().__init__(parent)
+        self._held, self._read = parent, 0
+
+    def __next__(self):
+        value = next(self._held)
+        self._read += 1
+        return value
+
+    def get_state(self):
+        return {"parent": self._held.get_state(), **({"next_index_in_buffer": 2} if self._read else {})}
+
+    def set_state(self, state):
+        self._held.set_state(state["parent"])
+        self._read = 1 if "next_index_in_buffer" in state else 0
+
+
+class Buffering(pygrain.IterDataset):
+    """Its parent read through `BufferingRead`."""
+
+    def __init__(self, parent: pygrain.IterDataset):
+        super().__init__(parent)
+        self._held = parent
+
+    def __iter__(self):
+        return BufferingRead(self._held.__iter__())
+
+
+@pytest.mark.parametrize("saved", ["enveloped", "buffered"])
+def test_the_delivered_batches_refuse_an_untagged_flat_maps_position_over_a_chains_own_grain_stage(saved):
+    """An untagged position at the delivered batches (`dew.data.balance._WholeBatches`) holding a flat map's
+    fields, over batches a Grain stage of the chain's own reads (`Pipeline.grain`, the boundary owning none
+    of their fields): the envelope a read that batched their rows again published, over batches whose own
+    position gained a field once they had read one, or the batches' own, whose stage writes a flat map's
+    fields once it has read. Nothing either holds tells it from the other, so each is refused as a position
+    this Dew cannot read (`ValueError`), never moved on a guess, nor taken for another plan's (`PlanChanged`),
+    which a relaxed resume would start the data again past (row 17497: each was told apart by its fields,
+    and one taken for the other)."""
+    from dew.data.balance import _WholeBatches
+    from dew.data.plan import PlanChanged
+
+    source = pygrain.MapDataset.source([[{"index": index}, {"index": index}] for index in range(6)])
+    delivered = _WholeBatches((Growing if saved == "enveloped" else Buffering)(source.to_iter_dataset()), 2,
+                              owned=False)
+    read = delivered.__iter__()
+    next(read)
+    batches = read.get_state()["parent"]
+    state = {"parent": batches, "next_index_in_buffer": 2} if saved == "enveloped" else batches
+    with pytest.raises(ValueError) as refused:
+        delivered.__iter__().set_state(state)
+    assert not isinstance(refused.value, PlanChanged)
 
 
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])

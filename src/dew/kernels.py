@@ -51,10 +51,11 @@ class Kernels:
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
     grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'xla'] | None = None
+    # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
+    indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
-    # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
     memory_blend: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
@@ -65,10 +66,12 @@ class Kernels:
     nvfp4_block: Literal['mosaic', 'xla'] | None = None
     nvfp4_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
+    prologue_pullback: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     qkv: Literal['apart', 'joined'] | None = None
     rms_norm: Literal['pallas', 'xla'] | None = None
     routed_sum: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     router: Literal['fused', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    selected_bits: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['mosaic_gpu', 'xla'] | None = None
     sinkhorn: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
