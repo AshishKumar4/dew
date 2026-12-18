@@ -379,7 +379,8 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
     mapped = pulled
     for axis in reversed(split):
         rows = jax.sharding.PartitionSpec(axis)
-        mapped = jax.shard_map(mapped, in_specs=(rows, whole, rows), out_specs=(rows, rows), axis_names={axis})
+        mapped = jax.shard_map(mapped, in_specs=(rows, whole, rows), out_specs=(rows, rows),
+                               axis_names={axis})
 
     def step(x, w, dy, residual, scale):
         flat, viewed = mapped(x, w, dy)
