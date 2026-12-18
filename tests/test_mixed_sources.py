@@ -132,6 +132,11 @@ READS = {
         "kind": "anchored", "partial": True, "shifted": True, "rows": 64, "lead": (2, 4)},
     "anchored, seventeen sources, the last a partial offset, shifting its stream": {
         "kind": "anchored", "partial": True, "shifted": True, "sources": 17, "rows": 16, "lead": (2, 4)},
+    # Every row's weights (a pass's): forward and reverse each one row walk (`rows.row_walk`), a row's sums
+    # together, the reverse's table gradients a program's sums in shared memory.
+    "anchored, every row's weights, one walk each way": {"kind": "anchored", "shared": True, "lead": (9,)},
+    "anchored, every row's weights, a partial offset shifting its stream": {
+        "kind": "anchored", "partial": True, "shifted": True, "valid": True, "shared": True, "lead": (9,)},
 }
 
 
@@ -224,6 +229,10 @@ def _looped(lead: tuple, n: int, r: int, width: int = 2048) -> tuple:
 LAUNCHES = {"mixed_anchored_sums", "mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
 """An anchored read's launches, its forward's and its reverse's: each a column walk of its sources."""
 
+ROW_LAUNCHES = {"mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
+"""An anchored read's launches where a warpgroup walks its rows whole and it returns no stream: its forward
+one row walk (`rows.row_walk`), its reverse's two column walks."""
+
 REVERSE = {"mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
 """An anchored read's reverse's launches, which a model's step takes none of where its row weights' cotangent
 is among those it takes (the bound read's reverse then its meaning's, `mixed_sources._bound`)."""
@@ -263,10 +272,10 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     """A looped model's training step, its later evaluations' reads each over its sources and the stream's
     partial offset (`looping._evaluation`, `attention_residuals.partial_offset`), lowered for a compile-only
     B300 at 256-wide streams: its unadapted reads walk the offset where they read it (the anchored read's
-    forward launches; its reverse its meaning's, the row weights' cotangent among those the step takes);
-    adapted, no read is a walk, each XLA's arithmetic, which fuses the offset and the adapters' products into
-    the read where a walk's operands and fp32 departure would be formed around it (row 17566: a looped
-    40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
+    launches, its forward one row walk; its reverse its meaning's, the row weights' cotangent among those
+    the step takes); adapted, no read is a walk, each XLA's arithmetic, which fuses the offset and the
+    adapters' products into the read where a walk's operands and fp32 departure would be formed around it
+    (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
     from flax import linen as nn
     from test_loop import tiny
 
@@ -288,7 +297,7 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
     walked = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
               if call.name.startswith("mixed_")}
-    assert walked == (set() if adapters else LAUNCHES - REVERSE), walked
+    assert walked == (set() if adapters else ROW_LAUNCHES - REVERSE), walked
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():
@@ -349,6 +358,69 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
         assert got.dtype == want.dtype
         assert_rows_near(np.reshape(got, (-1, got.shape[-1])), np.reshape(want, (-1, want.shape[-1])),
                          "partial offset", scaled=8e-3)
+
+
+def _anchored_launches(sources: int, shared: bool, width: int = WIDTH
+                       ) -> list[tuple[str, assembled.Binary, str]]:
+    """An anchored read's forward and its reverse over `sources` 64 bf16 rows of `width` compiled for a
+    compile-only B300 (its every row's weights where `shared`): each launch's name, binary and SASS."""
+    from dew.nn.kernels.templates import sass
+
+    values, at, operands = _operands("anchored", lead=(64,), width=width, sources=sources, shared=shared)
+    specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
+    read = _read("anchored", at, operands, stream=False, interpret=None)
+
+    def step(*sources):
+        def loss(sources, queries):
+            out, = read(sources, queries, operands["starts"], operands["bias"], operands["known"])
+            return jnp.sum(out)
+        return jax.value_and_grad(loss, argnums=(0, 1))(sources, operands["queries"])
+
+    with generation.assumed("sm103"), refusals.scope():
+        executable = lowered_for(step, specs, "sm103").compile()
+    found = []
+    for binary, elf in assembled.carried_entries(assembled.executable_thunks(executable)):
+        listing = sass.sass_listing(elf)
+        assert listing is not None
+        found.append((binary.kernel.split("__")[0], binary, listing))
+    return found
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["a batch row's weights", "every row's weights"])
+def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(shared):
+    """An anchored read's forward and reverse compiled for a compile-only B300: its forward one row walk
+    (`rows.row_walk`), no sums launch of its own; its reverse a batch row's weights' sums column walk and
+    map, or every row's weights' one row walk. Each row walk's row sums (each source's square and query
+    dot, and their cotangents' sums) exchanged together (`scan.summed_together`): its warpgroup barriers
+    (`BAR.SYNC`) as many over four sources as over two, where a barrier pair a sum grew with them (row
+    17647)."""
+    def barriers(sources: int) -> dict[str, int]:
+        counted: dict[str, int] = {}
+        for name, _, listing in _anchored_launches(sources, shared):
+            counted[name] = counted.get(name, 0) + listing.count("BAR.SYNC")
+        return counted
+
+    two, four = barriers(2), barriers(4)
+    summing = {"mixed_anchored", *(("mixed_anchored_reverse",) if shared else ())}
+    launched = {"mixed_anchored", "mixed_anchored_reverse"} if shared else ROW_LAUNCHES
+    assert set(two) == set(four) == launched, (two, four)
+    assert {name: two[name] for name in summing} == {name: four[name] for name in summing}, (two, four)
+
+
+@pytest.mark.parametrize("width", [4096, 2048], ids=["past its shared memory", "past a thread's registers"])
+def test_an_anchored_reads_reverse_past_a_row_walks_resources_takes_its_column_walks(width):
+    """A 16-layer looped model's later read (`ResidualReads(2, TimeReads(8), core_read=True)`: 17 sources)
+    under every row's weights, compiled for a compile-only B300: its reverse's row walk would sum each
+    source's bias gradient and the query's over its rows in 18 x 4096 fp32 of shared memory, past a
+    multiprocessor's, or at 2048 wide hold 279 registers a thread, past the 255 one addresses, so the walk is
+    not admitted (`rows.row_walked`) and the reverse takes its sums and map column walks; every launch
+    within the shared memory a CTA holds."""
+    from dew.nn.kernels import targets
+
+    found = _anchored_launches(17, shared=True, width=width)
+    budget = targets.shared_budget(generation.gpu_target("sm103"))
+    assert "mixed_anchored_reverse_sums" in {name for name, _, _ in found}, [name for name, _, _ in found]
+    assert all(binary.shared <= budget for _, binary, _ in found), [(n, b.shared) for n, b, _ in found]
 
 
 def test_a_mixed_reads_walk_counts_every_row_it_walks():
