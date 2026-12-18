@@ -174,6 +174,41 @@ def test_a_discrete_pass_law_draws_each_choice_at_its_weight_and_no_other_count(
     assert_draws_as_declared(counts_of, chances, "a discrete pass law", seeds=SEEDS)
 
 
+LEGACY = {"written": {"mean": 2.0, "dispersion": 0.0}, "other mean": {"mean": 3.0, "dispersion": 0.0},
+          "no dispersion": {"mean": 2.0}, "dispersed": {"mean": 2.0, "dispersion": 0.5},
+          "wider cap": {"mean": 2.0, "dispersion": 0.0, "cap": 5}}
+"""The fields a discrete law's record held before it took no mean or dispersion: as it wrote them, and
+records no such law wrote."""
+
+
+@pytest.mark.parametrize("legacy", LEGACY.values(), ids=LEGACY)
+def test_a_saved_run_whose_discrete_law_holds_its_mean_reads_as_the_law(legacy):
+    """A saved run whose discrete pass law records a mean and a dispersion, as the law wrote them before it
+    took neither (its choices' weighted mean, a dispersion of 0, its largest choice its cap), reads as the
+    law (`SampledPasses.normalize_saved`, its class's record or its fields alone); one whose mean is no such
+    mean, whose dispersion is missing or not 0, or whose cap passes its choices, is refused (row 17559:
+    every such saved run was refused)."""
+    from dew.config.lm import LMRunConfig
+
+    def written(record):
+        if isinstance(record, dict):
+            held = {name: written(value) for name, value in record.items()}
+            return {**held, **legacy} if record.get("law") == "discrete" else held
+        return [written(value) for value in record] if isinstance(record, list) else record
+
+    # A run's loop and passes run a pretrained decoder's block.
+    run = LMRunConfig(pretrained="decoder", loop=Loop(4, layers=(0, 1)), passes=DISCRETE)
+    saved = written(run.to_dict())
+    bare = written(DISCRETE.record())
+    if legacy == LEGACY["written"]:
+        assert LMRunConfig._from_saved(saved).passes == DISCRETE
+        assert SampledPasses.normalize_saved(bare) == DISCRETE.record()
+        return
+    assert SampledPasses.normalize_saved(bare) == bare
+    with pytest.raises(ValueError):
+        LMRunConfig._from_saved(saved)
+
+
 def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisson_record_reads_alike():
     """A run's training record holds a discrete law's choices and weights, so a resume under other weights or
     choices differs from its checkpoint as another computation, which an exact resume refuses, and under
