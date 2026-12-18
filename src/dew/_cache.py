@@ -22,7 +22,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import jax
 
@@ -703,16 +703,113 @@ KERNEL_ROUTES = _context(())
 into: JAX keys its trace caches on their identities, as on `KERNEL_SEEN`'s, so a trace cached before
 traces, and reports its routes, again."""
 
-KERNEL_WEIGHED = _context(None)
-"""The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
-into: JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s, so a product traced before (a
-fusion pass's bare product, weighed for its residency) traces, and records, again, and a trace in another
-thread records into it too (`carried`)."""
+class Collecting(NamedTuple):
+    """How a context collects (`collecting`): the attribute of its collection holding the list a held trace
+    keeps and collects again wherever it is taken (None: the collection itself, `_listed`), its entries data
+    alone, no value of the trace that made them."""
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, `KERNEL_WEIGHED`): JAX keys its trace
-caches on their values' identities so a cached trace records again, and the program is the same under any
-of them, as the persistent cache's key reads none."""
+    attribute: str | None
+
+
+COLLECTING: dict[Hashable, Collecting] = {}
+"""The contexts a trace collects into for the block around it (a weighing's selected calls, a pricing's
+regions, a discovery's fusible products), each beside how it collects (`Collecting`). A trace held apart
+from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects, never on
+its collection (`collecting_as_stated`), and collects apart (`collected_apart`), each entry's receipt
+collected again wherever its held trace is taken (`collect_again`, `dew.algebra.fusion.Recorded.replay`),
+its first time too: no held trace keeps another trace's values (a block reading a trace's own, a weighing's
+bound calls, `KERNEL_BOUND`, keys on its collection's identity, and so traces afresh)."""
+
+COLLECTS = "collecting"
+"""What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
+
+
+def collecting[Context: Hashable](context: Context, attribute: str | None = None) -> Context:
+    """`context`, a JAX user context of Dew's or a context variable a trace collects plain data into while it
+    holds a collection (its list the collection's `attribute`, or the collection itself; a fresh one of its
+    type collecting apart; None, nothing), registered (`COLLECTING`)."""
+    COLLECTING[context] = Collecting(attribute)
+    return context
+
+
+def _listed(context: Hashable, collection) -> list:
+    """The list `collection`, `context`'s, collects into (`collecting`'s attribute of it, or itself)."""
+    attribute = COLLECTING[context].attribute
+    return collection if attribute is None else getattr(collection, attribute)
+
+
+def _held_by(context):
+    return context.get() if isinstance(context, contextvars.ContextVar) else context.value
+
+
+@contextlib.contextmanager
+def _holding(context, value) -> Iterator[None]:
+    if not isinstance(context, contextvars.ContextVar):
+        with context(value):
+            yield
+        return
+    token = context.set(value)
+    try:
+        yield
+    finally:
+        context.reset(token)
+
+
+@contextlib.contextmanager
+def collecting_as_stated() -> Iterator[None]:
+    """A block in which each collecting context holding a collection (`COLLECTING`) holds `COLLECTS`: a held
+    trace's key read in it states whether each collects, never which collection, as JAX keys on it."""
+    with contextlib.ExitStack() as stack:
+        for context in COLLECTING:
+            if _held_by(context) is not None:
+                stack.enter_context(_holding(context, COLLECTS))
+        yield
+
+
+@contextlib.contextmanager
+def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
+    """A block whose traces collect apart from the block around it: each collecting context holding a
+    collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
+    into the block around it only where its trace is taken (`collect_again`), its first time too."""
+    found: list[tuple[Hashable, tuple]] = []
+    fresh = [(context, type(held)()) for context in COLLECTING if (held := _held_by(context)) is not None]
+    with contextlib.ExitStack() as stack:
+        for context, made in fresh:
+            stack.enter_context(_holding(context, made))
+        yield found
+    found.extend((context, tuple(_listed(context, made))) for context, made in fresh)
+
+
+def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:
+    """What a held trace collected apart (`collected_apart`) collected into each context collecting here."""
+    for context, made in collected:
+        if (held := _held_by(context)) is not None:
+            _listed(context, held).extend(made)
+
+
+KERNEL_WEIGHED = _context(None)
+"""The collection a `dew.nn.kernels.grouped_matmul` weighing block records the calls a dispatch selects for
+into, as data (`grouped_matmul.Weighed`): JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s,
+so a product traced before (a fusion pass's bare product, weighed for its residency) traces, and records,
+again, and a trace in another thread records into it too (`carried`); a held trace keys on whether one
+collects, and collects its facts again (`collecting`)."""
+
+KERNEL_BARE = _context(None)
+"""The collection a `dew.nn.kernels.grouped_matmul.bare_facts` block records each call's Mosaic binding's
+tile into, whatever launch the call selects (`grouped_matmul.Weighed`): what a hooked launch's residency is
+judged against (`fused_gemm.hooked_resident`'s bare product), a held trace keying on whether one collects
+and collecting its facts again (`collecting`), as `KERNEL_WEIGHED`'s."""
+
+KERNEL_BOUND = _context(None)
+"""The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
+into as they are bound (their templates' bindings, hooks and closures, values of the trace that made them):
+no held trace keeps them, so a held trace keys on its identity (no `collecting`) and a block reading them
+traces afresh."""
+
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
+keys its trace caches on their values' identities so a cached trace records again, and the program is the
+same under any of them, as the persistent cache's key reads none."""
 
 
 READ_AS_FACTS: set[contextvars.ContextVar] = set()
@@ -755,10 +852,10 @@ def unrecorded() -> Iterator[None]:
     alike under every receipt around it, so one cached trace serves them all, where each receipt's identity
     traced it again (row 6740). A trace that records launches or routes of its own is not one to run here: its
     records would be dropped. A weighing's collection (`KERNEL_WEIGHED`) stays, in the trace's key too
-    (`dew.nn.kernels.options.trace_context`): no held trace replays the calls it weighed, as
-    `dew.nn.kernels.tuning.noted` replays the launches it took, so a product traced outside a weighing traces
-    again within it, where a key without it reused the trace and weighed none of its calls (a fused
-    epilogue's neighbours priced as costing its launch nothing)."""
+    (`dew.nn.kernels.options.trace_context`): a product traced outside a weighing traces again within it,
+    where a key without it reused the trace and weighed none of its calls (a fused epilogue's neighbours
+    priced as costing its launch nothing); a trace held apart keys on whether one collects and collects its
+    calls again where taken (`collecting`)."""
     with KERNEL_SEEN(None), KERNEL_ROUTES(()):
         yield
 
