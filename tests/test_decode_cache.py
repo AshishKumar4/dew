@@ -230,6 +230,59 @@ def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(l
         np.testing.assert_array_equal(tokens, expected, err_msg=f"loop_passes={count}")
 
 
+@pytest.mark.parametrize("call", ["decode", "mixed"])
+def test_a_slot_held_out_of_a_cached_call_runs_no_pass_its_count_alone_reaches(call):
+    """A looped decoder whose every pass exits (`Loop(exits=True)`) called through its cache at a count of its
+    passes given per cache row (`DecoderState.passes`, a server's slots), a finished slot's stale count of
+    every pass beside rows drawing at one: a decode step over the rows, the finished one held out
+    (`coordinates`' `valid`), and a server's mixed admitting call (`Admitted`: each row's token, the
+    finished one's held out, then a prompt piece admitted into a row and a padding piece, whose count is
+    the last row's, the finished one's), runs no later pass (`loop_window.counted_passes`): each sows its
+    exit as a pass the switch skipped, zero (`sown_switch`); and the real tokens' logits are those the call
+    gives with that slot's count at one (row 17544: a finished slot's count of three ran every later request's
+    step through three passes)."""
+    from dew.nn.inputs import Admitted
+    from dew.nn.protocols import EXITS
+
+    loop = Loop(3, layers=(0, 2), step_norm=False, exits=True)
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                              loop=loop)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    rows, width = prompts.shape
+    if call == "decode":
+        tokens, valid = jnp.asarray([[7], [8], [9]]), jnp.asarray([[True], [True], [False]])
+        options, scored, real = {}, (), (0, 1)
+    else:
+        # Row 0's draw fed, rows 1 and 2 not; a piece starting row 1, then a padding piece (a slot past the
+        # rows).
+        fed = jnp.asarray([True, False, False])
+        tokens = jnp.concatenate([jnp.asarray([7, 0, 0]), jnp.asarray([10, 11, 12]), jnp.zeros(width, int)])
+        valid = jnp.concatenate([fed, jnp.ones(width, bool), jnp.zeros(width, bool)])
+        tokens, valid = tokens[None].astype(jnp.int32), valid[None]
+        options = {"admitted": Admitted(slots=jnp.asarray([1, rows]), cursors=jnp.asarray([0, 0]),
+                                        continuing=False),
+                   "method": "states_and_logits_at"}
+        # Each row's token and each piece's last: the scored places a mixed step reads.
+        scored = (jnp.asarray([[0, 1, 2, rows + width - 1, rows + 2 * width - 1]]),)
+        real = (0, 3)
+
+    def called(passes) -> tuple[np.ndarray, tuple]:
+        counts = jnp.asarray(passes, jnp.int32)
+        _, held = model.apply({**params, "cache": allocated_cache(model, params, rows)}, prompts, decode=True,
+                              mutable=["cache"], loop_passes=counts)
+        out, sown = model.apply({**params, "cache": held["cache"]}, tokens, *scored, decode=True,
+                                mutable=["cache", EXITS], loop_passes=counts,
+                                coordinates=coordinates(valid.shape, valid=valid), **options)
+        logits = out if call == "decode" else out[1]
+        return np.asarray(logits)[(0,) if call == "mixed" else ()], sown[EXITS]["states"]
+
+    (stale, states), (fresh, _) = called([1, 1, loop.steps]), called([1, 1, 1])
+    assert len(states) == loop.steps - 1 and not any(np.any(np.asarray(state)) for state in states)
+    for index in real:
+        np.testing.assert_array_equal(stale[index], fresh[index], err_msg=f"{call}: token {index}")
+
+
 def _cached_walk(model, params, prompts, count: int, steps: int = 4) -> np.ndarray:
     """`prompts` and `model`'s greedy continuation of `steps` tokens through its decode cache, every call at a
     count of its loop's passes it knows as it traces (`run_loop`'s int `passes`, a draft's)."""
