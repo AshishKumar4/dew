@@ -340,42 +340,55 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
                    for held in fences), fences
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both_from_its_hooked_launch():
+@pytest.mark.parametrize("split", [pytest.param(("data",), marks=pytest.mark.mesh(devices=2)),
+                                   pytest.param(("data", "sequence"), marks=pytest.mark.mesh(devices=4))],
+                         ids=["one map", "a map within a map"])
+def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both_from_its_hooked_launch(
+        split):
     """A bf16 product's pullback a manual mesh's map runs on each device's rows (`jax.shard_map`), the map
     returning its input gradient flat (`[rows, depth]`) beside its rows' view (`[batch, sequence, depth]`)
     whose consumers (a residual's contribution added, the sum scaled by its row's scale, narrowed) run as its
     launch's epilogue through the view (`algebra.hooked`), differentiated through its compile point
     (`dew.jit`) on an H100's launch interpreted: the hook stores the flat result too, which the map returns
-    from that store (`_Reached.stores_first`), both results bitwise the step as written (`jax.jit`)."""
+    from that store (`_Reached.stores_first`), both results bitwise the step as written (`jax.jit`); and so
+    within a map over another axis handing both results on as they are, the view and the store its inner
+    map's (each map splitting the rows by its own axis, the inner one merging its sides)."""
     import dew
     from dew.nn.kernels import grouped_matmul, tuning
 
     bf16, f32 = jnp.bfloat16, jnp.float32
     keys = jax.random.split(jax.random.key(17719), 5)
-    batch, sequence, depth, width = 2, 128, 128, 192
+    devices = 2 ** len(split)
+    batch, sequence, depth, width = devices, 128, 128, 192
     operands = (jax.random.normal(keys[0], (batch * sequence, depth), bf16),
                 (jax.random.normal(keys[1], (depth, width)) / depth ** 0.5).astype(bf16),
                 jax.random.normal(keys[2], (batch * sequence, width), bf16),
                 jax.random.normal(keys[3], (batch, sequence, depth), bf16),
                 jax.random.normal(keys[4], (batch, sequence), f32))
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",),
-                             axis_types=(jax.sharding.AxisType.Auto,))
-    rows, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]).reshape((2,) * len(split)), split,
+                             axis_types=(jax.sharding.AxisType.Auto,) * len(split))
+    whole = jax.sharding.PartitionSpec()
 
     def pulled(x, w, dy):
         _, pull = jax.vjp(lambda x: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), x)
         (dx,) = pull(dy)
         return dx, dx.reshape(-1, sequence, depth)
 
+    # The innermost map the pullback's, each around it over its own axis, its rows that axis's.
+    mapped = pulled
+    for axis in reversed(split):
+        rows = jax.sharding.PartitionSpec(axis)
+        mapped = jax.shard_map(mapped, mesh=mesh, in_specs=(rows, whole, rows), out_specs=(rows, rows),
+                               axis_names={axis})
+
     def step(x, w, dy, residual, scale):
-        flat, viewed = jax.shard_map(pulled, mesh=mesh, in_specs=(rows, whole, rows),
-                                     out_specs=(rows, rows))(x, w, dy)
+        flat, viewed = mapped(x, w, dy)
         read = (viewed.astype(f32) + residual.astype(f32)) * scale[..., None]
         return read.astype(bf16), flat
 
-    # The weight whole on each device, every other operand split by its rows.
-    placed = tuple(jax.device_put(each, jax.sharding.NamedSharding(mesh, whole if at == 1 else rows))
+    # The weight whole on each device, every other operand split by its rows over the outer map's axis.
+    outer = jax.sharding.PartitionSpec(split[0])
+    placed = tuple(jax.device_put(each, jax.sharding.NamedSharding(mesh, whole if at == 1 else outer))
                    for at, each in enumerate(operands))
     chosen = generation.chosen(grouped_matmul="mosaic")
     with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
@@ -385,6 +398,32 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
     epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
                  if isinstance(each.op, grouped_matmul.MosaicGmm)
                  and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
-    assert epilogues == {batch * sequence // 2}, launches
+    assert epilogues == {sequence}, launches
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
+def test_a_square_products_consumer_of_both_its_gradients_stays_outside_its_input_gradients_hook():
+    """A square bf16 product (`gemm.gemm`, its rows, depth and width alike) differentiated in both operands
+    through its compile point (`dew.jit`) on an H100's launch interpreted, a consumer adding its input's
+    gradient and its weight's, each widened: the weight's gradient is another result of the input gradient's
+    launch, which no hook of it reads (`hooked._hooked`: a side as the launch reads it, past its cast, none
+    of the pullback's results), so that consumer runs after the launch and the step computes as written
+    (`jax.jit`), bit for bit."""
+    import dew
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    keys = jax.random.split(jax.random.key(17720), 3)
+    size = 128
+    x = jax.random.normal(keys[0], (size, size), bf16)
+    w = (jax.random.normal(keys[1], (size, size)) / size ** 0.5).astype(bf16)
+    dy = jax.random.normal(keys[2], (size, size), bf16)
+
+    def step(x, w, dy):
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), x, w)
+        dx, dw = pull(dy)
+        return (dx.astype(f32) + dw.astype(f32)).astype(bf16)
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        hooked, written = dew.jit(step)(x, w, dy), jax.jit(step)(x, w, dy)
+    np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
