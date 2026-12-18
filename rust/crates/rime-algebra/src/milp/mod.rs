@@ -875,10 +875,31 @@ mod tests {
         let (res_blocked, tel_blocked) = s_blocked
             .solve_choices_with_oracle(&oracle, &[], Some(&blocked_cache))
             .expect("blocked disk cache must not abort a valid solve");
-        assert_eq!(tel_blocked.solved, tel_ro.solved);
-        assert_eq!(tel_blocked.write_failed, tel_blocked.solved);
+        // Reading under a non-directory `verdicts` entry refuses the lookup (`refused`), then the
+        // fresh solve succeeds and attempting to persist fails (`write_failed`).
+        assert_eq!(tel_blocked.refused, tel_ro.solved);
+        assert_eq!(tel_blocked.solved, 0);
+        assert_eq!(tel_blocked.write_failed, tel_ro.solved);
         assert!(tel_blocked.write_failed >= 1);
         assert_eq!(res_blocked.chosen_by_class, res_ro.chosen_by_class);
         assert_eq!(res_blocked.total_cost, res_ro.total_cost);
+
+        // Clean writable root succeeds with `write_failed == 0` and serves the second solve warm.
+        let clean = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime_verdict_write_ok")
+            .expect("clean temp dir");
+        let ok_cache = DiskVerdictCache::new(Some(clean.path().to_path_buf()), Vec::new());
+        let mut s_ok = build_two_leaf_session();
+        let (_, tel_ok) = s_ok
+            .solve_choices_with_oracle(&oracle, &[], Some(&ok_cache))
+            .expect("clean writable disk cache must succeed");
+        assert_eq!(tel_ok.solved, tel_ro.solved);
+        assert_eq!(tel_ok.write_failed, 0);
+        let mut s_warm = build_two_leaf_session();
+        let (_, tel_warm) = s_warm
+            .solve_choices_with_oracle(&oracle, &[], Some(&ok_cache))
+            .expect("warm disk cache must hit");
+        assert_eq!(tel_warm.held, tel_ro.solved);
+        assert_eq!(tel_warm.solved, 0);
+        assert_eq!(tel_warm.write_failed, 0);
     }
 }
