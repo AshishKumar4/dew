@@ -218,8 +218,9 @@ def test_a_ramp_handed_a_share_cursor_that_lost_its_plan_refuses_it_as_damaged()
     """A batch ramp over the corpus's global order, resuming relaxed, handed a per-share read's cursor
     (`read="streamed"`) that lost its plan (`dew_data_plan`), its counters' format and Grain iterator
     standing: the cursor is a Dew read's, read by its own decoder and refused as damaged, never taken for
-    another lowering's position (`PlanChanged`), which a relaxed resume starts the data again past (row
-    17824: the damaged cursor was taken for a reader's own and silently discarded)."""
+    another lowering's position (`PlanChanged`), which a relaxed resume starts the data again past, as a
+    custom reader's own cursor counting its reads is (row 17824: the damaged cursor was taken for a reader's
+    own and silently discarded)."""
     import contextlib
     import json
 
@@ -238,3 +239,6 @@ def test_a_ramp_handed_a_share_cursor_that_lost_its_plan_refuses_it_as_damaged()
     with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(ValueError) as refused:
         resumed.set_state(json.dumps(cursor).encode())
     assert not isinstance(refused.value, PlanChanged), refused.value
+    # A custom reader's own cursor counting its own reads holds no share's frame: another lowering's.
+    with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(PlanChanged):
+        resumed.set_state(json.dumps({"counters": 3, "offset": 7}).encode())
