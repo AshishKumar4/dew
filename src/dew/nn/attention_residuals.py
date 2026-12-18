@@ -789,8 +789,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     pass's sub-blocks, `PeriodReads`, its sources padded to the last sub-block's count, each one it does not
     read zero and weighed zero): one it does not read takes no share and is no term of the softmax, its mean
     over the ones it reads. Its last source may be the stream's partial offset (`_partial`), formed where the
-    read walks it; with `shifted`, the read hands on that stream plus the departure, in its dtype, rounded
-    once (the departure the adapters add to rounded to it first, its stream read in it too)."""
+    read walks it, in its dtype as `state - opened` is wherever it is formed; with `shifted`, the read hands
+    on that stream plus the departure (and the adapters' term), in its dtype, rounded once."""
     from .kernels.mixed_sources import mixed_sources
     from .pass_rules import over_streams
 
