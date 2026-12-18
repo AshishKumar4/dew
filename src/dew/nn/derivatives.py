@@ -990,6 +990,20 @@ class _Provenanced:
         marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
         return self.rule(marks, *args, **kwargs)
 
+    def jvp(self, *args):
+        """The rule's registered tangent (`jax.custom_jvp.jvp`) as JAX's dispatch calls it: its static
+        arguments, then the primals and their tangents, the call's settled places (`Marks`) leading them as at
+        a call; a reverse rule's (`declared_derivative`) has none."""
+        rule = self.rule
+        if not isinstance(rule, jax.custom_jvp) or (tangent := rule.jvp) is None:
+            raise AttributeError(f"a declared reverse ({self.primal}) registers no tangent rule")
+        *fixed, primals, tangents = args
+        arguments = list(primals)
+        for at, value in zip(rule.nondiff_argnums[1:], fixed, strict=True):
+            arguments.insert(at - 1, value)
+        marks = tuple(settled_places(_argument_leaves(argument)) for argument in arguments)
+        return tangent(marks, *fixed, primals, tangents)
+
 
 def _complete(signature: inspect.Signature) -> int | None:
     """The count of arguments by place that is every one `signature` takes, none a default fills; None where
