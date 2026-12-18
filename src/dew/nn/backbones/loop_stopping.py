@@ -613,11 +613,11 @@ class Repack(NamedTuple):
         slots = jnp.arange(length)
         grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
                                  self.source)
-        whole = whole_along(grouped, 2)
+        placed, whole = explicit_placement(jax.typeof(grouped)), whole_along(grouped, 2)
         picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(whole,
                                                                                    self.source[:, :size])
-        if whole is not grouped:
-            picked = jax.sharding.reshard(picked, explicit_placement(jax.typeof(grouped)).spec)
+        if placed is not None and whole is not grouped:
+            picked = jax.sharding.reshard(picked, placed.spec)
         return picked.reshape(groups * size, length, *picked.shape[3:])
 
     def runs(self, trimmed: jax.Array | None) -> jax.Array:
