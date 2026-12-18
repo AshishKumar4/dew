@@ -24,6 +24,7 @@ Each lane moves its sites onto them (rows 4026 to 4030); then the slop check ref
 from __future__ import annotations
 
 import collections
+import contextlib
 import contextvars
 import copy
 import dataclasses
@@ -33,7 +34,7 @@ import json
 import logging
 import math
 import weakref
-from collections.abc import Callable, Collection, Hashable, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
@@ -43,6 +44,7 @@ from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
+from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
@@ -904,6 +906,127 @@ def surrogate[Value](forward: Callable[..., Value], derivative: Callable[..., Va
     return rule
 
 
+def settled_places(leaves: Sequence) -> tuple[int, ...]:
+    """The places among `leaves` of those an engine states settled (`templates.bodies.is_settled`, by
+    identity, through a differentiated trace's primal): a launch reading one reads it ahead of its wait, so
+    a trace keyed by them keys by these."""
+    from dew.nn.kernels.templates import bodies
+
+    def settled(leaf) -> bool:
+        # A transformation's tracer of a settled value (`jax.jvp`'s, `jax.linearize`'s) carries it as its
+        # primal: the value its launch reads is that one.
+        while not bodies.is_settled(leaf):
+            if not isinstance(leaf, (ad.JVPTracer, ad.LinearizeTracer)):
+                return False
+            leaf = leaf.primal
+        return True
+
+    return tuple(place for place, leaf in enumerate(leaves) if settled(leaf))
+
+
+@contextlib.contextmanager
+def settled_again(leaves: Sequence, places: Sequence[int]) -> Iterator[None]:
+    """A block in which the `leaves` at `places`, a trace's fresh tracers of values an engine states
+    settled where it was called, are settled too (`templates.bodies.settled`)."""
+    if not places:
+        yield
+        return
+    from dew.nn.kernels.templates import bodies
+
+    with bodies.settled(*(leaves[place] for place in places)):
+        yield
+
+
+type Marks = tuple[tuple[int, ...], ...]
+"""Each positional argument of a custom rule's call, the places among its leaves of those an engine states
+settled (`settled_places`): the rule's leading static argument (`_Provenanced`), which each of its entries
+JAX traces reads to state its own arguments' leaves there settled again."""
+
+
+def _argument_leaves(argument) -> list:
+    """`argument`'s leaves, a forward's `CustomVJPPrimal` read as its value."""
+    return [leaf.value if isinstance(leaf, CustomVJPPrimal) else leaf
+            for leaf in jax.tree.leaves(argument, is_leaf=lambda leaf: isinstance(leaf, CustomVJPPrimal))]
+
+
+@contextlib.contextmanager
+def _marked_settled(arguments: Sequence, marks: Sequence[tuple[int, ...]]) -> Iterator[None]:
+    """A block in which each of `arguments`' leaves its `marks` name is settled."""
+    with contextlib.ExitStack() as stack:
+        for argument, places in zip(arguments, marks, strict=True):
+            if places:
+                stack.enter_context(settled_again(_argument_leaves(argument), places))
+        yield
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _Provenanced:
+    """A custom rule (`declared_derivative`'s, `declared_tangent`'s) called with the settled places of each
+    argument (`Marks`) its leading static: JAX traces its function, its forward and its tangent each on its
+    own arguments, fresh tracers under a jit, each entry stating those settled again
+    (`_SettledEntry`, `_SettledTangent`). Arguments by name bound to their places first, as `primal`
+    states them. Read through as `primal` (`__wrapped__`: its signature)."""
+
+    rule: Callable
+    primal: Callable
+
+    @property
+    def __wrapped__(self) -> Callable:
+        return self.primal
+
+    def __call__(self, *args, **kwargs):
+        signature = inspect.signature(self.primal)
+        if kwargs or not _complete(signature, len(args)):
+            # Every argument at its place, each default the call omits too, as JAX binds a custom rule's call
+            # (`resolve_kwargs`): each of its entries takes them by place, its forward and its reverse alike.
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            args, kwargs = bound.args, bound.kwargs
+        marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
+        return self.rule(marks, *args, **kwargs)
+
+
+def _complete(signature: inspect.Signature, given: int) -> bool:
+    """Whether `given` arguments by place are every one `signature` takes, none a default fills."""
+    kinds = [parameter.kind for parameter in signature.parameters.values()]
+    placed = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return inspect.Parameter.VAR_POSITIONAL not in kinds and given == sum(kind in placed for kind in kinds)
+
+
+def _marked(fixed: tuple[int, ...]) -> tuple[int, ...]:
+    """A custom rule's static positions (`fixed`) with its call's `Marks` leading them (`_Provenanced`)."""
+    return (0, *(at + 1 for at in fixed))
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _SettledEntry:
+    """A custom rule's function or forward (`_Provenanced`): `function` over the call's arguments, each leaf
+    its `Marks` name settled there."""
+
+    function: Callable
+
+    def __call__(self, marks: Marks, *args):
+        with _marked_settled(args, marks):
+            return self.function(*args)
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _SettledTangent:
+    """A custom rule's tangent (`_Provenanced`): `tangent` over the arguments at `fixed`, then the primals
+    and their tangents, as `jax.custom_jvp` hands them, each primal's leaves and each fixed argument's its
+    call's `Marks` name settled there."""
+
+    tangent: Callable
+    fixed: tuple[int, ...]
+
+    def __call__(self, marks: Marks, *args):
+        *statics, primals, tangents = args
+        moving = [place for place in range(len(marks)) if place not in self.fixed]
+        with (_marked_settled(statics, [marks[place] for place in self.fixed]),
+              _marked_settled(primals, [marks[place] for place in moving])):
+            return self.tangent(*statics, primals, tangents)
+
+
 def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward: Callable,
                                backward: Callable, *, nondiff_argnums: Sequence[int] = (),
                                symbolic_zeros: bool = False) -> Callable[..., Value]:
@@ -913,13 +1036,64 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     rule its numerics need as written (`Protected`), a derivative of Dew's choosing (`Surrogate`) or one
     written to restructure algebra (`Algebra`). The rule outermost, a differentiated call traces its forward
     alone, not its primal too, and each part is traced where it runs, so a value of that trace it closes over
-    is its own (`marked`). Forward mode refuses it as a bare `jax.custom_vjp` does."""
+    is its own (`marked`); the backward, which JAX traces at transposition, under the trace context the call
+    stood in (`_Saved`: a block's kernel choices, its numerics). Forward mode refuses it as a bare
+    `jax.custom_vjp` does."""
     fixed = tuple(nondiff_argnums)
-    rule = contracted("test_a_declared_derivative_holds_every_order")(
-        jax.custom_vjp(bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
-    rule.defvjp(bound_span(kind, forward, static=fixed, saving=True),
-                bound_span(kind, backward, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
-    return rule
+    # Each settled argument's places (`Marks`) the leading static of every entry.
+    rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_vjp(
+        _SettledEntry(bound_span(kind, primal, static=fixed)), nondiff_argnums=_marked(fixed)))
+    rule.defvjp(_SettledEntry(_SavingContext(bound_span(kind, forward, static=fixed, saving=True))),
+                _InSavedContext(bound_span(kind, backward, static=range(len(fixed))), len(fixed)),
+                symbolic_zeros=symbolic_zeros)
+    return _Provenanced(rule, primal)
+
+
+@jax.tree_util.register_static
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Saved:
+    """The trace context a declared reverse's forward ran in (`_cache.carried`), beside its residuals a static
+    of their tree, no array, held by its identity (a setting's value need not hash): its backward, which JAX
+    traces at transposition, outside the blocks the call stood in (a module's `generation.chosen`) and under
+    the settings then, is traced under it (`_InSavedContext`)."""
+
+    context: _cache.Carried
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _SavingContext:
+    """`declared_derivative`'s forward: `forward`'s value and residuals, the residuals beside the trace
+    context it runs in (`_Saved`). A value of its function, as `_BoundSpan` is (JAX's caches hold it so)."""
+
+    forward: Callable
+
+    @property
+    def __wrapped__(self) -> Callable:
+        return self.forward
+
+    def __call__(self, *args, **kwargs):
+        value, residuals = self.forward(*args, **kwargs)
+        return value, (residuals, _Saved(_cache.carried()))
+
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _InSavedContext:
+    """`declared_derivative`'s backward over its `fixed` static arguments, its residuals and its cotangent:
+    `backward` traced under the trace context its forward ran in (`_SavingContext`)."""
+
+    backward: Callable
+    fixed: int
+
+    @property
+    def __wrapped__(self) -> Callable:
+        return self.backward
+
+    def __call__(self, marks: Marks, *args):
+        # The settled places its forward read (`_Provenanced`): its residuals carry what it read of them.
+        del marks
+        (residuals, saved), cotangent = args[self.fixed:]
+        with saved.context():
+            return self.backward(*args[:self.fixed], residuals, cotangent)
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,
@@ -938,11 +1112,13 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     primal's: an accurate primal kept `Protected` beside a rule the engine derived (`Algebra`,
     `dew.algebra.tangents.derived`)."""
     fixed = tuple(nondiff_argnums)
-    rule = contracted("test_a_declared_derivative_holds_every_order")(
-        jax.custom_jvp(bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
+    # Each settled argument's places (`Marks`) the leading static of every entry.
+    rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_jvp(
+        _SettledEntry(bound_span(kind, primal, static=fixed)), nondiff_argnums=_marked(fixed)))
     ruled = rule_kind if rule_kind is not None else undeclared(kind)
-    rule.defjvp(bound_span(ruled, tangent, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
-    return rule
+    rule.defjvp(_SettledTangent(bound_span(ruled, tangent, static=range(len(fixed))), fixed),
+                symbolic_zeros=symbolic_zeros)
+    return _Provenanced(rule, primal)
 
 
 def custom_rule(value) -> tuple[str, dict] | None:
@@ -1168,7 +1344,8 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
     return taken.closed, taken.structure, taken.zeros
 
 
-def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hashable | None:
+def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
+              settled: tuple[int, ...] = ()) -> Hashable | None:
     """What a trace of `function` as a marked span of `kind` over `flat` (its arguments' leaves, of tree
     `structure`) reads: its function as an identity states it (`dew._stated.stated`: its code and every value
     it reads, a module global, a closure's dict or array, by value), its arguments' types as the trace takes
@@ -1177,8 +1354,9 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     excluding facts such as the certifying device and launch refusals that `_cache.holding` rechecks
     individually) and NumPy's error policy,
     which a host split reads; each pullback of JAX's the call holds by its program's identity
-    (`_pullbacks`). None for a function no statement holds (a value of the enclosing trace among its reads)
-    or within a launch's trace, whose span is traced at every call."""
+    (`_pullbacks`); the places among `flat` of the leaves an engine states settled (`settled_places`), whose
+    launches read them ahead of their waits. None for a function no statement holds (a value of the
+    enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import refusals
@@ -1205,7 +1383,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     with _cache.collecting_as_stated():
         context = options.trace_context(facts_apart=True)
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
-            tuple(sorted(np.geterr().items())), pullbacks)
+            tuple(sorted(np.geterr().items())), pullbacks, settled)
 
 
 def _pullbacks(*held) -> tuple[Callable, ...]:
@@ -1278,17 +1456,22 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
         # A tangent rule's known zero (`SymbolicZero`) among its outputs is no value of the span: it is
         # returned beside the span's outputs, in its place.
         returned = {}
+        # The leaves an engine states settled, settled again in the span's trace (`settled_again`), its key
+        # theirs (`_span_key`).
+        settled = settled_places(flat)
 
         def span(*leaves):
+            with settled_again(leaves, settled):
+                made = function(*jax.tree.unflatten(structure, leaves))
             produced, returned["structure"] = jax.tree.flatten(
-                function(*jax.tree.unflatten(structure, leaves)),
-                is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
+                made, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
             returned["zeros"] = {index: leaf for index, leaf in enumerate(produced)
                                  if isinstance(leaf, SymbolicZero)}
             return [leaf for leaf in produced if not isinstance(leaf, SymbolicZero)]
 
         closed, returned["structure"], returned["zeros"] = _traced_span(
-            _span_key(kind, function, structure, flat), lambda: jax.make_jaxpr(span)(*flat), returned)
+            _span_key(kind, function, structure, flat, settled), lambda: jax.make_jaxpr(span)(*flat),
+            returned)
         # A value of the enclosing trace the function closes over (a kernel's mask, a reference's operand) is
         # one of the call's operands, leading its arguments, as a closed-over value is no constant there.
         held = [isinstance(const, Tracer) for const in closed.consts]

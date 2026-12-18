@@ -65,7 +65,8 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import forms, shards, step_ab
+from dew.algebra import forms, records, shards, step_ab
+from dew.algebra.terms import LOWERED_AS_REWRITTEN as LOWERED_AS_REWRITTEN  # Its readers' one name.
 from dew.nn import derivative_kinds, precision_values
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
@@ -476,9 +477,9 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             continue
         meaning, operands = found
         inner, opened = inlined(meaning, [read(atom) for atom in operands])
-        scope = equation.source_info.name_stack
-        inner = [each.replace(source_info=each.source_info.replace(
-            name_stack=scope + each.source_info.name_stack)) for each in inner]
+        stated = equation.source_info
+        inner = [each.replace(source_info=records.derived_source(each.source_info.replace(
+            name_stack=stated.name_stack + each.source_info.name_stack), stated)) for each in inner]
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
         renamed.update(zip(equation.outvars, opened, strict=True))
@@ -2268,17 +2269,6 @@ class RegionDecision(NamedTuple):
 
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
 
-
-LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
-                                                                            default=False)
-"""Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
-point's (`program.rewritten_program`), not a program rewritten as it traces (`program.rewritten`: a jit of
-Dew's under an eager transformation or within another trace), which a `jax.jvp` outside it may differentiate
-in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
-cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
-kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
-written takes. Set, it is a context variable every held decision's key reads
-(`options.trace_context`)."""
 
 
 def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
