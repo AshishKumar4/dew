@@ -1523,6 +1523,60 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     assert_equal(hooked, written)
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", ["one device", "tokens split"])
+@pytest.mark.parametrize("gate", ["a token's", "a batch's"])
+def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_hook(gate, placed):
+    """A pre-norm seam over a decoder's tokens flattened to rows (`norm_swiglu.stream_rms_norm` over
+    `[batch * sequence, hidden]`, interpreted as an H100 runs it), differentiated through its compile point
+    (`dew.jit`): its stream's cotangent read back as `[batch, sequence, hidden]` (a flattened product's rows'
+    view, as `projections.product` lays a decoder projection's), a residual cotangent added and gated, runs
+    in its reverse launch's hook (`hooked._row_view`): the residual a side laid by the rows, a token's gate
+    (`[batch, sequence, 1]`) too, a batch's (`[batch, 1, hidden]`, spanning some of the rows alone) left as
+    written after it; on two devices splitting the tokens, each device's own rows. The step computes as
+    written (`jax.jit`), bit for bit."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from test_norm_swiglu import fused_seam
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    batch, sequence, hidden = 2, 8, 256
+    split = placed == "tokens split"
+    seam = fused_seam(1e-6, bf16, offset=True, after_cast=False,
+                      axes=("activation_batch", "activation_embed") if split else None)
+
+    def step(x, branch, scale, residual, weights):
+        outputs, pull = jax.vjp(lambda x: seam(x, branch, scale), x)
+        (dx,) = pull(outputs)
+        viewed = dx.reshape(batch, sequence, hidden)
+        return ((viewed.astype(f32) + residual.astype(f32)) * weights).astype(bf16)
+
+    keys = jax.random.split(jax.random.key(17634), 5)
+    rows = (batch * sequence, hidden)
+    gated = (batch, sequence, 1) if gate == "a token's" else (batch, 1, hidden)
+    operands = (jax.random.normal(keys[0], rows).astype(bf16), jax.random.normal(keys[1], rows).astype(bf16),
+                0.7 + 0.2 * jax.random.normal(keys[2], (hidden,)),
+                jax.random.normal(keys[3], (batch, sequence, hidden)).astype(bf16),
+                1 + jax.random.randint(keys[4], gated, 0, 32).astype(f32) / 8)
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if split else None
+    if mesh is not None:
+        operands = tuple(jax.device_put(each, NamedSharding(mesh, P())) for each in operands)
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    sides = {each.arguments.arguments["side_parts"] for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
+    assert {len(roles) for roles in sides} == ({2} if gate == "a token's" else {1}), sides
+    assert_equal(hooked, written)
+
+
 def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
     """A pre-norm seam (`norms.stream_rms_normalized`, its kernel's, a residual branch beside its stream) of
     one token's features, differentiated through its compile point (`dew.jit`) for its weight alone on a
@@ -1931,6 +1985,81 @@ def test_a_gated_sites_narrowed_read_runs_on_each_devices_rows():
         getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or ()) for each in seen), seen
     made, written = ([forms.aval(var) for var in each.jaxpr.outvars] for each in (program, closed))
     assert made == written and written[0].sharding.spec == P("data", "sequence", None), (made, written)
+
+
+@pytest.mark.parametrize("captured", ["per-example channel scale", "per-token scale", "merged positions",
+                                      "one value laid two ways", "literal scale",
+                                      "read and permuted past its rows", "read and permuted across its rows"])
+def test_a_narrowed_reads_captured_side_layout_runs_on_each_devices_rows(captured):
+    """A bf16 narrowed read on four H100s, its batch split by an Explicit data axis and its 512 positions by
+    an Explicit sequence one (as many as its streams' columns), whose side the program lays onto the read's
+    `[B, S, 4, 512]` from a value its region captures (`fusion.CAPTURED`): a per-example channel scale
+    `[B, 512]` broadcast along (0, 3), a per-token scale `[B, S]` along (0, 1), alike in shape, rows merged
+    with the streams' columns (`[B, S * 4 * 512]`), or one `[2, 512]` value of two streams laid both as a
+    per-token scale and as a per-stream one (along (2, 3)). Its map places each operand as every one of its
+    layouts' own dimensions does (`shards.placement`): the per-token one split as the rows, the others'
+    layouts (a split use beside a whole one among them) kept outside it, their rows-led results split; a
+    literal's broadcast read whole by its value. A `[B, S, 4, 512]` side read as it is and through a reshape
+    permuting it is split as the rows on the read's own map (row 17514): the reshape laid in it where it
+    moves only the dimensions past the rows, which a device replays on its own, kept outside (its result the
+    map's too, split) where it moves a row. The read runs on each device's rows, typed as written."""
+    from jax.extend.core import jaxpr_as_fun
+    from jax.sharding import NamedSharding
+
+    from dew.algebra import forms
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.programs import equations, shape_of
+    from dew.training import MeshSpec
+
+    hc = 2 if captured == "one value laid two ways" else 4
+    width, depth, length, bf16 = 512, 256, 512, jnp.bfloat16
+    streams = (2, length, hc, width)
+    mesh = MeshSpec(sequence=2, explicit=("data", "sequence")).build(jax.devices()[:4])
+    laid = {"per-example channel scale": ((2, width), P("data"), (0, 3)),
+            "per-token scale": ((2, length), P("data", "sequence"), (0, 1)),
+            "merged positions": ((2, length * hc * width), P("data", "sequence"), None),
+            "one value laid two ways": ((2, width), P(), ((0, 1), (2, 3))),
+            "literal scale": ((2, width), P(), ()),
+            "read and permuted past its rows": (streams, P("data", "sequence"), (0, 1, 3, 2)),
+            "read and permuted across its rows": (streams, P("data", "sequence"), (0, 2, 1, 3))}
+    shape, spec, dims = laid[captured]
+
+    def read(rows, matrix, value):
+        up = jax.lax.dot_general(rows, matrix, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        read = jax.nn.sigmoid(up.astype(bf16)).reshape(streams)
+        if dims == ():
+            return jnp.mean(read * jax.lax.broadcast_in_dim(bf16(2.0), streams, ()), axis=-2)
+        if captured.startswith("read and permuted"):
+            return jnp.mean(read * value * jax.lax.reshape(value, streams, dimensions=dims), axis=-2)
+        for each in [None] if dims is None else [dims] if isinstance(dims[0], int) else dims:
+            side = value.reshape(streams) if each is None else jax.lax.broadcast_in_dim(value, streams, each)
+            read = read * side
+        return jnp.mean(read, axis=-2)
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        placed = (((2, length, depth), P("data", "sequence")), ((depth, hc * width), P()), (shape, spec))
+        shapes = tuple(jax.ShapeDtypeStruct(each, bf16, sharding=NamedSharding(mesh, split))
+                       for each, split in placed)
+        closed = jax.make_jaxpr(read)(*shapes)
+        with generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            program = algebra.rewritten_program(closed)
+        jax.eval_shape(jaxpr_as_fun(program), *shapes)  # It traces as written.
+    assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+        getattr(form, "narrowed", 0) for form in
+        getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or ()) for each in seen), seen
+    made, written = ([forms.aval(var) for var in each.jaxpr.outvars] for each in (program, closed))
+    assert made == written, (made, written)
+    if captured.startswith("read and permuted"):
+        # The read's own map (the narrowed launch's: its result the read's) takes the side read as it is, and
+        # the reshape's result where it moves a row, each split as the rows.
+        maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"
+                and any(shape_of(var) == (2, length, width) for var in equation.outvars)]
+        sided = [tuple(spec) for equation in maps
+                 for var, spec in zip(equation.invars, equation.params["in_specs"], strict=True)
+                 if shape_of(var) == streams]
+        assert len(maps) == 1 and len(sided) == (1 if captured.endswith("past its rows") else 2), sided
+        assert all(spec[:2] == ("data", "sequence") for spec in sided), sided
 
 
 @lowers("sm90")

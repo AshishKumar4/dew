@@ -285,11 +285,15 @@ class PhasePasses[L, E]:
         (`prepare_counts`); None for any other run."""
         return None if self.sampled is None else self.sampled.cap
 
-    def counted(self) -> list[Objective[L, E]] | None:
+    def counted(self) -> list[Objective[L, E] | None] | None:
         """The run's objective at each count from 1 to its cap where it draws one per microbatch, whose work
-        a batch counts at each (`prepare_counts`'s `counts`); None for any other run."""
-        return None if self.sampled is None else [self.objective_for(count)
-                                                  for count in range(1, self.sampled.cap + 1)]
+        a batch counts at each (`prepare_counts`'s `counts`), None at a count its law never draws
+        (`SampledPasses.drawn`), whose work no microbatch reads; None for any other run."""
+        if self.sampled is None:
+            return None
+        drawn = set(self.sampled.drawn)
+        return [self.objective_for(count) if count in drawn else None
+                for count in range(1, self.sampled.cap + 1)]
 
     def begins(self, programs: Collection[Hashable]) -> bool:
         """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
@@ -504,6 +508,16 @@ class SampledPasses:
         draws = np.random.Generator(np.random.Philox(np.random.SeedSequence([*map(int, key), int(position)])))
         return 1 + int(np.searchsorted(self.cumulative, draws.random(), side="right"))
 
+    @property
+    def drawn(self) -> tuple[int, ...]:
+        """The counts the law draws at a chance above 0, what a run counts a step's work at
+        (`PhasePasses.counted`): a discrete law's choices of positive weight, a log-normal Poisson law's
+        every count from 1 to its cap (row 17414)."""
+        if self.law == "discrete":
+            return tuple(choice for choice, weight in zip(self.choices, self.weights, strict=True)
+                         if weight > 0)
+        return tuple(range(1, self.cap + 1))
+
     @functools.cached_property
     def cumulative(self) -> np.ndarray:
         """The bounded law's cumulative probability at each count 1 to `cap`, its last 1, from each count's
@@ -519,6 +533,8 @@ class SampledPasses:
         if self.law == "discrete":
             chances = np.zeros(self.cap)
             chances[np.asarray(self.choices) - 1] = self.weights
+            # Over the largest weight first, so finite weights however large sum finite (row 17413).
+            chances /= chances.max()
             cumulative = np.cumsum(chances / chances.sum())
             # From the last count drawn on, 1 but for the sum's rounding, which no uniform draw may pass to a
             # count of no weight.

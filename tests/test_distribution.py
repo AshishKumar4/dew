@@ -485,3 +485,36 @@ def a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host():
     copies = {rank: sum(line.startswith(f"[{rank}] ") and "device-to-host transfer: shape=(" in line
                         and ",37)" in line for line in done.stdout.splitlines()) for rank in "01"}
     assert copies["0"] > 0 and copies["1"] == 0, (copies, done.stdout)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("sequence", [1, 2])
+def test_a_batch_splits_its_tokens_only_over_a_sequence_axis_of_more_than_one_device(sequence):
+    """Token rows placed on a mesh whose every axis is Explicit (`batch_shardings`): over a sequence axis of
+    two devices its tokens split there, and over one of one device only its rows split, as `logical_spec`
+    drops an axis that splits nothing (row 17460: every token leaf was typed split over the one-device
+    axis, which attention's and a probe's products then named twice); a row's counts the trainer holds
+    beside them (`dew.batch.ROW_COUNTS`) split over their rows alone either way."""
+    import jax
+
+    from dew.batch import TOKENS
+    from dew.distributed.batches import shard_batch
+    from dew.mesh import MESH_AXES
+    from dew.training import MeshSpec
+    from dew.training.model_flops import batch_tokens
+
+    mesh = MeshSpec(sequence=sequence, explicit=MESH_AXES).build(jax.devices()[:4])
+    # Each row's real tokens as the trainer counts them, two words a row (`dew.state.TokenCount`).
+    counts = np.asarray([[3, 0], [5, 0], [7, 0], [9, 0]], np.uint32)
+    placed = shard_batch(mesh, {"text": np.zeros((4, 8), np.int32), TOKENS: counts})
+
+    def split(leaf) -> set[str]:
+        return {axis for entry in leaf.sharding.spec if entry is not None
+                for axis in (entry if isinstance(entry, tuple) else (entry,))}
+
+    assert ("sequence" in split(placed["text"])) == (sequence > 1), placed["text"].sharding.spec
+    # A row's token count, two words, splits over its rows alone, and the step sums it (row 17460: a
+    # two-device sequence axis split it, and the step's sum of its words was refused).
+    assert "sequence" not in split(placed[TOKENS]), placed[TOKENS].sharding.spec
+    with jax.set_mesh(mesh):
+        assert np.asarray(jax.jit(batch_tokens)(placed)).tolist() == [24, 0]

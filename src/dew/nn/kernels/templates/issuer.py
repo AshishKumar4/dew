@@ -169,6 +169,16 @@ def predicated(issue: Callable):
         return issue()
 
 
+def issued_in_place(issuing: jax.Array, acc, issue: Callable):
+    """`acc` as `issue()`'s products write it in place under a branch on `issuing` (traced): an accumulator a
+    ref holds (a warpgroup's, tensor memory), the value it returns no branch's (`Issuer.issued_when`)."""
+    @pl.when(issuing)
+    def _():
+        predicated(issue)
+
+    return acc
+
+
 share_issues = derivatives.marked(derivative_kinds.Issued(), jnp.logical_not)
 """Whether a consumer's share issues its products, of whether it is `idle` (`Issuer.issued_unless`), through
 its mark (`derivative_kinds.Issued`), its negation inlined as it lowers: the predicate a count of its

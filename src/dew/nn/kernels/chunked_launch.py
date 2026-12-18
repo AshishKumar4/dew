@@ -27,7 +27,7 @@ from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
 from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
-from dew.nn.precision import compensated_add
+from dew.nn.precision import compensated_add, computed_einsum
 from dew.nn.sharding import placed_like, rows_like
 
 
@@ -245,15 +245,22 @@ def entry_terms(key, value, weight, *, values_first: bool = False) -> list[tuple
 def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
     """A forked document's entry write `weight sum_r key_r value_r^T` (`recurrence_chunk.Chunk.entry_key`):
     the write `[..., Dk, Dv]`, or with `values_first` `[..., Dv, Dk]` (`entry_terms`' layouts); `weight`
-    broadcast against the write. Its terms summed aligned to the largest (`aligned.aligned_sum`), so a sum
-    in range is its value though its terms leave fp32's range: the one form the portable walk's opening, the
-    template's chunks (`ForkedChunks.entries`) and the TPU forked scan take. Of rank zero it is zero, the
-    memory it enters unchanged, as the einsum before it gave (row 8967: an aligned sum of no terms raised)."""
+    broadcast against the write: the one form the portable walk's opening, the template's chunks
+    (`ForkedChunks.entries`) and the TPU forked scan take. Under the fast forms one product of the keys and
+    values at the run's precision summed in fp32 (`precision.computed_einsum`), weighed; under the accurate
+    forms (`generation.exact_sums`) its terms summed aligned to the largest (`aligned.aligned_sum`), so a sum
+    in range is its value though its terms leave fp32's range. Of rank zero it is zero, the memory it enters
+    unchanged (row 8967: an aligned sum of no terms raised)."""
+    dtype = jnp.result_type(jnp.float32, weight, key, value)
     if not key.shape[-2]:
         width = (value.shape[-2], key.shape[-1]) if values_first else (key.shape[-1], value.shape[-1])
         shape = jnp.broadcast_shapes(jnp.shape(weight), key.shape[:-2] + width)
-        return jnp.zeros(shape, jnp.result_type(jnp.float32, weight, key, value))
-    return aligned_sum(entry_terms(key, value, weight, values_first=values_first))
+        return jnp.zeros(shape, dtype)
+    if generation.exact_sums():
+        return aligned_sum(entry_terms(key, value, weight, values_first=values_first))
+    contraction = '...vr,...rk->...vk' if values_first else '...rk,...rv->...kv'
+    product = computed_einsum(contraction, *((value, key) if values_first else (key, value)), dtype=dtype)
+    return jnp.asarray(weight, dtype) * product
 
 
 def scatter_rows(base: jax.Array, at: jax.Array, values: jax.Array) -> jax.Array:

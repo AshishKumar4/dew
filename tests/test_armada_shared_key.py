@@ -351,3 +351,21 @@ def test_rusts_built_extension_keys_no_row_apart_and_what_it_is_built_from_keys_
     assert keyed() == planned
     (tmp_path / "rust/src/lib.rs").write_text("pub fn b() {}\n")
     assert keyed() != planned
+
+
+@pytest.mark.parametrize("name", ["rust/src/lib.rs", "rust-toolchain.toml"])
+def test_a_change_to_what_rusts_extension_is_built_from_keeps_the_cache_on(ci, tmp_path, name):
+    """rust/ and its toolchain, what rust/'s extension is built from (digests.NATIVE_BUILD), are placed: a
+    change to them re-keys the rows whose runs read the extension (`native_build`) and leaves the test cache
+    on, so a train holding a Rust head reruns those rows, never its whole suite with the cache off."""
+    (tmp_path / "rust/src").mkdir(parents=True)
+    (tmp_path / "rust/src/lib.rs").write_text("pub fn a() {}\n")
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.90"\n')
+    (tmp_path / ".armada.json").write_text(json.dumps({"environment": {"key": []}}))
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD").strip()
+    (tmp_path / name).write_text((tmp_path / name).read_text() + "# changed\n")
+    git(tmp_path, "commit", "-qam", "change")
+    assert ci.policy(base) == "on"

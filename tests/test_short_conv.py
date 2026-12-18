@@ -267,31 +267,75 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
-def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
-    """A decode step's conv (eight tokens: one turn of its walk, which loads no next turn, `conv.ahead_turns`)
-    plans its forward's registers without a turn ahead (row 17297): Qwen3.5's normalised conv pieces, bf16
-    and unbiased, compiled for a B200 (compile-only), run unspilled within a cap that holds six programs a
-    multiprocessor, where a turn ahead charged to it planned 92 registers and five."""
+QWEN_PIECES = ((2048, 128), (2048, 128), (4096, None))
+"""Qwen3.5's normalised conv pieces."""
+
+
+def _forward_compiled(length: int, target: str, *, packed: bool = False, pieces: tuple = QWEN_PIECES,
+                      taps: int = 4, dtype=jnp.bfloat16) -> dict:
+    """A conv forward of `pieces` (unbiased, `taps` taps, `dtype`) over a row of `length` tokens, its
+    documents packed where `packed`, compiled for `target` (compile-only): its one kernel's record."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
+    channels = sum(width for width, _ in pieces)
+
+    def forward(x, weights, documents):
+        return short_conv.conv(x, weights, None, None, documents, pieces, activation=True, eps=1e-6,
+                               dtype=jnp.dtype(dtype), interpret=False)
+
+    operands = (jax.ShapeDtypeStruct((1, length, channels), dtype),
+                jax.ShapeDtypeStruct((channels, taps), jnp.float32),
+                jax.ShapeDtypeStruct((1, length), jnp.int32) if packed else None)
+    (record,) = compile_mosaic_kernels([KernelCase(f"a {length}-token conv", lambda: (forward, operands))],
+                                       target)
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    (kernel,) = [k for k in record["kernels"] if "backward" not in k["kernel"]]
+    return kernel
+
+
+def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
+    """A decode step's conv (eight tokens: one turn of its walk, which loads no next turn, `conv.ahead_turns`)
+    plans its forward's registers without a turn ahead (row 17297) and walks global memory, its one turn's
+    loads in flight together, no stage of shared memory beside them: Qwen3.5's normalised conv pieces, bf16
+    and unbiased, compiled for a B200 (compile-only), run unspilled within a cap that holds six programs a
+    multiprocessor, where a turn ahead charged to it planned 92 registers and five."""
     from dew.nn.kernels.targets import TARGETS
     from dew.nn.kernels.templates import scan
 
-    pieces = ((2048, 128), (2048, 128), (4096, None))
-
-    def forward(x, taps):
-        return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
-                               dtype=jnp.bfloat16, interpret=False)
-
-    operands = (jax.ShapeDtypeStruct((1, 8, 8192), jnp.bfloat16),
-                jax.ShapeDtypeStruct((8192, 4), jnp.float32))
-    (record,) = compile_mosaic_kernels([KernelCase("a decode step's conv", lambda: (forward, operands))],
-                                       "sm100")
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    (kernel,) = [k for k in record["kernels"] if "backward" not in k["kernel"]]
+    kernel = _forward_compiled(8, "sm100")
     held = TARGETS["sm100"].multiprocessor.registers
     assert kernel["spilled"] == 0 and kernel["cap"] * scan.THREADS * 6 <= held, kernel
+    # Less than one slot of the narrowest stage (4 tokens and the 3 before them, 512 bf16 channels).
+    assert kernel["shared"] < (4 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize, kernel
+
+
+@pytest.mark.parametrize("target, length", [("sm103", 4096), ("sm90", 4096), ("sm103", 49)])
+def test_a_training_rows_forward_holds_two_stages_of_its_inputs_in_flight(target, length):
+    """A conv forward over packed documents (Qwen3.5's pieces: a training row's 4,096 tokens, and a 49-token
+    prefill's three whole stages and a token) copies its inputs into shared memory a stage ahead of its walk
+    (`conv._forward_planned`): compiled for a B300 and an H100, its program holds two stages' inputs (each 16
+    tokens and the 3 before them, 512 channels of bf16) and runs unspilled at five programs a multiprocessor.
+    Reading global memory a turn ahead, its loads in flight its registers' few words, a B300 ran a 32k-token
+    row of it at a third of HBM's bandwidth."""
+    from dew.nn.kernels.targets import TARGETS
+    from dew.nn.kernels.templates import scan
+
+    kernel = _forward_compiled(length, target, packed=True)
+    held = TARGETS[target].multiprocessor.registers
+    staged = 2 * (16 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
+    assert kernel["shared"] >= staged and kernel["spilled"] == 0, kernel
+    assert kernel["cap"] * scan.THREADS * 5 <= held, kernel
+
+
+def test_a_forward_whose_stages_pass_its_block_walks_at_its_own_registers_share():
+    """An fp32 conv of two taps over normalised heads of 256 channels (1,024 channels a program, `conv.lanes`)
+    on an RTX PRO 6000 (sm120, a 99 KiB block), whose 16-token stages' two slots (139,264 bytes) pass the
+    block: its plan weighs its narrower stages against reading global memory a turn ahead, each at the
+    programs its own registers and shared memory hold (`conv._forward_planned`), and the walk it takes
+    compiles unspilled within its cap, where the direct walk capped at the staged walk's share spilled."""
+    kernel = _forward_compiled(4096, "sm120", packed=True, pieces=((1024, 256),), taps=2, dtype=jnp.float32)
+    assert kernel["spilled"] == 0, kernel
 
 
 def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():

@@ -35,17 +35,16 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     _parts,
     _solved,
     _solves_apart,
-    _weighted,
     family_of,
     issuing,
     multiplies,
     padded_widths,
     per_key_refusal,
-    weighted_kernel,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.states import _states
 from dew.nn.kernels.templates.recurrence.table import Table, turning_rows
+from dew.nn.kernels.templates.recurrence.weighted import _weighted, weighted_kernel
 
 _OBSERVED: contextvars.ContextVar[list[Call] | None] = contextvars.ContextVar(
     "recurrence_observed_calls", default=None)
@@ -588,7 +587,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
                 grouped_terms=tiles.grouped_terms, claims=tiles.claims, alone=not keeps, runs=aligned,
-                rounded=rounded)
+                rounded=rounded, exact_sums=generation.exact_sums())
     # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
     if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
         observing.append(call)

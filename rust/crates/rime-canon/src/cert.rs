@@ -1871,9 +1871,10 @@ mod kani_proofs {
     }
 
     /// On each of the eight two-node graphs of ordered kinds, one after another: the cyclic
-    /// preorder from both roots numbers both nodes (each ordinal below two), counting both nodes
-    /// and every edge once. The graphs are enumerated rather than chosen symbolically, which keeps
-    /// the model checker's formula to each graph's own run.
+    /// preorder from both roots numbers the first root first and the two nodes apart, its node
+    /// ordinals and its order the inverse of each other as the frame writer reads them, counting
+    /// both nodes and every edge once. The graphs are enumerated rather than chosen symbolically,
+    /// which keeps the model checker's formula to each graph's own run.
     #[kani::proof]
     #[kani::unwind(8)]
     fn verify_cyclic_preorder_numbers_both_2nodes() {
@@ -1921,7 +1922,13 @@ mod kani_proofs {
                     assert_eq!(order_len, 2);
                     assert_eq!(work_nodes, 2);
                     assert_eq!(work_edges, two.edge_count);
-                    assert!(local_ord[0] < 2 && local_ord[1] < 2);
+                    assert_eq!(order_buf[0], 0);
+                    for (node, &ordinal) in local_ord.iter().enumerate() {
+                        assert_eq!(order_buf[ordinal as usize], node);
+                    }
+                    for (ordinal, &node) in order_buf.iter().enumerate() {
+                        assert_eq!(local_ord[node] as usize, ordinal);
+                    }
                 }
             }
         }
