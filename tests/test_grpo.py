@@ -106,7 +106,7 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
             drawn.append((int(state.step), None if counts is None else np.asarray(counts)))
             if counts is not None:
                 # The draws' likelihoods beside the policy's at the count and at every pass, its sampled ids'.
-                params = state.variables["params"]
+                params = state.variables
                 every = {key: value for key, value in packed.items() if key != LOOP_PASSES}
                 response = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
                 scored.append((int(np.asarray(counts).flat[0]),
