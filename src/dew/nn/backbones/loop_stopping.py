@@ -905,9 +905,9 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     and any other call's marked as it marked them (`_runs_begun`). Its documents numbered by one builder
     (`dew.layout.coordinates`) to `capacity` (`Repack.capacities`); positions every row shares (`[S]`)
     kept by slot, a row's gathered."""
-    groups, rows, _ = plan.source.shape
     if plan.heads is None:
         return _coordinates_of_rows(coordinates, plan.picked(size))
+    groups = plan.source.shape[0]
     padded = coordinates.right_padded and coordinates.valid is not None
     begun = _runs_begun(plan, size, coordinates.valid if padded else None)
     held = (plan.source[:, :size] >= 0).reshape(groups * size, -1)
