@@ -447,10 +447,10 @@ class CausalSelfAttention(nn.Module):
                 raise ValueError("QSA's indexer keeps its keys beside a causal layer's own cache (its slot "
                                  "leaves, dense or paged as the cache is): no KV sharing or bidirectional "
                                  "reading")
-            # Its blocks pool each key once, where every query that sees it counts it at one rank
+            # Every query that sees a key counts it at one rank, its blocks named by their last keys
             # (`qsa_selection`): a query sees its document's real keys from the first on.
             if self.ctx.sliding_window or self.ctx.attention_chunk or self._group_fields():
-                raise ValueError("QSA pools each key into one block for every query that sees it, so a "
+                raise ValueError("QSA counts each key at one rank for every query that sees it, so a "
                                  "query sees its document's keys from the first: no sliding window, "
                                  "chunks or groups read whole")
             self.indexer = QSAIndexer(self.qsa, norm_eps=self.ctx.norm_eps, dtype=self.ctx.dtype,
@@ -2174,9 +2174,9 @@ class AttentionMixer(MixerBase):
 
 class QSASelfAttention(CausalSelfAttention):
     """`CausalSelfAttention` under QSA (`qsa`), which reads no pairwise mask or key runs: either may hide a
-    key from one query that sees it from another, where QSA pools each key once (`qsa_selection`). Its keys'
-    validity (`attention_key_valid`) hides a key from every query alike, which its windows pool past
-    (`qsa_bits`; a cached call's `_seen`)."""
+    key from one query that sees the keys after it from another, where every query that sees a key counts it
+    at one rank (`qsa_selection`). Its keys' validity (`attention_key_valid`) hides a key from every query
+    alike, which its windows pool past (`qsa_bits`; a cached call's `_seen`)."""
 
     reads: ClassVar[frozenset[str]] = CausalSelfAttention.reads - {"pairwise_mask", "key_runs"}
 
