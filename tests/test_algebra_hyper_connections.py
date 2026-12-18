@@ -115,9 +115,13 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
     assert sides == {expected.get(mix, ("rows", *("values",) * 4))}, sides
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("placed", ["one device", "tokens split"])
-def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch(placed):
+@pytest.mark.parametrize("axes", [
+    {}, pytest.param({"fsdp": 2}, marks=pytest.mark.mesh(devices=2)),
+    pytest.param({"fsdp": 2, "explicit": ("fsdp",)}, marks=pytest.mark.mesh(devices=2)),
+    pytest.param({"fsdp": 2, "tensor": 2, "explicit": ("tensor",)}, marks=pytest.mark.mesh(devices=4))],
+    ids=["one device", "tokens split", "replicated on an Explicit mesh",
+         "tokens split, replicated on an Explicit tensor axis"])
+def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch(axes):
     """A hyper-connection's write (`hyper_connections.mix_streams`: each stream the comb's mix of the streams
     plus its weight of the sublayer's output) read by the next site's mapping (`stream_mixes`: each token's
     streams widened, squared and summed, then the learned map of them), through its compile point
@@ -125,10 +129,12 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     write read, written, their squares summed and their product with the map's table summed by one launch
     (`statistics.written`, `norm_swiglu.formed_statistics` with its `table`: the map product's read of the
     streams gone), and the region the pass writes computing as written (`jax.jit`), bit for bit, on a CPU
-    (XLA's arm of it: the fused norm's kernels lower for a GPU alone); on two devices splitting the tokens
-    (`sharding.on_shards`), each device's own rows. Its float32 products summed in float32
-    (`precision.FP32_SUMS`), as an accelerator sums them: the map's product one contraction, as a GPU's
-    step traces it, not a CPU's float64 sum of it (`precision.accumulated`)."""
+    (XLA's arm of it: the fused norm's kernels lower for a GPU alone); on two devices splitting the tokens,
+    on two of an Explicit mesh holding every operand replicated, or on four splitting the tokens on an Auto
+    axis and replicating them on an Explicit tensor axis, each device's own rows, placed by the launch
+    (`formed_statistics`' `axes`: the streams' type and their residual's logical layout). Its float32
+    products summed in float32 (`precision.FP32_SUMS`), as an accelerator sums them: the map's product one
+    contraction, as a GPU's step traces it, not a CPU's float64 sum of it (`precision.accumulated`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -157,8 +163,9 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
                 quarters(keys[2], streamed[:3], 0, 8),
                 quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16),
                 quarters(keys[4], (24, math.prod(streamed[2:])), -4, 4))
-    split = placed == "tokens split"
-    hopper = MeshSpec(fsdp=2 if split else 1).build(compile_only_gpus("sm90", 2 if split else 1))
+    spec = MeshSpec(**axes)
+    count = math.prod(size for size in axes.values() if isinstance(size, int))
+    hopper = spec.build(compile_only_gpus("sm90", count))
     typed = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=NamedSharding(hopper, P()))
                   for each in operands)
     with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
@@ -166,7 +173,7 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
         dew.jit(step).trace(*typed)
     statistics = [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)]
     assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is not None, launches
-    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if split else None
+    mesh = spec.build(jax.devices()[:count]) if axes else None
     if mesh is not None:
         operands = jax.device_put(operands, NamedSharding(mesh, P()))
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),

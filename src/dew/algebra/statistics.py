@@ -90,9 +90,9 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
             or tuple(sorted(summed.params["axes"])) != tuple(range(rows, len(wide)))):
         return None
     formed = parted.forming(index, value, set(), rows, parts, columns, held, written=True)
-    from dew.algebra import shards
-
-    if formed is None or not formed.contracts(jaxpr) or (split := shards.value_split(value, rows)) is None:
+    # Streams laid as a residual's `[batch, length, streams, width]`, the logical layout the launch places
+    # them by beside their type (`_call`).
+    if formed is None or not formed.contracts(jaxpr) or rows != 2:
         return None
     squared = jaxpr.eqns[square].outvars[0]
     alone = squared not in index.escaping and index.readers.get(squared, set()) == {place}
@@ -105,7 +105,7 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     at = max((index.producer[var] + 1 for var in inputs if var in index.producer), default=0)
     if any(reader < at for var in outputs for reader in index.readers.get(var, ()) if reader not in places):
         return None
-    call = functools.partial(_call, formed, forms.aval(value).dtype, split,
+    call = functools.partial(_call, formed, forms.aval(value).dtype,
                              None if product is None else jaxpr.eqns[product], laid is not None)
     # Its identity: the forming region and the statistic's whole chain over the region's sides, the value's
     # widening (and its flattening) kept as written where another reads it.
@@ -175,32 +175,22 @@ def _narrower(value: jcore.Var, widened) -> bool:
             and jnp.finfo(narrow).bits < jnp.finfo(wide).bits)
 
 
-def _call(formed: parted.Forming, dtype, split: jax.sharding.PartitionSpec,
-          product: jcore.JaxprEqn | None, major: bool, *values):
+def _call(formed: parted.Forming, dtype, product: jcore.JaxprEqn | None, major: bool, *values):
     """The launch over the region's sides (`values`, the table its `product` reads last where it runs one,
-    laid `[mixes, parts * columns]` where `major`, else as the product reads it),
-    on each device's own rows where `split` splits them (`shards.value_split`, `sharding.on_shards`), the
-    table whole on each, else over them whole, each side read by the axes it follows
-    (`parted.Forming.laid`): the value and its rows' sums of squares, then the product's sums, its table
-    `[mixes, parts * columns]` as `norm_swiglu.formed_statistics` takes it."""
+    laid `[mixes, parts * columns]` where `major`, else as the product reads it), each side read by the axes
+    it follows (`parted.Forming.laid`): the value and its rows' sums of squares, then the product's sums, its
+    table `[mixes, parts * columns]` as `norm_swiglu.formed_statistics` takes it, which places its launch on
+    each device's own rows by the streams' type and their residual's logical layout (its `axes`), the table
+    whole on each."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.sharding import RESIDUAL
 
-    sides = values if product is None else values[:-1]
-
-    def launched(*own):
-        hook = Hook(formed.program, formed.laid(own[:len(sides)]))
-        if product is None:
-            return norm_swiglu.formed_statistics(hook, dtype=dtype)
-        return norm_swiglu.formed_statistics(hook, dtype=dtype, table=own[-1] if major else own[-1].T)
-
-    if not split:
-        return launched(*values)
-    from dew.nn.sharding import on_shards
-
-    # Each output led by the rows, as `split` places them; the table whole on every shard.
-    return on_shards(launched, split, values, whole=() if product is None else (len(sides),),
-                     out_specs=(split,) * (2 if product is None else 3))
+    hook = Hook(formed.program, formed.laid(values if product is None else values[:-1]))
+    if product is None:
+        return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=RESIDUAL)
+    return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=RESIDUAL,
+                                         table=values[-1] if major else values[-1].T)
 
 
 def _flattens_rows(equation: jcore.JaxprEqn, rows: int) -> bool:
