@@ -100,7 +100,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117, 17577, 17589, 17590]
-- P0 findings. [16588, 17690, 17707]
+- P0 findings. [16588, 17690]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - P1 findings. [17691, 17692]
