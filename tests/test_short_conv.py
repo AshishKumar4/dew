@@ -204,6 +204,18 @@ def test_the_conv_pullback_sums_its_taps_as_its_primals_forms():
     assert_pulled_as_formed(pulled_across_forms(pieces, (x, weights, shift),
                                                 cotangents(x, parts, jnp.float32)))
 
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_packed_rows_long_documents_walk_their_stages_whole(route):
+    """A packed row of three long documents, each past a backward stage and the K-1 tokens either side of it,
+    over a normalised piece and a plain one: its stages inside one document walked with no select of a
+    token's document (`conv._stage_walk`'s solo walk, its norm's sums alike) beside the stages that cross a
+    document's start, check 1's leaves on each route's bundle (`on_route`)."""
+    segments = jnp.asarray(np.repeat(np.arange(1, 4), [300, 250, 150])[None], jnp.int32)
+    with on_route(route):
+        computes_causal_conv1d(jnp.bfloat16, jnp.bfloat16, (1, 700), ((128, 128), (128, None)), 4, bias=True,
+                               valid=False, packed=True, segments=segments)
+
 def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
     """The conv backward with each piece's programs walking spans of their own lengths (`conv.backward`'s
     `spanned`, each piece's a block longer than the one before; its programs a piece's after another's, its
@@ -243,9 +255,11 @@ def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
                     f"the conv backward's own spans {parts}", seeds=FP32_SEEDS, truth_fn=exact)
 
 
-def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True):
-    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`."""
-    segments = documents(*shape) if packed else None
+def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
+                           segments=None):
+    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`, a packed
+    call's documents `segments` (`documents`' where None)."""
+    segments = (documents(*shape) if segments is None else segments) if packed else None
     _, _, _, kept = operands(*shape, parts, taps=taps, dtype=dtype, bias=bias, valid=valid)
 
     def drawn(seed):
