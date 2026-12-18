@@ -15,6 +15,7 @@ allocation, no unwinding in it). The library is built with the container's C com
 none builds it, or no collector runs, the task says so and runs as before."""
 
 import functools
+import importlib.util
 import os
 import shutil
 import stat
@@ -163,13 +164,26 @@ def built() -> tuple[Path | None, str]:
     return library, ""
 
 
+@functools.cache
+def _child_groups():
+    """child_groups.py beside this file, loaded by its path, for a caller that names no process owner of its
+    own (ops' gang watcher, natives' own check): whichever loaded it, a process has one lifeline table
+    (`child_groups._cleanup`)."""
+    beside = Path(__file__).with_name("child_groups.py")
+    spec = importlib.util.spec_from_file_location("armada_child_groups", beside)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Capture:
     """One run's capture: its collector (`collect`) started before the run and ended after it, and the
     variables that arm the run's processes (`variables`; none, and `why`, where it cannot be armed). Its
     stacks are read after the run (`stacks`)."""
 
     def __init__(self, spy: Path, environment: dict[str, str] | None = None, *,
-                 start: Callable[..., subprocess.Popen]) -> None:
+                 start: Callable[..., subprocess.Popen] | None = None) -> None:
         self.where = Path(tempfile.mkdtemp(prefix="dew-capture-")).resolve()
         self.pipe, self.done = self.where / "pipe", self.where / "done"
         self.stacks_file = self.where / "stacks.txt"
@@ -185,10 +199,12 @@ class Capture:
             return
         os.mkfifo(self.pipe)
         self.done.mkdir()
-        # Started by the task's process owner (`start`: child_groups.start), its group's lifeline killing it once
-        # the task is gone however it went, and holding none of the task's output: a collector of a session of its
-        # own on the task's stderr outlived a shard task's kill and held the shard on its output (row 17591).
-        self.collector = collector = start(
+        # Started by the task's process owner (`start`: child_groups.start, the one beside this file where
+        # the caller names none, as ops' gang watcher, `Capture(spy)`, does), its group's lifeline killing it
+        # once the task is gone however it went, and holding none of the task's output: a collector of a
+        # session of its own on the task's stderr outlived a shard task's kill and held the shard on its
+        # output (row 17591).
+        self.collector = collector = (start or _child_groups().start)(
             [sys.executable, str(Path(__file__).resolve()), "collect", str(self.pipe), str(self.done),
              str(self.stacks_file), str(spy)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -431,10 +447,7 @@ if __name__ == "__main__":
         print(located(int(sys.argv[2])), end="")
         sys.exit(0)
     # A check of the capture where it runs: a child that aborts, its stacks printed.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import child_groups
-
-    capture = Capture(Path(sys.executable).with_name("py-spy"), start=child_groups.start)
+    capture = Capture(Path(sys.executable).with_name("py-spy"))
     print(capture.why or "armed")
     subprocess.run([sys.executable, "-c", "import faulthandler, os; faulthandler.enable(); os.abort()"],
                    env={**os.environ, **capture.variables}, check=False)
