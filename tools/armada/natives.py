@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 SHIM = r"""
@@ -167,7 +168,8 @@ class Capture:
     variables that arm the run's processes (`variables`; none, and `why`, where it cannot be armed). Its
     stacks are read after the run (`stacks`)."""
 
-    def __init__(self, spy: Path, environment: dict[str, str] | None = None) -> None:
+    def __init__(self, spy: Path, environment: dict[str, str] | None = None, *,
+                 start: Callable[..., subprocess.Popen]) -> None:
         self.where = Path(tempfile.mkdtemp(prefix="dew-capture-")).resolve()
         self.pipe, self.done = self.where / "pipe", self.where / "done"
         self.stacks_file = self.where / "stacks.txt"
@@ -183,15 +185,18 @@ class Capture:
             return
         os.mkfifo(self.pipe)
         self.done.mkdir()
-        self.collector = subprocess.Popen(
+        # Started by the task's process owner (`start`: child_groups.start), its group's lifeline killing it once
+        # the task is gone however it went, and holding none of the task's output: a collector of a session of its
+        # own on the task's stderr outlived a shard task's kill and held the shard on its output (row 17591).
+        self.collector = collector = start(
             [sys.executable, str(Path(__file__).resolve()), "collect", str(self.pipe), str(self.done),
              str(self.stacks_file), str(spy)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # Armed only once the collector reads its pipe: a dying process finds no reader before then, and dies
         # unread (a process aborting at once raced a collector still starting).
         ready = time.monotonic() + 10
         while (not (self.done / "ready").exists() and time.monotonic() < ready
-               and self.collector.poll() is None):
+               and collector.poll() is None):
             time.sleep(0.02)
         if not (self.done / "ready").exists():
             self.why = "the collector did not start"
@@ -426,7 +431,10 @@ if __name__ == "__main__":
         print(located(int(sys.argv[2])), end="")
         sys.exit(0)
     # A check of the capture where it runs: a child that aborts, its stacks printed.
-    capture = Capture(Path(sys.executable).with_name("py-spy"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import child_groups
+
+    capture = Capture(Path(sys.executable).with_name("py-spy"), start=child_groups.start)
     print(capture.why or "armed")
     subprocess.run([sys.executable, "-c", "import faulthandler, os; faulthandler.enable(); os.abort()"],
                    env={**os.environ, **capture.variables}, check=False)

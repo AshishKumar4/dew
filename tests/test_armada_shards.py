@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from armada_support import TASK, cached, graded_exit, interpreter, loaded, task_argv, written
+from tool_support import load
 
 from dew.parity_stages import looks, staged_units
 
@@ -1273,3 +1274,52 @@ def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorde
         {"test": test, "file": "tests/test_site.py", "seconds": 600.0, "target": 240.0,
          "map_task": "3.12:tests/test_site.py#test_site.draws-0-512",
          "fix": "fewer units a task (per_task, conditioning_per_task)"}]
+
+
+def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept(tmp_path):
+    """A GitHub shard runs its tasks as tools/armada/shard_task.py runs each, two at once: one that ends keeps
+    its exit, its output and the CPU it spent; one past its bound, whose native capture's real collector has
+    started (natives.Capture under the task's process owner, as running.py starts it), is killed whole and
+    reaped at once, its collector gone with it, holding none of its output."""
+    import concurrent.futures
+    import os
+    import time
+
+    shard_task = load("shard_task", "tools/armada")
+    finished = tmp_path / "finished.py"
+    finished.write_text("import time\nend = time.process_time() + 0.3\nwhile time.process_time() < end:\n"
+                        "    pass\nprint('done', flush=True)\n")
+    expired = tmp_path / "expired.py"
+    expired.write_text(f"""import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
+import child_groups, natives
+capture = natives.Capture(Path(sys.executable), {{}}, start=child_groups.start)
+assert capture.collector is not None and not capture.why, capture.why
+Path({str(tmp_path / "collector")!r}).write_text(str(capture.collector.pid))
+print("armed", flush=True)
+time.sleep(600)
+""")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        began = time.monotonic()
+        done = pool.submit(shard_task.ran, [sys.executable, str(finished)], cwd=str(tmp_path),
+                           env=dict(os.environ), seconds=60)
+        stuck = pool.submit(shard_task.ran, [sys.executable, str(expired)], cwd=str(tmp_path),
+                            env=dict(os.environ), seconds=5)
+        rc, output, timed_out, cpu = done.result()
+        assert (rc, timed_out) == (0, False) and "done" in output and cpu >= 0.2
+        rc, output, timed_out, _ = stuck.result()
+    assert (rc, timed_out) == (124, True) and "armed" in output
+    assert time.monotonic() - began < 5 + shard_task.DRAIN_SECONDS
+    collector = Path("/proc") / (tmp_path / "collector").read_text() / "stat"
+
+    def running() -> bool:
+        # A process killed but not yet reaped (a zombie, state Z) runs no more.
+        try:
+            return collector.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+    gone = time.monotonic() + 10
+    while running() and time.monotonic() < gone:
+        time.sleep(0.1)
+    assert not running(), "the expired task's collector outlived it"
