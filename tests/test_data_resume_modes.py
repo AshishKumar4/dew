@@ -57,24 +57,25 @@ def test_a_step_compiled_ahead_over_a_resume_opens_its_shares_stream_once(tmp_pa
         np.testing.assert_array_equal(batch["x"], next(stream)["x"])
 
 
+RAMP_RESUMES = {"8 records a step then 32, under one no step of which ends there": ((8, 24, 8), (16, 16, 32)),
+                "8 records a step then 32, under one a step of which ends there, its next another":
+                    ((8, 24, 8), (8, 8, 24)),
+                "no ramp, under one a step of which ends there, its next another": (None, (8, 8, 48))}
+"""Ramps a run is saved under at its first step's position and resumed under (each its start, increment and
+samples; None, none): one ramping from 8 records a step to 32 at once, at 8 records, resumed from 16, and from
+8 by 8, its next step 16 records; one of no ramp, at 32 records, resumed from 8 by 8 over 48, a step of which
+ends at 32 and its next reads 24."""
 
 
-
-OTHER_RAMPS = {"no step of which ends at its position": (16, 16, 32),
-               "a step of which ends there, its next another": (8, 8, 24)}
-"""Ramps a run ramped from 8 records a step to 32 at once is resumed under at its first step's position (each
-its start, increment and samples): from 16, and from 8 by 8, its next step 16 records."""
-
-
-@pytest.mark.parametrize("other", list(OTHER_RAMPS))
-def test_a_ramped_run_resumed_under_another_ramp_restarts_or_is_refused(tmp_path, other):
-    """A run of batches of 32 whose ramp starts at 8 records a step, checkpointed at its first step's 8
-    records, resumed under another ramp (`OTHER_RAMPS`): one no step of which ends there, or one a step of
-    which does, whose next step reads other records than the run's would: a relaxed resume starts its data
-    again and trains on to its steps, an exact one refuses the position as another plan's (`PlanChanged`, row
-    17437: the ramp's refusal was no plan's, which ended the relaxed resume too; row 17581: a ramp ending a
-    step there resumed into its own steps, its plan stating none of them); under its own ramp, an exact
-    resume trains on."""
+@pytest.mark.parametrize("ramps", list(RAMP_RESUMES))
+def test_a_ramped_run_resumed_under_another_ramp_restarts_or_is_refused(tmp_path, ramps):
+    """A run of batches of 32 under a ramp or none, checkpointed at its first step, resumed under another ramp
+    (`RAMP_RESUMES`): one no step of which ends at its position, or one a step of which does, whose next step
+    reads other records than the run's would: a relaxed resume starts its data again and trains on to its
+    steps, an exact one refuses the position as another plan's (`PlanChanged`, row 17437: the ramp's refusal
+    was no plan's, which ended the relaxed resume too; row 17581: a ramp ending a step there resumed into its
+    own steps, its plan stating none of them, and its review: a run of no ramp stated none, read as a position
+    an earlier Dew saved); under its own, an exact resume trains on."""
     from dew.data.compile import compile
     from dew.data.dataset import Ramp
     from dew.data.plan import PlanChanged
@@ -82,21 +83,19 @@ def test_a_ramped_run_resumed_under_another_ramp_restarts_or_is_refused(tmp_path
 
     (x,) = records(0)
 
-    def fit(ramp: Ramp, steps: int, data_resume: str):
-        loader = ramped(compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32),
-                                resume=data_resume), ramp)
+    def fit(ramp: tuple[int, int, int] | None, steps: int, data_resume: str):
+        read = compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32), resume=data_resume)
+        loader = read if ramp is None else ramped(read, Ramp(*ramp))
         trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
                           advanced=TrainerAdvanced(data_resume=data_resume))
         return trainer.fit(loader, steps=steps, log_every=1, checkpoint_every=1)
 
-    own = Ramp(start=8, increment=24, samples=8)
-    fit(own, 1, "relaxed")
-    start, increment, samples = OTHER_RAMPS[other]
-    resumed = Ramp(start=start, increment=increment, samples=samples)
+    saved, other = RAMP_RESUMES[ramps]
+    fit(saved, 1, "relaxed")
     with pytest.raises(PlanChanged):
-        fit(resumed, 3, "exact")
-    assert int(fit(own, 2, "exact").step) == 2
-    assert int(fit(resumed, 3, "relaxed").step) == 3
+        fit(other, 3, "exact")
+    assert int(fit(saved, 2, "exact").step) == 2
+    assert int(fit(other, 3, "relaxed").step) == 3
 
 
 def every(row) -> bool:

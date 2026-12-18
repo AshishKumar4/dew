@@ -558,10 +558,10 @@ a plan states it since; a position a Dew saved before states it where the checkp
 (`dew.data.balance.shares_held`) or a share's topology, and is refused where nothing does (`Plan.check`)."""
 
 RAMP_STEPS = "ramp_steps"
-"""The derived fact a batch ramp's read whose balance deals by no rule states its steps by, each its batch
-from a record (`dew.data.compile._training_plan`; row 17581): a plan states it since, and a position a Dew
-saved before, which states none, is no evidence of another ramp, so it is compared only where the saved
-plan states one (`Plan.check`)."""
+"""The derived fact a training read whose balance deals by no rule states the steps its batch ramp takes by,
+each its batch from a record, none where it reads no ramp (`dew.data.compile._training_plan`; row 17581): a
+plan states it since, and a position a Dew saved before, which states none, is no evidence of another ramp,
+so it is compared only where the saved plan states one (`Plan.check`)."""
 
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
