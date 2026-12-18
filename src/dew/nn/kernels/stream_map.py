@@ -30,7 +30,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import float32_dot_general
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
+from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, whole_spec
 
 
 def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradient: bool = True,
@@ -106,19 +106,21 @@ def _arithmetic(streams, scaled, coeff, table, *, out, gradient: bool) -> tuple[
     them, which JAX refuses of an Explicit split's, whichever of the streams and their cotangents' scalars
     it splits): each token's cotangent its weights' product with the map over its mixes alone, plus its
     coefficient's term, placed as the streams are; the map's gradient a contraction over every leading
-    axis, which `float32_dot_general` places where the mesh splits them on both sides."""
+    axis, which `float32_dot_general` places where the mesh splits them on both sides, whole (as the
+    table, wherever an Explicit axis splits it or the streams' features: `whole_spec`)."""
     lead = tuple(range(streams.ndim - 2))
     mixes, (parts, width) = table.shape[0], streams.shape[-2:]
     wide, weights = streams.astype(jnp.float32), scaled.astype(jnp.float32)
-    mapped = float32_dot_general(weights, table.astype(jnp.float32).reshape(mixes, parts, width),
-                                 (((len(lead),), (0,)), ((), ())))
+    table = jax.lax.reshape(table.astype(jnp.float32), (mixes, parts, width),
+                            out_sharding=whole_spec(table, 3))
+    mapped = float32_dot_general(weights, table, (((len(lead),), (0,)), ((), ())))
     dstreams = (mapped + coeff.astype(jnp.float32)[..., None, None] * wide).astype(out)
     if (placed := explicit_placement(jax.typeof(streams))) is not None:
         dstreams = jax.sharding.reshard(dstreams, placed)
     if not gradient:
         return dstreams, None
     dtable = float32_dot_general(weights, wide, ((lead, lead), ((), ())))
-    return dstreams, dtable.reshape(mixes, parts * width)
+    return dstreams, jax.lax.reshape(dtable, (mixes, parts * width), out_sharding=whole_spec(dtable, 2))
 
 
 def _walked(flat, scaled, coeff, table, *, parts: int, width: int, out, gradient: bool, interpret
