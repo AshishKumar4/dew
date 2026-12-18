@@ -531,8 +531,10 @@ def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shar
         with contextlib.closing(opened(partition)) as resumed, pytest.raises(PlanChanged) as refused:
             resumed.set_state(given())
         assert name in refused.value.differs, refused.value.differs
-    # A reader's own cursor of another format (a handed batch's count of its steps) reads back as it was saved.
-    opaque = {"rows": np.frombuffer(b"1", np.uint8)[None], "lengths": np.asarray([1]), "shares": table["shares"]}
+    # A reader's own cursor of another format (a handed batch's count of its steps) reads back as it was
+    # saved.
+    opaque = {"rows": np.frombuffer(b"1", np.uint8)[None], "lengths": np.asarray([1]),
+              "shares": table["shares"]}
     assert read_position(opaque, "a checkpoint", DataPartition(0, 2)) == b"1"
 
 
