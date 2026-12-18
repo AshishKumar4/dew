@@ -853,10 +853,10 @@ impl ResidualCalibrator {
             validate_cell(&format!("{s}/{f}"), cell)?;
         }
         if let Some(ref ensemble) = gbdt {
-            if ensemble.feature_dim != crate::gbdt::RESIDUAL_FEATURE_DIM {
+            if ensemble.feature_dim != crate::gbdt::RESIDUAL_FEATURE_COUNT {
                 return Err(BoundsError::InvalidModel(format!(
                     "residual calibrator gbdt feature_dim must be {}, got {}",
-                    crate::gbdt::RESIDUAL_FEATURE_DIM,
+                    crate::gbdt::RESIDUAL_FEATURE_COUNT,
                     ensemble.feature_dim
                 )));
             }
@@ -1726,7 +1726,7 @@ mod tests {
         assert_eq!(unseen_high, unseen_l1);
 
         // Standalone generic `GbdtEnsemble` supports arbitrary feature widths (e.g. 2), while
-        // `ResidualCalibrator::from_cells_with_gbdt` rejects any width != `RESIDUAL_FEATURE_DIM`.
+        // `ResidualCalibrator::from_cells_with_gbdt` rejects any width != `RESIDUAL_FEATURE_COUNT`.
         let small_gbdt = GbdtEnsemble::from_parts(
             2,
             0.01,
