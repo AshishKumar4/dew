@@ -1050,7 +1050,8 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
               if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
               is not None]
     # The shifted read's one launch and the departure's, and nothing of either formed apart.
-    assert sorted(map(len, hooked)) == [(4 - mixture) * count + shifted for shifted in (False, True)], (
+    # Each source's tile and its row's weight, and an anchored read's row's scale and batch row's columns.
+    assert sorted(map(len, hooked)) == [(4 - 2 * mixture) * count + shifted for shifted in (False, True)], (
         launched)
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
                     seeds=8)
@@ -1090,7 +1091,7 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     """An adapted residual-read loop's step (`ResidualReads(adapter_rank=4)`, its time rows a batch row's),
     lowered for H100s with the template named, on one device and on an automatic data axis splitting its
     rows: each read's shift is its adapters' second product's launch on its shard's own rows, its batch rows
-    its groups (`attention_residuals._rows_per_shard`, as a mixed read's own), forward and reverse (row
+    its groups (`mixed_sources.rows_per_shard`, as a mixed read's own), forward and reverse (row
     17674), not XLA's program of the whole rows."""
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for

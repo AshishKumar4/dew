@@ -3,14 +3,16 @@
 
     state + Σ_s (share_s·c_s - ω_s)·v_s + (low·at) @ B,
 
-`c_s = ω_s + at @ bias_s` (one where it holds no bias) and `low` the adapters' first product of the stream
-the starts weigh. Formed apart, the departure and the second product each write an fp32 `[tokens, width]`
-array the shift reads back; here the second product's epilogue forms the whole shift and rounds it once, its
-sources, shares, state and `c` its side operands, so neither is written. The read's time rows `at` weigh
-each batch row's tokens alike (`TimeReads`), so `c` is a table of a row a batch row, read as the product's
-groups' (`('groups', 'columns')`), each batch row's tokens one group, whatever their count. The product's
-launch is the template's where its selector takes the hooked call (its register and shared-memory models
-hold the sides), else XLA's of the same arithmetic."""
+`c_s = ω_s + β_s`, `β_s = at @ bias_s` (a read of no bias, a mixture, `c_s` one) and `low` the adapters'
+first product of the stream the starts weigh. Formed apart, the departure and the second product each write
+a wide `[tokens, width]` array the shift reads back; here the second product's epilogue forms the whole
+shift and rounds it once, so neither is written. Each source's weight is a row's value and a column's: an
+anchored read's `share_s·β_s + ω_s·(share_s - 1)`, its rows' `share_s` and `ω_s·(share_s - 1)` and its
+batch row's `β_s` (`('groups', 'columns')`: the read's time rows `at` weigh each batch row's tokens alike,
+`TimeReads`, each batch row's tokens one group, whatever their count); a mixture's `share_s - ω_s`, a row's
+alone. Every side is the read's own data, its starts among it, a scan's traced layer row's alike. The
+product's launch is the template's where its selector takes the hooked call (its register and shared-memory
+models hold the sides), else XLA's of the same arithmetic."""
 
 import functools
 
@@ -22,50 +24,49 @@ from .templates.gemm.hooks import ColumnLocal
 from .templates.hooks import Hook, Side
 
 
-def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array, *, starts: jax.Array,
-            coefficients: jax.Array | None, state: jax.Array | None) -> jax.Array:
+def shifted(sources: tuple, rowed: jax.Array, low: jax.Array, matrix: jax.Array, *, scales: jax.Array | None,
+            columns: jax.Array | None, state: jax.Array | None) -> jax.Array:
     """The adapted read's shift over `tokens` rows: `low` `[tokens, r·k]` (the adapters' first product times
     its time rows, in the compute dtype) times `matrix` `[r·k, width]` (the second projection), its epilogue
-    adding `Σ_s (share_s·c_s - ω_s)·v_s` (`sources` each `[tokens, width]`, `shares` `[tokens, n]` in the
-    read's wide dtype, at least fp32, `starts` its `n` weights `ω` `[n]`, a scan's traced layer row among
-    them, `coefficients` `[groups, n, width]` `c`, each group a batch row's tokens, equal in count; None, a
-    read of no bias, every `c` one) and `state` `[tokens, width]`, summed in the wide dtype and rounded once
+    adding `Σ_s (scales_s·columns_s + rowed_s)·v_s` (`sources` each `[tokens, width]`; `rowed` `[tokens, n]`
+    and `scales` `[tokens, n]` a row's values in the read's wide dtype, at least fp32; `columns` `[groups, n,
+    width]` a group's, each group a batch row's tokens, equal in count; `scales` and `columns` None, a
+    mixture's weights a row's alone) and `state` `[tokens, width]`, summed in the wide dtype and rounded once
     to the state's; without a state the departure in the wide dtype."""
     tokens = sources[0].shape[0]
-    wide = shares.dtype
-    groups = 1 if coefficients is None else coefficients.shape[0]
+    wide = rowed.dtype
+    groups = 1 if columns is None else columns.shape[0]
     sizes = jnp.full((groups,), tokens // groups, jnp.int32)
     matrices = jnp.broadcast_to(matrix.astype(low.dtype), (groups, *matrix.shape))
     count = len(sources)
-    # Each source's weight a value of each group (every group's alike), one scalar a tile stages: an operand,
-    # never a constant, so a scan's layer row reads it (as `mixed_sources` reads its starts).
-    weighed = jnp.broadcast_to(jnp.asarray(starts, wide), (groups, count))
     sides = (*(() if state is None else (Side(state, ("rows", "columns")),)),
              *(Side(source, ("rows", "columns")) for source in sources),
-             *(Side(shares[:, at], ("rows",)) for at in range(count)),
-             *(Side(weighed[:, at], ("groups",)) for at in range(count)),
-             *(() if coefficients is None else
-               (Side(coefficients[:, at], ("groups", "columns")) for at in range(count))))
-    # Each entry of the shift its sides' same entry's, its row's shares and its column's `c` (column- and
+             *(Side(rowed[:, at], ("rows",)) for at in range(count)),
+             *(() if scales is None else (Side(scales[:, at], ("rows",)) for at in range(count))),
+             *(() if columns is None else
+               (Side(columns[:, at], ("groups", "columns")) for at in range(count))))
+    # Each entry of the shift its sides' same entry's, its row's values and its column's (column- and
     # row-local): read out a chunk of columns at a time, as narrow as its sides' live tiles ask
     # (`hooks.read_out`), so a long loop's sources stay within a consumer's registers.
-    shift = functools.partial(_shift, count=count, stated=state is not None, scaled=coefficients is not None)
+    shift = functools.partial(_shift, count=count, stated=state is not None, mixed=columns is None)
     epilogue = Hook(ColumnLocal(shift, rows_local=True), sides)
     out_dtype = wide if state is None else state.dtype
     return gemm.gemm(low, matrices, sizes, epilogue=epilogue, out_dtype=out_dtype)
 
 
-def _shift(acc: jax.Array, *sides: jax.Array, count: int, stated: bool, scaled: bool) -> jax.Array:
+def _shift(acc: jax.Array, *sides: jax.Array, count: int, stated: bool, mixed: bool) -> jax.Array:
     """`shifted`'s epilogue on a tile: the sources' departure in their order (`anchored_departure`'s
-    `_formed_departure` sums it so) in the shares' wide dtype, then the product's sums, then the state, its
-    one rounding the launch's."""
+    `_formed_departure` sums it so) in the rows' wide dtype, then the product's sums, then the state, its one
+    rounding the launch's."""
     state, sides = (sides[0], sides[1:]) if stated else (None, sides)
-    sources, shares, starts = sides[:count], sides[count:2 * count], sides[2 * count:3 * count]
-    coefficients = sides[3 * count:]
-    wide = shares[0].dtype
+    sources, rowed = sides[:count], sides[count:2 * count]
+    scales, columns = (), ()
+    if not mixed:
+        scales, columns = sides[2 * count:3 * count], sides[3 * count:]
+    wide = rowed[0].dtype
     departed = jnp.zeros(acc.shape, wide)
-    for at, (source, share, start) in enumerate(zip(sources, shares, starts, strict=True)):
-        weight = share[:, None] * coefficients[at] if scaled else share[:, None]
-        departed = departed + (weight - start[:, None]) * source.astype(wide)
+    for at, (source, row) in enumerate(zip(sources, rowed, strict=True)):
+        weight = row[:, None] if mixed else scales[at][:, None] * columns[at] + row[:, None]
+        departed = departed + weight * source.astype(wide)
     departed = departed + acc.astype(wide)
     return departed if state is None else state.astype(wide) + departed

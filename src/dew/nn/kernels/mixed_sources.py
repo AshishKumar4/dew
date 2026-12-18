@@ -153,15 +153,17 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     walked = interpret is not None or generation.backend() == "gpu"
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
-    return _per_shard(read, operands, axes, 1 + stream) if walked else read(*operands)
+    return rows_per_shard(read, operands, axes, 1 + stream) if walked else read(*operands)
 
 
-def _per_shard(read, operands, axes, outputs: int) -> tuple:
+def rows_per_shard(read, operands, axes, outputs: int, rowed: int = 0) -> tuple:
     """`read(*operands)` on each shard's whole rows where an automatic mesh axis splits them (`manual_map`):
-    the sources placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto
-    them, or gathered), the row weights as those rows where they hold a row's own and whole along a unit
-    axis, each table whole on every shard (its gradient summed over the shards, the map's transpose); its
-    outputs placed back as the sources were given."""
+    `operands` the sources, their row weights, then `rowed` operands of the sources' rows (a stream a read
+    shifts, `attention_residuals._adapted_shift`'s), then the tables. The sources and those placed as the
+    first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto them, or gathered), the row
+    weights as those rows where they hold a row's own and whole along a unit axis, each table whole on every
+    shard (its gradient summed over the shards, the map's transpose); its `outputs` placed back as the
+    sources were given: the one placement every read of a stream's rows takes."""
     if not automatic_axes():
         return read(*operands)
     sources, at = operands[:2]
@@ -173,9 +175,10 @@ def _per_shard(read, operands, axes, outputs: int) -> tuple:
     weighed = place() if at.ndim == 1 else place(*(
         entry if extent == placed.shape[axis] else None
         for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
-    rowed = place(*lead, None)
-    mapped = manual_map(read, (rowed, weighed, *(place(),) * 5), (rowed,) * outputs)(
-        (first, *sources[1:]), *operands[1:])
+    rows_of = place(*lead, None)
+    tables = len(operands) - 2 - rowed
+    mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
+                        (rows_of,) * outputs)((first, *sources[1:]), *operands[1:])
     return mapped if given is None else tuple(jax.sharding.reshard(each, given) for each in mapped)
 
 
