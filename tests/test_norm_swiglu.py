@@ -670,11 +670,14 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
     arm, the latter too over a mesh splitting the tokens (Auto, no axes stated: XLA's program partitions
     itself, no map of whole rows), chosen or named, and over an Explicit mesh splitting the streams' features,
-    named (row 17621: its sides read on their own axes, no stream's parts merged with its split features):
+    named (row 17621: its sides read on their own axes, no stream's parts merged with its split features, the
+    mix handed a launch's rank-2 tiles, each token's weight its own); its consumers' plain output stated by
+    its layout (`formed_rows.Tile`) as by its dtype:
     the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens,
     empty streams and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
+    from dew.nn.kernels import formed_rows
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
     from dew.nn.precision import rounded_to
@@ -701,14 +704,20 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
             total = weighted(comb[0][k], streams[0])
             for j in range(1, parts):
                 total = total + weighted(comb[j][k], streams[j])
-            written = rounded_to(weighted(post[k], out), dtype)
+            # Its weight a row's own as a launch's rank-2 tile holds it, `[rows, 1]`: its rows' first column.
+            written = rounded_to(weighted(post[k][:, 0, None], out), dtype)
             return rounded_to(written + rounded_to(total, dtype), dtype).astype(dtype)
 
         return tuple(stream(k) for k in range(parts))
 
-    streams = jnp.stack(mixed(tuple(old[..., j, :] for j in range(parts)),
-                              tuple(tuple(comb[..., j, k, None] for k in range(parts)) for j in range(parts)),
-                              tuple(post[..., k, None] for k in range(parts)), out), axis=-2)
+    def rowed(value, extents: int):
+        return value.reshape(-1, *value.shape[value.ndim - extents:])
+
+    streams = jnp.stack(mixed(tuple(rowed(old, 2)[:, j, :] for j in range(parts)),
+                              tuple(tuple(rowed(comb, 2)[:, j, k, None] for k in range(parts))
+                                    for j in range(parts)),
+                              tuple(rowed(post, 1)[:, k, None] for k in range(parts)), rowed(out, 1)),
+                        axis=-2).reshape(old.shape)
     formed = Hook(mixed, (Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
                           Side(post, ("rows", "parts")), Side(out, ("rows", "columns"))))
     norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
@@ -723,7 +732,8 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     read = np.max(np.abs(np.asarray(alone[0], np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
     terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
     magnitudes = np.sum(terms, axis=-1)
-    for hooked in ({}, {"hook": consumers, "stored_as": ("float32",)}):
+    for hooked in ({}, {"hook": consumers, "stored_as": ("float32",)},
+                   {"hook": consumers, "stored_as": (formed_rows.Tile("float32"),)}):
         want = norm_swiglu._collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm,
                                                     **hooked)
         got = norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,

@@ -91,10 +91,12 @@ def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, wi
 def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     """The streams `[..., parts, width]` `hook` forms (`fn(*reads)` the streams' `parts` tiles) of its sides
     read whole on their own axes, as a launch's tiles read them (`Formed.whole`): a stream's parts each
-    `[..., width]`, a value a row a part `[..., 1]` each (a pair's `tiles[j][k]`), a row's columns as they
-    lie, a value a row `[..., 1]`. XLA's program of the sides as they lie, merging none of their axes (a
-    mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a side
-    follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
+    `[rows, width]`, a value a row a part `[rows, 1]` each (a pair's `tiles[j][k]`), a row's columns as they
+    lie, a value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows'
+    last mapped outside it (`jax.vmap`). XLA's program of the sides as they lie, merging none of their axes
+    (a mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a
+    side follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's
+    parts."""
     if hook.fn is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -110,8 +112,12 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
             return tuple(tuple(value[..., j, k, None] for k in range(parts)) for j in range(parts))
         return value if kind == "tile" else value[..., None]
 
-    return jnp.stack(hook.fn(*(read(side.value, kind) for side, kind in zip(hook.sides, kinds, strict=True))),
-                     axis=-2)
+    def formed(*values):
+        return jnp.stack(hook.fn(*map(read, values, kinds)), axis=-2)
+
+    for _ in lead[:-1]:
+        formed = jax.vmap(formed)
+    return formed(*(side.value for side in hook.sides))
 
 
 def grouped(kinds: Sequence[str], parts: int, reads: Sequence) -> tuple:
@@ -144,6 +150,9 @@ class Tile:
     dtype: str
     along: ClassVar[bool] = False
     """Whether the launch sums it along each part's row (`rows.reduce_rows`' `along`), else writes it."""
+    reduced: ClassVar[bool] = False
+    """Whether the launch reduces its hook's tiles a part (over the parts or along the row), which a hook
+    taking a stream's tile alone gives none of (`hook_dtypes`)."""
 
     def written(self, parted: bool, parts: int) -> "jnp.dtype | row_engine.Parted | row_engine.Along":
         """How the launch writes it (`rows.reduce_rows`' `dtypes`, or its `along`'s `rows.Along`): a dtype's
@@ -168,6 +177,8 @@ class Row(Tile):
     cotangents times their weights): the hook's tiles a part summed in fp32, rounded once to `dtype` as the
     launch stores it, one tile a row."""
 
+    reduced: ClassVar[bool] = True
+
     def written(self, parted: bool, parts: int) -> "jnp.dtype | row_engine.Parted | row_engine.Along":
         del parted, parts
         return jnp.dtype(self.dtype)
@@ -186,6 +197,7 @@ class RowSums(Tile):
     the row (`rows.reduce_rows`' `along`), rounded once to `dtype`, a value a row a part."""
 
     along: ClassVar[bool] = True
+    reduced: ClassVar[bool] = True
 
     def written(self, parted: bool, parts: int) -> "jnp.dtype | row_engine.Parted | row_engine.Along":
         from .templates import rows
@@ -304,7 +316,7 @@ def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Stored, ...], side_par
     parted = stated is not None and bool(stated.kinds)
     if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
             len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0) or (
-            parted and not collapsed) or not (parted or all(isinstance(each, str) for each in stored_as)):
+            parted and not collapsed) or not (parted or not any(layout(each).reduced for each in stored_as)):
         raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
                          f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
                          f"hook {cotangent}")
