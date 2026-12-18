@@ -601,13 +601,9 @@ def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
     built: a collection JAX keys every trace on by its identity (`dew._cache.KERNEL_BOUND`), a held one's too,
     so the block traces each afresh and reads its own trace's calls."""
-    bound = _Bound()
-    with _cache.KERNEL_BOUND(bound):
-        try:
-            yield bound.found
-        finally:
-            # The collection a cached trace's key keeps past the block holds none of its calls' operands.
-            bound.found = []
+    # The collection a cached trace's key keeps past the block holds none of its calls' operands.
+    with _cache.bound_into(_Bound()) as found:
+        yield found
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),

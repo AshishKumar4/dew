@@ -824,19 +824,31 @@ its list its `found`: no held trace keeps them, so a held trace is made afresh w
 
 
 @contextlib.contextmanager
+def bound_into(collection) -> Iterator[list]:
+    """A block whose traces bind into `collection` (`KERNEL_BOUND`, its list its `found`), yielding that list:
+    the collection, which JAX's trace caches key on and so keep past the block, holds none of its calls after
+    it, its list detached on every exit, the yielded list still the block's to read (a weighing's,
+    `dew.nn.kernels.grouped_matmul.weighed`; a trace's apart, `bound_apart`)."""
+    try:
+        with KERNEL_BOUND(collection):
+            yield collection.found
+    finally:
+        collection.found = []
+
+
+@contextlib.contextmanager
 def bound_apart() -> Iterator[list]:
     """A block whose traces bind apart from a block around it reading the calls its traces bind
-    (`KERNEL_BOUND`): a fresh collection of its type in it, the calls it bound the yielded list's after it,
-    bound into the block around only where its trace is accepted (`bind_again`,
+    (`KERNEL_BOUND`): a fresh collection of its type in it (`bound_into`), the calls it bound the yielded
+    list's after it, bound into the block around only where its trace is accepted (`bind_again`,
     `dew.algebra.fusion.Recorded.replay`: a probe of a region's types binds nothing a program emits)."""
     found: list = []
     if (held := _held_by(KERNEL_BOUND)) is None:
         yield found
         return
-    fresh = type(held)()
-    with KERNEL_BOUND(fresh):
+    with bound_into(type(held)()) as calls:
         yield found
-    found.extend(fresh.found)
+    found.extend(calls)
 
 
 def bind_again(bound: tuple) -> None:
