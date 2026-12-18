@@ -633,38 +633,54 @@ def best_splits(walk: "SplitWalk | None", stages: int) -> int:
     return min([1, *filter(walk.holds, counts)], key=walk.seconds)
 
 
-def hook_staging(tiles: "Tiles", family: mosaic.Family, held: int,
-                 forms: tuple = ()) -> tuple[int, int] | None:
-    """The staging a column-local hook (`hooks.ColumnLocal`) reads its tile out at on a family reading its
-    accumulators out of tensor memory (`mosaic.Issuer.tensor_columns`: tcgen05's), where it holds `held`
-    fp32 `[rows, columns]` tiles of each chunk beside each other (its accumulators, a paired product's two,
-    and its side tiles of the tile's shape): the family's chunk those tiles share (`Issuer.shared_chunk`),
-    its buffers the tile's (`stores.OUTPUT_BUFFERS` where it states none); None where its read-out holds
-    them whole, the tile states no wider chunk, or an output's form takes no such chunk (`read_holds`).
-    Under JAX 0.12.1.post4 a B200's gated NVFP4 up projection (its product beside its gate's tile, the
-    activation quantized in its epilogue) spilled read out 64 columns at a time, and
-    a paired SwiGLU at 128 x 128 too, each none read out 32 at a time (compile-only sm100)."""
+def hook_stagings(tiles: "Tiles", family: mosaic.Family, held: int,
+                  forms: tuple = ()) -> tuple[tuple[int, int] | None, ...]:
+    """The stagings a column-local hook (`hooks.ColumnLocal`) may read its tile out at on a family reading
+    its accumulators out of tensor memory (`mosaic.Issuer.tensor_columns`: tcgen05's), widest first: from
+    the chunk its `held` fp32 `[rows, columns]` tiles of each chunk beside each other share (its
+    accumulators, a paired product's two, and its side tiles of the tile's shape: `Issuer.shared_chunk`),
+    None where that is the tile's own read-out or stated chunk, halving down to the narrowest its issuer
+    reads out at once (`shared_chunk` of a chunk's every column: tcgen05's one 32-column load), each
+    whole units of its outputs' forms (`read_holds`), its buffers the tile's (`stores.OUTPUT_BUFFERS` where
+    it states none); none on a family holding its accumulators in registers. The launch takes the first
+    whose hook's traced live set its registers hold (`grouped_mosaic._Mosaic._read_out`): under JAX
+    0.12.1.post4 a B200's gated NVFP4 up projection (its product beside its gate's tile, the activation
+    quantized in its epilogue) spilled read out 64 columns at a time, and a paired SwiGLU at 128 x 128 too,
+    each none read out 32 at a time (compile-only sm100); a B300's combined mixture's input gradient through
+    its SwiGLU's pullback, its weights' sums beside (`hooks.PulledCombined`), spilled 300 to 1376 bytes at
+    every tcgen05 tile read out 64 columns at a time."""
     from dew.nn.kernels.templates import stores
 
     columns = tile_columns(tiles, family)
     native = family.chunk_columns(columns)
     if not family.tensor_columns(columns, 1):
-        return None
-    chunk = family.shared_chunk(columns, held)
+        return ()
     stated, buffers = tiles.staging or (native, stores.OUTPUT_BUFFERS)
-    if chunk >= min(native, stated) or not read_holds(chunk, native, forms):
-        return None
-    return chunk, buffers
+    least, first = family.shared_chunk(columns, columns), family.shared_chunk(columns, held)
+    chunks = (first >> shift for shift in range(first.bit_length()) if first >> shift >= least)
+    narrowest = min(native, stated)
+    return tuple(dict.fromkeys(None if chunk >= narrowest else (chunk, buffers)
+                               for chunk in chunks if chunk >= narrowest or read_holds(chunk, forms)))
 
 
-def read_holds(chunk: int, native: int, forms: tuple) -> bool:
-    """Whether an epilogue reading `chunk` columns at a time where its issuer reads `native` keeps each
-    output's form whole (`quantized.Form`): whole `unit`s a chunk (a wide gated product's gate and up runs,
-    a block scale's columns), and a transposed output no fewer stored columns a chunk than two where it
-    stored as many (one a chunk whose last share passes the rows' end writes into its next column,
-    `stores._whole_shares`)."""
-    return all(form is None or (chunk % form.unit == 0 and (
-        not form.transposed or chunk // form.divisor >= min(2, native // form.divisor))) for form in forms)
+def summed_block(tiles: "Tiles", family: mosaic.Family, dtype) -> int:
+    """The columns a launch at `tiles` on `family` sums a summed output's blocks over (`quantized.Form`'s
+    `summed`) where its outputs stage in `dtype`: the widest dividing its output's staged chunk
+    (`stores.staged_columns` at its issuer's piece) and the narrowest chunk a column-local hook reads out at
+    once (`Issuer.shared_chunk` of a chunk's every column: tcgen05's 32), so every chunk its staging and its
+    hook's read-out take holds whole blocks (`stores._packed_refusal`)."""
+    from dew.nn.kernels.templates import stores
+
+    columns = tile_columns(tiles, family)
+    staged = stores.staged_columns(columns, (dtype,), piece=family.chunk_columns(columns))
+    return math.gcd(staged, family.shared_chunk(columns, columns))
+
+
+def read_holds(chunk: int, forms: tuple) -> bool:
+    """Whether an epilogue reading `chunk` columns at a time keeps each output's form whole
+    (`quantized.Form`): whole `unit`s a chunk (a wide gated product's gate and up runs, a block scale's
+    columns, a summed output's blocks)."""
+    return all(form is None or chunk % form.unit == 0 for form in forms)
 
 
 def read_out_columns(family: mosaic.Family, columns: int, staging: tuple[int, int] | None, forms: tuple = (),
@@ -674,13 +690,13 @@ def read_out_columns(family: mosaic.Family, columns: int, staging: tuple[int, in
     tcgen05's 64), or a column-local hook's (`local`) reading tensor memory out at a stated narrower
     staging's chunk, no narrower than its issuer reads out at least (`Issuer.shared_chunk` of a chunk's every
     column: tcgen05's one 32-column load, so a hook's 16-column NVFP4 blocks stay whole under an 8-column
-    staging), where its outputs' forms hold it (`hook_staging`, `read_holds`): the one read-out the kernel's
+    staging), where its outputs' forms hold it (`hook_stagings`, `read_holds`): the one read-out the kernel's
     hook takes (`hook_chunk`) and its register model holds."""
     native = family.chunk_columns(columns)
     if not local or not family.tensor_columns(columns, 1) or staging is None or staging[0] >= native:
         return native
     read = max(staging[0], family.shared_chunk(columns, native))
-    return read if read < native and read_holds(read, native, forms) else native
+    return read if read < native and read_holds(read, forms) else native
 
 
 def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = (), forms: tuple = (),

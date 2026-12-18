@@ -522,11 +522,11 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
 @lowers("sm103")
 def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
     """A 256-expert MoE layer's gathered gate and up (top-8 of 32768 tokens, 2048 -> 512, its SwiGLU in their
-    epilogue) on a B300: at the pair's 64 columns the epilogue holds both accumulators' read-outs past 255
-    registers, so no tile at the whole swizzle's widths holds on the pair. Its derivation takes the pair's
-    half-swizzle width, 32 columns, each CTA gathering half the rows, which its walk prices below one CTA's
-    tile (`derivation._derived_columns`' `halved`, a gathered call's pair and one CTA ranked by their
-    walks): 616 us a call against one CTA's 128 x 64 at 2035. Its groups' sizes are its router's, traced,
+    epilogue) on a B300: at the pair's 64 columns the epilogue held both accumulators' whole read-outs past
+    255 registers, so its derivation took the pair's half-swizzle width, 32 columns (`derivation.
+    _derived_columns`' `halved`); its epilogue now reads both out as narrow as the hook's live set asks
+    (`grouped_mosaic._Mosaic._read_out`, its staging 32 columns a chunk), so the pair's 64 columns hold, each
+    CTA gathering half the rows, and its derivation takes them. Its groups' sizes are its router's, traced,
     as a training step's are: groups whose sizes the call states as whole tiles of the pair's rows store as a
     dense call's (`row_tiles.whole_tiles`), so the pair's 64 columns hold there, read out in chunks (row
     17199). Each tile's kernel compiles within the B300's resources as its model plans it, each CTA gathering
@@ -559,7 +559,8 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
         assert isinstance(launch.config, tiling.Tiles), launch.config
         launched[label] = launch
     routed, whole = launched["routed"].config, launched["stated"].config
-    assert (routed.family, routed.cluster, routed.block_n) == ("tcgen05.pair", 2, 32), routed
+    assert (routed.family, routed.cluster, routed.block_n) == ("tcgen05.pair", 2, 64), routed
+    assert routed.staging is not None and routed.staging[0] < routed.block_n, routed
     assert (whole.family, whole.cluster) == ("tcgen05.pair", 2) and whole.staging is not None, whole
     for label, launch in launched.items():
         _compile_tiles("sm103", launch.op, launch.arguments,

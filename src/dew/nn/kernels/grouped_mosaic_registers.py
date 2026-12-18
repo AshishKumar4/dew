@@ -209,8 +209,8 @@ def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tup
                   if len(held_axes(axes)) > 1 and run_index(axes) == 0)
     traced = epilogue_live_registers(hooks, family, config, out_dtypes, target)
     # A reduced or summed output's write masks the slices a block's columns touch, a chunk at a time.
-    written = quantized.written_registers(forms, config.share, (config.staging or (columns,))[0],
-                                          family.sliced_columns)
+    staged = quantized.outputs((config.share, columns), out_dtypes, forms, family.sliced_columns)
+    written = quantized.written_registers(staged, config.share, (config.staging or (columns,))[0])
     return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
                                       tiles=tiles, has_hook=True, staging=config.staging,
                                       hooked=hooked.columns, traced=traced, written=written)

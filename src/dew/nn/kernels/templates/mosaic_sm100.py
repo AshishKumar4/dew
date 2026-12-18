@@ -1578,6 +1578,14 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
         # A half-lane tile is read whole: no slice of its columns addresses tensor memory.
         return columns
 
+    def shared_chunk(self, columns: int, held: int) -> int:
+        # Its least read-out its whole tile, however many tiles a hook holds beside it: no narrower staging
+        # is offered (`pricing.hook_stagings`) or read (`pricing.read_out_columns`), so its side tiles are
+        # staged as wide as each chunk it reads (`allocations.side_columns`). Read out 32 columns at a time, a
+        # B300's combined pullback staged its sides 32 wide beside its 64-column read.
+        del held
+        return self.chunk_columns(columns)
+
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
         # Each accumulator read whole, one chunk (`chunk_columns`), whatever narrower piece is asked.
         del columns

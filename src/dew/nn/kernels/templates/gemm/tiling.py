@@ -170,18 +170,15 @@ class Tiles:
             raise ValueError(f"{self}: {refusal}")
         return self.staging
 
-    def staging_refusal(self, dtypes, family, *, first: int | None = 0, extent: int | None = None
-                        ) -> str | None:
+    def staging_refusal(self, dtypes, family) -> str | None:
         """Why the output staging this tile states (`staging`) holds no chunk of the call's outputs of
         `dtypes` (or `stores.Output`s, a packed one's chunk its own, `stores.staging_refusal`'s `packed`) on
         `family` (its issuer as the tile specializes it), None where it does or states none: a
         chunk slices its accumulator in whole slices of the issuer's (`mosaic.Issuer.sliced_columns`: two row
         warps of mma.sync tile 16 columns), and divides the tile and
         the issuer's pieces in whole TMA rows of each dtype (`stores.staging_refusal`, the one owner of
-        those), stored from `first` (None: a group's row, known only as it runs), into an output of `extent`
-        rows where known (a stated chunk of one column of a transposed output, `stores.into_next_column`,
-        row 14312; a transposed output copied through registers, whole shares of them: `stores.Registers`)."""
-        if self.staging is None and first is not None:
+        those)."""
+        if self.staging is None:
             return None
         unit = family.sliced_columns
         if self.staging is not None and self.staging[0] % unit:
@@ -189,20 +186,13 @@ class Tiles:
         columns, piece = self.issued(family)
         forms = [each for each in dtypes if isinstance(each, (stores.Output, tuple))]
         if not forms:
-            return stores.staging_refusal(columns, dtypes, self.staging, piece=piece, first=first)
+            return stores.staging_refusal(columns, dtypes, self.staging, piece=piece)
         # Each output on its own, a packed one's chunk its own (`stores.Output.of` of a `(shape, dtype)`).
         outputs = [stores.Output.of(each) if isinstance(each, (stores.Output, tuple))
                    else stores.Output.of(((0, columns), each)) for each in dtypes]
-        # A transposed share copied out through registers (`stores.Registers`) stores its whole rows, no
-        # tensor bound clipping those past the last: its output's rows, where known, whole shares.
-        if family.stores_through_registers and extent is not None and any(
-                output.transposed and extent % output.shape[0] for output in outputs):
-            return (f"a transposed output's shares copied through registers store their whole rows, which "
-                    f"{extent} rows hold no whole number of")
         return next((refusal for output in outputs if (refusal := stores.staging_refusal(
             columns, (output.dtype,), self.staging, piece=piece,
-            packed=(output,) if output.divisor > 1 or output.transposed else (), first=first,
-            extent=extent)) is not None), None)
+            packed=(output,) if output.divisor > 1 or output.transposed else ())) is not None), None)
 
 
 PINGPONG_CONSUMERS = 2

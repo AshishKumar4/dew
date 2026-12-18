@@ -532,13 +532,12 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                   when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
                   settled: bool = False, packed_format: str | None = None, forms: tuple = (),
                   rows: int | None = None, aligned: bool = False, scale_loads=None) -> tuple:
-    """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
-    stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
-    one MMA a step, its prologue rewriting its share of the rows' slot, its epilogue its share of each side
-    tile (and of a window's scales, `step_scales.persisted`). `lhs` is padded; `table` is `tile_groups`' at
-    the pair's rows. A pair of multiprocessors shares its matrix block (`Family.streams`' multicast) or its
-    products (`_gmm_views`). A `paired` matrix (or `joined` rows) streams into a second accumulator; `formed`
-    bf16 parts into the first (`formed_count`); a balanced `tail` its last wave; `chained`, a replay's."""
+    """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, staging and stores
+    (`Family.persist`): `tiles.warpgroups` consumers, each its rows' share, one MMA a step, its prologue its
+    share of the rows' slot, its epilogue its share of each side tile and window's scales
+    (`step_scales.persisted`). `lhs` padded, `table` `tile_groups`' at the pair's rows; a pair shares its
+    matrix block or products (`_gmm_views`); a `paired` matrix (or `joined` rows) a second accumulator;
+    `formed` parts into the first; a balanced `tail` its last wave; `chained`, a replay's."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -604,7 +603,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 finished = functools.partial(
                     _gmm_finished, accs, wg=wg, store=store, family=family, part=part,
                     share_row=tiles.share_row(wg), m=m, g=g, dense=dense, row_tile=block_m * pair,
-                    whole=allocations.whole or any(form is not None and form.transposed for form in forms),
+                    whole=allocations.whole or (dense and any(form is not None and form.transposed
+                                                              for form in forms)),
                     reading=reading, epilogue=epilogue, flags=(flags_gmem, pair, tiles.sharing, tiles.splits),
                     sides=sides, awaited=awaits.awaited(active),
                     partials=None if tail is None else (workspace, ready, pairs), parts=allocations.parts)
@@ -649,7 +649,8 @@ def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bo
     (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), its outputs in forms too."""
     row_tile = tiles.block_m * tiles.cluster
     aligned = not dense and scatter is None and row_tiles.whole_tiles(group_sizes, row_tile)
-    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned), aligned)
+    return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned,
+                                     scattered=scatter is not None), aligned)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:

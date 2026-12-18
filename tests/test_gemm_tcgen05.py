@@ -591,6 +591,52 @@ def _pulled_sides():
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
 
 
+def _combined_pulled():
+    """A mixture's down projection of a SwiGLU its prologue (`activations.gated_hook`, the up its side) at a
+    B300 step's shapes (4096 tokens of 8 routes over 32 experts, 512 to 2048), its rows weighed and summed
+    into their tokens (`combined.Combined`), differentiated: its input gradient's epilogue pulls each slot's
+    row back through its weight and the SwiGLU and sums the weights' partials (`gemm_route.combined_pulled`,
+    `hooks.PulledCombined`)."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    tokens, top_k, hidden, width, experts = 4096, 8, 512, 2048, 32
+
+    def loss(gate, up, down, weights, order, table, sizes, cotangent):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
+                        scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    slots = jax.ShapeDtypeStruct((tokens * top_k, hidden), jnp.bfloat16)
+    return jax.grad(loss, argnums=(0, 1, 2, 3)), (
+        slots, slots, jax.ShapeDtypeStruct((experts, hidden, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((tokens, top_k), jnp.float32),
+        jax.ShapeDtypeStruct((tokens * top_k,), jnp.int32),
+        jax.ShapeDtypeStruct((tokens, top_k), jnp.int32), jax.ShapeDtypeStruct((experts,), jnp.int32),
+        jax.ShapeDtypeStruct((tokens, width), jnp.float32))
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_tcgen05_pair():
+    """A B300's combined mixture's input gradient (`_combined_pulled`) takes its pullback's epilogue on the
+    launch its plain product takes (`gemm_route._keeps_tile`): the pair's tcgen05 family, the SwiGLU's
+    pullback read out of tensor memory as narrow as its traced live set asks (`grouped_mosaic._read_out`:
+    at 64 columns every tile spilled), its weights' sums over blocks its tile's chunks hold whole
+    (`pricing.summed_block`), its tile's ptxas registers spill-free (`COMPILED`'s case)."""
+    from dew.nn.kernels.templates.gemm import quantized
+
+    gradient, shapes = _combined_pulled()
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(gradient, *shapes)
+    summed = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+        isinstance(form, quantized.Form) and form.summed
+        for form in each.arguments.arguments["hooks"].out_forms or ())]
+    assert summed and all(isinstance(config, tiling.Tiles) and config.family == "tcgen05.pair"
+                          for config in summed), (summed, launches)
+
+
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
                   kernel: str = "mosaic", single: bool = True, saved: bool = False):
     """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
@@ -699,7 +745,9 @@ COMPILED = {
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
+    "gated pullback's sides by chunks, B200": ("sm100", _pulled_sides),
     "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
+    "combined pullback's input gradient, B300": ("sm103", _combined_pulled),
     "blockwise fp8 scaled windows, B200": ("sm100", _blockwise_scaled),
     "blockwise fp8 scaled windows, B300": ("sm103", _blockwise_scaled),
     "blockwise fp8 scaled windows, a prime count, B300": ("sm103", lambda: _blockwise_scaled(17 * 128)),
@@ -708,7 +756,7 @@ COMPILED = {
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
-`pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail`; delayed NVFP4 up
+`pricing.hook_stagings` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail`; delayed NVFP4 up
 projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B attention's q, k and v
 side by side on the pair, each step's block the column tile's own matrix's (`PairedRing.load` of a chosen
 source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel gradient's scale tiles streamed beside
@@ -1005,7 +1053,7 @@ def _gated_product(tile, hook=_gated):
 
 @INTERPRETS
 def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_plain_program():
-    """`pricing.hook_staging`: two tiles sharing tcgen05's 64-column chunk.
+    """`pricing.hook_stagings`: two tiles sharing tcgen05's 64-column chunk.
     The 4B's column-local SwiGLU holding a chunk of both accumulators."""
     tile = dataclasses.replace(TILE, block_n=128)
 

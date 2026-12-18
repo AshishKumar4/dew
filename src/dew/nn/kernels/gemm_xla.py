@@ -4,14 +4,15 @@
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
 from dew.nn.kernels import xla_products
-from dew.nn.kernels.templates.gemm import hooks, quantized, sides
-from dew.nn.precision import at_least_fp32
+from dew.nn.kernels.templates.gemm import gather_rows, hooks, quantized, routed_rows, sides
+from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec
 
@@ -157,3 +158,87 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
 def as_tuple(outs) -> tuple:
     """`outs`, one array or a tuple of them, as a tuple."""
     return outs if isinstance(outs, tuple) else (outs,)
+
+
+CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
+    dot_dimension_numbers=(([0], [0]), ([], [])), lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
+"""A ragged dot over its rows, each group's rows of both operands contracted into the group's matrix: a
+grouped GEMM's weight gradient, `[rows, depth]` and `[rows, width]` to `[groups, depth, width]`."""
+
+
+def gathered(operands: tuple, tables: tuple) -> tuple:
+    """Each of `operands`' rows at its table's entries (`gemm._gemm_t`'s `gather`; None, the operand as it
+    is), by XLA."""
+    return tuple(operand if table is None else operand[gather_rows(table)]
+                 for operand, table in zip(operands, tables, strict=True))
+
+
+def stored_through(epilogue, sums: jax.Array, dtype, epilogue_sides: tuple = ((), ())) -> jax.Array:
+    """A kernel gradient's `sums` through its `epilogue` where given, beside its side operands and their axes
+    (`epilogue_sides`) across the whole gradient (`sides.gradient_whole`), in `dtype` (`gemm.gemm_t`'s)."""
+    if epilogue is None:
+        return sums.astype(dtype)
+    arrays, axes_of = epilogue_sides
+    groups, depth, width = sums.shape
+    return epilogue(sums, *sides.gradient_whole(arrays, axes_of, (groups, depth, width))).astype(dtype)
+
+
+@dataclasses.dataclass(frozen=True)
+class Transposed:
+    """A kernel gradient's call as XLA's program runs it (`transposed_mainloop`, `gemm._gemm_t`'s): its
+    prologue and its sides' axes, its epilogue and its sides' axes, the dtype its products take (`compute`),
+    whether it is `dense` (one group of every row), its products' `precision` and its output's dtype."""
+
+    prologue: Callable | None
+    prologue_axes: tuple
+    epilogue: Callable | None
+    epilogue_axes: tuple
+    compute: jnp.dtype
+    dense: bool
+    precision: PrecisionLike
+    out_dtype: object
+
+
+def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays,
+                        *, direct_bf16: bool = False) -> jax.Array:
+    """`gemm.gemm_t`'s value in XLA at `call`: each group's rows of `prologue(lhs)` (at its gather `tables`'
+    entries) transposed times its rows of `rhs`, through the epilogue beside `epilogue_arrays`; a primal-only
+    call's dense product a direct bf16 dot where its target takes one (`direct_bf16`, `direct_dtype`)."""
+    lhs, rhs = gathered((lhs, rhs), tables)
+    if call.prologue is not None:
+        read = sides.rows(prologue_arrays, call.prologue_axes, group_sizes, lhs.shape[0])
+        lhs = call.prologue(lhs, *read).astype(lhs.dtype)
+    if not call.dense:
+        # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
+        # was a select XLA kept, the rows read and written again before the product.
+        lhs = jnp.where(routed_rows(group_sizes, lhs.shape[0])[:, None], lhs, 0)
+    compute, precision, stored = call.compute, call.precision, (epilogue_arrays, call.epilogue_axes)
+    wide = at_least_fp32(compute)  # an fp64 product's sum in fp64
+    # Each group's rows contracted, XLA's ragged dot's own weight gradient (its transpose's form) on the
+    # operands as they are: a pullback from a matrix made here would hand a vmapped call (a pipeline
+    # stage's) an unbatched operand, which ragged_dot's batching rule refuses. Summed in `wide` in their
+    # own dtype: operands widened first made an sm120's 4096-token gate_up weight gradient an fp32
+    # product, slower than the bf16 one exact in fp32. A sum over rows an Explicit axis splits lands whole
+    # (`ragged_placement`), the depth and width placed as the rows' and cotangent's columns are. A dense
+    # call's is XLA's own dot, as the forward's (`xla_products.xla_dot`: one group's ragged dot ran an
+    # A100's gate_up weight gradient far behind the template's), each summed as `precision.accumulated`
+    # sums a contraction (XLA's own on a CPU, row 5448).
+    if call.dense:
+        left, right = lhs.astype(compute), rhs.astype(compute)
+        product = functools.partial(jax.lax.dot_general, dimension_numbers=(((0,), (0,)), ((), ())),
+                                    precision=precision,
+                                    out_sharding=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))
+        target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)
+                  if direct_bf16 and call.epilogue is None else wide)
+        out = accumulated(product, left, right, preferred_element_type=target)[None]
+        return stored_through(call.epilogue, out, call.out_dtype, stored)
+    # Its operands and precision are XLA's ragged dot's as every one of its products takes them
+    # (`xla_products.as_multiplied`): XLA's TPU kernel refuses 16-bit operands at HIGHEST, which a v5e's
+    # grouped weight gradient met under a highest default (row 7064, "Bad lhs type").
+    rows, columns, multiplied = xla_products.as_multiplied(lhs.astype(compute), rhs.astype(compute),
+                                                           precision)
+    product = functools.partial(
+        jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS, precision=multiplied,
+        out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
+    return stored_through(call.epilogue, accumulated(product, rows, columns, group_sizes,
+                                                     preferred_element_type=wide), call.out_dtype, stored)

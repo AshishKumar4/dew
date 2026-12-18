@@ -584,19 +584,6 @@ def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
-def test_a_gated_experts_pullback_runs_apart_from_a_down_projection_whose_tile_its_registers_cannot_hold():
-    """`gemm._prologue_pulled` (row 16796): a gated experts layer's down projection's input gradient (a step's
-    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue
-    only at the plain product's tile, where its register model holds it (`pricing.READ_OUTS_HELD`): on a
-    B200 and a B300 that tile is the pair's, whose CTA reads four chunks out, ptxas holding two at once, and
-    the pullback there spilled 224 to 308 bytes past 255 registers at five to seven live tiles a chunk, so it
-    runs apart; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile falls to
-    128 x 128 and the pullback runs apart."""
-    pulled = {target: [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
-              for target in ("sm90", "sm100", "sm103")}
-    assert pulled == {"sm90": [False], "sm100": [False], "sm103": [False]}, pulled
-
-
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
     """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
@@ -813,13 +800,21 @@ def _gated_experts_traced(extents: tuple[int, int, int, int] = GATED_EXPERTS) ->
     jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
 
 
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
-def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_down_tile_leaves(target):
-    """Row 16796: a step's gated experts layer (`GATED_EXPERTS`) on an H100, a B200 and a B300, whose down
-    projection's input gradient leaves the gated product's pullback (its tile's registers refuse it as its
-    epilogue, `gemm._prologue_pulled`), takes that pullback on the rows' launch (`pulled.PULLED`: each
-    element's cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a
-    third of its bandwidth (605 of 973 us); XLA's where the call names it."""
+@pytest.mark.parametrize(("target", "fused"), [("sm90", False), ("sm100", True), ("sm103", True)])
+def test_a_gated_experts_layers_gated_product_pulls_back_where_its_down_projections_read_out_holds_it(target,
+                                                                                                    fused):
+    """Row 16796: a step's gated experts layer (`GATED_EXPERTS`: 196608 routed rows over 256 experts of 2048
+    to 512) on an H100, a B200 and a B300. Its down projection's input gradient takes the gated product's
+    pullback as its epilogue (`gemm._prologue_pulled`) where its register model holds the hook's live set at
+    the read-out it narrows to (`grouped_mosaic._Mosaic._read_out`): a B200's and a B300's pair, read out
+    narrower than its four chunks, whose CTA spilled 224 to 308 bytes holding five to seven live tiles of
+    each (`test_gemm_tcgen05`'s gated pullback compiles: none spilled); an H100's 128 x 128 tile, its sides
+    staged whole beside its walk, leaves it, and its rows' launch takes it (`pulled.PULLED`: each element's
+    cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a third of
+    its bandwidth (605 of 973 us). A block naming the pullback (its rows' launch or XLA's) runs it apart as
+    named on all three, the fused epilogue set aside."""
+    pulled = [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
+    assert pulled == [fused], pulled
     taken = {}
     for named in ("pallas", "xla"):
         with generation.assumed(target), generation.chosen(prologue_pullback=named), \
@@ -829,11 +824,11 @@ def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_
     assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
 
 
-def _combined_down(seed: int) -> tuple:
-    """A mixture's down projection's operands: 8 tokens of 2 routes each (their order and table), a slot's
+def _combined_down(seed: int, tokens: int = 64) -> tuple:
+    """A mixture's down projection's operands: `tokens` of 2 routes each (their order and table), a slot's
     gate and up of 64, three experts' 64 -> 32 down matrices, the routes' weights and the tokens'
     cotangent."""
-    tokens, top_k, hidden, width = 8, 2, 64, 32
+    top_k, hidden, width = 2, 64, 32
     draw = np.random.default_rng(seed)
     order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
     table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
@@ -844,24 +839,36 @@ def _combined_down(seed: int) -> tuple:
     return order, table, gate, up, down, weights, cotangent
 
 
+COMBINED_SIZES = (40, 48, 40)
+"""`_combined_loss`'s experts' slots, groups starting mid-tile."""
+
+
+def _combined_loss(order, table, cotangent, sizes: tuple = COMBINED_SIZES):
+    """`_combined_down`'s down projection of a gated product its prologue (`activations.gated_hook`, the up
+    its side) over three experts' `sizes` slots (by default 40, 48 and 40, `COMBINED_SIZES`), its rows
+    weighed and summed into their tokens (`combined.Combined`), against `cotangent`: a function of the gate,
+    up, matrices and weights."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    def loss(gate, up, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        out = gemm.gemm(gate, down, jnp.asarray(sizes, jnp.int32), prologue=prologue,
+                        out_dtype=jnp.bfloat16, scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    return loss
+
+
 def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch_as_xla_does():
     """Row 16796: a mixture's down projection of a gated product its prologue (`activations.gated_hook`, the
     up its side), its rows weighed and summed into their tokens (`combined.Combined`, whose reverse pulls the
     prologue back apart, `gemm._prologue_cotangents`), differentiated: the prologue's pullback on the rows'
     launch (`pulled.PULLED`, the fused epilogue's arithmetic, `hooks.PulledPrologue`) gives every gradient
     bitwise as XLA's fusion of the same VJP does, the gate's, the up's, the matrices' and the weights'."""
-    from dew.nn.activations import gated_hook
-    from dew.nn.kernels.combined import Combined
-
-    sizes = jnp.asarray([5, 6, 5], jnp.int32)
     order, table, gate, up, down, weights, cotangent = _combined_down(16796)
-
-    def loss(gate, up, down, weights):
-        scales = jax.lax.stop_gradient(weights.ravel()[order])
-        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
-        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
-                        scatter=Combined(order, table, weights, scales))
-        return jnp.sum(out.astype(jnp.float32) * cotangent)
+    loss = _combined_loss(order, table, cotangent)
 
     found = {}
     for named in ("pallas", "xla"):
@@ -872,6 +879,46 @@ def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch
         assert taken == [named], taken
     for ours, theirs in zip(found["pallas"], found["xla"], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+
+
+@pytest.mark.parametrize(("tokens", "sizes"), [(64, COMBINED_SIZES), (8, (5, 6, 5))],
+                         ids=["128 slots", "16 slots"])
+def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogue(tokens, sizes):
+    """A mixture's down projection of a gated product its prologue (`activations.gated_hook`, the up its
+    side), its rows weighed and summed into their tokens (`combined.Combined`), its groups starting mid-tile,
+    differentiated: its input gradient's epilogue (`gemm_route.combined_pulled`, `hooks.PulledCombined`)
+    pulls each slot's row back through its weight and the prologue, weighs the kernel gradient's rows and
+    sums each weight's partials over blocks of a chunk's columns, a row's stored by its own group's walk
+    (`stores.staged`), so no `[slots, hidden]` wide product is stored: the gate's, the up's and the
+    matrices' gradients bitwise those of the pullback run apart (a block naming the prologue's pullback,
+    `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs. An sm90's launch, over
+    128 slots and over a small batch's 16, fewer than a share's rows, its shares' rows within them stored by
+    the warpgroup's threads (`stores.clipped_rows`), the launch taken all the same. (An sm80's launches read
+    and write no rows through a table, so its combined products and their reverse run apart.)"""
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.nn.activations import gated_hook
+
+    order, table, gate, up, down, weights, cotangent = _combined_down(16796, tokens)
+    loss = _combined_loss(order, table, cotangent, sizes)
+
+    with generation.assumed("sm90", interpreted=True):
+        with tuning.seen() as launches:
+            fused = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
+        with generation.chosen(prologue_pullback="xla"):
+            apart = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
+    summed = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+        getattr(form, "summed", False) for form in each.arguments.arguments["hooks"].out_forms or ())]
+    assert summed, launches
+    for ours, theirs in zip(fused[:3], apart[:3], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    # Each route's weight's terms: its slot's row of the input gradient's product against the gated product.
+    experts = np.repeat(np.arange(down.shape[0]), sizes)
+    rows = np.asarray(cotangent.astype(jnp.bfloat16), np.float64)[np.asarray(order) // table.shape[1]]
+    product = np.einsum("rw,rhw->rh", rows, np.asarray(down, np.float64)[experts])
+    hidden = np.asarray(gated_hook("swiglu")(gate, up), np.float64)
+    magnitudes = np.sum(np.abs(product * hidden), axis=-1)[np.asarray(table)]
+    assert_fp32_reduction_bound(fused[3], apart[3], magnitudes, terms=gate.shape[1])
 
 
 def _converted(rows):

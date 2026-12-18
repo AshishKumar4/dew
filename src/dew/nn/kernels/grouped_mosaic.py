@@ -565,11 +565,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs as its epilogue reads them out: a column-local hook
-        (`hooks.ColumnLocal`) reading tensor memory a narrower chunk of each tile it holds
-        (`pricing.hook_staging`: its accumulators and its side tiles of the tile's shape), where the call
-        takes the tile so (`candidate`: a grouped call's rows stored from its group's first take whole
-        128-byte rows, row 14182); then outputs a form reduces a block a chunk (`quantized.formed`); then, a
-        plain walk's, chunks that divide its block's parts (`_parts_staged`)."""
+        (`hooks.ColumnLocal`) reading tensor memory a narrower chunk of each tile it holds, as narrow as its
+        live set asks (`_read_out`, `pricing.hook_stagings`), where the call takes the tile so (`candidate`);
+        then outputs a form reduces a block a chunk (`quantized.formed`); then, a plain walk's, chunks that
+        divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import column_local
@@ -580,10 +579,24 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            if ((staging := pricing.hook_staging(tile, family, held, forms)) is not None
-                    and self.candidate(ba, narrowed := dataclasses.replace(tile, staging=staging), target)):
-                tile = narrowed
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
+
+    def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
+        """`tile` at the widest of a column-local hook's `stagings` (`pricing.hook_stagings`, None its own)
+        the call takes (`candidate`) whose consumer's registers hold the hook's traced live set there
+        (`_registers`, `hooks.epilogue_live_registers`; `_holds`), else the narrowest it takes: the read-out
+        narrowed as far as the hook's own work asks, not its tiles' count alone."""
+        taken = None
+        for staging in stagings:
+            config = tile if staging is None else dataclasses.replace(tile, staging=staging)
+            if staging is not None and not self.candidate(ba, config, target):
+                continue
+            taken = config
+            ran, at = self._ran(ba, config, target)
+            if self._holds(ran, at, self._registers(ran, at, merging=False, target=target), target):
+                break
+        return tile if taken is None else taken
 
     def _parts_staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs in chunks that divide its block's parts (`allocations.parts_staging`)
@@ -893,11 +906,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tiles in (`derivation.derived`'s `units`)."""
         from .templates.axes import held as held_axes
 
-        by_axis = self.BLOCKS
         units = {'block_m': 1, 'block_n': 1, 'block_k': 1}
         hooks = ba.arguments['hooks']
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
         for name, axes_of in sides:
+            by_axis = self.side_blocks(name)
             for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True):
                 if len(held_axes(side_axes)) == 1 and held_axes(side_axes)[0] in by_axis:
                     block = by_axis[held_axes(side_axes)[0]]
@@ -1110,35 +1123,25 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         whole = bool(ba.arguments.get('dense')) or (ba.arguments.get('scatter') is None and (
             row_tiles.whole_tiles(ba.arguments['sizes'], config.block_m * config.cluster)))
         if not self._granular(ba, config, family, target) or config.staging_refusal(
-                outputs, family.specialized(config.share, columns),
-                first=None if self._stores_group_rows(staged, family) and not whole else 0,
-                extent=self._output_rows(staged, config, family)) is not None:
+                outputs, family.specialized(config.share, columns)) is not None:
             return False
         if config.warpgroups > family.consumers and not _stages_for(family, outputs, config):
             return False
-        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(hooks.out_forms, config,
-                                                                                  whole=whole)):
+        if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
+                hooks.out_forms, config, whole=whole, scattered=ba.arguments.get('scatter') is not None)):
             return False
         if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
                                    family):
             return False
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
-        vectors = {(axis, jnp.dtype(side.dtype)) for name, axes_of in sides
+        vectors = {(self.extents(config, name)[axis], jnp.dtype(side.dtype)) for name, axes_of in sides
                    for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)
                    if len(held_axes(side_axes)) == 1 for axis in held_axes(side_axes)}
         # A vector's block along its axis is at most one copy's and whole units of its family's
         # (`mosaic.Transport.vector_unit`).
         extent = family.copy_extent
-        return all((extent is None or self.extents(config)[axis] <= extent)
-                   and self.extents(config)[axis] % family.vector_unit(dtype) == 0
-                   for axis, dtype in vectors)
-
-    def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
-        """The rows of the call's outputs a tile's transposed output stores its shares over
-        (`Tiles.staging_refusal`'s `extent`) as a launch at `config` allocates them: a product's
-        (`MosaicGmm`); None where its outputs take no transposed form."""
-        del ba, config, family
-        return None
+        return all((extent is None or block <= extent) and block % family.vector_unit(dtype) == 0
+                   for block, dtype in vectors)
 
     @property
     def _scaled(self) -> bool:
@@ -1151,14 +1154,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """Whether the call carries scales a pair's product refuses (`mosaic_gpu.pair_refuses`' `scaled`):
         `_scaled`'s, but those a launch's pair streams."""
         return self._scaled
-
-    def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
-        """Whether the call's tile stores each group's rows by TMA from its group's first, a row known only
-        as it runs (`mosaic_gpu._stored_rows`): a grouped product's on a family staging its outputs in chunks
-        it stores by TMA (`Transport.stores_chunks`, `stores.staged_chunks`), not a dense one's (from row 0),
-        nor a scattered one's (its rows landing a lane at a time), nor one through registers (`CpAsync`)."""
-        return (family.stores_chunks and not ba.arguments.get('dense')
-                and ba.arguments.get('scatter') is None)
 
     def _pingpong_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a ping-pong tile (`Tiles.pingpong`) is one the launch does not run: on a family that takes
@@ -1410,10 +1405,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     BLOCKS: ClassVar[dict[str, str]]
     """Each launch axis's block field of a tile (`extents`, `_vector_units`)."""
 
+    EPILOGUE_BLOCKS: ClassVar[dict[str, str] | None] = None
+    """Its epilogue sides' axes' block fields (a kernel gradient's, `sides.GRADIENT_AXES`), or `BLOCKS`."""
+
     @classmethod
-    def extents(cls, tile: tiling.Tiles) -> dict:
-        """The block each launch axis takes at `tile`."""
-        return {axis: getattr(tile, block) for axis, block in cls.BLOCKS.items()}
+    def side_blocks(cls, operands: str) -> dict[str, str]:
+        """Each axis's block field of a tile as the side operands of `operands` (`prologue_operands`,
+        `epilogue_operands`) lie on them: its epilogue's `EPILOGUE_BLOCKS` where stated, else `BLOCKS`."""
+        return (cls.EPILOGUE_BLOCKS if operands == 'epilogue_operands' else None) or cls.BLOCKS
+
+    @classmethod
+    def extents(cls, tile: tiling.Tiles, operands: str = 'prologue_operands') -> dict:
+        """The block each axis of `operands`' sides takes at `tile` (`side_blocks`)."""
+        return {axis: getattr(tile, block) for axis, block in cls.side_blocks(operands).items()}
 
     def _programs(self, config: tiling.Tiles, target) -> int:
         """The programs the persistent kernel's schedule spreads its tiles over: the tile's programs on each

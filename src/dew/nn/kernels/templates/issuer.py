@@ -832,7 +832,7 @@ class Issuer[Accumulator](abc.ABC):
     def shared_chunk(self, columns: int, held: int) -> int:
         """The columns of a `columns`-wide tile's accumulators a consumer reads out at once where a hook
         holds `held` fp32 tiles of each chunk beside each other (its accumulators and its side tiles of the
-        tile's shape, `gemm.pricing.hook_staging`): its read-out chunk (`chunk_columns`), whatever it holds,
+        tile's shape, `gemm.pricing.hook_stagings`): its read-out chunk (`chunk_columns`), whatever it holds,
         where its accumulators are in registers whole or read out so."""
         del held
         return self.chunk_columns(columns)
