@@ -933,17 +933,18 @@ def _chain_slots(laid: ForkedRows, built: Sequence[_Chain], width: int) -> list[
     return placed
 
 
-def packed_coordinates(batch: Mapping[str, object], stop: int | None = None, *, xp=jnp) -> Coordinates:
+def packed_coordinates(batch: Mapping[str, object], stop: int | None = None) -> Coordinates:
     """A packed batch's layout as the model reads it (`Coordinates`), its slots before `stop`: its
     documents and positions, and the documents its shared prompts' chains continue where `pack` shared
-    them (`FORK_PARENTS_KEY`); in `xp`, the host's counts' NumPy (`GRPOObjective._token_geometry`)."""
-    segments = xp.asarray(batch[SEGMENT_IDS_KEY], xp.int32)[:, :stop]
-    positions = xp.asarray(batch[POSITIONS_KEY], xp.int32)[:, :stop]
+    them (`FORK_PARENTS_KEY`)."""
+    segments = jnp.asarray(batch[SEGMENT_IDS_KEY], jnp.int32)[:, :stop]
     if FORK_PARENTS_KEY not in batch:
-        return coordinates(segments.shape, segments=segments, positions=positions, xp=xp)
-    parents = xp.asarray(batch[FORK_PARENTS_KEY], xp.int32)
-    laid = coordinates(segments.shape, segments=segments, positions=positions, max_segments=parents.shape[1],
-                       xp=xp)
+        return coordinates(segments.shape, segments=segments,
+                           positions=jnp.asarray(batch[POSITIONS_KEY], jnp.int32)[:, :stop])
+    parents = jnp.asarray(batch[FORK_PARENTS_KEY], jnp.int32)
+    laid = coordinates(segments.shape, segments=segments,
+                       positions=jnp.asarray(batch[POSITIONS_KEY], jnp.int32)[:, :stop],
+                       max_segments=parents.shape[1])
     # A shared prompt's chains each continue it, a prompt continuing nothing: at most half a row's documents
     # are continued (`Forks.held`).
     return replace(laid, forks=Forks(parents, depth=1, held=max(parents.shape[1] // 2, 1)))

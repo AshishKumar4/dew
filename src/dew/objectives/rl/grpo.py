@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.artifacts import TokenScores
-from dew.batch import COORDINATES_FIELD, SEGMENTS_FIELD, Variables, loop_passes_given, thaw
+from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, thaw
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
 from dew.layout import real_slots
@@ -304,9 +304,8 @@ class GRPOObjective(TokenScorer):
     # A packed rollout batch's geometry, which the host counts its tokens by (`real_lengths`,
     # `scored_tokens`): it holds no text field (a PPO actor's count read one, row 17565).
     def _token_geometry(self, batch) -> tuple[np.ndarray, dict]:
-        """Its ids (`IDS_KEY`) and its layout as the scorer reads it, on the host (`packed_coordinates`:
-        its documents, positions and the shared prompts its chains continue)."""
-        return np.asarray(batch[IDS_KEY]), {COORDINATES_FIELD: packed_coordinates(batch, xp=np)}
+        """Its ids (`IDS_KEY`) and each slot's chain (`SEGMENT_IDS_KEY`, 0 a padding slot's), on the host."""
+        return np.asarray(batch[IDS_KEY]), {SEGMENTS_FIELD: np.asarray(batch[SEGMENT_IDS_KEY])}
 
     def _prediction_lengths(self, batch, depth: int = 0) -> np.ndarray:
         """Each row's targets the loss scores: its sampled ids (`RESPONSE_MASK_KEY`), no prompt's; it
