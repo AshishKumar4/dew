@@ -62,8 +62,9 @@ def saved_checkpoint[L, E](
     promoted: bool = False,
 ) -> float:
     """Hold prefetch once for a step's writes. Both tiers use the same gathered cursor,
-    rollout and checked state unless the persistent write keeps only weights. A step `promoted`, one the
-    local tier alone holds, lands persistently before its local copy is replaced (`save_local` deletes it)."""
+    rollout and checked state unless the persistent write keeps only weights. A step `promoted`, one whose
+    local copy another save wrote, lands persistently before its local copy is replaced (`save_local` deletes
+    it), and replaces it only where it landed."""
     began = time.perf_counter()
     trainer._display.status("writing a checkpoint" if persistent else "writing a local checkpoint")
     metadata = dict(scores or {})
@@ -89,11 +90,11 @@ def saved_checkpoint[L, E](
                              tokenizer=trainer.objective.run_tokenizer(), provisional=provisional,
                              _save=paired, **durable)
 
+        saved: list[bool] = []
         if persistent:
             # A directory short of room for the save recovers as the checkpointer's faults say
             # (`Checkpoints.written`): a run's last save, its stream closed (`Trainer._wind_down`), waits for
             # room where a step mid-run is skipped, as a save in flight before it that landed short is.
-            saved: list[bool] = []
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
             for skipped in checkpoints.unsaid():
@@ -101,9 +102,12 @@ def saved_checkpoint[L, E](
                 trainer._report(skip, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
+        if promoted:
+            # The local copy another save wrote is replaced only once its persistent partner landed: one
+            # skipped for room or landed short leaves the copy as it stood (row 17772's review).
+            checkpoints.wait()
+            local = saved == [True] and not checkpoints.lost(step)
         if local:
-            if promoted:
-                checkpoints.wait()
             event = CheckpointRequested(str(checkpoints.local_directory), local=True)
             trainer._report(event, step,
                             functools.partial(checkpoints.save_local, step, _save=paired, **envelope))

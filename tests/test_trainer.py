@@ -359,6 +359,50 @@ def test_a_local_copy_before_a_live_compile_is_one_save_with_the_steps_persisten
     assert "plateau:val/loss" in published and copied == published, (copied, published)
 
 
+def test_a_local_copy_before_a_live_compile_whose_persistent_save_is_skipped_stands(tmp_path):
+    """A run whose validation compiles on the live path (its kernels tuned) at a step its local cadence
+    copies, whose persistent save for the evaluation a full disk skips: the step's local copy, landed first,
+    is not written again as that save's partner, a known-good copy replaced by one of a save that never
+    landed (row 17772's review), and the evaluation is not run there."""
+    from room_support import Quoted, nospace, scheduled
+
+    copied: list[int] = []
+
+    class Copying(Quoted):
+        def save_local(self, step, *args, **kwargs):
+            copied.append(step)
+            return super().save_local(step, *args, **kwargs)
+
+    checkpoints = Copying(str(tmp_path / "run"), scheduled({2: 1}), nospace, keep=10,
+                          local_directory=str(tmp_path / "local"), local_every=2)
+    tracker = RecordingTracker()
+    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints, tracker=tracker,
+            advanced=dataclasses.replace(LOOSE, tune_kernels=True)).fit(
+        dataset(val=val_batches(3)), steps=3, eval_every=2, checkpoint_final=False)
+    scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
+    assert (checkpoints.refused, copied, 2 in scored) == ([2], [2], False), (checkpoints.refused, copied,
+                                                                             scored)
+
+
+def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_validation(tmp_path):
+    """A run whose stream runs out at a step whose due checkpoint a full disk skipped while the stream read,
+    its final validation then failing (`evaluation_faults="raise"`): the run's last save, its stream closed,
+    waits for room and lands the step before that validation runs, which loses none of its training (row
+    17774's review: the save a step mid-run skipped was written again only after its final validation)."""
+    from room_support import Quoted, nospace, scheduled
+
+    class Failing(FailingOnce):
+        failed = False
+
+    checkpoints = Quoted(str(tmp_path / "run"), scheduled({2: 1}), nospace, keep=10)
+    with pytest.raises(RuntimeError):
+        Trainer(Failing(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
+                advanced=dataclasses.replace(LOOSE, evaluation_faults="raise")).fit(
+            dataset(train=val_batches(2), val=val_batches(3)), steps=6, checkpoint_every=2)
+    assert (checkpoints.refused, checkpoints.committed()) == ([2], [2]), (checkpoints.refused,
+                                                                          checkpoints.committed())
+
+
 def test_a_due_save_skipped_for_room_before_a_live_compile_is_not_written_again(tmp_path):
     """A run whose validation compiles on the live path (its kernels tuned) at a step whose due checkpoint a
     full disk skips (`faults="continue"`): the skipped save is not written again for the evaluation, which is

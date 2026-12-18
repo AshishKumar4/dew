@@ -2180,9 +2180,11 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run, where a
-        # run's last waits for room (row 17774: a live evaluation's save wrote it again at once).
-        skipped = run.saved is not None and run.saved[0] == current != interval.last_saved
+        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run, where its
+        # stream still reads; at the run's end, its stream closed, it is its last, which waits for room,
+        # before anything there may fail (row 17774: a live evaluation's save wrote it again at once).
+        skipped = (run.train is not None and run.saved is not None
+                   and run.saved[0] == current != interval.last_saved)
         unsaved = (interval.last_saved != current and not skipped) or (final and checkpoints.lost(current))
         persistent = unsaved and (run.checkpoint_due or candidate or full
                                   or (final and plan.checkpoint_final))
