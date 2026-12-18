@@ -247,6 +247,65 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
         assert_as_exact(dew.jit(step), jax.jit(step), drawn, "the next site's map's reverse", seeds=8)
 
 
+def test_a_products_sum_with_itself_lowers_as_written():
+    """A float32 product read twice by one sum (`y + y`: one reader of it) lowered through its compile point
+    (`dew.jit`, an H100's launches interpreted): no map's reverse is matched (`statistics._reversed`, the
+    product beside another term once), and the step computes as written (`jax.jit`), bit for bit."""
+    import dew
+    from dew.nn.precision import FP32_SUMS
+
+    def step(x, w):
+        y = x @ w
+        return y + y
+
+    keys = jax.random.split(jax.random.key(17575), 2)
+    # Quarters, whose products and sums float32 holds exactly in any order.
+    x, w = (jax.random.randint(key, shape, -8, 8).astype(jnp.float32) / 4
+            for key, shape in zip(keys, ((16, 32), (32, 24)), strict=True))
+    with generation.assumed("sm90", interpreted=True), jax.default_matmul_precision(FP32_SUMS):
+        assert_equal(dew.jit(step)(x, w), jax.jit(step)(x, w))
+
+
+def test_a_next_sites_map_of_streams_flattened_feature_major_reverses_as_written():
+    """The next site's mapping (`stream_mixes`' arithmetic) of streams flattened feature-major (`lax.reshape`
+    with `dimensions=(0, 1, 3, 2)`: each token's features, then its streams, where the reverse's launch
+    walks them part-major), as many streams as features, pulled back through its compile point (`dew.jit`)
+    on a compile-only H100: no `stream_map.mixes_reverse` launch (`statistics._flattens_rows`), its products
+    as written."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.precision import FP32_SUMS, float32_matmul, rms_statistics
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    streamed = (2, 8, 16, 16)
+
+    def mixes(streams, fn):
+        flat = jax.lax.reshape(streams, (*streamed[:2], math.prod(streamed[2:])), dimensions=(0, 1, 3, 2))
+        wide = flat.astype(f32)
+        return float32_matmul(wide, fn.T) * rms_statistics(wide, 1e-6)[1]
+
+    def step(streams, fn, cotangent):
+        _, pull = jax.vjp(mixes, streams, fn)
+        return pull(cotangent)
+
+    hopper = MeshSpec().build(compile_only_gpus("sm90", 1))
+    typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(hopper, P()))
+                  for shape, dtype in ((streamed, bf16), ((24, math.prod(streamed[2:])), f32),
+                                       ((*streamed[:2], 24), f32)))
+    with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS)):
+        lowered = dew.jit(step).trace(*typed).lower()
+    calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+    assert "stream_map_reverse" not in calls, calls
+
+
 @pytest.mark.parametrize("mapped", ["tf32 map", "per-stream map"])
 def test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_otherwise(mapped):
     """A hyper-connection's write whose rows' squares are summed beside a product of the widened streams the

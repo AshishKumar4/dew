@@ -79,16 +79,14 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
     flattened = _producer(index, value)
     if flattened is None or jaxpr.eqns[flattened].primitive is not jax.lax.reshape_p:
         flattened = None
-    elif jaxpr.eqns[flattened].params.get("dimensions") is not None:
-        # A reshape transposing first (`dimensions`) lays another row's values in each row's place.
-        return None
     else:
         value = jaxpr.eqns[flattened].invars[0]
     shape, wide = shape_of(value), shape_of(summed.invars[0])
     if not isinstance(value, jcore.Var) or len(shape) < 3 or not _narrower(value, summed.invars[0]):
         return None
     rows, (parts, columns) = len(shape) - 2, shape[-2:]
-    if (wide[:rows] != shape[:rows] or math.prod(wide[rows:]) != parts * columns
+    if (flattened is not None and not _flattens_rows(jaxpr.eqns[flattened], rows)) or (
+            wide[:rows] != shape[:rows] or math.prod(wide[rows:]) != parts * columns
             or tuple(sorted(summed.params["axes"])) != tuple(range(rows, len(wide)))):
         return None
     formed = parted.forming(index, value, set(), rows, parts, columns, held, written=True)
@@ -205,6 +203,18 @@ def _call(formed: parted.Forming, dtype, split: jax.sharding.PartitionSpec,
                      out_specs=(split,) * (2 if product is None else 3))
 
 
+def _flattens_rows(equation: jcore.JaxprEqn, rows: int) -> bool:
+    """Whether a reshape (`equation`) lays a value's `[*rows, parts, columns]` as its rows' `[*rows, parts *
+    columns]`, parts-major, or that row back: no `dimensions` (a reshape transposing first lays another
+    row's values, or another feature's, in each one's place), the rows kept."""
+    if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions") is not None:
+        return False
+    held, laid = shape_of(equation.invars[0]), shape_of(equation.outvars[0])
+    parted, flat = (held, laid) if len(held) > len(laid) else (laid, held)
+    return (len(parted) == rows + 2 and len(flat) == rows + 1 and parted[:rows] == flat[:rows]
+            and math.prod(parted[rows:]) == flat[rows])
+
+
 def _only_reader(index: Index, var) -> int | None:
     """The one equation reading `var`, where the program returns it nowhere and nothing else reads it."""
     readers = index.readers.get(var, set())
@@ -232,6 +242,11 @@ def _scaled_by(index: Index, value, held: set[int]) -> tuple[jcore.Var, float, j
         constant = next((each for each in equation.invars if isinstance(each, jcore.Literal)
                          and np.ndim(each.val) == 0), None)
         if equation.primitive is jax.lax.broadcast_in_dim_p and isinstance(equation.invars[0], jcore.Var):
+            # A row's value spread along its own row alone: its dimensions the leading ones, in order.
+            spread = shape_of(equation.invars[0])
+            if (tuple(equation.params["broadcast_dimensions"]) != tuple(range(len(spread)))
+                    or shape_of(operand)[:len(spread)] != spread):
+                return None
             vector = equation.invars[0]
         elif equation.primitive is jax.lax.mul_p and constant is not None:
             scale *= float(constant.val)
@@ -268,12 +283,16 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
     summed = _only_reader(index, product.outvars[0])
     if summed is None or summed in held or jaxpr.eqns[summed].primitive not in _ADDS:
         return None
-    term = next(var for var in jaxpr.eqns[summed].invars if var is not product.outvars[0])
+    # The product beside another term, once (`y + y` reads it twice, one reader all the same).
+    first, second = jaxpr.eqns[summed].invars
+    if (first is product.outvars[0]) == (second is product.outvars[0]):
+        return None
+    term = second if first is product.outvars[0] else first
     rounded = _only_reader(index, jaxpr.eqns[summed].outvars[0])
     if rounded is None or jaxpr.eqns[rounded].primitive is not jax.lax.convert_element_type_p:
         return None
     laid_out = _only_reader(index, jaxpr.eqns[rounded].outvars[0])
-    if (laid_out is None or jaxpr.eqns[laid_out].primitive is not jax.lax.reshape_p
+    if (laid_out is None or not _flattens_rows(jaxpr.eqns[laid_out], rows)
             or (found := _scaled_by(index, term, held)) is None):
         return None
     vector, scale, row, made = found
@@ -281,7 +300,7 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
     flattened = None if widened is None else _producer(index, jaxpr.eqns[widened].invars[0])
     if (widened is None or flattened is None
             or jaxpr.eqns[widened].primitive is not jax.lax.convert_element_type_p
-            or jaxpr.eqns[flattened].primitive is not jax.lax.reshape_p):
+            or not _flattens_rows(jaxpr.eqns[flattened], rows)):
         return None
     streams, out = jaxpr.eqns[flattened].invars[0], jaxpr.eqns[laid_out].outvars[0]
     held_shape, wide = shape_of(streams), shape_of(laid)[0 if flipped else 1]
