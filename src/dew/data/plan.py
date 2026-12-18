@@ -1031,7 +1031,7 @@ def referenced(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     return placed(order)
 
 
-def described_order(plan: Mapping[str, JSON]) -> JSON:
+def described_order(plan: Mapping[str, object]) -> JSON:
     """A saved plan's record's (`Plan.record`) order, each stage described by its step's configuration as its
     manifest holds it (`_resolved`): what a reader of a position's stages reads (`dew.data.balance`)."""
     manifest = record(plan.get("manifest", {}), "saved data manifest")
