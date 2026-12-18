@@ -40,8 +40,7 @@ def written(index: Index, held: set[int], base) -> list[Written]:
     `held`: the value and its rows' sums one launch's, where the program lowers as rewritten
     (`LOWERED_AS_REWRITTEN`: the launch states no derivative of its own) and the launch takes its sides
     (`fusion._held_trace`, a `KernelRefused` keeping the program as written)."""
-    from dew.algebra import fusion
-    from dew.nn.kernels.selection import KernelRefused
+    from dew.algebra import hooked
 
     if not LOWERED_AS_REWRITTEN.get():
         return []
@@ -51,12 +50,7 @@ def written(index: Index, held: set[int], base) -> list[Written]:
                       else _reversed if equation.primitive is jax.lax.dot_general_p else None)
         if place in held or recognized is None or (region := recognized(index, place, held)) is None:
             continue
-        try:
-            fusion._held_trace(region, base)
-        except KernelRefused:
-            continue
-        held.update(region.places)
-        found.append(region)
+        hooked.admit(region, held, base, found)
     return found
 
 
