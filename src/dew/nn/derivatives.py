@@ -969,28 +969,34 @@ class _Provenanced:
 
     rule: Callable
     primal: Callable
+    complete: int | None = dataclasses.field(init=False, repr=False)
+    """The count of arguments by place that is every one `primal` takes, none a default fills
+    (`_complete`): a call of them alone is bound as it is."""
+
+    def __post_init__(self):
+        object.__setattr__(self, "complete", _complete(inspect.signature(self.primal)))
 
     @property
     def __wrapped__(self) -> Callable:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        signature = inspect.signature(self.primal)
-        if kwargs or not _complete(signature, len(args)):
+        if kwargs or len(args) != self.complete:
             # Every argument at its place, each default the call omits too, as JAX binds a custom rule's call
             # (`resolve_kwargs`): each of its entries takes them by place, its forward and its reverse alike.
-            bound = signature.bind(*args, **kwargs)
+            bound = inspect.signature(self.primal).bind(*args, **kwargs)
             bound.apply_defaults()
             args, kwargs = bound.args, bound.kwargs
         marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
         return self.rule(marks, *args, **kwargs)
 
 
-def _complete(signature: inspect.Signature, given: int) -> bool:
-    """Whether `given` arguments by place are every one `signature` takes, none a default fills."""
+def _complete(signature: inspect.Signature) -> int | None:
+    """The count of arguments by place that is every one `signature` takes, none a default fills; None where
+    it takes any count (`*args`)."""
     kinds = [parameter.kind for parameter in signature.parameters.values()]
     placed = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    return inspect.Parameter.VAR_POSITIONAL not in kinds and given == sum(kind in placed for kind in kinds)
+    return None if inspect.Parameter.VAR_POSITIONAL in kinds else sum(kind in placed for kind in kinds)
 
 
 def _marked(fixed: tuple[int, ...]) -> tuple[int, ...]:
