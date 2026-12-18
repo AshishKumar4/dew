@@ -480,7 +480,7 @@ def replanned(position: bytes, rewrite: Callable[[Mapping[str, object]], Mapping
         return encode(dataclasses.replace(globally, plan=_replanned(globally.plan, rewrite)))
     if (read := ramped(position)) is not None:
         return encode_ramped(dataclasses.replace(read, source=replanned(read.source, rewrite)))
-    if (shared := per_share_read(position)) is None or PLAN not in shared[1]:
+    if not _dew_read(position) or (shared := per_share_read(position)) is None or PLAN not in shared[1]:
         return position
     elastic, state = shared
     state = {**state, PLAN: rewrite(record(state[PLAN], "saved data plan"))}
@@ -515,6 +515,18 @@ def _held(position: bytes, key: str) -> dict:
     if held is None:
         raise ValueError(f"a saved data position holds no {key}; it was written by dew and is damaged")
     return held
+
+
+def _dew_read(position: bytes) -> bool:
+    """Whether `position` is a per-share or elastic read's of Dew's own (an object naming its plan, `PLAN`, or
+    an elastic read's envelope, `REPLICATED`), which its parser reads strictly (`per_share_read`); not a
+    reader's own cursor of another format, a handed batch's count of steps or a custom reader's, which holds
+    no plan of Dew's and is its reader's to read (row 17627's review: a share's own cursor was refused)."""
+    try:
+        stored = json.loads(position)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(stored, dict) and (PLAN in stored or REPLICATED in stored)
 
 
 def _enveloped(position: bytes, key: str) -> dict | None:

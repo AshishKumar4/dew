@@ -505,7 +505,7 @@ def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shar
     """A position of each kind a read balancing among microbatches (`WorkBalance.split`) writes, saved over
     two shares as a Dew before plans stated their count saved it (`unstated_shares`): read from its
     checkpoint's table (`read_position`, which states the count its writers read over), it resumes over two
-    and is refused over one; stating none,
+    and is refused over one, a reader's own cursor of another format read back as it was; stating none,
     nothing holds an exact resume to the rows it dealt, and it is refused over two too, a read of phases each
     on its own stream by the phase it finished (row 17627: the count was stated into a global order's
     position alone, and one of no count resumed over any; its review: a finished phase's identity, which
@@ -531,6 +531,9 @@ def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shar
         with contextlib.closing(opened(partition)) as resumed, pytest.raises(PlanChanged) as refused:
             resumed.set_state(given())
         assert name in refused.value.differs, refused.value.differs
+    # A reader's own cursor of another format (a handed batch's count of its steps) reads back as it was saved.
+    opaque = {"rows": np.frombuffer(b"1", np.uint8)[None], "lengths": np.asarray([1]), "shares": table["shares"]}
+    assert read_position(opaque, "a checkpoint", DataPartition(0, 2)) == b"1"
 
 
 def test_a_phase_continuing_a_split_balanced_ramped_corpus_over_shares_trains_each_row_once():
