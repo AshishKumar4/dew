@@ -18,7 +18,7 @@ import itertools
 import math
 from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
 import jax
 import numpy as np
@@ -363,7 +363,7 @@ class PhasePasses[L, E]:
                 self.trained |= {index for index, count in enumerate(counts) if count is not None}
         match record:
             case {"passes_key": list() as words}:
-                self.drawn_under = tuple(int(word) for word in words)
+                self.drawn_under = tuple(cast("list[int]", words))
 
     def key(self, signature: Hashable) -> Hashable:
         """The compiled step's key for a batch's `signature`: with what it runs beside it (`program`), one
