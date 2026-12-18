@@ -454,9 +454,15 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
                                                             {**options, 'tables': (gather, read)}), own)
                              for place, d_product, matrix, own, work
                              in zip(places, d_products, matrices, given, unnarrowed, strict=True)]
-    # Every parameter gradient formed in its stored dtype before the rows' cotangent leaves.
+    # A hooked matrix's cotangent formed through its hook (a fused optimizer's update, `_matrix_hooked`) with
+    # every parameter gradient formed in its stored dtype, before the rows' cotangent leaves: one fence, so
+    # no layer below runs ahead of the update.
+    fused = None if hook is None or operand == 0 else _matrix_hooked(
+        hook, stored_as, multiplied, (d_products, matrices, own_rhs), group_sizes, compute, works[0],
+        {**options, 'tables': (gather, read)})
     d_sides = tuple(_as_cotangent(d, a) for d, a in zip(d_epilogue, epilogue_arrays, strict=True))
-    d_lhs, (gradients, d_prologue, d_sides) = with_gradients_formed(d_lhs, (gradients, d_prologue, d_sides))
+    d_lhs, (gradients, d_prologue, d_sides, fused) = with_gradients_formed(
+        d_lhs, (gradients, d_prologue, d_sides, fused))
     leaves = [d_lhs, gradients[0], zero_from_primal(group_sizes),
               *(d_prologue or (None,) * len(prologue_arrays)),
               *d_sides,
@@ -467,10 +473,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),))]
     if hook is not None:
-        fused = d_lhs if operand == 0 else _matrix_hooked(
-            hook, stored_as, multiplied, (d_products, matrices, own_rhs), group_sizes, compute, works[0],
-            {**options, 'tables': (gather, read)})
-        return fused, tuple(leaves[index] for index in live if index != operand)
+        return d_lhs if operand == 0 else fused, tuple(leaves[index] for index in live if index != operand)
     return tuple(leaves[index] for index in live)
 
 
