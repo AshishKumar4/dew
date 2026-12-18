@@ -1063,9 +1063,9 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=8)`, its time rows a batch
     row's, `TimeReads`) differentiated, on an sm90 (its template interpreted), each launch its selector's:
     each read's shift is its adapters' second product's launch (`kernels.adapted_read`), its epilogue reading
-    the stream it shifts, wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among them), a
-    pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row) and a sub-block's later layers
-    one bank (`ReadBank`), forward and reverse (row 17674)."""
+    the stream it shifts, wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's
+    of whole sources among them), a pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row)
+    and a sub-block's later layers one bank (`ReadBank`), forward and reverse (row 17674)."""
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
     rule = ResidualReads(block, TimeReads(3), adapter_rank=8)
