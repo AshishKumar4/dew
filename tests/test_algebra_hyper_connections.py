@@ -238,7 +238,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     from dew.nn import hyper_connections
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.precision import FP32_SUMS, float32_matmul, rms_statistics
+    from dew.nn.precision import FP32_SUMS, at_least_fp32, float32_matmul, rms_statistics
     from dew.training import MeshSpec
 
     bf16, f32 = jnp.bfloat16, jnp.float32
@@ -248,7 +248,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
 
     def laid_mixes(streams, fn, norm_eps):
         # `stream_mixes` over any rows (a flattened token's too), stating TF32's products where named.
-        flat = streams.reshape(*streams.shape[:-2], -1).astype(f32)
+        flat = streams.reshape(*streams.shape[:-2], -1).astype(at_least_fp32(streams.dtype))
         tf32 = None if products == "fp32" else jax.lax.DotAlgorithmPreset.TF32_TF32_F32
         return float32_matmul(flat, fn.T, precision=tf32) * rms_statistics(flat, norm_eps)[1]
 
@@ -295,7 +295,7 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         assert_as_exact(dew.jit(step), jax.jit(step), drawn, "the next site's map's reverse", seeds=8)
         assert_as_exact(dew.jit(streams_step), jax.jit(streams_step), drawn,
-                        "the next site's map's reverse along the streams alone", seeds=2)
+                        "the next site's map's reverse along the streams alone", seeds=8)
 
 
 def test_a_products_sum_with_itself_lowers_as_written():
