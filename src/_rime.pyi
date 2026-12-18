@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Literal, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -586,13 +586,13 @@ class ResidualCalibratorDict(TypedDict):
     min_gbdt_cell_rows: int
     gbdt: GbdtDict | None
 
-class LaunchFeatureDict(TypedDict, total=False):
+class LaunchFeatureDict(TypedDict):
     work: Work
     programs: int
     resident: int
     warps: float
-    live_regs: float
-    shared_bytes_cta: int
+    live_regs: NotRequired[float]
+    shared_bytes_cta: NotRequired[int]
 
 class ResidualCalibrator:
     global_bias: float
