@@ -259,7 +259,9 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     params = jax.eval_shape(lambda: nn.unbox(model.init(jax.random.key(0), ids)))["params"]
 
     def step(params):
-        return jnp.sum(model.apply({"params": params}, ids, train=True).astype(jnp.float32))
+        logits = model.apply({"params": params}, ids, train=True)
+        assert isinstance(logits, jax.Array)  # no collection is mutable: the logits alone
+        return jnp.sum(logits.astype(jnp.float32))
 
     with generation.assumed("sm103"), refusals.scope():
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
