@@ -6,7 +6,10 @@ fusion of its own reading dx back) as that hook, applied before the launch store
 they read beside dx a side of it by the dimensions of dx it spans (a broadcast's operand by its dimensions,
 any other by its own, the unit dimensions either spreads over dx's dropped as the launch reads it), each
 value they make that the program reads stored in its own dtype; the span's other results as its pullback
-returns them. A pullback a manual mesh's map runs on each device's rows (a
+returns them. A rank-2 result the program lays as its rows' view (a reshape splitting its rows, its columns
+kept: a decoder projection's flattened product read back as `[batch, sequence, hidden]`) is walked at either
+layout, each side of the view laid by the result's rows (its row dimensions merged) and each value made in
+the view returned so. A pullback a manual mesh's map runs on each device's rows (a
 norm's reverse under fully sharded weights, `sharding.on_shards`) takes them so too, its map's own with the
 hook, each side split as the dimensions of dx it spans are. A hook the launch cannot lay keeps the program
 as written."""
@@ -14,6 +17,7 @@ as written."""
 from __future__ import annotations
 
 import functools
+import math
 import weakref
 from collections.abc import Callable, Hashable, Sequence
 from typing import NamedTuple
@@ -41,6 +45,10 @@ class _Side(NamedTuple):
     value: jcore.Var
     spans: tuple[int | None, ...]
     read: jcore.Var
+    merged: tuple[int, int] | None = None
+    """Where the value read beside the result's rows' view lays them (`_viewed`): the first of its dimensions
+    spanning the view's rows and their count, which the launch is handed merged as the result's rows; its
+    `spans` the merged value's."""
 
     @property
     def dims(self) -> tuple[int, ...]:
@@ -214,16 +222,17 @@ def _passed(equation: jcore.JaxprEqn, body: jcore.Jaxpr, first: jcore.Var
 
 def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     """The region of the pullback at `place` (`_reached`) and its first result's consumers (`written`):
-    each equation after it, entrywise, of that result's shape, reading it or a value the region made and
-    otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`), as many of them in
-    order as the region can be written before any reader of what it makes outside it (`_region`: a later
-    consumer's side made from the pullback's other results waits for them); None where none is."""
+    each equation after it, entrywise, of that result's shape or of its rows' one view (`_row_view`, the
+    reshape laying it so among them), reading it or a value the region made and otherwise a literal, a
+    value of its shape or a broadcast of a lower one (`_Side`), as many of them in order as the region can
+    be written before any reader of what it makes outside it (`_region`: a later consumer's side made from
+    the pullback's other results waits for them); None where none is."""
     jaxpr = index.jaxpr
     pullback = _reached(jaxpr.eqns[place])
     if pullback is None:
         return None
     first = pullback.first
-    shape = shape_of(first)
+    shape, view = shape_of(first), None
     # The pullback's other results, which its launch makes only as it stores the hook's: none a side of it.
     others = set(pullback.rest)
     made, chain = {first}, []
@@ -231,11 +240,21 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
         equation = jaxpr.eqns[at]
         if at in held or not any(isinstance(var, jcore.Var) and var in made for var in equation.invars):
             continue
-        read = [None if var in others else _side(index, var, shape) for var in equation.invars
+        if equation.primitive is jax.lax.reshape_p:
+            laid_out = _row_view(equation, shape, made)
+            if laid_out is not None and view in (None, laid_out):
+                view = laid_out
+                chain.append((at, ()))
+                made.update(equation.outvars)
+            continue
+        out = shape_of(equation.outvars[0]) if equation.outvars else None
+        if out is None or out not in (shape, view):
+            continue
+        read = [None if var in others else _side(index, var, out, shape) for var in equation.invars
                 if isinstance(var, jcore.Var) and var not in made]
         laid = [side for side in read if side is not None]
         if (not entrywise(equation.primitive) or equation.effects or len(laid) != len(read)
-                or any(shape_of(var) != shape for var in equation.outvars)):
+                or any(shape_of(var) != out for var in equation.outvars)):
             continue
         chain.append((at, tuple(laid)))
         made.update(equation.outvars)
@@ -259,21 +278,74 @@ def _region(index: Index, place: int, pullback: _Reached,
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
-    call = functools.partial(pullback.call, tuple(jaxpr.eqns[at] for at, _ in chain), first, sided, outputs)
+    # The rows' view laid by no equation of the hook, which reads each value of it as its rows' tile; the
+    # program's reshape laying it (`_row_view`) lays each output of the view the launch stores as its rows.
+    viewed: dict[jcore.Var, jcore.Var] = {}
+    hooked, laying = [], None
+    for at, _ in chain:
+        equation = jaxpr.eqns[at]
+        if equation.primitive is jax.lax.reshape_p:
+            viewed[equation.outvars[0]], laying = equation.invars[0], equation
+        else:
+            hooked.append(equation.replace(invars=[viewed.get(var, var) if isinstance(var, jcore.Var) else var
+                                                   for var in equation.invars]))
+    stored = tuple(viewed.get(var, var) for var in outputs)
+    laid = tuple(None if laying is None or shape_of(var) == shape_of(first) else laying for var in outputs)
+    call = functools.partial(_viewed, functools.partial(pullback.call, tuple(hooked), first, sided, stored),
+                             tuple(side.merged for side in sided), laid)
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
-    # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
+    # broadcast's result), each side's array, the dimensions of the result it spans and the rows it merges,
+    # and its pullback's.
     bounded = (*pullback.inputs, *(side.read for side in sided))
-    key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.spans) for side in sided),
+    key = ("hooked", pullback.identity,
+           tuple((forms.aval(side.value), side.spans, side.merged) for side in sided),
            index.structure(bounded, places, (*outputs, *pullback.rest)))
     return Written(places, inputs, (*outputs, *pullback.rest), at, call, key)
 
 
-def _side(index: Index, var: jcore.Var, shape: tuple[int, ...]) -> _Side | None:
+def _row_view(equation: jcore.JaxprEqn, shape: tuple[int, ...], made: set) -> tuple[int, ...] | None:
+    """The shape a reshape (`equation`) lays a value of the region (`made`) of a rank-2 result's `shape`
+    (`[rows, columns]`) in where it views its rows alone: their count split into the leading dimensions, the
+    columns kept (a flattened product's `[batch * sequence, hidden]` read back as `[batch, sequence,
+    hidden]`); None for any other reshape."""
+    laid = shape_of(equation.outvars[0])
+    operand = equation.invars[0]
+    if (len(shape) != 2 or len(equation.invars) != 1 or equation.params.get("dimensions") is not None
+            or not isinstance(operand, jcore.Var) or operand not in made or shape_of(operand) != shape):
+        return None
+    if len(laid) < 2 or laid == shape or laid[-1] != shape[-1] or math.prod(laid[:-1]) != shape[0]:
+        return None
+    return laid
+
+
+def _viewed(call: Callable, merged: Sequence[tuple[int, int] | None], laid: Sequence[jcore.JaxprEqn | None],
+            *values):
+    """`call` (a region's pullback with its hook) over `values`, its sides' last, each side laying the
+    result's rows' view (`_Side.merged`) handed them merged; its first `laid`'s count of results, which its
+    launch stores as the result's rows, each of the view laid as the program's reshape lays it."""
+    count = len(values) - len(merged)
+    sides = tuple(value if merge is None else _merged(value, *merge)
+                  for value, merge in zip(values[count:], merged, strict=True))
+    made = call(*values[:count], *sides)
+    return (*(each if laying is None else stages_bound([laying], {laying.invars[0]: each})[laying.outvars[0]]
+              for each, laying in zip(made, laid, strict=False)), *made[len(laid):])
+
+
+def _merged(value, start: int, count: int):
+    """`value` with its `count` dimensions from `start` merged into one."""
+    shape = value.shape
+    return jax.lax.reshape(value, (*shape[:start], math.prod(shape[start:start + count]),
+                                   *shape[start + count:]))
+
+
+def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], result: tuple[int, ...]) -> _Side | None:
     """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`):
     a broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
     either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a
     gate's `[t, h, 1]`, however laid out, read as `[t, h]`); a broadcast of a scalar, which no launch lays as
-    a side, by its result. None where `var` spreads over the result's shape by no unit dimensions alone."""
+    a side, by its result. Beside the result's rows' view (`shape`, not the `result`'s), the dimensions of
+    the view's rows it spans merged as the result's rows (`_Side.merged`). None where `var` spreads over
+    `shape` by no unit dimensions alone, or spans some of a view's rows and not the others."""
     held = shape_of(var)
     if len(held) != len(shape) or any(size not in {1, whole}
                                       for size, whole in zip(held, shape, strict=True)):
@@ -285,7 +357,19 @@ def _side(index: Index, var: jcore.Var, shape: tuple[int, ...]) -> _Side | None:
         value, dims = operand, tuple(equation.params["broadcast_dimensions"])
     spans = tuple(None if size == 1 and shape[dim] != 1 else dim
                   for size, dim in zip(shape_of(value), dims, strict=True))
-    return _Side(value, spans, var)
+    if shape == result:
+        return _Side(value, spans, var)
+    # The view's row dimensions, each of the value's spanning one in order, merged as the result's rows.
+    rows = len(shape) - 1
+    spanning = [place for place, dim in enumerate(spans) if dim is not None and dim < rows]
+    based = tuple(None if dim is None else 0 if dim < rows else 1 for dim in spans)
+    if not spanning:
+        return _Side(value, based, var)
+    start = spanning[0]
+    if (spanning != list(range(start, start + rows))
+            or [spans[place] for place in spanning] != list(range(rows))):
+        return None
+    return _Side(value, (*based[:start], 0, *based[start + rows:]), var, (start, rows))
 
 
 def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
