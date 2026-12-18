@@ -457,55 +457,70 @@ def split_read(kind: str):
     balance = WorkBalance(split=2, steps=3)
     if kind == "a global order's":
         return compile(Memory(rows(48)).batch(8, balance=balance), read="indexed", loading=READ).train
-    if kind == "a read of phases' in one order":
+    if kind in ("a read of phases' in one order", ON_THEIR_OWN):
         phased = tuple(Pipeline(Memory(rows(48)), name="docs").repeat() for _ in range(2))
-        return compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=balance), read="memory",
-                       loading=READ).train
+        return compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=balance),
+                       read="streamed" if kind == ON_THEIR_OWN else "memory", loading=READ).train
     records = [{"index": np.asarray(index), "length": np.asarray(index % 5 + 1)} for index in range(48)]
     elastic = compile(Pipeline(Memory(records)).repeat().filter(kept).map(texted).batch(8, balance=balance)
                       .elastic(), loading=READ)
     return elastic.train if kind == "an elastic read's" else ramped(elastic, Ramp(4, 4, 8)).train
 
 
-SPLIT_READS = ("a global order's", "a read of phases' in one order", "an elastic read's",
+ON_THEIR_OWN = "a read of phases' each on its own stream, past its first"
+"""A read of phases each on its own stream (`dew.data.dataset.StepPhases`), whose position holds its finished
+phases' identities beside its own phase's reader's."""
+
+SPLIT_READS = ("a global order's", "a read of phases' in one order", ON_THEIR_OWN, "an elastic read's",
                "a ramp's over an elastic read")
 """The kinds of position a read balancing among microbatches writes, each its envelope (`dew._position`)."""
 
 
-def unstated_shares(position: bytes) -> bytes:
-    """`position` as a Dew saved it before plans stated a balance's count of shares: every plan it holds
-    without `BALANCE_SHARES`."""
+def unstated_shares(monkeypatch, opened, partition: DataPartition, steps: int) -> bytes:
+    """The position of `opened`'s read over `partition` after `steps` steps as a Dew saved it before plans
+    stated a balance's count of shares: its plans identified without `BALANCE_SHARES` as it read (its finished
+    phases' identities among them), and every plan its position holds without it."""
     from dew import _position
-    from dew.data.plan import BALANCE_SHARES
+    from dew.data.plan import BALANCE_SHARES, Plan
 
     def unstated(plan):
         return {**plan, "derived": {name: value for name, value in plan.get("derived", {}).items()
                                     if name != BALANCE_SHARES}}
 
-    return _position.replanned(position, unstated)
+    facts = Plan._facts
+
+    def earlier(plan, topology):
+        return unstated(facts(plan, topology))
+
+    with monkeypatch.context() as patched, contextlib.closing(opened(partition)) as saving:
+        patched.setattr(Plan, "_facts", earlier)
+        assert len(list(itertools.islice(saving, steps))) == steps
+        return _position.replanned(saving.get_state(), unstated)
 
 
 @pytest.mark.parametrize("kind", SPLIT_READS)
-def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shares_its_checkpoint_read(kind):
+def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shares_its_checkpoint_read(
+        kind, monkeypatch):
     """A position of each kind a read balancing among microbatches (`WorkBalance.split`) writes, saved over
     two shares as a Dew before plans stated their count saved it (`unstated_shares`): stating its
     checkpoint's count (`balance.shares_held`), it resumes over two and is refused over one; stating none,
-    nothing holds an exact resume to the rows it dealt, and it is refused over two too (row 17627: the count
-    was stated into a global order's position alone, and one of no count resumed over any)."""
+    nothing holds an exact resume to the rows it dealt, and it is refused over two too, a read of phases each
+    on its own stream by the phase it finished (row 17627: the count was stated into a global order's
+    position alone, and one of no count resumed over any; its review: a finished phase's identity, which
+    states the count, refused a resume over the very shares that read it)."""
     from dew.data.balance import shares_held
     from dew.data.plan import PlanChanged
 
     opened = split_read(kind)
-    with contextlib.closing(opened(DataPartition(0, 2))) as saving:
-        assert len(list(itertools.islice(saving, 2))) == 2
-        state = unstated_shares(saving.get_state())
+    state = unstated_shares(monkeypatch, opened, DataPartition(0, 2), 2)
     with contextlib.closing(opened(DataPartition(0, 2))) as resumed:
         resumed.set_state(shares_held(state, 2))
         assert len(list(itertools.islice(resumed, 1))) == 1
     for given, partition in ((shares_held(state, 2), DataPartition()), (state, DataPartition(0, 2))):
         with contextlib.closing(opened(partition)) as resumed, pytest.raises(PlanChanged) as refused:
             resumed.set_state(given)
-        assert "derived.balance_shares" in refused.value.differs, refused.value.differs
+        assert ("phases" if kind == ON_THEIR_OWN else "derived.balance_shares") in refused.value.differs, (
+            refused.value.differs)
 
 
 def test_a_phase_continuing_a_split_balanced_ramped_corpus_over_shares_trains_each_row_once():

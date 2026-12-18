@@ -598,6 +598,29 @@ def rule_in_force() -> int:
     return _RULE.get(PLAN_VERSIONS[-1])
 
 
+_SHARES_UNSTATED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "dew.data.plan._SHARES_UNSTATED", default=None)
+"""The count of shares a plan describes itself without (`shares_unstated`), None for none."""
+
+
+@contextlib.contextmanager
+def shares_unstated(count: int | None):
+    """Within, a plan states its identity (`Plan.identity`) as a Dew before plans stated a balance's count of
+    shares stated it: its derived facts without `BALANCE_SHARES` where that count is `count`, the count a
+    checkpoint proves its position was read over (`dew.data.balance.shares_held`), and with it where it is
+    another, so only that count reads alike (row 17627); None, as this Dew states it."""
+    token = _SHARES_UNSTATED.set(None if count is None else str(count))
+    try:
+        yield
+    finally:
+        _SHARES_UNSTATED.reset(token)
+
+
+def shares_unstated_in_force() -> str | None:
+    """The count of shares plans describe themselves without now (`shares_unstated`), None for none."""
+    return _SHARES_UNSTATED.get()
+
+
 def _stated_fields(value) -> list[str]:
     """The fields of `value`, a generated class's instance, its description states, by the rule of the
     version it is described under (`_RULE`): since `DECIDED`, every field its instances hold
@@ -1327,7 +1350,10 @@ class Plan:
         }
 
     def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
-        return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
+        unstated = shares_unstated_in_force()
+        derived = {name: value for name, value in self.derived.items()
+                   if not (name == BALANCE_SHARES and value == unstated)}
+        return {"derived": json_value(derived, "derived"), "topology": json_value(topology, "topology"),
                 "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
                 "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 

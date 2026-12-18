@@ -306,7 +306,8 @@ class Phased:
     the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
     (`identities`), its phase's own reader's position (None for a phase it has read nothing of) and whether
     that position is its reader's bytes as they are (`encoded`) or their JSON, the steps it has read and the
-    committed tokens each finished phase ended at (`tokens`)."""
+    committed tokens each finished phase ended at (`tokens`); and the count of shares the checkpoint holding
+    it proves it was read over (`shares`, `dew.data.balance.shares_held`), None where none states it."""
 
     phase: int
     ends: tuple[int, ...]
@@ -315,6 +316,7 @@ class Phased:
     encoded: bool
     steps: int
     tokens: tuple[int, ...]
+    shares: int | None = None
 
 
 def phased(held: Mapping[str, object]) -> Phased:
@@ -350,7 +352,19 @@ def phased(held: Mapping[str, object]) -> Phased:
         # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
         raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
                                 "reader: it was written by dew and is damaged")
-    return Phased(phase, ends, identities, own, encoded, steps, tokens)
+    shares = held.get("shares")
+    return Phased(phase, ends, identities, own, encoded, steps, tokens,
+                  None if shares is None else integer(shares, "the saved count of shares"))
+
+
+def shares_proven(position: bytes, count: int) -> bytes:
+    """`position`, a read of phases' (`STEP_PHASES`), holding `count`, the shares the checkpoint holding it
+    was read over (`Phased.shares`), which its finished phases' identities an earlier Dew saved without it
+    are read by (`dew.data.dataset.StepPhases`); whatever reader's position it holds, none on a token
+    clock's boundary among them. A position of any other kind as it is."""
+    if (held := _enveloped(position, STEP_PHASES)) is None:
+        return position
+    return json.dumps({STEP_PHASES: {**held, "shares": count}}).encode()
 
 
 def per_share(position: bytes) -> Mapping[str, object]:

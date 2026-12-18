@@ -86,7 +86,8 @@ def shares_held(position: bytes, count: int) -> bytes:
     Dew saved before plans stated the count of shares it was read over (`plan.BALANCE_SHARES`) stating
     `count`, the shares the processes of the checkpoint holding it read over, through every envelope a read
     writes (`_position.replanned`: a global order's, its phases', an elastic read's, a ramp's read's, a read
-    of phases' own reader's): the evidence a resume over another count is refused by (rows 17560, 17627);
+    of phases' own reader's), and a read of phases' finished phases' identities read by it
+    (`_position.shares_proven`): the evidence a resume over another count is refused by (rows 17560, 17627);
     any other plan as it is."""
     from dew import _position
     from dew._records import record
@@ -98,7 +99,7 @@ def shares_held(position: bytes, count: int) -> bytes:
             return plan
         return {**plan, "derived": {**derived, BALANCE_SHARES: str(count)}}
 
-    return _position.replanned(position, stated)
+    return _position.shares_proven(_position.replanned(position, stated), count)
 
 
 def _splits(order: JSON) -> bool:
