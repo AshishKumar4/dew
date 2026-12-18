@@ -43,13 +43,14 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradi
     docstring's); `table` `[mixes, parts * width]`. On a GPU its walks (`_plan`), elsewhere XLA's arithmetic
     of the same. On a mesh, each shard walks its whole rows, those the streams' logical `axes` and their own
     placement place (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the
-    gradient whole."""
+    gradient whole. XLA's arithmetic, which lays the rows flat, runs so too where an Explicit axis splits the
+    streams (JAX refuses that flattening of a split row), else over the mesh as it is."""
     parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
     walked = interpret is not None or generation.backend() == "gpu"
     reverse = functools.partial(_reverse, parts=parts, width=width, out=out, walked=walked,
                                 gradient=gradient, interpret=interpret)
-    if not walked or not automatic_axes():
+    if not automatic_axes() or (not walked and explicit_spec(streams) is None):
         return reverse(streams, scaled, coeff, table)
     return _per_shard(reverse, (streams, scaled, coeff, table), axes, gradient)
 
