@@ -282,8 +282,7 @@ def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_al
     arguments = (jax.ShapeDtypeStruct((rows, length), bool, sharding=split),
                  jax.ShapeDtypeStruct((rows, length), jnp.int32, sharding=split))
     with compiling_for("sm90", mesh):
-        lowered = jax.jit(plan).trace(*arguments).lower()
-    compiled = lowered.compile()
+        compiled = jax.jit(plan).trace(*arguments).lower().compile()
     # Each collective by the ops it was traced from: none within a loop's.
     traced = [sorted(name.op_name for name in each.traced) for each in hlo_instructions(compiled).values()
               if collective(each.op)]

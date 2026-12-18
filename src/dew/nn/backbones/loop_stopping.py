@@ -197,8 +197,9 @@ class Stopping:
     chosen: jax.Array = dataclasses.field(init=False)
 
     def __post_init__(self):
-        self.exited = jnp.zeros(self.real.shape, bool)
-        self.chosen = jnp.full(self.real.shape, self.steps - 1, jnp.int32)
+        # Placed as the call's real tokens are (an Explicit row placement kept).
+        self.exited = jnp.zeros_like(self.real, bool)
+        self.chosen = jnp.full_like(self.real, self.steps - 1, jnp.int32)
 
     def reads(self, step: int) -> bool:
         """Whether the stop reads pass `step`'s exit (from 0)."""
@@ -283,7 +284,7 @@ class Stopping:
             if not self.stop.slotted:
                 return selected, read, normed, self.stop.rule((*history, read))
             if logits is None and read.logit is not None:
-                logits = jnp.full((self.steps - 1, *read.logit.shape), NEVER_EXITS, read.logit.dtype)
+                logits = _unread_logits(read.logit, self.steps)
             earlier = tuple(PassExit(None, None if logits is None else logits[index])
                             for index in range(self.steps - 1))
             return selected, read, normed, self.stop.rule((*earlier, read))
@@ -304,7 +305,7 @@ class Stopping:
                 ran, read.logit, NEVER_EXITS).astype(read.logit.dtype)))
         if read.logit is not None:
             if self.logits is None:
-                self.logits = jnp.full((self.steps - 1, *read.logit.shape), NEVER_EXITS, read.logit.dtype)
+                self.logits = _unread_logits(read.logit, self.steps)
             self.logits = self.logits.at[step].set(
                 jnp.where(ran, read.logit, NEVER_EXITS).astype(read.logit.dtype))
         newly = now & ~self.exited
@@ -327,6 +328,19 @@ class Stopping:
         # A pass's count alone, or a scan's of its passes at once.
         return Stopped(self.kept, self.exited, self.chosen,
                        jnp.concatenate([jnp.atleast_1d(width) for width in self.widths]))
+
+
+def _unread_logits(logit: jax.Array, steps: int) -> jax.Array:
+    """Every exit before a loop's last of `steps` unread (`NEVER_EXITS`), `[steps - 1, *logit.shape]`, placed
+    as an exit's gate logit `logit` is."""
+    return jnp.broadcast_to(jnp.full_like(logit, NEVER_EXITS), (steps - 1, *logit.shape))
+
+
+def every_token(x: jax.Array, rows: int = 0) -> jax.Array:
+    """Every token of `x` real `[B, S]`, its rows and tokens its dimensions `rows` and `rows + 1`, placed as
+    `x` places them: a whole mask beside rows an Explicit axis places would meet them in each operation."""
+    index = tuple(slice(None) if axis in (rows, rows + 1) else 0 for axis in range(x.ndim))
+    return jnp.ones_like(x[index], bool)
 
 
 def _held_pass(module, carry):
@@ -504,12 +518,12 @@ def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Arr
     # Over the tokens' axis, a scan's passes stacked before it alike.
     wide = at_least_fp32(output.dtype)
     if heads is not None:
-        real = jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool)
+        real = every_token(output, output.ndim - 3) if valid is None else valid.astype(bool)
         pooled = document_mean(output.astype(wide), real, heads)
         return model.early_exit_gate(pooled.astype(output.dtype))
     # Selected, not weighed: a padding token's state is unspecified (`AttentionMetadata.valid`), a NaN among
     # them, whose product with zero is NaN.
-    real = (jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool))[..., None]
+    real = (every_token(output, output.ndim - 3) if valid is None else valid.astype(bool))[..., None]
     pooled = jnp.sum(jnp.where(real, output.astype(wide), 0), axis=-2, keepdims=True) / jnp.maximum(
         jnp.sum(real, axis=-2, keepdims=True).astype(wide), 1)
     return jnp.broadcast_to(model.early_exit_gate(pooled.astype(output.dtype)), (*output.shape[:-1], 1))
