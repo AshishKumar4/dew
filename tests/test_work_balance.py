@@ -503,25 +503,34 @@ def unstated_shares(monkeypatch, opened, partition: DataPartition, steps: int) -
 def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shares_its_checkpoint_read(
         kind, monkeypatch):
     """A position of each kind a read balancing among microbatches (`WorkBalance.split`) writes, saved over
-    two shares as a Dew before plans stated their count saved it (`unstated_shares`): stating its
-    checkpoint's count (`balance.shares_held`), it resumes over two and is refused over one; stating none,
+    two shares as a Dew before plans stated their count saved it (`unstated_shares`): read from its
+    checkpoint's table (`read_position`, which states the count its writers read over), it resumes over two
+    and is refused over one; stating none,
     nothing holds an exact resume to the rows it dealt, and it is refused over two too, a read of phases each
     on its own stream by the phase it finished (row 17627: the count was stated into a global order's
     position alone, and one of no count resumed over any; its review: a finished phase's identity, which
     states the count, refused a resume over the very shares that read it)."""
-    from dew.data.balance import shares_held
+    from dew.checkpoints._step_records import read_position
     from dew.data.plan import PlanChanged
 
     opened = split_read(kind)
     state = unstated_shares(monkeypatch, opened, DataPartition(0, 2), 2)
+    # The position as a checkpoint's table of it holds it, its writer the first of two shares.
+    table = {"rows": np.frombuffer(state, np.uint8)[None], "lengths": np.asarray([len(state)]),
+             "shares": np.asarray([[0, 2]])}
     with contextlib.closing(opened(DataPartition(0, 2))) as resumed:
-        resumed.set_state(shares_held(state, 2))
+        resumed.set_state(read_position(table, "a checkpoint", DataPartition(0, 2)))
         assert len(list(itertools.islice(resumed, 1))) == 1
-    for given, partition in ((shares_held(state, 2), DataPartition()), (state, DataPartition(0, 2))):
+    # Over one share: a position of one share's reader cannot be read there (its topology), any other is
+    # refused by its count; a position nothing states the count of, by its count, a finished phase by itself.
+    for given, partition, name in (
+            (lambda: read_position(table, "a checkpoint", DataPartition()), DataPartition(),
+             "topology" if kind == ON_THEIR_OWN else "derived.balance_shares"),
+            (lambda: state, DataPartition(0, 2),
+             "phases" if kind == ON_THEIR_OWN else "derived.balance_shares")):
         with contextlib.closing(opened(partition)) as resumed, pytest.raises(PlanChanged) as refused:
-            resumed.set_state(given)
-        assert ("phases" if kind == ON_THEIR_OWN else "derived.balance_shares") in refused.value.differs, (
-            refused.value.differs)
+            resumed.set_state(given())
+        assert name in refused.value.differs, refused.value.differs
 
 
 def test_a_phase_continuing_a_split_balanced_ramped_corpus_over_shares_trains_each_row_once():
