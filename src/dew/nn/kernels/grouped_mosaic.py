@@ -19,7 +19,7 @@ from dew.nn.kernels.templates import axes, refusals
 
 from . import generation, targets, tuning
 from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides, walked_rows
-from .grouped_mosaic_registers import _Registers
+from .grouped_mosaic_registers import consumer_registers
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -185,7 +185,7 @@ class SpanWalks(NamedTuple):
         return tuple(reversed(found)) or (1,)
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
 
-class _Mosaic(_Registers, tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
+class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     """JAX's Pallas Mosaic GPU kernels (`templates.gemm.mosaic_gpu`) on their instruction family's bundle
     (Hopper's warpgroup MMA, Ampere's mma.sync), one 16-bit dtype, their one tile generated from the
     family's facts, the device's and the call's extents (`derivation.derived`). Each runs one warpgroup a
@@ -354,6 +354,18 @@ class _Mosaic(_Registers, tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                   plain=(self.unstaged(ran) if self.STAGED_ROWS
                                          else call['hooks'].prologue is None) and not call.get('exact_sums'))
 
+    def _holds(self, ba, config: tiling.Tiles, registers: int | None, target=None) -> bool:
+        """Whether a consumer thread's `registers` hold at `config`, the call as it runs (`_ran`), as its
+        placement holds them (`resources.plan`): within its family's cap at its consumer roles and producer,
+        at its residency."""
+        if registers is None:
+            return True
+        family, _, raised, _, producer = self.launch_roles(ba, config, target)
+        if not family.budgets_registers:
+            return True
+        return (registers <= family.registers(raised, producer=producer)
+                and config.programs <= family.programs(raised, registers, producer))
+
     def launch_family(self, ba, config: tiling.Tiles, target) -> mosaic.Family:
         """The family its launch at `config` runs on `target`, at the dtype its products multiply in
         (`_operand_dtype`, `pricing.family_of`), its scale spans' mode its launch's (`mosaic.ScaleSpans`:
@@ -372,6 +384,10 @@ class _Mosaic(_Registers, tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         family = self.launch_family(ba, config, target) if family is None else family
         return mosaic_gpu.launch_roles(config, family, self.rewritten(ba, family), self.KERNEL)
+
+    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
+        # A consumer thread's registers at `config` (`grouped_mosaic_registers.consumer_registers`).
+        return consumer_registers(self, ba, config, merging=merging, target=target)
 
     def _step_sizes(self, ba) -> tuple[int, ...] | None:
         del ba
