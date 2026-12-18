@@ -18,11 +18,12 @@ from dew.inference.tasks import Processor, TextGeneration, TextSettings
 from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites, part_stage_sites
 from dew.nn.dense import Dense
+from dew.nn.flops import counted_flops
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
-from dew.nn.protocols import ForkedCalls, HiddenStates
+from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, LoopGathering, OutputTable
 from dew.objectives.base import (
     OMITTED,
     Aux,
@@ -107,6 +108,21 @@ class ValueHead(nn.Module):
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """The backbone's runs a pipeline over `stages` stacks, under `backbone` (`StagedStacks`)."""
         return part_stage_sites("backbone", self.backbone, store, stages)
+
+    @nn.nowrap
+    def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
+        """The backbone's stacks a store may hold banked, under `backbone` (`BankedStacks`); none for one
+        that declares none."""
+        if not isinstance(self.backbone, BankedStacks):
+            return ()
+        return nested_sites("backbone", self.backbone.bank_sites(part(store, "backbone")))
+
+    @nn.nowrap
+    def model_flops(self, lengths: np.ndarray) -> float:
+        """One forward's work over documents of `lengths` tokens: its backbone's (`counted_flops`), which
+        refuses a backbone that states none; its value map's one column a token, under a hundredth of a
+        layer's, left out."""
+        return counted_flops(self.backbone, lengths)
 
     @nn.compact
     def __call__(self, tokens: jax.Array, *, segment_ids: jax.Array | None = None,
@@ -231,9 +247,71 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         return self.actor.held_variables()
 
     def init(self, key: jax.Array, variables: Variables | None = None) -> Variables:
-        critic = projected_draw(self.critic, self.critic.init(jax.random.fold_in(key, 1),
-                                                              jnp.zeros((1, self.seq_len), jnp.int32)))
-        return joined({"policy": self.actor.init(key, variables), "critic": critic})
+        return joined({"policy": self.actor.init(key, variables), "critic": self._critic_drawn(key)})
+
+    def fresh_variables(self, key: jax.Array, held: Variables | None) -> Variables:
+        """The actor's fresh tree under `policy` beside the critic's under `critic`, as `init` joins them."""
+        return joined({"policy": self.actor.fresh_variables(key, held), "critic": self._critic_drawn(key)})
+
+    def _critic_drawn(self, key: jax.Array) -> Variables:
+        """The critic's tree drawn afresh, the actor's key folded, projected as its training reads it."""
+        return projected_draw(self.critic, self.critic.init(jax.random.fold_in(key, 1),
+                                                            jnp.zeros((1, self.seq_len), jnp.int32)))
+
+    def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
+        """The policy's stacks under `policy` and the critic's under `critic`, each as its module declares
+        them, as `stage_sites` lays them (row 17565: a host layout banked neither)."""
+        critic = (nested_sites("critic", self.critic.bank_sites(part(store, "critic")))
+                  if isinstance(self.critic, BankedStacks) else ())
+        return (*nested_sites("policy", self.actor.bank_sites(part(store, "policy"))), *critic)
+
+    def model_flops(self, model, batch: Batch) -> float:
+        """The actor's forward over the batch and the critic's over the same inputs (row 17565: the MFU a
+        run reported counted the actor's alone)."""
+        return (self.actor.model_flops(model, batch)
+                + counted_flops(self.critic, self.actor.real_lengths(batch)))
+
+    def training_flops(self, model, batch: Batch) -> float:
+        """The actor's forward and backward, and the critic's, which trains whole: three times its forward."""
+        return (self.actor.training_flops(model, batch)
+                + 3 * counted_flops(self.critic, self.actor.real_lengths(batch)))
+
+    def real_lengths(self, batch: Batch) -> np.ndarray:
+        """The actor's documents' lengths, the inputs the actor and the critic both read."""
+        return self.actor.real_lengths(batch)
+
+    def scored_tokens(self, batch: Batch) -> np.ndarray:
+        """The actor's scored targets, the tokens a budget commits."""
+        return self.actor.scored_tokens(batch)
+
+    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
+        """The actor's decoder's rows and tokens a microbatch."""
+        return self.actor.loop_input_shape(batch)
+
+    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
+        """The actor's one-block loop over the policy's tree, the critic's run whole."""
+        return self.actor.looped(part(variables, "policy"))
+
+    def reads_pass_counts(self) -> bool:
+        """Whether the actor's loss runs its loop at the count a batch gives its rows; the critic runs its
+        own passes."""
+        return self.actor.reads_pass_counts()
+
+    def counted_forward(self, module: nn.Module) -> str | None:
+        """The actor's method reading `module` at a row's count of passes; none of the critic's."""
+        return self.actor.counted_forward(module)
+
+    def output_table(self, variables: Variables) -> OutputTable | None:
+        """The actor's head over the policy's tree, the vocabulary head this objective trains."""
+        return self.actor.output_table(part(variables, "policy"))
+
+    def tiles_first(self, templated: bool) -> bool:
+        """Whether a cold fit search starts the actor's head at its tile, as its own does."""
+        return self.actor.tiles_first(templated)
+
+    def unfuse_head(self) -> str | None:
+        """The actor's head moved from its gradient in the forward to the tiled head's backward."""
+        return self.actor.unfuse_head()
 
     def shares_prefixes(self, train: bool = False) -> bool:
         """Whether its rows are packed over one copy of the prompt a group's chains begin with: where its
