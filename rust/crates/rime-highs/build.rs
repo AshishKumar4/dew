@@ -6,7 +6,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[path = "src/archive.rs"]
 mod archive;
@@ -37,12 +37,31 @@ fn resolve_highs_source(out_dir: &Path) -> PathBuf {
         HIGHS_TOP_DIR,
         HIGHS_ARCHIVE_SHA256,
         |tmp_archive| {
-            let status = Command::new("curl")
-                .args(["-fsSL", "--retry", "3", "-o"])
-                .arg(tmp_archive)
-                .arg(HIGHS_ARCHIVE_URL)
-                .status()
+            let max_str = archive::MAX_HIGHS_ARCHIVE_BYTES.to_string();
+            let mut child = Command::new("curl")
+                .args(["-fsSL", "--retry", "3", "--max-filesize", &max_str, HIGHS_ARCHIVE_URL])
+                .stdout(Stdio::piped())
+                .spawn()
                 .map_err(|e| format!("invoke curl to fetch pinned HiGHS source archive: {e}"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "curl stdout pipe missing".to_owned())?;
+            let stream_res = archive::stream_bounded_to_file(
+                &mut stdout,
+                HIGHS_ARCHIVE_URL,
+                tmp_archive,
+                archive::MAX_HIGHS_ARCHIVE_BYTES,
+            );
+            drop(stdout);
+            if let Err(err) = stream_res {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("wait for curl fetching {HIGHS_ARCHIVE_URL}: {e}"))?;
             if !status.success() {
                 return Err(format!(
                     "curl failed downloading {HIGHS_ARCHIVE_URL} (status={status})"
@@ -119,7 +138,7 @@ int rime_highs_abi_check(void) {
         .compile("rime_highs_abi_check");
 }
 
-fn invalidate_stale_cmake_build(target: &str, out_dir: &Path) {
+fn prepare_cmake_prefix(target: &str, out_dir: &Path) -> PathBuf {
     let target_us = target.replace('-', "_");
     let env_keys = [
         "CMAKE_TOOLCHAIN_FILE".to_owned(),
@@ -140,7 +159,7 @@ fn invalidate_stale_cmake_build(target: &str, out_dir: &Path) {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    archive::invalidate_cmake_outputs_if_stale(
+    let (prefix, _) = archive::prepare_cmake_prefix(
         out_dir,
         target,
         HIGHS_COMMIT,
@@ -148,6 +167,7 @@ fn invalidate_stale_cmake_build(target: &str, out_dir: &Path) {
         &pairs,
     )
     .unwrap_or_else(|err| panic!("{err}"));
+    prefix
 }
 
 fn verify_highs_license(src_dir: &Path) {
@@ -186,7 +206,7 @@ fn main() {
 
     let target = env::var("TARGET").expect("TARGET set");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
-    invalidate_stale_cmake_build(&target, &out_dir);
+    let cmake_prefix = prepare_cmake_prefix(&target, &out_dir);
     let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
         .unwrap_or_default()
         .split(',')
@@ -195,7 +215,8 @@ fn main() {
     let src_dir = resolve_highs_source(&out_dir);
     verify_highs_license(&src_dir);
     let mut cfg = cmake::Config::new(&src_dir);
-    cfg.profile("Release")
+    cfg.out_dir(&cmake_prefix)
+        .profile("Release")
         .define("BUILD_SHARED_LIBS", "OFF")
         .define("BUILD_SHARED_EXTRAS_LIB", "OFF")
         .define("FAST_BUILD", "ON")

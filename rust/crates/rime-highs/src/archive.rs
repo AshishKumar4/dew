@@ -10,7 +10,7 @@
 //! Cargo's isolated `$OUT_DIR`.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -163,16 +163,40 @@ pub(crate) fn digest_src_dir(out_dir: &Path, expected_sha256: &str) -> PathBuf {
     out_dir.join(format!("highs-src-{tag}"))
 }
 
-/// Invalidates CMake's build/install outputs inside `out_dir` whenever the pinned commit, archive
-/// digest, target triple, or toolchain environment changes (preventing stale `.o`/`.a`/header
-/// reuse when a shared Cargo `target` directory persists across pin changes with older mtimes).
-pub(crate) fn invalidate_cmake_outputs_if_stale(
+fn remove_dir_all_strict(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed removing stale HiGHS directory {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn remove_file_strict(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed removing stale HiGHS file {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Derives an isolated CMake build+install prefix (`out_dir/highs-cmake-<tag>`) keyed on the
+/// pinned commit, archive SHA-256, target triple, and toolchain environment, and removes stale
+/// build/source trees from prior pins. Every removal/enumeration error except `NotFound` fails
+/// closed BEFORE the build stamp advances, so an incomplete cleanup can never certify a stamp.
+pub(crate) fn prepare_cmake_prefix_with_remover(
     out_dir: &Path,
     target: &str,
     commit: &str,
     expected_sha256: &str,
     env_pairs: &[(&str, &str)],
-) -> Result<bool, String> {
+    mut remove_dir: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(PathBuf, bool), String> {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create HiGHS out_dir {}: {e}", out_dir.display()))?;
     let mut stamp = String::new();
@@ -191,30 +215,124 @@ pub(crate) fn invalidate_cmake_outputs_if_stale(
         stamp.push_str(val);
         stamp.push('\n');
     }
+    let key_hash = sha256_hex(stamp.as_bytes());
+    let prefix_name = format!("highs-cmake-{}", &key_hash[..16]);
+    let prefix_dir = out_dir.join(&prefix_name);
+    let active_src_name = digest_src_dir(out_dir, expected_sha256)
+        .file_name()
+        .map(|n| n.to_os_string());
     let stamp_path = out_dir.join("rime_highs_toolchain.stamp");
-    let prev = fs::read_to_string(&stamp_path).unwrap_or_default();
-    if prev == stamp {
-        return Ok(false);
+    let prev = match fs::read_to_string(&stamp_path) {
+        Ok(s) => Some(s),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "read HiGHS build stamp {}: {err}",
+                stamp_path.display()
+            ));
+        }
+    };
+    if prev.as_deref() == Some(stamp.as_str()) {
+        fs::create_dir_all(&prefix_dir).map_err(|e| {
+            format!("create HiGHS cmake prefix {}: {e}", prefix_dir.display())
+        })?;
+        return Ok((prefix_dir, false));
     }
+
     for rel in ["build", "lib", "lib64", "include", "highs-src"] {
-        let p = out_dir.join(rel);
-        if p.exists() {
-            let _ = fs::remove_dir_all(&p);
+        remove_dir(&out_dir.join(rel))?;
+    }
+    remove_file_strict(&out_dir.join("highs_abi_check.c"))?;
+    let entries = fs::read_dir(out_dir)
+        .map_err(|e| format!("enumerate HiGHS out_dir {}: {e}", out_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!("read entry in HiGHS out_dir {}: {e}", out_dir.display())
+        })?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let is_stale_src =
+            name.starts_with("highs-src-") && active_src_name.as_deref() != Some(fname.as_os_str());
+        let is_stale_cmake = name.starts_with("highs-cmake-") && name != prefix_name;
+        if is_stale_src || is_stale_cmake {
+            remove_dir(&entry.path())?;
         }
     }
-    let _ = fs::remove_file(out_dir.join("highs_abi_check.c"));
-    if let Ok(entries) = fs::read_dir(out_dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && name.starts_with("highs-src-")
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
+    fs::create_dir_all(&prefix_dir)
+        .map_err(|e| format!("create HiGHS cmake prefix {}: {e}", prefix_dir.display()))?;
     fs::write(&stamp_path, stamp)
         .map_err(|e| format!("write HiGHS build stamp {}: {e}", stamp_path.display()))?;
-    Ok(true)
+    Ok((prefix_dir, true))
+}
+
+/// Default `prepare_cmake_prefix` using strict `fs::remove_dir_all` error propagation.
+pub(crate) fn prepare_cmake_prefix(
+    out_dir: &Path,
+    target: &str,
+    commit: &str,
+    expected_sha256: &str,
+    env_pairs: &[(&str, &str)],
+) -> Result<(PathBuf, bool), String> {
+    prepare_cmake_prefix_with_remover(
+        out_dir,
+        target,
+        commit,
+        expected_sha256,
+        env_pairs,
+        remove_dir_all_strict,
+    )
+}
+
+/// Streams a live `Read` source (e.g. cold download pipe without `Content-Length`) directly to
+/// `dst_path`, aborting BEFORE writing byte `max_bytes + 1` so an oversized response can never
+/// fill the build volume.
+pub(crate) fn stream_bounded_to_file<R: Read>(
+    reader: &mut R,
+    source_label: &str,
+    dst_path: &Path,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    let mut dst = File::create(dst_path).map_err(|e| {
+        format!(
+            "create bounded HiGHS download file {}: {e}",
+            dst_path.display()
+        )
+    })?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: usize = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read from {source_label}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let next = total.saturating_add(n);
+        if next > max_bytes {
+            let _ = dst.flush();
+            drop(dst);
+            let _ = fs::remove_file(dst_path);
+            return Err(format!(
+                "HiGHS archive stream from {source_label} exceeds maximum size ({next} > {max_bytes} bytes)"
+            ));
+        }
+        dst.write_all(&buf[..n]).map_err(|e| {
+            format!(
+                "write bounded HiGHS download file {}: {e}",
+                dst_path.display()
+            )
+        })?;
+        total = next;
+    }
+    dst.flush().map_err(|e| {
+        format!(
+            "flush bounded HiGHS download file {}: {e}",
+            dst_path.display()
+        )
+    })?;
+    Ok(total)
 }
 
 /// Streams an already-opened no-follow regular file handle into `dst_path` while computing its

@@ -847,6 +847,10 @@ mod tests {
                     "add_library(pin_fixture STATIC pin_impl.c)\n",
                     "add_executable(pin_driver main.c)\n",
                     "target_link_libraries(pin_driver PRIVATE pin_fixture)\n",
+                    "add_custom_target(run_pin_driver\n",
+                    "  COMMAND $<TARGET_FILE:pin_driver>\n",
+                    "  DEPENDS pin_driver\n",
+                    ")\n",
                 ),
             )
             .unwrap();
@@ -859,18 +863,21 @@ mod tests {
             let main_path = root.join("main.c");
             fs::write(
                 &main_path,
-                "int rime_pin_value(void);\nint main(void) { return rime_pin_value(); }\n",
+                "#include <stdio.h>\nint rime_pin_value(void);\nint main(void) { printf(\"PIN_VALUE=%d\\n\", rime_pin_value()); return 0; }\n",
             )
             .unwrap();
             if old_mtime {
-                // Force Pin 2's source mtimes to year 2000 (strictly older than Pin 1's `.o`/`.a`).
+                // Force Pin 2's source mtimes to year 2000 (strictly older than Pin 1's `.o`/`.a`)
+                // using portable std::fs::File::set_modified (works across Linux/macOS/Windows).
+                let year_2000 =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
                 for p in [&impl_path, &main_path, &root.join("CMakeLists.txt")] {
-                    let st = Command::new("touch")
-                        .args(["-t", "200001010000"])
-                        .arg(p)
-                        .status()
-                        .expect("touch must run");
-                    assert!(st.success(), "touch failed: {st}");
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(p)
+                        .expect("open source file for mtime")
+                        .set_modified(year_2000)
+                        .expect("set_modified year 2000");
                 }
             }
             let st = Command::new("tar")
@@ -893,14 +900,14 @@ mod tests {
         assert_ne!(sha_p1, sha_p2);
 
         let build_and_run_pin = |commit: &str, sha: &str, tar_src: &std::path::Path| -> i32 {
-            archive::invalidate_cmake_outputs_if_stale(
+            let (cmake_prefix, _) = archive::prepare_cmake_prefix(
                 &shared_out,
                 "host-fixture",
                 commit,
                 sha,
                 &[],
             )
-            .expect("invalidate_cmake_outputs_if_stale");
+            .expect("prepare_cmake_prefix");
             let (_, src_dir) = archive::resolve_verified_archive(
                 &cache_root,
                 &shared_out,
@@ -910,7 +917,7 @@ mod tests {
                 |dst| fs::copy(tar_src, dst).map(|_| ()).map_err(|e| e.to_string()),
             )
             .expect("resolve_verified_archive");
-            let build_dir = shared_out.join("build");
+            let build_dir = cmake_prefix.join("build");
             let cfg = Command::new("cmake")
                 .arg("-S")
                 .arg(&src_dir)
@@ -923,22 +930,69 @@ mod tests {
             let bld = Command::new("cmake")
                 .arg("--build")
                 .arg(&build_dir)
-                .status()
-                .expect("cmake build");
-            assert!(bld.success(), "cmake build failed: {bld}");
-            let exe = if cfg!(windows) {
-                build_dir.join("Release").join("pin_driver.exe")
-            } else {
-                build_dir.join("pin_driver")
-            };
-            let run = Command::new(&exe).status().expect("run linked pin_driver");
-            run.code().expect("exit code")
+                .args(["--config", "Release", "--target", "run_pin_driver"])
+                .output()
+                .expect("cmake build and execute run_pin_driver");
+            assert!(
+                bld.status.success(),
+                "cmake run_pin_driver failed: {}\n{}",
+                bld.status,
+                String::from_utf8_lossy(&bld.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&bld.stdout);
+            stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("PIN_VALUE="))
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or_else(|| panic!("missing PIN_VALUE=... in cmake output:\n{stdout}"))
         };
 
         assert_eq!(build_and_run_pin("pin1", &sha_p1, &tar_p1), 101);
-        // Pin 2 reuses the exact same `shared_out` with year-2000 source mtimes; invalidation +
-        // digest-namespaced source dir MUST compile and link Pin 2 (`202`), never Pin 1 (`101`).
+        // Pin 2 reuses the exact same `shared_out` with year-2000 source mtimes; per-key CMake
+        // prefix + digest-namespaced source dir MUST compile and link Pin 2 (`202`), never Pin 1.
         assert_eq!(build_and_run_pin("pin2", &sha_p2, &tar_p2), 202);
+
+        // Failed cleanup of a stale tree MUST return Err and leave the prior stamp untouched.
+        let stamp_path = shared_out.join("rime_highs_toolchain.stamp");
+        let stamp_before = fs::read_to_string(&stamp_path).unwrap();
+        let failed_cleanup = archive::prepare_cmake_prefix_with_remover(
+            &shared_out,
+            "host-fixture",
+            "pin3",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &[],
+            |p| {
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("highs-cmake-"))
+                {
+                    Err(format!("injected removal failure on {}", p.display()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(
+            failed_cleanup.is_err(),
+            "failed stale cleanup must propagate error rather than silently advancing stamp"
+        );
+        assert_eq!(
+            fs::read_to_string(&stamp_path).unwrap(),
+            stamp_before,
+            "failed cleanup must not establish the new build stamp"
+        );
+
+        // Streaming fetch limiter MUST abort before writing >max_bytes even with no Content-Length.
+        let bounded_dst = base.join("streamed.bin");
+        let mut unbounded = std::io::repeat(0x5au8);
+        let limit = 128 * 1024;
+        let err = archive::stream_bounded_to_file(&mut unbounded, "synthetic", &bounded_dst, limit)
+            .expect_err("unbounded stream must fail once exceeding max_bytes");
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+        assert!(
+            !bounded_dst.exists(),
+            "aborted oversized stream must not leave partial download file on disk"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

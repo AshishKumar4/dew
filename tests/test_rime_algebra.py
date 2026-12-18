@@ -276,93 +276,117 @@ def _pack_traced_region(fn, avals, target):
     return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
 
 
+_LINUX_GIL_FIFO_CHILD = """
+import fcntl
+import os
+import pickle
+import sys
+import threading
+
+import _rime
+from dew._rime.algebra import decode_checked_dag
+from dew.nn.kernels import targets
+
+with open(sys.argv[1], "rb") as fh:
+    (
+        nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp,
+        admitted, target_gen, device_kind, fifo_path,
+    ) = pickle.load(fh)
+
+target = targets.sku_target(device_kind) or targets.TARGETS[target_gen]
+os.mkfifo(fifo_path)
+read_chunk = 256
+fd_r = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+fd_pin: int | None = os.open(fifo_path, os.O_WRONLY)
+f_setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", 1031)
+f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
+fcntl.fcntl(fd_r, f_setpipe_sz, 4096)
+pipe_cap = int(fcntl.fcntl(fd_r, f_getpipe_sz))
+os.set_blocking(fd_r, True)
+
+done = threading.Event()
+worker_out: list[dict[str, object]] = []
+worker_errors: list[BaseException] = []
+
+
+def _bg_exact_extract() -> None:
+    global fd_pin
+    try:
+        worker_out.append(
+            _rime.native_algebra_saturate_and_extract(
+                nodes, seeds, root_bindings, eqs, depth, admitted, target, "carry",
+                leaves, params, root_name="main", exact=True, exact_step_budget=0,
+                also_extract_stable=True, literals=lits, expected_roots=exp,
+                oracle_options=[("output_flag", True), ("log_file", fifo_path)],
+            )
+        )
+    except BaseException as exc:
+        worker_errors.append(exc)
+    finally:
+        done.set()
+        if fd_pin is not None:
+            os.close(fd_pin)
+            fd_pin = None
+
+
+worker = threading.Thread(target=_bg_exact_extract)
+total_bytes = 0
+mid_call_bytes = 0
+try:
+    worker.start()
+    while True:
+        chunk = os.read(fd_r, read_chunk)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if not done.is_set():
+            mid_call_bytes += len(chunk)
+finally:
+    os.close(fd_r)
+
+worker.join()
+assert not worker_errors, worker_errors
+assert len(worker_out) == 1
+assert decode_checked_dag(worker_out[0]["dag"]) is not None
+assert total_bytes > pipe_cap + read_chunk and mid_call_bytes > 0, (
+    f"FIFO backpressure did not exceed pipe capacity ({pipe_cap}+{read_chunk}): "
+    f"total={total_bytes}, mid_call={mid_call_bytes}"
+)
+"""
+
+
 def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
-    import fcntl
-    import os
+    """Supervises the Linux 4096-byte FIFO kernel backpressure GIL-detach witness in a terminable
+    child with a hard parent deadline so any GIL deadlock or pre-write stall fails boundedly."""
+    import pickle
     import subprocess
-    import threading
 
     nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
-    done = threading.Event()
-    worker_out: list[dict[str, object]] = []
-    worker_errors: list[BaseException] = []
     fifo_path = tmp_path / "highs_gil_handshake.fifo"
-    tripped_path = tmp_path / "watchdog_tripped"
-    os.mkfifo(fifo_path)
-
-    # Pin the FIFO pipe capacity to 4096 bytes before starting the worker. One 4-level Carry
-    # extraction writes >6 KiB of HiGHS logs (> pipe_cap + read_chunk), so kernel write()
-    # backpressure physically blocks the worker mid-call until this foreground thread acquires the
-    # GIL and drains bytes from `fd_r`.
-    read_chunk = 256
-    fd_r = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
-    fd_pin: int | None = os.open(fifo_path, os.O_WRONLY)
-    f_setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", 1031)
-    f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
-    fcntl.fcntl(fd_r, f_setpipe_sz, 4096)
-    pipe_cap = int(fcntl.fcntl(fd_r, f_getpipe_sz))
-    os.set_blocking(fd_r, True)
-
-    # Bounded external unblocker: fires only if the worker stalls or deadlocks holding the GIL
-    # past 10s so a broken no-detach build fails deterministically instead of hanging pytest.
-    watchdog = subprocess.Popen(
-        [
-            "sh", "-c", 'sleep 10; : > "$2"; cat "$1" >/dev/null 2>&1',
-            "_", str(fifo_path), str(tripped_path),
-        ]
+    payload_path = tmp_path / "gil_handshake_payload.pkl"
+    payload_path.write_bytes(
+        pickle.dumps((
+            nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp,
+            admitted, target.generation, target.device_kind, str(fifo_path),
+        ))
     )
-
-    def _bg_exact_extract() -> None:
-        nonlocal fd_pin
-        try:
-            worker_out.append(
-                _rime.native_algebra_saturate_and_extract(
-                    nodes, seeds, root_bindings, eqs, depth, admitted, target, "carry",
-                    leaves, params, root_name="main", exact=True, exact_step_budget=0,
-                    also_extract_stable=True, literals=lits, expected_roots=exp,
-                    oracle_options=[("output_flag", True), ("log_file", str(fifo_path))],
-                )
-            )
-        except BaseException as exc:
-            worker_errors.append(exc)
-        finally:
-            done.set()
-            if fd_pin is not None:
-                os.close(fd_pin)
-                fd_pin = None
-
-    worker = threading.Thread(target=_bg_exact_extract)
-    total_bytes = 0
-    mid_call_bytes = 0
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _LINUX_GIL_FIFO_CHILD, str(payload_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
-        worker.start()
-        while True:
-            chunk = os.read(fd_r, read_chunk)
-            if not chunk:
-                break
-            total_bytes += len(chunk)
-            if not done.is_set():
-                mid_call_bytes += len(chunk)
-    finally:
-        os.close(fd_r)
-        watchdog.terminate()
-        try:
-            watchdog.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            watchdog.kill()
-            watchdog.wait()
-    worker.join(timeout=15.0)
-    assert not worker.is_alive(), "native extraction worker hung past bounded join timeout"
-    assert not tripped_path.exists(), (
-        "bounded watchdog tripped: foreground thread could not acquire GIL to drain FIFO "
-        "backpressure inside the single native extraction"
-    )
-    assert not worker_errors, worker_errors
-    assert len(worker_out) == 1
-    assert decode_checked_dag(worker_out[0]["dag"]) is not None
-    assert total_bytes > pipe_cap + read_chunk and mid_call_bytes > 0, (
-        f"FIFO backpressure did not exceed pipe capacity ({pipe_cap}+{read_chunk}): "
-        f"total={total_bytes}, mid_call={mid_call_bytes}"
+        stdout, stderr = proc.communicate(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        pytest.fail(
+            "bounded GIL-detach child exceeded 15s parent deadline "
+            f"(GIL held across native HiGHS FIFO backpressure or worker stalled):\n{out}\n{err}"
+        )
+    assert proc.returncode == 0, (
+        f"GIL-detach child failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     )
 
 
@@ -1147,7 +1171,8 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     ) == [True, False]
 
     _assert_native_scan_and_session(target)
-    _assert_gil_detach_overlap(built_jobs[2], admitted, target, tmp_path)
+    if sys.platform == "linux":
+        _assert_gil_detach_overlap(built_jobs[2], admitted, target, tmp_path)
 
 
 def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
