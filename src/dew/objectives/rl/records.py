@@ -29,24 +29,30 @@ _NULL = (None, None)
 """An absent head entry as a JSON record holds it (`_heads`)."""
 
 
-def _heads(node, absent, written):
-    """`node`, a record's fields (`asdict`'s tree, or a record read back), with each draw's head entries that
-    are `absent` (an id and a likelihood) as `written`: JSON null alike where a record is written, since
-    JSON holds no infinity (row 17694: a greedy draw's padded head refused its journal's write), and the
-    draw's own `(-1, -inf)` where one is read."""
-    if isinstance(node, Mapping):
-        fields = {key: _heads(value, absent, written) for key, value in node.items()}
-        ids, likelihoods = fields.get("head_ids"), fields.get("head_log_probs")
-        if ids is not None and likelihoods is not None:
-            rows = [[written if (index, likelihood) == absent else (index, likelihood)
-                     for index, likelihood in zip(row_ids, row_likelihoods, strict=True)]
-                    for row_ids, row_likelihoods in zip(ids, likelihoods, strict=True)]
-            fields["head_ids"] = [[entry[0] for entry in row] for row in rows]
-            fields["head_log_probs"] = [[entry[1] for entry in row] for row in rows]
+def _heads(draw: Mapping, absent, written) -> dict:
+    """A draw's fields (`asdict`'s, or a draw record read back) with its head entries that are `absent` (an id
+    and a likelihood) as `written`: JSON null alike where a record is written, since JSON holds no infinity
+    (row 17694: a greedy draw's padded head refused its journal's write), and the draw's own `(-1, -inf)`
+    where one is read; every other field as it is."""
+    fields = dict(draw)
+    ids, likelihoods = fields.get("head_ids"), fields.get("head_log_probs")
+    if ids is None or likelihoods is None:
         return fields
-    if isinstance(node, list | tuple):
-        return [_heads(value, absent, written) for value in node]
-    return node
+    rows = [[written if (index, likelihood) == absent else (index, likelihood)
+             for index, likelihood in zip(row_ids, row_likelihoods, strict=True)]
+            for row_ids, row_likelihoods in zip(ids, likelihoods, strict=True)]
+    fields["head_ids"] = [[entry[0] for entry in row] for row in rows]
+    fields["head_log_probs"] = [[entry[1] for entry in row] for row in rows]
+    return fields
+
+
+def _actions_heads(episode: Mapping, absent, written) -> dict:
+    """An episode's fields with each of its transitions' action as `_heads` writes or reads a draw's, its
+    observations and every other field as they are."""
+    fields = dict(episode)
+    fields["transitions"] = [{**transition, "action": _heads(transition["action"], absent, written)}
+                             for transition in fields.get("transitions", ())]
+    return fields
 
 
 def record_json(value: Episode | Draw) -> str:
@@ -57,7 +63,9 @@ def record_json(value: Episode | Draw) -> str:
     fields = asdict(value)
     if isinstance(value, Episode):
         fields["sampling"] = to_record(value.sampling, Sampling)
-    return json.dumps(_heads(fields, _ABSENT, _NULL), allow_nan=False, default=routing_json)
+    written = (_actions_heads(fields, _ABSENT, _NULL) if isinstance(value, Episode)
+               else _heads(fields, _ABSENT, _NULL))
+    return json.dumps(written, allow_nan=False, default=routing_json)
 
 
 def draw_record(value: Mapping[str, object], sampling: Sampling) -> Draw:
@@ -69,7 +77,7 @@ def draw_record(value: Mapping[str, object], sampling: Sampling) -> Draw:
 def episode_from_record(value: Mapping[str, object]) -> Episode:
     """Read an episode `asdict` wrote, through its declaration (`from_record`), without reconstructing
     actions from rendered text: each action checked to end as the episode's sampling ends one."""
-    episode = from_record(Episode, _heads(section(value, "episode"), _NULL, _ABSENT), dtypes=False)
+    episode = from_record(Episode, _actions_heads(section(value, "episode"), _NULL, _ABSENT), dtypes=False)
     for transition in episode.transitions:
         transition.action.checked(episode.sampling)
     return episode

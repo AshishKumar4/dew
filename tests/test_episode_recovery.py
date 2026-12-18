@@ -141,6 +141,10 @@ def test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_
     """A journaled cohort collected at a count of a looped policy's passes (`Snapshot.loop_passes`) records
     that count on each of its episodes' actions, as collected and as its journal recovers them (row 17699:
     each action stated every pass, its count dropped where the draw was read)."""
+    import contextlib
+    import json
+    import sqlite3
+
     trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)))
     counting = replace(collector, policy=_CountedPolicy(collector.policy))
     snapshot = replace(cohort_snapshot(trainer.initial_state()), loop_passes=2)
@@ -148,6 +152,17 @@ def test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_
     recovered = counting.episodes(snapshot, [Task("31")], GROUPS)
     assert {transition.action.loop_passes for episode in live for transition in episode.transitions} == {2}
     assert recovered == live
+    # Its journal as a Dew before draws stated their count wrote it, each action stating none: recovered at
+    # the cohort's count (row 17699's review: they were read back at every pass).
+    with contextlib.closing(sqlite3.connect(next(tmp_path.rglob("*.sqlite")))) as connection, connection:
+        rows = connection.execute("SELECT cohort, sample, episode FROM turns").fetchall()
+        for cohort, sample, episode in rows:
+            fields = json.loads(episode)
+            for transition in fields["transitions"]:
+                transition["action"].pop("loop_passes")
+            connection.execute("UPDATE turns SET episode=? WHERE cohort=? AND sample=?",
+                               (json.dumps(fields), cohort, sample))
+    assert counting.episodes(snapshot, [Task("31")], GROUPS) == live
 
 
 def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_path):
@@ -157,7 +172,7 @@ def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_pat
     alike (row 17694: the padding refused the journal's write)."""
     import json
 
-    from dew.objectives.rl.records import draw_record, record_json
+    from dew.objectives.rl.records import draw_record, episode_from_record, record_json
 
     sampling = replace(SAMPLING, head=4)
     trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)), sampling=sampling)
@@ -167,3 +182,9 @@ def test_a_journaled_heads_absent_entries_are_written_null_and_read_back(tmp_pat
     action = episodes[0].transitions[0].action
     assert action.head_ids is not None and -1 in {index for row in action.head_ids for index in row}
     assert draw_record(json.loads(record_json(action)), sampling) == action
+    # A tool's own JSON naming head fields beside the draws, a flat list and nested nulls among them, kept as
+    # it is (its review: every mapping holding them was read as a draw's).
+    opaque = {"head_ids": [1, 2], "head_log_probs": [0.5, 0.25],
+              "nested": {"head_ids": [[None]], "head_log_probs": [[None]]}}
+    marked = replace(episodes[0], initial=replace(episodes[0].initial, request=opaque))
+    assert episode_from_record(json.loads(record_json(marked))) == marked

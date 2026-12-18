@@ -14,7 +14,7 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
@@ -348,6 +348,15 @@ class EpisodeProgress:
                        self.status, self.detail, self.reward, _binding_id=binding_id)
 
 
+def _counted(draw: Draw, loop_passes: int | None) -> Draw:
+    """`draw`, recovered from a cohort's journal, at the count of passes the cohort was verified to draw at
+    (`loop_passes`) where it states none: a journal written before draws stated their count holds them at
+    none (row 17699's review); a cohort at every pass keeps them so."""
+    if loop_passes is None or draw.loop_passes is not None:
+        return draw
+    return replace(draw, loop_passes=loop_passes)
+
+
 def _halted(slot: EpisodeProgress) -> None:
     """Abort the cohort at an explicit error or cancellation, instead of sampling another turn."""
     if slot.status in (EpisodeStatus.ERROR, EpisodeStatus.CANCELLED):
@@ -454,11 +463,13 @@ class EpisodeCollector:
             slot.invoke(run.save, slot.episode(policy_step, binding), slot.pending, snapshot)
 
     def _open(self, slots: list[EpisodeProgress], stack: ExitStack, run: JournalRun | None,
-              policy_step: int, binding: str) -> None:
+              policy_step: int, binding: str, loop_passes: int | None) -> None:
         """Enter every slot's environment and put it at its starting observation.
 
         A journalled slot with a saved turn restores that snapshot instead
-        of resetting, so a resumed cohort never repeats a completed call.
+        of resetting, so a resumed cohort never repeats a completed call; its
+        draws at the count of passes the cohort was verified to draw at
+        (`loop_passes`) where they state none (`_counted`).
         """
         for slot in slots:
             slot.environment = slot.invoke(
@@ -475,8 +486,11 @@ class EpisodeCollector:
                     raise TypeError("EpisodeJournal requires get_state/set_state on the environment")
                 slot.invoke(slot.environment.set_state, saved.snapshot)
                 episode = saved.episode
-                slot.initial, slot.transitions = episode.initial, list(episode.transitions)
-                slot.pending, slot.reward = saved.pending, episode.reward
+                slot.initial = episode.initial
+                slot.transitions = [replace(transition, action=_counted(transition.action, loop_passes))
+                                    for transition in episode.transitions]
+                slot.pending = None if saved.pending is None else _counted(saved.pending, loop_passes)
+                slot.reward = episode.reward
                 slot.observation = (
                     episode.transitions[-1].observation if episode.transitions else episode.initial
                 )
@@ -688,7 +702,8 @@ class EpisodeCollector:
         the slots are verified once the loop ends.
         """
         with ExitStack() as stack:
-            agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id))
+            agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id,
+                                                      counted_by.get("loop_passes")))
             for turn in range(self.max_turns):
                 inputs = agreed("episode context preparation",
                                 lambda turn=turn: self._inputs(slots, turn, sampling.pad))
