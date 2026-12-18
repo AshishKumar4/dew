@@ -201,7 +201,8 @@ def test_a_reads_meaning_forms_each_weight_rows_terms_once():
     terms and bias formed once, by products over the weight rows alone, its rows reading them broadcast; no
     product over the tokens' rows (row 17674 review: the weights spread to every row contracted the tables at
     the tokens' count)."""
-    lead = (4, 64)
+    # More tokens than a table's features, so a table's own products ([D, r]) are no token's.
+    lead = (8, 128)
     values, at, operands = _operands("anchored", lead=lead, width=256, sources=3)
 
     def loss(values, at, queries, bias, known):
@@ -260,7 +261,7 @@ def test_a_reads_shares_each_hold_every_walk_they_emit_within_a_threads_register
 
     with generation.assumed("sm103"):
         budget = rows.column_tiles()
-    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, True, False)
+    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, scaled=True, stream=False)
 
     def walk_of(tile) -> rows.ColumnWalk:
         partial = 2 if read.n - 1 in tile.sources else 0
