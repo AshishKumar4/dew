@@ -1762,7 +1762,7 @@ class CausalTransformer(LinearProducts):
         streams = x.streams if isinstance(x, Carried) else x
         assert self.scope is not None, "a bound decoder's stack"
         opened = self.scope.mutable
-        with generation.routes(alone=True):
+        with generation.probing():
             output = jax.eval_shape(lambda held: layer.apply(
                 held, x, mutable=opened, rngs={'params': jax.random.key(0)},
                 train=train, decode=decode,

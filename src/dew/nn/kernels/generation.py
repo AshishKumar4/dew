@@ -825,6 +825,19 @@ def routes(*, alone: bool = False) -> Iterator[list[Route]]:
         collected.found = []
 
 
+@contextlib.contextmanager
+def probing() -> Iterator[list[Route]]:
+    """A block tracing a call only to read it (its routes, declarations or types, its trace discarded): the
+    routes it selects its own (`routes`' `alone`), yielded; its launches no program's, none recorded as seen
+    (`KERNEL_SEEN`) nor bound into a block reading the calls a program's traces bind (`KERNEL_BOUND`), the
+    program's own trace binding each it emits. Every shape-only probe of a dispatch's (a capability, a held
+    decision, a fused product's discovery, a layer's types) runs so."""
+    from dew import _cache
+
+    with routes(alone=True) as found, _cache.KERNEL_SEEN(None), _cache.KERNEL_BOUND(None):
+        yield found
+
+
 def route_marks() -> tuple[tuple[_Routes, int], ...]:
     """Each open `routes` block's collection beside how many routes it holds now: where a trace that may be
     abandoned begins (`withdrawn`)."""

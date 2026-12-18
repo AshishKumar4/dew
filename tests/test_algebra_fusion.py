@@ -332,6 +332,31 @@ def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_i
     assert again and both == first + again, (first, again, both)
 
 
+def test_a_biased_projection_traced_within_a_block_reading_its_bindings_binds_its_one_launch():
+    """A Dense layer's biased projection (Dew's, its bias in the template's epilogue on an assumed H100,
+    `projections.bias_hook`) traced cold within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`) binds and records one call, its launch's: the capability query asking whether
+    the launch takes the bias (`gemm.epilogue_capable`) a probe, which binds and records nothing
+    (`generation.probing`)."""
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    bf16 = jnp.bfloat16
+    layer = Dense(320, dtype=bf16, param_dtype=bf16)
+
+    def biased(x, kernel, bias):
+        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)
+
+    types = (jax.ShapeDtypeStruct((640, 384), bf16), jax.ShapeDtypeStruct((384, 320), bf16),
+             jax.ShapeDtypeStruct((320,), bf16))
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with grouped_matmul.weighed() as calls, tuning.seen() as launched:
+            jax.make_jaxpr(biased)(*types)
+            bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert len(bound) == len(emitted) == 1, (bound, emitted)
+
+
 def test_a_region_written_within_one_weighing_is_the_one_written_within_another():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100), its program traced anew within each of two weighings (`grouped_matmul.weighed_facts`, two

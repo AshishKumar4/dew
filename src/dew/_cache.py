@@ -851,16 +851,6 @@ def bound_apart() -> Iterator[list]:
     found.extend(calls)
 
 
-@contextlib.contextmanager
-def probing() -> Iterator[None]:
-    """A block tracing a program only to read it (its declarations, routes or types, its trace discarded):
-    its launches are no program's, so it records none as seen (`KERNEL_SEEN`) and binds none into a block
-    reading the calls a program's traces bind (`KERNEL_BOUND`), the program's own trace binding each it
-    emits (`dew.nn.kernels.fused_gemm`'s discovery and analysis, a tuning candidate's trace)."""
-    with KERNEL_SEEN(None), KERNEL_BOUND(None):
-        yield
-
-
 def bind_again(bound: tuple) -> None:
     """The calls a trace accepted where a program is written bound apart (`bound_apart`), bound into the block
     reading the calls its traces bind here."""
