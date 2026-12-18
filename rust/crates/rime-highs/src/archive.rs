@@ -1,17 +1,33 @@
-//! Authenticated HiGHS source-archive cache resolver shared by `build.rs` and unit tests.
+//! Authenticated HiGHS source-archive cache resolver and CMake output invalidator shared by
+//! `build.rs` and unit tests.
 //!
-//! Caches ONLY the compressed tarball `highs-<commit>.tar.gz`, verifies its FIPS 180-4 SHA-256
-//! against the pinned digest on EVERY cold and warm build (refusing symlinks and mismatches
-//! loudly), ignores any legacy unpacked directory under the shared cache root, and always extracts
-//! a fresh source tree into Cargo's isolated `$OUT_DIR/highs-src`.
+//! Caches ONLY the compressed tarball `highs-<commit>.tar.gz`, opens it handle-relative with
+//! no-follow via `rime_fs`, stream-verifies its FIPS 180-4 SHA-256 under a strict size bound into
+//! an exclusively owned `rime_fs::PrivateTempDir` (never following symlinks, never copying a full
+//! archive for SHA padding, and never using predictable shared download paths), publishes newly
+//! fetched archives atomically via `rime_fs::write_atomic_under`, ignores any legacy unpacked
+//! directory under the shared cache root, and extracts into a digest-namespaced directory inside
+//! Cargo's isolated `$OUT_DIR`.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Minimal pure-Rust FIPS 180-4 SHA-256 (avoids OS-specific `sha256sum`/`shasum` tooling and extra deps).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+use rime_fs::{FsError, PrivateTempDir};
+
+/// Strict upper bound on a HiGHS source archive (`64 MiB`; pinned upstream tarball is ~4 MiB).
+pub(crate) const MAX_HIGHS_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Streaming pure-Rust FIPS 180-4 SHA-256 (zero external deps, zero full-file padding copy).
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -24,20 +40,20 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.as_chunks::<64>().0 {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             *word = u32::from_be_bytes([
@@ -55,8 +71,8 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for (&k_i, &w_i) in K.iter().zip(&w) {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
+        for (&k_i, &w_i) in Self::K.iter().zip(&w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = hh
@@ -76,55 +92,221 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *slot = slot.wrapping_add(delta);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            let take = need.min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let blk = self.block;
+                Self::compress(&mut self.state, &blk);
+                self.block_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.state, chunk);
+        }
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
+        }
     }
-    out
+
+    pub(crate) fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..].fill(0);
+            let blk = self.block;
+            Self::compress(&mut self.state, &blk);
+            self.block.fill(0);
+        } else {
+            self.block[self.block_len..56].fill(0);
+        }
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.block;
+        Self::compress(&mut self.state, &blk);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
 }
 
-fn verify_regular_archive(path: &Path, expected_sha256: &str) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed inspecting cached archive {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Digest-namespaced source directory name inside `$OUT_DIR` so distinct archive pins never share
+/// a CMake source pathname.
+pub(crate) fn digest_src_dir(out_dir: &Path, expected_sha256: &str) -> PathBuf {
+    let tag: String = expected_sha256
+        .chars()
+        .take(16)
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    out_dir.join(format!("highs-src-{tag}"))
+}
+
+/// Invalidates CMake's build/install outputs inside `out_dir` whenever the pinned commit, archive
+/// digest, target triple, or toolchain environment changes (preventing stale `.o`/`.a`/header
+/// reuse when a shared Cargo `target` directory persists across pin changes with older mtimes).
+pub(crate) fn invalidate_cmake_outputs_if_stale(
+    out_dir: &Path,
+    target: &str,
+    commit: &str,
+    expected_sha256: &str,
+    env_pairs: &[(&str, &str)],
+) -> Result<bool, String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create HiGHS out_dir {}: {e}", out_dir.display()))?;
+    let mut stamp = String::new();
+    stamp.push_str("HIGHS_COMMIT=");
+    stamp.push_str(commit);
+    stamp.push('\n');
+    stamp.push_str("HIGHS_ARCHIVE_SHA256=");
+    stamp.push_str(expected_sha256);
+    stamp.push('\n');
+    stamp.push_str("TARGET=");
+    stamp.push_str(target);
+    stamp.push('\n');
+    for &(key, val) in env_pairs {
+        stamp.push_str(key);
+        stamp.push('=');
+        stamp.push_str(val);
+        stamp.push('\n');
+    }
+    let stamp_path = out_dir.join("rime_highs_toolchain.stamp");
+    let prev = fs::read_to_string(&stamp_path).unwrap_or_default();
+    if prev == stamp {
+        return Ok(false);
+    }
+    for rel in ["build", "lib", "lib64", "include", "highs-src"] {
+        let p = out_dir.join(rel);
+        if p.exists() {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+    let _ = fs::remove_file(out_dir.join("highs_abi_check.c"));
+    if let Ok(entries) = fs::read_dir(out_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with("highs-src-")
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    fs::write(&stamp_path, stamp)
+        .map_err(|e| format!("write HiGHS build stamp {}: {e}", stamp_path.display()))?;
+    Ok(true)
+}
+
+/// Streams an already-opened no-follow regular file handle into `dst_path` while computing its
+/// SHA-256 and enforcing `max_bytes` before and during reading (zero full-file RAM copy).
+fn stream_verify_handle_to_file(
+    mut src: File,
+    display_src: &Path,
+    expected_sha256: &str,
+    max_bytes: usize,
+    dst_path: &Path,
+) -> Result<(), String> {
+    let meta = src
+        .metadata()
+        .map_err(|e| format!("failed inspecting archive handle {}: {e}", display_src.display()))?;
+    if !meta.is_file() {
         return Err(format!(
-            "cached HiGHS archive {} must be a regular file (refusing symlink/directory)",
-            path.display()
+            "cached HiGHS archive {} must be a regular file (refusing non-regular entry)",
+            display_src.display()
         ));
     }
-    let bytes =
-        fs::read(path).map_err(|e| format!("failed reading archive {}: {e}", path.display()))?;
-    let got_sha = sha256_hex(&bytes);
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "HiGHS archive {} exceeds maximum size ({} > {max_bytes} bytes)",
+            display_src.display(),
+            meta.len()
+        ));
+    }
+    let mut dst = File::create(dst_path).map_err(|e| {
+        format!(
+            "create staged HiGHS archive {}: {e}",
+            dst_path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: usize = 0;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading archive {}: {e}", display_src.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            drop(dst);
+            let _ = fs::remove_file(dst_path);
+            return Err(format!(
+                "HiGHS archive {} exceeds maximum size ({total} > {max_bytes} bytes)",
+                display_src.display()
+            ));
+        }
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n]).map_err(|e| {
+            format!(
+                "write staged HiGHS archive {}: {e}",
+                dst_path.display()
+            )
+        })?;
+    }
+    dst.flush()
+        .map_err(|e| format!("flush staged HiGHS archive {}: {e}", dst_path.display()))?;
+    let got_sha = hasher.finalize_hex();
     if got_sha != expected_sha256 {
+        drop(dst);
+        let _ = fs::remove_file(dst_path);
         return Err(format!(
             "HiGHS archive {} SHA-256 mismatch: expected {expected_sha256}, got {got_sha}",
-            path.display()
+            display_src.display()
         ));
     }
-    Ok(bytes)
+    Ok(())
 }
 
-/// Resolves the SHA-256-verified HiGHS source archive under `cache_root` (fetching via `fetch`
-/// only when absent) and extracts a fresh isolated source tree into `out_dir/highs-src`.
+/// Resolves the SHA-256-verified HiGHS source archive under `cache_root` using handle-relative
+/// no-follow I/O (`rime_fs`), downloads into an exclusively owned private stage when absent,
+/// publishes verified bytes atomically into `cache_root`, and extracts into a digest-namespaced
+/// source tree under `out_dir`.
 ///
 /// Returns `(cached_archive_path, extracted_src_dir)`.
-pub(crate) fn resolve_verified_archive<F>(
+pub(crate) fn resolve_verified_archive_bounded<F>(
     cache_root: &Path,
     out_dir: &Path,
     commit: &str,
     top_dir: &str,
     expected_sha256: &str,
+    max_bytes: usize,
     fetch: F,
 ) -> Result<(PathBuf, PathBuf), String>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
-    // Sanity-check pure-Rust SHA-256 against NIST "abc" vector before trusting verification.
     if sha256_hex(b"abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
         return Err("internal SHA-256 self-check failed".to_owned());
     }
@@ -138,79 +320,133 @@ where
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create HiGHS out_dir {}: {e}", out_dir.display()))?;
 
-    let cached_archive = cache_root.join(format!("highs-{commit}.tar.gz"));
-    let verified_bytes = match fs::symlink_metadata(&cached_archive) {
-        Ok(_) => verify_regular_archive(&cached_archive, expected_sha256)?,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let pid = std::process::id();
-            let tmp_archive = cache_root.join(format!("highs-{commit}.{pid}.tar.gz.tmp"));
-            let _ = fs::remove_file(&tmp_archive);
-            fetch(&tmp_archive)?;
-            let bytes = match verify_regular_archive(&tmp_archive, expected_sha256) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let _ = fs::remove_file(&tmp_archive);
-                    return Err(err);
-                }
-            };
-            if fs::rename(&tmp_archive, &cached_archive).is_err() {
-                let _ = fs::remove_file(&tmp_archive);
-                verify_regular_archive(&cached_archive, expected_sha256)?
-            } else {
-                bytes
+    let stage = PrivateTempDir::new_in(out_dir, "highs-stage")
+        .map_err(|e| format!("create private HiGHS staging dir in {}: {e}", out_dir.display()))?;
+    let verified_tar = stage.path().join("verified.tar.gz");
+    let archive_name = format!("highs-{commit}.tar.gz");
+    let archive_rel = Path::new(&archive_name);
+    let cached_archive = cache_root.join(archive_rel);
+
+    match rime_fs::open_regular_under(cache_root, archive_rel) {
+        Ok(file) => {
+            stream_verify_handle_to_file(
+                file,
+                &cached_archive,
+                expected_sha256,
+                max_bytes,
+                &verified_tar,
+            )?;
+        }
+        Err(FsError::NotFound(_)) => {
+            // Download into an exclusively owned private directory inside `out_dir` (never a
+            // predictable PID-only path in shared `cache_root`), stream-verify on a no-follow
+            // handle, then publish atomically into `cache_root`.
+            let fetch_dir = PrivateTempDir::new_in(out_dir, "highs-fetch").map_err(|e| {
+                format!("create private HiGHS download dir in {}: {e}", out_dir.display())
+            })?;
+            let download_rel = Path::new("download.tar.gz");
+            let download_path = fetch_dir.path().join(download_rel);
+            fetch(&download_path)?;
+            let dl_file = rime_fs::open_regular_under(fetch_dir.path(), download_rel).map_err(
+                |e| {
+                    format!(
+                        "downloaded HiGHS archive {} refused: {e}",
+                        download_path.display()
+                    )
+                },
+            )?;
+            stream_verify_handle_to_file(
+                dl_file,
+                &download_path,
+                expected_sha256,
+                max_bytes,
+                &verified_tar,
+            )?;
+            // Publish verified bytes atomically into the shared cache via `rime_fs`.
+            let verified_bytes = rime_fs::read_regular_under(
+                stage.path(),
+                Path::new("verified.tar.gz"),
+                Some(max_bytes),
+            )
+            .map_err(|e| format!("read staged verified HiGHS archive: {e}"))?;
+            if let Err(pub_err) =
+                rime_fs::write_atomic_under(cache_root, archive_rel, &verified_bytes)
+            {
+                // If another concurrent builder raced to publish, accept only if the cached file
+                // itself passes handle-bound no-follow verification.
+                let raced = rime_fs::open_regular_under(cache_root, archive_rel).map_err(|e| {
+                    format!(
+                        "publish cached HiGHS archive {} failed ({pub_err}) and re-open failed: {e}",
+                        cached_archive.display()
+                    )
+                })?;
+                stream_verify_handle_to_file(
+                    raced,
+                    &cached_archive,
+                    expected_sha256,
+                    max_bytes,
+                    &verified_tar,
+                )?;
             }
         }
         Err(err) => {
             return Err(format!(
-                "failed inspecting cached archive {}: {err}",
+                "cached HiGHS archive {} refused (must be a regular file under non-symlink root): {err}",
                 cached_archive.display()
             ));
         }
-    };
+    }
 
-    // Always unpack the exact SHA-256-verified bytes inside Cargo's isolated `$OUT_DIR`,
-    // eliminating both shared-cache TOCTOU races and any trust in unpacked cache directories.
-    let pid = std::process::id();
-    let stage = out_dir.join(format!("highs-stage-{pid}"));
-    let src_dir = out_dir.join("highs-src");
-    let _ = fs::remove_dir_all(&stage);
-    let _ = fs::remove_dir_all(&src_dir);
-    fs::create_dir_all(&stage)
-        .map_err(|e| format!("create HiGHS staging dir {}: {e}", stage.display()))?;
-    let verified_tar = stage.join("verified.tar.gz");
-    fs::write(&verified_tar, &verified_bytes).map_err(|e| {
-        let _ = fs::remove_dir_all(&stage);
-        format!("write verified HiGHS archive {}: {e}", verified_tar.display())
-    })?;
+    let src_dir = digest_src_dir(out_dir, expected_sha256);
+    if src_dir.exists() {
+        let _ = fs::remove_dir_all(&src_dir);
+    }
 
     let tar_status = Command::new("tar")
         .arg("-xzf")
         .arg(&verified_tar)
         .arg("-C")
-        .arg(&stage)
+        .arg(stage.path())
         .status()
         .map_err(|e| format!("invoke tar to unpack HiGHS archive: {e}"))?;
     let _ = fs::remove_file(&verified_tar);
     if !tar_status.success() {
-        let _ = fs::remove_dir_all(&stage);
         return Err(format!(
             "tar failed unpacking verified HiGHS archive {} (status={tar_status})",
             cached_archive.display()
         ));
     }
 
-    let unpacked = stage.join(top_dir);
+    let unpacked = stage.path().join(top_dir);
     if !unpacked.join("CMakeLists.txt").is_file() {
-        let _ = fs::remove_dir_all(&stage);
         return Err(format!(
             "unpacked HiGHS archive missing CMakeLists.txt at {}",
             unpacked.display()
         ));
     }
-    fs::rename(&unpacked, &src_dir).map_err(|e| {
-        let _ = fs::remove_dir_all(&stage);
-        format!("publish isolated HiGHS source {}: {e}", src_dir.display())
-    })?;
-    let _ = fs::remove_dir_all(&stage);
+    fs::rename(&unpacked, &src_dir)
+        .map_err(|e| format!("publish isolated HiGHS source {}: {e}", src_dir.display()))?;
     Ok((cached_archive, src_dir))
+}
+
+pub(crate) fn resolve_verified_archive<F>(
+    cache_root: &Path,
+    out_dir: &Path,
+    commit: &str,
+    top_dir: &str,
+    expected_sha256: &str,
+    fetch: F,
+) -> Result<(PathBuf, PathBuf), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    resolve_verified_archive_bounded(
+        cache_root,
+        out_dir,
+        commit,
+        top_dir,
+        expected_sha256,
+        MAX_HIGHS_ARCHIVE_BYTES,
+        fetch,
+    )
 }

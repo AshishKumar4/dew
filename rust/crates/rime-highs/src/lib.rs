@@ -734,7 +734,8 @@ mod tests {
         fs::write(legacy_dir.join(".rime_ready"), b"ok\n").unwrap();
         fs::write(legacy_dir.join("src/interfaces/highs_c_api.cpp"), "// legacy tampered!\n").unwrap();
 
-        // 1. Cold fetch verifies archive, caches `.tar.gz`, ignores legacy unpacked dir, extracts into `$OUT_DIR/highs-src`.
+        // 1. Cold fetch verifies archive handle-bound, caches `.tar.gz`, ignores legacy unpacked dir,
+        //    and extracts into digest-namespaced `$OUT_DIR/highs-src-<sha16>`.
         let mut fetches = 0usize;
         let (cached_path, cold_src) = archive::resolve_verified_archive(
             &cache_root,
@@ -749,13 +750,13 @@ mod tests {
         )
         .expect("cold archive resolution");
         assert_eq!(fetches, 1);
-        assert_eq!(cold_src, out_cold.join("highs-src"));
+        assert_eq!(cold_src, archive::digest_src_dir(&out_cold, &expected_sha));
         assert_eq!(
             fs::read_to_string(cold_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
             "// authentic HiGHS source\n"
         );
 
-        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly into new `$OUT_DIR/highs-src`.
+        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly.
         let (_, warm_src) = archive::resolve_verified_archive(
             &cache_root,
             &out_warm,
@@ -770,7 +771,20 @@ mod tests {
             "// authentic HiGHS source\n"
         );
 
-        // 3. Tampering cached `.tar.gz` with mutated C++ source (identical LICENSE.txt) is refused
+        // 3. Oversized cached archive is refused before reading past the bound.
+        let err = archive::resolve_verified_archive_bounded(
+            &cache_root,
+            &out_tampered,
+            commit,
+            top_dir,
+            &expected_sha,
+            16,
+            |_| Err("oversized cache must refuse loudly, not refetch".to_owned()),
+        )
+        .expect_err("archive exceeding max_bytes must fail");
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+
+        // 4. Tampering cached `.tar.gz` with mutated C++ source (identical LICENSE.txt) is refused
         //    loudly BEFORE extraction so mutated bytes can never compile under the pin.
         fs::copy(&bad_tar, &cached_path).unwrap();
         let err = archive::resolve_verified_archive(
@@ -783,9 +797,9 @@ mod tests {
         )
         .expect_err("tampered cached archive must fail SHA-256 verification");
         assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
-        assert!(!out_tampered.join("highs-src").exists());
+        assert!(!archive::digest_src_dir(&out_tampered, &expected_sha).exists());
 
-        // 4. Symlink at the cached archive slot is refused even if it points to the authentic tarball.
+        // 5. Symlink at the cached archive slot is refused even if it points to the authentic tarball.
         #[cfg(unix)]
         {
             fs::remove_file(&cached_path).unwrap();
@@ -801,6 +815,130 @@ mod tests {
             .expect_err("symlinked cached archive must be rejected");
             assert!(err.contains("regular file"), "unexpected error: {err}");
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_pin_cmake_fixture_relinks_second_pin_despite_older_source_mtime() {
+        use std::fs;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("rime_highs_twopin_cmake_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let cache_root = base.join("cache");
+        let shared_out = base.join("shared_out");
+        let stage_p1 = base.join("stage_p1");
+        let stage_p2 = base.join("stage_p2");
+        let top_dir = "HiGHS-pin";
+
+        let make_pin_archive = |stage: &std::path::Path,
+                                ret_code: i32,
+                                old_mtime: bool,
+                                out_tar: &std::path::Path| {
+            let root = stage.join(top_dir);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join("CMakeLists.txt"),
+                concat!(
+                    "cmake_minimum_required(VERSION 3.15)\n",
+                    "project(pin_fixture C)\n",
+                    "add_library(pin_fixture STATIC pin_impl.c)\n",
+                    "add_executable(pin_driver main.c)\n",
+                    "target_link_libraries(pin_driver PRIVATE pin_fixture)\n",
+                ),
+            )
+            .unwrap();
+            let impl_path = root.join("pin_impl.c");
+            fs::write(
+                &impl_path,
+                format!("int rime_pin_value(void) {{ return {ret_code}; }}\n"),
+            )
+            .unwrap();
+            let main_path = root.join("main.c");
+            fs::write(
+                &main_path,
+                "int rime_pin_value(void);\nint main(void) { return rime_pin_value(); }\n",
+            )
+            .unwrap();
+            if old_mtime {
+                // Force Pin 2's source mtimes to year 2000 (strictly older than Pin 1's `.o`/`.a`).
+                for p in [&impl_path, &main_path, &root.join("CMakeLists.txt")] {
+                    let st = Command::new("touch")
+                        .args(["-t", "200001010000"])
+                        .arg(p)
+                        .status()
+                        .expect("touch must run");
+                    assert!(st.success(), "touch failed: {st}");
+                }
+            }
+            let st = Command::new("tar")
+                .arg("-czf")
+                .arg(out_tar)
+                .arg("-C")
+                .arg(stage)
+                .arg(top_dir)
+                .status()
+                .expect("tar must run");
+            assert!(st.success(), "tar failed: {st}");
+        };
+
+        let tar_p1 = base.join("pin1.tar.gz");
+        let tar_p2 = base.join("pin2.tar.gz");
+        make_pin_archive(&stage_p1, 101, false, &tar_p1);
+        make_pin_archive(&stage_p2, 202, true, &tar_p2);
+        let sha_p1 = archive::sha256_hex(&fs::read(&tar_p1).unwrap());
+        let sha_p2 = archive::sha256_hex(&fs::read(&tar_p2).unwrap());
+        assert_ne!(sha_p1, sha_p2);
+
+        let build_and_run_pin = |commit: &str, sha: &str, tar_src: &std::path::Path| -> i32 {
+            archive::invalidate_cmake_outputs_if_stale(
+                &shared_out,
+                "host-fixture",
+                commit,
+                sha,
+                &[],
+            )
+            .expect("invalidate_cmake_outputs_if_stale");
+            let (_, src_dir) = archive::resolve_verified_archive(
+                &cache_root,
+                &shared_out,
+                commit,
+                top_dir,
+                sha,
+                |dst| fs::copy(tar_src, dst).map(|_| ()).map_err(|e| e.to_string()),
+            )
+            .expect("resolve_verified_archive");
+            let build_dir = shared_out.join("build");
+            let cfg = Command::new("cmake")
+                .arg("-S")
+                .arg(&src_dir)
+                .arg("-B")
+                .arg(&build_dir)
+                .arg("-DCMAKE_BUILD_TYPE=Release")
+                .status()
+                .expect("cmake configure");
+            assert!(cfg.success(), "cmake configure failed: {cfg}");
+            let bld = Command::new("cmake")
+                .arg("--build")
+                .arg(&build_dir)
+                .status()
+                .expect("cmake build");
+            assert!(bld.success(), "cmake build failed: {bld}");
+            let exe = if cfg!(windows) {
+                build_dir.join("Release").join("pin_driver.exe")
+            } else {
+                build_dir.join("pin_driver")
+            };
+            let run = Command::new(&exe).status().expect("run linked pin_driver");
+            run.code().expect("exit code")
+        };
+
+        assert_eq!(build_and_run_pin("pin1", &sha_p1, &tar_p1), 101);
+        // Pin 2 reuses the exact same `shared_out` with year-2000 source mtimes; invalidation +
+        // digest-namespaced source dir MUST compile and link Pin 2 (`202`), never Pin 1 (`101`).
+        assert_eq!(build_and_run_pin("pin2", &sha_p2, &tar_p2), 202);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -130,21 +130,24 @@ fn invalidate_stale_cmake_build(target: &str, out_dir: &Path) {
         format!("CC_{target_us}"),
         format!("CXX_{target_us}"),
     ];
-    let mut stamp = String::new();
-    for key in &env_keys {
+    let mut env_vals: Vec<(String, String)> = Vec::with_capacity(env_keys.len());
+    for key in env_keys {
         println!("cargo:rerun-if-env-changed={key}");
-        let val = env::var(key).unwrap_or_default();
-        stamp.push_str(key);
-        stamp.push('=');
-        stamp.push_str(&val);
-        stamp.push('\n');
+        let val = env::var(&key).unwrap_or_default();
+        env_vals.push((key, val));
     }
-    let stamp_path = out_dir.join("rime_highs_toolchain.stamp");
-    let prev = fs::read_to_string(&stamp_path).unwrap_or_default();
-    if prev != stamp {
-        let _ = fs::remove_dir_all(out_dir.join("build"));
-        let _ = fs::write(&stamp_path, stamp);
-    }
+    let pairs: Vec<(&str, &str)> = env_vals
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    archive::invalidate_cmake_outputs_if_stale(
+        out_dir,
+        target,
+        HIGHS_COMMIT,
+        HIGHS_ARCHIVE_SHA256,
+        &pairs,
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 fn verify_highs_license(src_dir: &Path) {

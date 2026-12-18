@@ -377,18 +377,11 @@ impl MilpSession {
         let mut telemetry = VerdictTelemetry::default();
 
         while let Some(step) = self.next_step()? {
-            let cached_probe = match (cache, identity.as_ref()) {
-                (Some(store), Some(id)) => {
-                    let key = verdict_cache_key(step, id);
-                    let lookup = store.read(&key, step.width);
-                    Some((store, key, lookup))
-                }
-                _ => None,
-            };
-
+            let mut writeback: Option<(&dyn VerdictCache, [u8; 32])> = None;
             let mut refused_cached = false;
-            if let Some((_, _, lookup)) = &cached_probe {
-                match lookup {
+            if let (Some(store), Some(id)) = (cache, identity.as_ref()) {
+                let key = verdict_cache_key(step, id);
+                match store.read(&key, step.width) {
                     VerdictLookup::Held(cached) => {
                         if self
                             .submit_solution(
@@ -402,7 +395,7 @@ impl MilpSession {
                             continue;
                         }
                         // Cached verdict failed primal/DAG replay (`submit_solution` left
-                        // `self.pending_step` untouched). Count refusal and solve fresh.
+                        // `self.pending_step` untouched). Drop `cached` before solving fresh.
                         refused_cached = true;
                     }
                     VerdictLookup::Refused => {
@@ -410,6 +403,7 @@ impl MilpSession {
                     }
                     VerdictLookup::Missing => {}
                 }
+                writeback = Some((store, key));
             }
 
             if refused_cached {
@@ -427,7 +421,7 @@ impl MilpSession {
                 oracle.solve(problem, options).map_err(map_milp_error)?
             };
             self.submit_solution(fresh.objective, &fresh.col_values, fresh.dual_bound)?;
-            if let Some((store, key, _)) = cached_probe {
+            if let Some((store, key)) = writeback {
                 store.write(&key, &fresh);
             }
         }

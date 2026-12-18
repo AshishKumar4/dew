@@ -278,14 +278,27 @@ def _pack_traced_region(fn, avals, target):
 
 def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
     import os
+    import subprocess
     import threading
 
-    store_root = tmp_path / "gil_detach_verdicts"
-    verdicts_dir = store_root / stored.VERDICTS
+    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
     done = threading.Event()
     worker_out: list[dict[str, object]] = []
     worker_errors: list[BaseException] = []
-    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
+    fifo_path = tmp_path / "highs_gil_handshake.fifo"
+    tripped_path = tmp_path / "watchdog_tripped"
+    done_path = tmp_path / "worker_done"
+    os.mkfifo(fifo_path)
+
+    # Bounded external unblocker: fires only if the worker stalls or holds the GIL past 10s so a
+    # broken no-detach build fails deterministically instead of hanging pytest.
+    watchdog = subprocess.Popen(
+        [
+            "sh", "-c",
+            'sleep 10; : > "$2"; while [ ! -f "$3" ]; do cat "$1" >/dev/null 2>&1; done',
+            "_", str(fifo_path), str(tripped_path), str(done_path),
+        ]
+    )
 
     def _bg_exact_extract() -> None:
         try:
@@ -294,38 +307,53 @@ def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
                     nodes, seeds, root_bindings, eqs, depth, admitted, target, "fused",
                     leaves, params, root_name="main", exact=True, exact_step_budget=0,
                     also_extract_stable=True, literals=lits, expected_roots=exp,
-                    verdict_writable_dir=str(store_root),
+                    oracle_options=[("output_flag", True), ("log_file", str(fifo_path))],
                 )
             )
         except BaseException as exc:
             worker_errors.append(exc)
         finally:
+            done_path.write_bytes(b"1")
             done.set()
+            try:
+                os.close(os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
 
     worker = threading.Thread(target=_bg_exact_extract)
-    worker.start()
-    observed_counts: set[int] = set()
-    while not done.is_set():
+    step_logs: list[bytes] = []
+    mid_call_acks = 0
+    try:
+        worker.start()
+        # Each HiGHS step opens `fifo_path` for writing and blocks in the kernel until this
+        # foreground thread acquires the GIL and opens `fifo_path` to read. Unblocking step 2
+        # after step 1 hits EOF is impossible unless this single native call released the GIL.
+        while not done.is_set() and not tripped_path.exists():
+            with open(fifo_path, "rb") as reader:
+                chunk = reader.read()
+            if chunk:
+                step_logs.append(chunk)
+                if not done.is_set():
+                    mid_call_acks += 1
+    finally:
+        watchdog.terminate()
         try:
-            with os.scandir(verdicts_dir) as entries:
-                count = sum(1 for entry in entries if entry.name.endswith(".bin"))
-        except FileNotFoundError:
-            count = 0
-        observed_counts.add(count)
-    worker.join(timeout=60.0)
+            watchdog.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            watchdog.kill()
+            watchdog.wait()
+    worker.join(timeout=15.0)
+    assert not worker.is_alive(), "native extraction worker hung past bounded join timeout"
+    assert not tripped_path.exists(), (
+        "bounded watchdog tripped: foreground thread could not acquire GIL to acknowledge "
+        "intermediate HiGHS steps inside the single native extraction"
+    )
     assert not worker_errors, worker_errors
     assert len(worker_out) == 1
-    out = worker_out[0]
-    assert decode_checked_dag(out["dag"]) is not None
-    final_bins = sorted(verdicts_dir.glob("*.bin"))
-    total_verdicts = len(final_bins)
-    assert total_verdicts >= 2
-    assert out["verdict_telemetry"]["solved"] == total_verdicts
-    # Observing `0 < c < total_verdicts` is impossible unless this single native call released
-    # the GIL between publishing earlier and later verdicts inside the extraction.
-    assert any(0 < c < total_verdicts for c in observed_counts), (
-        f"foreground thread never ran mid-extraction: "
-        f"observed={sorted(observed_counts)}, total={total_verdicts}"
+    assert decode_checked_dag(worker_out[0]["dag"]) is not None
+    assert len(step_logs) >= 2 and mid_call_acks >= 1, (
+        f"expected >=2 acknowledged HiGHS steps mid-extraction, "
+        f"got steps={len(step_logs)}, mid_call_acks={mid_call_acks}"
     )
 
 
