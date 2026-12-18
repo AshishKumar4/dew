@@ -97,7 +97,7 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     (a mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a
     side follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's
     parts."""
-    if hook.fn is None:
+    if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
     *lead, parts, width = hook.sides[first].value.shape
@@ -113,7 +113,7 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
         return value if kind == "tile" else value[..., None]
 
     def formed(*values):
-        return jnp.stack(hook.fn(*map(read, values, kinds)), axis=-2)
+        return jnp.stack(mix(*map(read, values, kinds)), axis=-2)
 
     for _ in lead[:-1]:
         formed = jax.vmap(formed)
