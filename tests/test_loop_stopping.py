@@ -149,6 +149,44 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     assert not list(unswitched(traced.jaxpr.jaxpr))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_stops_rows_an_explicit_axis_places_loop_on_within_each_device():
+    """A looped decoder scoring whole rows (no packed documents) at a threshold one row alone is unsure at,
+    its rows placed on two devices by an Explicit axis no logical rule names (`PartitionSpec('tokens')`
+    beside the rules' own axes, a mixed mesh): each later pass gathers the rows still looping within each
+    device (`group_axes`, `compacted`), runs them and scatters them back, a row of each device's, two rows
+    where one would hold them on a single device (row 17632: such rows were repacked across the devices); its
+    logits those of the call running every pass over every row (`compactable`)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES, MESH_AXES
+
+    loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
+    looped = tiny(num_layers=4, dtype="float32", loop=loop)
+    ids = jnp.asarray(np.random.default_rng(0x17632).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
+    drawn = nn.unbox(looped.init(jax.random.key(0), ids))
+    gate = np.random.default_rng(0x17633).normal(0, 2.0, (looped.emb_features + 1,))
+    variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
+        "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
+    _, sown = looped.apply(variables, ids, mutable=[EXITS])
+    chances = np.sort(1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[:, 0, 0])))
+    # The one row least sure of its first exit keeps looping, the rest stop there.
+    looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=float(chances[:2].mean())))
+    mesh = jax.make_mesh((1,) * len(MESH_AXES) + (2,), (*MESH_AXES, "tokens"),
+                         axis_types=(AxisType.Auto,) * len(MESH_AXES) + (AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    placed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("tokens")))
+
+    def scored(opened):
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            return jax.jit(lambda values, ids: looped.apply(values, ids, mutable=opened))(variables, placed)
+
+    (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    (ran,) = compacted[EXIT_PASSES]["widths"]
+    assert int(np.asarray(ran)[0]) == 2, np.asarray(ran)
+    np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
+
+
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
     """A compacted pass's plan (`loop_stopping.repacked`): documents of four rows at slots [0, 2), [2, 4),
     [4, 6) and [5, 7), at most two a source row, repack into two rows, each pair of disjoint documents one
@@ -224,7 +262,7 @@ def test_a_compacted_passes_plan_places_each_devices_documents_on_that_device_al
     placing its own documents, its one collective the rows and runs every group's plan holds at most (row
     17536's review: a loop over every group's documents at once agreed on its condition across the devices
     at each document placed)."""
-    from jax.sharding import Mesh
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew.nn.backbones.loop_stopping import group_axes, repacked, run_heads

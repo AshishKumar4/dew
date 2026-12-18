@@ -39,7 +39,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map, rows_like
+from ..sharding import placed_for_map
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -585,9 +585,8 @@ class Repack(NamedTuple):
         ...]`: each slot its document's (a slot no document fills, its group's first row's)."""
         groups, rows, length = self.source.shape
         slots = jnp.arange(length)
-        # Placed as the plan's groups are, where an Explicit axis splits them (a row index made whole).
-        grouped = rows_like(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
-                            self.source)
+        grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
+                                 self.source)
         picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(grouped,
                                                                                    self.source[:, :size])
         return picked.reshape(groups * size, length, *picked.shape[3:])
@@ -734,8 +733,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 
     def grouped(leaf, axis: int, held: int) -> jax.Array:
         moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
-        # Placed as the plan's groups are (`Repack.gathered`'s).
-        return rows_like(moved.reshape(groups, held, length, *moved.shape[2:]), plan.placed)
+        return _placed_groups(moved.reshape(groups, held, length, *moved.shape[2:]), plan.placed)
 
     def ungrouped(leaf, axis: int) -> jax.Array:
         return jnp.moveaxis(leaf.reshape(-1, length, *leaf.shape[3:]), (0, 1), (axis, axis + 1))
@@ -818,6 +816,20 @@ def _runs_begun(plan: Repack, size: int, trimmed: jax.Array | None) -> jax.Array
     return _run_starts(jnp.where(real, gathered(owner) * length + gathered(plan.heads), -1))
 
 
+def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
+    """`grouped` `[groups, ...]` with its groups placed as `like`'s are where an Explicit axis splits `like`'s
+    (a compacted pass's plan, `Repack`), each other dimension where it lies: an array of every row whole (a
+    row index) read beside the plan's split groups, in one vmap over them; as it is otherwise."""
+    target, held = explicit_placement(jax.typeof(like)), explicit_placement(jax.typeof(grouped))
+    if target is None or held is None:
+        return grouped
+    lead = (*target.spec.partitions, None)[0]
+    own = (*held.spec.partitions, *(None,) * grouped.ndim)[:grouped.ndim]
+    if mesh_axes(own[0]) == mesh_axes(lead):
+        return grouped
+    return jax.sharding.reshard(grouped, jax.sharding.PartitionSpec(lead, *own[1:]))
+
+
 def _numbers_blocks(node) -> bool:
     """Whether `node` is a call's metadata numbering a block router's blocks (`AttentionMetadata.blocks`),
     each row's from 0: `compacted` numbers them again along its rows (`_blocks_repacked`)."""
@@ -870,7 +882,7 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     kept by slot, a row's gathered."""
     groups, rows, _ = plan.source.shape
     if plan.heads is None:
-        firsts = rows_like(jnp.arange(groups)[:, None] * rows, plan.source)
+        firsts = _placed_groups(jnp.arange(groups)[:, None] * rows, plan.source)
         picked = firsts + jnp.maximum(plan.source[:, :size, 0], 0)
         return _coordinates_of_rows(coordinates, picked.reshape(-1))
     padded = coordinates.right_padded and coordinates.valid is not None
