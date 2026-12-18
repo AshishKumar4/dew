@@ -23,7 +23,7 @@ from .derivatives import Realization, Statement, bind
 from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
-from .sharding import varying_like
+from .sharding import summed_to, varying_like
 
 
 def exchange_share(slots: int, shards: int) -> int:
@@ -400,7 +400,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
             return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
 
-        return jax.lax.fori_loop(1, most_rounds, round_at,
+        # Its rounds counted in 32 bits, as the staged runs read a round's start (`_staged`), x64 or not.
+        return jax.lax.fori_loop(jnp.int32(1), jnp.int32(most_rounds), round_at,
                                  jax.tree.map(lambda leaf: varying_like(leaf, send), (total, observed)))
 
     total, observed = first
@@ -463,14 +464,15 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
         d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
         return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
 
-    # Each sum typed as its operand is, which each round's pullback returns its share as (the rows' own
-    # varying axes summed away); the sent rows' as they are.
+    # Each sum varying as a round's share of it may, over the rows' axes and its operand's, summed to its
+    # operand's type once after the rounds (`summed_to`); the sent rows' as they are.
     zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
-             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
+             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf, send) for leaf in moving])
     _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                          (jnp.int32(1), *zeros))
     _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
-    d_leaves, d_wide, d_projected = formed(sums)
+    d_leaves, d_wide, d_projected = formed([summed_to(summed, leaf)
+                                            for summed, leaf in zip(sums, moving, strict=True)])
     # The total's own passes through every round; each operand no round reads past its value none.
     held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
     cotangents = (total_cotangent, *held_still[1:3], d_send, d_leaves, d_wide, *held_still[6:8],
