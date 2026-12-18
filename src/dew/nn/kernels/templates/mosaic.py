@@ -630,12 +630,13 @@ class Transport[Allocated, Opened](abc.ABC):
         """The streams of `streams`' allocations, scoped, by name; their `views` where the family's walk
         loads them (`viewed`: each a ref and the block indices of a step's tile in it)."""
 
-    def fed(self, streams, views: dict, lo, hi, wg, *, refills: bool = True):
+    def fed(self, streams, views: dict, lo, hi, wg, *, refills: bool = True, counted=0):
         """What a consumer's walk of steps `lo` to `hi` reads (`walk`'s `streams`), the walk's `first` its
         `lo`: on a layout with a producer, the streams, which its producer loads from `views` (`stream`);
         on one whose consumers feed them (`ConsumerFed.fed`), a `Feed`. Its rings fresh, one walk's a scope:
-        a second walk on them counts its steps from its own first against barriers already past them."""
-        del views, lo, hi, wg, refills
+        a second walk on them counts its steps from its own first against barriers already past them, or
+        `counted` turns past their first (its walk's `first` then `lo - counted`)."""
+        del views, lo, hi, wg, refills, counted
         return streams
 
     def walk_own[R](self, streams, views: dict, own: tuple, streamed: tuple, wg,
@@ -717,9 +718,11 @@ class Transport[Allocated, Opened](abc.ABC):
         return {name: ring.acquire(ring.turn(epoch)) for name, ring in held.items()}
 
     @abc.abstractmethod
-    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None,
+               counted=0) -> None:
         """The producer's loads of steps `lo` to `hi` from `views` (`opened`'s), where the family has one
-        (`streamed`); with `again`, once more where its consumers take their walk again, turns running on."""
+        (`streamed`), `counted` turns past its rings' first (a walk after others on them, its turns running
+        on); with `again`, once more where its consumers take their walk again, turns running on."""
 
     def uniform(self, value: jax.Array) -> jax.Array:
         """`value`, a scalar every lane holds alike, read warp-uniform (`across.uniform`, row 7898)."""

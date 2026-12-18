@@ -206,15 +206,16 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Its once streams held apart, one deep, beside its rings.
         return self.opened(allocated, views), views, self.opened(once, dict(once_views))
 
-    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None,
+               counted=0) -> None:
         rings = tuple(streams.values())
 
         def tiles(index):
             return tuple(ring.viewed(views[name], index) for name, ring in zip(streams, rings, strict=True))
 
-        streamed(rings, tiles, lo, hi)
+        streamed(rings, tiles, lo, hi, counted=counted)
         if again is not None:
-            pl.when(again.taken())(lambda: streamed(rings, tiles, lo, hi, counted=hi - lo))
+            pl.when(again.taken())(lambda: streamed(rings, tiles, lo, hi, counted=counted + hi - lo))
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
                        whole: bool = False) -> list:

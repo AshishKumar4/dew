@@ -1434,9 +1434,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             raise ValueError("a pipelined family's streams take their views where they open (its walk loads)")
         return Streams(allocated, views)
 
-    def stream(self, streams, views, lo, hi, *, again=None) -> None:
+    def stream(self, streams, views, lo, hi, *, again=None, counted=0) -> None:
         # No producer role: a decided walk's consumers feed their second pass themselves.
-        del streams, views, lo, hi, again
+        del streams, views, lo, hi, again, counted
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
