@@ -1371,8 +1371,9 @@ def test_a_norms_reverse_launches_the_grid_its_config_states(rows, pinned):
     would order its weight gradient's partial sums otherwise than the config the tuner records states (row
     17622)."""
     def loss(x, scale):
-        return jnp.sum(rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, True,
-                                      implementation="pallas").astype(jnp.float32))
+        normed = rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                fp32_statistics=True, implementation="pallas")
+        return jnp.sum(normed.astype(jnp.float32))
 
     specs = (jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.float32))
     pins = None if pinned is None else {norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, pinned, 4)}
