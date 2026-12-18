@@ -1687,7 +1687,7 @@ def _unchecked(on_tiles: bool):
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
 
 
-def unhooked_facts(bare: Callable[[], object]) -> Sequence[grouped_matmul.Weighed]:
+def unhooked_facts[Value](bare: Callable[[], Value]) -> Sequence[grouped_matmul.Weighed]:
     """The bare product's call (`bare`, as its unfused path makes it) weighed, its routes no program's: its
     Mosaic binding's tile whatever launch it selects (`grouped_matmul.bare_facts`), what a hooked launch's
     residency is judged against (`hooked_resident`); none where the call's named kernel refuses it unhooked,
