@@ -319,6 +319,55 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
             assert [each.draw(position) for position in range(16)] == expected, directory
 
 
+def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkeypatch):
+    """A run drawing its looped model's pass count per microbatch, preempted inside a cooldown branch (the
+    branch pending at its saved step), resumed by a trainer of another key: the branch, run before the run's
+    own step compiles, draws as the run drew, and so does the run after it, which lands where the run nobody
+    stopped lands, bit for bit (row 17806's review: a branch's step drew under no key, and the run took it
+    after)."""
+    import itertools
+    import signal
+
+    import dew.training.trainer as fitting
+    from dew.data.dataset import Loader, replayed
+    from dew.training import Checkpoints, Cooldowns, Trainer
+    from dew.training.runtime import Preempted, PreemptionNotice
+
+    batch = token_batch()
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
+
+    def fit(name: str, key: int):
+        # A cooldown scales the rate its optimizer's state holds, and scores its branch on a validation split.
+        rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+        trainer = Trainer(LMObjective(looped(steps=CAP), 16), rated, key=jax.random.key(key), split=2,
+                          checkpoints=Checkpoints(str(tmp_path / name)),
+                          advanced=TrainerAdvanced(sampled_passes=law))
+        data = Loader(replayed(lambda partition: itertools.repeat(batch)),
+                      lambda partition: iter([batch] * 2), batch=batch["text"].shape[0], records=None)
+        return trainer.fit(data, steps=4, log_every=100, checkpoint_every=1, eval_every=100,
+                           cooldowns=Cooldowns(at=(2,), length=2))
+
+    asked = [0]
+
+    class Noticed(PreemptionNotice):
+        def reached(self) -> bool:
+            # Steps 1 and 2 check first; the third check is the branch's after its first step.
+            asked[0] += 1
+            if asked[0] == 3:
+                signal.raise_signal(signal.SIGTERM)
+            return super().reached()
+
+    whole = fit("whole", 0)
+    with monkeypatch.context() as patched, pytest.raises(Preempted):
+        patched.setattr(fitting, "PreemptionNotice", Noticed)
+        fit("cut", 0)
+    assert Checkpoints(str(tmp_path / "cut")).cooldown(2) is not None
+    resumed = fit("cut", 7)
+    assert Checkpoints(str(tmp_path / "cut")).cooldown(2) is None
+    jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed.variables),
+                 jax.device_get(whole.variables))
+
+
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
     """A multimodal wrapper over a looped decoder (`MultimodalTransformer`, its forward naming the count of
     passes a call runs) trains drawing its count per microbatch (`sampled_passes`) and resumes as it ran:
