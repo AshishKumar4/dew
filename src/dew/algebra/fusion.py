@@ -150,11 +150,15 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # A row's sum of squares (`statistics.written`) first: its launch takes the row's product with a map too.
     out = launches.interpreting() is None
     summed = statistics.written(index, held, base) if out else []
+    # A product replaying a place another launch writes in its stead (`replaced`) is refused; one replaying
+    # a prologue the program keeps for its other readers (a row widened once for several products) is not.
+    replaced = set(held)
     products = []
     for found in eligible_products:
-        if (held.isdisjoint(found.places) and (selection := _taken(index, found, base, report=True))
-                and held.isdisjoint(selection[0].replayed)):
+        if (replaced.isdisjoint(found.places) and (selection := _taken(index, found, base, report=True))
+                and replaced.isdisjoint(selection[0].replayed)):
             region, decision = selection
+            replaced.update(region.places)
             held.update(region.replayed)
             products.append(_written_product(index, region, decision))
     # A norm taken by a product cannot also be written as a separate launch.
