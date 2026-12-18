@@ -18,13 +18,13 @@ import itertools
 import math
 from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, Protocol, cast
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import jax
 import numpy as np
 from flax import linen as nn
 
-from dew._records import JSON
+from dew._records import JSON, integer, listed
 from dew.batch import PHASE, Batch
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Objective
@@ -363,7 +363,7 @@ class PhasePasses[L, E]:
                 self.trained |= {index for index, count in enumerate(counts) if count is not None}
         match record:
             case {"passes_key": list() as words}:
-                self.drawn_under = tuple(cast("list[int]", words))
+                self.drawn_under = listed(words, "the saved pass key", read=integer, what="a key's words")
 
     def key(self, signature: Hashable) -> Hashable:
         """The compiled step's key for a batch's `signature`: with what it runs beside it (`program`), one
