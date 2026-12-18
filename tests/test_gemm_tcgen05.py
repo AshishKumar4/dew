@@ -276,6 +276,21 @@ def _mx_gradient():
                       jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16))
 
 
+def _column_local_gradient():
+    """A dense kernel gradient (8192 rows of 2048 by 2048) through a column-local epilogue of a column side,
+    pinned at a 32-column staging: its finish reads tensor memory out 32 columns at a time, the read-out
+    its pricing plans (row 17765)."""
+    tile = dataclasses.replace(TILE, staging=(32, 2))
+
+    def gradient(x, dy, scale):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
+                               epilogue=Hook(ColumnLocal(jnp.multiply), (Side(scale, ("columns",)),)))
+
+    rows = jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16)
+    return gradient, (rows, rows, jax.ShapeDtypeStruct((2048,), jnp.float32))
+
+
 def _mxfp8_pair():
     """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product at its derived tile, the
     pair's (`test_an_mxfp8_projection_derives_the_pairs_tile`): its rows' scales split between the CTAs, its
@@ -739,6 +754,7 @@ COMPILED = {
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
+    "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
     "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
@@ -760,7 +776,8 @@ COMPILED = {
 projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B attention's q, k and v
 side by side on the pair, each step's block the column tile's own matrix's (`PairedRing.load` of a chosen
 source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel gradient's scale tiles streamed beside
-its rings; an MXFP8 projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
+its rings, a kernel gradient's column-local epilogue at its narrowed read-out (row 17765); an MXFP8
+projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
 by the leader (row 16506); a hyper-connection's four streams read by its gates' product's epilogue, each
 stream a run of one side, at its derived tile (row 16710); a dense product's rows' partial sums stored a
 block a row of a transposed buffer (`quantized.BlockRows`); a mixture's down projection's input gradient
