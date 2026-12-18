@@ -266,6 +266,7 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
 
     from dew.data.dataset import Loader, replayed
     from dew.training import Checkpoints, Trainer
+    from dew.training.compiler import DrawingStep
 
     batch = token_batch()
     data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
@@ -297,13 +298,13 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     for directory in ("drawn", "earlier"):
         placing.checkpoints = Checkpoints(str(tmp_path / directory))
         placed[directory] = placing.place()[0]
-    # Each placed state draws as its own placement bound it, the later one's binding none of the earlier's
-    # (row 17806: a second placement's key was drawn under by the first's state).
+    # Each placed state's step draws as its own placement bound it, the later one's binding none of the
+    # earlier's (row 17806: a second placement's key was drawn under by the first's state).
     for directory, key in (("drawn", 0), ("earlier", 7)):
-        draw = placing.phase_passes.draw(placing.passes_words(placed[directory]))
-        assert draw is not None
+        step = placing.compile(placed[directory], batch)
+        assert isinstance(step, DrawingStep)
         expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
-        assert [draw(position) for position in range(16)] == expected, directory
+        assert [step.draw(position) for position in range(16)] == expected, directory
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
