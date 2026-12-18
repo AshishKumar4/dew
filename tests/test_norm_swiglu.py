@@ -797,10 +797,11 @@ def _split_statistics(formed) -> list:
         parted_sides = tuple(map(parted, formed.sides))
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
                                                    implementation="xla"))
-        # The streams replicated, a branch of a row's columns alone feature-split: the streams formed keep
-        # the branch's split.
+        # The streams placed replicated, a branch of a row's columns alone feature-split: the streams formed
+        # keep the branch's split.
         held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
-        branched_sides = tuple(side if side is held else featured(side) for side in formed.sides)
+        replicated = Side(jax.device_put(held.value, NamedSharding(features, PartitionSpec())), held.axes)
+        branched_sides = tuple(replicated if side is held else featured(side) for side in formed.sides)
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
                                                    implementation="xla"))
     # The streams placed as the side holding their parts lies, each split as it was split; a branch's split
