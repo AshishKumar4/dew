@@ -45,7 +45,7 @@ from ..host_memory import fetched, fetched_at, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, regrouped_rows
+from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import (
     SAMPLERS,
@@ -734,11 +734,13 @@ class Loop:
 class SharedPassView:
     """The passes of a `Loop` with `shared_cache` over its block's own cache entries, which every
     pass reads and writes. Each later pass starts from the cache as the first pass found it
-    (`first`), every entry: its cursors where the first pass's started, so it writes the step's keys
-    and values over the last pass's, and each recurrent mixer's state, convolution tail and memory
-    as the step entered them, so it takes the step's tokens once rather than again after the pass
-    before took them; a step over no cache enters none, so each pass opens its own fresh, and writes
-    nothing to it (`dew.nn.kv_cache.Opening`), which the scanned passes read as the first pass opened it.
+    (`first`), every entry but a paged store's pool, which it takes as the pass before left it
+    (`kv_cache.pooled_as`, its writes the step's slots alone): its cursors where the first pass's
+    started, so it writes the step's keys and values over the last pass's, and each recurrent mixer's
+    state, convolution tail and memory as the step entered them, so it takes the step's tokens once
+    rather than again after the pass before took them; a step over no cache enters none, so each pass
+    opens its own fresh, and writes nothing to it (`dew.nn.kv_cache.Opening`), which the scanned passes
+    read as the first pass opened it.
     The step leaves the cache as its last pass did. The entries of layers outside the block `layers`,
     [first, end), stay as each pass finds them: the prelude's, and those an exit's coda writes between
     the passes (`looping.run_loop`)."""
@@ -767,8 +769,11 @@ class SharedPassView:
     def inside(self, variables: Mapping[str, Mapping]) -> dict:
         rest = {collection: tree for collection, tree in self._observing(variables).items()
                 if collection != 'cache'}
-        cache = {**{name: value for name, value in variables.get('cache', {}).items() if self._apart(name)},
-                 **{name: value for name, value in (self.entering or {}).items() if not self._apart(name)}}
+        held = variables.get('cache', {})
+        # A paged store's pool as the pass before left it (`pooled_as`), every other entry as entered.
+        cache = {**{name: value for name, value in held.items() if self._apart(name)},
+                 **{name: pooled_as(value, held.get(name)) if isinstance(value, Mapping) else value
+                    for name, value in (self.entering or {}).items() if not self._apart(name)}}
         return {**rest, 'cache': cache} if cache else rest
 
     def outside(self, variables: Mapping[str, Mapping]) -> dict:
