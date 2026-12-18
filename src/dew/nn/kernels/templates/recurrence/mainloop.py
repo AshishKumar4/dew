@@ -606,6 +606,9 @@ class Call:
     descending: bool = False
     """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
     (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""
+    walks_live: bool = False
+    """Whether every sequence its walks' table lays walks a chunk (`chunk_forward._layout`'s: an unpacked
+    call's, one a row), so a walk program a sequence and tile reads no live count (`walked_live`)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)
@@ -1152,6 +1155,27 @@ def product_fragments(call: Call, lhs: tuple, rhs: tuple, *, rhs_transposed: boo
         resources.OperandRead.of(right, swizzle=rhs_swizzle, staged=rhs_staged, transposed=rhs_transposed))
 
 
+class WalkGrid(NamedTuple):
+    """A states or reverse walk's pairs as laid (`walk_lanes`): its laid `sequences`, each of `tiles` (its
+    heads', value and key blocks'), every one live where `live` (`Call.walks_live`)."""
+
+    sequences: int
+    tiles: int
+    live: bool
+
+    def laid(self, multiprocessors: int | None, resident: int) -> tuple[int, int | None]:
+        """Its programs at `resident` a multiprocessor, and where they loop the pairs its plan counts: where
+        its pairs pass the programs the device holds at once (`cost.wave`), a wave of them, counting every
+        laid sequence's pairs where each is live, else as many whole sequences' as fill the wave and at least
+        one's (a packed row's live documents, which no plan counts); else a program a pair (None)."""
+        wave = cost.wave(multiprocessors or None, max(resident, 1))
+        pairs = self.sequences * self.tiles
+        if pairs <= wave:
+            return pairs, None
+        planned = self.sequences if self.live else max(1, min(self.sequences, wave // self.tiles))
+        return wave, planned * self.tiles
+
+
 @dataclasses.dataclass(frozen=True)
 class Launch:
     """A launch as planned (`template.planned`): its name (`recurrence_states`, ...), its programs
@@ -1191,9 +1215,20 @@ class Launch:
     walks_roles: bool = False
     """Whether its program runs its own roles (`sequence_walk`: the states and reverse walks), its producer
     lowered where it walks to its call's cap for it (`Call.producer`)."""
+    walk: WalkGrid | None = None
+    """A walk's pairs as laid (`walk_lanes`), whose programs and counted pairs each depth's residency sets
+    (`walked`, `deepened`); None for every other launch, whose grid no depth moves."""
     scope: resources.Scope = dataclasses.field(kw_only=True, compare=False)
     """Its allocations at its depth (`shared_allocation`'s scope, whose bytes `shared` counts): its walked
     and once streams as staged, each at its swizzle."""
+
+    def walked(self, multiprocessors: int | None) -> int:
+        """The pairs its plan counts (`WalkGrid.laid`), its programs where each walks its own: the work its
+        waves count (`template._waves`), however few programs loop over it."""
+        if self.walk is None:
+            return self.programs
+        programs, walks = self.walk.laid(multiprocessors, self.resident)
+        return programs if walks is None else walks
 
     def deepened(self, stages: int, target: targets.GpuTarget) -> "Launch":
         """This launch as a trace at tiles `stages` deep on `target` records it: its plan at that depth
@@ -1208,8 +1243,11 @@ class Launch:
             found = resources.plan([ring], family, target)
         plan, laid = (found[0] if found else None), ring.scope(stages)
         shared = plan.shared if plan else resources.shared_bytes(family, laid)
-        return dataclasses.replace(self, shared=shared, stages=stages, resident=plan.programs if plan else 0,
-                                   ring=ring, scope=laid)
+        resident = plan.programs if plan else 0
+        # A walk's grid its residency's at that depth, as a trace there lays it (`walk_lanes`).
+        programs = self.programs if self.walk is None else self.walk.laid(target.multiprocessors, resident)[0]
+        return dataclasses.replace(self, shared=shared, stages=stages, resident=resident, ring=ring,
+                                   scope=laid, programs=programs)
 
 
 PLANNED: contextvars.ContextVar[list | None] = contextvars.ContextVar("planned", default=None)
@@ -1434,14 +1472,6 @@ def _walk_laid(call: Call, scope: Callable[[int], resources.Scope], registers: i
     return found, programs, planning, registers
 
 
-def _tile_at(index, grid: tuple, grid_names: tuple) -> dict:
-    """`grid`'s indices by name of a persistent loop's tile `index` (its first axis the slowest)."""
-    flat, indices = index[0], {}
-    for axis, extent in reversed(tuple(zip(grid_names, grid, strict=True))):
-        flat, indices[axis] = flat // extent, flat % extent
-    return indices
-
-
 def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]:
     """Each width a launch's products may take: a row or column count of a tile it streams or stages (a
     product's right operand, as it is or transposed), the chunk's or a sub-chunk's (`algebra.SUB`, the
@@ -1472,6 +1502,8 @@ class Laid(NamedTuple):
     """The grid axes it claims its tiles along as it runs (`Call.claimed`), none for most launches."""
     producer: int | None
     """The registers its producer lowers to (`Call.producers`, a claimer's `CLAIMING_REGISTERS` up)."""
+    walk: WalkGrid | None = None
+    """A walk's pairs as laid (`Launch.walk`, `walk_lanes`)."""
 
     def holds(self, family: mosaic.Family) -> bool:
         """Whether a multiprocessor holds a program of it and a consumer thread its stated registers."""
@@ -1579,7 +1611,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
 
     A `persistent` launch runs `grid`'s tiles on as many programs as the device's multiprocessors hold at
     once, its streams' rings running on across them (`_planned_launch`): the family's `persist` takes each
-    tile's walk from its program at the tile's indices (`_tile_at`). A program that `reduces` none takes no
+    tile's walk from its program at the tile's indices (`unravelled`). A program that `reduces` none takes no
     reduction scratch (`_scope`; the compile gate holds its plan's shared memory to at least the compiled
     kernel's).
     `after` are the `(shape, dtype)` tiles its program scopes after its walks (`final_memory_landing`), which
@@ -1609,7 +1641,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                                 after_walks=after_walks, persistent=persistent, grid_names=grid_names)
     assert laid.claimed == (call.claimed(grid_names) if persistent else ()), "laid along its own grid's axes"
     (found, programs, planning, registers, allocations, scope, staging, landing, after_walks, claimed,
-     producer) = laid
+     producer, walk) = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
@@ -1624,7 +1656,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         scoped = scope(stages)
         record = Launch(name, programs, threads, resources.shared_bytes(family, scoped), registers, stages,
                         stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=scoped)
+                        planning if ringed else None, consumers * reducing, block, walks_roles, walk,
+                        scope=scoped)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a
@@ -1715,7 +1748,7 @@ def _recorded(collected: list, record: "Launch", out_type, *arrays):
 def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple, grid_names: tuple,
                interpret: bool, producer: int | None, *, once=None, claimed: tuple = ()) -> None:
     """A persistent launch's program (`launch_kernel`'s): `grid`'s tiles' walks, each its program's at the
-    tile's indices (`given`, `_tile_at`) where `live` holds, on the family's persist, its rings running on
+    tile's indices (`given`, `unravelled`) where `live` holds, on the family's persist, its rings running on
     across them, its once streams (`mosaic.Walk.once`) its launch's `once` blocks a tile's, its producer
     lowered to `producer` (the floor its launch plans with): each tile's whole walk, its segments, prologue
     and read among it (`mosaic.Walk.persisted`). Its tiles in a fixed order over its programs, or claimed
@@ -1727,7 +1760,8 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
         return walked
 
     def schedule(index):
-        at = dict(zip(grid_names, index, strict=True)) if claimed else _tile_at(index, grid, grid_names)
+        at = (dict(zip(grid_names, index, strict=True)) if claimed
+              else unravelled(index[0], dict(zip(grid_names, grid, strict=True))))
         walked = tile(at)
         return Scheduled(live(at, arrays, family.entry_of), walked.steps, walked.views, at, walked.once)
 
@@ -2123,8 +2157,9 @@ def walks_table(first, chunks, row, takes, gives, quiet_first, quiet_last) -> ja
     """The walks' table `[N, 8]` int32 of the sequences of these columns (`Walked`'s, `live` its own): those
     of chunks past zero first, the longest first, then the rest, each row's `live` their count. A table
     sized by its documents' bound holds mostly empty sequences (at a 32k-token row without one, 512 a row,
-    its documents a few dozen), which its walks walk none of (`lane_walks`, `sequence_live`); a lane taking
-    every lanes-th of them, longest first, walks at most the longest one's chunks past their mean a lane."""
+    its documents a few dozen), which its walks walk none of (`lane_walks`, `sequence_live`); programs
+    taking their turns of its live ones' pairs with a tile, longest first, each walk within the longest
+    one's chunks of each other's."""
     columns = [jnp.asarray(column)
                for column in (first, chunks, row, takes, gives, quiet_first, quiet_last)]
     order = jnp.argsort(-columns[1], stable=True)
@@ -2132,10 +2167,11 @@ def walks_table(first, chunks, row, takes, gives, quiet_first, quiet_last) -> ja
     return tables.packed(Walked._make([*(column[order] for column in columns), count]))
 
 
-def walked_live(table: int, looping: bool) -> Callable:
-    """A walk launch's programs' liveness (`launch_kernel`'s `live`): every one where it loops its lanes'
-    sequences (`lane_walks`, which walks a lane's none where it has none), else `sequence_live`'s."""
-    return (lambda *_: True) if looping else sequence_live(table)
+def walked_live(call: Call, table: int, looping: bool) -> Callable:
+    """A walk launch's programs' liveness (`launch_kernel`'s `live`): every one where its programs loop their
+    turns of the live pairs (`lane_walks`, which walks a program's none where it has none) or every sequence
+    its table lays is live (`Call.walks_live`), else `sequence_live`'s."""
+    return (lambda *_: True) if looping or call.walks_live else sequence_live(table)
 
 
 def sequence_live(table: int) -> Callable:
@@ -2171,26 +2207,60 @@ def table_held(held: Held, call: Call, table: Table | None, bv: int) -> Held:
     return dataclasses.replace(held, phases=(*held.phases, [f32(call.block, bv)] * 2))
 
 
+class Walk(NamedTuple):
+    """One walk of a states or reverse program (`Walks.at`, its `walking`'s): its sequence's row of the
+    walks' table (`Walked`; walked back from its last chunk for the reverse walk, `walked_back`), the memory
+    it enters (its once streams opened at their views, `entering`), where it gives its memory
+    (`out(role, i)`), its chunks' streams opened at their views (`walked`), each role's step
+    (`step(role, sequence)`), the chunk's own values it loads a step ahead (`prefetch(n)`, or None) and a
+    forked call's table (`table(role)`, or None): each its tile's, a program's walks' tiles their own."""
+
+    sequence: Walked
+    entering: tuple
+    out: Callable
+    walked: tuple
+    step: Callable
+    prefetch: Callable | None = None
+    table: Callable | None = None
+
+
 class Walks(NamedTuple):
-    """The sequences a walk program walks in turn (`sequence_walk`): `total` of them (a static 1 where it
-    walks its grid's one), the `k`-th's row of the walks' table (`Walked`), its memory's once streams opened
-    at their views (`entering`: `(opened, views)`) and where it gives its memory (`out(role, i)`),
-    `at(k)`."""
+    """The walks a walk program takes in turn (`sequence_walk`): `total` of them (a static 1 where it walks
+    its grid's one sequence and tile), the `k`-th `at(k)` (`Walk`)."""
 
     total: jax.Array | int
     at: Callable
 
 
-def lane_walks(table, lane, lanes: int, entry: Callable, walked: Callable) -> Walks:
-    """A looping walk program's sequences (`Walks`): the walks' table's live ones (`walks_table` lays them
-    first, `Walked.live` their count) its `lane` of `lanes` takes, `lane`, `lane + lanes`, ..., the `k`-th's
-    row of `table` given to `walked(sequence)` for its `(sequence, entering, out)`."""
-    live = entry(table.at[0], tables.column(Walked, "live"))
+def lane_walks(table, lane, lanes: int, tiles: dict[str, int], entry: Callable, walking: Callable) -> Walks:
+    """A looping walk program's walks (`Walks`): the pairs of a live sequence of the walks' table
+    (`walks_table` lays them first, the longest first, `Walked.live` their count) and a tile of `tiles` (the
+    launch's grid of them by name, its last axis the fastest), sequence by sequence, program `lane` of
+    `lanes` taking a pair of each turn of `lanes` of them: its own place in it, counted from the turn's far
+    end every other turn, so every program's chunks stay within a sequence's of each other's. The `k`-th
+    pair's row of `table` and its tile (each name's index) give its walk (`walking(sequence, tile)`)."""
+    count = math.prod(tiles.values())
+    pairs = entry(table.at[0], tables.column(Walked, "live")) * count
+
+    def place(k):
+        return jnp.where(k % 2 == 0, lane, lanes - 1 - lane)
 
     def at(k):
-        return walked(tables.unpacked(Walked, lambda i: entry(table.at[lane + k * lanes], i)))
+        pair = k * lanes + place(k)
+        sequence = tables.unpacked(Walked, lambda i: entry(table.at[pair // count], i))
+        return walking(sequence, unravelled(pair % count, tiles))
 
-    return Walks(jnp.maximum(live - lane + lanes - 1, 0) // lanes, at)
+    turns = pairs // lanes
+    return Walks(turns + (place(turns) < pairs - turns * lanes).astype(turns.dtype), at)
+
+
+def unravelled(index, sizes: dict[str, int]) -> dict:
+    """`index` into a grid of `sizes` (by name, the last the fastest) as each name's index: a persistent
+    loop's tile's (`_planned_launch`) and a walk's pair's (`lane_walks`)."""
+    found = {}
+    for name, size in reversed(sizes.items()):
+        found[name], index = index % size, index // size
+    return found
 
 
 def walked_back(sequence: Walked, chunks: int) -> Walked:
@@ -2201,24 +2271,26 @@ def walked_back(sequence: Walked, chunks: int) -> Walked:
                              gives=sequence.takes)
 
 
-def program_walks(table, lane, lanes: int, sequences: int, entry: Callable, walking: Callable) -> tuple:
-    """A walk program's `Walks` and the row it walks where it walks one: where its lanes are the table's
-    `sequences`, its grid's one sequence (`lane`'s) and its row; else its lane's live ones in turn
-    (`lane_walks`), no one row (a forked walk's table reads one, `table.taken_by`)."""
-    if lanes == sequences:
-        one = tables.unpacked(Walked, lambda i: entry(table.at[lane], i))
-        return Walks(1, lambda k: walking(one)), one.row
-    return lane_walks(table, lane, lanes, entry, walking), None
+def program_walks(table, at: dict, lanes: int | None, tiles: dict[str, int], entry: Callable,
+                  walking: Callable) -> Walks:
+    """A walk program's `Walks`: where its grid lays a program a sequence and tile (`lanes` None, a forked or
+    kept walk, `walk_lanes`), its own (`at`'s); else program `at['sequences']` of `lanes`' pairs of a
+    sequence and tile in turn (`lane_walks`)."""
+    if lanes is None:
+        one = tables.unpacked(Walked, lambda i: entry(table.at[at["sequences"]], i))
+        return Walks(1, lambda k: walking(one, {name: at[name] for name in tiles}))
+    return lane_walks(table, at["sequences"], lanes, tiles, entry, walking)
 
 
-def memory_walking(call: Call, once, name: str, given: Operand, given_ref, out_ref, memory: Callable, walked,
-                   walked_width: int, slices: int, bv: int, *, chunks: int | None = None) -> Callable:
-    """`program_walks`' `walking` of a states or reverse walk: a sequence's once streams `{name}{i}`, each of
-    its `slices` key slices of the memory its row takes (`given`'s, `given_ref` at `memory(row, i)`), the
-    program's `once` streams opened at their views, and where it gives its memory (`out_ref`'s rows of its
-    row, its role's columns); walked from its last of the call's `chunks` where given (`walked_back`, the
-    reverse walk's)."""
-    def walking(sequence: Walked) -> tuple:
+def memory_walking(call: Call, once, name: str, given: Operand, given_ref, out_ref, walked_width: int,
+                   slices: int, bv: int, *, chunks: int | None = None) -> Callable:
+    """A states or reverse walk's memory a walk enters and gives (`Walk`'s `entering` and `out`):
+    `entering(sequence, memory, walked)` gives the sequence's once streams `{name}{i}`, each of its `slices`
+    key slices of the memory its row takes (`given`'s, `given_ref` at `memory(row, i)`, its tile's columns
+    from `walked`), the program's `once` streams opened at their views, and where it gives its memory
+    (`out_ref`'s rows of its row, its role's columns); walked from its last of the call's `chunks` where
+    given (`walked_back`, the reverse walk's)."""
+    def entering(sequence: Walked, memory: Callable, walked) -> tuple:
         row = sequence.row
         views = stream_views(**{f"{name}{i}": given.views(given_ref, memory(row, i), call.block, walked,
                                                           walked_width) for i in range(slices)})
@@ -2229,73 +2301,75 @@ def memory_walking(call: Call, once, name: str, given: Operand, given_ref, out_r
         walk = sequence if chunks is None else walked_back(sequence, chunks)
         return walk, (call.family.opened(once, views), views), out
 
-    return walking
+    return entering
 
 
-def walk_lanes(call: Call, name: str, held: Held, grid: dict, sequences: int, laying: Laying, *,
-               loops: bool) -> tuple[int, Laid]:
-    """A states or reverse walk's lanes, its grid's `sequences` axis beside `grid`'s, and its launch laid
-    over them (`laid_launch`, `laying` the rest of its description): each program walks its lane's live
-    sequences in turn (`lane_walks`), as many lanes as the device holds at once of a lane's programs
-    (`grid`'s tiles: its heads', value and key blocks'), at the plan's residency (`cost.wave`), at least one
-    and at most the table's `sequences`; each program one where they are as many, or where it `loops`
-    none (a forked or kept walk). A grid a sequence each, sized by the documents' bound, launched its every
-    empty sequence's programs (a 32k-token row's walks without a bound: 65,536 programs a row for a few
-    dozen documents' few thousand); a wave and a part, its last programs walked their lanes after the
-    rest."""
-    tiles = math.prod(grid.values())
+def walk_lanes(call: Call, name: str, held: Held, tiles: dict[str, int], sequences: int, laying: Laying, *,
+               loops: bool) -> tuple[dict, Laid, int | None]:
+    """A states or reverse walk's grid, its launch laid over it (`laid_launch`, `laying` the rest of its
+    description) and, where its programs loop, their count: where the table's pairs of a laid sequence and a
+    tile of `tiles` (its heads, value and key blocks) pass the programs the device holds at once at the
+    plan's residency (`cost.wave`), a wave of them, each taking its turns of the live ones (`lane_walks`);
+    else, or where it `loops` none (a forked or kept walk), a program a pair, which walks its one where it is
+    live (`sequence_live`), no turn of its own to take. A grid a sequence each, sized by the documents'
+    bound, launched every empty sequence's programs past a wave (a 32k-token row's walks without a bound:
+    65,536 programs a row for a few dozen documents' few thousand); a tile's sequences in lanes, as many as
+    whole tiles fill a wave, left the rest of the wave idle and each program its tile's share (a B300's
+    gated delta net's reverse walk: 256 programs of a wave of 296, its idlest multiprocessor's active cycles
+    0.75 of its busiest's, REC-ab-b300-91cf59cd)."""
+    count = math.prod(tiles.values())
     rest = {key: value for key, value in laying.items() if key not in ("blocks", "stages")}
-    laid = laid_launch(call, name, held, laying["blocks"], (tiles,), laying["stages"], **rest)
-    lanes = sequences
+    laid = laid_launch(call, name, held, laying["blocks"], (count,), laying["stages"], **rest)
     if loops:
-        wave = cost.wave(call.target.multiprocessors or None, laid.plan.programs if laid.plan else 1)
-        lanes = max(1, min(sequences, wave // tiles))
-    # Its plan its residency's alone, whatever its grid; its programs its lanes' tiles.
-    return lanes, laid._replace(programs=lanes * tiles)
+        # Its plan its residency's alone, whatever its grid (`WalkGrid.laid`, as each depth's record lays it).
+        walk = WalkGrid(sequences, count, call.walks_live)
+        programs, walks = walk.laid(call.target.multiprocessors, laid.plan.programs if laid.plan else 1)
+        if walks is not None:
+            return {"sequences": programs}, laid._replace(programs=programs, walk=walk), programs
+        laid = laid._replace(walk=walk)
+    return {"sequences": sequences, **tiles}, laid._replace(programs=sequences * count), None
 
 
-def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, walks: Walks, bv: int, *,
-                  landing, prefetch: Callable | None = None, walkers: int = 1, producer: int | None = None,
-                  table: Callable | None = None, keeps: bool = False) -> None:
-    """Each of a program's `walks` (`Walks`) in turn, a sequence's memory over `walkers` value blocks `bv`
-    wide, one a consumer role beside one producer (`Tiles.walkers`): the memory each role takes, its columns
-    of each key slice's tile `{name}{i}` of `memory` (the sequence's entering streams, its once streams
-    opened at its views), zero where the sequence (`Walked`) takes none; the role's
-    `step(role, sequence)` over its chunks of `walked` (the program's streams and views, its value streams
-    the roles' columns side by side); and the memory it gives written to each slice's view `out(role, i)`
-    where it gives one, through `landing(role)` (a slice's shared tile, `_landed`, or where None one scoped
-    after the walk, `final_memory_landing`) (`states._states`', and `_reverse`'s from its last chunk). Each
-    walk's rings run on from the one before (`rings.streamed`'s `counted`): its once streams a turn a walk,
-    its chunks' the walks' steps before it. Where `prefetch(n)` is given, it loads chunk `n`'s own values
-    from global memory (its prefix), a step ahead: each step issues the next chunk's loads before its own
-    work and takes the ones the step before issued (`step(role)(n, slots, state, accumulators, loaded)`),
-    so their latency is the step's, not on its path. Its producer lowers to `producer`, the floor its launch
-    plans with (`launch_kernel`'s; where None `resources.producer_floor`). A forked call's walk takes a
-    role's table (`table(role)`: `Taking`, or the reverse walk's `Returning`): before each step its memory
-    as the table gives it, after it as the table keeps it, and at the walk's start the table opened where
-    it opens. Where the walk `keeps` the memory in its issuer's own memory (`Tiles.kept_states`), the memory
-    is the chunks walk's sums (`Family.walk`'s, `Issuer.accumulated`'s) from the memory it takes, each step
-    given no memory and its key slices as those sums (`step(role)(n, slots, (), sums, loaded)`), which it
-    reads and writes in place, returning none. A forked or kept walk walks one sequence."""
+def sequence_walk(call: Call, memory: Operand, name: str, walks: Walks, bv: int, *, landing, walkers: int = 1,
+                  producer: int | None = None, keeps: bool = False) -> None:
+    """Each of a program's `walks` (`Walks`, each a `Walk`) in turn, a sequence's memory over `walkers` value
+    blocks `bv` wide of its tile, one a consumer role beside one producer (`Tiles.walkers`): the memory each
+    role takes, its columns of each key slice's tile `{name}{i}` of `memory` (the walk's entering streams,
+    its once streams opened at its views), zero where the sequence (`Walked`) takes none; the role's
+    `step(role, sequence)` over its chunks of the walk's `walked` streams (opened at its views, its value
+    streams the roles' columns side by side); and the memory it gives written to each slice's view
+    `out(role, i)` where it gives one, through `landing(role)` (a slice's shared tile, `_landed`, or where
+    None one scoped after the walk, `final_memory_landing`) (`states._states`', and `_reverse`'s from its
+    last chunk). Each walk's rings run on from the one before (`rings.streamed`'s `counted`): its once
+    streams a turn a walk, its chunks' the walks' steps before it, whatever tile each walk's views read.
+    A walk's `prefetch(n)` loads chunk `n`'s own values from global memory (its prefix) a step ahead, each
+    step taking the ones the step before issued (`step(role)(n, slots, state, accumulators, loaded)`), off
+    its path. Its producer lowers to `producer`, the floor its launch plans with (`launch_kernel`'s; where
+    None `resources.producer_floor`). A forked call's walk takes a role's table (`table(role)`: `Taking`, or
+    the reverse walk's `Returning`): before each step its memory as the table gives it, after it as the
+    table keeps it, and at the walk's start the table opened where it opens. Where the walk `keeps` the
+    memory in its issuer's own memory (`Tiles.kept_states`), the memory is the chunks walk's sums
+    (`Family.walk`'s, `Issuer.accumulated`'s) from the memory it takes, each step given no memory and its
+    key slices as those sums (`step(role)(n, slots, (), sums, loaded)`), which it reads and writes in place,
+    returning none. A forked or kept walk walks one sequence."""
     family, slices = call.family, call.width // call.block
-    assert not (keeps and table is not None), "a forked call's table takes its memory up between chunks"
-    assert _one(walks.total) or (table is None and not keeps), "a forked or kept walk walks one sequence"
+    assert _one(walks.total) or not keeps, "a kept walk walks one sequence"
     sums = ((call.block, bv),) * slices if keeps else ()
-    chunks, views = walked
 
     def consumer(wg):
         # Each role's columns and tiles at static offsets (`mosaic.per_role`).
         mosaic.per_role(wg, walkers, walk)
 
     def walk(role, wg):
-        tabled = None if table is None else table(role)
-        if tabled is not None:
-            tabled.opened()
-
         def walked_one(k, counted):
-            sequence, (entered, entered_views), out = walks.at(k)
+            one = walks.at(k)
+            (entered, entered_views), (chunks, views), fetch = one.entering, one.walked, one.prefetch
+            sequence, tabled = one.sequence, None if one.table is None else one.table(role)
+            assert tabled is None or (_one(walks.total) and not keeps), "a forked walk walks one, unkept"
+            if tabled is not None:
+                tabled.opened()
             start, count, kept, written = sequence.first, sequence.chunks, sequence.takes, sequence.gives
-            stepped = step(role, sequence)
+            stepped = one.step(role, sequence)
 
             def taken_up(n, state):
                 return state if tabled is None else tabled.before(n, state)
@@ -2307,7 +2381,7 @@ def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, w
             def walked_step(n, slots, carry, accumulators):
                 return role_step(n, slots, taken_up(n, carry), accumulators)
 
-            if (fetch := prefetch) is not None:
+            if fetch is not None:
                 last = start + count - 1
 
                 def fetched_step(n, slots, carry, accumulators):
@@ -2335,13 +2409,13 @@ def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, w
             state = family.walk(family.fed(entered, entered_views, 0, 1, wg, counted=k), ((taken, 0, 1),),
                                 [family.zeros((call.block, bv))] * slices, (), call.interpret, first=-k)[0]
             carried: list | tuple = () if keeps else state
-            carry = carried if prefetch is None else (carried, prefetch(start))
+            carry = carried if fetch is None else (carried, fetch(start))
             carry, finals = family.walk(family.fed(chunks, views, start, start + count, wg, counted=counted),
                                         ((walked_step, start, start + count),), carry, sums, call.interpret,
                                         first=start - counted, initial=tuple(state) if keeps else None)
             if keeps:
                 state = list(finals)
-            elif prefetch is not None:
+            elif fetch is not None:
                 state = carry[0]
             else:
                 state = carry
@@ -2352,7 +2426,7 @@ def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, w
             @pl.when(written > 0)
             def _():
                 def store(smem):
-                    family.stored(list(state), [out(role, i) for i in range(slices)], smem=smem)
+                    family.stored(list(state), [one.out(role, i) for i in range(slices)], smem=smem)
 
                 if landing(role) is None:
                     swizzling.run_scoped(store, family.staged_memory((call.block, bv), jnp.float32))
@@ -2364,8 +2438,9 @@ def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, w
 
     def streamed():
         def streamed_one(k, counted):
-            sequence, (entered, entered_views), _ = walks.at(k)
-            start, count = sequence.first, sequence.chunks
+            one = walks.at(k)
+            (entered, entered_views), (chunks, views) = one.entering, one.walked
+            start, count = one.sequence.first, one.sequence.chunks
             family.stream(entered, entered_views, 0, 1, counted=k)
             family.stream(chunks, views, start, start + count, counted=counted)
             return counted + count
