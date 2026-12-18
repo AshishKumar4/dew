@@ -977,6 +977,66 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
     assert sorted([cotangent, *held]) in barriers, (held, barriers)
 
 
+@pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
+def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture):
+    """An adapted anchored read (`anchored_departure` with low-rank adapters) whose time rows weigh each batch
+    row alike (`[B, 1, rows]`), shifting its stream (`shifted`, its last source a `Partial` offset): one
+    launch of an sm90's template (interpreted), the adapters' second product grouped by batch row, its
+    epilogue reading the state, the sources, their shares and each batch row's `c_s` (`kernels.adapted_read`,
+    row 17674), no fp32 departure written; its shifted stream within two fp32 reductions of XLA's arithmetic
+    of the same read (`_formed_departure` plus the state), over 37 tokens a batch row (no whole 128-row
+    tile), its departure alone (`shifted` False) likewise, and its gradients of the sources and tables."""
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.nn import attention_residuals
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.mixed_sources import Partial
+
+    batch, tokens, width, rows, rank = 2, 37, 64, 3, 8
+    starts = (1.0, 0.5, 0.5, 1.0)
+    rng = np.random.default_rng(17674)
+    values = [jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.bfloat16) for _ in starts]
+    state, anchor = (jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.bfloat16) for _ in range(2))
+    at = jnp.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), jnp.float32)
+    bias = jnp.asarray(0.5 * rng.standard_normal((rows, len(starts), width)), jnp.float32)
+    tables = ReadTables(jnp.asarray(0.5 * rng.standard_normal((rows, width)), jnp.float32),
+                        None if mixture else bias,
+                        jnp.asarray(rng.standard_normal((rows, width, rank)) / 8, jnp.float32),
+                        jnp.asarray(rng.standard_normal((rows, rank, width)) / 8, jnp.float32))
+    sources = (*values[:-1], Partial(state, anchor))
+
+    def read(sources, tables, shifted):
+        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+            return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, shifted=shifted)
+
+    def apart(sources, tables, shifted):
+        formed = tuple(attention_residuals._formed(each) for each in sources)
+        departure = attention_residuals._formed_departure(formed, starts, at, tables, norm_eps=1e-6)
+        return (state.astype(departure.dtype) + departure).astype(state.dtype) if shifted else departure
+
+    for shifted in (True, False):
+        with tuning.seen() as launched:
+            got = read(sources, tables, shifted)
+        hooked = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+                  and each.arguments.arguments["hooks"].epilogue is not None]
+        assert len(hooked) == 1, launched
+        assert len(hooked[0].arguments.arguments["epilogue_operands"]) == (
+            (3 - mixture) * len(starts) + shifted), hooked
+        want = apart(sources, tables, shifted)
+        magnitudes = sum(jnp.abs(jnp.asarray(each, jnp.float32)) for each in (*values[:-1], state, anchor))
+        assert_fp32_reduction_bound(jnp.asarray(got, jnp.float32), jnp.asarray(want, jnp.float32),
+                                    magnitudes, terms=len(starts) + rows * rank)
+    cotangent = jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.float32)
+
+    def loss(fn):
+        return lambda sources, tables: jnp.sum(fn(sources, tables, False).astype(jnp.float32) * cotangent)
+
+    ours, theirs = (jax.grad(loss(fn), argnums=(0, 1))(sources, tables) for fn in (read, apart))
+    for a, b in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
+        assert_fp32_reduction_bound(jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32),
+                                    jnp.abs(jnp.asarray(b, jnp.float32)) + 1.0, terms=batch * tokens * width)
+
+
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
                          ids=["scaled", "unscaled", "unscaled mixture"])
 def test_an_anchored_departure_reads_its_formula(scaled, mixture):
