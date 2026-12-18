@@ -528,6 +528,26 @@ def _pulled_sides():
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
 
 
+def _adapted_shift(sources: int):
+    """An adapted anchored read's shift (row 17674) at a looped decoder's shapes: two batch rows of 4096
+    tokens of 2048, the adapters' three rows of rank 32 (`[8192, 96] @ [96, 2048]`, grouped by batch row),
+    its epilogue reading the state, `sources` sources and their shares and coefficients
+    (`kernels.adapted_read.shifted`): six a looped read's sources, seventeen a long loop's."""
+    from dew.nn.kernels import adapted_read
+
+    tokens, width, depth, groups = 8192, 2048, 96, 2
+
+    def shifted(low, matrix, state, shares, coefficients, *values):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return adapted_read.shifted(values, shares, low, matrix, starts=(1.0,) * sources,
+                                        coefficients=coefficients, state=state)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return shifted, (bf16((tokens, depth)), bf16((depth, width)), bf16((tokens, width)),
+                     f32((tokens, sources)), f32((groups, sources, width)), *(bf16((tokens, width)),) * sources)
+
+
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
                   kernel: str = "mosaic", single: bool = True, saved: bool = False):
     """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
@@ -591,6 +611,8 @@ COMPILED = {
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
     "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
+    "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
+    "adapted read's shift of seventeen sources, B300": ("sm103", lambda: _adapted_shift(17)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
