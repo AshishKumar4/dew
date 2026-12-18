@@ -1624,12 +1624,14 @@ def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> 
     tables = () if table is None else (table.astype(jnp.float32).reshape(mixes * parts, width),)
 
     def body(parts_read, values, table_tiles):
+        # The hook's tiles a launch's rank-2 ones (`formed_rows.whole`'s): a warpgroup walk's row `[1,
+        # columns]` and value `[1, 1]`, its made tiles its row again; the masked launch's as they are read.
+        lifted = parts_read[0][0].ndim == 1
         reads: list = [None] * len(kinds)
-        for at, read in zip(rowed, parts_read, strict=True):
-            reads[at] = read if kinds[at] == "rows" else read[0]
-        for at, read in zip(scalar, values, strict=True):
-            reads[at] = read if kinds[at] != "value" else read[0]
-        written = tuple(_round(each, out, interpret) for each in made(*reads))
+        for at, read in [*zip(rowed, parts_read, strict=True), *zip(scalar, values, strict=True)]:
+            tiles = tuple(each.reshape(1, -1) if lifted else each for each in read)
+            reads[at] = tiles if kinds[at] not in ("tile", "value") else tiles[0]
+        written = tuple(_round(each.reshape(-1) if lifted else each, out, interpret) for each in made(*reads))
         # The written values summed in fp32, each exact there.
         wide = tuple(each.astype(jnp.float32) for each in written)
 
