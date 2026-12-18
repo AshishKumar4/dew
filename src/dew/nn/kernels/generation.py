@@ -1047,6 +1047,20 @@ def _lanes_tangent(stated: Callable, residual_axes, moving_axes, mapped: dict) -
     return batched
 
 
+def _stated_function(function: Callable, at: str) -> str:
+    """`function`, one of a linear map's (`params`), by every binding of it (`dew._stated.stated`: its code,
+    the globals it reads and its closure by value, its defaults and keyword defaults), as a key of the map
+    reads it (`dew.algebra.terms.StatedFunctions`); `terms.Unstated` where no statement holds it (a value of
+    a trace it closes over)."""
+    from dew._stated import Unestablished, stated
+    from dew.algebra import terms
+
+    try:
+        return str(stated(function, at))
+    except Unestablished as unstated:
+        raise terms.Unstated(at) from unstated
+
+
 @functools.cache
 def _linear_primitive() -> type:
     """`linear_map`'s primitive, defined at its first call: this module imports no JAX of its own."""
@@ -1055,9 +1069,10 @@ def _linear_primitive() -> type:
     from jax._src.core import unmapped_aval
     from jax.experimental import hijax
 
+    from dew.algebra import terms
     from dew.nn.kernels import lanes
 
-    class Linear(hijax.HiPrim):
+    class Linear(hijax.HiPrim, terms.StatedFunctions):
         apply: Callable
         pullback: Callable
         zero_cotangents: bool
@@ -1077,6 +1092,8 @@ def _linear_primitive() -> type:
                            "traced_tangent": traced_tangent, "summed_first": summed_first,
                            "residual_tangent": residual_tangent, "carried": carried}
             super().__init__()
+
+        stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
             """The trace context the map was called in (`carried`), entered; none within a launch's body."""
