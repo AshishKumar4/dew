@@ -798,10 +798,10 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     with `state`, the stream it departs from (that offset's own, or one its whole sources are read beside),
     the read hands on that stream plus the departure (and the adapters' term), in its dtype, rounded once:
     an adapted read whose time rows weigh each batch row's tokens alike in its second product's epilogue
-    (`_adapted_shift`), whichever form its sources take. A read of one and no adapters is one pass over the
-    sources where its walks run (`kernels.mixed_sources`, `mixed_sources.walks`: a GPU's, its sources in a
-    dtype they compute), the offset formed where it walks it and the shifted stream its one write; any other
-    (a CPU's or a TPU's, or a float64 read's at its own width, row 17743) is XLA's arithmetic
+    (`_adapted_shift`), whichever form its sources take, where its launches run. A read of one and no adapters
+    is one pass over the sources where its walks run (`kernels.mixed_sources`, `mixed_sources.walks`: a GPU's,
+    its sources in a dtype they compute), the offset formed where it walks it and the shifted stream its one
+    write; any other (a CPU's or a TPU's, or a float64 read's at its own width, row 17743) is XLA's arithmetic
     (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses into the read and its
     consumers as it fuses the adapters' products: a kernel's operands and fp32 departure formed around them
     moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
@@ -811,7 +811,9 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    if adapted and _batch_rows(at, _leaf(values[0])) is not None:
+    # An adapted read by time rows its second product's epilogue where its launches run (a GPU's, its sources
+    # a dtype they compute, `mixed_sources.walks`); a CPU's, a TPU's or a float64 read's XLA's arithmetic.
+    if adapted and _batch_rows(at, _leaf(values[0])) is not None and mixed_sources.walks(values):
         formed = tuple(_formed(value) for value in values)
         # A site's starts, its stated floats, a constant of the shift's program; an array of them (a scan's
         # layer row, concrete or traced) an operand of its map.
