@@ -27,18 +27,22 @@ at, its loop's every pass first, a tuple a prompt's own."""
 
 
 @attending("xla")
-@pytest.mark.parametrize("kind", ["full", "window", "full, padded", "full, padded chunk"])
+@pytest.mark.parametrize("kind", ["full", "window", "qsa", "full, padded", "full, padded chunk"])
 def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
     """A causal decoder prefilled with a packed prompt, documents A then B (`coordinates`' segments), then
     continued with no segments, as generation continues a prompt: two decode steps on the greedy tokens and
     a two-token call (a speculative replay) read B's keys alone, so their logits, the generated tokens'
     likelihoods among them, are the same bits whatever A holds (the cache's own document identity,
-    `KVCache.documents`), under full attention, under a window the prompt fits, with the prompt padded by
-    tokens of no document (segment 0, no other mask), and with the two-token call a chunk of one document
-    padded so (its bound one document, `max_segments=1`), which the cache keeps none of: its continuation
-    the same bits as that of the prompt or chunk whose padding a mask states (`valid`), B's keys read past
-    it."""
-    kinds = {"sliding_attention": {"window": 12}} if kind == "window" else {"full_attention": {}}
+    `KVCache.documents`), under full attention, under a window the prompt fits, under QSA keeping two
+    windows of two keys (B's windows from its own first slot, its steps' kept keys B's alone), with the
+    prompt padded by tokens of no document (segment 0, no other mask), and with the two-token call a chunk
+    of one document padded so (its bound one document, `max_segments=1`), which the cache keeps none of:
+    its continuation the same bits as that of the prompt or chunk whose padding a mask states (`valid`),
+    B's keys read past it."""
+    kinds = {"window": {"sliding_attention": {"window": 12}},
+             "qsa": {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
+                 "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
+                 "indexer_compress_ratio": 2}}}}}.get(kind, {"full_attention": {}})
     types = tuple(kinds) * TINY_DECODER["num_layers"]
     decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **TINY_DECODER, num_kv_heads=2, dtype="float32",
                                 layer_types=types, kinds=kinds)
