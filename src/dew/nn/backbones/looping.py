@@ -35,34 +35,29 @@ caches (`_Passes.stopping`). A caller stopping rows by a rule of its own drives 
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import dataclasses
 import functools
-import math
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import meta
 from flax.core.scope import DenyList
-from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache, _records
-from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
+from dew.batch import sows_appended
 from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
-from .. import programs
 from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
-from ..cross_pass import MERGE_PREFIX, clocked, message_pass
+from ..block_draft import VISITS_SKIPPED, CheckedPasses
+from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
-from ..moe import pass_weighed, passed_with
+from ..moe import passed_with
 from ..pass_rules import (
     MemoryBank,
     ResidualReads,
@@ -95,47 +90,31 @@ from ..pass_rules import (
     walked_point,
 )
 from ..precision import at_least_fp32
-from ..protocols import (
-    COPIES,
-    EXIT_PASSES,
-    EXITS,
-    GATHERED_COPY,
-    REFINEMENT,
-    BankedStacks,
-    Looped,
-    LoopGathering,
-)
-from ..sharding import (
-    RESIDUAL,
-    constrained,
-    explicit_over,
-    gathered_over,
-    handed_over,
-    on_shards,
-    parameter_path,
-    placed_layout,
-    splits_beside,
-    stacked_axes,
-    stored_at,
-    typed_on,
-)
-from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
+from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks
+from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
 from .layer_names import group_layers
+from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
 from .loop_stopping import (
     PassExit,
     RowStop,
     Stopped,
     Stopping,
+    call_units,
     compactable,
     compacted,
+    every_token,
     exit_choice,
     exit_log_distribution,
+    gate_logit,
     gate_stop,
+    group_axes,
+    packs_documents,
+    reads_rows,
     sown_switch,
     stopped_on,
     traced_once,
 )
-from .loop_window import counted_branch, cut_window, window_taken
+from .loop_window import counted_branch, counted_passes, cut_window, window_taken
 from .spanned import recomputed_pass
 
 
@@ -813,7 +792,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if loop is None:
         return model.stack(x, train=train, decode=decode, **inputs)
     if passes is not None:
-        _refuse_count(model, passes, decode=decode)
+        passes = _refuse_count(model, passes, decode=decode)
     if loop.blocks is not None and (decode or driven is not None):
         raise ValueError("a loop over several blocks runs uncached and its blocks' own passes: a decode "
                          "cache keeps one block's passes (`pass_entries`), and a caller drives one block's")
@@ -822,7 +801,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         raise ValueError("a gate on the block's output runs the coda once over its tokens' exiting states, "
                          "each exiting pass's publications its own: a coda reading the block's exits at the "
                          "coda (Loop.exit_at='coda')")
-    valid = None if (metadata := inputs.get('attention_metadata')) is None else metadata.valid
+    valid, heads, *_ = units = call_units(inputs)
     layers, gathered = model.num_layers, _block_reader(model, decode=decode)
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
@@ -839,7 +818,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             # where the passes stopped, what the stop left; each block's later passes keep their collections
             # apart from every other's (`pass_offset`).
             run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, driven=driven,
-                          refining=refining, repeated=span, block=index)
+                          refining=refining, repeated=span, block=index, units=units)
             x = run.ran(module, x, passes)
             return x, run.exited, run.left, run.stopped, run.first_exit
 
@@ -855,7 +834,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             x = model.norm(x)
     if loop.exit_gate and loop.exit_at == "block":
         # The last pass's gate reads its block output as every earlier pass's does (`gate_logit`).
-        _final_gate(model, model.exit_states(x), valid)
+        _final_gate(model, model.exit_states(x), valid, heads)
     # A collecting call runs every pass, whatever its threshold.
     threshold = None if model.is_mutable_collection(EXITS) else loop.exit_threshold
 
@@ -878,7 +857,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         x = _part(model, x, span=(end, layers), train=train, decode=decode,
                   kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
-        _final_gate(model, model.exit_states(x), valid)
+        _final_gate(model, model.exit_states(x), valid, heads)
     relay(model, taps)
     return handed_on(x) if handing and not at_block else x
 
@@ -973,38 +952,42 @@ def _integrates(plan) -> bool:
     return any(evaluation.moves != "estimate" for evaluation in plan)
 
 
-def _refuse_count(model, passes, *, decode: bool) -> None:
-    """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass cannot
-    run them (`_Passes.counted_step`), or a cached call's first passes (a draft's) where they cannot."""
-    loop = model.loop
-    known = decode and type(passes) is int
+def count_refusal(loop: Loop, *, known: bool = False) -> str | None:
+    """Why a count of passes given per call cannot run `loop`'s (`run_loop`'s `passes`, a served request's
+    `loop_passes`), a cached call's count `known` as it traces (a draft's) among them; else None."""
+    if loop.euler and not known:
+        return ("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), which "
+                "fewer passes leave short of the block's output: only a cached call's first (a draft's) do")
+    if loop.exit_threshold is not None or loop.blocks is not None:
+        return ("a count of passes given per call runs that many of one block's passes: not under an exit "
+                "threshold, which chooses each token's, or over several blocks")
+    return None
+
+
+def _refuse_count(model, passes, *, decode: bool):
+    """A count of passes given per call (`run_loop`'s `passes`, a `CheckedPasses`' own), refused where one
+    scan of every pass cannot run it (`_Passes.counted_step`), or a cached call's first passes (a draft's)."""
+    passes, floor = (passes.counts, passes.floor) if isinstance(passes, CheckedPasses) else (passes, 1)
+    loop, known = model.loop, decode and type(passes) is int
     if known and not 1 <= passes <= loop.steps:
         raise ValueError(f"a cached call runs from 1 to the loop's {loop.steps} passes, got {passes}")
-    # A draft's first passes of an Euler loop are the short walk it asks, each a share of the loop's steps.
-    if loop.euler and not known:
-        raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
-                         "which fewer passes given per call would leave short of the block's output: only a "
-                         "cached call's first passes (a draft's) take fewer")
-    # A shared cache is a cached call's: an uncached call's passes keep none.
-    if (decode and not known) or loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a loop runs a count of passes given per call uncached, or cached as a count it "
-                         "knows as it traces (a speculative draft's), over one block: not a traced count in "
-                         "decode, under an exit threshold or several blocks")
-    if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
-        raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
-                         "loop's order (`CausalTransformer.visits`): record its context over every pass")
+    if (refusal := count_refusal(loop, known=known)) is not None:
+        raise ValueError(refusal)
+    # A traced count records a drafter's taps where its request was checked no fewer (`CheckedPasses`).
+    fewest = model.drafted_passes if model.is_mutable_collection('prediction_inputs') else 1
+    if (passes < fewest) if type(passes) is int else (fewest > 1 and not (decode and floor >= fewest)):
+        raise ValueError(VISITS_SKIPPED)
     # Its first passes run as every pass does (`fixed`), a sampled walk's as its walk runs them (`sampled`).
     if known or (not loop.walk.latest and type(passes) is int):
-        return
-    if not loop.walk.latest:
-        raise ValueError(f"a {loop.sampler!r} walk runs a count of passes given per call as its plan's first "
-                         "evaluations, a count it knows as it traces (`_Passes.sampled`)")
+        return passes
     if captures_any_method(model):
-        raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
-                         "method's non-array return: capture the modules' calls (capture_intermediates=True)")
-    if _coda_reads_block(model):
+        raise ValueError("a count of passes given per call switches each pass on it, which returns no "
+                         "method's non-array: capture the modules' calls (capture_intermediates=True)")
+    # A cached call and a sampled walk carry the last counted pass's publications (`counted_passes`).
+    if not decode and loop.walk.latest and _coda_reads_block(model):
         raise ValueError("a count of passes given per call runs its passes under one scan, which leaves no "
                          "publication of its last pass for the layers after the block, which read one")
+    return passes
 
 
 def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
@@ -1020,42 +1003,12 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
                          "none of (mutable=[REFINEMENT])")
 
 
-def _final_gate(model, states: jax.Array, valid: jax.Array | None) -> None:
+def _final_gate(model, states: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> None:
     """The last pass's exit-gate logit of its normed exit `states` (`gate_logit`, pooled and placed as every
     earlier pass's), sown into `exits` after theirs."""
-    logit = gate_logit(model, states, valid)
+    logit = gate_logit(model, states, valid, heads)
     if not model.is_initializing():
         model.sow(EXITS, 'logits', logit)
-
-
-@contextlib.contextmanager
-def planned_gathering(gathered: bool = True) -> Iterator[None]:
-    """Trace the step inside with every looped decoder's block read gathered once as its loop's own `gathered`
-    reads it (`loop_gathers`), or not: a plan's choice (`dew.training.planning.Rung.loop_gathered`), keyed on
-    as `dew._cache.LOOP_GATHERED` is, so a program traced one way is never run the other."""
-    with _cache.LOOP_GATHERED(new_value=gathered):
-        yield
-
-
-def loop_gathers(loop: Loop, planned: bool | None = None) -> bool:
-    """Whether a training step's passes of `loop` read its block gathered: as the loop states
-    (`Loop.gathered`), or as the step's plan chose (`planned_gathering`)."""
-    if loop.gathered == "sharded":
-        return False
-    return loop.gathered is True or (bool(_cache.LOOP_GATHERED.value) if planned is None else planned)
-
-
-def first_exit_apart(loop: Loop) -> bool:
-    """Whether a call keeping no cache runs `loop`'s first pass's exit once after its passes (`_first_exit`):
-    the one earlier exit it scores (`Loop.exits` of `(0,)`), read off the state the first pass left. Its coda
-    then rides neither the later passes, one run alike in their exits (`loop_window.cut_window`), nor their
-    gathered region (`gathered_span`). One block's loop."""
-    return loop.exits == (0,) and loop.blocks is None and loop.steps > 1
-
-
-def _exits_inside(loop: Loop) -> bool:
-    """Whether a pass before the last exits inside the passes (`Loop.exiting`, but `first_exit_apart`)."""
-    return loop.exiting and not first_exit_apart(loop)
 
 
 def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> dict | None:
@@ -1093,382 +1046,6 @@ def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> dict | Non
         if ran is not None:
             model.sow(EXITS, 'ran', ran)
     return taps
-
-
-def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
-    """The layers `[first, end)` a gathered loop's passes run over a stack of `num_layers` (`Loop.span`):
-    its block's, and the coda's where a pass exits through it inside the passes (`_exits_inside`)."""
-    first, end = loop.span(num_layers)
-    return first, num_layers if _exits_inside(loop) else end
-
-
-def gathered_passes(model, variables: Mapping[str, Mapping], mesh, *,
-                    planned: bool | None = None) -> tuple[int, int] | None:
-    """The same span serves a training window, the walk and its deferred queries."""
-    if not isinstance(model, LoopGathering) or not isinstance(model, Looped):
-        return None
-    loop = model.loop
-    if loop is None or loop.blocks is not None or not loop_gathers(loop, planned):
-        return None
-    span = model.gathered_span()
-    return span if gatherable(variables, span, mesh.shape.get(FSDP_AXIS, 1)) else None
-
-
-def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
-    """The planner and all passes use the same layer span. Exits inside the passes (`_exits_inside`) also
-    need the coda and decoder-level parameters. Other passes need only their own
-    reads, norms and gates outside the named layers."""
-    runs = group_layers(path[0]) if path else None
-    if runs is not None:
-        return span[0] <= runs.start and runs.stop <= span[1]
-    own = path[0] if path else ""
-    if _read_leaf(loop, own):
-        return True
-    return _exits_inside(loop) or (loop.implicit and (own == "loop_theta" or (
-        loop.rule is not None and own.startswith("loop_rule_")))) or (
-        own == "norm" and (loop.step_norm or loop.reinject or loop.exit_gate)) or (
-        own == "early_exit_gate" and loop.exit_gate)
-
-
-def _read_leaf(loop: Loop, own: str) -> bool:
-    """Whether the decoder's own subtree `own` is a residual read's (`read_modules`: `loop_read_<layer>`,
-    `loop_shift`, the core read and the keys of its reads' sources) or a message's (`message_modules`)."""
-    return (residual_reads(loop) is not None or loop.messages is not None) and (
-        own.startswith("loop_read_") or own in ("loop_shift", "loop_step_gate", "loop_memory", "loop_keys",
-                                                "loop_core_read", "loop_core_keys"))
-
-
-def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
-    """Only matrices accumulate gradients across passes, each read by a product beside the pass's tokens.
-    Read parameters stay replicated, and so do a looped router's leaves a later pass reads with its own
-    weights alone (`moe.pass_weighed`: a plain loop's `Loop.router_weights`, a residual-read pass's rows) and
-    a message merge's (its depth query a product of two of its parameters): a product of no operand the
-    axes split, which JAX types no reduced operand of (`sharding.gathered_over`)."""
-    weighed = loop.router_deltas and pass_weighed(path)
-    merged = any(name.startswith(MERGE_PREFIX) for name in path)
-    return (ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
-            and not weighed and not merged)
-
-
-_READS: collections.OrderedDict = collections.OrderedDict()
-"""`read_dtypes`' findings (`dew._cache.holding`) by the trace they were read off: its decoder, the
-matrices' paths and types, the pass's input, inputs and publications, its random streams and collections,
-the span, the step's mode and the trace's states (`dew._cache.trace_states`)."""
-
-
-class PassReads(NamedTuple):
-    """How a gathered pass reads the matrices its region sums (`read_dtypes`): the narrower dtype every read
-    of one computes it in, by its path, where every read narrows it to one; and the paths of those a value of
-    the pass's own rows meets outside a product (`programs.mixed_reads`), whose copies are held whole, not
-    reduced (`sharding.gathered_over`)."""
-
-    dtypes: Mapping[tuple[str, ...], np.dtype]
-    mixed: frozenset[tuple[str, ...]]
-
-
-def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool, store: Mapping | None
-                ) -> PassReads:
-    """How a gathered region reads each matrix it sums (`summed_reads`, `PassReads`): read off one pass of the
-    gathered span traced apart, its matrices, its input and the publications the prelude left (`store`),
-    whose layers read them as every pass does, its inputs (`_one_pass`), under the collections the caller
-    may write. A read computing with one as stored keeps it so: a router's fp32 kernel, a low-precision
-    recipe's, a mixer built at a dtype of its own. Held per trace (`_READS`): a step traced again (a plan's
-    next rung) reads its passes' matrices as before and traces no second pass. A matrix the caller hands a
-    copy of (`GATHERED_COPY`) is read as handed (`_gathered_params`), so none is read here, and a region
-    handed every one traces no pass (row 16599)."""
-    params = model.variables.get('params', {})
-    handed = {path for path, _ in _named_leaves(model.variables.get(GATHERED_COPY, {}))}
-    summed = [(path, raw) for where, value in jax.tree_util.tree_leaves_with_path(
-                  params, is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
-              if summed_reads(model.loop, span, path := parameter_path(where), (raw := unboxed(value)).ndim)
-              and path not in handed and jnp.issubdtype(raw.dtype, jnp.floating)
-              and not model.reads_in_place(path, raw.ndim)]
-    if not summed:
-        return PassReads({}, frozenset())
-    unbound = model.clone(parent=None)
-    held = None if store is None else dict(store)
-    rngs = {name: jax.random.key(0) for name in model.scope.rngs}
-
-    def typed(tree) -> tuple:
-        leaves, structure = jax.tree.flatten(tree)
-        return structure, tuple(jax.typeof(leaf) if isinstance(leaf, jax.Array | np.ndarray) else leaf
-                                for leaf in leaves)
-
-    # The collections the pass may write, as a key: a filter's names in order, any other filter as written.
-    mutable = model.scope.mutable
-    writable = repr(sorted(mutable) if isinstance(mutable, list | tuple | set | frozenset) else mutable)
-    key = (repr(unbound), tuple((path, jax.typeof(raw)) for path, raw in summed), typed(x), typed(inputs),
-           typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), writable, span, train,
-           _cache.trace_states())
-
-    def made() -> PassReads:
-        paths = [path for path, _ in summed]
-        # The pass's rows, its inputs and the publications it reads, the program's inputs beside its matrices.
-        leaves, structure = jax.tree.flatten((x, inputs, held))
-        rows = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array | np.ndarray)]
-
-        def one_pass(matrices, given):
-            tree = {**flatten_dict(nn.unbox(params)), **dict(zip(paths, matrices, strict=True))}
-            handed = list(leaves)
-            for index, value in zip(rows, given, strict=True):
-                handed[index] = value
-            entering, read, published = jax.tree.unflatten(structure, handed)
-            out = unbound.apply(
-                {**model.variables, 'params': unflatten_dict(tree)}, entering, method=_one_pass, span=span,
-                train=train, inputs=read, store=None if published is None else dict(published),
-                mutable=mutable, rngs=rngs)
-            # What the pass computes and the collections it makes: a collection it was handed comes back
-            # whole, its matrices unchanged, which is no read of them.
-            out, written = out if mutable is not False else (out, {})
-            return out, {name: value for name, value in written.items() if name not in model.variables}
-
-        traced = jax.make_jaxpr(one_pass)([jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed],
-                                          [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype)
-                                           for index in rows])
-        matrices, given = traced.jaxpr.invars[:len(summed)], traced.jaxpr.invars[len(summed):]
-        narrowed = programs.narrow_reads(traced.jaxpr, matrices)
-        mixed = programs.mixed_reads(traced.jaxpr, matrices, given)
-        dtypes = {path: dtype for path, dtype in zip(paths, narrowed, strict=True) if dtype is not None}
-        return PassReads(dtypes, frozenset(path for path, met in zip(paths, mixed, strict=True) if met))
-
-    return _cache.holding(_READS, key, made, 64)
-
-
-def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping, store: dict | None):
-    """One pass of the gathered span `[first, end)` over its input `x` (`read_dtypes`), its layers reading the
-    publications `store` holds: the block as its first pass runs it, the coda after it where every pass
-    exits through it."""
-    return module.stack(x, span=span, train=train, decode=False, kv_store=store, **inputs)
-
-
-def handed_copy(leaf: jax.Array, axes: Collection[str],
-                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None) -> jax.Array:
-    """Hand each shard its own whole matrix. The leading axis partitions the copies
-    and their partial gradients, which the caller reduces once after the last read."""
-    stacked = stacked_axes(mesh, axes)
-    placement = jax.sharding.PartitionSpec(stacked)
-    if spec is not None:
-        # A query differentiates the gather, whose transpose scatters partial sums; a window folds its own.
-        return on_shards(lambda local: local[None], placement, (leaf,), gathered={0: spec})
-    count = math.prod(mesh.shape[name] for name in stacked)
-    stacked_spec = jax.sharding.NamedSharding(mesh, placement)
-    return jax.lax.with_sharding_constraint(jnp.broadcast_to(leaf[None], (count, *leaf.shape)), stacked_spec)
-
-
-def gatherable(variables: Mapping[str, Mapping], span: tuple[int, int], fsdp: int) -> bool:
-    """Gather only over FSDP and only where the layers are held separately."""
-    return fsdp > 1 and not banked_runs(variables, span)
-
-
-def banked_runs(variables: Mapping[str, Mapping], span: tuple[int, int]) -> tuple[str, ...]:
-    """Find complete banks within a span. A bank sharing leaves with unstacked rows
-    remains subject to the normal merge and overlap checks."""
-    first, end = span
-    runs = {(layers.start, len(layers)) for tree in variables.values() if isinstance(tree, Mapping)
-            for name in tree if (layers := group_layers(str(name))) is not None
-            and len(layers) > 1 and first <= layers.start and layers.stop <= end}
-    return banked_collections(tuple(sorted(runs)), {name: tree for name, tree in variables.items()
-                                                    if isinstance(tree, Mapping)})
-
-
-def stream_axes(rules: LogicalAxisRules, *, token_shape: tuple[int, int] | None = None,
-                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None) -> tuple[str, ...]:
-    """Token axes actually used, or every candidate including fallbacks for a shape-free budget."""
-    if token_shape is not None:
-        mesh = jax.sharding.get_abstract_mesh() if mesh is None else mesh
-        used = spec_axes(logical_spec(RESIDUAL[:2], token_shape, rules=rules, mesh=mesh))
-        return tuple(name for name in mesh.axis_names if name in used)
-    candidates = (axis for name, axes in rules if name in RESIDUAL[:2] for axis in mesh_axes(axes))
-    return tuple(dict.fromkeys(candidates))
-
-
-def gathered_axes(token_axes: Collection[str]) -> frozenset[str]:
-    """Accumulate across FSDP and every axis splitting a token dimension."""
-    return frozenset({*token_axes, FSDP_AXIS})
-
-
-def _named_leaves(tree):
-    return ((parameter_path(path), value) for path, value in jax.tree_util.tree_leaves_with_path(tree))
-
-
-def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=()) -> dict:
-    """Stack the selected matrices at their paths beneath params."""
-    layout, copies = placed_layout() if scope else None, {}
-    for path, leaf in _named_leaves(unboxed(params)):
-        if keep(path, leaf.ndim):
-            keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
-            spec = None if layout is None else layout.leaf_spec(mesh, keys, leaf)
-            copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
-    return unflatten_dict(copies)
-
-
-def query_weights(model, variables, token_shape, *, component: str | None = None):
-    """Reuse the window's trainable copies and gather the remaining layers once per query batch. A matrix
-    gathered here is handed as a window hands it (`dew.training.narrow.forward_variables`): its compute
-    copy, where the step holds one (`COPIES`), stacked beside it at its path, which the passes read
-    (`_gathered_params`), so a copy at a handed path is always a stack."""
-    if placed_layout() is None:
-        return variables
-    mesh = jax.sharding.get_abstract_mesh()
-    source = variables if component is None else part(variables, component)
-    if gathered_passes(model, source, mesh) is None:
-        return variables
-    axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
-    if splits_beside(mesh, axes):
-        return variables
-
-    def reads(path, rank):
-        return group_layers(path[0]) is not None and model.summed_reads(path, rank)
-
-    # Choose the storage layout before merging frozen and trainable leaves.
-    prefix = () if component is None else (component,)
-    roots = [root for root in ("params", FROZEN) if root in source]
-    # A window's handed matrices come with their stacked copies; those of the trainable ones gathered here
-    # are stacked from the step's copies, each laid out as its master.
-    own = GATHERED_COPY not in source
-    # Its paths read where the component is stored (`stored_at`), as the passes read them (`reads_in_place`).
-    with stored_at(*prefix):
-        block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
-                      for root in roots if root == FROZEN or own}).get("params")
-        copied = (handed_copies(source[COPIES], axes, mesh, reads, scope=("params", *prefix))
-                  if own and COPIES in source else {})
-    # Read tables stay replicated across the walk and its later queries.
-    tables: dict[tuple[str, ...], Any] = {
-        (root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
-        for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
-    if block:
-        tables[GATHERED_COPY, *prefix] = block
-    if copied:
-        tables[COPIES, *prefix] = copied
-    return merge(variables, unflatten_dict(tables))
-
-
-class _Gathering(NamedTuple):
-    """How a training step's gathered passes read their decoder's parameters (`_block_reader`): its layout
-    placing each leaf, its mesh, the decoder's place, the decoder (`LoopGathering`) and the layers
-    `[first, end)` they run."""
-
-    layout: Any
-    mesh: Any
-    scope: tuple[str, ...]
-    decoder: Any
-    span: tuple[int, int]
-
-
-def _block_reader(model, *, decode: bool) -> _Gathering | None:
-    layout = placed_layout()
-    if decode or model.is_initializing() or layout is None:
-        return None
-    mesh = jax.sharding.get_abstract_mesh()
-    span = gathered_passes(model, model.variables, mesh)
-    return None if span is None else _Gathering(layout, mesh, ('params', *model.scope.path), model, span)
-
-
-def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping | None, given: tuple,
-                   gathered: _Gathering | None, *, train: bool):
-    """`every_pass(module, x, inputs, store, *given)`, `store` the publications the layers before the block
-    left (None for a refined query, whose block reads none). Read the same parameter placement in the walk,
-    teacher and training query.
-    The gathered region uses Explicit axes to keep each gradient local until all
-    reads are complete. Restore mutable collections on the outer mesh. The block's like layers run as the
-    run's layer scan has them, a scan carrying the copies' reduced placements as any other's."""
-    if gathered is None:
-        return every_pass(model, x, inputs, store, *given)
-    reads = read_dtypes(model, x, inputs, span=gathered.span, train=train, store=store)
-    whole = jax.sharding.PartitionSpec()
-    mesh = jax.sharding.get_abstract_mesh()
-
-    def held(module, x):
-        rows = jax.sharding.PartitionSpec(*jax.typeof(x).sharding.spec.partitions[:2])
-
-        def placed(value):
-            if not isinstance(value, jax.Array):
-                return value
-            # A per-token array (a provider's keys, values and places, a lookup's ids) lies as the stream's
-            # rows do, by which the layers reading it place their queries and sum their gradients a device's
-            # rows at a time; every other read whole.
-            return jax.sharding.reshard(value, rows if value.shape[:2] == x.shape[:2] else whole)
-
-        inside, rest = jax.tree.map(placed, (inputs, given))
-        return every_pass(module, x, inside, jax.tree.map(placed, store), *rest)
-
-    def run_inside(x):
-        placed = jax.typeof(x).sharding.spec.partitions[:x.ndim - 1]
-        token_axes = spec_axes(jax.sharding.PartitionSpec(*placed))
-        mapped = nn.map_variables(
-            held, mapped_collections=True, init=False, mutable=True,
-            trans_in_fn=functools.partial(_gathered_params, gathering=gathered, reads=reads,
-                                          axes=gathered_axes(token_axes)),
-            trans_out_fn=lambda variables: {
-                name: tree if name == 'params' else typed_on(tree, mesh)
-                for name, tree in variables.items()})
-        return mapped(model, x)
-    return explicit_over(run_inside, x)
-
-
-def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering, reads: PassReads,
-                     axes: Collection[str]) -> dict:
-    """Read the caller's copies where available, otherwise gather as the layout
-    places each leaf. Unbox without restoring the original shard's constraints.
-    A matrix gathers in the dtype every read of it computes it in where that is narrower (`reads`,
-    `read_dtypes`: an expert bank, an attention or feed-forward kernel of a bf16 decoder), so only those
-    bits move and the copy is what they read, its gradient still summed and reduce-scattered in its own
-    (`sharding.gathered_over`); any other as it is stored, a router's fp32 kernel, which its gate reads in
-    fp32, among them; a matrix a value of the pass's own rows meets outside a product (`PassReads.mixed`: a
-    Mamba layer's `A_log`) whole, its uses' gradients reduced as an Auto axis reduces them. A handed copy is
-    read as the caller made it: its gradient is its own; where the caller holds a compute copy of it at its
-    path (`COPIES`), that copy is handed over beside it, which the passes' reads take
-    (`dew.nn.copies.read_narrow`), and a matrix gathered for its summed reads gathers its copy alike; a leaf
-    the region places otherwise drops its copy, and one it reads as stored keeps it."""
-    layout, mesh, scope, decoder, span = gathering
-    loop = decoder.loop
-    handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
-    copies = dict(_named_leaves(variables.get(COPIES, {})))
-
-    def leaf(where, value):
-        keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
-        raw = unboxed(value)
-        path = parameter_path(where)
-        if decoder.reads_in_place(path, raw.ndim):
-            # A table its layer looks rows up in, read where its rows lie (`LoopGathering.reads_in_place`), as
-            # the layout places it: typed on the region's mesh, which an operation inside mixes with no other.
-            return jax.sharding.reshard(raw, layout.leaf_spec(mesh, keys, raw))
-        summed = summed_reads(loop, span, path, raw.ndim)
-        if path in handed and summed:
-            if path in copies:
-                copies[path] = handed_over(unboxed(copies[path]), axes)
-            return handed_over(handed.pop(path), axes)
-        replicated = GATHERED_COPY in variables and _read_leaf(loop, path[0])
-        if not (replicated or gathered_reads(loop, span, path)):
-            return raw
-        # A leaf the region places anew is read as placed: its copy, placed as stored, is not, but where
-        # gathered alike below.
-        copy = copies.pop(path, None)
-        if replicated:
-            return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
-        reduced = summed and path not in reads.mixed
-        spec = layout.leaf_spec(mesh, keys, raw)
-        if reduced and copy is not None:
-            # The copy gathered as its master, gathered as stored, which each of the passes' reads takes
-            # through the copy (`dew.nn.copies.read_narrow`): the master's gather is then read by no forward,
-            # and its transpose reduce-scatters the passes' widened sum once.
-            copies[path] = gathered_over(unboxed(copy), spec, axes)
-            return gathered_over(raw, spec, axes, reduced=True)
-        # A matrix gathered in the narrower dtype its reads compute it in is narrowed where a copy of it
-        # would be read (`sharding.narrowly`'s cast, under `NARROW_READ`), so a step's plan gives it one.
-        return gathered_over(raw, spec, axes, reduced=reduced,
-                             dtype=reads.dtypes.get(path) if reduced else None)
-
-    params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
-                                              is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
-    if unread := sorted(handed):
-        raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
-                         f"{'/'.join(unread[0])}'s")
-    # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
-    # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
-    # outside the region among them, which no stack of the region's joins.
-    held = {name: tree for name, tree in variables.items() if name != GATHERED_COPY}
-    return {**held, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}
 
 
 @dataclasses.dataclass
@@ -1516,6 +1093,8 @@ class _Passes:
     first_exit: tuple | None = None
     """What the first pass's exit run after the passes reads (`_first_exit`): its state, and the publications
     it left where the coda reads the block's (`_coda_reads_block`), else None."""
+    units: tuple = ()
+    """The call's real tokens, documents and their most a row (`loop_stopping.call_units`), derived once."""
     exits_apart: bool = dataclasses.field(init=False)
     """Whether the first pass's exit runs after the passes (`first_exit_apart`, a call keeping no cache)."""
     exiting: bool = dataclasses.field(init=False)
@@ -1546,6 +1125,7 @@ class _Passes:
     `compacted`)."""
 
     def __post_init__(self):
+        self.units = self.units or call_units(self.inputs)
         model, loop = self.model, self.loop
         self.span = loop.span(model.num_layers) if self.repeated is None else self.repeated
         self.shared = SharedPassView(self.span) if loop.shared_cache else None
@@ -1563,17 +1143,19 @@ class _Passes:
         gated = self.exit_states and (not self.decode or (loop.shared_cache and self.gates_block))
         self.stops = not self.train and loop.steps > 1 and gated
         self.halt = gate_stop(loop) if self.stops else None
-        # Scoring stopping by row runs a pass over its rows still looping alone where its call allows
+        # Scoring that stops runs a pass over its documents still looping alone where its call allows
         # (`compactable`): a decision model's scoring opens the exit passes alone
         # (`DecisionModel.exit_logits`), sown once over every row after the passes.
-        self.compacts = self.stops and not self.decode and loop.exit_by == "row"
+        self.compacts = self.stops and not self.decode
         if loop.exit_gate and loop.exit_by == "row":
-            # A row's gate pools its tokens: whole-row scoring's (`Loop.exit_by`).
+            # A row's gate pools each of its documents' tokens: whole-document scoring's (`Loop.exit_by`).
             coordinates = (None if (metadata := self.inputs.get('attention_metadata')) is None
                            else metadata.coordinates)
-            if self.decode or (coordinates is not None and coordinates.max_segments > 1):
-                raise ValueError("a row's exit gate pools the row's tokens, which in decode are the tokens "
-                                 "so far and in a packed row its documents': exit by token there "
+            if self.decode or (coordinates is not None and coordinates.max_segments > 1
+                               and not packs_documents(coordinates)):
+                raise ValueError("a row's exit gate pools each of its documents' tokens, which in decode are "
+                                 "the tokens so far and in a row whose documents continue one another or end "
+                                 "in a tail of targets no document's alone: exit by token there "
                                  "(Loop.exit_by='token')")
         _, end = self.span
         if (self.decode and self.gates_block and model.is_mutable_collection(EXITS) and loop.steps > 1
@@ -1598,26 +1180,31 @@ class _Passes:
     @property
     def valid(self) -> jax.Array | None:
         """The call's real tokens (`AttentionMetadata.valid`), None where every token is."""
-        metadata = self.inputs.get('attention_metadata')
-        return None if metadata is None else metadata.valid
+        return self.units[0]
 
-    def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None):
+    @property
+    def heads(self) -> jax.Array | None:
+        """Each slot's document by its first slot, packed (`loop_stopping.call_units`), else None."""
+        return self.units[1]
+
+    def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None, left=None):
         """Pass `step`'s exit (from 0; None inside a scan, whose view its coda writes through) from its block
         output `x`, stopped where `stop`: the state a threshold selects of it (the coda's, or under
         `exit_at='block'` the block's own; a call's own stop keeps the coda's its rule read, `selects_block`),
         its normed exit state where a head or the gate reads it (the coda run on `x` in the pass's own cache,
         `_exit_state`), and the normed block output the gate reads under `exit_at='block'` (None
         otherwise). A scan's coda reads the call's inputs and the prelude's publications `operands` hands
-        it (`stepped`'s), the call's own where None."""
+        it (`stepped`'s), the call's own where None; a pass's, those inputs and the publications `left` its
+        pass left (`left`, the last pass's where None: a counted pass's, `loop_window.counted_passes`)."""
         loop = self.loop
         x = _stopped(x, stop)
         gated = module.exit_states(x) if self.gates_block else None
         leaving = output = None
         if self.exit_outputs or loop.exit_at == "coda":
             inputs, store = (self.inputs, self.prelude) if operands is None else operands[:2]
-            leaving = (self.coda(module, x, inputs, store) if step is None else
-                       _exit_state(module, x, step, train=self.train, decode=self.decode, store=self.left,
-                                   **self.inputs))
+            leaving = (self.coda(module, x, inputs, store) if step is None else _exit_state(
+                module, x, step, train=self.train, decode=self.decode,
+                store=self.left if left is None else left, **inputs))
             output = module.exit_states(leaving)
         return (x if self.selects_block else leaving), output, gated
 
@@ -1627,15 +1214,18 @@ class _Passes:
         passes: under a threshold reading a gate on the block's output (`Loop.exit_at='block'`)."""
         return self.gates_block
 
-    def sown(self, module, output, gated, leaving=None):
-        """Publish the selected exit and, when requested, the detached refinement estimates."""
-        logit = (gate_logit(module, output if gated is None else gated, self.valid)
+    def sown(self, module, output, gated, leaving=None, ran=None):
+        """Publish the selected exit and, when requested, the detached refinement estimates; whether its pass
+        `ran` under a count given per call beside it (`_sown_exits`)."""
+        logit = (gate_logit(module, output if gated is None else gated, self.valid, self.heads)
                  if self.loop.exit_gate else None)
         if not module.is_initializing():
             if logit is not None:
                 module.sow(EXITS, 'logits', logit)
             if output is not None:
                 module.sow(EXITS, 'states', module.head_states(output))
+            if ran is not None:
+                module.sow(EXITS, 'ran', ran)
         if logit is not None and leaving is not None:
             self.exited.append((leaving, logit))
         return logit
@@ -1802,10 +1392,13 @@ class _Passes:
         (`form`): under one scan of their collections, a row of the plan a step (`scanned`), the last apart
         where the coda reads its publications or a shared cache's; a training step's, and any other, each
         traced alone over its own (`own_view`), drawing every stream it reads (its dropout's, its stochastic
-        rounding's) as each pass alone does. The state the coda reads (`integrated`)."""
+        rounding's) as each pass alone does; a traced `count`'s each switched on it (`counted_passes`). The
+        state the coda reads (`integrated`)."""
         loop = self.loop
         reads = residual_reads(loop)
-        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)[:None if count is None else count - 1]
+        traced = count is not None and not isinstance(count, int)
+        plan = evaluation_plan(loop.sampler, loop.steps, loop.horizon)
+        plan = plan if count is None or traced else plan[:count - 1]
         if not plan:
             # One evaluation, its first pass: no offsets formed where none are read or sown.
             return x, first
@@ -1816,6 +1409,8 @@ class _Passes:
                              "which no evaluation of the block published: a coda reading what the block's "
                              "layers publish runs under the fixed or rising sampler")
         rows = plan_steps(plan, bank_point(first).dtype)
+        if traced:
+            return counted_passes(self, x, (first, bank_point(first)), count, walk=(first, plan, rows, reads))
         scanned = range(1, len(plan) + 1 - self.last_apart)
         latest, slope = first, bank_point(first)
         if not self.train and self.form(scanned) == "scanned":
@@ -1903,17 +1498,20 @@ class _Passes:
     def fixed(self, x, bank, count: int | None = None):
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
         when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
-        speculative draft's) runs the first passes alone, every other pass's cache as it stands."""
+        speculative draft's) runs the first passes alone, every other pass's cache as it stands; a traced one
+        each pass it may reach under a switch on it (`loop_window.counted_passes`)."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
-            # each row's exiting pass's writes (`_kept_exits`).
+            # each row's exiting pass's writes (`kept_rows`).
             if not captures_any_method(self.model):
                 return self.stopping(x, bank)
             if self.decode:
                 raise ValueError("a cached call keeps each row's exiting pass's cache by switches, which "
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
+        if count is not None and not isinstance(count, int):
+            return counted_passes(self, x, bank, count)
         loop, last_apart = self.loop, self.last_apart
         total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
@@ -1983,10 +1581,11 @@ class _Passes:
         model, loop, halt = self.model, self.loop, self.halt
         assert halt is not None, "a loop stops by a stop (`stops`)"
         _, end = self.span
-        real = jnp.ones(x.shape[:2], bool) if self.valid is None else self.valid.astype(bool)
-        stopping = Stopping(halt, loop.steps, real)
+        real = every_token(x) if self.valid is None else self.valid.astype(bool)
+        stopping = Stopping(halt, loop.steps, real, *self.units[1:], axes=group_axes(x),
+                            whole_rows=reads_rows(model, self.span))
         # A cached call's block cache as each row's exiting pass left it, chosen as its rows exit
-        # (`_kept_exits`).
+        # (`kept_rows`).
         chosen = self.block_cache(model) if self.decode else None
         normed_output = end == model.num_layers and model.normed_output
 
@@ -2014,7 +1613,7 @@ class _Passes:
             nonlocal chosen
             _, self.left = state
             if chosen is not None:
-                chosen = self._kept_exits(chosen, self.block_cache(model), stopping.exited[:, 0])
+                chosen = self.kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0])
 
         state = ((x, bank), self.left)
         # The passes after the stop's first read under one scan (`stop_scanned`), but where a pass's writes
@@ -2105,12 +1704,14 @@ class _Passes:
             if (run := group_layers(name)) is not None and first <= run.start and run.stop <= end})
 
     @staticmethod
-    def _kept_exits(chosen: dict, latest: dict, exited: jax.Array) -> dict:
-        """The block cache each row's exiting pass leaves (`exit_choice`, one pass a row under
-        `exit_by='row'`): `chosen`, the entries as the passes before left them for the rows already
-        `exited`, `latest`'s, this pass's, for the rest; a later call's tokens read each earlier row's
-        exiting pass's keys, values and states. One cache beside the working one, never one a pass (row
-        13059). An entry holding no row axis (a pool of pages) keeps no row's pass, and is refused."""
+    def kept_rows(chosen: dict, latest: dict, exited: jax.Array) -> dict:
+        """The block cache each row's own last pass leaves (its exiting pass, `exit_choice`, one pass a row
+        under `exit_by='row'`; the last its count reaches over a cache its passes share,
+        `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
+        already `exited` (or past their count), `latest`'s, this pass's, for the rest; a later call's tokens
+        read each earlier row's last pass's keys, values and states. One cache beside the working one, never
+        one a pass (row 13059). An entry holding no row axis (a pool of pages) keeps no row's pass, and is
+        refused."""
         batch = exited.shape[0]
 
         def kept(axis: int, held, last):
@@ -2118,9 +1719,10 @@ class _Passes:
             if last is held or last.ndim <= axis:
                 return last
             if last.shape[axis] != batch:
-                raise ValueError("a cached call skipping its passes keeps each row's exiting pass's cache, "
-                                 f"and an entry of shape {last.shape} holds no row of its {batch}: a pool of "
-                                 "pages; serve a looped decoder's early exit over a dense cache")
+                raise ValueError("a cached call keeping each row's own last pass's cache (an early exit's, "
+                                 "a count's over a cache its passes share) keeps it by its rows, and an "
+                                 f"entry of shape {last.shape} holds no row of its {batch}: a pool of pages; "
+                                 "serve it over a dense cache")
             rows = exited.reshape(*(1,) * axis, batch, *(1,) * (last.ndim - axis - 1))
             return jnp.where(rows, held, last)
         def entry(name: str, entries):
@@ -2330,7 +1932,7 @@ class _Passes:
         (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
-            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
+            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid, self.heads))
         return x, bank
 
     def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None, ran=None):
@@ -2430,7 +2032,7 @@ def _carried(carry):
     return carry
 
 
-def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.Array, jax.Array]]:
+def _sown_exits(model, leavings, outputs, gated, ran, valid, heads) -> list[tuple[jax.Array, jax.Array]]:
     """The scanned passes' exits (`_Passes.scanned`), their states a threshold selects `leavings` (None where
     no threshold reads them), their normed outputs `outputs` (None where no head reads them) and the states
     their gate reads `gated` (None where it reads the outputs: `Loop.exit_at`), stacked on a leading pass
@@ -2442,7 +2044,7 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     rows set a pass axis before a batch split over a mesh, and its kernel's gradient, summed over every
     pass's rows at once, rounded apart from the loop of that many passes past check 1 (row 15977)."""
     read = outputs if gated is None else gated
-    logits = ([gate_logit(model, read[index], valid) for index in range(read.shape[0])]
+    logits = ([gate_logit(model, read[index], valid, heads) for index in range(read.shape[0])]
               if model.loop.exit_gate else None)
     if not model.is_initializing():
         for index in range(read.shape[0]):
@@ -2455,27 +2057,9 @@ def _sown_exits(model, leavings, outputs, gated, ran, valid) -> list[tuple[jax.A
     return [] if logits is None or leavings is None else list(zip(leavings, logits, strict=True))
 
 
-def gate_logit(model, output: jax.Array, valid: jax.Array | None) -> jax.Array:
-    """The exit gate's logit `[..., B, S, 1]` of a pass's normed exit states `output` `[..., B, S, D]`:
-    each token's (`Loop.exit_by='token'`), or one a row, the gate of the row's mean over its real tokens
-    (`valid`, every token where None) broadcast over the row (`'row'`): the hazard the exit objective
-    trains and a threshold reads, alike."""
-    if model.loop.exit_by == "token":
-        return model.early_exit_gate(output)
-    # Over the tokens' axis, a scan's passes stacked before it alike.
-    wide = at_least_fp32(output.dtype)
-    # Selected, not weighed: a padding token's state is unspecified (`AttentionMetadata.valid`), a NaN among
-    # them, whose product with zero is NaN.
-    real = (jnp.ones(output.shape[-3:-1], bool) if valid is None else valid.astype(bool))[..., None]
-    pooled = jnp.sum(jnp.where(real, output.astype(wide), 0), axis=-2, keepdims=True) / jnp.maximum(
-        jnp.sum(real, axis=-2, keepdims=True).astype(wide), 1)
-    return jnp.broadcast_to(model.early_exit_gate(pooled.astype(output.dtype)), (*output.shape[:-1], 1))
-
-
 def _exited(exited, last, threshold: float) -> tuple[jax.Array, jax.Array]:
     """Each token's exiting pass's state (`exit_choice`), from the earlier passes' `(state, gate logit)`
     and the last pass's state, which a token none of them exits takes, and that pass, 1-based `[B, L]`."""
     choice = exit_choice([logit for _, logit in exited], threshold)
     leaving = jnp.stack([state for state, _ in exited] + [last])
-    return (jnp.take_along_axis(leaving, choice[None, ..., None], axis=0)[0],
-            choice.astype(jnp.int32) + 1)
+    return (jnp.take_along_axis(leaving, choice[None, ..., None], axis=0)[0], choice.astype(jnp.int32) + 1)

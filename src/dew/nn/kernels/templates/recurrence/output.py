@@ -253,7 +253,11 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
         stages = ([f32(rows, rows)] * sums + gated, [f32(rows, rows)] * 3 + masks(rows, rows) + gated,
                   [f32(rows, rows)] * 2 + parts + gated)
     else:
-        stages = ([f32(rows, rows)] * 3 + masks(rows, rows) + parts + gated,)
+        # A family whose products run as they issue (mma.sync's) forms each element's mask where it reads it,
+        # a predicate, no lag tile held beside the scores: stated, an RTX PRO 6000's Mamba-3 output launch
+        # stated 268 registers at every output block, past a thread's 255, where ptxas held it at 218.
+        lags = masks(rows, rows) if family.products_overlap else []
+        stages = ([f32(rows, rows)] * 3 + lags + parts + gated,)
     # The keys staged as they arrive, a token a row: `Kᵀ`'s depth its stage's columns, a whole swizzle of it
     # a load (`swizzle`, `_output_swizzle`'s, its fragments stated at that depth; row 2943).
     scored = product_fragments(call, (given, rows, call.block), (given, call.block, rows),

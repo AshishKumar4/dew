@@ -25,81 +25,6 @@ pub fn bound_as(op_name: &str) -> &str {
     }
 }
 
-/// Egglog sort/datatype and fact declarations for the core `Term` language and carry split.
-pub fn declare_term_language() -> String {
-    let mut out = String::with_capacity(4096);
-    out.push_str(
-        r#"(sort I64Vec (Vec i64))
-
-(datatype Term
-  (TermLeaf i64)
-  (TermLiteral i64)
-  (TermBinary Term String Term i64)
-  (TermCompare Term String Term i64)
-  (TermUnary Term String i64)
-  (TermSelect Term Term Term)
-  (TermClamp Term Term Term)
-  (TermConvert Term i64)
-  (TermShaped Term String i64)
-  (TermReduce Term String I64Vec i64)
-  (TermDot Term Term i64)
-  (TermState i64 i64)
-  (TermHeld Term i64)
-  (TermStepped Term)
-  (TermMerged Term)
-  (TermFinished Term))
-
-(sort TermVec (Vec Term))
-(constructor TermBundle (TermVec) Term)
-
-(function shape (Term) I64Vec :merge old)
-(function dtype (Term) String :merge old)
-(function param_dtype (i64) String :merge old)
-(relation same_dtype (i64))
-(relation along (i64 i64))
-(function matrix_product (i64) i64 :merge old)
-(relation exact_int8_product (Term))
-(relation int8_values (Term))
-(relation exact_roundtrip (Term Term))
-(relation dyadic_scale (Term))
-(relation matrix (Term))
-(function lifted (I64Vec i64) i64 :merge old)
-(function summed_extent (i64 I64Vec I64Vec) I64Vec :merge old)
-(function summed_axes (i64 I64Vec I64Vec) I64Vec :merge old)
-(function summed_sum (i64 I64Vec I64Vec) i64 :merge old)
-(function summed_spread (i64 I64Vec I64Vec i64) i64 :merge old)
-(relation summed_direct (i64 I64Vec I64Vec))
-(function summed_laid (i64 I64Vec I64Vec i64) i64 :merge old)
-(function summed_laid_extent (i64 I64Vec I64Vec i64) I64Vec :merge old)
-(relation plain (i64))
-(function stock (String) i64 :merge old)
-(relation unit (Term))
-(relation positive_scale (Term))
-(relation normal_scale (Term))
-(relation counting_sum (Term))
-(function log2_bound (Term) i64 :merge old)
-(function log2_floor (Term) i64 :merge old)
-(relation positive (Term))
-(function least () i64 :merge old)
-(function narrowed (Term) i64 :merge old)
-(function reach () i64 :merge old)
-(function log2_of (i64) i64 :merge old)
-(function mode_power (i64) i64 :merge old)
-(function contracted_length (Term) i64 :merge old)
-(function sum_length (Term) i64 :merge old)
-
-; Carried-state split predicates (`carry.py`).
-(function reads (Term) i64 :merge old)
-(function plain_of (i64) i64 :merge old)
-(function swap_of (i64) i64 :merge old)
-
-; Non-extractable named root anchors (supports multi-root carry/derive/recognize queries).
-(function rime_root (String) Term :merge old)
-"#,
-    );
-    out
-}
-
 fn shape_of(t: Expr) -> Expr {
     Expr::call("shape", vec![t])
 }
@@ -2090,48 +2015,9 @@ impl HeadRegistry {
 mod tests {
     use super::*;
 
-    fn assert_balanced_parens(src: &str) {
-        let mut depth = 0i64;
-        let mut in_str = false;
-        let mut escaped = false;
-        let mut in_comment = false;
-        for ch in src.chars() {
-            if in_comment {
-                if ch == '\n' {
-                    in_comment = false;
-                }
-                continue;
-            }
-            if in_str {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match ch {
-                ';' => in_comment = true,
-                '"' => in_str = true,
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    assert!(depth >= 0, "unbalanced ')' in emitted egglog");
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(depth, 0, "unbalanced '(' in emitted egglog");
-    }
-
     #[test]
-    fn all_rulesets_emit_balanced_egglog_and_non_empty_heads() {
-        let mut program = declare_term_language();
-        facts_ruleset().write_egglog(&mut program);
+    fn all_non_aid_non_dev_rulesets_have_non_empty_heads() {
         for set in sourced_rulesets() {
-            set.write_egglog(&mut program);
             if !set.aid && !set.dev {
                 for fam in &set.families {
                     for rule in &fam.rules {
@@ -2145,10 +2031,6 @@ mod tests {
                 }
             }
         }
-        let (carrying, carried) = carry_rulesets();
-        carrying.write_egglog(&mut program);
-        carried.write_egglog(&mut program);
-        assert_balanced_parens(&program);
     }
 
     #[test]

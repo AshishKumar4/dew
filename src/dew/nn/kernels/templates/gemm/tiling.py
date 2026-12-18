@@ -177,7 +177,7 @@ class Tiles:
         the issuer's pieces in whole TMA rows of each dtype (`stores.staging_refusal`, the one owner of
         those), stored from `first` (None: a group's row, known only as it runs), into an output of `extent`
         rows where known (a stated chunk of one column of a transposed output, `stores.into_next_column`,
-        row 14312)."""
+        row 14312; a transposed output copied through registers, whole shares of them: `stores.Registers`)."""
         if self.staging is None and first is not None:
             return None
         unit = family.sliced_columns
@@ -190,6 +190,12 @@ class Tiles:
         # Each output on its own, a packed one's chunk its own (`stores.Output.of` of a `(shape, dtype)`).
         outputs = [stores.Output.of(each) if isinstance(each, (stores.Output, tuple))
                    else stores.Output.of(((0, columns), each)) for each in dtypes]
+        # A transposed share copied out through registers (`stores.Registers`) stores its whole rows, no
+        # tensor bound clipping those past the last: its output's rows, where known, whole shares.
+        if family.stores_through_registers and extent is not None and any(
+                output.transposed and extent % output.shape[0] for output in outputs):
+            return (f"a transposed output's shares copied through registers store their whole rows, which "
+                    f"{extent} rows hold no whole number of")
         return next((refusal for output in outputs if (refusal := stores.staging_refusal(
             columns, (output.dtype,), self.staging, piece=piece,
             packed=(output,) if output.divisor > 1 or output.transposed else (), first=first,

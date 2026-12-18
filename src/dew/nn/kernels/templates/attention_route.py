@@ -403,7 +403,8 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     def triton():
         from dew.nn.kernels.templates import attention_triton
 
-        return attention_triton.bind_forward(*call, residuals=kept, out_dtype=config.out_dtype, **form)
+        return attention_triton.bind_forward(*call, residuals=kept, out_dtype=config.out_dtype,
+                                             accurate=config.accurate, **form)
 
     mainloop = _mainloop(mosaic, spans, hooks, lambda **check: triton()[0](**check), published=published)
     if mainloop == "mosaic":
@@ -416,7 +417,8 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
     def portable():
         module, tiles = _plain()
-        return module.xla_mainloop(tiles, *call, residuals=residuals, out_dtype=config.out_dtype, **form)
+        return module.xla_mainloop(tiles, *call, residuals=residuals, out_dtype=config.out_dtype,
+                                   accurate=config.accurate, **form)
 
     return Kept.SPLIT if residuals else Kept.NONE, False, finished(portable)
 

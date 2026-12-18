@@ -77,6 +77,12 @@ def pricing() -> contextlib.AbstractContextManager[None]:
     return _records.scoped(_PRICING, value=True)
 
 
+def launched(name: str) -> bool:
+    """Whether a launch named a kernel `name` in this process (`_STATED`), its identity stated or not. Read
+    under `refusals._GUARD`."""
+    return name in _STATED
+
+
 def stated(name: str) -> tuple[str, frozenset[str] | None] | None:
     """The identity `name` states (`_STATED`), None where none does. Read under `refusals._GUARD`."""
     return _STATED.get(name)

@@ -31,7 +31,7 @@ from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
 from dew.held_updates import holds_back
-from dew.nn.backbones.looping import planned_gathering
+from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
     compiler_options,
@@ -166,8 +166,8 @@ class StepSettings[LossT, EffectsT]:
     step, not again in the recompute (row 14441)."""
     loop_gathered: bool = False
     """Whether the step's looped decoder reads its block gathered once, its plan's choice
-    (`Rung.loop_gathered`, `dew.nn.backbones.looping.planned_gathering`): its gradient reduced once a layer,
-    not once a pass (row 15418)."""
+    (`Rung.loop_gathered`, `dew.nn.backbones.loop_gathering.planned_gathering`): its gradient reduced once a
+    layer, not once a pass (row 15418)."""
 
     @property
     def optimizer(self) -> optax.GradientTransformation:
@@ -606,13 +606,11 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     # each trace's; a trace JAX's cache answered notes neither.
     joined: list[int] = []
     products: list[jax.lax.PrecisionLike | None] = []
-    templated: list[bool] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        (traced, count), product, whole = head_products(lambda: newton_schulz.joined_held(trace))
+        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
         joined.append(count)
         products.append(product)
-        templated.append(whole)
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -645,9 +643,22 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, once=once,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
-                          head_templated=bool(templated) and templated[-1],
                           traced=programs[-1] if programs else None, share=_rows_share(given))
     return candidate, traced
+
+
+def head_templated[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
+                                    placement, split: int) -> bool:
+    """Whether the step over `batch` in `split` microbatches, its heads scored whole, would take the
+    template's gradients tiled, read off its loss's shape-only trace over the shapes `candidate_for` prepares
+    (`Trainer._loss_shape`, `chunked.templated_heads`), the trace its lowering at that rung reads again
+    (`prepared_for`): what a cold fit search moves its start's head by before it lowers any step
+    (`memory.tiled_start`). None of a custom step, which traces no loss."""
+    if stepping.settings.step is not None:
+        return False
+    micro = microbatch_shapes(placed_shapes(batch, placement), split)
+    with group_of(as_placed(stepping, state), micro) as (view, rows):
+        return stepping.loss_shape(view, rows, split * stepping.settings.accumulation, split)[3]
 
 
 class Prepared(NamedTuple):
@@ -670,7 +681,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     if settings.step is not None:
         return Prepared(None, {}, dataclasses.replace(state, compute=None), None)
     with group_of(state, batch) as (view, rows):
-        traced, shapes, records = stepping.loss_shape(view, rows, window, split)
+        traced, shapes, records, _ = stepping.loss_shape(view, rows, window, split)
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
         handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
         narrowing, copies, once = narrow and copies_narrow(settings, state), {}, frozenset()
@@ -706,7 +717,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     their paths in the objective, so other modules' gradients retain their normal placement.
     Every matrix its passes sum: `prepared_for` keeps none the loss reads beside its rows
     (`HandedCopies.apart`)."""
-    from dew.nn.backbones.looping import gathered_axes, gathered_passes, stream_axes
+    from dew.nn.backbones.loop_gathering import gathered_axes, gathered_passes, stream_axes
 
     settings = stepping.settings
     watched = None if settings.inspection is None else settings.inspection.watched

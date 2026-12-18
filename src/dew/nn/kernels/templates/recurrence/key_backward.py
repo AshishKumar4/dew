@@ -22,6 +22,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     FAST_PARTS,
     Call,
     Held,
+    Laid,
     Operand,
     Walked,
     chunk_liveness,
@@ -364,9 +365,9 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
     if family.operands_in_registers:
         vb = fitting_block(call, functools.partial(_key_values_held, call),
                            functools.partial(_key_values_staged, call), call.value_block, 16)
-        values = _key_values_walked(call, vb)
+        values, laid = _key_values_walked(call, vb), None
     else:
-        vb, values = _key_values_laid(call)
+        vb, values, laid = _key_values_laid(call)
     steps, blocks = value_width // values, values // vb
     walked = steps > 1
     # The values' gradient whole, stored once, nothing added to it after.
@@ -419,7 +420,7 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
                          grid_names=("chunks", "heads"), blocks=_key_values_streams(call, values), stages=1,
                          live=chunk_liveness(5), steps=steps, model=model,
                          held=_key_values_held(call, vb, walked=walked), staging=staging, landing=landing,
-                         persistent=not family.operands_in_registers)(
+                         persistent=not family.operands_in_registers, laid=laid)(
         dv, v, a, beta, d_system, taken)
 
 
@@ -435,23 +436,25 @@ def _carried_summed(call: Call, issue: Issuer, carried) -> Callable[..., jax.Arr
     return lambda products, **given: carried + issue.summed(products, **given)
 
 
-def _key_values_laid(call: Call) -> tuple[int, int]:
-    """`_key_values_back`'s value block and value columns a step where its launch is persistent: of the whole
-    numbers of 16 columns dividing `Call.value_block`, widest first, and at each the widths a whole number
-    of them dividing the values' (`whole_blocks`), widest first, the first whose launch, laid as
-    `launch_kernel` lays it (`mainloop_backward.walk_laid`: its walk's carry where its chunks and heads are
-    more tiles than its programs, a claiming launch's scratch and producer), holds; the narrowest block at a
-    whole row where none does, which the launch then refuses."""
+def _key_values_laid(call: Call) -> tuple[int, int, Laid | None]:
+    """`_key_values_back`'s value block and value columns a step where its launch is persistent, and that
+    launch laid: of the whole numbers of 16 columns dividing `Call.value_block`, widest first, and at each
+    the widths a whole number of them dividing the values' (`whole_blocks`), widest first, the first whose
+    launch, laid as `launch_kernel` lays it (`mainloop_backward.walk_laid`: its walk's carry where its chunks
+    and heads are more tiles than its programs, a claiming launch's scratch and producer), holds, which
+    `launch_kernel` takes as laid; the narrowest block at a whole row where none does, unlaid, which the
+    launch then lays and refuses."""
     from dew.nn.kernels.templates.recurrence.mainloop_backward import walk_laid
 
-    grid = {"chunks": call.chunks, "heads": call.heads}
+    grid, name = {"chunks": call.chunks, "heads": call.heads}, "recurrence_key_values_back"
     for vb in whole_blocks(call.value_block, 16):
         for values in whole_blocks(call.value_width, vb):
             held = _key_values_held(call, vb, walked=values < call.value_width)
-            if walk_laid(call, "recurrence_key_values_back", held, _key_values_streams(call, values), grid,
-                         _key_values_staged(call, vb))[0]:
-                return vb, values
-    return 16, call.value_width
+            holds, laid = walk_laid(call, name, held, _key_values_streams(call, values), grid,
+                                    _key_values_staged(call, vb))
+            if holds:
+                return vb, values, laid
+    return 16, call.value_width, None
 
 
 def _key_values_walked(call: Call, vb: int) -> int:

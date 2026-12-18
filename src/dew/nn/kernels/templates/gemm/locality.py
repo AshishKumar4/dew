@@ -74,11 +74,46 @@ def reads_position(body: core.Jaxpr) -> bool:
 
 def restored(tile, axes: tuple, rows: int, columns: int):
     """A side tile as its hook's whole program takes it: the singleton dimensions the launch squeezed
-    (`axes`' None) given back, each real one its fragment's `rows` or `columns`."""
-    if None not in axes:
+    (`axes`' None) given back, each real one its fragment's `rows` or `columns`; a tile the launch kept them
+    in (a rows launch's value a row, `rows.Scalars`) as it is."""
+    if None not in axes or jnp.ndim(tile) == len(axes):
         return tile
     shape = tuple(1 if a is None else (rows, columns)[a] for a in axes)
     return jax.lax.broadcast_in_dim(tile, shape, tuple(i for i, a in enumerate(axes) if a is not None))
+
+
+def _unplaced(jaxpr: core.Jaxpr) -> core.Jaxpr:
+    """`jaxpr` without its value-preserving placements (`_preserves`), each read of one's results reading its
+    operands: the program a fragment restricts (`RowProgram`), its arithmetic as its caller's mesh traced it,
+    where an Explicit mesh's trace interleaves reshards no block spec pulls through
+    (`fuser.pull_block_spec`). A placement that sums (a reshard of an unreduced operand) stays, which no
+    block spec pulls through, so no fragment holds."""
+    renamed: dict = {}
+
+    def value(atom):
+        return renamed.get(atom, atom) if isinstance(atom, core.Var) else atom
+
+    kept = []
+    for eqn in jaxpr.eqns:
+        if _preserves(eqn):
+            renamed.update(zip(eqn.outvars, map(value, eqn.invars), strict=True))
+            continue
+        kept.append(eqn.replace(invars=[value(atom) for atom in eqn.invars]))
+    return jaxpr.replace(eqns=kept, outvars=[value(atom) for atom in jaxpr.outvars])
+
+
+def _preserves(eqn: core.JaxprEqn) -> bool:
+    """Whether `eqn` hands its operands on as they are (`programs.MOVES`: a name, a reshard, a sharding
+    constraint, a mesh cast, a device put, a varying mark): one for one, each result unreduced over its
+    operand's axes alone. A placement that removes unreduced axes sums its partials, and one that adds them
+    zero-fills the replicas past their owner (the pinned JAX's reshard lowering), so neither keeps a value's
+    payload."""
+    def unreduced(atom) -> frozenset:
+        return frozenset(atom.aval.sharding.spec.unreduced)
+
+    return (eqn.primitive.name in programs.MOVES and len(eqn.invars) == len(eqn.outvars)
+            and all(unreduced(out) == unreduced(given)
+                    for given, out in zip(eqn.invars, eqn.outvars, strict=True)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -89,16 +124,20 @@ class RowProgram(FieldHook):
     inputs: tuple
     axes: tuple
     unit: int
+    placed: tuple = ()
+    """The operands' own abstract values (`forms.typed`: their placements, an Explicit split's, the axes a
+    map's body varies them over, their weak types), which the whole program is traced on so its branches read
+    them as its caller's do (`whole`); `inputs` where none."""
 
     def __reduce__(self):
-        return type(self), (self.function, self.inputs, self.axes, self.unit)
+        return type(self), (self.function, self.inputs, self.axes, self.unit, self.placed)
 
     @functools.cached_property
     def whole(self):
         from dew.nn.kernels.fused_gemm import _evaluated
 
-        closed, outputs = jax.make_jaxpr(self.function, return_shape=True)(*self.inputs)
-        flat = programs.flattened(closed.jaxpr)[0]
+        closed, outputs = jax.make_jaxpr(self.function, return_shape=True)(*(self.placed or self.inputs))
+        flat = _unplaced(programs.flattened(closed.jaxpr)[0])
         tree = jax.tree.structure(outputs)
         def inlined(*args):
             return jax.tree.unflatten(tree, _evaluated(flat, closed.consts, args))

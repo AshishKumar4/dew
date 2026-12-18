@@ -22,6 +22,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
+from typing import Protocol
 
 import jax
 
@@ -528,6 +529,12 @@ def kernel_picks_path(device_kind: str) -> str:
 _CONTEXTS: list = []
 
 
+UNPORTABLE: list = []
+"""The contexts Dew carries whose values no other process states alike (tokamax's cross-compile option, whose
+unset value is its own sentinel object): carried to another thread (`carried`), held in no program's key
+(`Carried.traced`)."""
+
+
 UNPRICED_STATES: set[int] = set()
 """The places in JAX's trace context of Dew's contexts no price or kernel's name states (`_context`'s
 `priced`): a model's placement, remat and projection roles, which its code reads as it chooses its launches
@@ -541,6 +548,11 @@ Pallas before Dew placed its states before Dew's contexts and a lowering worker 
 every kernel a worker lowered was named apart from its parent's and lowered again."""
 
 
+CONTEXT_LABEL = "dew context "
+"""The label of a context of Dew's, before its place among them (`_registered`): a name every process
+states alike, Dew's contexts registered in its modules' order."""
+
+
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered (`_registered`)."""
@@ -549,21 +561,24 @@ def _context(default_value=None, *, priced: bool = True):
     return context
 
 
-def _registered(context, *, priced: bool) -> None:
+def _registered(context, *, priced: bool, portable: bool = True) -> None:
     """`context`, a JAX user context of Dew's or of a library Dew carries, carried whole to a trace in
     another thread (`_CONTEXTS`, `carried`: each holds per thread, which a copied context does not carry) and
     labeled at its place in JAX's trace context (`STATE_LABELS`), found there by a value of its own. One not
-    `priced` is left out of a price's and a kernel's name's context (`UNPRICED_STATES`)."""
+    `priced` is left out of a price's and a kernel's name's context (`UNPRICED_STATES`); one not `portable`,
+    whose value no other process states alike, out of what a program's key holds (`UNPORTABLE`)."""
     from jax._src import config as jax_config
 
     marker = object()
     with context(marker):
         states = jax_config.trace_context()
     at = next(at for at, value in enumerate(states) if value is marker)
-    STATE_LABELS[at] = f"dew context {len(_CONTEXTS)}"
+    STATE_LABELS[at] = f"{CONTEXT_LABEL}{len(_CONTEXTS)}"
     _CONTEXTS.append(context)
     if not priced:
         UNPRICED_STATES.add(at)
+    if not portable:
+        UNPORTABLE.append(context)
 
 
 KERNEL_TUNES = _context(0, priced=False)
@@ -585,15 +600,22 @@ class Passes:
     `dew.algebra.program.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), any
     cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
     options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
-    optimum (no relative gap) and no presolve, whose tightened rows refused a feasible program (a level held
-    within its slack over pieces a millionth of its unit, a decode merge's priced by issue, FS-4132-ILP1)."""
+    optimum (zero relative and absolute gap), MIP feasibility tolerance `1e-8` (strictly below `FEASIBLE`
+    so continuous level bounds cannot undercut directed-downward lower bounds past the slack), and no
+    presolve, whose tightened rows refused a feasible program (a level held within its slack over pieces a
+    millionth of its unit, a decode merge's priced by issue)."""
 
     on: bool = True
     target: str | None = None
     checked: bool = False
     without: frozenset[str] = frozenset()
     dev: frozenset[str] = frozenset()
-    oracle: tuple[tuple[str, float | bool], ...] = (("mip_rel_gap", 0.0), ("presolve", False))
+    oracle: tuple[tuple[str, float | bool], ...] = (
+        ("mip_rel_gap", 0.0),
+        ("mip_abs_gap", 0.0),
+        ("mip_feasibility_tolerance", 1e-8),
+        ("presolve", False),
+    )
 
 ALGEBRA = _context(Passes())
 """The algebra pass's switch (`Passes`), keyed on as `KERNEL_TUNES` is: a program a switch traced is never run
@@ -644,8 +666,8 @@ traces, leaving out its own tie, so a program traced under a stack's tie is neve
 
 LOOP_GATHERED = _context(default_value=False, priced=False)
 """Whether the step traced reads a looped decoder's block gathered once by its plan's choice
-(`dew.nn.backbones.looping.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its loop
-reads it as it traces, so a program traced reading the block where it lies is never run where the plan
+(`dew.nn.backbones.loop_gathering.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its
+loop reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
 REPLICAS_APART = _context(default_value=(), priced=False)
@@ -818,30 +840,91 @@ def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManage
     those a trace records into (`RECORDING`), and every setting of JAX's that holds per thread, its matmul
     precision, x64, PRNG implementation and default device among them. Two threads under equal states trace
     one program alike; `carried` enters them again in another thread."""
+    return tuple((state, state.value) for _, state in _named_states())
+
+
+class _TraceState(Protocol):
+    """A state a trace reads (`trace_states`): a JAX user context of Dew's or a setting of JAX's, its value in
+    this thread, set within a block by calling it."""
+
+    @property
+    def value(self) -> Hashable: ...
+
+    def __call__(self, value: Hashable, /) -> contextlib.AbstractContextManager[None]: ...
+
+
+def _named_states() -> Iterator[tuple[str, _TraceState]]:
+    """`trace_states`' states, each by a name every process states alike: a context of Dew's by its place
+    among them (`_registered`'s label), a setting of JAX's by its own."""
     from jax._src import config
 
-    return (*((context, context.value) for context in _CONTEXTS if context not in RECORDING),
-            *((state, state.value) for name, state in config.config._value_holders.items()
-              if isinstance(state, config.State) and name not in UNCACHED))
+    yield from ((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
+                if context not in RECORDING)
+    yield from ((name, state) for name, state in config.config._value_holders.items()
+                if isinstance(state, config.State) and name not in UNCACHED)
 
 
-def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
-    """This thread's trace-affecting states as they stand (`trace_states`), entered again by what this
-    returns in another thread: a run's numerics and kernel choices (`dew.config.RunConfig.traced`) among
-    them, so a program it traces there is the one its loop traces, under the same keys. Flax holds
-    logical axes separately from JAX's contexts, also per thread."""
-    from flax import linen as nn
+def _named_state(name: str) -> _TraceState:
+    """The state `_named_states` names `name`."""
+    from jax._src import config
 
-    held, axes = trace_states(), nn.get_logical_axis_rules()
+    if name.startswith(CONTEXT_LABEL):
+        return _CONTEXTS[int(name.removeprefix(CONTEXT_LABEL))]
+    state = config.config._value_holders[name]
+    if not isinstance(state, config.State):
+        raise KeyError(f"{name} names no setting of JAX's a trace reads")
+    return state
+
+
+@dataclasses.dataclass(frozen=True)
+class Carried:
+    """Trace-affecting states as they stood (`trace_states`), each by its name (`_named_states`) beside its
+    value, its global one too, and Flax's logical axis rules, which Flax holds apart from JAX's contexts,
+    also per thread: a value equal to another holding equal ones, entered again by calling it (a context
+    manager) in another thread or in a later trace of the same program (a derivative's reverse, which JAX
+    traces at transposition, outside the blocks its call stood in and under the settings then:
+    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`)."""
+
+    states: tuple[tuple[str, Hashable], ...]
+    axes: tuple
 
     @contextlib.contextmanager
-    def entered() -> Iterator[None]:
-        with nn.logical_axis_rules(axes), contextlib.ExitStack() as stack:
-            for state, value in held:
-                stack.enter_context(state(value))
+    def __call__(self) -> Iterator[None]:
+        from flax import linen as nn
+
+        with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
+            for name, value in self.states:
+                stack.enter_context(_named_state(name)(value))
             yield
 
-    return entered
+    def traced(self) -> "Carried":
+        """These states a program's trace reads (`_traced_names`): those JAX keys its traces on and Dew's
+        contexts but the judge's certification (`KERNEL_JUDGED`) and a library's sentinel (`UNPORTABLE`),
+        its process's own: what a program's
+        key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
+        process states alike, no cache's location or logging setting."""
+        names = _traced_names()
+        return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes)
+
+
+def _traced_names() -> frozenset[str]:
+    """The names (`_named_states`) of the states a program's trace reads (`Carried.traced`)."""
+    from jax._src import config
+
+    return frozenset({*config.trace_context_names(),
+                      *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
+                        if context not in RECORDING and context is not KERNEL_JUDGED
+                        and context not in UNPORTABLE)})
+
+
+def carried() -> Carried:
+    """This thread's trace-affecting states as they stand (`Carried`): a run's numerics and kernel choices
+    (`dew.config.RunConfig.traced`) among them, so a program traced where it is entered again is the one
+    traced here, under the same keys."""
+    from flax import linen as nn
+
+    return Carried(tuple((name, state.value) for name, state in _named_states()),
+                   tuple(nn.get_logical_axis_rules()))
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
@@ -974,7 +1057,10 @@ def _tokamax_contexts() -> None:
     # An assumed GPU lifts tokamax's host check. Carry its JAX context into compiler threads,
     # including the default sentinel where no target is assumed. No kernel's body reads it, so no price or
     # kernel's name states it: a GPU's own unassumed lowering and an assumption of it name kernels alike.
-    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False)
+    # Its unset value is tokamax's own sentinel, which no other process states (`portable`): a linear map's
+    # program carries Dew's assumption (`KERNEL_ASSUMED`) in its stead.
+    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False,
+                portable=False)
     importlib.import_module("tokamax._src.contexts")
 
 

@@ -598,6 +598,11 @@ class Call:
     rounded: bool = False
     """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay's prefix
     then one fp32 sum, a head's plain, a key dimension's its compensated sum rounded (`prefix_limbs`)."""
+    exact_sums: bool = False
+    """Whether its backward's sums take their exact forms (`generation.exact_sums`: the run's accurate
+    forms), apart from its products' rounding (`rounded`): a grouped call's score gradients
+    (`mainloop_backward._grouped_scores`) and the skip's (`mainloop_backward._skip_terms`). Under the fast
+    forms each is its reference's fp32 sum, whatever precision its products take."""
     descending: bool = False
     """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
     (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""

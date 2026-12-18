@@ -930,6 +930,30 @@ def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell
 
 
 @COMPILES_ON_CPU
+def test_mamba3s_forward_on_a_consumer_blackwell_certifies_on_the_template():
+    """Mamba-3 SISO's forward (the benchmark's `mamba3-siso`: 64 heads of 64, a state of 128) on a
+    compile-only RTX PRO 6000 (sm120, mma.sync on consumer-fed rings): its output launch states its scores
+    as mma.sync's products hold them (`output._output_held`, no lag tile), so the derivation takes a config,
+    which certifies unspilled. Stated at 268 registers at every output block, past a thread's 255, the call
+    went to XLA where ptxas held its output launch at 218."""
+    from tool_support import load
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    bench = load("benchmark_recurrence")
+    arms, _, inputs, _ = bench.jax_parts(bench.SHAPES['mamba3-siso'], host=True)
+    structs = tuple(jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), a.dtype), inputs))
+    before = {id(each) for each in report.certifications()}
+    with (refusals.scope(), generation.assumed('sm120'), generation.routes() as routes,
+          refusals.certifying(compile_only_gpus('sm120')[0])):
+        jax.jit(arms["template"]).trace(*structs).lower(lowering_platforms=('cuda',))
+    assert {route.kernel for route in routes} == {'mosaic_gpu'}, routes
+    binaries = [binary for each in report.certifications() if id(each) not in before
+                for _, binary in each.kernels.values()]
+    assert binaries and not any(binary.refused for binary in binaries), binaries
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
                                     pytest.param('sm103', marks=lowers('sm103')),
                                     'sm120'])
@@ -2216,6 +2240,35 @@ def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice(walks):
     if walks == 'tcgen05':
         assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
     assert_a_start_certifies_each_kernel_at_most_twice(certified)
+
+
+def _benchmark_start_certified(shape: str, target: str) -> list:
+    """The certifications a training step of the scoreboard's `shape` (`tools/benchmark_recurrence`'s
+    template arm, its forward and gradient) makes, lowered through its route for a compile-only `target` as
+    reverse mode certifies it (`refusals.pulled`)."""
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    bench = benchmark_recurrence
+    arms, _, inputs, cotangents = bench.jax_parts(bench.SHAPES[shape], host=True)
+    structs = tuple(jax.tree.map(lambda each: jax.ShapeDtypeStruct(np.shape(each), each.dtype),
+                                 (cotangents, *inputs)))
+    before = {id(each) for each in report.certifications()}
+    with (refusals.scope(), generation.assumed(target), refusals.certifying(compile_only_gpus(target)[0]),
+          refusals.pulled()):
+        jax.jit(bench.forward_backward(arms['template'])).trace(*structs).lower(lowering_platforms=('cuda',))
+    return [each for each in report.certifications() if id(each) not in before]
+
+
+@lowers('sm90')
+def test_an_h100s_ssd_training_start_plans_its_gated_local_backward_as_it_compiles():
+    """Nemotron-H 4B's SSD training step (the scoreboard's: a row of 4,096 tokens, bf16) on a compile-only
+    H100 through its route: its local backward, gating its values whole at an 80-wide value block beside the
+    skip's sum, states the gate's fp32 tiles (`mainloop_backward._local_back_held`), so the plan it starts at
+    holds and it is certified once, unspilled. Stated short of them, it planned two programs whose 128
+    registers spilled 24 bytes, and was certified again at one."""
+    certified = _benchmark_start_certified('nemotron-h-4b-ssd', 'sm90')
+    found = _certified_bodies(certified)['recurrence_local_back']
+    assert [binary.refused for binary in found] == [False], found
 
 
 @lowers('sm90')

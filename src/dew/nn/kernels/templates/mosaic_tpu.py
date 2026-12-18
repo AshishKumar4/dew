@@ -838,7 +838,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             # outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
             raise ValueError(f"a TPU core stores whole {unit}-row tiles of a {staged.dtype} output, "
                              f"not {ref.shape[0]} rows")
-        if _static(first, 0) and _static(stored, rows):
+        if stores.stored_whole(first, stored, rows):
             # A tile storing every row of its window (a dense call's whole tile) stages and copies it whole,
             # nothing read back, its value written as computed: where a read-back ran first, the value waited
             # for it beside it in VMEM, its tile once more.
@@ -1107,12 +1107,6 @@ def _merged(tile, back, shift, first, stored, unit: int) -> None:
         return carry
 
     lax.fori_loop((shift + first) // unit, (shift + first + stored + unit - 1) // unit, slab, 0)
-
-
-def _static(value, expected: int) -> bool:
-    """Whether `value` is the Python int `expected`, known as the kernel traces (a store's first row and its
-    rows)."""
-    return isinstance(value, int) and value == expected
 
 
 def _one(consumers: int, *, clustered: bool = False) -> None:

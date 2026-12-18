@@ -2,13 +2,12 @@
 //!
 //! Every algebra rule across `Term`, `Token`/`Affine`, and `Chunk` is constructed ONCE as a typed
 //! `RuleSpec` value. From that single representation Rime:
-//! 1. Compiles directly to native `egglog` commands (`to_egglog`),
+//! 1. Compiles directly into native integer-indexed relational e-graph join plans (`egraph::compile`),
 //! 2. Mechanically derives window head patterns (`head_pattern`) for `rules.heads` / `head_primitives`,
 //! 3. Exports structured ASTs to Python and Z3/SymPy verifiers so symbolic and numerical soundness
 //!    proofs test the exact live Rust rules with zero parallel rule copies.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 /// Rounding soundness class of a rule set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,53 +181,6 @@ impl Expr {
         Self::call("<=", vec![a, b])
     }
 
-    /// Emits unambiguous `egglog` s-expression syntax.
-    pub fn write_egglog(&self, out: &mut String) {
-        match self {
-            Self::Var(name) => {
-                out.push_str("__v_");
-                out.push_str(name);
-            }
-            Self::Int(v) => {
-                let _ = write!(out, "{v}");
-            }
-            Self::Float(v) => {
-                if v.fract() == 0.0 && v.is_finite() {
-                    let _ = write!(out, "{v:.1}");
-                } else {
-                    let _ = write!(out, "{v:?}");
-                }
-            }
-            Self::Str(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        _ => out.push(ch),
-                    }
-                }
-                out.push('"');
-            }
-            Self::Call { op, args } => {
-                out.push('(');
-                out.push_str(op);
-                for arg in args {
-                    out.push(' ');
-                    arg.write_egglog(out);
-                }
-                out.push(')');
-            }
-        }
-    }
-
-    pub fn to_egglog(&self) -> String {
-        let mut s = String::new();
-        self.write_egglog(&mut s);
-        s
-    }
-
     /// Maps a `Term` constructor expression to its language operation symbol for head matching.
     pub fn spoken_symbol(&self) -> Option<&'static str> {
         let Self::Call { op, args } = self else {
@@ -337,19 +289,6 @@ impl Fact {
     pub fn expr(e: Expr) -> Self {
         Self::Expr(e)
     }
-
-    pub fn write_egglog(&self, out: &mut String) {
-        match self {
-            Self::Eq(lhs, rhs) => {
-                out.push_str("(= ");
-                lhs.write_egglog(out);
-                out.push(' ');
-                rhs.write_egglog(out);
-                out.push(')');
-            }
-            Self::Expr(e) => e.write_egglog(out),
-        }
-    }
 }
 
 /// Action in a rule head.
@@ -382,30 +321,6 @@ impl Action {
 
     pub fn expr(e: Expr) -> Self {
         Self::Expr(e)
-    }
-
-    pub fn write_egglog(&self, out: &mut String) {
-        match self {
-            Self::Union(lhs, rhs) => {
-                out.push_str("(union ");
-                lhs.write_egglog(out);
-                out.push(' ');
-                rhs.write_egglog(out);
-                out.push(')');
-            }
-            Self::Set { func, args, rhs } => {
-                out.push_str("(set (");
-                out.push_str(func);
-                for arg in args {
-                    out.push(' ');
-                    arg.write_egglog(out);
-                }
-                out.push_str(") ");
-                rhs.write_egglog(out);
-                out.push(')');
-            }
-            Self::Expr(e) => e.write_egglog(out),
-        }
     }
 }
 
@@ -443,63 +358,6 @@ impl RuleSpec {
 
     pub fn rule(facts: Vec<Fact>, actions: Vec<Action>) -> Self {
         Self::Rule { facts, actions }
-    }
-
-    /// Emits this rule into `egglog` syntax inside `ruleset_name`.
-    pub fn write_egglog(&self, ruleset_name: &str, out: &mut String) {
-        match self {
-            Self::Rewrite { lhs, rhs, when } => {
-                out.push_str("(rewrite ");
-                lhs.write_egglog(out);
-                out.push(' ');
-                rhs.write_egglog(out);
-                if !when.is_empty() {
-                    out.push_str(" :when (");
-                    for (i, fact) in when.iter().enumerate() {
-                        if i > 0 {
-                            out.push(' ');
-                        }
-                        fact.write_egglog(out);
-                    }
-                    out.push(')');
-                }
-                let _ = write!(out, " :ruleset {ruleset_name})");
-            }
-            Self::BiRewrite { lhs, rhs, when } => {
-                out.push_str("(birewrite ");
-                lhs.write_egglog(out);
-                out.push(' ');
-                rhs.write_egglog(out);
-                if !when.is_empty() {
-                    out.push_str(" :when (");
-                    for (i, fact) in when.iter().enumerate() {
-                        if i > 0 {
-                            out.push(' ');
-                        }
-                        fact.write_egglog(out);
-                    }
-                    out.push(')');
-                }
-                let _ = write!(out, " :ruleset {ruleset_name})");
-            }
-            Self::Rule { facts, actions } => {
-                out.push_str("(rule (");
-                for (i, fact) in facts.iter().enumerate() {
-                    if i > 0 {
-                        out.push(' ');
-                    }
-                    fact.write_egglog(out);
-                }
-                out.push_str(") (");
-                for (i, action) in actions.iter().enumerate() {
-                    if i > 0 {
-                        out.push(' ');
-                    }
-                    action.write_egglog(out);
-                }
-                let _ = write!(out, ") :ruleset {ruleset_name})");
-            }
-        }
     }
 
     /// Extracts the rule's matched left-hand side expression (matching `rules._left_side`).
@@ -579,17 +437,6 @@ pub struct RulesetSpec {
 }
 
 impl RulesetSpec {
-    /// Emits `(ruleset <id>)` followed by all rules in this set.
-    pub fn write_egglog(&self, out: &mut String) {
-        let _ = writeln!(out, "(ruleset {})", self.egglog_id);
-        for family in &self.families {
-            for rule in &family.rules {
-                rule.write_egglog(self.egglog_id, out);
-                out.push('\n');
-            }
-        }
-    }
-
     /// Collects all unique head patterns across all rules in this ruleset.
     pub fn head_patterns(&self) -> BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> {
         let mut out: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> = BTreeMap::new();
@@ -638,7 +485,6 @@ impl RulesetSpec {
 /// built-in rulesets (zero duplicate Python rule compiler or head-pattern indexer).
 #[derive(Debug, Clone)]
 pub struct CompiledRuntimeRuleset {
-    pub egglog_source: String,
     pub head_patterns: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>>,
     pub root_primitives: Vec<&'static str>,
     pub max_lhs_depth: usize,
@@ -646,13 +492,9 @@ pub struct CompiledRuntimeRuleset {
 }
 
 /// Compiles runtime-declared `RuleSpec` rules through the single canonical `ast.rs` pipeline:
-/// emits egglog syntax, derives window-opening head patterns, root primitives, max LHS depth,
-/// and reports any headless rules (`rules.register`).
-pub fn compile_runtime_ruleset(
-    egglog_id: &str,
-    rules: &[RuleSpec],
-) -> CompiledRuntimeRuleset {
-    let mut egglog_source = format!("(ruleset {egglog_id})\n");
+/// derives window-opening head patterns, root primitives, max LHS depth, and reports any headless
+/// rules (`rules.register`).
+pub fn compile_runtime_ruleset(rules: &[RuleSpec]) -> CompiledRuntimeRuleset {
     let mut head_patterns: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> =
         BTreeMap::new();
     let mut root_primitives: Vec<&'static str> = Vec::new();
@@ -660,8 +502,6 @@ pub fn compile_runtime_ruleset(
     let mut headless_rule_indices = Vec::new();
 
     for (idx, rule) in rules.iter().enumerate() {
-        rule.write_egglog(egglog_id, &mut egglog_source);
-        egglog_source.push('\n');
         max_lhs_depth = max_lhs_depth.max(rule.lhs_depth());
         if let Some((root, pattern)) = rule.head_pattern() {
             root_primitives.push(root);
@@ -680,7 +520,6 @@ pub fn compile_runtime_ruleset(
     root_primitives.dedup();
 
     CompiledRuntimeRuleset {
-        egglog_source,
         head_patterns,
         root_primitives,
         max_lhs_depth,
@@ -717,25 +556,5 @@ mod tests {
             )],
         );
         assert_eq!(r.head_pattern(), Some(("add", vec![("mul", 2)])));
-    }
-
-    #[test]
-    fn egglog_emitter_formats_rewrite_with_when() {
-        let x = Expr::var("x");
-        let exped = Expr::var("exped");
-        let logged = Expr::var("logged");
-        let r = RuleSpec::rewrite(
-            x.clone()
-                .term_unary(Expr::str_lit("exp"), exped)
-                .term_unary(Expr::str_lit("log"), logged),
-            x,
-            vec![],
-        );
-        let mut s = String::new();
-        r.write_egglog("stable", &mut s);
-        assert_eq!(
-            s,
-            "(rewrite (TermUnary (TermUnary __v_x \"exp\" __v_exped) \"log\" __v_logged) __v_x :ruleset stable)"
-        );
     }
 }

@@ -128,6 +128,34 @@ def counted_gradient(objective, batch):
     return run
 
 
+def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
+    """A run drawing its pass count per microbatch steps a batch that already holds its rows' count
+    (`LOOP_PASSES`, a rollout's drawn at the run's count for its step, `dew.training.rollout.PassDrawing`) at
+    that count, whatever the step draws for its microbatches: every call's loss the same, at one pass, while
+    the calls draw other counts (row 17291: the drawing step dealt its own draws over the rollout's)."""
+    from dew.training import Layout, Trainer
+    from dew.training.compiler import DrawingStep
+
+    model = looped()
+    sampled = SampledPasses(2.0, 0.5, model.loop.steps)
+    trainer = Trainer(LMObjective(model, 16), optax.sgd(0.0), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
+                                               sampled_passes=sampled))
+    state, _, _ = trainer.place()
+    batch = token_batch()
+    step = trainer.compile(state, batch)
+    assert isinstance(step, DrawingStep)
+    held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
+    losses, drawn = [], []
+    for _ in range(4):
+        # The step donates its state, its weights unmoved at a rate of zero.
+        state, loss, *_ = step(state, held)
+        losses.append(float(loss))
+        drawn.extend(step.counts)
+    assert set(drawn) != {1}, drawn
+    assert len(set(losses)) == 1, (losses, drawn)
+
+
 DISCRETE = SampledPasses(cap=4, law="discrete", choices=(1, 2, 4), weights=(0.5, 0.25, 0.25))
 """A discrete law over a loop of 4 passes: one, two or four, never three (row 17375)."""
 
@@ -144,6 +172,41 @@ def test_a_discrete_pass_law_draws_each_choice_at_its_weight_and_no_other_count(
 
     chances = np.asarray(DISCRETE.weights) / sum(DISCRETE.weights)
     assert_draws_as_declared(counts_of, chances, "a discrete pass law", seeds=SEEDS)
+
+
+LEGACY = {"written": {"mean": 2.0, "dispersion": 0.0}, "other mean": {"mean": 3.0, "dispersion": 0.0},
+          "no dispersion": {"mean": 2.0}, "dispersed": {"mean": 2.0, "dispersion": 0.5},
+          "wider cap": {"mean": 2.0, "dispersion": 0.0, "cap": 5}}
+"""The fields a discrete law's record held before it took no mean or dispersion: as it wrote them, and
+records no such law wrote."""
+
+
+@pytest.mark.parametrize("legacy", LEGACY.values(), ids=LEGACY)
+def test_a_saved_run_whose_discrete_law_holds_its_mean_reads_as_the_law(legacy):
+    """A saved run whose discrete pass law records a mean and a dispersion, as the law wrote them before it
+    took neither (its choices' weighted mean, a dispersion of 0, its largest choice its cap), reads as the
+    law (`SampledPasses.normalize_saved`, its class's record or its fields alone); one whose mean is no such
+    mean, whose dispersion is missing or not 0, or whose cap passes its choices, is refused (row 17559:
+    every such saved run was refused)."""
+    from dew.config.lm import LMRunConfig
+
+    def written(record):
+        if isinstance(record, dict):
+            held = {name: written(value) for name, value in record.items()}
+            return {**held, **legacy} if record.get("law") == "discrete" else held
+        return [written(value) for value in record] if isinstance(record, list) else record
+
+    # A run's loop and passes run a pretrained decoder's block.
+    run = LMRunConfig(pretrained="decoder", loop=Loop(4, layers=(0, 1)), passes=DISCRETE)
+    saved = written(run.to_dict())
+    bare = written(DISCRETE.record())
+    if legacy == LEGACY["written"]:
+        assert LMRunConfig._from_saved(saved).passes == DISCRETE
+        assert SampledPasses.normalize_saved(bare) == DISCRETE.record()
+        return
+    assert SampledPasses.normalize_saved(bare) == bare
+    with pytest.raises(ValueError):
+        LMRunConfig._from_saved(saved)
 
 
 def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisson_record_reads_alike():
@@ -215,6 +278,37 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path):
         with pytest.raises(ValueError):
             trainer(name, resumed).fit(data, steps=2, resume="require", log_every=100)
     assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
+
+
+def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):
+    """A multimodal wrapper over a looped decoder (`MultimodalTransformer`, its forward naming the count of
+    passes a call runs) trains drawing its count per microbatch (`sampled_passes`) and resumes as it ran:
+    its forward read as counted where its count was handed on by keyword alone and refused (row 17583)."""
+    import itertools
+
+    from dew.data.dataset import Loader, replayed
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import GemmaProjector, SiglipVision
+    from dew.training import Checkpoints, Trainer
+
+    batch = token_batch()
+    data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
+                  records=None)
+    decoder = looped(steps=CAP)
+    model = MultimodalTransformer(
+        decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
+                              patch_size=4),
+        GemmaProjector(text_width=decoder.emb_features, patches_per_side=2, tokens_per_side=1),
+        family="gemma3", image_token_id=1)
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
+
+    def trainer() -> Trainer:
+        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path / "run")),
+                       advanced=TrainerAdvanced(sampled_passes=law))
+
+    trainer().fit(data, steps=1, checkpoint_every=1, log_every=100)
+    assert int(trainer().fit(data, steps=2, resume="require", log_every=100).step) == 2
 
 
 def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built():

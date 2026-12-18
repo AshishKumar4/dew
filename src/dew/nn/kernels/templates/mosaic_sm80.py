@@ -1463,8 +1463,30 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         index = 0 if consumers == 1 else lax.axis_index("wg")
         staging = self.output_staging(outputs, consumers, chunks)
         opened: list = []
+        forms = tuple(map(stores.Output.of, outputs))
+
+        def chunked(output, value, ref, place, within):
+            # A stated staging's chunks, each written in its output's form (its packing, `Output.write`) and
+            # copied out through the registers (`stores.Registers`), as a ring family's are by TMA.
+            form = forms[output]
+
+            def staged(smem):
+                stores.staged_chunks(smem, value, ref, place, write=form.write or self.written,
+                                     divisor=form.divisor, transposed=form.transposed, narrowed=form.narrowed,
+                                     within=within, registers=stores.Registers(
+                                         functools.partial(mosaic.synced, interpret)))
+
+            if not interpret:
+                plgpu.wait_gmem_to_smem(0)
+            if consumers == 1:
+                swizzling.run_scoped(lambda smem: staged(smem.at[0]), staging[output])
+            else:
+                staged(opened[-1][output].at[index])
 
         def store(output, value, ref, place, within=None):
+            if chunks is not None:
+                chunked(output, value, ref, place, within)
+                return
             del within  # each tile staged whole (`stores_chunks` off): a hook reads it out whole
             # A narrowed output (`stores.Output.narrowed`) is staged whole at its stored shape, its `place`
             # its own columns (its caller's), as a chunk-staging family's stores take it (`stores.staged`).
@@ -1795,6 +1817,12 @@ class Mma(MmaIssuer, CpAsync):
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
                        whole: bool = False) -> list:
         del whole  # its stores read no window back
+        if chunks is not None:
+            # A launch stating chunks (its outputs in forms, `quantized.formed`): each consumer's share of
+            # each output in its chunk buffers, as a ring family stages it (`stores.chunk_staging`), each
+            # chunk copied out through its registers (`persist`'s store, `stores.Registers`).
+            return [stores.chunk_staging(output, consumers, chunks, piece=self.chunk_columns(output.shape[1]))
+                    for output in map(stores.Output.of, outputs)]
         plain = mosaic.refuse_staging(self, chunks, outputs)
         # Each output tile staged at the swizzle its accumulator's stores pass the banks fewest times at
         # (`Issuer.fragment_swizzle`), copied out a 16-byte piece a thread over whole tiles (`persist`'s

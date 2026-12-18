@@ -27,7 +27,7 @@ from dew.distributed.batches import batch_layout, batch_shardings, batch_signatu
 from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
-from dew.nn.backbones.looping import stream_axes
+from dew.nn.backbones.loop_gathering import stream_axes
 from dew.nn.kernels.generation import assumed, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -64,6 +64,7 @@ from dew.training._candidates import (
     copies_narrow,
     forget,
     forget_program,
+    head_templated,
     lowered_for,
 )
 from dew.training._lowering import Lowered, routed
@@ -90,10 +91,11 @@ from dew.training.memory import (
     remat_topmost,
     rung_record,
     step_options,
+    tiled_start,
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
 from dew.training.narrow import handed_in, holds_copies, narrowing
-from dew.training.phase_passes import PhasePasses, SampledPasses
+from dew.training.phase_passes import PhasePasses
 from dew.training.planning import (
     Candidate,
     FitSearch,
@@ -671,11 +673,12 @@ def resumed_stepping[L, E](stepping: Stepping[L, E], window_size: int, *, held: 
 
 @dataclasses.dataclass
 class DrawingStep:
-    """The step of a run that draws its looped model's pass count per microbatch (`sampled`): the one
+    """The step of a run that draws its looped model's pass count per microbatch (`draw`): the one
     program at its cap (`run`), each of a call's `split` microbatches handed its drawn count as its rows'
     `LOOP_PASSES`, which the model runs its block that many times by (row 11951's design: one program
-    where each count was one, compiled serially for hours at 4B). Each call's counts are drawn at the
-    global positions of its microbatches under the run's `key` (`SampledPasses.count`), from the position
+    where each count was one, compiled serially for hours at 4B), a batch that holds its rows' own (a
+    rollout's, `dew.training.rollout.PassDrawing`) kept at them. Each call's counts are drawn at the
+    global positions of its microbatches under the run's key (`PhasePasses.draw`), from the position
     it holds (`position`): a fit draws them before the call from the microbatches the run dispatched
     (`drawn`), and a call no fit drew for, as `Trainer.compile`'s caller makes (`dew inspect`, a step
     called by hand), draws its own from where it stands, its first at its state's step's microbatches.
@@ -683,9 +686,8 @@ class DrawingStep:
     are each microbatch's at its count (`dew.training.model_flops.step_counts`)."""
 
     split: int
-    sampled: SampledPasses
-    key: tuple[int, ...]
-    """The run's key's words (`jax.random.key_data`), which every draw reads."""
+    draw: Callable[[int], int]
+    """The run's count at a microbatch's global position (`PhasePasses.draw`)."""
     flops: StepFlops | None
     """The cap's program's FLOPs a step."""
     run: CompiledStep | None = None
@@ -714,7 +716,7 @@ class DrawingStep:
     def _draw(self) -> None:
         """The next call's counts, drawn at `position`, which moves past them."""
         assert self.position is not None
-        self.counts = [self.sampled.count(self.key, self.position + part) for part in range(self.split)]
+        self.counts = [self.draw(self.position + part) for part in range(self.split)]
         self.position += self.split
 
     def __call__(self, state: TrainState, batch: Batch, /, sampled: bool = False):
@@ -725,7 +727,8 @@ class DrawingStep:
                 self.position = int(state.step) * self.split
             self._draw()
         self.pending = False
-        return self.run(state, loop_passes(batch, self.counts), sampled)
+        # A batch a rollout drew at its own count (`dew.training.rollout.PassDrawing`) trains at it.
+        return self.run(state, batch if LOOP_PASSES in batch else loop_passes(batch, self.counts), sampled)
 
 
 def loop_passes(batch: Batch, counts: Sequence[int]) -> Batch:
@@ -1215,10 +1218,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         step's whole batch read each part at its own count, cut from the whole batch that carries them
         (`Transaction._step_attempt`'s `part_at`; row 12867, where both were refused, rows 7884 and
         10770)."""
-        sampled, planned = self.phase_passes.sampled, cap.planned
-        assert sampled is not None and planned is not None and cap.step is not None
-        words = tuple(int(word) for word in np.asarray(jax.random.key_data(key)).ravel())
-        return DrawingStep(planned.split, sampled, words, cap.step_flops, run=cap.step)
+        draw, planned = self.phase_passes.draw(key), cap.planned
+        assert draw is not None and planned is not None and cap.step is not None
+        return DrawingStep(planned.split, draw, cap.step_flops, run=cap.step)
 
     def whole_program(self) -> OuterProgram:
         """The program a split step's whole runs on its microbatches' outputs (`whole_step_program`), each
@@ -1410,6 +1412,16 @@ class StepCompiler[L, E](Ladder[L, E]):
         # start's shapes split no parameter, and its search compiled the collective default's programs).
         gathered = layer_gathers(self.objective, state.variables if placed is None else placed,
                                  mesh.devices.size)
+        index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
+        cold = recorded is None and resumed is None and self.ahead is None
+        templated = functools.partial(head_templated, stepping, state, batch, placement, candidates[index])
+        start = tiled_start(self.objective, templated) if cold else None
+        if start is not None and self._base_rung is not None:
+            # Its head starts at its tile, read off its start's loss trace before any step is lowered
+            # (`memory.tiled_start`): its search's base, and each later layout's start.
+            (tile, fused), (rung, fields) = start, self._base_rung
+            self._base_rung = (dataclasses.replace(rung, tile=tile, fused=fused), {
+                **fields, 'head_tile': None if tile is None else list(tile), 'head_fused': fused})
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh, gathered),
@@ -1427,14 +1439,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
             self._settle = functools.partial(search.released_unplanned, settled=True)
         try:
-            index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
-            cold = recorded is None and resumed is None and self.ahead is None
             planned, probes = search.admitted(candidates, index, cold=cold)
-            if search.tiled_start is not None and self._base_rung is not None:
-                # Its head started at its tile (`memory.tiled_start`): each later layout starts there.
-                (tile, fused), (rung, fields) = search.tiled_start, self._base_rung
-                self._base_rung = (dataclasses.replace(rung, tile=tile, fused=fused), {
-                    **fields, 'head_tile': None if tile is None else list(tile), 'head_fused': fused})
         except PlanRefused as refused:
             # Begun where a record or a checkpoint named, which a search of other shardings may not read.
             refused.recorded_start = recorded is not None or resumed is not None
@@ -1639,7 +1644,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         cpu_batch = moved(batch, batch_shardings(cpu, batch))
         with stepping.traced_on(cpu) as schedule:
             micro = microbatch_shapes(cpu_batch, split)
-            _, shapes, records = stepping.loss_shape(state, micro, window, split)
+            _, shapes, records, _ = stepping.loss_shape(state, micro, window, split)
             stepping.staging.refuse_unpipelined(schedule, self.objective)
             prepared = window_shapes(state, micro, shapes, records, window=window, split=split,
                                      objective=self.objective, sampled=stepping.sampled_passes,

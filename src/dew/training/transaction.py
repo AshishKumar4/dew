@@ -320,7 +320,9 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
                   ) -> Variables:
     """Pool a copy's partials at the matrix's full path under the objective's parameters.
     A use outside the loop, such as a tied readout, contributes its own gradient too. Add each
-    shard once across replicas, so `folded_partials` reduces both contributions at commit."""
+    shard once across replicas, so `folded_partials` reduces both contributions at commit: into
+    its own window of the device's copy alone, the rest of the copy as it was (no value the copy's
+    size made beside it: three expert stacks' zeros, write and select cost a step 26.4 GB)."""
     stacked = {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(partials)}
 
     def joined(path, own: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
@@ -331,13 +333,17 @@ def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies
         replicas = _replicas(handed, splits)
 
         def added(local: jax.Array, shard: jax.Array) -> jax.Array:
+            # The shard's window of the device's copy (`local`, the stack's one place): each dimension the
+            # placement splits at the device's index along its axes.
             starts = [jax.lax.axis_index(axes) * size if axes else 0
                       for (_, axes), size in zip(splits, shard.shape, strict=False)]
-            starts += [0] * (shard.ndim - len(starts))
-            once = jnp.zeros(local.shape[1:], local.dtype)
-            once = jax.lax.dynamic_update_slice(once, shard.astype(local.dtype), starts)
-            first = jax.lax.axis_index(replicas) == 0 if replicas else True
-            return local + jnp.where(first, once, jnp.zeros_like(once))[None]
+            starts = [0, *starts, *[0] * (shard.ndim - len(starts))]
+            share = shard.astype(local.dtype)[None]
+            if replicas:
+                # The first replica of the shard adds it; every other adds nothing.
+                share = jnp.where(jax.lax.axis_index(replicas) == 0, share, jnp.zeros_like(share))
+            window = jax.lax.dynamic_slice(local, starts, share.shape)
+            return jax.lax.dynamic_update_slice(local, window + share, starts)
         spec = jax.sharding.PartitionSpec(handed.axes)
         return manual_map(added, in_specs=(spec, sharding.spec), out_specs=spec)(stack, own)
     return jax.tree_util.tree_map_with_path(joined, gradient, placed)

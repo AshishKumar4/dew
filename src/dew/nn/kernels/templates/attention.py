@@ -1683,6 +1683,14 @@ LOG2E = 1.4426950408889634
 LN2 = math.log(2)
 NATURAL = False
 ACCURATE = False
+
+
+def accurate_form(accurate: bool | None = None) -> bool:
+    """A call's accurate form: the one it states (`attention_route.run_forms`' resolved flag), else its
+    run's (`generation.numerics`' forms)."""
+    return generation.numerics().forms == "accurate" if accurate is None else accurate
+
+
 def _product(a, b, *, interpret: bool, rows: bool):
     """The dot and its paired row reduction at the declared precision, each over its whole depth in one
     product, its terms summed as the product sums them."""
@@ -2058,11 +2066,12 @@ def shifted(x: jax.Array, shift: jax.Array) -> jax.Array:
     return jnp.where(shift == 0, x, power2(x, shift).astype(x.dtype))
 
 
-def raised_sum(grad: jax.Array, shift: jax.Array, axes: tuple[int, ...], *, most: int | None = None
-               ) -> jax.Array:
+def raised_sum(grad: jax.Array, shift: jax.Array, axes: tuple[int, ...], *, most: int | None = None,
+               accurate: bool = ACCURATE) -> jax.Array:
     """`grad` fp32, each part `2^shift` beneath its truth (`shift` int32, at least 0, broadcast against it),
-    raised and summed over `axes` (kept): a part apiece exactly (`shifted`) where it sums none; else the
-    exact sum of the raised parts rounded once (`aligned.aligned_sum`), so parts past fp32's largest that
+    raised and summed over `axes` (kept): a part apiece exactly (`shifted`) where it sums none; else, in a
+    fast call, the raised parts' fp32 sum (the reference's); in an `accurate` one the exact sum of the
+    raised parts rounded once (`aligned.aligned_sum`), so parts past fp32's largest that
     cancel give what they cancel to (two rows' `±2^252` under a shared bias 0, where each raised first was
     `±inf` and their sum NaN), a part at its own scale keeps its bits beside a larger one's, and normal parts
     that cancel to a subnormal keep it where fp32's sum flushes it (XLA's CPU, `bodies.subnormals`). Its
@@ -2071,6 +2080,8 @@ def raised_sum(grad: jax.Array, shift: jax.Array, axes: tuple[int, ...], *, most
     `0 * inf`."""
     if not axes:
         return shifted(grad, shift)
+    if not accurate:
+        return jnp.sum(shifted(grad, shift), axis=axes, keepdims=True)
     shift = jnp.broadcast_to(shift, jnp.broadcast_shapes(shift.shape, (1,) * grad.ndim))
     axes = normalize_axis_tuple(axes, grad.ndim)
     # The sum is elementwise over every other axis: taken a slab of one of them at a time where its digits
@@ -2122,17 +2133,18 @@ def _raised(grad: jax.Array, shift: jax.Array, axes: tuple[int, ...]) -> jax.Arr
     return aligned_sum([(grad, *factors)], axis=axes)
 
 
-def hook_gradient(grad: jax.Array, shift: jax.Array, param: Side) -> jax.Array:
+def hook_gradient(grad: jax.Array, shift: jax.Array, param: Side, *, accurate: bool = ACCURATE) -> jax.Array:
     """A score hook parameter's gradient from a launch's fp32 parts, a batch row's and query head's each
     (`[B, H, ...]`; a head's partial sums `[., B, H, 1]`) beneath their shift `[B, H]` (`beneath_shift`):
     raised and summed over the rows and heads `param` shares (`shared_place`; a head's over every row and
     partial sum) at once (`raised_sum`), in its own shape. Every launch writes a row's and head's apiece, so
     no sum across rows precedes the one that takes each at its own scale."""
     if param.axes == Kind.HEAD:
-        return raised_sum(grad, shift[None, :, :, None], (0, 1))[0, 0, :param.value.shape[0], 0]
+        return raised_sum(grad, shift[None, :, :, None], (0, 1), accurate=accurate)[
+            0, 0, :param.value.shape[0], 0]
     laid = shift.reshape(*shift.shape, *(1,) * (grad.ndim - 2))
     shared = tuple(axis for axis in (0, 1) if param.value.shape[axis] == 1 and grad.shape[axis] > 1)
-    return raised_sum(grad, laid, shared)
+    return raised_sum(grad, laid, shared, accurate=accurate)
 
 
 def beneath_shift(dout: jax.Array, value: jax.Array,
@@ -2251,7 +2263,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
               scale: float | None = None, rounded: bool = True, prepare: Callable = padded_call,
               certify: Literal[False] = False, compact: bool = False,
-              offset: jax.Array | None = None) -> Gradients:
+              offset: jax.Array | None = None, accurate: bool = ACCURATE) -> Gradients:
     ...
 
 
@@ -2260,7 +2272,8 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
               scale: float | None = None, rounded: bool = True,
               prepare: Callable = padded_call, certify: Literal[True],
-              compact: bool = False, offset: jax.Array | None = None) -> tuple[Gradients, BackwardRows]:
+              compact: bool = False, offset: jax.Array | None = None,
+              accurate: bool = ACCURATE) -> tuple[Gradients, BackwardRows]:
     ...
 
 
@@ -2269,19 +2282,22 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals, *, block: int,
               scale: float | None = None, rounded: bool = True,
               prepare: Callable = padded_call, certify: bool = False, compact: bool = False,
-              offset: jax.Array | None = None) -> Gradients | tuple[Gradients, BackwardRows]:
+              offset: jax.Array | None = None, accurate: bool = ACCURATE
+              ) -> Gradients | tuple[Gradients, BackwardRows]:
     """Run backward mainloop `launch`, restore per-head shifts, reduce score-hook and initial gradients,
     and slice outputs back to unpadded shapes."""
     arrays, params, held = gradient_operands(
         query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
         compact=compact, offset=offset)
     found, rows = restored_gradients(launch(*arrays, **params), query, key, value, held, rounded=rounded,
-                                     certify=certify)
+                                     certify=certify, accurate=accurate)
     return found if rows is None else (found, rows)
 
 
-def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certify: bool = False):
-    """Restore the gradients from a launch prepared by `gradient_operands`."""
+def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certify: bool = False,
+                       accurate: bool = ACCURATE):
+    """Restore the gradients from a launch prepared by `gradient_operands`, its sums exact in an `accurate`
+    call alone (`raised_sum`)."""
     shift, hooks, starts, cotangent = held
     state = hooks.initial
     batch, queries, heads, width = query.shape
@@ -2318,14 +2334,14 @@ def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certi
                 raise ValueError("a score hook takes no output parameter")
             case _:
                 continue
-        grads.append(hook_gradient(part, shift, param))
+        grads.append(hook_gradient(part, shift, param, accurate=accurate))
     if state is None:
         initial = None
     else:
         assert cotangent is not None
-        # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's
-        # sum: the state's gradients alone read them.
-        delta, low = two_sum(anchor, delta)
+        # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and, in an
+        # accurate call, its anchor's sum: the state's gradients alone read them.
+        delta, low = two_sum(anchor, delta) if accurate else (anchor + delta, jnp.zeros_like(delta))
         initial = _initial_gradients(
             state, starts, peak, total, mass, delta, low, lost, cotangent,
             functools.partial(shifted, shift=shift[:, :, None]))

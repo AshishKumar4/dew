@@ -82,7 +82,7 @@ from dew.nn.kernels.templates.recurrence.table import (
 from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.kernels.templates.recurrence.wy_backward import _finishes_queries, _keys_back, _system_back
 from dew.nn.kernels.templates.resources import largest_live_set
-from dew.nn.precision import compensated_sum, issued_total, two_product
+from dew.nn.precision import compensated_sum, fp32_sum, issued_total, two_product
 
 
 def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = False,
@@ -473,23 +473,27 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts) -> tuple:
 
 
 
-def _local_back_held(call: Call, vb: int) -> Held:
+def _local_back_held(call: Call, vb: int, *, gates: bool = False, skips: bool = False) -> Held:
     """`_local_back`'s consumer thread at value block `vb`: the local scores, their decays and masks; then
     their narrow form's product with a block of the output's gradient and its cast (`algebra.local_gradient`:
     the scores are narrowed before the products), in phases: as one, the model overstates ptxas's need.
     Where it forms the values' gradient whole (`Call.walks_values` false), each value block's local part then
-    held beside the keys' product with the memory's gradient, then beside the values its gate reads, a phase
-    apart from the local product (in one, its overstated need refused the launch)."""
+    held beside the keys' product with the memory's gradient, a phase apart from the local product (in one,
+    its overstated need refused the launch); where it `gates` the values, the gate's phase after it
+    (`_values_gated_back`): the gradient beside the values the gate reads and, with a skip (`skips`), the
+    output's gradient the skip reads, and where its sum takes two bands (`_skip_terms`) its product with the
+    values, which the bands read twice, each fp32 as it reads them. Stated as the values' 16-bit tile
+    alone, an 80-wide block of Nemotron-H 4B's SSD on an H100 planned two programs whose 128 registers
+    spilled at its bands; the gradient's and values' tiles alone hold its one fp32 sum there."""
     pair, blocks = call.pair, call.pair_blocks
     held, given = call.held, call.given
     narrow = [*held_tile(held, pair, pair)] * blocks
     # The memory's part of the values' gradient where the walk forms none (`_local_back`'s `stored`): the
-    # local part and the product's accumulator and fragments, then the local part and the values the gate
-    # reads.
+    # local part and the product's accumulator and fragments, then the gated gradient's fp32 tiles.
     whole = () if call.walks_values else (
         [*narrow, f32(pair, vb), f32(pair, vb),
          *product_fragments(call, (given, pair, call.block), (call.entered, call.block, vb))],
-        [*narrow, f32(pair, vb), *held_tile(given, pair, vb)])
+        *([[*narrow, *[f32(pair, vb)] * (2 + skips * _skip_terms(call))]] if gates else ()))
     # A block of query rows' keys against its queries read transposed (`algebra.local_gradient`'s 'local_t'),
     # the blocks' narrow scores before it held; then each block's narrow scores against its rows of a block of
     # the output's gradient ('local_dv'), whose multi-part product issues an accumulator a term (or an order,
@@ -544,7 +548,7 @@ def walk_laid(call: Call, name: str, held: Held, blocks: dict, grid: dict,
     return laid.holds(call.family), laid
 
 
-def _local_slab(call: Call, *, gates: bool):
+def _local_slab(call: Call, *, gates: bool, skips: bool):
     """`(slab, block, streams, staging, landing, laid)`: the widest value slab whose launch holds as
     `launch_kernel` lays it (`walk_laid`) at the widest value block within it that holds, at most the block a
     compile's spill narrowed it to (`Call.keys`, `template.Mosaic._narrowed`); the narrowest slab's
@@ -554,7 +558,7 @@ def _local_slab(call: Call, *, gates: bool):
                          keys=((call.chunk, call.width), call.given))
     base |= (vector_blocks(call, *head_names(call))
              | vector_blocks(call, *head_names(call, column=True), rows=call.chunk))
-    held = functools.partial(_local_back_held, call)
+    held = functools.partial(_local_back_held, call, gates=gates, skips=skips)
     staged = functools.partial(_local_back_staged, call, gates=gates)
     unit, name = call.value_block, "recurrence_local_back"
     cap = call.keys.of(named(name, call)) or call.value_width
@@ -637,7 +641,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
     given, grads = call.given, _local_values(call, gates=gates)
     # A value row a block at a time, from the whole width down to whole value tiles (`Call.value_block`).
-    slab, vb, tiles, staged, lands, laid = _local_slab(call, gates=gates)
+    slab, vb, tiles, staged, lands, laid = _local_slab(call, gates=gates, skips=skips)
 
     def program(at, q_ref, k_ref, do_ref, *refs, streams, staging, landing):
         limbs = call.prefix_limbs
@@ -724,7 +728,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     model = pair * pair * blocks * (blocks + 1) * (width + slab) + 2 * chunk * width * slab * whole
     out_type = (grads.shape(call.heads * value_width),
                 *((TokenLaid((value_width // vb, call.heads, call.rows)),) * gates),
-                *((TokenLaid((2 * (value_width // vb), call.heads, call.rows)),) * skips))
+                *((TokenLaid((_skip_terms(call) * (value_width // vb), call.heads, call.rows)),) * skips))
     inputs = (q, k, do, *prefix, *prefix, taken, *((dh,) if whole else ()), *((v, beta) if gates else ()),
               *(() if skip is None else (skip.astype(jnp.float32),)))
     grid = {'chunks': call.chunks, 'heads': call.heads}
@@ -733,8 +737,9 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     launched = launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                              grid_names=tuple(grid), blocks=tiles, stages=1,
                              live=chunk_liveness(3 + 2 * len(prefix)),
-                             steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
-                             landing=lands, persistent=True, laid=laid, block=narrowable(call, vb))(*inputs)
+                             steps=1, model=model, held=_local_back_held(call, vb, gates=gates, skips=skips),
+                             staging=staged, landing=lands, persistent=True, laid=laid,
+                             block=narrowable(call, vb))(*inputs)
     return launched if whole else launched[0]
 
 
@@ -759,11 +764,8 @@ def _gate_back(run, call: Call, dv2, gated: list, laid_do, skip) -> tuple:
         # The skip's terms summed over the call's tokens alone: the walk visits the chunks of the rows'
         # sequences and leaves a laid chunk no sequence takes unwritten (non-finite where a packed call's
         # table holds one, the SSD's skip gradient on every draw).
-        if skipped:
-            unlaid = run.unlaid(jnp.moveaxis(skipped[0], 2, 0))
-            dskip = _sum_skip_bands(unlaid[:, :, 0::2, :], unlaid[:, :, 1::2, :], (0, 1, 2))
-        else:
-            dskip = None
+        laid = run.unlaid(jnp.moveaxis(skipped[0], 2, 0)) if skipped else None
+        dskip = None if laid is None else _summed_skip(call, laid, (0, 1, 2))
         return dv2, dbeta.sum(0).T, dskip
     rows, heads, columns = call.rows, call.heads, call.value_width
     du = dv2.astype(jnp.float32).reshape(rows, heads, columns)
@@ -771,8 +773,8 @@ def _gate_back(run, call: Call, dv2, gated: list, laid_do, skip) -> tuple:
     (dv, dbeta), dskip = algebra.gated_values_back(du, values, run.beta.T), None
     if skip is not None:
         read = call.given.joined(laid_do).reshape(rows, heads, columns)
-        skipped, skip_hi, skip_lo = algebra.skipped_bands(read, values, skip.astype(jnp.float32)[:, None])
-        dv, dskip = dv + skipped, _sum_skip_bands(skip_hi, skip_lo, (0,))
+        skipped, *terms = _skip_back(call, read, values, skip.astype(jnp.float32)[:, None])
+        dv, dskip = dv + skipped, _summed_skip(call, jnp.stack(terms, axis=1), (0, 1))
     return dv.reshape(rows, heads * columns), dbeta, dskip
 
 def _reverse_held(call: Call, bv: int) -> Held:
@@ -1182,14 +1184,41 @@ def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issu
 
 def _values_gated_back(call: Call, slots, columns, out: Parts, dv, betas, skip, *, rows=None) -> tuple:
     """`_local_back`'s gate on the values (`algebra.gated_values_back`) and, with a `skip`, the skip's
-    two-band sum (`algebra.skipped_bands`) on the output's gradient `out`: `(dv, beta's terms)`, then
-    `(skip_hi, skip_lo)`; the walk's tiles' `rows` where given (a block of the chunk's)."""
+    gradient on the output's gradient `out`: `(dv, beta's terms)`, then the skip's sums a row
+    (`_skip_terms`); the walk's tiles' `rows` where given (a block of the chunk's)."""
     values = stream_tile(slots, "values", call.given, rows=rows, columns=columns).value().astype(jnp.float32)
     dv, beta_grad = algebra.gated_values_back(dv, values, betas)
     if skip is None:
         return dv, beta_grad
-    skipped, skip_hi, skip_lo = algebra.skipped_bands(out.value().astype(jnp.float32), values, skip)
-    return dv + skipped, beta_grad, (skip_hi, skip_lo)
+    skipped, *terms = _skip_back(call, out.value().astype(jnp.float32), values, skip)
+    return dv + skipped, beta_grad, tuple(terms)
+
+
+def _skip_terms(call: Call) -> int:
+    """The sums a row of the skip's gradient `sum(v do)` takes: under the run's fast forms (`Call.exact_sums`
+    false) mamba_ssm's one fp32 sum (its dD a tile's `tl.sum`, ssd_combined.py); under the accurate forms two
+    magnitude bands (`algebra.skipped_bands`), which `_sum_skip_bands` joins exactly past fp32's range."""
+    return 2 if call.exact_sums else 1
+
+
+def _skip_back(call: Call, out_grad, values, skip) -> tuple:
+    """The skip's gradient on the values and its sums a row (`_skip_terms`): `(D do, *sums)`; interpreted,
+    a row's one sum the backend's reduction (`precision.fp32_sum`), which a GPU's reduction tree meets, as
+    the port's dD (`mamba_ssd._chunk_scan_kernel`)."""
+    if call.exact_sums:
+        return algebra.skipped_bands(out_grad, values, skip)
+    if not call.interpret:
+        return algebra.skipped_back(out_grad, values, skip)
+    return skip * out_grad, fp32_sum(out_grad * values, (out_grad.ndim - 1,))
+
+
+def _summed_skip(call: Call, terms: jax.Array, axes: tuple[int, ...]) -> jax.Array:
+    """The skip's gradient from its sums a row `terms`, its `_skip_terms` interleaved along `axes[-1]`, over
+    `axes`: one fp32 reduction (`precision.fp32_sum`), or its bands joined (`_sum_skip_bands`)."""
+    if not call.exact_sums:
+        return fp32_sum(terms, axes)
+    high, low = (jax.lax.slice_in_dim(terms, band, None, 2, axis=axes[-1]) for band in (0, 1))
+    return _sum_skip_bands(high, low, axes)
 
 def _query_key_views(call: Call, keyed: tuple, served: tuple, memory: tuple, *, row, key_columns, first,
                      chunk, block, scores: tuple, vq: int | None = None, split=0) -> dict:
@@ -2055,10 +2084,9 @@ def _gated_values_stored(call: Call, slots, columns, out, dv, refs, h, span, sli
     dv, beta_grad, *skipped = _values_gated_back(call, slots, columns, out, dv,
                                                  call.family.rows_of(beta_ref.at[h, span]), skip, rows=rows)
     call.family.vector_written(gated_ref[0].at[slice_index, h, span], beta_grad)
-    if skipped:
-        skip_hi, skip_lo = skipped[0]
-        call.family.vector_written(gated_ref[1].at[2 * slice_index, h, span], skip_hi)
-        call.family.vector_written(gated_ref[1].at[2 * slice_index + 1, h, span], skip_lo)
+    terms = skipped[0] if skipped else ()
+    for band, term in enumerate(terms):
+        call.family.vector_written(gated_ref[1].at[len(terms) * slice_index + band, h, span], term)
     return dv
 
 def _score_grads(call: Call) -> Operand:
@@ -2084,14 +2112,16 @@ def _head_grads(call: Call) -> Operand:
 
 def _grouped_scores(ds: jax.Array, call: Call) -> jax.Array:
     """`_scores_back`'s value heads' scores' gradients `[R, HV * C]` fp32 summed over each key head's group
-    in `_score_grads`' form, compensated and rounded once (`precision.compensated_sum`): near-zero decays
-    leave a token's own ds dominant, its heads cancelling far below their terms, which a plain sum loses
-    (row 2066). Summed in XLA, not the launch: a program a chunk and key head stepping its value heads
-    underfills the device at many heads, and its running pair holds a consumer-fed thread past 255
-    registers (row 10522)."""
+    in `_score_grads`' form: under the run's fast forms (`Call.exact_sums` false) mamba_ssm's fp32 sum of a
+    group's heads (`_chunk_scan_bwd_dcb`), the backend's reduction (`precision.fp32_sum`); under the accurate
+    forms compensated and rounded once (`precision.compensated_sum`): near-zero decays leave a token's own ds
+    dominant, its heads cancelling far below their terms, which a plain sum loses (row 2066). Summed in XLA,
+    not the launch: a program a chunk and key head stepping its value heads underfills the device at many
+    heads, and its running pair holds a consumer-fed thread past 255 registers (row 10522)."""
     if call.delta or call.group == 1:
         return ds
-    summed = compensated_sum(ds.reshape(ds.shape[0], call.heads // call.group, call.group, call.chunk), (2,))
+    grouped = ds.reshape(ds.shape[0], call.heads // call.group, call.group, call.chunk)
+    summed = compensated_sum(grouped, (2,)) if call.exact_sums else fp32_sum(grouped, (2,))
     return _score_grads(call).split(summed.reshape(ds.shape[0], -1))
 
 
