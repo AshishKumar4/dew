@@ -22,7 +22,7 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use rime_canon::framing::{blake3_domain, to_hex};
 use rime_fs::FsError;
@@ -86,8 +86,13 @@ static REGISTRY: OnceLock<RwLock<RegistryMap>> = OnceLock::new();
 static SCHEDULE_REFS: OnceLock<RwLock<ScheduleRefMap>> = OnceLock::new();
 static PERSISTENT_DIR: OnceLock<RwLock<Option<ActiveCache>>> = OnceLock::new();
 static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+/// Orders every schedule ref's commit: its `.rimeref` written or read, then the process mapping and
+/// the backing count set from it, as one step. The images refs name are prepared outside it.
+static REF_COMMITS: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 static PERSIST_BLOB_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static LAUNCH_RECORD_READS: AtomicUsize = AtomicUsize::new(0);
 
 fn cubin_table() -> &'static RwLock<CubinMap> {
     CUBINS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -110,6 +115,27 @@ fn intern_cubin(cubin_digest: [u8; 32], cubin: Arc<[u8]>) -> Arc<[u8]> {
 
 fn schedule_ref_table() -> &'static RwLock<ScheduleRefMap> {
     SCHEDULE_REFS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn ref_commit() -> MutexGuard<'static, ()> {
+    REF_COMMITS
+        .lock()
+        .expect("schedule ref commit lock poisoned")
+}
+
+fn mapped_digest(schedule_key: &[u8; 32]) -> Option<[u8; 32]> {
+    schedule_ref_table()
+        .read()
+        .expect("schedule ref lock poisoned")
+        .get(schedule_key)
+        .copied()
+}
+
+fn map_schedule_ref(schedule_key: [u8; 32], image_digest: [u8; 32]) {
+    schedule_ref_table()
+        .write()
+        .expect("schedule ref lock poisoned")
+        .insert(schedule_key, image_digest);
 }
 
 fn persistent_slot() -> &'static RwLock<Option<ActiveCache>> {
@@ -356,13 +382,13 @@ pub fn install_schedule_ref(
     let entry = get_verified_in(image_digest, activation.as_ref().map(|a| &a.loc))?;
     if let Some(ref activation) = activation {
         persist_entry_in(&entry, &activation.loc)?;
+    }
+    let _commit = ref_commit();
+    if let Some(ref activation) = activation {
         persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
         mark_schedule_ref_backed(activation, *schedule_key, *image_digest);
     }
-    let mut guard = schedule_ref_table()
-        .write()
-        .expect("schedule ref lock poisoned");
-    guard.insert(*schedule_key, *image_digest);
+    map_schedule_ref(*schedule_key, *image_digest);
     Ok(())
 }
 
@@ -373,8 +399,10 @@ pub fn install_schedule_ref(
 /// byte, nothing is written; otherwise `.rimecubin -> .rimekb -> .rimeref` are written through
 /// durably under one pinned location snapshot. Later lookups in the same activation touch no file.
 ///
-/// A ref only on disk is read from the active location together with the record and CUBIN it
-/// names, all three from that location, whatever this process holds in memory.
+/// A ref only on disk is resolved from the active location: the record and CUBIN it names are
+/// read there, or, for an image this process already holds verified, compared with the
+/// location's files. Publishing and resolving one key commit in one order (`REF_COMMITS`), so a
+/// lookup that touches no file answers what the location's ref names.
 ///
 /// Returns `Ok(None)` on a clean cache miss (no `.rimeref` recorded).
 /// Returns `Err(...)` loudly if a recorded `.rimeref` is corrupted or the `.rimekb` or
@@ -384,51 +412,99 @@ pub fn lookup_schedule_ref_verified(
     schedule_key: &[u8; 32],
 ) -> Result<Option<Arc<ImageEntry>>, FfiError> {
     let activation = active();
+    let mapped = mapped_digest(schedule_key);
+    if let Some(digest) = mapped
+        && activation
+            .as_ref()
+            .is_none_or(|a| is_schedule_ref_backed(a, schedule_key, &digest))
     {
-        let guard = schedule_ref_table()
-            .read()
-            .expect("schedule ref lock poisoned");
-        if let Some(digest) = guard.get(schedule_key).copied() {
-            drop(guard);
-            let entry = get_verified_in(&digest, activation.as_ref().map(|a| &a.loc))?;
-            if let Some(ref activation) = activation
-                && !is_schedule_ref_backed(activation, schedule_key, &digest)
-            {
-                let loc = &activation.loc;
-                if !holds_schedule_ref_in(loc, schedule_key, &entry)? {
-                    persist_entry_in(&entry, loc)?;
-                    persist_schedule_ref_in(schedule_key, &digest, loc)?;
-                }
-                mark_schedule_ref_backed(activation, *schedule_key, digest);
-            }
-            return Ok(Some(entry));
-        }
+        return get_verified_in(&digest, activation.as_ref().map(|a| &a.loc)).map(Some);
     }
     let Some(activation) = activation else {
         return Ok(None);
     };
     let loc = &activation.loc;
+    // An unmapped key's image is prepared before the commit, from the ref as read now; the commit
+    // reads the ref again and keeps the image only where the ref still names it.
+    let prepared = match mapped {
+        Some(_) => None,
+        None => match read_schedule_ref_in(loc, schedule_key)? {
+            Some(digest) => Some(resolve_in(&digest, loc)?),
+            None => None,
+        },
+    };
+    let _commit = ref_commit();
+    if let Some(digest) = mapped_digest(schedule_key) {
+        let entry = get_verified_in(&digest, Some(loc))?;
+        if !is_schedule_ref_backed(&activation, schedule_key, &digest) {
+            if !holds_schedule_ref_in(loc, schedule_key, &entry)? {
+                persist_entry_in(&entry, loc)?;
+                persist_schedule_ref_in(schedule_key, &digest, loc)?;
+            }
+            mark_schedule_ref_backed(&activation, *schedule_key, digest);
+        }
+        return Ok(Some(entry));
+    }
+    let Some(digest) = read_schedule_ref_in(loc, schedule_key)? else {
+        return Ok(None);
+    };
+    let entry = match prepared {
+        Some(entry) if entry.record.image_digest == digest => entry,
+        _ => resolve_in(&digest, loc)?,
+    };
+    mark_schedule_ref_backed(&activation, *schedule_key, digest);
+    map_schedule_ref(*schedule_key, digest);
+    Ok(Some(entry))
+}
+
+/// The image digest `loc`'s `.rimeref` for `schedule_key` names; `None` where it has none.
+fn read_schedule_ref_in(
+    loc: &PersistentCacheLocation,
+    schedule_key: &[u8; 32],
+) -> Result<Option<[u8; 32]>, FfiError> {
     let fname = schedule_ref_filename(schedule_key);
     let rel = loc.entry_rel(&fname);
-    let display = loc.entry_display(&fname);
-    let bytes = match rime_fs::read_regular_under(&loc.root, &rel, Some(SCHEDULE_REF_LEN)) {
-        Ok(bytes) => bytes,
-        Err(FsError::NotFound(_)) => return Ok(None),
-        Err(err) => {
-            return Err(FfiError::InvalidBundle(Cow::Owned(format!(
-                "failed reading persistent schedule ref {}: {err}",
-                display.display()
-            ))));
-        }
+    match rime_fs::read_regular_under(&loc.root, &rel, Some(SCHEDULE_REF_LEN)) {
+        Ok(bytes) => decode_schedule_ref(schedule_key, &bytes).map(Some),
+        Err(FsError::NotFound(_)) => Ok(None),
+        Err(err) => Err(FfiError::InvalidBundle(Cow::Owned(format!(
+            "failed reading persistent schedule ref {}: {err}",
+            loc.entry_display(&fname).display()
+        )))),
+    }
+}
+
+/// The image `digest` names, as `loc` holds it. An image this process holds verified is compared
+/// with the location's `.rimekb` and `.rimecubin` (length first, then bytes) and refused where
+/// either is missing or differs; any other is read from the location and verified.
+fn resolve_in(
+    digest: &[u8; 32],
+    loc: &PersistentCacheLocation,
+) -> Result<Arc<ImageEntry>, FfiError> {
+    let held = table()
+        .read()
+        .expect("image registry lock poisoned")
+        .get(digest)
+        .cloned();
+    let Some(entry) = held else {
+        return load_verified_in(digest, loc);
     };
-    let digest = decode_schedule_ref(schedule_key, &bytes)?;
-    let entry = load_verified_in(&digest, loc)?;
-    mark_schedule_ref_backed(&activation, *schedule_key, digest);
-    let mut guard = schedule_ref_table()
-        .write()
-        .expect("schedule ref lock poisoned");
-    guard.insert(*schedule_key, digest);
-    Ok(Some(entry))
+    if holds_blob_in(
+        loc,
+        &cache_entry_filename(digest),
+        &entry.encode_record_file(),
+    )? && holds_blob_in(
+        loc,
+        &cubin_filename(&entry.record.cubin_digest),
+        &entry.cubin,
+    )? {
+        return Ok(entry);
+    }
+    Err(FfiError::InvalidBundle(Cow::Owned(format!(
+        "persistent image {} in {} is missing or differs from the verified image",
+        to_hex(digest),
+        loc.full_dir().display()
+    ))))
 }
 
 fn insert_verified_bundle(bundle: KernelBundle) -> usize {
@@ -505,6 +581,8 @@ fn load_verified_in(
     let fname = cache_entry_filename(digest);
     let rel = loc.entry_rel(&fname);
     let display = loc.entry_display(&fname);
+    #[cfg(test)]
+    LAUNCH_RECORD_READS.fetch_add(1, Ordering::Relaxed);
     let bytes = match rime_fs::read_regular_under(&loc.root, &rel, None) {
         Ok(bytes) => bytes,
         Err(FsError::NotFound(_)) => return Err(FfiError::MissingImage(to_hex(digest))),
@@ -1371,6 +1449,96 @@ mod tests {
             let repaired = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
             assert_eq!(repaired.record.image_digest, id);
         }
+
+        clear();
+        activate(prev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn racing_publishers_of_one_key_leave_warm_and_cold_agreeing() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_location();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rime_cache_race_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cubin = minimal_elf_cubin_for_symbol("rime_race_kern");
+        let sched = [0x7au8; 32];
+
+        clear();
+        set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
+        let d1 = install_entry(image_of(&cubin, 0x11, "rime_race_kern")).unwrap();
+        let d2 = install_entry(image_of(&cubin, 0x12, "rime_race_kern")).unwrap();
+        install_schedule_ref(&sched, &d1).unwrap();
+
+        // Each round, publishers of K -> D1 and K -> D2 and a resolver of K, unmapped, start
+        // together; once all return, the process's answer is what a fresh reader resolves.
+        for _ in 0..32 {
+            clear();
+            let start = Arc::new(Barrier::new(3));
+            let threads: Vec<_> = [Some(d1), Some(d2), None]
+                .into_iter()
+                .map(|target| {
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        match target {
+                            Some(digest) => install_schedule_ref(&sched, &digest).unwrap(),
+                            None => {
+                                assert!(lookup_schedule_ref_verified(&sched).unwrap().is_some())
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let warm = resolved(&sched);
+            clear();
+            assert_eq!(warm, resolved(&sched));
+        }
+
+        clear();
+        activate(prev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_held_image_is_compared_with_an_oversized_root_record_by_length() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_location();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rime_cache_sparse_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cubin = minimal_elf_cubin_for_symbol("rime_sparse_kern");
+        let sched = [0x6eu8; 32];
+
+        clear();
+        set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
+        let id = install_entry(image_of(&cubin, 0x0e, "rime_sparse_kern")).unwrap();
+        install_schedule_ref(&sched, &id).unwrap();
+        let bundle = export_bundle(&[id]).unwrap();
+
+        // The root's record becomes a sparse 64 GiB file. With the image restored in memory, the
+        // lookup refuses the root's record on its length alone, reading no record.
+        let record = dir.join("rime_images").join(cache_entry_filename(&id));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_len(1 << 36)
+            .unwrap();
+        clear();
+        install_bundle(bundle).unwrap();
+        let reads = LAUNCH_RECORD_READS.load(Ordering::Relaxed);
+        assert!(lookup_schedule_ref_verified(&sched).is_err());
+        assert_eq!(LAUNCH_RECORD_READS.load(Ordering::Relaxed), reads);
+        install_schedule_ref(&sched, &id).unwrap();
+        clear();
+        assert_eq!(resolved(&sched), id);
 
         clear();
         activate(prev);
