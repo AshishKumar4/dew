@@ -833,7 +833,7 @@ fn scale_clocked_for_b300(base: &Clocked, clock_scale: f64) -> Clocked {
         fence: scale_pair(base.fence),
         store: scale_pair(base.store),
         store_reduce: scale_pair(base.store_reduce),
-        gather: None,
+        gather: scale_pair(base.gather),
     }
 }
 
@@ -1321,6 +1321,13 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             "NVIDIA B300 SXM6 AC",
             UnitKind::Bytes,
             "HGX B300 driver capture",
+        ));
+        spec.provenance.push(prov(
+            "clocked.gather",
+            ProvenanceKind::Inferred,
+            "NVIDIA B200",
+            UnitKind::Seconds,
+            "B200 TMA gather4 latency scaled by B200/B300 SM clock ratio pending native B300 gather4 capture",
         ));
     } else if sku == "h100" {
         spec.provenance.push(prov(

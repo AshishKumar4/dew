@@ -1838,6 +1838,24 @@ fn gbdt_to_pydict<'py>(py: Python<'py>, g: &GbdtEnsemble) -> PyResult<Bound<'py,
     Ok(d)
 }
 
+fn extract_seq<'py>(
+    obj: &Bound<'py, PyAny>,
+    expected_len: usize,
+    label: &str,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut elems = Vec::with_capacity(expected_len);
+    for item in obj.try_iter()? {
+        elems.push(item?);
+    }
+    if elems.len() != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{label} must have length {expected_len}, got {}",
+            elems.len()
+        )));
+    }
+    Ok(elems)
+}
+
 fn extract_gbdt(obj: &Bound<'_, PyAny>) -> PyResult<GbdtEnsemble> {
     let d = obj.downcast::<PyDict>()?;
     let feature_dim: usize = d
@@ -1872,16 +1890,16 @@ fn extract_gbdt(obj: &Bound<'_, PyAny>) -> PyResult<GbdtEnsemble> {
             .ok_or_else(|| val_err("gbdt member missing 'trees'"))?;
         let mut trees = Vec::new();
         for t_item in trees_any.try_iter()? {
-            let raw_nodes: Vec<(u16, u16, u16, f64)> = t_item?.extract()?;
-            let nodes = raw_nodes
-                .into_iter()
-                .map(|(feature, left, right, value)| TreeNode {
-                    feature,
-                    left,
-                    right,
-                    value,
-                })
-                .collect();
+            let mut nodes = Vec::new();
+            for n_item in t_item?.try_iter()? {
+                let elems = extract_seq(&n_item?, 4, "tree node")?;
+                nodes.push(TreeNode {
+                    feature: elems[0].extract()?,
+                    left: elems[1].extract()?,
+                    right: elems[2].extract()?,
+                    value: elems[3].extract()?,
+                });
+            }
             trees.push(RegressionTree { nodes });
         }
         members.push(GbdtMember { base_score, trees });
@@ -1895,19 +1913,22 @@ fn parse_residual_observations(
     let mut parsed = Vec::new();
     for item in observations.try_iter()? {
         let item = item?;
-        let tup = item.downcast::<PyTuple>()?;
-        let len = tup.len();
+        let mut elems = Vec::with_capacity(5);
+        for field in item.try_iter()? {
+            elems.push(field?);
+        }
+        let len = elems.len();
         if len != 4 && len != 5 {
             return Err(PyValueError::new_err(format!(
                 "each observation must be a 4-tuple (sku, family, physics_s, observed_s) or 5-tuple with features; got length {len}"
             )));
         }
-        let sku: String = tup.get_item(0)?.extract()?;
-        let family: String = tup.get_item(1)?.extract()?;
-        let physics_seconds: f64 = tup.get_item(2)?.extract()?;
-        let observed_seconds: f64 = tup.get_item(3)?.extract()?;
+        let sku: String = elems[0].extract()?;
+        let family: String = elems[1].extract()?;
+        let physics_seconds: f64 = elems[2].extract()?;
+        let observed_seconds: f64 = elems[3].extract()?;
         let features: Option<Vec<f64>> = if len == 5 {
-            tup.get_item(4)?.extract()?
+            elems[4].extract()?
         } else {
             None
         };
@@ -2170,13 +2191,51 @@ impl PyResidualCalibrator {
         let global_count: u64 = req("global_count")?.extract()?;
         let min_log_residual: f64 = req("min_log_residual")?.extract()?;
         let max_log_residual: f64 = req("max_log_residual")?.extract()?;
-        let skus_raw: BTreeMap<String, (f64, f64, u64)> = req("sku_cells")?.extract()?;
-        let fams_raw: BTreeMap<String, (f64, f64, u64)> = req("family_cells")?.extract()?;
-        let pairs_raw: Vec<(String, String, f64, f64, u64)> = req("pair_cells")?.extract()?;
-        let fcounts_raw: Vec<(String, String, u64)> = match data.get_item("feature_cell_counts")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => Vec::new(),
+        let parse_cell_map = |val: Bound<'_, PyAny>, label: &str| -> PyResult<BTreeMap<String, ResidualCell>> {
+            let mut out = BTreeMap::new();
+            let d = val.downcast::<PyDict>()?;
+            for (k, v) in d.iter() {
+                let key: String = k.extract()?;
+                let elems = extract_seq(&v, 3, label)?;
+                out.insert(
+                    key,
+                    ResidualCell {
+                        bias: elems[0].extract()?,
+                        variance: elems[1].extract()?,
+                        count: elems[2].extract()?,
+                    },
+                );
+            }
+            Ok(out)
         };
+        let skus = parse_cell_map(req("sku_cells")?, "sku_cells entry")?;
+        let fams = parse_cell_map(req("family_cells")?, "family_cells entry")?;
+        let mut pairs = BTreeMap::new();
+        for item in req("pair_cells")?.try_iter()? {
+            let elems = extract_seq(&item?, 5, "pair_cells entry")?;
+            let s: String = elems[0].extract()?;
+            let f: String = elems[1].extract()?;
+            pairs.insert(
+                (s, f),
+                ResidualCell {
+                    bias: elems[2].extract()?,
+                    variance: elems[3].extract()?,
+                    count: elems[4].extract()?,
+                },
+            );
+        }
+        let mut fcounts = BTreeMap::new();
+        if let Some(v) = data.get_item("feature_cell_counts")?
+            && !v.is_none()
+        {
+            for item in v.try_iter()? {
+                let elems = extract_seq(&item?, 3, "feature_cell_counts entry")?;
+                let s: String = elems[0].extract()?;
+                let f: String = elems[1].extract()?;
+                let cnt: u64 = elems[2].extract()?;
+                fcounts.insert((s, f), cnt);
+            }
+        }
         let min_gbdt_cell_rows: u64 = match data.get_item("min_gbdt_cell_rows")? {
             Some(v) if !v.is_none() => v.extract()?,
             _ => GbdtConfig::default().min_cell_rows,
@@ -2185,22 +2244,6 @@ impl PyResidualCalibrator {
             Some(v) if !v.is_none() => Some(extract_gbdt(&v)?),
             _ => None,
         };
-        let skus = skus_raw
-            .into_iter()
-            .map(|(k, (bias, variance, count))| (k, ResidualCell { bias, variance, count }))
-            .collect();
-        let fams = fams_raw
-            .into_iter()
-            .map(|(k, (bias, variance, count))| (k, ResidualCell { bias, variance, count }))
-            .collect();
-        let pairs = pairs_raw
-            .into_iter()
-            .map(|(s, f, bias, variance, count)| ((s, f), ResidualCell { bias, variance, count }))
-            .collect();
-        let fcounts = fcounts_raw
-            .into_iter()
-            .map(|(s, f, cnt)| ((s, f), cnt))
-            .collect();
         let inner = ResidualCalibrator::from_cells_with_gbdt(
             global_bias,
             global_var,

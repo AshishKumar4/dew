@@ -178,15 +178,21 @@ def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
     borrowed = dict(report["borrowed_rows"])
     assert borrowed.get("clockMHz") == "B200" and borrowed.get("tma.issueBytesPerSec") == "H200"
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
-    prov_units = {
-        field: units
-        for field, _kind, _sku, units, _src in targets.TARGETS["sm103"]._rime_handle.provenance
+    prov_meta = {
+        field: (kind, sku, units)
+        for field, kind, sku, units, _src in targets.TARGETS["sm103"]._rime_handle.provenance
     }
-    assert prov_units["clockMHz"] == "mhz"
-    assert prov_units["mem.l1BytesPerCycle"] == "bytes_per_cycle"
-    assert prov_units["tensor.fmaPerCycleF64"] == "fma_per_cycle_per_sm"
-    assert prov_units["sync.flagHopPs"] == "picoseconds"
-    assert prov_units["launch.kernelGapPs"] == "picoseconds"
+    assert prov_meta["clockMHz"][2] == "mhz"
+    assert prov_meta["mem.l1BytesPerCycle"][2] == "bytes_per_cycle"
+    assert prov_meta["tensor.fmaPerCycleF64"][2] == "fma_per_cycle_per_sm"
+    assert prov_meta["sync.flagHopPs"][2] == "picoseconds"
+    assert prov_meta["launch.kernelGapPs"][2] == "picoseconds"
+    assert prov_meta["clocked.gather"] == ("inferred", "NVIDIA B200", "seconds")
+    b200_gather = targets.TARGETS["sm100"].gather_latency
+    b300_gather = targets.TARGETS["sm103"].gather_latency
+    assert b200_gather is not None and b300_gather is not None
+    assert math.isclose(b300_gather[0], b200_gather[0] * (1965.0 / 2032.0), rel_tol=1e-12)
+    assert math.isclose(b300_gather[1], b200_gather[1] * (1965.0 / 2032.0), rel_tol=1e-12)
     with pytest.raises(ValueError):
         facts.reconcile_nvgpu_lean_facts(
             json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
