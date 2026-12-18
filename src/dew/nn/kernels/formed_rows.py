@@ -97,8 +97,8 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
     (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
     time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie, and
-    the streams placed as the side holding their parts lies; `refused(why)` raised where a side follows no kind's axes, lies on none of the rows at its kind's extents,
-    or none holds a stream's parts."""
+    the streams placed as the side holding their parts lies; `refused(why)` raised where a side follows no
+    kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
     from dew.nn.sharding import placed_like
 
     if (mix := hook.fn) is None:
