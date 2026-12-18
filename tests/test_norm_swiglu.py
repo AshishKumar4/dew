@@ -767,6 +767,7 @@ def _split_statistics(formed) -> list:
     chosen and as named, and over an Explicit mesh splitting the features (each side's where it holds a row's
     columns, replicated elsewhere) or the streams' parts (each side's first parts axis, row 17677), named."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from sharded import collectives
 
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -799,6 +800,15 @@ def _split_statistics(formed) -> list:
         parted_sides = tuple(map(parted, formed.sides))
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
                                                    implementation="xla"))
+
+        # Each token's squares summed where its parts are whole, before they are split again: no sum
+        # between devices (row 17727).
+        def statistics(*values):
+            sides = tuple(Side(value, side.axes) for value, side in zip(values, parted_sides, strict=True))
+            return norm_swiglu.formed_statistics(Hook(formed.fn, sides), dtype=bf16, implementation="xla")
+
+        moved = collectives(jax.jit(statistics).lower(*(side.value for side in parted_sides)).compile())
+        assert not [op for op, _ in moved if op == "all-reduce"], moved
         # The streams placed replicated, a branch of a row's columns alone feature-split: the streams formed
         # keep the branch's split.
         held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
