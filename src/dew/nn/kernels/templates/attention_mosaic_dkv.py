@@ -1388,10 +1388,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                       copies=key_copies(family, walk.consumers))
     # Call-wide `kinds` (not share-local `graded`) so multi-column shares agree on output head rank.
     grid_shape = query.shape[0], key.shape[1] // pair
-    # A call read by its keys' bits walks each program's reading query tiles alone (`indexed_readers`).
-    indexed = spans is not None and spans.reader_walk is not None
     group_dkv, walked, by_key = key_head_walks(family, kinds, group, grid_shape[0] * kv_heads * grid_shape[1],
-                                               fused=walk.fused, indexed=indexed)
+                                               fused=walk.fused)
     scaled_in = None if program.tiles.staged_logits or scaled is None else head_layout(family, scaled)
     stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
     leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
@@ -1603,15 +1601,14 @@ def _query_views(family: mosaic.Family, named: dict, score: tuple, row, head, *,
     return indexed_views(views, tile)
 
 
-def key_head_walks(family: mosaic.Family, kinds: tuple, group: int, programs: int, *, fused: bool,
-                   indexed: bool = False) -> tuple[bool, int, bool]:
+def key_head_walks(family: mosaic.Family, kinds: tuple, group: int, programs: int, *, fused: bool
+                   ) -> tuple[bool, int, bool]:
     """How a dK/dV launch of `programs` key heads' programs takes its key head's `group` of query heads:
     whether a TPU core's walks them apart into one key head's sums (`group_dkv`), how many a program walks in
-    turn (`walked_group`, `indexed` where a call's keys' bits pick its readers), and whether it writes one
-    copy of dK and dV a key head (`by_key`), else one a query head, which XLA sums past it
-    (`summed_heads_seconds`)."""
+    turn (`walked_group`), and whether it writes one copy of dK and dV a key head (`by_key`), else one a query
+    head, which XLA sums past it (`summed_heads_seconds`)."""
     group_dkv = group > 1 and not family.budgets_registers and not fused and Kind.KEY not in kinds
-    walked = walked_group(family, group, kinds, programs, fused=fused, indexed=indexed)
+    walked = walked_group(family, group, kinds, programs, fused=fused)
     return group_dkv, walked, group_dkv or walked > 1
 
 
@@ -1632,7 +1629,7 @@ def summed_heads_seconds(config: BackwardTiles, kinds: tuple, arguments: Mapping
     kv_heads, family = key.shape[2], bundle_of(tiles, query.dtype, target=target)
     pair = holders(family, tiles.consumers) * tiles.block_k
     *_, by_key = key_head_walks(family, kinds, heads // kv_heads, batch * kv_heads * (keys // pair),
-                                fused=config.fused, indexed=arguments.get("bits") is not None)
+                                fused=config.fused)
     if config.queries_first or by_key or heads == kv_heads or not target.memory_rate:
         return 0.0
     columns = width + value.shape[-1]
@@ -1640,8 +1637,7 @@ def summed_heads_seconds(config: BackwardTiles, kinds: tuple, arguments: Mapping
     return (read + written) / target.memory_rate + (target.fixed_seconds or 0.0)
 
 
-def walked_group(family: mosaic.Family, group: int, kinds: tuple, programs: int, *, fused: bool,
-                 indexed: bool = False) -> int:
+def walked_group(family: mosaic.Family, group: int, kinds: tuple, programs: int, *, fused: bool) -> int:
     """The query heads a keys-first program walks in turn, one where it walks its own alone: its key head's
     `group` where a fused walk's consumers feed their own rings (`split_queries`, dK/dV summed across them
     in its registers) or its products are placed on a role keys first (`placed.Tcgen05KeysFirst`, summed in
@@ -1649,17 +1645,12 @@ def walked_group(family: mosaic.Family, group: int, kinds: tuple, programs: int,
     read and wrote the group's (an H100's width-128 GQA step at H32/KV8, B2 S8192: 1.07 GB a layer), and
     its key heads' `programs` alone fill the GPU's multiprocessors, a pair's each of its cluster's CTAs (a
     B200's width-128 call at H32/KV8, B1 S4096: 128 pairs, 256 CTAs on its 148, which its count of pairs
-    alone left apart). A walk whose readers a call's keys' bits pick (`indexed`, a QSA layer's) walks one
-    query head a program on a GPU of several multiprocessors: a key block nearly every query keeps (a
-    sink's) is read by its every head's queries where a typical one by few, so its program walking its
-    group in turn would take its group's times its readers, the launch's straggler."""
+    alone left apart)."""
     target = generation.gpu_target()
     fed = fused and family.budgets_registers and split_queries(family)
     keyed = isinstance(family, placed.Tcgen05KeysFirst)
-    multiprocessors = target.multiprocessors or 0
     ctas = programs * (family.cluster if family.pairs_product else 1)
-    takes = ((fed or keyed) and Kind.KEY not in kinds and ctas >= multiprocessors
-             and not (indexed and multiprocessors > 1))
+    takes = (fed or keyed) and Kind.KEY not in kinds and ctas >= (target.multiprocessors or 0)
     return group if group > 1 and takes else 1
 
 

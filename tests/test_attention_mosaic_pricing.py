@@ -934,31 +934,6 @@ def test_a_calls_keys_bits_are_read_while_its_device_holds_them():
         assert not program.reads_bits(family, runs, words, memory // (4 * words) + 1)
 
 
-def test_a_dkv_launch_read_by_its_keys_bits_walks_one_query_head_a_program():
-    """Row 17646: a B300's width-128 training backward (32 query heads over 8, 4096 tokens: its key heads'
-    CTAs fill its multiprocessors) whose keys its call's bits pick (a QSA layer's, `KeyBits`): its dK/dV
-    launch walks one query head a program and writes a copy a query head, which XLA sums past it, its price
-    its launch's and that sum's (`summed_heads_seconds`), where it walked each key head's four query heads in
-    turn on one program, a key block every query keeps (a sink's) read by four heads' queries there; the
-    same call over its runs walks each key head's group and sums it in its walk, its price its launch's."""
-    from dew.nn.attention_masks import KeyBits
-    from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
-
-    tokens = 4096
-    q, k = _sd(1, tokens, 32, 128), _sd(1, tokens, 8, 128)
-    bits = KeyBits(jnp.zeros((1, tokens // 32, tokens), jnp.int32), documented=True)
-    summed = {}
-    for label, spans in (("runs", template.spans(tokens, tokens, 1, causal=True)),
-                         ("bits", template.spans(tokens, tokens, 1, causal=True, runs=bits))):
-        with generation.assumed("sm103"):
-            target = generation.gpu_target()
-            op, ba = _bound_backward(q, k, spans, _abstract_residuals(q.shape))
-            configs = [config for config in op.walked(ba, target) if config.dkv_family == "tcgen05.keys"]
-            assert configs, label
-            summed[label] = dkv_launch.summed_heads_seconds(configs[0], op.score_kinds, ba.arguments, target)
-    assert summed["runs"] == 0.0 and summed["bits"] > 0.0, summed
-
-
 @pytest.mark.parametrize("tokens", [2048, 4096])
 def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them(tokens):
     """A B200's full width-128 training backward (32 query heads over 8): a dK/dV launch whose key heads'
