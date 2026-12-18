@@ -652,7 +652,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     rule, `_launched`); a derived tangent's the engine's generated form
     (`dew.algebra.tangents.derived_rule`); a straight-through law's its operand's tangent; a reverse law's
     its reverse program, forward mode refused."""
-    fixed, law = statement.nondiff_argnums, statement.law
+    fixed, law = _static_places(statement.nondiff_argnums), statement.law
     kind = bound_kind(statement, realization)
     if statement.reads_value and (realization.launch or realization.pulled is not None):
         raise ValueError(f"{statement.contract}: a meaning reading its value is the binder's to "
@@ -865,10 +865,11 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
 
 
 def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:
-    """`operands` with the static arguments `static`, in the order of their positions as JAX's custom rule
-    passes them, at their positions `fixed` (named in any order), as the bound function takes them."""
+    """`operands` with the static arguments `static`, as JAX's custom rule passes them, at their positions
+    `fixed` in that order (`_static_places`), as the bound function takes them: every rule's one
+    reconstruction of its arguments by place."""
     placed = list(operands)
-    for index, value in zip(sorted(fixed), static, strict=True):
+    for index, value in zip(fixed, static, strict=True):
         placed.insert(index, value)
     return placed
 
@@ -896,16 +897,13 @@ def surrogate[Value](forward: Callable[..., Value], derivative: Callable[..., Va
     declared rule again wherever it differentiates the value (a straight-through rounding's tangent is
     never rounded at a second order). With `symbolic_zeros`, an operand no derivative moves takes a
     `SymbolicZero` tangent, as `jax.custom_jvp.defjvp` passes it."""
-    declared = tuple(nondiff_argnums)
+    declared = _static_places(nondiff_argnums)
     rule = contracted("test_a_surrogate_holds_every_order")(
         jax.custom_jvp(bound_span(Surrogate(), forward, static=declared), nondiff_argnums=declared))
 
     def tangent(*arguments):
         *fixed, primals, tangents = arguments
-        operands = list(primals)
-        for index, value in zip(sorted(declared), fixed, strict=True):
-            operands.insert(index, value)
-        value = rule(*operands)
+        value = rule(*_placed(fixed, primals, declared))
         return value, derivative(*fixed, primals, tangents, value)
 
     rule.defjvp(bound_span(Surrogate(), tangent, static=range(len(declared))), symbolic_zeros=symbolic_zeros)
@@ -975,17 +973,22 @@ class _Provenanced:
 
     rule: Callable
     primal: Callable
+    complete: int | None = dataclasses.field(init=False, repr=False)
+    """The count of arguments by place that is every one `primal` takes, none a default fills
+    (`_complete`): a call of them alone is bound as it is."""
+
+    def __post_init__(self):
+        object.__setattr__(self, "complete", _complete(inspect.signature(self.primal)))
 
     @property
     def __wrapped__(self) -> Callable:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        signature = inspect.signature(self.primal)
-        if kwargs or not _complete(signature, len(args)):
+        if kwargs or len(args) != self.complete:
             # Every argument at its place, each default the call omits too, as JAX binds a custom rule's call
             # (`resolve_kwargs`): each of its entries takes them by place, its forward and its reverse alike.
-            bound = signature.bind(*args, **kwargs)
+            bound = inspect.signature(self.primal).bind(*args, **kwargs)
             bound.apply_defaults()
             args, kwargs = bound.args, bound.kwargs
         marks = tuple(settled_places(_argument_leaves(argument)) for argument in args)
@@ -999,24 +1002,25 @@ class _Provenanced:
         if not isinstance(rule, jax.custom_jvp) or (tangent := rule.jvp) is None:
             raise AttributeError(f"a declared reverse ({self.primal}) registers no tangent rule")
         *fixed, primals, tangents = args
-        arguments = list(primals)
-        for at, value in zip(rule.nondiff_argnums[1:], fixed, strict=True):
-            arguments.insert(at - 1, value)
+        # The arguments by place, the rule's leading marks' static dropped (`_marked`).
+        arguments = _placed(fixed, primals, [at - 1 for at in rule.nondiff_argnums[1:]])
         marks = tuple(settled_places(_argument_leaves(argument)) for argument in arguments)
         return tangent(marks, *fixed, primals, tangents)
 
 
-def _complete(signature: inspect.Signature, given: int) -> bool:
-    """Whether `given` arguments by place are every one `signature` takes, none a default fills."""
+def _complete(signature: inspect.Signature) -> int | None:
+    """The count of arguments by place that is every one `signature` takes, none a default fills; None where
+    it takes any count (`*args`)."""
     kinds = [parameter.kind for parameter in signature.parameters.values()]
     placed = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    return inspect.Parameter.VAR_POSITIONAL not in kinds and given == sum(kind in placed for kind in kinds)
+    return None if inspect.Parameter.VAR_POSITIONAL in kinds else sum(kind in placed for kind in kinds)
 
 
 def _static_places(nondiff_argnums: Sequence[int]) -> tuple[int, ...]:
     """A custom rule's static positions in their order (`nondiff_argnums` as named, any order): the order JAX
     hands its rule's static arguments in and each entry reads their settled places (`Marks`) in, one for
-    every part of the rule."""
+    every part of the rule, taken once where a rule is made (`bind`, `surrogate`, the declared rules) and
+    read by its reconstruction of its arguments (`_placed`)."""
     return tuple(sorted(set(nondiff_argnums)))
 
 
@@ -1407,10 +1411,13 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
         return None
     # Whether a block around it collects what its trace selects or prices, never which collection: a held
     # trace collects again where taken (`_cache.collecting`), each weighing of a region a collection apart.
+    # A block collecting the calls it binds holds none (`_cache.binding`): each call binds where it is made.
+    if _cache.binding():
+        return None
     with _cache.collecting_as_stated():
         context = options.trace_context(facts_apart=True)
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
-            tuple(sorted(np.geterr().items())), pullbacks, settled)
+            _cache.collectors_key(), tuple(sorted(np.geterr().items())), pullbacks, settled)
 
 
 def _pullbacks(*held) -> tuple[Callable, ...]:

@@ -65,7 +65,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import forms, records, shards, step_ab
+from dew.algebra import forms, records, shards, step_ab, views
 from dew.algebra.terms import LOWERED_AS_REWRITTEN as LOWERED_AS_REWRITTEN  # Its readers' one name.
 from dew.nn import derivative_kinds, precision_values
 from dew.nn.kernels import generation
@@ -602,10 +602,10 @@ class _Program:
         operand that flattens the rows of a model's `[batch, sequence, ...]` value (`_flattening`) held as
         those rows, flattened again after the barrier (any other reader reads the flattening as it did); and
         each value it releases that one entrywise equation or the laying back of its rows alone reads
-        (`_rows_laid_back`), its other operands made before the barrier, released as that equation's value,
-        the equation before it: a barrier is the identity, so each value is the program's own, and what it
-        ties (a cotangent to the gradients a reverse mode forms) leaves it together still. Each equation moved
-        or made stays the program's own, never the launch's."""
+        (`views.rows_laid_back`), its other operands made before the barrier, released as that equation's
+        value, the equation before it: a barrier is the identity, so each value is the program's own, and what
+        it ties (a cotangent to the gradients a reverse mode forms) leaves it together still. Each equation
+        moved or made stays the program's own, never the launch's."""
         for index, operand in enumerate(barrier.invars):
             flattening = self._flattening(operand)
             if flattening is None or id(flattening) in self.owner:
@@ -623,7 +623,7 @@ class _Program:
                 released = barrier.outvars[index]
                 # A neighbour's work alone: the launch's own reads what its barrier releases as it does.
                 valuewise = id(reader) not in self.owner and (
-                    (entrywise(reader.primitive) and not reader.effects) or _rows_laid_back(reader))
+                    (entrywise(reader.primitive) and not reader.effects) or views.rows_laid_back(reader))
                 place = self.at(barrier)
                 if len(reader.outvars) != 1 or not valuewise or not all(
                         self.made_before(atom, place) for atom in reader.invars if atom is not released):
@@ -676,7 +676,7 @@ class _Program:
         chain, value = [], product.outvars[0]
         while (reader := self.lone_reader(value)) is not None and len(reader.outvars) == 1:
             # The rows laid back as the flattening took them, in order: never a permuting reshape.
-            if _rows_laid_back(reader) and shape_of(reader.outvars[0]) == (
+            if views.rows_laid_back(reader) and shape_of(reader.outvars[0]) == (
                     *shape_of(rows)[:-1], shape_of(value)[-1]):
                 break
             # A cast placing its value (`sharding`) states the matrix's placement, which no row axes take.
@@ -708,12 +708,7 @@ class _Program:
         """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
         axes (`[batch, sequence, features]`), None for any other value."""
         maker = self.makers.get(var) if _variable(var) else None
-        if maker is None or not ordered_reshape(maker):
-            return None
-        (source,) = maker.invars
-        shape, flat = shape_of(source), shape_of(var)
-        return maker if (isinstance(source, jcore.Var) and len(shape) > 2 and len(flat) == 2
-                         and flat == (math.prod(shape[:-1]), shape[-1])) else None
+        return maker if maker is not None and views.rows_flattened(maker) else None
 
     def written(self) -> tuple[jcore.Jaxpr, dict[int, frozenset[int]]]:
         """The program as rewritten (the given one where nothing changed) and each owner's places in it."""
@@ -731,17 +726,6 @@ class _Program:
 def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
     """Whether `atom` is a program's value (a variable), not a literal."""
     return isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
-
-
-def _rows_laid_back(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` lays its one operand's rows back out in more axes alone, its last axis kept (a
-    model's `[rows, features]` laid back as `[batch, sequence, features]`), never flattening them."""
-    if not ordered_reshape(equation):
-        return False
-    (source,), (made,) = equation.invars, equation.outvars
-    return (isinstance(source, jcore.Var) and shape_of(source)[-1:] == shape_of(made)[-1:]
-            and len(shape_of(made)) > len(shape_of(source))
-            and math.prod(shape_of(source)) == math.prod(shape_of(made)))
 
 
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
@@ -2428,9 +2412,12 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others'.
+    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others';
+    # made afresh where a block collects the calls it binds (`_cache.binding`).
+    if _cache.binding():
+        return traced_once()
     placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
-    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement)
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement, _cache.collectors_key())
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 

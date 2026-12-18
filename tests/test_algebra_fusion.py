@@ -283,6 +283,55 @@ def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of
     assert all(taken[key] is held[key] for key in held), (held, taken)
 
 
+def test_a_program_rewritten_where_none_weighs_collects_its_regions_calls_into_a_later_weighing():
+    """One program's trace (`chained`'s, the template named on an assumed H100) rewritten at its compile point
+    (`algebra.rewritten_program`) where no weighing collects, then within one (`grouped_matmul.weighed_facts`)
+    and within another: each rewrite within a weighing collects the calls its regions' written traces
+    select into it, alike in both, as data (`grouped_matmul.Weighed`), never replaying the rewrite made where
+    none collected, which collected none (each held trace keyed by the collections around it,
+    `_cache.collectors_key`: the body's rewrite, a region's written trace, a marked span's)."""
+    from dew.nn.kernels import grouped_matmul
+
+    def weighed(closed) -> list:
+        with grouped_matmul.weighed_facts() as found:
+            algebra.rewritten_program(closed)
+        return list(found)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        closed = jax.make_jaxpr(chained)(*_chained_types(896))
+        algebra.rewritten_program(closed)
+        first, second = weighed(closed), weighed(closed)
+    assert first and first == second, (first, second)
+    assert all(isinstance(each, grouped_matmul.Weighed) for each in first), first
+
+
+def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_its_alike_regions():
+    """`chained`'s program rewritten at its compile point within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`: their templates' bindings, values of the trace that made them, which no held
+    trace replays), then again within it, binds its written regions' calls again (its decisions held, its
+    written traces made afresh there, `_cache.binding`, where the second took the first's held traces and
+    bound nothing); and a program holding those regions twice over other rows binds the once-program's calls
+    and its alike regions' again: each region's calls bound where it is written."""
+    from dew.nn.kernels import grouped_matmul
+
+    types = _chained_types(1152)
+
+    def twice(x, w, bias, other, rows):
+        return chained(x, w, bias, other), chained(rows, w, bias, other)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        once = jax.make_jaxpr(chained)(*types)
+        with grouped_matmul.weighed() as calls:
+            algebra.rewritten_program(once)
+            first = len(calls)
+            algebra.rewritten_program(once)
+            again = len(calls) - first
+        with grouped_matmul.weighed() as calls:
+            algebra.rewritten_program(jax.make_jaxpr(twice)(*types, types[0]))
+            both = len(calls)
+    assert again and both == first + again, (first, again, both)
+
+
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to
@@ -1556,6 +1605,63 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     sides = {each.arguments.arguments["side_parts"] for each in launches
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
     assert {len(roles) for roles in sides} == {2}, sides
+    assert_equal(hooked, written)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", ["one device", "tokens split"])
+@pytest.mark.parametrize("gate", ["a token's", "a batch's"])
+def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_hook(gate, placed):
+    """A pre-norm seam over a decoder's tokens flattened to rows (`norm_swiglu.stream_rms_norm` over
+    `[batch * sequence, hidden]`, interpreted as an H100 runs it), differentiated through its compile point
+    (`dew.jit`): its stream's cotangent read back as `[batch, sequence, hidden]` (a flattened product's rows'
+    view, as `projections.product` lays a decoder projection's), a residual cotangent added and gated, runs
+    in its reverse launch's hook (`views.row_view`): the residual a side laid by the rows, a token's gate
+    (`[batch, sequence, 1]`) too, a batch's (`[batch, 1, hidden]`, spanning some of the rows alone) left as
+    written after it; on two devices splitting the tokens, each device's own rows. The step computes as
+    written (`jax.jit`), bit for bit."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from test_norm_swiglu import fused_seam
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    batch, sequence, hidden = 2, 8, 256
+    split = placed == "tokens split"
+    seam = fused_seam(1e-6, bf16, offset=True, after_cast=False,
+                      axes=("activation_batch", "activation_embed") if split else None)
+
+    def step(x, branch, scale, residual, weights):
+        outputs, pull = jax.vjp(lambda x: seam(x, branch, scale), x)
+        (dx,) = pull(outputs)
+        viewed = dx.reshape(batch, sequence, hidden)
+        return ((viewed.astype(f32) + residual.astype(f32)) * weights).astype(bf16)
+
+    keys = jax.random.split(jax.random.key(17634), 5)
+    rows = (batch * sequence, hidden)
+    gated = (batch, sequence, 1) if gate == "a token's" else (batch, 1, hidden)
+    operands = (jax.random.normal(keys[0], rows).astype(bf16), jax.random.normal(keys[1], rows).astype(bf16),
+                0.7 + 0.2 * jax.random.normal(keys[2], (hidden,)),
+                jax.random.normal(keys[3], (batch, sequence, hidden)).astype(bf16),
+                1 + jax.random.randint(keys[4], gated, 0, 32).astype(f32) / 8)
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if split else None
+    if mesh is not None:
+        operands = tuple(jax.device_put(each, NamedSharding(mesh, P())) for each in operands)
+    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    # Each hooked reverse's sides (`formed_rows.Cotangent.sides`, a row's own side its rows' tiles), the
+    # cotangent hook as its launch holds it prepared (`tuning.Prepared`, its source the hook).
+    sides = {len(getattr(cotangent, "source", cotangent).sides) for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward)
+             and (cotangent := each.arguments.arguments.get("cotangent")) is not None}
+    assert sides == ({2} if gate == "a token's" else {1}), sides
     assert_equal(hooked, written)
 
 

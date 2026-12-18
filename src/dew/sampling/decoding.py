@@ -445,8 +445,10 @@ def _nucleus_rows(values: jax.Array, excluded_mass, vocab) -> jax.Array:
 
     lowest = -most(jnp.max(-values, axis=1, keepdims=True))
     orders = (_ordered(lowest, values.dtype) - 1, _ordered(top, values.dtype))
-    # Each pass leaves at most a `pivots`th of its span, which starts within the order's bits and one.
-    passes = -(-(8 * jnp.dtype(values.dtype).itemsize + 1) // _PIVOT_BITS)
+    # Each pass leaves at most `ceil(span / pivots) - 1` of its span, no more than its `pivots`th, and the
+    # span starts below `2 ** bits` (a number's lowest order is past -inf's, past zero), so a pass for each
+    # `_PIVOT_BITS` of the order's bits leaves none: 8 a float32 row.
+    passes = -(-8 * jnp.dtype(values.dtype).itemsize // _PIVOT_BITS)
     low, _ = lax.fori_loop(0, passes, cut, orders)
     bound = _ordered(low, values.dtype, back=True)
     score = most(jnp.max(jnp.where(values <= bound, values, -jnp.inf), axis=1, keepdims=True))

@@ -14,7 +14,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17329, 17525, 17526, 17574]
-- P0 findings. [16706, 17566]
+- P0 findings. [16706, 17566, 17693]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
@@ -54,14 +54,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- P1 findings. [17658]
+- P1 findings. [17658, 17698]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Diffusion solvers on par with their sources under check 1. [13657]
 
 ## Data
 
-- P0 findings. [16800]
+- P0 findings. [16800, 17696]
 - The saved data plan as recorded rules, one last version, and the resume modes. [17579, 17581]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
@@ -70,8 +70,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- P0 findings. [16709]
+- P0 findings. [16709, 17694, 17695, 17697, 17700, 17708]
 - Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17578]
+- P1 findings. [17699]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
@@ -99,6 +100,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117, 17577, 17589, 17590]
-- P0 findings. [16588]
+- P0 findings. [16588, 17690]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
+- P1 findings. [17691, 17692]
