@@ -306,12 +306,12 @@ def test_a_program_rewritten_where_none_weighs_collects_its_regions_calls_into_a
 
 
 def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_its_alike_regions():
-    """A program holding `chained`'s regions twice over other rows (alike regions, one held trace's key),
-    rewritten at its compile point within a block reading the calls its traces bind
+    """`chained`'s program rewritten at its compile point within a block reading the calls its traces bind
     (`grouped_matmul.weighed`: their templates' bindings, values of the trace that made them, which no held
-    trace replays), binds each region's calls: twice the calls of the program holding them once, each held
-    trace made afresh there (`_cache.binding`), where the second region took the first's held trace and
-    bound nothing."""
+    trace replays), then again within it, binds its written regions' calls again (its decisions held, its
+    written traces made afresh there, `_cache.binding`, where the second took the first's held traces and
+    bound nothing); and a program holding those regions twice over other rows binds the once-program's calls
+    and its alike regions' again: each region's calls bound where it is written."""
     from dew.nn.kernels import grouped_matmul
 
     types = _chained_types(1152)
@@ -319,14 +319,17 @@ def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_i
     def twice(x, w, bias, other, rows):
         return chained(x, w, bias, other), chained(rows, w, bias, other)
 
-    counted = []
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for program, operands in ((chained, types), (twice, (*types, types[0]))):
-            closed = jax.make_jaxpr(program)(*operands)
-            with grouped_matmul.weighed() as calls:
-                algebra.rewritten_program(closed)
-                counted.append(len(calls))
-    assert counted[0] and counted[1] == 2 * counted[0], counted
+        once = jax.make_jaxpr(chained)(*types)
+        with grouped_matmul.weighed() as calls:
+            algebra.rewritten_program(once)
+            first = len(calls)
+            algebra.rewritten_program(once)
+            again = len(calls) - first
+        with grouped_matmul.weighed() as calls:
+            algebra.rewritten_program(jax.make_jaxpr(twice)(*types, types[0]))
+            both = len(calls)
+    assert again and both == first + again, (first, again, both)
 
 
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
