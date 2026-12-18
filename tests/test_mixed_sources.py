@@ -208,6 +208,10 @@ def _looped(lead: tuple, n: int, r: int, width: int = 2048) -> tuple:
 LAUNCHES = {"mixed_anchored_sums", "mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
 """An anchored read's launches, its forward's and its reverse's: each a column walk of its sources."""
 
+REVERSE = {"mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
+"""An anchored read's reverse's launches, which a model's step takes none of where its row weights' cotangent
+is among those it takes (the bound read's reverse then its meaning's, `mixed_sources._bound`)."""
+
 
 @pytest.mark.parametrize(("chip", "sources", "rows"), [("sm100", 6, 8), ("sm103", 6, 8), ("sm103", 17, 16),
                                                       ("sm103", 3, 64)],
@@ -243,9 +247,10 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     """A looped model's training step, its later evaluations' reads each over its sources and the stream's
     partial offset (`looping._evaluation`, `attention_residuals.partial_offset`), lowered for a compile-only
     B300 at 256-wide streams: its unadapted reads walk the offset where they read it (the anchored read's
-    launches, forward and reverse); adapted, no read is a walk, each XLA's arithmetic, which fuses the offset
-    and the adapters' products into the read where a walk's operands and fp32 departure would be formed
-    around it (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
+    forward launches; its reverse its meaning's, the row weights' cotangent among those the step takes);
+    adapted, no read is a walk, each XLA's arithmetic, which fuses the offset and the adapters' products into
+    the read where a walk's operands and fp32 departure would be formed around it (row 17566: a looped
+    40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
     from flax import linen as nn
     from test_loop import tiny
 
@@ -267,7 +272,7 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
     walked = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
               if call.name.startswith("mixed_")}
-    assert walked == (set() if adapters else LAUNCHES), walked
+    assert walked == (set() if adapters else LAUNCHES - REVERSE), walked
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():
