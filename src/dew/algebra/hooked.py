@@ -88,7 +88,7 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
     """Each pullback span of `index`'s body stating its call with a hook (`KernelGlue.hooked`), none of its
     equations `held`, its hooked result's consumers in its hook (`_hooked`), where the program lowers as
     rewritten (`LOWERED_AS_REWRITTEN`: the hook's call states no derivative of its own) and the launch lays
-    the hook (`fusion._held_trace`): every candidate of every operand in turn (`_hooked`'s, the largest
+    the hook (`fusion._held_trace`): each operand's candidates in turn (`_hooked`'s, each operand's largest
     first), one the launch refuses (`KernelRefused`) passed for the next, the program kept as written where
     it refuses all; with `products`, only those forming a side of the hook (`_formed`) or the pullback's
     operand (`_operand`) from a product, which the pass takes before XLA's products (`xla_dots.written`, whose
@@ -357,9 +357,8 @@ class _Step(NamedTuple):
 
 
 def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Iterator[Written]:
-    """Each region of the pullback at `place` (`_reached`), for each operand its hook may take, the regions
-    taking the most equations first whichever operand's they hook (an operand's first in a tie), and its
-    hooked result's consumers (`written`, which admits the first its launch lays):
+    """Each region of the pullback at `place` (`_reached`), for each operand its hook may take in their order,
+    the largest first, and its hooked result's consumers (`written`, which admits the first its launch lays):
     each equation after it, entrywise, of that result's shape or of its rows' one view (`views.row_view`, the
     reshape laying it so among them, and a call of the identity they read it through, `views.fence`, each
     its `_Step`), reading it or a value the region made and otherwise a literal, a value of its shape or a
@@ -368,9 +367,8 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Itera
     results waits for them); with `forming`, only where a side of them its hook forms (`_formed`); and the
     region making its first operand where its launch forms that (`_operand`), then none of them where none
     is."""
-    found = [region for pullback in _reached(index.jaxpr.eqns[place])
-             for region in _hooked_on(index, place, pullback, held, forming=forming)]
-    yield from sorted(found, key=lambda region: -len(region.places))
+    for pullback in _reached(index.jaxpr.eqns[place]):
+        yield from _hooked_on(index, place, pullback, held, forming=forming)
 
 
 def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
