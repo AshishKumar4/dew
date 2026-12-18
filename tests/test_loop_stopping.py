@@ -213,30 +213,26 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_threshold=0.5)
     looped = tiny(num_layers=4, dtype="float32", loop=loop,
                   **({"mixture": ROUTED["block routing"][0]} if "block routed" in call else {}))
-    ids = jnp.asarray(np.random.default_rng(0x17681).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
+    # Each data-axis group's two rows hold its two documents in either order, so the one whose first pass is
+    # less sure loops on at disjoint slots of its rows: they repack into one row.
+    first, second = np.random.default_rng(0x17681).integers(0, VOCAB, (2, ROWS // 2, DOCUMENT))
+    ids = jnp.asarray(np.stack([np.concatenate(pair, axis=-1) for pair in ((first, second), (second, first))],
+                               axis=1).reshape(ROWS, 2 * DOCUMENT), jnp.int32)
     segments = jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS, jnp.int32)
     padded = call.startswith("right padded")
     real = jnp.broadcast_to(jnp.arange(2 * DOCUMENT) % DOCUMENT < DOCUMENT - padded, ids.shape)
     padding = {"valid": real, "right_padded": True} if padded else {}
     packed = coordinates(segments=segments, max_segments=2, **padding)
     drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=packed))
-
-    def gated(draw: int) -> tuple[dict, tuple[float, int] | None]:
-        # A gate drawn from `draw`, and a threshold its documents' first-pass chances compact at: a document
-        # loops on while any real token of it is unsure, its least chance to exit.
-        gate = np.random.default_rng(draw).normal(0, 2.0, (looped.emb_features + 1,))
-        exit_gate = {"kernel": jnp.asarray(gate[:-1, None], jnp.float32),
-                     "bias": jnp.asarray(gate[-1:], jnp.float32)}
-        variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": exit_gate}}
-        _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
-        chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]))
-        least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
-        return variables, _compacting(least, 2)
-
-    # The first of the seeded gates whose documents leave a threshold that compacts them.
-    variables, compacting = next(found for found in map(gated, range(0x17682, 0x17682 + 64))
-                                 if found[1] is not None)
-    assert compacting is not None
+    gate = np.random.default_rng(0x17682).normal(0, 2.0, (looped.emb_features + 1,))
+    variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
+        "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
+    _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
+    # A document loops on while any real token of it is unsure: its least chance to exit at its first pass.
+    chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]))
+    least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
+    compacting = _compacting(least, 2)
+    assert compacting is not None, least
     threshold, expected = compacting
     looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=threshold))
     explicit = {"data", "sequence"}
