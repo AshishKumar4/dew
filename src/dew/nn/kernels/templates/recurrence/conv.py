@@ -855,11 +855,13 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
     exact = generation.exact_sums()
     unrolled, staged, staging, resident = _planned(x, dtype, taps.shape[1], lanes_, family, target,
                                                    normed=normed, biased=bias is not None, exact=exact)
+    runs = None
     if staging is not None:
-        # A stage's one slot of output gradients for whichever piece a program walks: the widest dtype's.
+        # A stage's one slot of output gradients for whichever piece a program walks: the widest dtype's; a
+        # packed row's runs for its solo stages, which a walk of global memory has none of (`_stage_walk`).
         dys = tuple(dy.astype(dtype) for dy in dys)
-    return _backward(x, taps, bias, valid, documents, document_runs(documents), *dys, parts=tuple(parts),
-                     activation=activation,
+        runs = document_runs(documents)
+    return _backward(x, taps, bias, valid, documents, runs, *dys, parts=tuple(parts), activation=activation,
                      eps=eps, family=family, interpret=interpret, approx_math=approx_math, unrolled=unrolled,
                      staged=staged, staging=staging, resident=resident, exact=exact,
                      spans=spanned or spans(length, rows, tuple(parts), lanes_, target, resident))
@@ -1063,7 +1065,7 @@ def _stage_reads(piece: _Piece, dy_ref, stage_refs, first_of: Callable):
     tiles' views (`view`, the feed's, `rings.Ring.viewed`): its inputs (with their documents) and output
     gradients from its tiles' slots where staged, their copies awaited (`rings.Ring.acquire`), else global
     memory's; and where staged, an interior stage's of the same slots, unclamped (`_staged_at`'s,
-    `_Piece.owner_inside`), and a solo one's (`_stage_walk`), its documents its oldest token's."""
+    `_Piece.owner_inside`), and a solo one's of the document its stage gives them (`_stage_walk`)."""
     count, length = piece.count, piece.length
 
     def readers(stage) -> tuple[tuple[Callable, Callable], tuple | None]:
@@ -1074,12 +1076,13 @@ def _stage_reads(piece: _Piece, dy_ref, stage_refs, first_of: Callable):
         def fetched(t):
             return _staged_at(dy_slot, d0, t, None)
 
-        # A solo stage's tokens one document's (`_stage_walk`), its oldest read's: no token's own read.
-        document = piece.owner(firsts(stage)[0])
+        def solo(document):
+            # A solo stage's reads, its tokens one `document`'s (`_stage_walk`'s): no token's own read.
+            return (lambda t: (_staged_at(x_slot, x0, t, None), document)), fetched
+
         return (((lambda t: (_staged_at(x_slot, x0, t, length), piece.owner(t))),
                  lambda t: _staged_at(dy_slot, d0, t, length)),
-                (((lambda t: (_staged_at(x_slot, x0, t, None), piece.owner_inside(t))), fetched),
-                 ((lambda t: (_staged_at(x_slot, x0, t, None), document)), fetched)))
+                (((lambda t: (_staged_at(x_slot, x0, t, None), piece.owner_inside(t))), fetched), solo))
 
     def firsts(stage):
         # A stage's tiles' first tokens, its inputs' window's and its output gradients'.
@@ -1117,7 +1120,10 @@ def _stage_walk(piece: _Piece, walked: Callable, reads: tuple, inside: tuple | N
         return functools.partial(lax.cond, interior, unmasked, masked)
     # Its later tokens past the row carry no gradient, whatever their document.
     latest = jnp.minimum(newest + piece.count - 1, length - 1)
-    alone = functools.partial(walked, reads=solo_reads, interior=True, solo=True)
+
+    def alone(carry):
+        # Its one document read once, its oldest token's, inside the row.
+        return walked(carry, reads=solo_reads(piece.owner_inside(oldest)), interior=True, solo=True)
 
     def interior_walk(carry):
         # Its runs read where it is interior alone, every token it reads inside the row.
