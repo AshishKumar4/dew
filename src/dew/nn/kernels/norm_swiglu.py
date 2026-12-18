@@ -604,10 +604,9 @@ requirements hold, else XLA's arithmetic."""
 
 WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=True)),
                            lambda case: 'pallas')
-"""A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused
-norm's requirements hold, a run's choice of its norms (`rms_norm`) naming it alike. Its pass reads the
-write's sides and writes the streams once, where XLA's program writes them and reads them back for their
-squares and the next site's map: fewer bytes whatever a norm's receipt measured."""
+"""A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused norm's
+requirements hold, a run's norms' choice (`rms_norm`) naming it alike: it writes the streams once, where XLA
+writes them and reads them back for their squares and the next site's map, whatever a norm's receipt."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
@@ -1603,12 +1602,11 @@ def _parted_axes(axes):
 
 @tuning.lowered_once(('dtype', 'interpret', 'formed'))
 def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> tuple:
-    """Streams formed from their laid `sides` (`formed`: a `formed_rows.Formed`, as its launch takes it)
-    written in `dtype` beside each row's fp32 sums of them as written (each value rounded first): their
-    squares' and, with `table` (`[mixes, parts * width]`), each of its rows' dot with the row's streams
-    flattened parts-major (`hyper_connections.stream_mixes`' product): one column walk (`rows.column_walk`),
-    each program's column tile of the table's rows read once and each row's sums its tiles' (`[rows]`,
-    `[rows, mixes]`, None without a table)."""
+    """Streams formed from their laid `sides` (`formed`, a `formed_rows.Formed`) written in `dtype` beside
+    each row's fp32 sums of them as written: their squares' and, with `table` (`[mixes, parts * width]`),
+    each of its rows' dot with the row's streams flattened parts-major (`hyper_connections.stream_mixes`'):
+    one column walk (`rows.column_walk`), its table's tiles read once a program (`[rows]`, `[rows,
+    mixes]`)."""
     from dew.nn.kernels.templates import rows
 
     made = formed_rows.taken(formed)
@@ -1657,16 +1655,10 @@ def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> 
     return streams, summed[:, 0], summed[:, 1:] if mixes else None
 
 
-def _formed_width(ba) -> int:
-    """A formed launch's stream width: its first side's, a stream's parts side by side (`Formed.order`)."""
-    return ba.arguments['sides'][0].shape[1] // formed_rows.taken(ba.arguments['formed']).parts
-
-
 @dataclasses.dataclass(frozen=True)
 class FormedStatistics(_Relieved):
-    """A hyper-connection's written streams and each row's sums of them (`_statistics_walk`): one column walk,
-    its tile and programs derived from the registers its row's tiles hold (`rows.column_walk`), so its one
-    config is the heuristic's, which the walk reads none of."""
+    """A hyper-connection's written streams and each row's sums of them (`_statistics_walk`): one column
+    walk, its tile and programs its own (`rows.column_walk`), its one config the heuristic, read by none."""
 
     config_cls: ClassVar[type[RowsConfig]] = RowsConfig
 
@@ -1684,7 +1676,8 @@ class FormedStatistics(_Relieved):
         return _statistics_walk(sides, table, dtype=dtype, interpret=interpret, formed=formed), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
-        return RowsConfig(_row_block(_formed_width(ba)), 4)
+        width = ba.arguments['sides'][0].shape[1] // formed_rows.taken(ba.arguments['formed']).parts
+        return RowsConfig(_row_block(width), 4)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         return (ba.heuristics_config,)
@@ -1694,11 +1687,9 @@ _FORMED_STATISTICS = FormedStatistics()
 
 
 def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, interpret: bool) -> tuple:
-    """`formed_statistics` of the streams its side `at` holds (`formed_rows.anchor`), on whichever tokens it
-    is given (a shard's, or every token where XLA's program runs over a mesh as it is): its launch
-    (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same where `kernel` is
-    'xla' (the streams formed whole, rounded, their squares summed in fp32 and their product with `table`'s
-    rows in fp32)."""
+    """`formed_statistics` of the streams its side `at` holds (`formed_rows.anchor`), on the tokens it is
+    given (a shard's, or every token where XLA's program runs over the mesh as it is): its launch
+    (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same, `kernel` 'xla'."""
     out = jnp.dtype(out)
     if kernel == 'xla':
         # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
@@ -1728,17 +1719,15 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
     """A hyper-connection's written streams and each token's fp32 sum of their squares: `(streams, squares)`,
     the streams `[..., parts, width]` formed by `formed` (a `Hook`, `fn(*reads)` the streams' `parts` tiles,
     as the program forming them rounds each, from its sides' reads, each side's kind by its axes,
-    `formed_rows.KINDS`: the streams it mixes `[..., parts, width]`, a mix's weights a pair of parts a token,
-    the write's a value a part, its branch a token's columns) rounded to `dtype` and written once, and
-    `squares` `[...]` their sum of squares, each value rounded first (`hyper_connections.stream_mixes`'),
-    and with `table` (`[mixes, parts * width]`, the next site's map), `(streams, squares, sums)`: `sums`
-    `[..., mixes]` each token's fp32 written streams flattened parts-major against each of its rows,
-    unscaled (the map's product, its norm's scale and finish the caller's): one launch where its selector
-    takes the streams' rows (`WRITTEN`; `implementation` as a norm's), the streams neither formed by a mix
-    product and an add apart nor read back for their statistics or the map's product, else XLA's program
-    of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a shard each
-    (`_per_shard`), the table whole on each, XLA's program over the mesh as it is. Forward alone: the
-    algebra pass's form of a differentiated step's write."""
+    `formed_rows.KINDS`: the streams it mixes, a mix's weights a pair of parts a token, the write's a value a
+    part, its branch a token's columns) rounded to `dtype` and written once, `squares` `[...]` their sum of
+    squares, each value rounded first (`hyper_connections.stream_mixes`'); with `table` (`[mixes, parts *
+    width]`, the next site's map) `(streams, squares, sums)`, `sums` `[..., mixes]` each token's fp32 written
+    streams flattened parts-major against each of its rows, unscaled (the norm's scale and finish the
+    caller's). One launch where its selector takes the streams' rows (`WRITTEN`; `implementation` as a
+    norm's), else XLA's program of the same. `axes`, the streams' features' logical axes: a mesh's split of
+    the tokens runs a shard each (`_per_shard`), the table whole on each, XLA's program over the mesh as it
+    is. Forward alone: the algebra pass's form of a differentiated step's write."""
     at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
     kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
