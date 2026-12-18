@@ -304,7 +304,7 @@ class _Piece:
     def __init__(self, refs, *, first: int, local, length: int, count: int, tokens: int, lanes_: int,
                  interpret: bool, approx_math: bool, start=None):
         self.x_ref, self.w_ref, self.b_ref, self.valid_ref, self.documents_ref, *runs = refs
-        # A backward walk's documents' runs (`backward`'s `runs`), a forward walk's none.
+        # A packed row's documents counted along it (`document_runs`): a backward walk's, a forward's none.
         self.runs_ref = runs[0] if runs else None
         self.row, self.length, self.count = lax.axis_index("rows"), length, count
         self.start = lax.axis_index("tokens") * tokens if start is None else start
@@ -371,11 +371,6 @@ class _Piece:
 
     def preactivation(self, window):
         return short_conv.preactivation(window, self.taps, self.bias)
-
-    def solo(self, oldest, newest):
-        """Whether the tokens from `oldest` to `newest` of its row, each inside it, are one document's: no
-        document starts past the first of them (`backward`'s `runs`, a row's documents counted along it)."""
-        return self.runs_ref[self.row, oldest] == self.runs_ref[self.row, newest]
 
 
 def _named(kernel: str, parts: tuple) -> str:
@@ -863,7 +858,7 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
     if staging is not None:
         # A stage's one slot of output gradients for whichever piece a program walks: the widest dtype's.
         dys = tuple(dy.astype(dtype) for dy in dys)
-    return _backward(x, taps, bias, valid, documents, runs(documents), *dys, parts=tuple(parts),
+    return _backward(x, taps, bias, valid, documents, document_runs(documents), *dys, parts=tuple(parts),
                      activation=activation,
                      eps=eps, family=family, interpret=interpret, approx_math=approx_math, unrolled=unrolled,
                      staged=staged, staging=staging, resident=resident, exact=exact,
@@ -1002,10 +997,10 @@ def _joined(partials: jax.Array, parts: tuple, lanes_: int, spans_: tuple, lengt
     return jnp.concatenate(joined, axis=-1)
 
 
-def runs(documents):
+def document_runs(documents):
     """A row's documents counted along it, `[B, T]` int32, each token's the count of document changes up to it
     (None without documents): two tokens' counts equal where every token between them is one document's,
-    whatever documents' numbers repeat (`_Piece.solo`)."""
+    whatever documents' numbers repeat (`_stage_walk`'s solo stages)."""
     if documents is None:
         return None
     changed = documents[:, 1:] != documents[:, :-1]
@@ -1068,7 +1063,7 @@ def _stage_reads(piece: _Piece, dy_ref, stage_refs, first_of: Callable):
     tiles' views (`view`, the feed's, `rings.Ring.viewed`): its inputs (with their documents) and output
     gradients from its tiles' slots where staged, their copies awaited (`rings.Ring.acquire`), else global
     memory's; and where staged, an interior stage's of the same slots, unclamped (`_staged_at`'s,
-    `_Piece.owner_inside`), and a solo one's (`_Piece.solo`), its documents its oldest token's."""
+    `_Piece.owner_inside`), and a solo one's (`_stage_walk`), its documents its oldest token's."""
     count, length = piece.count, piece.length
 
     def readers(stage) -> tuple[tuple[Callable, Callable], tuple | None]:
@@ -1079,7 +1074,7 @@ def _stage_reads(piece: _Piece, dy_ref, stage_refs, first_of: Callable):
         def fetched(t):
             return _staged_at(dy_slot, d0, t, None)
 
-        # A solo stage's tokens one document's (`_Piece.solo`), its oldest read's: no token's own read.
+        # A solo stage's tokens one document's (`_stage_walk`), its oldest read's: no token's own read.
         document = piece.owner(firsts(stage)[0])
         return (((lambda t: (_staged_at(x_slot, x0, t, length), piece.owner(t))),
                  lambda t: _staged_at(dy_slot, d0, t, length)),
@@ -1108,8 +1103,8 @@ def _stage_walk(piece: _Piece, walked: Callable, reads: tuple, inside: tuple | N
     solo reads) on the interior ones where every token it reads is inside the row and every one it walks the
     program's own (the first stage's K-1 past the block are the next's), its tiles unclamped (`starts`), and
     on the solo ones where every token it reads and every later one whose gradient it carries is one
-    document's too (`_Piece.solo`), as a packed row's long documents leave most stages: no select of a
-    token's document."""
+    document's too (a packed row's runs, `document_runs`, equal at both ends), as a packed row's long
+    documents leave most stages: no select of a token's document."""
     masked = functools.partial(walked, reads=reads, interior=False)
     if inside is None:
         return masked
@@ -1117,15 +1112,17 @@ def _stage_walk(piece: _Piece, walked: Callable, reads: tuple, inside: tuple | N
     length = piece.length
     interior = (oldest >= 0) & (newest < jnp.minimum(length, piece.start + piece.tokens))
     unmasked = functools.partial(walked, reads=inside, interior=True)
-    if not piece.packed:
+    runs = piece.runs_ref
+    if runs is None:
         return functools.partial(lax.cond, interior, unmasked, masked)
     # Its later tokens past the row carry no gradient, whatever their document.
     latest = jnp.minimum(newest + piece.count - 1, length - 1)
     alone = functools.partial(walked, reads=solo_reads, interior=True, solo=True)
 
     def interior_walk(carry):
-        # Its documents read where it is interior alone, every token it reads inside the row.
-        return lax.cond(piece.solo(oldest, latest), alone, unmasked, carry)
+        # Its runs read where it is interior alone, every token it reads inside the row.
+        solo = runs[piece.row, oldest] == runs[piece.row, latest]
+        return lax.cond(solo, alone, unmasked, carry)
 
     return functools.partial(lax.cond, interior, interior_walk, masked)
 
