@@ -189,7 +189,11 @@ PLAN = "dew_data_plan"
 
 SHARE_COUNTERS = "counters"
 """The key a per-share read's cursor states its counters' format under (`dew.data.readers`), beside its plan
-(`PLAN`) and its Grain iterator: a marker of the cursor's format its plan's loss leaves standing."""
+(`PLAN`) and its Grain iterator."""
+
+SHARE_READ = "dew_share_read"
+"""The key every per-share or elastic read's cursor Dew writes marks itself by (`dew.data.readers`), its
+format's own whatever else it lost (`_dew_read`): a cursor that lost its plan is still Dew's (row 17824)."""
 
 
 def replicated(position: bytes) -> Mapping[str, object] | None:
@@ -568,15 +572,15 @@ def _json_object(position: bytes) -> dict | None:
 
 def _dew_read(position: bytes) -> bool:
     """Whether `position` is a per-share or elastic read's of Dew's own (an object naming its plan, `PLAN`, an
-    elastic read's envelope, `REPLICATED`, or holding a share's cursor frame, its counters' format beside its
-    Grain iterator's record, which a cursor that lost its plan still holds), which its parser reads strictly
-    (`per_share_read`, `reader_position`), a damaged one refused; not a reader's own cursor of another
-    format, a handed batch's count of steps or a custom reader's, which holds no such mark and is its
-    reader's to read (row 17627's review: a share's own cursor was refused; row 17824: a share's cursor that
-    lost its plan was taken for a reader's own, and its review: a custom cursor's own counters were not)."""
+    elastic read's envelope, `REPLICATED`, or Dew's mark of its share reads, `SHARE_READ`, which a cursor
+    that lost its plan still holds), which its parser reads strictly (`per_share_read`, `reader_position`), a
+    damaged one refused; not a reader's own cursor of another format, a handed batch's count of steps or a
+    custom reader's (whatever names it gives its fields), which holds no mark of Dew's and is its reader's to
+    read, nor an earlier Dew's cursor that lost both its plan and any mark, which no byte of it tells from one
+    (row 17627's review: a share's own cursor was refused; row 17824: a share's cursor that lost its plan was
+    taken for a reader's own)."""
     stored = _json_object(position)
-    return stored is not None and (PLAN in stored or REPLICATED in stored or (
-        isinstance(stored.get(SHARE_COUNTERS), int) and isinstance(stored.get("iterator"), dict)))
+    return stored is not None and not stored.keys().isdisjoint((PLAN, REPLICATED, SHARE_READ))
 
 
 def dew_owned(position: bytes) -> bool:

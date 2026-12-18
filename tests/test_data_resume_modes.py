@@ -239,6 +239,8 @@ def test_a_ramp_handed_a_share_cursor_that_lost_its_plan_refuses_it_as_damaged()
     with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(ValueError) as refused:
         resumed.set_state(json.dumps(cursor).encode())
     assert not isinstance(refused.value, PlanChanged), refused.value
-    # A custom reader's own cursor counting its own reads holds no share's frame: another lowering's.
+    # A custom reader's own cursor, its progress and its child's position under the names a share's takes,
+    # holds no mark of Dew's: another lowering's.
+    custom = {"counters": 3, "iterator": {"offset": 7}}
     with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(PlanChanged):
-        resumed.set_state(json.dumps({"counters": 3, "offset": 7}).encode())
+        resumed.set_state(json.dumps(custom).encode())
