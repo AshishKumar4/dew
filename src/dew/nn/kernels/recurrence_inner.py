@@ -34,9 +34,10 @@ general path composes, `momentum_walk`), carried in common-scaled double-float c
 application to the entering state, so neither pairwise grouping nor large offsets overflow where the token
 recurrence stays finite (row 14200) and steps below the entering state's last place survive (79g's review:
 four steps of 0.98 into a memory of 2^25 left it as it was). Under the fast forms, the default, a rated
-step is fp32's own product and TTT's prefix fp32's running sum, as the references' are; under the accurate
-forms (`generation.exact_sums`) the step is one exact product rounded once (`aligned_sum`: keys of 2^70 and
-updates of 2^69 under a rate of 2^-20 write 2^119) and the prefix double-float's. The inner LayerNorm's
+step is fp32's own product, TTT's prefix fp32's running sum and Titans' momentum walk fp32's own steps, as
+the references' are; under the accurate forms (`generation.exact_sums`) the step is one exact product rounded
+once (`aligned_sum`: keys of 2^70 and updates of 2^69 under a rate of 2^-20 write 2^119), the prefix
+double-float's and the momentum walk two-band double-floats'. The inner LayerNorm's
 scaled quotient (`_scaled_ratio`) keeps its value in range where its unscaled intermediate would overflow
 (row 14200); its derivatives are the written quotient's.
 Documents are not packed: a mini-batch is the sequence's `mini_batch` tokens, which a document starting
@@ -48,6 +49,8 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import operator
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -420,8 +423,34 @@ def _prefix_added(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array
     return generation.linear_map(apply, adjoint, (), (entering, steps))
 
 
-def _compose_lower_tri(extra: int, first: tuple, second: tuple) -> tuple:
-    """Compose two lower-triangular 2x2 affine steps `(m00, m10, m11, s_bands, w_bands)`."""
+class _Numbers(NamedTuple):
+    """The numbers a lower-triangular walk's states take (`_lower_tri_walk_states`): a value as the walk holds
+    it (`split`), a gate's product with it (`scaled`), two of them summed (`added`), and one step's three
+    edge products `(a x, b x, c y)` (`products`)."""
+
+    split: Callable
+    scaled: Callable
+    added: Callable
+    products: Callable
+
+
+def _banded_products(a, b, c, x, y) -> tuple:
+    # One compiled product body for the three edges of the lower triangular map.
+    scaled = jax.lax.map(lambda operands: _scale_bands(*operands),
+                         (_stack_alike(a, b, c), jax.tree.map(_stack_alike, x, x, y)))
+    return tuple(jax.tree.map(lambda leaf, index=i: leaf[index], scaled) for i in range(3))
+
+
+BANDED = _Numbers(_split_bands, _scale_bands, _add_bands, _banded_products)
+"""The accurate forms' walk (`generation.exact_sums`): two-band double-floats (rows 14199, 14200), a sum in
+range its value though its terms leave fp32's."""
+
+PLAIN = _Numbers(lambda value: value, operator.mul, operator.add, lambda a, b, c, x, y: (a * x, b * x, c * y))
+"""The fast forms' walk: fp32's own, as the in-context memories' references step their momentum."""
+
+
+def _compose_lower_tri(numbers: _Numbers, extra: int, first: tuple, second: tuple) -> tuple:
+    """Compose two lower-triangular 2x2 affine steps `(m00, m10, m11, s, w)`, their offsets in `numbers`."""
     m1_00, m1_10, m1_11, s1, w1 = first
     m2_00, m2_10, m2_11, s2, w2 = second
     m00 = m2_00 * m1_00
@@ -431,8 +460,8 @@ def _compose_lower_tri(extra: int, first: tuple, second: tuple) -> tuple:
     e00 = m2_00.reshape(*m2_00.shape, *suffix)
     e10 = m2_10.reshape(*m2_10.shape, *suffix)
     e11 = m2_11.reshape(*m2_11.shape, *suffix)
-    s_out = _add_bands(_scale_bands(e00, s1), s2)
-    w_out = _add_bands(_add_bands(_scale_bands(e10, s1), _scale_bands(e11, w1)), w2)
+    s_out = numbers.added(numbers.scaled(e00, s1), s2)
+    w_out = numbers.added(numbers.added(numbers.scaled(e10, s1), numbers.scaled(e11, w1)), w2)
     return m00, m10, m11, s_out, w_out
 
 
@@ -461,70 +490,69 @@ def _sequential(length: int) -> bool:
     return generation.backend() == 'cpu' or length <= SEQUENTIAL_WALK
 
 
-def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1,
-                          *terms) -> tuple[tuple, tuple]:
-    """Lower-triangular 2-state affine walk returning unrecombined two-band double-float states."""
+def _lower_tri_walk_states(numbers: _Numbers, spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1,
+                           *terms) -> tuple:
+    """Lower-triangular 2-state affine walk returning its states in `numbers` (`BANDED`'s unrecombined)."""
     axis = m00.ndim - 1
     extra = init0.ndim - axis
     suffix = (1,) * extra
     m00, m10, m11 = sharding.placed_alike(sharding.varied_alike([m00, m10, m11]), whole=(axis,))
     full_shape = (*m00.shape, *init0.shape[axis:])
-    zero_full = sharding.varying_like(jnp.zeros(full_shape, init0.dtype), m00, init0, init1, *terms)
-    zero_bands = ((zero_full, zero_full), (zero_full, zero_full))
-    drives = [zero_bands, zero_bands]
+    zero = numbers.split(sharding.varying_like(jnp.zeros(full_shape, init0.dtype), m00, init0, init1, *terms))
+    drives = [zero, zero]
     cursor = 0
     for target, paired in spec:
         if paired:
             gate, vec = terms[cursor], terms[cursor + 1]
             cursor += 2
-            part = _scale_bands(gate.reshape(*gate.shape, *suffix), _split_bands(vec))
+            part = numbers.scaled(gate.reshape(*gate.shape, *suffix), numbers.split(vec))
         else:
-            part = _split_bands(terms[cursor])
+            part = numbers.split(terms[cursor])
             cursor += 1
-        drives[target] = _add_bands(drives[target], part)
-    u0_b = _align_bands(drives[0], m00, axis, extra)
-    u1_b = _align_bands(drives[1], m00, axis, extra)
+        drives[target] = numbers.added(drives[target], part)
+    u0 = _align_bands(drives[0], m00, axis, extra)
+    u1 = _align_bands(drives[1], m00, axis, extra)
     if _sequential(m00.shape[axis]):
         # One compiled loop over the token axis: a tree of compensated affine compositions duplicates the
         # scale/renormalization graphs at each height.
         gates = (m00, m10, m11)
-        leaves, drives_tree = jax.tree.flatten((u0_b, u1_b))
+        leaves, drives_tree = jax.tree.flatten((u0, u1))
         full = sharding.placed_alike(sharding.varied_alike([*leaves, jnp.expand_dims(init0, axis),
                                                          jnp.expand_dims(init1, axis)]), whole=(axis,))
         drives = jax.tree.unflatten(drives_tree, full[:-2])
         inputs = jax.tree.map(lambda x: jnp.moveaxis(x, axis, 0), (gates, *drives))
-        initial = tuple(_split_bands(jnp.squeeze(seed, axis=axis)) for seed in full[-2:])
+        initial = tuple(numbers.split(jnp.squeeze(seed, axis=axis)) for seed in full[-2:])
 
         def step(carried, token):
             x, y = carried
             (a, b, c), dx, dy = token
-            a, b, c = (gate.reshape(*gate.shape, *suffix) for gate in (a, b, c))
-            # One compiled product body for the three edges of the lower triangular map.
-            scaled = jax.lax.map(lambda operands: _scale_bands(*operands),
-                                 (_stack_alike(a, b, c), jax.tree.map(_stack_alike, x, x, y)))
-            ax, bx, cy = (jax.tree.map(lambda leaf, index=i: leaf[index], scaled) for i in range(3))
-            next_x = _add_bands(ax, dx)
-            next_y = _add_bands(_add_bands(bx, cy), dy)
+            ax, bx, cy = numbers.products(*(gate.reshape(*gate.shape, *suffix) for gate in (a, b, c)), x, y)
+            next_x = numbers.added(ax, dx)
+            next_y = numbers.added(numbers.added(bx, cy), dy)
             return (next_x, next_y), (next_x, next_y)
 
         _, states = jax.lax.scan(step, initial, inputs)
         return jax.tree.map(lambda x: jnp.moveaxis(x, 0, axis), states)
     p00, p10, p11, moved, offset = jax.lax.associative_scan(
-        functools.partial(_compose_lower_tri, extra), (m00, m10, m11, u0_b, u1_b), axis=axis)
-    i0_b = _split_bands(jnp.expand_dims(init0, axis))
-    i1_b = _split_bands(jnp.expand_dims(init1, axis))
-    x_b = _add_bands(_scale_bands(p00.reshape(*p00.shape, *suffix), i0_b), moved)
-    y_b = _add_bands(_add_bands(_scale_bands(p10.reshape(*p10.shape, *suffix), i0_b),
-                                _scale_bands(p11.reshape(*p11.shape, *suffix), i1_b)), offset)
-    return x_b, y_b
+        functools.partial(_compose_lower_tri, numbers, extra), (m00, m10, m11, u0, u1), axis=axis)
+    i0 = numbers.split(jnp.expand_dims(init0, axis))
+    i1 = numbers.split(jnp.expand_dims(init1, axis))
+    x = numbers.added(numbers.scaled(p00.reshape(*p00.shape, *suffix), i0), moved)
+    y = numbers.added(numbers.added(numbers.scaled(p10.reshape(*p10.shape, *suffix), i0),
+                                    numbers.scaled(p11.reshape(*p11.shape, *suffix), i1)), offset)
+    return x, y
 
 
 def _lower_tri_walk_value(spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1,
                           *terms) -> tuple[jax.Array, jax.Array]:
     """Lower-triangular 2-state affine walk `X_t = m00_t X_{t-1} + sum u0_t`,
-    `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + sum u1_t` in two-band double-float coordinates (rows 14199,
-    14200): `spec` pairs `(target, paired)` for each drive term in `terms` (`vec` or `(gate, vec)`)."""
-    x_b, y_b = _lower_tri_walk_bands(spec, m00, m10, m11, init0, init1, *terms)
+    `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + sum u1_t`: `spec` pairs `(target, paired)` for each drive term in
+    `terms` (`vec` or `(gate, vec)`). Under the run's fast forms in fp32 (`PLAIN`), as the in-context
+    memories' references step it; under its accurate forms (`generation.exact_sums`) in two-band double-float
+    coordinates (`BANDED`, rows 14199, 14200), recombined once."""
+    if not generation.exact_sums():
+        return _lower_tri_walk_states(PLAIN, spec, m00, m10, m11, init0, init1, *terms)
+    x_b, y_b = _lower_tri_walk_states(BANDED, spec, m00, m10, m11, init0, init1, *terms)
     if _sequential(m00.shape[-1]):
         states = jax.lax.map(_recombine_bands, jax.tree.map(_stack_alike, x_b, y_b))
         return states[0], states[1]
@@ -622,7 +650,7 @@ def _reverse_walk_states(r00, r10, r11, gx, gy, axis: int, *, banded: bool):
     length = r00.shape[axis]
     z0 = sharding.varying_like(jnp.zeros_like(jnp.take(gx, 0, axis=axis)), r00, r10, r11, gx, gy)
     z1 = sharding.varying_like(jnp.zeros_like(jnp.take(gy, 0, axis=axis)), r00, r10, r11, gx, gy)
-    walk = _lower_tri_walk_bands if banded else _lower_tri_walk
+    walk = functools.partial(_lower_tri_walk_states, BANDED) if banded else _lower_tri_walk
     lam_y_rev, lam_x_rev = walk(
         ((0, False), (1, False)), _shifted_rev(r11, axis, length), _shifted_rev(r10, axis, length),
         _shifted_rev(r00, axis, length), z1, z0, jnp.flip(gy, axis), jnp.flip(gx, axis))
@@ -633,10 +661,13 @@ def _reverse_walk_states(r00, r10, r11, gx, gy, axis: int, *, banded: bool):
 def _lower_tri_adjoint_value(spec: tuple[tuple[int, bool], ...], live: tuple[int, ...], axis: int,
                              extra: int, shape_axes: tuple[int, ...], r00, r10, r11, xp, yp, gx, gy,
                              *r_terms) -> tuple[jax.Array, ...]:
-    """Reverse adjoint walk and slot contractions in unrecombined two-band double-floats (row 14200)."""
-    lam_x_b, lam_y_b = _reverse_walk_states(r00, r10, r11, gx, gy, axis, banded=True)
-    return _pullback_slots(spec, live, r00, r10, r11, xp, yp, lam_x_b, lam_y_b, r_terms, axis=axis,
-                           extra=extra, shape_axes=shape_axes, banded=True)
+    """Reverse adjoint walk and slot contractions: in unrecombined two-band double-floats under the run's
+    accurate forms (`generation.exact_sums`, row 14200), else in fp32, as its walk
+    (`_lower_tri_walk_value`)."""
+    banded = generation.exact_sums()
+    lam_x, lam_y = _reverse_walk_states(r00, r10, r11, gx, gy, axis, banded=banded)
+    return _pullback_slots(spec, live, r00, r10, r11, xp, yp, lam_x, lam_y, r_terms, axis=axis,
+                           extra=extra, shape_axes=shape_axes, banded=banded)
 
 
 def _plain_lower_tri_adjoint(spec: tuple[tuple[int, bool], ...], live: tuple[int, ...], axis: int,
@@ -652,9 +683,9 @@ _lower_tri_adjoint = bind(
     Statement("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order",
               meaning=_plain_lower_tri_adjoint, nondiff_argnums=(0, 1, 2, 3, 4)),
     Realization(_lower_tri_adjoint_value, kind=Protected()))
-"""The reverse adjoint walk and slot contractions (`_lower_tri_adjoint_value`, two-band double-floats), its
-derivatives at every order JAX's of its plain mirror (`_plain_lower_tri_adjoint`, `derivatives.bind`): a
-second order's tangent, its value the banded walk's."""
+"""The reverse adjoint walk and slot contractions (`_lower_tri_adjoint_value`, two-band double-floats under
+the accurate forms), its derivatives at every order JAX's of its plain mirror (`_plain_lower_tri_adjoint`,
+`derivatives.bind`): a second order's tangent, its value the walk's."""
 
 
 def _lower_tri_walk(spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1, *terms):

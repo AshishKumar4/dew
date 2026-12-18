@@ -18,8 +18,8 @@ A program a row and a block of channels walks the row's spans back in turn from 
 keeping each turn's carry in shared memory.
 
 A document's first token starts from an empty past, selected; outside the row a token leaves every carry as
-it is. Every value is fp32, `w` and `u` gradients summed compensated a program (`precision.compensated_add`)
-and across them by XLA.
+it is. Every value is fp32, `w` and `u` gradients summed a program and across them by XLA in fp32, as fla's
+fused recurrent backward sums them; compensated under the run's accurate forms (`generation.exact_sums`).
 """
 
 from typing import NamedTuple
@@ -29,7 +29,7 @@ import jax.numpy as jnp
 
 from dew.algebra import scaled
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.kernels import tuning
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import mosaic, outputs, scan
 from dew.nn.kernels.templates.recurrence import walks
 from dew.nn.kernels.templates.recurrence.walks import (
@@ -46,7 +46,7 @@ from dew.nn.kernels.templates.recurrence.walks import (
     summed_on,
     valued,
 )
-from dew.nn.precision import compensated_add, compensated_sum
+from dew.nn.precision import compensated_add, compensated_sum, fp32_sum
 
 
 def walk(rows: int, length: int, channels: int, family: mosaic.Family, interpret: bool) -> Walk:
@@ -232,6 +232,15 @@ def _contracted(factor, g_alpha, alpha, g_beta, beta):
     return (factor * g_alpha) * alpha + (factor * g_beta) * beta
 
 
+def _added(total: tuple, term, exact: bool) -> tuple:
+    """`term` added into a span's running sum of `w`'s or `u`'s gradient: its fp32 sum `(sum,)`, as fla's
+    fused recurrent backward sums them, or where its sums are `exact` (the run's accurate forms,
+    `generation.exact_sums`) its compensated pair (`precision.compensated_add`)."""
+    if exact:
+        return compensated_add(total, (term, jnp.zeros_like(term)))
+    return (total[0] + term,)
+
+
 @tuning.lowered_once(("shape",))
 def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_beta, final_eps, *, shape: Walk):
     """The gradients of `k` and `v` (`[B, T, D]` in their dtype), each span's of `w` and `u` (`[B, spans, D]`
@@ -241,8 +250,10 @@ def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_bet
     back in turn from its last (fla's fused recurrent backward's parallelism), each span's forward recomputed
     from its entering carry. Its spans' maps composed apart from their own, each rounding its own way, a
     walk's cotangent was lost where the forward's frame rounded a decay away and a span's own constant passed
-    float32's range where the walk's did not."""
+    float32's range where the walk's did not. A span's sums of `w`'s and `u`'s gradients are fp32, as fla's
+    fused recurrent backward's, compensated under the run's accurate forms (`_added`)."""
     operands = (k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_beta, final_eps)
+    exact = generation.exact_sums()
 
     def entry(*refs):
         given, made = refs_of(refs, operands)
@@ -268,14 +279,15 @@ def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_bet
                 dk, dv, dw, du = grads
                 program.stored(dk_ref, t, dk)
                 program.stored(dv_ref, t, dv)
-                return before, (compensated_add(dw_sum, (dw, zero)), compensated_add(du_sum, (du, zero)))
+                return before, (_added(dw_sum, dw, exact), _added(du_sum, du, exact))
 
             entering = tuple(program.summary(ref) for ref in carries)
-            before, sums = program.replay(kept_ref, entering, (after, ((zero, zero), (zero, zero))),
-                                          dy_ref, inputs, advance, adjoint)
+            empty = (zero,) * (1 + exact)
+            before, sums = program.replay(kept_ref, entering, (after, (empty, empty)), dy_ref, inputs,
+                                          advance, adjoint)
             # Each span contributes its own partial sums to XLA.
-            for ref, (high, low) in zip((dw_ref, du_ref), sums, strict=True):
-                program.summarised(ref, high + low)
+            for ref, parts in zip((dw_ref, du_ref), sums, strict=True):
+                program.summarised(ref, sum(parts[1:], parts[0]))
             return before
 
         final = tuple(first.summary(ref) for ref in given[9:])
@@ -358,7 +370,10 @@ def _backward_rule(shape: Walk, residuals, cotangents):
     final = tuple(dfinal[:, slot, None].astype(jnp.float32) for slot in range(3))
     dk, dv, dw, du, *leaving = walked_back(k, v, w, u, starts, *entering, dy, *final, shape=shape)
     dstate = jnp.stack([value[:, 0] for value in leaving], axis=1)
-    return dk, dv, compensated_sum(dw, (0, 1)), compensated_sum(du, (0, 1)), dstate, None
+    # The spans' and rows' partials summed as their walk summed them: fp32, or compensated under the run's
+    # accurate forms.
+    summed = compensated_sum if generation.exact_sums() else fp32_sum
+    return dk, dv, summed(dw, (0, 1)), summed(du, (0, 1)), dstate, None
 
 
 _scan = derivatives.bind(

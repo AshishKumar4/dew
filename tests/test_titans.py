@@ -282,8 +282,10 @@ def test_ungated_momentum_holds_the_last_real_update_through_padding():
     np.testing.assert_array_equal(dw[:, 0], [4, 4])
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_momentum_keeps_both_low_words_while_large_terms_cancel():
-    """The small band's residual survives while the large band holds a separate value."""
+    """Under the run's accurate forms, the momentum walk's two bands (`recurrence_inner.BANDED`): the small
+    band's residual survives while the large band holds a separate value."""
     large, middle, small = 2.0 ** 126, 2.0 ** 40, 2.0 ** -30
     updates = jnp.array([[large, middle, small, -large, -middle]], jnp.float32)
     gate = jnp.ones_like(updates)
@@ -433,13 +435,15 @@ ONE_ACTIVATION = ROWS * LENGTH * HEADS * WIDTH * 2
 doubles, `[rows, tokens, heads, width]` at two bytes an element, the narrowest a residual is kept in."""
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_titans_steps_below_its_memorys_last_place_are_kept_as_its_general_path_keeps_them():
-    """Titans' form over four tokens of one mini-batch that write nothing (a rate of zero), under a momentum
-    of one and nothing forgotten, its entering memory `2^25` at an entry and its momentum `-0.98` there: each
-    token steps the memory by the momentum, and the four steps walked apart from the entering memory
-    (`recurrence_inner.momentum_walk`, the in-context memory's general path's walk) leave `2^25 - 4`, the
-    recurrence's `2^25 - 3.92` rounded once, where a step a token rounded each into the memory and left it
-    `2^25` (row 14199, 79g's review)."""
+    """Under the run's accurate forms (`recurrence_inner.BANDED`; the fast forms step it in fp32 as the
+    references do, a step a token into the memory), Titans' form over four tokens of one mini-batch that
+    write nothing (a rate of zero), under a momentum of one and nothing forgotten, its entering memory
+    `2^25` at an entry and its momentum `-0.98` there: each token steps the memory by the momentum, and the
+    four steps walked apart from the entering memory (`recurrence_inner.momentum_walk`, the in-context
+    memory's general path's walk) leave `2^25 - 4`, the recurrence's `2^25 - 3.92` rounded once, where a step
+    a token rounded each into the memory and left it `2^25` (row 14199, 79g's review)."""
     memory = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 25)
     momentum = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0, 0].set(-0.98)
     zero, gate = jnp.zeros((1, 4, 1, 2), jnp.float32), jnp.zeros((1, 4, 1), jnp.float32)

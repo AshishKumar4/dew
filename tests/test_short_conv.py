@@ -178,6 +178,32 @@ def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, 
                            activation=False)
 
 
+def test_the_accurate_forms_sum_the_taps_gradient_compensated(accurate_forms):
+    """`test_the_kernels_compute_causal_conv1d`'s long biased row over packed documents under the run's
+    accurate forms, whose backward adds each tap's stage sums compensated into its running sum
+    (`conv._summed_into`'s exact sums, two halves a tap): check 1's leaves on the interpreter's route."""
+    computes_causal_conv1d(jnp.bfloat16, jnp.float32, (1, 700), ((128, None),), 4, bias=True, valid=False,
+                           packed=True)
+
+
+
+def test_the_conv_pullback_sums_its_taps_as_its_primals_forms():
+    """The conv pulled back wherever a program calls its pullback: its taps' and bias's gradients summed
+    compensated where its primal ran under the run's accurate forms, in fp32 where under the fast forms
+    (`conv._summed_into`), whichever forms the call stands in (`generation_support.pulled_across_forms`)."""
+    from generation_support import assert_pulled_as_formed, pulled_across_forms
+
+    parts = ((128, None),)
+    x, weights, shift, _ = operands(1, 700, parts, bias=True)
+    segments = documents(1, 700)
+
+    def pieces(x, weights, shift):
+        return kernel_conv(x, weights, activation=True, shift=shift, valid=None, segments=segments,
+                           parts=parts, dtype=jnp.float32)
+
+    assert_pulled_as_formed(pulled_across_forms(pieces, (x, weights, shift),
+                                                cotangents(x, parts, jnp.float32)))
+
 def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
     """The conv backward with each piece's programs walking spans of their own lengths (`conv.backward`'s
     `spanned`, each piece's a block longer than the one before; its programs a piece's after another's, its
@@ -399,7 +425,8 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
         facts = TARGETS[name]
         family = bundles.of(name, jnp.bfloat16)
         _, staged, staging, resident = conv._planned(x, jnp.bfloat16, 4, conv.lanes(pieces, jnp.bfloat16),
-                                                     family, facts, normed=True, biased=False)
+                                                     family, facts, normed=True, biased=False,
+                                                     exact=generation.exact_sums())
         # Both copy asynchronously: the plan stages at its residency.
         assert staging is not None, (name, staged, resident)
         case = KernelCase(f"short conv backward on {name}", backward)
