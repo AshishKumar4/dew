@@ -361,7 +361,8 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
         elif (found := _tied(equation)) is not None:
             tie = found
             passed = _passed_through(found, made)
-            viewed.update((var, invars[source]) for var, source in passed.items())
+            viewed.update((var, operand) for var, source in passed.items()
+                          if isinstance(operand := invars[source], jcore.Var))
             after.update(passed)
         else:
             hooked.append(equation.replace(invars=invars))
@@ -428,7 +429,8 @@ def _tied(equation: jcore.JaxprEqn) -> _Tie | None:
     barrier = body.eqns[0] if body.eqns else None
     if barrier is not None and barrier.primitive is not jax.lax.optimization_barrier_p:
         return None
-    through = {} if barrier is None else dict(zip(barrier.outvars, barrier.invars, strict=True))
+    pairs = () if barrier is None else zip(barrier.outvars, barrier.invars, strict=True)
+    through = {out: operand for out, operand in pairs if isinstance(operand, jcore.Var)}
     operands = {var: place for place, var in enumerate(body.invars)}
     places = [operands.get(through.get(var, var)) if isinstance(var, jcore.Var) else None
               for var in body.outvars]
@@ -460,11 +462,11 @@ def _formed_after(call: Callable, rest: Sequence[jcore.Var], extra: Sequence[jco
     others = [operand.val if isinstance(operand, jcore.Literal) else known[operand] for operand in operands]
     tied, formed = held_together(tuple(made[place] for place in held),
                                  tuple(value for value, hold in zip(others, holds, strict=True) if hold))
-    results = list(made[:kept])
+    stored = list(made[:kept])
     for place, value in zip(held, tied, strict=True):
-        results[place] = value
+        stored[place] = value
     leaving = iter(formed)
-    return (*results, *(next(leaving) if hold else value for value, hold in zip(others, holds, strict=True)),
+    return (*stored, *(next(leaving) if hold else value for value, hold in zip(others, holds, strict=True)),
             *made[kept:])
 
 
