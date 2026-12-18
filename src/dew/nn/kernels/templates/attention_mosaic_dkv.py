@@ -591,9 +591,20 @@ def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, store
     weights = family.turn_of(placed.SCORES, slots.turn, narrowed=True)
     pulled = family.turn_of(placed.COTANGENTS, slots.turn, narrowed=True)
     read, layout = walk.places_read(masked=masked), family.step_layout()
+
+    def scores_at(first: int):
+        return family.read(scores, first=first, columns=part, layout=layout)
+
+    # Each part's scores read out of tensor memory as the part before is formed, their load in flight under
+    # its arithmetic, where each part's first use waited on its own (a B300's keys-first walk: tensor
+    # memory loads behind a third of its warps' samples). A part's scores lie past the lefts the parts
+    # before it write over its turn's first half (`write_left`, two to a column).
+    ahead = scores_at(0)
     for first in range(0, tiles.block_q, part):
-        s = family.read(scores, first=first, columns=part, layout=layout)
+        s = ahead
         dp = family.read(cotangents, first=first, columns=part, layout=layout) if keys else None
+        if first + part < tiles.block_q:
+            ahead = scores_at(first + part)
         coords = coords_of(q_first + first, shape=(tiles.block_k, part), read=read)
         params = params_of(q_first + first, s)
         if dp is None:
