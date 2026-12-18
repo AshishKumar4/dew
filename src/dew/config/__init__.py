@@ -677,8 +677,8 @@ def _rebased[T](current: T, untimed: T, timed: T) -> T:
                                  getattr(timed, field.name))
             for field in dataclasses.fields(current) if field.init
             and getattr(untimed, field.name) != getattr(timed, field.name)})
-    if isinstance(current, tuple) and type(current) is type(untimed) is type(timed) and (
-            len(current) == len(untimed) == len(timed)):
+    if (isinstance(current, tuple) and isinstance(untimed, tuple) and isinstance(timed, tuple)
+            and type(current) is type(untimed) is type(timed) and len(current) == len(untimed) == len(timed)):
         return type(current)(_rebased(*leaves) for leaves in zip(current, untimed, timed, strict=True))
     return timed if current == untimed else current
 
