@@ -1,7 +1,7 @@
 """Dew: a GEMM's hooks' side operands (`templates.hooks.Side`) as its launches take them: each checked against
 the launch axes its hook's operands follow (`split`), read at each row by XLA's program (`rows`), squeezed of
 its dimensions of one for a launch (`launchable`), or taken as an output's tiles (`finished`); a kernel
-gradient's epilogue's over its gradient (`gradient_sides`, `gradient_whole`)."""
+gradient's epilogue's over its gradient (`gradient_sides`, `gradient_epilogue`)."""
 
 from collections.abc import Callable
 
@@ -151,7 +151,7 @@ def gradient_sides(sides: tuple[Side, ...]) -> tuple[tuple, tuple]:
     return tuple(side.value for side in sides), tuple(tuple(side.axes) for side in sides)
 
 
-def gradient_whole(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -> tuple:
+def _whole(arrays: tuple, axes_of: tuple, shape: tuple[int, ...]) -> tuple:
     """A kernel gradient's epilogue's side operands (`gradient_sides`') each broadcast across the whole
     gradient of `shape` (`[groups, depth, width]`): as XLA's program and a split's runs read them, where a
     launch reads each tile's."""
@@ -167,7 +167,7 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`gradient_tile`: a tile, a row's
     value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735)."""
     laid = []
-    for whole, axes in zip(gradient_whole(arrays, axes_of, sums.shape), axes_of, strict=True):
+    for whole, axes in zip(_whole(arrays, axes_of, sums.shape), axes_of, strict=True):
         rowed, columned = _held(axes)
         laid.append(whole if rowed and columned else whole[:, :, 0] if rowed else whole[:, 0, :])
     return jax.vmap(epilogue)(sums, *laid)
@@ -177,8 +177,14 @@ def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
     gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
     or a column's a column (row 17735)."""
+    return tuple(tile[dim] for dim in tile_dims(axes))
+
+
+def tile_dims(axes: tuple) -> tuple[int, ...]:
+    """The dimensions of its tile a kernel gradient's epilogue side on `axes` spans as every launch and XLA's
+    program hand it (`gradient_tile`): both, a row's value its rows', or a column's its columns'."""
     rowed, columned = _held(axes)
-    return tile if rowed and columned else (tile[0],) if rowed else (tile[1],)
+    return (0, 1) if rowed and columned else (0,) if rowed else (1,)
 
 
 def _held(axes: tuple) -> tuple[bool, bool]:

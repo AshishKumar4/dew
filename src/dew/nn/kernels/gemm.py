@@ -490,10 +490,11 @@ def _matrix_hooked(hook: Hook, stored_as: tuple, multiplied: tuple, products: tu
         raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
             "matrix_side", "a matrix's cotangent's consumers fuse into one plain matrix's kernel gradient, "
             "one result, its sides spanning the matrix's dimensions"), iter(()))
+    cotangent = MatrixCotangent(hook.fn, jnp.dtype(matrix.dtype).name,
+                                tuple(jnp.dtype(side.value.dtype).name for side in hook.sides),
+                                tuple(map(hook_sides.tile_dims, laid[1])))
     gradient = _kernel_gradient(multiplied[0], d_product, matrix, group_sizes, *multiplied[1:], compute, None,
-                                plain, epilogue=MatrixCotangent(hook.fn, jnp.dtype(matrix.dtype).name, tuple(
-                                    jnp.dtype(side.value.dtype).name for side in hook.sides)),
-                                epilogue_sides=laid, out_dtype=stored_as[0])
+                                plain, epilogue=cotangent, epilogue_sides=laid, out_dtype=stored_as[0])
     return (as_given(gradient, own),)
 
 
