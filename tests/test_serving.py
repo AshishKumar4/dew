@@ -825,7 +825,9 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     request withdrawn as it waits never seats, and a wait on every ticket ends (its review: a cancelled
     future's waiters were never told). A request of two continuations withdrawn with one seated retires both;
     a failure after it settles every other request and leaves the withdrawn one's outcome (its review: the
-    waiting continuation's ticket was settled twice, the sweep raising)."""
+    waiting continuation's ticket was settled twice, the sweep raising). A one-slot server's only request
+    withdrawn and the server run to its end: the next request seats at its first step and draws there (row
+    17650: the slot stayed held until a step ran, an empty call the next request waited through)."""
     from concurrent.futures import CancelledError, wait
 
     sampling = Sampling(temperature=0.0)
@@ -861,6 +863,19 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     with pytest.raises(CancelledError):
         both.result()
     assert behind.exception() is failure
+
+    single = Server.from_task(lone, slots=1, capacity=128)
+    alone = single.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
+    single.step()
+    single.step()
+    assert alone.running()
+    single.cancel(alone)
+    single.run()
+    after = single.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
+    single.step()
+    assert after.running() and (single.occupancy, single.queued) == (1, 0)
+    single.run()
+    assert_same_draws(after.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
 
 
 def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
