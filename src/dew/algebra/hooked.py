@@ -84,6 +84,21 @@ class _Side(NamedTuple):
         return jax.lax.squeeze(value, spread) if spread else value
 
 
+def admit(region: Written, held: set[int], base, found: list[Written]) -> bool:
+    """Trace candidate `region` via `fusion._held_trace`; on admission, mark its places `held`, append to
+    `found`, and return True, else return False on `KernelRefused`."""
+    from dew.algebra import fusion
+    from dew.nn.kernels.selection import KernelRefused
+
+    try:
+        fusion._held_trace(region, base)
+    except KernelRefused:
+        return False
+    held.update(region.places)
+    found.append(region)
+    return True
+
+
 def written(index: Index, held: set[int], base, *, products: bool = False) -> list[Written]:
     """Each pullback span of `index`'s body stating its call with a hook (`KernelGlue.hooked`), none of its
     equations `held`, its first result's consumers in its hook (`_hooked`), where the program lowers as
@@ -93,7 +108,6 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
     the pass takes before XLA's products (`xla_dots.written`, whose dot written to the value's dtype would
     leave the launch its result to read)."""
     from dew.algebra import fusion
-    from dew.nn.kernels.selection import KernelRefused
 
     if not LOWERED_AS_REWRITTEN.get():
         return []
@@ -105,12 +119,7 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
                     products and not any(index.jaxpr.eqns[at].primitive in fusion.PRODUCTS
                                          for at in region.places)):
                 continue
-            try:
-                fusion._held_trace(region, base)
-            except KernelRefused:
-                continue
-            held.update(region.places)
-            found.append(region)
+            admit(region, held, base, found)
     return found
 
 
