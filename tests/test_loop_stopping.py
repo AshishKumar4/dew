@@ -27,6 +27,23 @@ def _bucket(count: int, rows: int) -> int:
     return min(size for size in (rows >> shift for shift in range(rows.bit_length())) if size >= count)
 
 
+def _compacting(chances: np.ndarray, devices: int) -> tuple[float, int]:
+    """A threshold at which a later pass over the documents of `chances` (`[rows, documents]`, their first
+    pass's) not sure at it runs in fewer rows repacked than kept in their own, each device's rows a group,
+    and the rows it runs: each group's first and last documents pairing in one row."""
+    groups = np.split(np.arange(chances.shape[0]), devices)
+
+    def widths(threshold: float) -> tuple[int, int]:
+        unsure = chances < threshold
+        repacked = max(_bucket(int(unsure[rows].sum(axis=0).max()), len(rows)) for rows in groups)
+        kept = max(_bucket(int(unsure[rows].any(axis=1).sum()), len(rows)) for rows in groups)
+        return devices * repacked, devices * kept
+
+    middles = (float(low + high) / 2 for low, high in itertools.pairwise(np.sort(chances.ravel())))
+    threshold = next(middle for middle in middles if widths(middle)[0] < widths(middle)[1])
+    return threshold, widths(threshold)[0]
+
+
 @pytest.mark.parametrize("layout", ["documents", "shared", "padded"],
                          ids=["positions by document", "positions shared", "right-padded"])
 @pytest.mark.parametrize("devices", [pytest.param(1, id="one device"),
@@ -61,21 +78,7 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, l
     _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
     first = np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]
     assert np.array_equal(first[:, :DOCUMENT], np.repeat(first[:, :1], DOCUMENT, axis=1))
-    chances = 1 / (1 + np.exp(-first[:, ::DOCUMENT]))
-    groups = np.split(np.arange(ROWS), devices)
-
-    def widths(threshold: float) -> tuple[int, int]:
-        # The rows a later pass runs over the documents not sure at the threshold: repacked, each group's
-        # first and last documents pairing in one row; and kept in their rows.
-        unsure = chances < threshold
-        repacked = max(_bucket(int(unsure[rows].sum(axis=0).max()), len(rows)) for rows in groups)
-        kept = max(_bucket(int(unsure[rows].any(axis=1).sum()), len(rows)) for rows in groups)
-        return devices * repacked, devices * kept
-
-    ordered = np.sort(chances.ravel())
-    middles = [float(low + high) / 2 for low, high in itertools.pairwise(ordered)]
-    threshold = next(middle for middle in middles if widths(middle)[0] < widths(middle)[1])
-    expected, _ = widths(threshold)
+    threshold, expected = _compacting(1 / (1 + np.exp(-first[:, ::DOCUMENT])), devices)
     looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold))
     mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
 
@@ -194,8 +197,9 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     """A looped decoder stopping by token over packed rows of two documents each, its tokens and segments
     placed over an Explicit data axis of two and an Explicit sequence axis of two (`PartitionSpec('data',
     'sequence')`), at a threshold leaving some documents looping: its later pass plans each row's documents
-    from its whole row (`repacked`), its groups the data axis's devices, so its logits are those of the call
-    running every pass over every row, at every real token; so too a call padding each document's last token
+    from its whole row (`repacked`), its groups the data axis's devices, running in the rows they repack into,
+    fewer than the rows holding them, and its logits are those of the call running every pass over every
+    row, at every real token; so too a call padding each document's last token
     on the right (`Coordinates.right_padded`), its layers routing by blocks (`Mixture.routing_block`) or not,
     whose runs and blocks the plan and the routers read along each row (row 17681: the plan's map left the
     slot axis split over the sequence axis and flattened it into the rows it sorted)."""
@@ -218,8 +222,11 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
     _, sown = looped.apply(variables, ids, coordinates=coordinates(segments=segments, max_segments=2,
                                                                    **padding), mutable=[EXITS])
-    chances = np.sort(1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64).ravel())))
-    looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=float(np.median(chances))))
+    # A document loops on while any real token of it is unsure: its least chance to exit at its first pass.
+    chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]))
+    least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
+    threshold, expected = _compacting(least, 2)
+    looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=threshold))
     explicit = {"data", "sequence"}
     mesh = jax.make_mesh(tuple(2 if axis in explicit else 1 for axis in MESH_AXES), MESH_AXES,
                          axis_types=tuple(AxisType.Explicit if axis in explicit else AxisType.Auto
@@ -237,7 +244,9 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
             return jax.jit(call)(variables, placed, laid)
 
-    (logits, _), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    (ran,) = compacted[EXIT_PASSES]["widths"]
+    assert int(np.asarray(ran)[0]) == expected, (np.asarray(ran), expected)
     # A padding slot's state no output reads.
     np.testing.assert_array_equal(np.asarray(logits)[np.asarray(real)], np.asarray(whole)[np.asarray(real)])
 
