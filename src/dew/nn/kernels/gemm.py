@@ -1241,8 +1241,8 @@ _WHOLE_HOOK = selection.Requirement[ScaledCase]('hook domain', lambda case: not 
 
 STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_PLACED_WHOLE, _WHOLE_HOOK, selection.Requirement(
     'planned', lambda case: case.tile is not None, "the template plans no step-scaled tile here: an FP8 "
-    "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
-    "multiple of its tile's columns", 'ledger 4518'),))
+    "product on warpgroup MMA or tcgen05's scaled windows, its matrix K-major, a step 128 deep, its column "
+    "scales each a column's or a multiple of its tile's columns", 'ledger 4518'),))
 BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
     STEP_SCALED, selection.Kernel('xla', (), generic=True)))
 """A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's

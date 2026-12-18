@@ -15,7 +15,7 @@ from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections
-from dew.nn.kernels.templates.gemm import quantized
+from dew.nn.kernels.templates.gemm import quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -57,6 +57,115 @@ RECEIPT_CELLS = {"routed gate forward": grouped_cells.ROUTED_GATE,
                  "routed gate input gradient": grouped_cells.ROUTED_DOWN}
 """DeepSeek-V3's routed gate, its input gradient launched at the down projection's extents: the products a
 GH200 timed the template's walk at, as a model's call takes it unnamed (`gemm.BLOCKWISE_FP8`)."""
+
+
+def _exact_operands(seed: int):
+    """Exact FP8 operands and fp32 scales drawn from `seed`: codes powers of two over three binades, scales
+    three times a power of two, so every partial, scaling and sum is exact (`codes`, `scales` of a shape)."""
+    rng = np.random.default_rng(seed)
+
+    def codes(shape):
+        return jnp.asarray(rng.choice([-1, 1], shape) * np.exp2(rng.integers(0, 3, shape)), jnp.float8_e4m3fn)
+
+    def scales(shape):
+        return jnp.asarray(0.75 * np.exp2(rng.integers(0, 2, shape)), jnp.float32)
+
+    return codes, scales
+
+
+def _blockwise_run(call, operands: tuple, op_type: type, target: str, kernel: str):
+    """`call` of `operands` jitted, interpreted on `target`, its blockwise FP8 route named `kernel`: its
+    value, the configs of its `op_type` launches and its routes."""
+    from dew.nn.kernels import tuning
+
+    with (generation.assumed(target), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+          generation.routes() as routes):
+        out = jax.jit(lambda *each: call(*each, out_dtype=jnp.float32, interpret_on_cpu=True))(*operands)
+    launched = [each.config for each in seen if isinstance(each.op, op_type)]
+    return np.asarray(out), launched, {(route.choice, route.kernel) for route in routes}
+
+
+@INTERPRETS
+@pytest.mark.parametrize(("target", "steps"), [("sm100", 1), ("sm100", 17), ("sm103", 17)],
+                         ids=["one window", "a prime count", "a prime count, B300"])
+@pytest.mark.parametrize("per", [1, 128], ids=["column scales", "weight blocks"])
+def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per, target, steps):
+    """Row 17541: `gemm.blockwise_fp8_product` interpreted as a B200's (and a B300's) runs the template's
+    step-scaled walk on tcgen05 (`MosaicStepScaledGmm`): each 128-deep window's partial scaled by its rows'
+    and columns' fp32 scales as the epilogue promotes it, the epilogue loading them as its plan states
+    (`step_scales.loads_of`, `persisted`): one window, one load into one buffer; seventeen, a few a load into
+    two buffers by turns, as the part's copy latency asks (a B300's two a load, the last load the one left).
+    A scale a column or a weight block's; three groups, one empty. Values powers of two over three binades
+    and scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm
+    (`xla_products.step_scaled`)."""
+    codes, scales = _exact_operands(17541)
+    rows, depth, width = 384, steps * 128, 256
+    sizes = jnp.asarray([128, 0, 256], jnp.int32)
+    operands = (codes((rows, depth)), codes((3, width, depth)), sizes, scales((steps, rows)),
+                scales((3, steps, width // per)))
+    (native, configs, native_routes), (portable, _, xla_routes) = (
+        _blockwise_run(gemm.blockwise_fp8_product, operands, grouped_quantized.MosaicStepScaledGmm, target,
+                       kernel) for kernel in ("mosaic", "xla"))
+    assert [config.family for config in configs if isinstance(config, tiling.Tiles)] == ["tcgen05"], configs
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
+    np.testing.assert_array_equal(native, portable)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("target", ["sm100", "sm103"], ids=["B200", "B300"])
+def test_a_blockwise_kernel_gradient_on_blackwell_scales_each_groups_windows_as_its_epilogue_promotes_them(
+        target):
+    """Row 17619: `gemm.blockwise_fp8_kernel_gradient` interpreted as a B200's and a B300's runs the
+    template's rows-contiguous kernel gradient on tcgen05 (`MosaicStepScaledTgmm`): each 128-row window of a
+    group's rows, its partial summed exactly, scaled by its depth rows' and columns' fp32 scales as the
+    epilogue promotes it, the epilogue loading them from the group's first step as its plan states
+    (`step_scales.persisted`'s `placed`, a group's last load whole over its scales padded past their end:
+    `windowed_rows`); groups of two, none and three steps. Values powers of two over three binades and
+    scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm."""
+    codes, scales = _exact_operands(17619)
+    blocks = np.asarray([2, 0, 3], np.int32)
+    rows, depth, width = 128 * int(blocks.sum()), 256, 128
+    operands = (codes((depth, rows)), codes((width, rows)), jnp.asarray(blocks), scales((rows // 128, depth)),
+                scales((rows // 128, width)))
+    (native, configs, native_routes), (portable, _, _) = (
+        _blockwise_run(gemm.blockwise_fp8_kernel_gradient, operands, grouped_quantized.MosaicStepScaledTgmm,
+                       target, kernel) for kernel in ("mosaic", "xla"))
+    assert [config.family for config in configs if isinstance(config, tiling.Tiles)] == ["tcgen05"], configs
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    np.testing.assert_array_equal(native, portable)
+
+
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(target):
+    """Row 17541: a windowed launch's plan of its epilogue's scale loads (`step_scales.loads_of`) at a 128 x
+    128 tcgen05 tile on a B200 and a B300, over one window, a prime count and DeepSeek-V3's 56: its loads
+    hold every window once, the last the rest, and a load's copy, issued once its threads meet and at the
+    part's measured latency (`barrier_seconds`, `copy_latency`), lands within as many windows' products (the
+    windows of the load before it), or one load holds them all; one window, one load and one buffer; past one
+    window a load, as many as the shared memory its ring leaves holds (`within`)."""
+    from dew.nn.kernels.templates.gemm import pricing, step_scales
+
+    tile = tiling.Tiles(128, 128, 128, 4, 1, family="tcgen05")
+    found = generation.gpu_target(target)
+    family = pricing.family_of(tile, jnp.float8_e4m3fn, found)
+    fixed, per_byte = found.copy_latency
+    window = pricing.step_seconds(tile, found, (1, 1), issued=jnp.float8_e4m3fn)
+
+    scales = 4 * (tile.share + pricing.tile_columns(tile, family))  # a window's fp32 scales' bytes
+
+    def lands(windows: int) -> bool:
+        return found.barrier_seconds + fixed + windows * scales * per_byte <= windows * window
+
+    for steps in (1, 17, 56):
+        plan = step_scales.loads_of(tile, family, steps, found)
+        assert 1 <= plan.last <= plan.windows <= steps, plan
+        assert (plan.loads - 1) * plan.windows + plan.last == steps, plan
+        assert plan.loads == 1 or lands(plan.windows), plan
+        # No shared memory past the ring's depth holds one window a load; a block's room, the plan's own.
+        assert step_scales.within(plan, 0, tile, 128).windows == 1
+        assert step_scales.within(plan, 1 << 20, tile, 128) == plan
+    assert step_scales.loads_of(tile, family, 1, found).slots == 1
 
 
 def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:
