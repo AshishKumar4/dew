@@ -235,8 +235,10 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     `mosaic`, interpreted off a GPU as an H100's; XLA's top-k of its order keys, `xla`), is
     `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer entries than k and
     one allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every number, each route
-    alike; and a window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs
-    (`selected_runs`) and each query's own run do."""
+    alike; a row wider than a warpgroup's registers hold walks its tiles (`_top_k_tiled`), its quota past half
+    a tile and its ties across tiles, staged in shared memory or, past it, reread; and a window selection's
+    keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs (`selected_runs`) and each query's own
+    run do."""
     from dew.nn.attention_masks import KeyBits
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import attention as template
@@ -249,19 +251,26 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     complete[1, 0] = np.arange(windows) % 16 == 0
     complete[1, 1] = False
     signed = np.asarray([[[-0.0, 0.0, 1.0, np.nan, -0.0, 0.0] + [-1.0] * 122]], np.float32)
-    # Rows wider than an H100's threads hold (8192 entries), found in blocks, their ties across blocks.
+    # Rows wider than an H100's threads hold (8192 entries) walked in tiles, their ties across tiles: three
+    # tiles a shared memory stages, keeping a quota past half a tile, and eight it holds none of.
     wide = rng.integers(-40, 41, (1, 2, 20000)).astype(np.float32)
     allowed = rng.random(wide.shape) < 0.7
+    widest = rng.integers(-300, 301, (1, 1, 65536)).astype(np.float32)
     assumed = generation.assumed("sm90", interpreted=True) if kernel == "mosaic" else contextlib.nullcontext()
     with assumed, generation.chosen(top_k=kernel):
         mask = top_k_keys(jnp.asarray(scores), jnp.asarray(complete), picks)
         edges = top_k_keys(jnp.asarray(signed), jnp.ones(signed.shape, bool), 3)
-        blocked = top_k_keys(jnp.asarray(wide), jnp.asarray(allowed), 700)
+        tiled = {picked: top_k_keys(jnp.asarray(wide), jnp.asarray(allowed), picked)
+                 for picked in (700, 9000)}
+        unstaged = top_k_keys(jnp.asarray(widest), jnp.ones(widest.shape, bool), 30000)
     expected = selection_mask(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks), windows)
     np.testing.assert_array_equal(np.asarray(mask), np.asarray(expected))
     np.testing.assert_array_equal(np.asarray(edges)[0, 0, :6], [True, False, True, True, False, False])
-    np.testing.assert_array_equal(np.asarray(blocked), np.asarray(selection_mask(
-        top_k_selection(jnp.asarray(wide), jnp.asarray(allowed), 700), wide.shape[-1])))
+    for picked, found in tiled.items():
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(selection_mask(
+            top_k_selection(jnp.asarray(wide), jnp.asarray(allowed), picked), wide.shape[-1])))
+    np.testing.assert_array_equal(np.asarray(unstaged), np.asarray(selection_mask(
+        top_k_selection(jnp.asarray(widest), jnp.ones(widest.shape, bool), 30000), widest.shape[-1])))
 
     bounds = np.stack([np.arange(windows) * ratio, np.arange(windows) * ratio + ratio], axis=-1)
     keys = windows * ratio
@@ -435,26 +444,56 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
 
 
 @COMPILES_ON_CPU
-def test_a_single_querys_indexer_scores_read_no_padded_rows():
+def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
-    the Triton launch read 64 query rows a head, 63 of them masked): its launch's products take 16 rows, an
-    mma.sync tile's, on an A100 and a B200 alike."""
-    from jax.core import ShapedArray
+    the Triton launch took 64 query rows a head, 63 of them masked), compiled by XLA for an A100 and a B200
+    (`kernel_compile.compile_kernels`): its one launch stages the shared bytes the launch of 16 queries does
+    (an mma.sync tile's rows), fewer than the launch of 64 queries; its scores on par with the written ones
+    (`test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted`, one query)."""
+    import types
+
+    import kernel_compile
+
+    from dew.nn.sparse_selection import summed_agreements
+
+    def scored(query, keys):
+        return summed_agreements(query, keys, 128 ** -0.5)
+
+    def staged(target: str, queries: int) -> int:
+        args = (jax.ShapeDtypeStruct((2, queries, 8, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16))
+        case = types.SimpleNamespace(name=f"{queries} queries", call=lambda: (scored, args))
+        (record,) = kernel_compile.compile_kernels([case], target)
+        assert "error" not in record and record["launches"].get("indexer_scores") == 1, record
+        return record["shared"]
+
+    for target in ("sm80", "sm100"):
+        one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
+        assert one == tile < whole, (target, one, tile, whole)
+
+
+def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
+    """A language-model objective's draw of a bf16 QSA decoder's variables (its `init` under
+    `generation.drawing`, as a trainer draws them), its 32 tokens past its two kept windows of two, so its
+    selection is read as its keys' bits (the indexer's scores, `summed_agreements`, and their packing,
+    `selected_bits`), for an assumed H100: its program holds no Pallas call, each selector taking XLA's
+    program in a draw (`INDEXER_SCORES`, `SELECTED_BITS`), where both staged Pallas Triton's launches at a
+    batch no step runs."""
+    from test_causal_transformer import tiny as decoder
 
     from dew.nn import programs
     from dew.nn.kernels import generation
-    from dew.nn.sparse_selection import summed_agreements
+    from dew.objectives.lm import LMObjective
+    from dew.registry import mixers
 
-    args = (jax.ShapeDtypeStruct((2, 1, 8, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16))
-    scored = jax.jit(lambda query, keys: summed_agreements(query, keys, 128 ** -0.5))
-    for target in ("sm80", "sm100"):
-        with generation.assumed(target):
-            traced = jax.make_jaxpr(scored)(*args)
-        rows = {inner.invars[0].aval.shape[0] for eq in programs.equations(traced.jaxpr)
-                if eq.primitive.name == "pallas_call" for inner in programs.equations(eq.params["jaxpr"])
-                if inner.primitive is jax.lax.dot_general_p and isinstance(inner.invars[0].aval, ShapedArray)}
-        assert rows == {16}, (target, rows)
+    mixer = mixers.build("qsa_attention", indexer_n_heads=2, indexer_head_dim=16, indexer_budget=4,
+                         indexer_compress_ratio=2)
+    objective = LMObjective(decoder(mixer=mixer, max_seq_len=32, dtype="bfloat16"), 32)
+    with generation.assumed("sm90"), generation.drawing():
+        traced = jax.make_jaxpr(objective.init)(jax.random.key(0))
+    launches = [str(eq.params.get("name_and_src_info")) for eq in programs.equations(traced.jaxpr)
+                if eq.primitive.name == "pallas_call"]
+    assert not launches, launches
 
 
 @COMPILES_ON_CPU
@@ -557,37 +596,38 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("entries", "launches"), [(1024, 1), (8192, 1), (32768, 2)])
-def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, launches):
-    """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top 256; 8192 a 32768-token
-    call's 4-token blocks, 32768 a 131072-token one's) compiled for a compile-only H100
-    (`kernel_compile.lowered_for`): its Mosaic launches (`top_k_mask`, one a row its threads' registers
-    hold, a wider row's blocks and their candidates one more) spilling nothing, and no sort in the program;
-    a block's top k past half the widest row they hold (`sparse_selection.TOP_K_ROWS`) XLA's. On B300s whose
-    Auto data axis splits the rows, whose tensor axis splits a layer's heads (which the scores have summed),
-    or of an Explicit tensor axis beside Auto data replicas, the launch on each device's own rows."""
+@pytest.mark.parametrize(("entries", "picked", "target"), [
+    (1024, 256, "sm90"), (8192, 256, "sm90"), (32768, 256, "sm90"), (32768, 256, "sm100"),
+    (32768, 256, "sm103"), (16384, 8192, "sm90"), (16384, 8192, "sm100"), (16384, 8192, "sm103")])
+def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, picked, target):
+    """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top `picked`; 8192 a
+    32768-token call's 4-token blocks, 32768 a 131072-token one's, 16384 a 65536-token one's keeping 8192)
+    compiled for a compile-only H100, B200 or B300 (`kernel_compile.lowered_for`): its one Mosaic launch
+    (`top_k_mask`, a row its threads' registers hold, or a wider one's tiles walked, whatever it keeps)
+    spilling nothing, and no sort in the program. On B300s whose Auto data axis splits the rows, whose
+    tensor axis splits a layer's heads (which the scores have summed), or of an Explicit tensor axis beside
+    Auto data replicas, the launch on each device's own rows, a row its registers hold (8192) or its tiles
+    walked (32768)."""
     from kernel_compile import lowered_for
 
-    from dew.nn import programs, sparse_selection
-    from dew.nn.kernels import generation, selection
+    from dew.nn import programs
+    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import assembled, kernel_names
     from dew.nn.sparse_selection import top_k_keys
 
     def chosen(s, k):
-        return top_k_keys(s, k, 256)
+        return top_k_keys(s, k, picked)
 
     scores = jax.ShapeDtypeStruct((2, 512, entries), jnp.float32)
     keep = jax.ShapeDtypeStruct((2, 512, entries), jnp.bool_)
-    with generation.assumed("sm90"):
+    with generation.assumed(target):
         equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
-        widest = selection.select(sparse_selection.TOP_K, sparse_selection.TopKCase(16384, 8192, wide=False))
     assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
-        "top_k_mask"] * launches and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
-    assert widest.kernel == "xla", widest
-    compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
+        "top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
+    compiled = lowered_for(chosen, (scores, keep), target).compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
-    if entries == 8192:
+    if (entries, target) in ((8192, "sm90"), (32768, "sm103")):
         # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
@@ -624,6 +664,43 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
             mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(*given)
     np.testing.assert_array_equal(np.asarray(mask), np.asarray(alone))
     assert mask.sharding.is_equivalent_to(NamedSharding(mesh, rows), mask.ndim)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_selections_bits_are_placed_as_its_queries_on_an_explicit_data_and_sequence_mesh():
+    """`selected_bits` packed by XLA's program (`generation.chosen(selected_bits="xla")`) of a selection whose
+    rows an Explicit data axis splits and whose queries an Explicit sequence axis splits (a 2 x 2 mesh), with
+    each query's own run and its documents: its words are the same selection's unplaced, bit for bit, placed
+    as its queries are (`[B, W, Q]` on data and sequence, as the Triton launch's), where its packing
+    resharded each input to the rows and every shard's words to each of its sequence shards."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import selected_bits
+
+    rng = np.random.default_rng(17431)
+    rows, queries, entries, keys = 2, 8, 6, 40
+    chosen = rng.random((rows, queries, entries)) < 0.5
+    groups = rng.integers(-1, entries, (rows, keys)).astype(np.int32)
+    own = np.broadcast_to(np.stack([np.arange(queries), np.arange(queries) + 3], axis=-1),
+                          (rows, queries, 2)).astype(np.int32)
+    query_ids = rng.integers(1, 3, (rows, queries)).astype(np.int32)
+    key_ids = rng.integers(0, 3, (rows, keys)).astype(np.int32)
+
+    def packed(chosen, groups, own, query_ids, key_ids):
+        return selected_bits(chosen, groups, own, (query_ids, key_ids)).words
+
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    by_query = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    by_key = NamedSharding(mesh, PartitionSpec("data"))
+    with generation.chosen(selected_bits="xla"):
+        alone = packed(*map(jnp.asarray, (chosen, groups, own, query_ids, key_ids)))
+        with jax.set_mesh(mesh):
+            words = jax.jit(packed)(*(jax.device_put(array, placed) for array, placed in (
+                (chosen, by_query), (groups, by_key), (own, by_query), (query_ids, by_query),
+                (key_ids, by_key))))
+    np.testing.assert_array_equal(np.asarray(words), np.asarray(alone))
+    assert words.sharding.is_equivalent_to(NamedSharding(mesh, PartitionSpec("data", None, "sequence")), 3)
 
 
 @pytest.mark.mesh(devices=2)

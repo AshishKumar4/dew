@@ -151,14 +151,23 @@ class Row:
         through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
         return scan.ranked(held, base, bound, self.exchanged, decision, interpret=self.interpret)
 
+    def counted(self, held, base, decision: "scan.Ranked"):
+        """The keys of `held` at or above each of a rank decision's candidates (`scan.counted`), int32
+        scalars, through the shared memory `map_rows` and `map_row_tiles` allocate for its decisions."""
+        return scan.counted(held, base, self.exchanged, decision, interpret=self.interpret)
+
     def counted_before(self, mask):
-        """Each position's count of `mask`'s positions before it, fp32: a warpgroup scan of their indicators
-        (`scan.linear_scan`, exclusive, every decay one) through the scan's own shared memory."""
+        """Each position's count of `mask`'s positions before it, fp32 (`counted_through`'s from none)."""
+        return self.counted_through(mask, jnp.zeros((), jnp.float32))[0]
+
+    def counted_through(self, mask, before):
+        """Each position's count of `mask`'s positions before it, from `before` (an fp32 scalar, a walk's
+        count of the tiles before this one), and the count past the block: a warpgroup scan of their
+        indicators (`scan.linear_scan`, exclusive, every decay one, `before` its carry) through the scan's
+        own shared memory, `(prefix, last)`."""
         indicators = jnp.where(mask, 1.0, 0.0).astype(jnp.float32)
-        states, _ = scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators,
-                                     jnp.zeros((), jnp.float32), self.held, exclusive=True,
-                                     interpret=self.interpret)
-        return states
+        return scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators, before, self.held,
+                                exclusive=True, interpret=self.interpret)
 
 
 def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
@@ -197,6 +206,73 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
     vectors = len(given) + len(declared) if held is None else held
     return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width, vectors=vectors,
                             interpret=interpret, scratch=scratch))
+
+
+@dataclasses.dataclass(frozen=True)
+class Tiles:
+    """A row's tiles as `map_row_tiles`' transform walks them: `count` tiles of `width` entries, each loaded
+    whole into the warpgroup's registers (`load`) and its output's written whole (`store`), at a tile index
+    a Python value or a runtime loop's (`lax.fori_loop`)."""
+
+    source: Any
+    destination: Any
+    staged: Any
+    """The shared memory the row's tiles are kept in past its first pass, or None: a row wider than a
+    block's shared memory holds beside its scratch reloaded from global memory at each pass."""
+    width: int
+    count: int
+
+    def load(self, at, *, staging: bool = False):
+        """Tile `at`, `[width]` in `scan.blocked`'s layout. The transform's first pass over the row reads it
+        from the row and stages it where the row is staged (`staging`, as `_Reduction.tile`'s first pass
+        does); every later pass reads the stage. Each thread reads and stages its own positions, so the stage
+        takes no barrier."""
+        if self.staged is not None and not staging:
+            return gpu.load(self.staged.at[at], layout=scan.blocked(self.width), optimized=False)
+        tile = gpu.load(self.source.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
+                        optimized=False)
+        if self.staged is not None:
+            scan.owned_store(self.staged.at[at], tile)
+        return tile
+
+    def store(self, at, value) -> None:
+        """Write `value` `[width]` as tile `at` of the row's output."""
+        gpu.store(self.destination.at[pl.ds(at * self.width, self.width)], value, optimized=False)
+
+
+def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, ranked: int = 0,
+                  held: int = 3):
+    """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries (a width `holds` keeps `held` rows
+    of): `transform(row, tiles)` walks the row's tiles as many passes as it needs, each a runtime loop over
+    them (`Tiles.load`, a tile at a time in the registers, its first pass `staging`), and writes its
+    output's (`Tiles.store`), a row of any width, its padding past `T` `pad`. The row is staged in shared
+    memory where it fits a block's beside the scratch, so a pass past the first reads no global memory; a
+    wider row's passes read the row again (its L2's). With `ranked`, the bits a rank decision takes
+    (`Row.ranked`, `Row.counted`), the shared memory their counts exchange through. Its output `out_dtype`
+    `[R, T]`."""
+    rows, size = x.shape
+    count = pl.cdiv(size, tile)
+    width = count * tile
+    if width != size:
+        x = jnp.pad(x, ((0, 0), (0, width - size)), constant_values=pad)
+    declared = (outputs.output(out_dtype, outputs.axis(x, 0), outputs.axis(x, 1)),)
+    interpret = generation.backend() != "gpu"
+    target = _target()
+    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
+    stage = gpu.SMEM((count, tile), x.dtype)
+    staging = family is not None and _fits(family, target, (*scratch, stage))
+
+    def entry(source, destination, *refs):
+        held_scratch, *exchanged = refs[:len(scratch)]
+        staged = refs[len(scratch)] if staging else None
+        index = lax.axis_index("rows")
+        transform(Row(held_scratch, interpret, *exchanged),
+                  Tiles(source.at[index], destination.at[index], staged, tile, count))
+
+    (out,) = _warpgroup(entry, (x,), declared, name=name, grid=(rows,), width=tile, vectors=held,
+                        interpret=interpret, scratch=(*scratch, *((stage,) if staging else ())))
+    return out[:, :size]
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
