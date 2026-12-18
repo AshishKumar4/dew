@@ -278,7 +278,9 @@ def _joined(program: jcore.Jaxpr, laid: frozenset[int], written: Sequence[frozen
     if sum(not form.transpose_lhs for form in shaped.values()) > 1:
         return False
     products = set(shaped)
-    if products and not all(_free(program.eqns[place]) for place in laid - products):
+    replayed = set().union(*replays)
+    if products and not all(_free(program.eqns[place], replayed=place in replayed)
+                            for place in laid - products):
         return False
     return (all(any(place in region for region in replays) for place in products)
             and any(not region <= laid for region in replays))
@@ -291,13 +293,14 @@ broadcast, a copy and a transpose (a kernel gradient's, which a product's dimens
 neighbours, and a barrier orders no work of its own."""
 
 
-def _free(equation: jcore.JaxprEqn) -> bool:
+def _free(equation: jcore.JaxprEqn, *, replayed: bool = True) -> bool:
     """Whether `equation`, beside an opened launch's products, costs nothing a launch saved: an entrywise
-    operation (a cast among them), a layout or barrier of `_FREE`, or a sum over axes of one entry (a
-    broadcast's transpose, a reshape in effect)."""
+    operation (a cast among them) that a written region replays (`replayed`, not orphaned before an opaque
+    product as a prologued kernel gradient's rows would be), a layout or barrier of `_FREE`, or a sum over
+    axes of one entry (a broadcast's transpose, a reshape in effect)."""
     if equation.primitive is jax.lax.reduce_sum_p:
         return all(shape_of(equation.invars[0])[axis] == 1 for axis in equation.params["axes"])
-    return entrywise(equation.primitive) or equation.primitive in _FREE
+    return (replayed and entrywise(equation.primitive)) or equation.primitive in _FREE
 
 
 def _launched_meaning(equation: jcore.JaxprEqn

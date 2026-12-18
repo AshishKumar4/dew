@@ -1830,32 +1830,37 @@ def test_a_products_moment_update_runs_in_its_kernel_gradients_launch_beside_the
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
-def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_input_gradients():
-    """A grouped product whose rows a gather reads (`gemm.gemm(gather=)`, an H100's launch interpreted),
-    differentiated in both its operands through its compile point (`dew.jit`), its input gradient's
-    consumers and its matrix gradient's moment update both after it: the input gradient's launch takes no
-    hook beside a gather (`gemm._rows_consumers`), so each of its candidates is refused and the walk passes
-    to the matrix's (`hooked.written`), whose update runs as the kernel gradient's epilogue, the moment its
-    side; the input gradient's consumers as written, and the step computes as written (`jax.jit`), bit for
-    bit."""
+@pytest.mark.parametrize("kind", ["gather", "prologue"])
+def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_input_gradients(kind):
+    """A grouped product whose rows a gather reads (`gemm.gemm(gather=)`, an H100's launch interpreted) or a
+    prologued dense product (`gemm.gemm(prologue=)`), differentiated in both its operands through `dew.jit`,
+    its input gradient's consumers and its matrix gradient's moment update both after it: `opened_launches`
+    keeps the prologued pullback intact (not orphaning its kernel gradient's prologue), the input gradient's
+    launch takes no outer hook beside a gather or prologue (`gemm._rows_consumers`), and `hooked.written`
+    attaches the moment update as the kernel gradient's epilogue, bit for bit equal to `jax.jit`."""
     import dew
     from dew.nn.kernels import gemm, grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook, Side
 
     bf16, f32 = jnp.bfloat16, jnp.float32
     rows, depth, width, groups = 256, 128, 192, 2
-    sizes = np.array([128, 128], np.int32)
+    grouped = kind == "gather"
+    sizes = np.array([128, 128], np.int32) if grouped else None
+    w_shape = (groups, depth, width) if grouped else (depth, width)
     rng = np.random.default_rng(17754)
-    gather = jnp.asarray(rng.permutation(rows), jnp.int32)
+    gather = jnp.asarray(rng.permutation(rows), jnp.int32) if grouped else None
 
     def small(shape, dtype):
         return jnp.asarray(rng.integers(-2, 3, shape), dtype)
 
-    operands = (small((rows, depth), bf16), small((groups, depth, width), bf16), small((rows, width), bf16),
-                small((groups, depth, width), f32))
+    operands = (small((rows, depth), bf16), small(w_shape, bf16), small((rows, width), bf16),
+                small(w_shape, f32), small((depth,), bf16))
 
-    def step(x, w, dy, moment):
-        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, gather=gather, out_dtype=bf16,
-                                                 interpret_on_cpu=True), x, w)
+    def step(x, w, dy, moment, scale):
+        prologue = (gemm.NO_HOOK if grouped
+                    else Hook(lambda a, s: a * s[None, :], (Side(scale, ("depth",)),)))
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, gather=gather, prologue=prologue,
+                                                 out_dtype=bf16, interpret_on_cpu=True), x, w)
         dx, dw = pull(dy)
         return (dx.astype(f32) * 0.5).astype(bf16), moment * 0.875 + dw.astype(f32) * 0.125
 
@@ -1867,15 +1872,15 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
     def called(op) -> list:
         return [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
 
-    # The input gradient's launches take no epilogue beside the gather; the matrix's reads the moment.
-    inputs = [getattr(arguments.get("hooks"), "epilogue", None)
-              for arguments in called(grouped_matmul.MosaicGmm)]
-    assert inputs and not any(inputs), launches
-    # Its one side, and what it stores (`grouped_mosaic`'s stored dtypes: the hook's, else the call's).
+    if grouped:
+        inputs = [getattr(arguments.get("hooks"), "epilogue", None)
+                  for arguments in called(grouped_matmul.MosaicGmm)]
+        assert inputs and not any(inputs), launches
     matrix = [([(str(each.dtype), each.ndim) for each in arguments["epilogue_operands"]],
                [str(jnp.dtype(each)) for each in arguments["hooks"].out_dtypes or (arguments["out_dtype"],)])
               for arguments in called(grouped_matmul.MosaicTgmm) if arguments.get("epilogue_operands")]
-    assert matrix and all(each == ([("float32", 3)], ["float32"]) for each in matrix), (matrix, launches)
+    assert matrix and all(each == ([("float32", len(w_shape))], ["float32"]) for each in matrix), (
+        matrix, launches)
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
