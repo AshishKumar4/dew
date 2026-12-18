@@ -929,20 +929,26 @@ def test_a_bf16_reads_adapters_contract_its_sources_bf16_into_float32():
     """A read of bf16 sources (`anchored_departure`) contracts its adapters' maps (`ReadTables.adapter_a`,
     `adapter_b`, `[rows, D, r]` and `[rows, r, D]`) as the run computes a layer's small products
     (`precision.computed_einsum`): bf16 operands, a bf16 run's Tensor Cores, summed in float32, where each
-    took its float32 stream and maps at the run's float32 matmul level."""
+    took its float32 stream and maps at the run's float32 matmul level; a read whose time rows weigh every
+    token alike (here a scalar time's) the second as its one product's (`kernels.adapted_read`, its rows'
+    ranks `rows·r` its contraction), its time rows each token's (`[B, S, rows]`) as XLA's einsum."""
+    from jax._src.lax import lax as lax_internal
+
     from dew.nn.programs import dtype_of, equations, shape_of
 
-    rank = 4
-    tables = ReadTables(jnp.zeros((2, 16)), jnp.zeros((2, 2, 16)), jnp.ones((2, 16, rank)),
-                        jnp.ones((2, rank, 16)))
+    rows, rank = 2, 4
+    tables = ReadTables(jnp.zeros((rows, 16)), jnp.zeros((rows, 2, 16)), jnp.ones((rows, 16, rank)),
+                        jnp.ones((rows, rank, 16)))
     sources = tuple(jnp.ones((2, 3, 16), jnp.bfloat16) for _ in range(2))
-    program = jax.make_jaxpr(lambda sources: anchored_departure(sources, (1.0, 0.5), jnp.array([0.25, 0.75]),
-                                                                tables, norm_eps=1e-6))(sources)
-    adapters = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.dot_general_p
-                and any(rank in shape_of(var) for var in eqn.invars)]
-    assert len(adapters) == 2, adapters
-    assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars), adapters
-    assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
+    contractions = (jax.lax.dot_general_p, lax_internal.ragged_dot_general_p)
+    for at in (jnp.array([0.25, 0.75]), jnp.full((2, 3, rows), 0.5)):
+        program = jax.make_jaxpr(lambda sources, at=at: anchored_departure(sources, (1.0, 0.5), at, tables,
+                                                                           norm_eps=1e-6))(sources)
+        adapters = [eqn for eqn in equations(program.jaxpr, distinct=True) if eqn.primitive in contractions
+                    and any({rank, rows * rank} & set(shape_of(var)) for var in eqn.invars)]
+        assert len(adapters) >= 2, adapters
+        assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars), adapters
+        assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
 
 
 def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
@@ -1006,8 +1012,14 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     sources = (*values[:-1], Partial(state, anchor))
 
     def read(sources, tables, shifted):
-        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-            return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, shifted=shifted)
+        return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, shifted=shifted)
+
+    def interpreted(fn):
+        """`fn` run with its template's launches an sm90's, interpreted: its forward's and its reverse's."""
+        def run(*args):
+            with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+                return fn(*args)
+        return run
 
     def apart(sources, tables, shifted):
         formed = tuple(attention_residuals._formed(each) for each in sources)
@@ -1016,7 +1028,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
 
     for shifted in (True, False):
         with tuning.seen() as launched:
-            got = read(sources, tables, shifted)
+            got = interpreted(read)(sources, tables, shifted)
         hooked = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
                   and each.arguments.arguments["hooks"].epilogue is not None]
         assert len(hooked) == 1, launched
@@ -1031,7 +1043,8 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     def loss(fn):
         return lambda sources, tables: jnp.sum(fn(sources, tables, False).astype(jnp.float32) * cotangent)
 
-    ours, theirs = (jax.grad(loss(fn), argnums=(0, 1))(sources, tables) for fn in (read, apart))
+    ours = interpreted(jax.grad(loss(read), argnums=(0, 1)))(sources, tables)
+    theirs = jax.grad(loss(apart), argnums=(0, 1))(sources, tables)
     for a, b in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
         assert_fp32_reduction_bound(jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32),
                                     jnp.abs(jnp.asarray(b, jnp.float32)) + 1.0, terms=batch * tokens * width)
