@@ -101,8 +101,8 @@ class Forward:
     a backward and the template's contract read as the row's own maximum and its sum): its maximum lags
     none (`lag`)."""
     accurate: bool = False
-    """Whether its natural form's rescale is compensated (`carried`, `natural_carried`): an accurate call's; a
-    fast one's rescales as the reference's does."""
+    """Whether its natural form's exponentials and rescale are compensated (`compensated`, `carried`,
+    `natural_carried`): an accurate call's; a fast one's take them as the reference's do."""
 
     @property
     def reach(self) -> float:
@@ -155,22 +155,32 @@ class Forward:
     def massless_nan(self) -> bool:
         return not self.excluded and self.keys > 0 and not self.initial
 
+    @property
+    def compensated(self) -> bool:
+        """Whether its natural exponentials keep their conversion's rounding (`natural_exp`): an accurate
+        call's natural form's; a fast one's take the native exponential of the scaled difference
+        (`jnp.exp`), FlashAttention's, as the reference's weights do, where its conversion's TwoProduct and
+        reduced exponent taxed every weight of an fp32 page's decode (row 17649)."""
+        return self.natural and self.accurate
+
     def power(self, x: jax.Array) -> jax.Array:
-        """Step exponential in `spec`'s units (`exp2`/`fold_exp` folded, `jnp.exp`, or `natural_exp`)."""
+        """Step exponential in `spec`'s units (`exp2`/`fold_exp` folded, `jnp.exp`, or `natural_exp` where its
+        exponentials are `compensated`, or a walk of approximate math in natural units)."""
         if self.base2:
             return fold_exp(x, self.scale * LOG2E) if self.raw else jnp.exp2(x)
-        if not self.natural and not self.approximate:
-            return jnp.exp(x)
-        return natural_exp(x, self.scale) if self.raw else natural_exp(x)
+        if self.compensated or (self.approximate and not self.natural):
+            return natural_exp(x, self.scale) if self.raw else natural_exp(x)
+        return jnp.exp(x * np.float32(self.scale)) if self.raw else jnp.exp(x)
 
     def raised(self, x: jax.Array, k: jax.Array) -> jax.Array:
-        """`power(x) * 2^k` (`k in [0, 63]`) without flushing through fp32 subnormals."""
+        """`power(x) * 2^k` (`k in [0, 63]`) without flushing through fp32 subnormals: a native exponential's
+        two halves about the power of two, so a weight under fp32's normals raised by it keeps its bits."""
         if self.base2:
             return jnp.exp2((x * np.float32(self.scale * LOG2E) if self.raw else x) + k)
-        if not self.natural and not self.approximate:
-            half = jnp.exp(x * np.float32(0.5))
-            return power2(half, k, reach=TWO_FACTOR_REACH) * half
-        return natural_exp(x, self.scale if self.raw else 1.0, offset=k)
+        if self.compensated or (self.approximate and not self.natural):
+            return natural_exp(x, self.scale if self.raw else 1.0, offset=k)
+        half = jnp.exp(x * np.float32(0.5 * (self.scale if self.raw else 1.0)))
+        return power2(half, k, reach=TWO_FACTOR_REACH) * half
 
     @property
     def unit(self) -> float:
@@ -804,12 +814,14 @@ def carried(spec: Forward, m: jax.Array, safe: jax.Array) -> jax.Array:
 def natural_rescale(raw: float | None, *, accurate: bool) -> Callable[[jax.Array, jax.Array], jax.Array]:
     """A natural walk's rescale of its sums from maximum `m` to `safe`, `exp(m - safe)` at a raw product's
     scale `raw` (None: logits of their own): compensated (`natural_carried`) in an accurate call alone, else
-    as the reference's rescale takes it (`natural_exp`). The hand walk's (`carried`) and the derived forms'
-    (`declaration`) one decision."""
-    scale = 1.0 if raw is None else raw
+    the native exponential of the scaled difference, as the reference's rescale takes it
+    (`Forward.compensated`). The hand walk's (`carried`) and the derived forms' (`declaration`) one
+    decision."""
     if accurate:
-        return functools.partial(natural_carried, raw=raw is not None, scale=scale)
-    return lambda m, safe: natural_exp(m - safe, scale=scale)
+        return functools.partial(natural_carried, raw=raw is not None, scale=1.0 if raw is None else raw)
+    if raw is None:
+        return lambda m, safe: jnp.exp(m - safe)
+    return lambda m, safe: jnp.exp((m - safe) * np.float32(raw))
 
 
 def fold_exp(x: jax.Array, scale: float = 1.0) -> jax.Array:
@@ -1819,7 +1831,10 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
                           raw=raw, guarded=guarded)
 
     if natural:
-        stated = {"exponential": natural_exp, "rescale": natural_rescale(raw, accurate=accurate)}
+        # The accurate form's exponential compensated (`natural_exp`), the fast form's JAX's own
+        # (`Forward.compensated`).
+        stated = {"exponential": natural_exp if accurate else None,
+                  "rescale": natural_rescale(raw, accurate=accurate)}
     else:
         # A raw fold's weights are its products' difference times `raw`, which its exponential and rescale
         # carry (`fold_exp`).
