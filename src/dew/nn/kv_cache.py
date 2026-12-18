@@ -156,8 +156,7 @@ class Opened:
     first write and `init_cache` open them from that statement (`cache_variables`, `materialized`), so
     neither can open a leaf the other does not. The dtype is the one the holder's writes carry, which
     `kept` holds them to. A slot leaf's entry holds a run of `per` slots (`SlotLeaf.per`), written where
-    its run's last slot is (`paged_places`): the footprint a retention restores (`kv_retention.kept_rows`);
-    1 for every other leaf."""
+    its run's last slot is (`paged_places`); 1 for every other leaf."""
 
     shape: tuple[int, ...]
     dtype: jax.typing.DTypeLike
@@ -273,6 +272,7 @@ def stated(spec: Mapping[str, object], name: str, shape: tuple[int, ...],
 
 
 _STAGED: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_staged_decode", default=False)
+_HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_held_rows", default=None)
 """Whether a decode call keeps each state it overwrites after every token it feeds (`staged`)."""
 
 STAGED = "staged_cache"
@@ -295,6 +295,22 @@ def staged() -> Iterator[None]:
         yield
     finally:
         _STAGED.reset(token)
+
+
+@contextlib.contextmanager
+def holding(rows: jax.Array | None) -> Iterator[None]:
+    """Within the block, every write of a cache's stores (`KVStore`: its keys and values, their scales, its
+    slot leaves, a mixed call's tokens) drops each token of a row `rows` holds (`[rows]` bool, the cache's
+    rows; none held where None): a looped call's passes after a row's last, over one cache its passes share,
+    write none of its entries, so the cache holds each row's last pass's as that pass wrote them, wherever
+    its writer placed them (row 17667: a retention after the passes restored a compressed window at a slot
+    its writer placed none at; row 17668: it moved an offloaded pool's every entry a token).
+    `kv_retention.kept_rows` keeps the rows' leaves a store writes none of."""
+    token = _HELD.set(rows)
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
 
 
 def is_staged() -> bool:
@@ -746,8 +762,7 @@ def paged_places(table: jax.Array, rows: jax.Array, positions: jax.Array, size: 
     `rows` and slot `positions` (alike): the page its row's `table` names, `table[row, slot // size]`, in
     its group's part (`in_groups`), `DROPPED` for a slot at -1, past the row's pages, or a row past the
     table's, whose write drops; `slot % size`, or for an entry of a run of `per` slots, the run's last slot
-    its `positions`, `slot % size // per`. Where every write of a token to a pool goes (`KVStore._paged`)
-    and a retention restores it from (`kv_retention.kept_rows`)."""
+    its `positions`, `slot % size // per`. Where every write of a token to a pool goes (`KVStore._paged`)."""
     safe = jnp.maximum(positions, 0)
     inside = (positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
     column = jnp.where(inside, safe // size, 0)
@@ -1110,6 +1125,20 @@ class KVStore:
         if not self.opening:
             self.module.put_variable("cache", name, value)
 
+    def _unheld(self, positions: jax.Array, rows: jax.Array | None = None) -> jax.Array:
+        """`positions` with each token of a row the scope holds (`holding`) at -1, which every write drops:
+        `rows` each row of `positions`' (`[R]`, a mixed call's group's) or each token's (`[tokens]`, its
+        mixed write's), else `positions`' leading axis the store's rows in order. A hold over other rows
+        than the store's is refused."""
+        held = _HELD.get()
+        if held is None:
+            return positions
+        if held.shape != (self.rows,):
+            raise ValueError(f"a write held for the rows of a cache of {self.rows} rows holds them all, "
+                             f"got a hold of shape {held.shape}")
+        owners = held if rows is None else held[jnp.clip(rows, 0, self.rows - 1)] & (rows < self.rows)
+        return jnp.where(owners.reshape(*owners.shape, *(1,) * (positions.ndim - owners.ndim)), -1, positions)
+
     def _write(self, name: str, write) -> None:
         """The leaf `name` rewritten by `write(buffer, layer)`: the layer's own buffer with `layer` None,
         or its run's bank and the layer (`Banked`), which `write` writes at the layer in place, so a
@@ -1124,7 +1153,9 @@ class KVStore:
             self._put(name, placed_like(held, write(fetched(held) if on_host(held) else held, None)))
 
     def write(self, key: jax.Array, value: jax.Array, positions: jax.Array) -> None:
-        """Store `key` and `value` at `positions`, `value` once where it is the keys (`payloads`)."""
+        """Store `key` and `value` at `positions`, `value` once where it is the keys (`payloads`), a held
+        row's none (`holding`)."""
+        positions = self._unheld(positions)
         encoded = self._encoded(key, value)
         for (name, scale_name), stored, scale in encoded:
             self._write(name, functools.partial(self._written, values=stored, positions=positions))
@@ -1213,9 +1244,9 @@ class KVStore:
 
     def write_slots(self, name: str, values: jax.Array, positions: jax.Array) -> None:
         """Keep the tokens' `values` `[rows, tokens]` of the one-head leaf `name` (`PLACES`, `DOCUMENTS`,
-        a `GROUPS` field's) at their slots `positions`, where their keys go."""
+        a `GROUPS` field's) at their slots `positions`, where their keys go, a held row's none (`holding`)."""
         self._write(name, functools.partial(self._written, values=values[..., None].astype(jnp.int32),
-                                            positions=positions))
+                                            positions=self._unheld(positions)))
 
     def read_places(self) -> jax.Array:
         """Every slot's kept place, `[rows, capacity]`."""
@@ -1244,8 +1275,10 @@ class KVStore:
                     ) -> None:
         """Keep `values` `[rows, tokens, *shape]` of the slot leaf `name` (`SlotLeaf`) at each row's
         `entries` `[rows, tokens]` (a slot's, or its run's: `slot // per`), of `rows` `[rows]` where given (a
-        mixed call's, one group of pages), else of every row in order; -1 drops. A dense leaf's by the rows'
-        own scatter (`write_cache`), a paged one's in its row's pages."""
+        mixed call's, one group of pages), else of every row in order; -1 drops, as does a held row's
+        (`holding`). A dense leaf's by the rows' own scatter (`write_cache`), a paged one's in its row's
+        pages."""
+        entries = self._unheld(entries, rows)
         if self.layout.page_size is None:
             if rows is None:
                 self._write(name, lambda buffer, layer: write_cache(buffer, values, entries, layer))
@@ -1331,8 +1364,9 @@ class KVStore:
         (`dew.nn.inputs.Admitted`). A token whose row is past the cache's rows,
         or whose slot is -1, is dropped. Keys take the cache's rotation and a
         quantized cache's codes and scales, as `write` stores them; a paged
-        pool must have one group, as the mixed call requires.
+        pool must have one group, as the mixed call requires. A held row's tokens write none (`holding`).
         """
+        positions = self._unheld(positions, rows)
         encoded = self._encoded(key, value)
         leaves = [(name, stored) for (name, _), stored, _ in encoded]
         scales = [(scale_name, scale) for (_, scale_name), _, scale in encoded if scale is not None]
@@ -2254,8 +2288,7 @@ class AdmittedRows:
 
     def token_rows(self) -> jax.Array:
         """Each of the call's tokens' cache row `[rows + A * W]`: a decoding row's own, a piece's its slot
-        (`Admitted.slots`), where its writes go (`KVStore.write_tokens`) and a retention restores them
-        from (`written_slots`)."""
+        (`Admitted.slots`), where its writes go (`KVStore.write_tokens`)."""
         return jnp.concatenate([jnp.arange(self.rows), jnp.repeat(self.admitted.slots, self.width)])
 
     def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:

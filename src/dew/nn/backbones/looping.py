@@ -56,7 +56,8 @@ from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, Span
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
-from ..kv_retention import CallTokens, kept_rows
+from ..kv_cache import holding
+from ..kv_retention import kept_rows
 from ..moe import passed_with
 from ..pass_rules import (
     MemoryBank,
@@ -1591,8 +1592,10 @@ class _Passes:
 
         def run(module, state, *, step, rows, normed, theta=None):
             carry, left = state
-            return self.stopped_pass(module, carry, left, step=step, normed=normed if normed_output else None,
-                                     rows=rows, theta=theta)
+            # Under a cache, each row that exited at a pass before writes none of this one's entries.
+            with holding(None if chosen is None else stopping.exited[:, 0]):
+                return self.stopped_pass(module, carry, left, step=step,
+                                         normed=normed if normed_output else None, rows=rows, theta=theta)
 
         def exiting(module, state, *, step):
             (x, _), _ = state
@@ -1609,11 +1612,13 @@ class _Passes:
 
         def ran(state):
             # The publications the pass left, which its exit's coda reads (`exit_of`), and under a cache the
-            # block's entries each row's exiting pass leaves.
+            # block's entries each row's exiting pass leaves (its rows' own; no store's entry of a row the
+            # pass held, `kv_retention.kept_rows`): one cache beside the working one, never one a pass (row
+            # 13059).
             nonlocal chosen
             _, self.left = state
             if chosen is not None:
-                chosen = self.kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0], x.shape[:2])
+                chosen = kept_rows(chosen, self.block_cache(model), stopping.exited[:, 0])
 
         state = ((x, bank), self.left)
         # The passes after the stop's first read under one scan (`stop_scanned`), but where a pass's writes
@@ -1702,21 +1707,6 @@ class _Passes:
         return jax.tree.map(lambda leaf: leaf, {
             name: value for name, value in module.variables.get('cache', {}).items()
             if (run := group_layers(name)) is not None and first <= run.start and run.stop <= end})
-
-    def kept_rows(self, chosen: dict, latest: dict, exited: jax.Array, tokens: tuple[int, int]) -> dict:
-        """The block cache each row's own last pass leaves (its exiting pass, `exit_choice`, one pass a row
-        under `exit_by='row'`; the last its count reaches over a cache its passes share,
-        `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
-        already `exited` (or past their count), `latest`'s, this pass's, for the rest, a pool of pages at the
-        slots the call's `tokens` `[B, S]` of those rows took (`kv_retention.kept_rows`, a slot leaf's at the
-        entries they wrote as the model's cache states them); a later call's tokens read each earlier row's
-        last pass's keys, values and states. One cache beside the working one, never one a pass (row
-        13059)."""
-        metadata = self.inputs.get('attention_metadata')
-        call = CallTokens(tokens, self.valid, None if metadata is None else metadata.admitted,
-                          self.model.kv_cache.groups)
-        return kept_rows(chosen, latest, exited, None if self.shared is None else self.shared.entering, call,
-                         functools.partial(self.model.cache_spec, tokens[0]))
 
     def own_view(self, step: int):
         first, end = self.span
