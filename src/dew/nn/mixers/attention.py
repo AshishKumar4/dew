@@ -354,8 +354,11 @@ def fork_anchor(written: jax.Array, documents: jax.Array) -> tuple[jax.Array, ja
 def dense_visibility(mask, documents, causal: bool, window: int | None, valid, runs, places, key_places,
                      queries: int, keys: int, chunk: int | None, *, block_groups=None,
                      image_groups=None, query_slots=None) -> jax.Array:
-    """Materialize `[B, 1, queries, keys]` visibility mask, intersecting optional `chunk` blocks."""
-    counted = (places, key_places) if runs is not None else None if valid is None else places
+    """Materialize `[B, 1, queries, keys]` visibility mask, intersecting optional `chunk` blocks: a call's
+    own places (`places`) count its keys where they are its queries, a cached call's keys theirs
+    (`key_places`, its cache's slots past its queries)."""
+    own = places if queries == keys else (places, key_places)
+    counted = (places, key_places) if runs is not None else None if valid is None else own
     seen = visibility_mask(queries, keys, causal, window, mask, documents, block_groups=block_groups,
                            image_groups=image_groups, key_valid=valid, key_runs=runs, places=counted,
                            query_slots=query_slots)
