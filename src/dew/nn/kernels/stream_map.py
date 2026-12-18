@@ -87,8 +87,9 @@ def _per_shard(reverse, operands, axes, rows, gradient: bool) -> tuple[jax.Array
 
     rowed = place(*entries, None, None)
     specs = (rowed, place(*entries, None), place(*entries), place())
-    made = manual_map(local, specs, (rowed, place()) if gradient else (rowed,))(streams, scaled, coeff, table)
-    dstreams, dtable = made if gradient else (made[0], None)
+    dstreams, *summed = manual_map(local, specs, (rowed, place()) if gradient else (rowed,))(
+        streams, scaled, coeff, table)
+    dtable = summed[0] if summed else None
     return (dstreams if given is None else jax.sharding.reshard(dstreams, given)), dtable
 
 
