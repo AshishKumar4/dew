@@ -135,6 +135,7 @@ __all__ = [
     "TimeScaled",
     "TokenModel",
     "TritonGemm",
+    "VisitDrafting",
     "VocabularyRows",
     "label_logits",
 ]
@@ -1551,6 +1552,13 @@ class BlockDrafting(Protocol):
 
     @property
     def drafts_blocks(self) -> bool: ...
+
+
+@runtime_checkable
+class VisitDrafting(Protocol):
+    """A looped decoder whose block drafter reads the visits its loop's passes record (a Markov block
+    drafter's, `dew.nn.block_draft`), apart from `BlockDrafting`, which a drafter of no loop (DSpark's)
+    meets without it (row 17708: required there, it refused every such drafter)."""
 
     @property
     def drafted_passes(self) -> int:

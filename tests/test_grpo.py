@@ -518,7 +518,9 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
 def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     """A session's calls recording their sampler's heads (`Draw.head_ids`, `head_log_probs`) pack them at
     their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a
-    head of another size than its id's tokens, or an id of no mass holding a probability, is refused."""
+    head of another size than its id's tokens, or an id of no mass holding a probability, is refused. A pack
+    of none but sessions its truncation masks keeps the heads' columns, of no mass, as a trainable pack's of
+    the same shapes (row 17700: it dropped them, and score centering refused the batch)."""
     from dew.objectives.rl.sessions import Call, Session, Status, pack
 
     heads = ((3, 5, -1), (7, 2, 1))
@@ -530,6 +532,11 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     np.testing.assert_array_equal(packed[HEAD_LOG_PROBS_KEY][0][sampled], np.asarray(logs, np.float32))
     assert (packed[HEAD_IDS_KEY][0][~sampled] == -1).all()
     assert np.isneginf(packed[HEAD_LOG_PROBS_KEY][0][~sampled]).all()
+    masked = pack([Session("t", "g", 0, 0, (call,), Status.TRUNCATED, 1.0)], 8, rows=1, truncation="mask")
+    assert not np.asarray(masked[RESPONSE_MASK_KEY]).any()
+    assert {key: np.shape(value) for key, value in masked.items()} == {
+        key: np.shape(value) for key, value in packed.items()}
+    assert (masked[HEAD_IDS_KEY] == -1).all() and np.isneginf(masked[HEAD_LOG_PROBS_KEY]).all()
     for wrong in ({"head_ids": heads[:1], "head_log_probs": logs[:1]},
                   {"head_ids": heads, "head_log_probs": ((-0.25, -1.5, -2.0), logs[1])}):
         with pytest.raises(ValueError):
