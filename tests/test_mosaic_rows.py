@@ -327,12 +327,27 @@ def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
     16566 C1: QuACK's cluster reduction of a wide row, read from device memory once; interpreted, it runs
     on one CTA, as the 65536-wide reduction checks); of more rows than a wave's pairs, its pairs one wave of
     the device's CTAs (a CTA a multiprocessor at that width, two a pair)."""
+    from dew.nn.kernels import launches
+    from dew.nn.kernels.templates import emission
+
     paired, ctas = _stores_across_a_pair(_totaled, chip)
     assert paired and ctas == 2 * 4, ctas
     with generation.assumed(chip):
         multiprocessors = generation.gpu_target().multiprocessors
     paired, ctas = _stores_across_a_pair(_totaled, chip, rows=4 * multiprocessors)
     assert paired and ctas <= multiprocessors, (ctas, multiprocessors)
+
+    # Emission counts both CTAs' halves of every row a pair walks, its rows many trips a pair: the pair's
+    # arithmetic, a step's times the steps, twice that of the same rows half as wide, which one CTA walks,
+    # never the once a pair's step counted alone gives (row 17654).
+    def counted(width: int) -> float:
+        with generation.assumed(chip):
+            rows = 8 * generation.gpu_target().multiprocessors
+            traced = launches.priced_trace(_totaled, jax.ShapeDtypeStruct((rows, width), jnp.float32))
+            (_, launched), = emission.launched_kernels(traced.jaxpr) or ()
+        return launched.work.operations + launched.work.flops
+
+    assert counted(65536) >= 1.5 * counted(32768), (counted(65536), counted(32768))
 
 
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])

@@ -1216,9 +1216,13 @@ class RmsBackward(_Relieved):
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
         # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count). An ungated one-row launch's
-        # programs those its multiprocessors hold (`_resident`), whatever width the walk refuses.
-        share = 4 * block * width / ROW_ELEMENTS
+        # whose share is a fraction of four (no shift by a negative count). A gated one's twice as many: its
+        # gate's input and cotangent held beside the norm's, four warps' threads held a linear attention's
+        # 128-wide gated rows' reverse, sixteen a program, past 128 registers on an H100 and a B300 (two CTAs
+        # of four warps a multiprocessor, an eighth of its warps), eight's within them (two of eight). An
+        # ungated one-row launch's programs those its multiprocessors hold (`_resident`), whatever width the
+        # walk refuses.
+        share = (4 if ungated else 8) * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         if block == 1 and ungated:
             programs = _resident(programs, warps, period, target)
