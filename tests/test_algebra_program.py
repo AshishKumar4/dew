@@ -271,6 +271,26 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
     assert unweighed == []
 
 
+def test_a_marked_span_called_twice_where_a_block_reads_its_calls_bindings_binds_at_each_call():
+    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) called at two sites of one
+    trace, within a block reading the calls its traces bind (`grouped_matmul.weighed`: their templates'
+    bindings, values of the trace that made them, which no held trace replays), binds at each: the block
+    reads two calls, each held trace made afresh there (`_cache.binding`)."""
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.kernels import gemm, generation, grouped_matmul
+
+    def spanned(x, w):
+        return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    span = derivatives.marked(Algebra(), spanned)
+    operands = (jnp.ones((128, 64), jnp.bfloat16), jnp.ones((64, 128), jnp.bfloat16))
+    with generation.assumed("sm90", interpreted=True), grouped_matmul.weighed() as calls:
+        jax.jit(lambda x, w: span(x, w) + span(x, w)).trace(*operands)
+        bound = len(calls)
+    assert bound == 2, bound
+
+
 @pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
 def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
     """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds

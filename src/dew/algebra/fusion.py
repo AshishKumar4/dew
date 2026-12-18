@@ -2429,6 +2429,8 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
     # A trial's trace held apart (`_cache.trial`): its launches certified nothing, which a program's must.
+    if _cache.binding():
+        return traced_once()
     key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, _cache.collectors_key())
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
