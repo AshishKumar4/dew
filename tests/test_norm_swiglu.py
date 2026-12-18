@@ -797,7 +797,17 @@ def _split_statistics(formed) -> list:
         parted_sides = tuple(map(parted, formed.sides))
         split.append(norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
                                                    implementation="xla"))
+    # The streams placed as the side holding their parts lies, each split as it was split.
+    held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
+    for sides, (written, _) in zip((featured_sides, parted_sides), split[-2:], strict=True):
+        assert _spec(written) == _spec(sides[formed.sides.index(held)].value), (_spec(written), sides)
     return split
+
+
+def _spec(x) -> tuple:
+    """`x`'s placement's partitions, one a dimension."""
+    spec = tuple(jax.typeof(x).sharding.spec)
+    return (*spec, *(None,) * (x.ndim - len(spec)))
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():

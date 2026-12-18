@@ -96,9 +96,11 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
     row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
     (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
-    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie;
-    `refused(why)` raised where a side follows no kind's axes, lies on none of the rows at its kind's extents,
+    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie, and
+    the streams placed as the side holding their parts lies; `refused(why)` raised where a side follows no kind's axes, lies on none of the rows at its kind's extents,
     or none holds a stream's parts."""
+    from dew.nn.sharding import placed_like
+
     if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -119,25 +121,24 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
 
     for _ in lead[:-1]:
         formed = jax.vmap(formed)
-    values = tuple(map(_parts_whole, (side.value for side in hook.sides), kinds))
-    if lead:
-        return formed(*values)
-    # One row, a leading axis of one beside the sides' own placement, dropped from the streams formed.
-    return formed(*(value[None] for value in values))[0]
+    values = tuple(map(_parts_whole, hook.sides))
+    # One row: a leading axis of one beside the sides' own placement, dropped from the streams formed.
+    streams = formed(*values) if lead else formed(*(value[None] for value in values))[0]
+    # Placed as the side holding the streams' parts lies (its parts split where they were split), as a
+    # launch's streams are each device's own (`_per_shard`'s kept parts).
+    return placed_like(streams, hook.sides[first].value)
 
 
-_PART_AXES = {"rows": (-2,), "values": (-1,), "pairs": (-2, -1), "tile": (), "value": ()}
-"""Each kind's axes a stream's parts lie along (`KINDS`), which `whole` reads a part at a time."""
-
-
-def _parts_whole(value: jax.Array, kind: str) -> jax.Array:
-    """`value`, a side of `kind`, whole along each axis its streams' parts lie along where an Explicit mesh
-    splits it (`sharding.whole_along`: no device holds a part another's split took), its features and rows
-    placed as they were."""
+def _parts_whole(side: Side) -> jax.Array:
+    """`side`'s value whole along each axis its streams' parts lie along (its `axes`' 'parts') where an
+    Explicit mesh splits it (`sharding.whole_along`: no device holds a part another's split took), its other
+    axes placed as they were."""
     from dew.nn.sharding import whole_along
 
-    for axis in _PART_AXES[kind]:
-        value = whole_along(value, value.ndim + axis)
+    value, unnamed = side.value, side.value.ndim - len(side.axes)
+    for at, axis in enumerate(side.axes):
+        if axis == "parts":
+            value = whole_along(value, unnamed + at)
     return value
 
 
