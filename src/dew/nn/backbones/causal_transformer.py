@@ -205,7 +205,7 @@ class CausalTransformer(LinearProducts):
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
     resident_seq_len: int | None = dataclasses.field(default=None, metadata={"record": False})
     """The capacity of the cache a narrower clone's cache merges into (`MixerContext.resident_seq_len`): an
-    admission's alone (`with_cache_capacity(..., merging=True)`, a server's prompt prefilled at its width
+    admission's alone (`with_merged_capacity`, a server's prompt prefilled at its width
     into its resident rows), no record's; None where the clone's cache is its own."""
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
@@ -1903,13 +1903,22 @@ class CausalTransformer(LinearProducts):
         return self.clone(kv_cache=layout)
 
     @nn.nowrap
-    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
+    def with_cache_capacity(self, capacity: int) -> Self:
         """`max_seq_len` is the cache size its layers read (`open_kv_cache`);
-        a learned position table it sized keeps its rows. `merging`: the clone's cache merges into this
-        model's own (a server's prompt prefilled at its width into its resident rows), whose geometry its
-        capacity-dependent leaves follow (`resident_seq_len`); otherwise its cache is its own."""
+        a learned position table it sized keeps its rows. Its cache is its own (`resident_seq_len` None)."""
+        return self._sized(capacity, None)
+
+    @nn.nowrap
+    def with_merged_capacity(self, capacity: int) -> Self:
+        """`with_cache_capacity` for a cache merging into this model's own (a server's prompt prefilled at
+        its width into its resident rows, `MergedCapacity`), whose geometry its capacity-dependent leaves
+        follow (`resident_seq_len`), where that cache is the wider."""
         own = self.resident_seq_len or self.max_seq_len
-        resident = own if merging and own > capacity else None
+        return self._sized(capacity, own if own > capacity else None)
+
+    @nn.nowrap
+    def _sized(self, capacity: int, resident: int | None) -> Self:
+        """This model at a cache of `capacity` slots merging into one of `resident` (None: its own)."""
         if self.position_embedding == 'learned' and self.position_embedding_size is None:
             return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len,
                               resident_seq_len=resident)
