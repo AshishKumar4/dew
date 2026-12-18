@@ -111,7 +111,10 @@ def _run(stated: Callable[[], CacheSpec] | None, path: tuple) -> int:
                          f"slots an entry) the cache's holders state, and this call states none")
     spec = stated()
     for key in path:
-        spec = spec.get(getattr(key, "key", key)) if isinstance(spec, Mapping) else None
+        if not (isinstance(spec, Mapping) and isinstance(key, jax.tree_util.DictKey)):
+            spec = None
+            break
+        spec = spec.get(key.key)
     if not isinstance(spec, Opened):
         raise ValueError(f"the cache's holders state no slot leaf at {jax.tree_util.keystr(path)}")
     return spec.per
