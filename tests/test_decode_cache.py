@@ -368,11 +368,11 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
     """A generation asking a looped decoder for a count of its passes (`generate`'s `loop_passes`) none of its
     loop's whole counts from one to its passes (none, one past them, a fraction, a JAX float, a prompt's own
     among them) is refused as it is asked, and a server's request so; a server's request for every pass runs
-    the loop as one that asks none does, over one cache its passes share in a pool of pages too, whose
-    fewer passes are refused at the request; an Euler loop's every pass, which no count given per call runs,
-    generates as none asked, its fewer refused (row 17291's review: a count of none ran the first pass, one
-    past the loop's ran every pass, a fraction was cut to a whole one, and a request for every pass over a
-    paged shared cache, or of an Euler loop, was refused)."""
+    the loop as one that asks none does, over one cache its passes share in a pool of pages too; an Euler
+    loop's every pass, which no count given per call runs, generates as none asked, its fewer refused (row
+    17291's review: a count of none ran the first pass, one past the loop's ran every pass, a fraction was
+    cut to a whole one, and a request for every pass over a paged shared cache, or of an Euler loop, was
+    refused)."""
     from dew.inference import TextGeneration
     from dew.inference.serving import PagedKV, Server
     from dew.sampling import Sampling, generate
@@ -396,9 +396,6 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
         for asked in (0, 4):
             with pytest.raises(ValueError):
                 server.submit(np.asarray(prompts[0]), 4, key=0, loop_passes=asked)
-        if shared:
-            with pytest.raises(ValueError):
-                server.submit(np.asarray(prompts[0]), 4, key=0, loop_passes=2)
     # An Euler loop, which no count given per call runs: every pass asked is the loop's own, fewer refused.
     damped = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
                                loop=Loop(3, layers=(0, 2), step_norm=False, euler=True))
@@ -412,13 +409,17 @@ def test_a_count_of_passes_outside_its_loops_whole_counts_is_refused_as_it_is_as
             generate(damped, params, prompts, 3, key=jax.random.key(0), sampling=greedy, loop_passes=asked)
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["its own caches", "one cache its passes share"])
 @pytest.mark.parametrize("cache", ["dense", "paged"])
-def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(cache):
+def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(cache, shared):
     """A server of a looped decoder draws each request at the count of its loop's passes the request gives
     (`Server.submit`'s `loop_passes`), every pass where it gives none, as `generate` draws each row at its
     own: requests at other counts side by side over a dense cache, whose admitting step runs every slot's
     token and the prompts in one row, each token at its row's count, and over a pool of pages; a later
-    round at other counts on the one program its first count compiled (row 17291)."""
+    round at other counts on the one program its first count compiled (row 17291). Over one cache its
+    passes share too, each row's last pass's entries kept at its tokens' slots, through the pages its table
+    names over a pool (`kv_retention.kept_rows`; row 17480: a pool of pages kept no row's own, and a fewer
+    count was refused at the request)."""
     from steady_state import steady_state
 
     from dew.inference import TextGeneration
@@ -427,7 +428,7 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     from dew.sampling import Sampling, generate
 
     model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
-                              loop=Loop(3, layers=(0, 2), step_norm=False))
+                              loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=shared))
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompts)
     greedy = Sampling(temperature=0.0)
@@ -449,3 +450,59 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     with steady_state(allow=("host_to_device", "device_to_host")):
         later = served((2, 1))
     np.testing.assert_array_equal(later, generated((2, 1)))
+
+
+def test_a_count_over_a_paged_qsa_pool_its_passes_share_generates_as_over_a_dense_cache():
+    """A looped QSA decoder whose passes share one cache (`Loop.shared_cache`), generating each prompt at its
+    own count of passes over a pool of pages, on the device or in host memory, draws the tokens it draws over
+    a dense cache: each row's last pass's raw index keys kept at its tokens' slots and its compressed windows
+    at the entries its tokens closed, as the model's cache states their runs (`kv_retention.kept_rows`,
+    `Opened.per`; row 17480's review: a window's entry was restored at a slot's place, then a slot leaf's
+    whole pages a token)."""
+    from dew.nn.kernels import generation
+    from dew.nn.kv_cache import KVCache
+    from dew.sampling import Sampling, generate
+
+    kinds = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
+        "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 2, "indexer_compress_ratio": 2}}}}
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, num_kv_heads=2,
+                              dtype="float32", layer_types=("full_attention",) * 3, kinds=kinds,
+                              loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    for offloaded in (False, True):
+        paged = model.with_kv_cache(KVCache(page_size=4, offloaded=offloaded))
+        with generation.chosen(paged_decode="gathered", layer_scan="scanned" if offloaded else "plain"):
+            for counts in ([1, 3], [3, 2]):
+                drawn = [np.asarray(generate(held, params, prompts, 6, key=jax.random.key(0),
+                                             sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
+                         for held in (model, paged)]
+                np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=f"{counts}, offloaded={offloaded}")
+
+
+def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_cache():
+    """A looped decoder whose passes share one cache (`Loop.shared_cache`), generating each prompt at its own
+    count of passes (`generate`'s `loop_passes`) over a pool of pages (`KVCache(page_size=...)`), draws the
+    tokens it draws over a dense cache: each row's last pass's keys and values kept at its tokens' slots,
+    through the pages its table names (`kv_retention.kept_rows`), which a later pass entering the cache as the
+    first pass found it writes no row past its count of (row 17480: a pool of pages kept no row's own, and
+    the count was refused over one); and so does one over a pool in host memory under a scan of its layers
+    (`KVCache.offloaded`), each token's page moved alone (its review: every pool crossed whole)."""
+    from dew.nn.kernels import generation
+    from dew.nn.kv_cache import KVCache
+    from dew.sampling import Sampling, generate
+
+    model = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3}, dtype="float32",
+                              loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    for offloaded in (False, True):
+        paged = model.with_kv_cache(KVCache(page_size=4, offloaded=offloaded))
+        # The paged decode reads its gathered rows through the layer's attention, the dense cache's
+        # arithmetic; the offloaded pool lies in its run's bank.
+        with generation.chosen(paged_decode="gathered", layer_scan="scanned" if offloaded else "plain"):
+            for counts in ([1, 3], [2, 1]):
+                drawn = [np.asarray(generate(held, params, prompts, 6, key=jax.random.key(0),
+                                             sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
+                         for held in (model, paged)]
+                np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=f"{counts}, offloaded={offloaded}")
