@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 
 from . import tuning
-from .templates.hooks import Hook
+from .templates.hooks import Hook, Side
 
 if TYPE_CHECKING:
     from .templates import rows as row_engine
@@ -90,14 +90,15 @@ def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, wi
 
 def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     """The streams `[..., parts, width]` `hook` forms (`fn(*reads)` the streams' `parts` tiles) of its sides
-    read whole on their own axes, as a launch's tiles read them (`Formed.whole`): a stream's parts each
+    read whole on their own axes, as a launch's tiles read them (`Formed`'s): a stream's parts each
     `[rows, width]`, a value a row a part `[rows, 1]` each (a pair's `tiles[j][k]`), a row's columns as they
     lie, a value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows'
     last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
     row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
-    (a mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a
-    side follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's
-    parts."""
+    (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
+    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie, and
+    the streams' parts split again as they were (`_parts_placed`); `refused(why)` raised where a side follows
+    no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
     if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -118,10 +119,47 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
 
     for _ in lead[:-1]:
         formed = jax.vmap(formed)
-    if lead:
-        return formed(*(side.value for side in hook.sides))
-    # One row, a leading axis of one beside the sides' own placement, dropped from the streams formed.
-    return formed(*(side.value[None] for side in hook.sides))[0]
+    values = tuple(map(_parts_whole, hook.sides))
+    # One row: a leading axis of one beside the sides' own placement, dropped from the streams formed.
+    streams = formed(*values) if lead else formed(*(value[None] for value in values))[0]
+    return _parts_placed(streams, hook.sides[first])
+
+
+def _parts_placed(streams: jax.Array, held: Side) -> jax.Array:
+    """`streams`, formed of sides read a part whole (`_parts_whole`), their parts axis split again as `held`
+    (the side holding their parts) split it, as a launch's streams are each device's own parts
+    (`_per_shard`'s kept parts): over each of its mesh axes, in their order, that no other axis of the
+    streams took as their forming placed them (a branch's features split, say)."""
+    from dew.mesh import mesh_axes
+    from dew.nn.sharding import explicit_spec
+
+    if (placed := explicit_spec(held.value)) is None:
+        return streams
+    split = placed.spec[held.value.ndim - len(held.axes) + held.axes.index("parts")]
+    formed = explicit_spec(streams)
+    entries: list[str | tuple[str, ...] | None] = (
+        [None] * streams.ndim if formed is None else list(formed.spec))
+    used = {axis for entry in entries for axis in mesh_axes(entry)}
+    # Each of the parts' mesh axes no other axis of the streams took, in its order.
+    free = tuple(axis for axis in mesh_axes(split) if axis not in used)
+    if not free:
+        return streams
+    entries[-2] = free[0] if len(free) == 1 else free
+    return jax.sharding.reshard(streams, jax.sharding.NamedSharding(placed.mesh,
+                                                                   jax.sharding.PartitionSpec(*entries)))
+
+
+def _parts_whole(side: Side) -> jax.Array:
+    """`side`'s value whole along each axis its streams' parts lie along (its `axes`' 'parts') where an
+    Explicit mesh splits it (`sharding.whole_along`: no device holds a part another's split took), its other
+    axes placed as they were."""
+    from dew.nn.sharding import whole_along
+
+    value, unnamed = side.value, side.value.ndim - len(side.axes)
+    for at, axis in enumerate(side.axes):
+        if axis == "parts":
+            value = whole_along(value, unnamed + at)
+    return value
 
 
 def grouped(kinds: Sequence[str], parts: int, reads: Sequence) -> tuple:
@@ -221,6 +259,12 @@ type Stored = str | Tile
 def layout(stored: Stored) -> Tile:
     """`stored` as its layout: a dtype's its `Tile`."""
     return stored if isinstance(stored, Tile) else Tile(jnp.dtype(stored).name)
+
+
+def layouts(stored_as: Sequence[Stored]) -> tuple[Tile, ...]:
+    """Each of `stored_as` as its layout (`layout`): the one form a row launch's call states its outputs in,
+    so a dtype and its `Tile` key one launch (row 17678)."""
+    return tuple(map(layout, stored_as))
 
 
 def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
@@ -360,17 +404,6 @@ class Formed:
         return tuple(self.fn(*(jax.tree.map(lambda leaf, dtype=self.dtypes[at]: leaf.astype(dtype), given[at])
                                for at in range(len(self.kinds)))))
 
-    def whole(self, *arrays):
-        """The streams `[rows, parts, width]` the launch forms of its laid operands `arrays` (`formed_sides`),
-        each read whole as the launch reads its tiles: a part's columns, a value a row `[rows, 1]`."""
-        def read(array, role):
-            if role == "rows":
-                return tuple(jnp.split(array, self.parts, axis=1))
-            if role == "values":
-                return tuple(array[:, part, None] for part in range(self.parts))
-            return array[:, None] if array.ndim == 1 else array
-        return jnp.stack(self(*map(read, arrays, self.roles)), axis=1)
-
 
 def taken(formed) -> Formed:
     """The `Formed` a launch takes as `formed`, itself or the source of its prepared form
@@ -422,5 +455,10 @@ def formed_sides(hook: Hook, lead: tuple[int, ...], parts: int,
     formed = Formed(hook.fn, kinds, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides), "float32",
                     parts, first)
     operands_laid = tuple(each for at in formed.order for each in groups[at])
-    dtype = jax.eval_shape(formed.whole, *operands_laid).dtype
+    # The streams' dtype as the mix forms them on a launch's tiles (`whole`'s, its one reading of the sides).
+    def streams(*values):
+        return whole(Hook(hook.fn, tuple(Side(value, side.axes) for value, side in zip(values, hook.sides,
+                                                                                     strict=True))), refused)
+
+    dtype = jax.eval_shape(streams, *(side.value for side in hook.sides)).dtype
     return dataclasses.replace(formed, dtype=jnp.dtype(dtype).name), operands_laid
