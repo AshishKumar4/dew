@@ -36,6 +36,7 @@ from dew.nn.kernels.templates.attention import (
     KeySpans,
     Kind,
     Split,
+    accurate_form,
     anchor_multipliers,
     by_power,
     head_width,
@@ -372,13 +373,13 @@ def _walk_plan(query: jax.Array | jax.ShapeDtypeStruct, key: jax.Array | jax.Sha
                value: jax.Array | jax.ShapeDtypeStruct, spans: KeySpans, hooks: Hooks, *,
                scale: float, natural: bool, tiles: Tiles, family: mosaic.Family, subtracted: bool = False,
                scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True,
-               rescued: bool = True) -> _WalkPlan:
+               rescued: bool = True, accurate: bool | None = None) -> _WalkPlan:
     """Fold spec, prescale power, active geometry, and padded extents for a forward walk (`_prepared`)."""
     weights = query.dtype if scales is not None else value.dtype
     spec, taken = folded_form(
         spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
         width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score.fn,
-        subtracted=subtracted, excluded=spans.excluded, rescued=rescued,
+        subtracted=subtracted, excluded=spans.excluded, rescued=rescued, accurate=accurate,
         # A quantized model's codes and values, each at most 127, sum far within fp32.
         headroom=scaled and hooks.rounds is None and algebra.headroom(weights),
         initial=hooks.initial is not None, rounds=hooks.rounds,
@@ -405,7 +406,7 @@ def scales_into(scaled_op, scaled_config: Tiles, query, key, value, spans: KeySp
         return False
     plan = _walk_plan(query, key, value, spans, hooks, scale=scaled_op.scale, natural=scaled_op.natural,
                       tiles=scaled_config, family=scaled_family, subtracted=scaled_op.subtracted,
-                      scales=scales, scaled=True)
+                      scales=scales, scaled=True, accurate=scaled_op.accurate)
     if not plan.admits_in_place(scaled_config, hooks, scaled_op.out_dtype):
         return False
     if plan.spec.reaches and not scaled_op.rewalks_in_place(scaled_family, scaled_config, query, value,
@@ -480,7 +481,8 @@ def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeyS
                  flagged: bool = False, scales: tuple[jax.Array, jax.Array] | None = None,
                  parts: int = 1, scaled: bool = True, counts: bool = True,
                  registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
-                 tmem_columns: int | None = None, products: tuple | None = None, rescued: bool = True):
+                 tmem_columns: int | None = None, products: tuple | None = None, rescued: bool = True,
+                 accurate: bool | None = None):
     """Bind the call once. Each form uses its own tiles, scale and span map."""
     training = residuals is Kept.SPLIT
     rows = residuals is Kept.OUTPUT
@@ -493,7 +495,7 @@ def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeyS
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
         table=None if training else table, subtracted=not training and subtracted, scales=scales,
-        scaled=scaled, allow_unpadded_query=not training and parts == 1, rescued=rescued)
+        scaled=scaled, allow_unpadded_query=not training and parts == 1, rescued=rescued, accurate=accurate)
     spec = dataclasses.replace(spec, kept_rows=training or rows)
     paged = (None if call.table is None or call.page is None
              else paged_reads(call.table, call.page, tiles.block_k))
@@ -744,7 +746,7 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
               scale: float, natural: bool, tiles: Tiles, family: mosaic.Family,
               table: jax.Array | None = None, subtracted: bool = False,
               scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True,
-              allow_unpadded_query: bool = False, rescued: bool = True):
+              allow_unpadded_query: bool = False, rescued: bool = True, accurate: bool | None = None):
     """Validate, pad, and prepare `(call, spec, operands, (spans, hooked), taken, hooks)` for a walk."""
     if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=False, family=family):
         raise NotImplementedError(reason)
@@ -759,7 +761,8 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         hooks = dataclasses.replace(hooks, query=NO_HOOK)
     # Keep padded `query` unscaled until `_rewalked` chooses in-kernel (`powered_in_kernel`) vs XLA scaling.
     plan = _walk_plan(query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles,
-                      family=family, subtracted=subtracted, scales=scales, scaled=scaled, rescued=rescued)
+                      family=family, subtracted=subtracted, scales=scales, scaled=scaled, rescued=rescued,
+                      accurate=accurate)
     spec, taken, geometry = plan.spec, plan.taken, plan.geometry
     pad_query = not (allow_unpadded_query and _unpadded_query(query, hooks, plan, family, unit))
     call = padding_for(family)(query, key, value, spans, hooks, geometry.key_multiple, table,
@@ -781,17 +784,21 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
 
 
 def folded_form(form: str, keys: int, *, ids: bool, dtype, width: int, scale: float | None, natural: bool,
-                score_mod, subtracted: bool, **fields) -> tuple[algebra.Forward, float]:
+                score_mod, subtracted: bool, accurate: bool | None = None,
+                **fields) -> tuple[algebra.Forward, float]:
     """A forward's form (`algebra.Forward`, `fields` its others) at the scale its launch takes, and the power
     of two (`prescale`'s) it took into that scale, 1 where it takes none: a call every row of which sees a
     key ('full', 'causal') whose fold is no subtracted one (a decode step's scales its own raw products,
     `algebra.Forward.subtracted`) takes it, its prescale the rest. Shared by launch (`_prepared`), planning
-    (`MosaicForward._unrewalked`), and decode merges (`attention_decode._spec`) so scales agree."""
+    (`MosaicForward._unrewalked`), and decode merges (`attention_decode._spec`) so scales agree. Its
+    accurate form (`algebra.Forward.accurate`) the call's, `accurate` as the call resolved it at its boundary
+    (`MosaicForward.accurate`), else the run's: never its rescue's or its staged operands' dtype."""
     power, factor = prescale(dtype, width, scale)
     folding = algebra.folds(factor, power, natural=natural, score_mod=score_mod)
     taken = power if folding and form != "spans" and not subtracted and score_mod is None else 1.0
     return algebra.Forward(form, keys, ids=ids, scale=factor * taken, score_mod=score_mod, natural=natural,
-                           prescale=power / taken, subtracted=subtracted, **fields), taken
+                           prescale=power / taken, subtracted=subtracted, accurate=accurate_form(accurate),
+                           **fields), taken
 
 
 def _rewalked(spec: algebra.Forward, form: algebra.Forward, query: jax.Array, taken: float, hooks: Hooks,

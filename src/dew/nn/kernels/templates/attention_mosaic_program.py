@@ -53,6 +53,7 @@ from dew.nn.kernels.templates.attention import (
     KeySpans,
     Kind,
     PaddedCall,
+    accurate_form,
     band_origins_of,
     bits_block_map,
     bits_readers,
@@ -404,9 +405,7 @@ def rescues(dtype, accurate: bool | None = None) -> bool:
     (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
     explicit flag `attention_route.run_forms` resolved), else the run's (`generation.numerics`), or of fp32
     operands."""
-    if accurate is None:
-        accurate = generation.numerics().forms == "accurate"
-    return accurate or jnp.dtype(dtype).itemsize > 2
+    return accurate_form(accurate) or jnp.dtype(dtype).itemsize > 2
 
 
 @functools.lru_cache(maxsize=4096)
