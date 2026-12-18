@@ -1181,6 +1181,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
         literals=lits, expected_roots=exp, verdict_writable_dir=str(store_root),
     )
     assert solved["verdict_telemetry"]["solved"] >= 1
+    assert solved["verdict_telemetry"]["write_failed"] == 0
     bin_files = sorted(verdicts_dir.glob("*.bin"))
     assert len(bin_files) == solved["verdict_telemetry"]["solved"]
     assert all(_rime.algebra_store_verify_verdict_file(p.stem, str(p)) for p in bin_files)
@@ -1212,6 +1213,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
         literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_sub_root),
     )
     assert res_linked_sub["verdict_telemetry"]["refused"] >= 1
+    assert res_linked_sub["verdict_telemetry"]["write_failed"] >= 1
     assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
     # 2) Linked configured store root ABOVE a real `verdicts/` subdir is also refused consistently.
     linked_store_root = tmp_path / "linked_store_root"
@@ -1223,6 +1225,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
         literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_store_root),
     )
     assert res_linked_root["verdict_telemetry"]["refused"] >= 1
+    assert res_linked_root["verdict_telemetry"]["write_failed"] >= 1
     assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_root_bin))
     assert sentinel_file.read_bytes() == bin_raw
     assert sorted(p.name for p in sentinel_dir.iterdir()) == [bin_path.name]

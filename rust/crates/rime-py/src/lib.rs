@@ -19,7 +19,7 @@ use rime_canon::region::{
 use rime_facts::{AssemblerFingerprint, TargetSm};
 use rime_ffi::bundle::{
     BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
-    parse_digest_hex,
+    LaunchRecord, parse_digest_hex,
 };
 use rime_ffi::handler::{
     CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME, probe_snapshot, reset_probe_counters,
@@ -684,6 +684,24 @@ fn install_schedule_ref(schedule_key_hex: &str, image_digest_hex: &str) -> PyRes
     registry::install_schedule_ref(&sched, &digest).map_err(val_err)
 }
 
+fn launch_record_to_py_dict<'py>(
+    py: Python<'py>,
+    record: &LaunchRecord,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ed = PyDict::new(py);
+    ed.set_item("image_digest", to_hex(&record.image_digest))?;
+    ed.set_item("cubin_digest", to_hex(&record.cubin_digest))?;
+    ed.set_item("recipe_key", to_hex(&record.recipe_key))?;
+    ed.set_item("target_sm", record.target_sm.to_string())?;
+    ed.set_item("entry_symbol", &record.entry_symbol)?;
+    ed.set_item("smem_bytes", record.smem_bytes)?;
+    ed.set_item("reg_count", record.reg_count)?;
+    ed.set_item("frame_bytes", record.frame_bytes)?;
+    ed.set_item("uses_pdl", record.uses_pdl)?;
+    ed.set_item("required_features", record.required_features)?;
+    Ok(ed)
+}
+
 /// Resolves a verified `ImageEntry` from a compiler-free `schedule_key` without invoking `ptxas`.
 /// Returns `None` on clean miss, a verified `BundleEntryDict` on hit, or raises on tamper/missing blob.
 #[pyfunction]
@@ -695,18 +713,7 @@ fn lookup_schedule_ref_verified<'py>(
     let Some(entry) = registry::lookup_schedule_ref_verified(&sched).map_err(val_err)? else {
         return Ok(None);
     };
-    let ed = PyDict::new(py);
-    ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
-    ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
-    ed.set_item("recipe_key", to_hex(&entry.record.recipe_key))?;
-    ed.set_item("target_sm", entry.record.target_sm.to_string())?;
-    ed.set_item("entry_symbol", &entry.record.entry_symbol)?;
-    ed.set_item("smem_bytes", entry.record.smem_bytes)?;
-    ed.set_item("reg_count", entry.record.reg_count)?;
-    ed.set_item("frame_bytes", entry.record.frame_bytes)?;
-    ed.set_item("uses_pdl", entry.record.uses_pdl)?;
-    ed.set_item("required_features", entry.record.required_features)?;
-    Ok(Some(ed))
+    Ok(Some(launch_record_to_py_dict(py, &entry.record)?))
 }
 
 /// Exports a deduplicated atomic `KernelBundle` (exact multiplicity == 1 per digest) as bytes.
@@ -729,6 +736,22 @@ fn install_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<usize> {
     registry::install_bundle_bytes(bundle_bytes).map_err(val_err)
 }
 
+/// Decodes, verifies EVERY blob digest + ELF64 header, and atomically installs a `KernelBundle`
+/// in one pass, returning `(schema_version, entries)` with each entry's verified metadata.
+#[pyfunction]
+fn install_kernel_bundle_entries<'py>(
+    py: Python<'py>,
+    bundle_bytes: &[u8],
+) -> PyResult<(u32, Bound<'py, pyo3::types::PyList>)> {
+    let (schema_version, records) =
+        registry::install_bundle_bytes_returning_records(bundle_bytes).map_err(val_err)?;
+    let list = pyo3::types::PyList::empty(py);
+    for record in &records {
+        list.append(launch_record_to_py_dict(py, record)?)?;
+    }
+    Ok((schema_version, list))
+}
+
 /// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entry_digests)`.
 #[pyfunction]
 fn inspect_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<(u32, Vec<String>)> {
@@ -747,18 +770,7 @@ fn inspect_kernel_bundle_entries<'py>(
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
     let list = pyo3::types::PyList::empty(py);
     for entry in bundle.entries().values() {
-        let ed = PyDict::new(py);
-        ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
-        ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
-        ed.set_item("recipe_key", to_hex(&entry.record.recipe_key))?;
-        ed.set_item("target_sm", entry.record.target_sm.to_string())?;
-        ed.set_item("entry_symbol", &entry.record.entry_symbol)?;
-        ed.set_item("smem_bytes", entry.record.smem_bytes)?;
-        ed.set_item("reg_count", entry.record.reg_count)?;
-        ed.set_item("frame_bytes", entry.record.frame_bytes)?;
-        ed.set_item("uses_pdl", entry.record.uses_pdl)?;
-        ed.set_item("required_features", entry.record.required_features)?;
-        list.append(ed)?;
+        list.append(launch_record_to_py_dict(py, &entry.record)?)?;
     }
     Ok((bundle.schema_version(), list))
 }
@@ -879,6 +891,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lookup_schedule_ref_verified, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(install_kernel_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(install_kernel_bundle_entries, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle_entries, m)?)?;
     m.add_function(wrap_pyfunction!(has_verified_image, m)?)?;

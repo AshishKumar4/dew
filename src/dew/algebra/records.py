@@ -39,10 +39,11 @@ protected statement keyed by its identity alone, so no equal one shares its span
 protected span's statics no statement holds, its declaration left out (`_called`). Each keeps its result
 right and loses work, so each is counted where the records are read."""
 
-VerdictOutcome = Literal["held", "solved", "refused", "unkeyable"]
+VerdictOutcome = Literal["held", "solved", "refused", "unkeyable", "write_failed"]
 """An exact extraction's integer program at its solve (`dew.algebra.extract`): its verdict read from the
 store, no solve made; solved, none held; solved again past a verdict the store held but refused (torn
-frame, wrong layout or width, or failed primal/DAG replay); or solved with no verdict keyed."""
+frame, wrong layout or width, or failed primal/DAG replay); solved with no verdict keyed; or solved
+validly while persisting the verdict into the writable store failed."""
 
 
 @dataclasses.dataclass

@@ -100,6 +100,8 @@ thread_local! {
     /// Run once by this thread's next `install_schedule_ref`, between its snapshot of the active
     /// cache and its commit.
     static BEFORE_REF_COMMIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Fails this thread's next ref write before rename, as a pre-rename IO failure would.
+    static FAIL_BEFORE_REF_WRITE: Cell<bool> = const { Cell::new(false) };
     /// Fails this thread's next ref write after its rename, as a failed directory sync would.
     static FAIL_AFTER_REF_WRITE: Cell<bool> = const { Cell::new(false) };
 }
@@ -353,6 +355,12 @@ fn commit_schedule_ref_in(
     image_digest: &[u8; 32],
 ) -> Result<(), FfiError> {
     withdraw_schedule_ref_backing(schedule_key);
+    #[cfg(test)]
+    if FAIL_BEFORE_REF_WRITE.with(|fail| fail.replace(false)) {
+        return Err(FfiError::CachePersist(
+            "injected failure before the ref's rename".into(),
+        ));
+    }
     persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
     #[cfg(test)]
     if FAIL_AFTER_REF_WRITE.with(|fail| fail.replace(false)) {
@@ -362,6 +370,33 @@ fn commit_schedule_ref_in(
     }
     mark_schedule_ref_backed(activation, *schedule_key, *image_digest);
     Ok(())
+}
+
+fn unmap_schedule_ref(schedule_key: &[u8; 32]) {
+    schedule_ref_table()
+        .write()
+        .expect("schedule ref table lock poisoned")
+        .remove(schedule_key);
+}
+
+/// Reconciles the process's in-memory schedule-ref mapping after a failed `commit_schedule_ref_in`
+/// under `REF_COMMITS`, distinguishing pre-rename failures (prior mapping stands) from post-rename
+/// failures such as a failed directory sync (the renamed digest is already visible to cold readers,
+/// so the warm mapping must adopt it without claiming durability rather than overwriting it back).
+fn reconcile_failed_schedule_ref_commit(
+    loc: &PersistentCacheLocation,
+    schedule_key: &[u8; 32],
+    attempted_digest: &[u8; 32],
+) {
+    match read_schedule_ref_in(loc, schedule_key) {
+        Ok(Some(visible)) if visible == *attempted_digest => {
+            map_schedule_ref(*schedule_key, visible);
+        }
+        Ok(Some(_)) | Ok(None) => {}
+        Err(_) => {
+            unmap_schedule_ref(schedule_key);
+        }
+    }
 }
 
 /// Whether `fname` beneath `loc` is a regular file holding exactly `expected`, read only.
@@ -432,8 +467,11 @@ pub fn install_schedule_ref(
         hook();
     }
     let _commit = ref_commit();
-    if let Some(ref activation) = activation {
-        commit_schedule_ref_in(activation, schedule_key, image_digest)?;
+    if let Some(ref activation) = activation
+        && let Err(err) = commit_schedule_ref_in(activation, schedule_key, image_digest)
+    {
+        reconcile_failed_schedule_ref_commit(&activation.loc, schedule_key, image_digest);
+        return Err(err);
     }
     map_schedule_ref(*schedule_key, *image_digest);
     Ok(())
@@ -555,9 +593,9 @@ fn resolve_in(
     ))))
 }
 
-fn insert_verified_bundle(bundle: KernelBundle) -> usize {
+fn insert_verified_bundle(bundle: KernelBundle) -> Vec<LaunchRecord> {
     let (cubins, entries) = bundle.into_parts();
-    let count = entries.len();
+    let mut records = Vec::with_capacity(entries.len());
     let mut interned: HashMap<[u8; 32], Arc<[u8]>> = HashMap::with_capacity(cubins.len());
     for (digest, cubin) in cubins {
         interned.insert(digest, intern_cubin(digest, cubin));
@@ -569,21 +607,33 @@ fn insert_verified_bundle(bundle: KernelBundle) -> usize {
                 .get(&entry.record.cubin_digest)
                 .expect("verified bundle cubin table covers every entry"),
         );
+        records.push(entry.record.clone());
         guard.insert(digest, Arc::new(entry));
     }
-    count
+    records
 }
 
 /// Verifies EVERY unique CUBIN and launch record in `bundle` once before atomically installing all.
 pub fn install_bundle(bundle: KernelBundle) -> Result<usize, FfiError> {
     bundle.verify()?;
-    Ok(insert_verified_bundle(bundle))
+    Ok(insert_verified_bundle(bundle).len())
+}
+
+/// Decodes and verifies raw bundle bytes once, atomically installs all entries, and returns
+/// `(schema_version, records)` so callers need no second decode/verify pass to inspect metadata.
+pub fn install_bundle_bytes_returning_records(
+    bytes: &[u8],
+) -> Result<(u32, Vec<LaunchRecord>), FfiError> {
+    let bundle = KernelBundle::decode_and_verify(bytes)?;
+    let version = bundle.schema_version();
+    let records = insert_verified_bundle(bundle);
+    Ok((version, records))
 }
 
 /// Decodes and verifies raw bundle bytes once, then atomically installs them.
 pub fn install_bundle_bytes(bytes: &[u8]) -> Result<usize, FfiError> {
-    let bundle = KernelBundle::decode_and_verify(bytes)?;
-    Ok(insert_verified_bundle(bundle))
+    let (_, records) = install_bundle_bytes_returning_records(bytes)?;
+    Ok(records.len())
 }
 
 /// The CUBIN `cubin_digest` names, as `loc` holds it: a CUBIN this process already interned is
@@ -1671,13 +1721,40 @@ mod tests {
         let d2 = install_entry(image_of(&cubin, 0x32, "rime_failed_kern")).unwrap();
         install_schedule_ref(&sched, &d1).unwrap();
 
-        // Publishing D2 renames its ref into place and then errs, as a failed directory sync
-        // would: the process still maps D1, and the root names D2.
+        let loc = persistent_location().expect("active persistent location");
+
+        // 1. Pre-rename failure: disk still holds D1, so cold and warm must both keep D1.
+        FAIL_BEFORE_REF_WRITE.with(|fail| fail.set(true));
+        assert!(install_schedule_ref(&sched, &d2).is_err());
+        assert_eq!(
+            read_schedule_ref_in(&loc, &sched).unwrap(),
+            Some(d1),
+            "cold view before warm lookup must still see D1 after pre-rename failure"
+        );
+        let writes_before = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
+        assert_eq!(resolved(&sched), d1);
+        assert_eq!(PERSIST_BLOB_CALLS.load(Ordering::Relaxed), writes_before);
+
+        // 2. Post-rename failure (e.g. failed dir sync after renaming D2 over D1): check cold
+        //    view FIRST (D2 is visible on disk), then verify warm lookup reconciles to D2 without
+        //    overwriting D2 back to D1, and a fresh cold lookup still sees D2.
         FAIL_AFTER_REF_WRITE.with(|fail| fail.set(true));
         assert!(install_schedule_ref(&sched, &d2).is_err());
+        assert_eq!(
+            read_schedule_ref_in(&loc, &sched).unwrap(),
+            Some(d2),
+            "cold view before warm lookup must see D2 once the rename succeeded"
+        );
+        let writes_before_warm = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
         let warm = resolved(&sched);
+        assert_eq!(warm, d2, "warm lookup must reconcile to visible D2");
+        assert_eq!(
+            PERSIST_BLOB_CALLS.load(Ordering::Relaxed),
+            writes_before_warm,
+            "warm lookup must not overwrite visible D2 back to D1"
+        );
         clear();
-        assert_eq!(warm, resolved(&sched));
+        assert_eq!(resolved(&sched), d2);
 
         clear();
         activate(prev);

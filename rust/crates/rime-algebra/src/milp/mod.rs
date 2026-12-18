@@ -111,6 +111,7 @@ pub struct VerdictTelemetry {
     pub solved: usize,
     pub refused: usize,
     pub unkeyable: usize,
+    pub write_failed: usize,
 }
 
 /// Result of reading one cached verdict entry.
@@ -121,10 +122,21 @@ pub enum VerdictLookup {
     Refused,
 }
 
+/// Typed outcome of attempting to persist one freshly solved verdict entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictWriteOutcome {
+    /// Persisted cleanly into the writable cache root.
+    Written,
+    /// No writable cache root configured (read-only cache).
+    Skipped,
+    /// Payload encoding or bounded framed write failed (valid solve result still stands).
+    Failed,
+}
+
 /// Pluggable content-addressed verdict cache (backed by `RIMEDER1` files on disk in production).
 pub trait VerdictCache {
     fn read(&self, key: &[u8; 32], width: usize) -> VerdictLookup;
-    fn write(&self, key: &[u8; 32], proposal: &MilpProposal);
+    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) -> VerdictWriteOutcome;
 }
 
 fn canonical_f64_bits(x: f64) -> u64 {
@@ -346,16 +358,19 @@ impl VerdictCache for DiskVerdictCache {
         VerdictLookup::Missing
     }
 
-    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
+    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) -> VerdictWriteOutcome {
         let Some(ref root) = self.writable_root else {
-            return;
+            return VerdictWriteOutcome::Skipped;
         };
         let Some(payload) = encode_verdict_payload(proposal) else {
-            return;
+            return VerdictWriteOutcome::Failed;
         };
         let rel = Path::new(VERDICTS_SUBDIR).join(verdict_entry_filename(key));
-        // Best-effort cache write: an unusable/symlinked or oversized verdict never aborts a solve.
-        let _ = store::write_bounded_framed_under(root, &rel, key, &payload, store::MAX_VERDICT_BYTES);
+        match store::write_bounded_framed_under(root, &rel, key, &payload, store::MAX_VERDICT_BYTES)
+        {
+            Ok(()) => VerdictWriteOutcome::Written,
+            Err(_) => VerdictWriteOutcome::Failed,
+        }
     }
 }
 
@@ -421,8 +436,10 @@ impl MilpSession {
                 oracle.solve(problem, options).map_err(map_milp_error)?
             };
             self.submit_solution(fresh.objective, &fresh.col_values, fresh.dual_bound)?;
-            if let Some((store, key)) = writeback {
-                store.write(&key, &fresh);
+            if let Some((store, key)) = writeback
+                && matches!(store.write(&key, &fresh), VerdictWriteOutcome::Failed)
+            {
+                telemetry.write_failed += 1;
             }
         }
         Ok(telemetry)
@@ -484,9 +501,13 @@ mod tests {
             }
         }
 
-        fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
-            if let Some(raw) = encode_verdict_payload(proposal) {
-                self.entries.borrow_mut().insert(*key, raw);
+        fn write(&self, key: &[u8; 32], proposal: &MilpProposal) -> VerdictWriteOutcome {
+            match encode_verdict_payload(proposal) {
+                Some(raw) => {
+                    self.entries.borrow_mut().insert(*key, raw);
+                    VerdictWriteOutcome::Written
+                }
+                None => VerdictWriteOutcome::Failed,
             }
         }
     }
@@ -828,5 +849,35 @@ mod tests {
             "infeasible oracle proposal must fail loudly"
         );
         assert_eq!(*bad_oracle.identity_calls.borrow(), 0);
+    }
+
+    #[test]
+    fn disk_verdict_cache_reports_write_failures_and_skips_readonly_without_failing_solve() {
+        let oracle = SmallExactOracle::new(false);
+
+        // Read-only cache (writable_root = None) skips persistence cleanly with write_failed == 0.
+        let ro_cache = DiskVerdictCache::new(None, Vec::new());
+        let mut s_ro = build_two_leaf_session();
+        let (res_ro, tel_ro) = s_ro
+            .solve_choices_with_oracle(&oracle, &[], Some(&ro_cache))
+            .expect("read-only disk cache solve must succeed");
+        assert!(tel_ro.solved >= 1);
+        assert_eq!(tel_ro.write_failed, 0);
+        assert!(res_ro.certified_global);
+
+        // Blocked writable root (`verdicts` is a regular file, so framed publish fails): the valid
+        // solve still succeeds, and telemetry reports every failed write loudly.
+        let dir = rime_fs::PrivateTempDir::new("rime_verdict_write_fail").expect("temp dir");
+        std::fs::write(dir.path().join(VERDICTS_SUBDIR), b"blocking file").expect("blocker");
+        let blocked_cache = DiskVerdictCache::new(Some(dir.path().to_path_buf()), Vec::new());
+        let mut s_blocked = build_two_leaf_session();
+        let (res_blocked, tel_blocked) = s_blocked
+            .solve_choices_with_oracle(&oracle, &[], Some(&blocked_cache))
+            .expect("blocked disk cache must not abort a valid solve");
+        assert_eq!(tel_blocked.solved, tel_ro.solved);
+        assert_eq!(tel_blocked.write_failed, tel_blocked.solved);
+        assert!(tel_blocked.write_failed >= 1);
+        assert_eq!(res_blocked.chosen_by_class, res_ro.chosen_by_class);
+        assert_eq!(res_blocked.total_cost, res_ro.total_cost);
     }
 }
