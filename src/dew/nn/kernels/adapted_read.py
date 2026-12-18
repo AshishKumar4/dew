@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 
 from . import gemm
+from .templates.gemm.hooks import ColumnLocal
 from .templates.hooks import Hook, Side
 
 
@@ -39,8 +40,12 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
              *(Side(shares[:, at], ("rows",)) for at in range(count)),
              *(() if coefficients is None else
                (Side(coefficients[:, at], ("groups", "columns")) for at in range(count))))
-    epilogue = Hook(functools.partial(_shift, starts=tuple(float(start) for start in starts),
-                                      stated=state is not None, scaled=coefficients is not None), sides)
+    # Each entry of the shift its sides' same entry's, its row's shares and its column's `c` (column- and
+    # row-local): read out a chunk of columns at a time, as narrow as its sides' live tiles ask
+    # (`hooks.read_out`), so a long loop's sources stay within a consumer's registers.
+    shift = functools.partial(_shift, starts=tuple(float(start) for start in starts),
+                              stated=state is not None, scaled=coefficients is not None)
+    epilogue = Hook(ColumnLocal(shift, rows_local=True), sides)
     out = jnp.float32 if state is None else state.dtype
     return gemm.gemm(low, matrices, sizes, epilogue=epilogue, out_dtype=out)
 
