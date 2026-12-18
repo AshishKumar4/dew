@@ -801,6 +801,11 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
 
     values = tuple(values)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
+    if adapted and _batch_rows(at, values[0]) is not None:
+        formed = tuple(_formed(value) for value in values)
+        state = values[-1].state if shifted else None
+        return _adapted_shift(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid,
+                              state=state)
     if not _is_partial(values[-1]) or adapted:
         formed = tuple(_formed(value) for value in values)
         departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
@@ -860,6 +865,66 @@ def source_scores(values, at, tables: ReadTables, *, norm_eps: float, scaled: bo
     return scores if valid is None else jnp.where(valid > 0, scores, -jnp.inf)
 
 
+def _formed_shares(values, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
+                   valid: jax.Array | None) -> jax.Array:
+    """Each source's share of an anchored read of whole sources `values` `[..., n]`, in at least float32:
+    their scores' (`source_scores`) softmax, a read of no bias's, else `n` times it (each exponent over
+    their mean, over the sources `valid` reads where given), less their stopped maximum."""
+    wide = at_least_fp32(values[0].dtype)
+    scores = source_scores(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
+    shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
+    if tables.bias is None:
+        return shares / jnp.sum(shares, axis=-1, keepdims=True)
+    if valid is None:
+        return shares / jnp.mean(shares, axis=-1, keepdims=True)
+    read = jnp.sum(valid.astype(wide))
+    return shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
+
+
+def _batch_rows(at, value) -> int | None:
+    """The batch rows an adapted read's time rows `at` weigh alike, each its tokens' (`TimeReads`: `[B, 1,
+    rows]`, or a scalar time's `[rows]`, one), as its one product's groups take them (`_adapted_shift`);
+    None where they weigh each token its own (`[B, S, rows]`), which XLA's arithmetic reads."""
+    weights = jnp.shape(at)
+    if len(weights) == 1:
+        return 1
+    if any(extent != 1 for extent in weights[1:-1]) or value.shape[0] != weights[0]:
+        return None
+    return weights[0]
+
+
+def _adapted_shift(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
+                   valid: jax.Array | None, state: jax.Array | None) -> jax.Array:
+    """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`,
+    row 17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
+    (`_formed_shares`), then the second product, its epilogue forming the departure and the state's shift
+    (`state`, None for the departure alone in fp32) from the sources, shares and each batch row's `c_s = ω_s
+    + at @ bias_s`, rounded once: no fp32 departure or second product's output written."""
+    from .kernels.adapted_read import shifted as adapted_shifted
+    from .pass_rules import over_streams
+
+    wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
+    shape, width = values[0].shape, values[0].shape[-1]
+    shares = _formed_shares(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
+    stream = sum(jnp.asarray(start, wide) * value.astype(wide) for value, start in zip(values, starts,
+                                                                                       strict=True))
+    low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
+                          dtype=compute)
+    low = (low * over_streams(at, values[0].ndim).astype(wide)[..., None]).astype(compute)
+    rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
+    coefficients = None
+    if tables.bias is not None:
+        weights = jnp.reshape(jnp.asarray(at, wide), (-1, rows))
+        coefficients = (jnp.einsum('ar,rnd->and', weights, tables.bias.astype(wide))
+                        + jnp.asarray(starts, wide)[None, :, None])
+    held = None if state is None else state.reshape(-1, width)
+    shifted = adapted_shifted(tuple(value.reshape(-1, width) for value in values),
+                              shares.reshape(-1, len(values)), low.reshape(-1, rows * rank),
+                              tables.adapter_b.reshape(rows * rank, width), starts=tuple(starts),
+                              coefficients=coefficients, state=held)
+    return shifted.reshape(shape)
+
+
 def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
                       valid: jax.Array | None = None) -> jax.Array:
     """`anchored_departure` of whole sources `values` in XLA's arithmetic: each source's score
@@ -867,16 +932,8 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
-    scores = source_scores(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
+    shares = _formed_shares(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
     at = over_streams(at, values[0].ndim).astype(wide)
-    shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
-    if tables.bias is None:
-        shares = shares / jnp.sum(shares, axis=-1, keepdims=True)
-    elif valid is None:
-        shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
-    else:
-        read = jnp.sum(valid.astype(wide))
-        shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed = jnp.zeros(values[0].shape, wide)
     # The stream the starts weigh, which the adapters read, summed in the same pass over the sources.
