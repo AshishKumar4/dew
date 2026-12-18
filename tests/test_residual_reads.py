@@ -987,15 +987,16 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
 @pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
 @pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
 def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset):
-    """An adapted anchored read (`anchored_departure` with low-rank adapters) whose time rows weigh each batch
-    row alike (`[B, 1, rows]`), shifting the stream `state` it departs from, its last source that stream's
-    partial offset (`Partial`, a later layer's read) or its sources whole beside it (a first layer's,
-    `DepthAttention.shifted`), its starts operands as a scan's layer row is (traced): one launch of an sm90's
-    template (interpreted), the adapters' second product grouped by batch row, its epilogue reading the
-    state, the sources, their shares, starts and each batch row's `c_s` (`kernels.adapted_read`, row 17674),
-    no wide departure written; its shifted stream, its departure alone (no `state`) and their gradients of
-    the sources and tables as exact as XLA's arithmetic of the same read gives them (`_formed_departure`
-    plus the state; check 1, against it in float64), over 37 tokens a batch row (no whole 128-row tile)."""
+    """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream `state`
+    it departs from, its last source that stream's partial offset (a later layer's read) or its sources whole
+    beside it (a first layer's), its starts operands as a scan's layer row is (traced), on an sm90 with both
+    its seams interpreted as they run there: its shares and normalized stream one row walk
+    (`mixed_sources.adapter_inputs`), its adapters' second product one launch of the template, grouped by
+    batch row, its epilogue reading the state, the sources and each one's row and column weights
+    (`kernels.adapted_read`), no wide departure written; its shifted stream, its departure alone (no
+    `state`) and their gradients of the sources and tables as exact as XLA's arithmetic of the same read
+    gives them (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch
+    row (no whole 128-row tile)."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
@@ -1017,12 +1018,17 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
         cotangent = rng.standard_normal((batch, tokens, width)).astype(np.float32)
         return streams, starts, at, queries, bias, *adapters, cotangent
 
-    def read(sources, starts, at, tables, state):
-        return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, state=state)
+    def formed(streams):
+        *values, state, last = streams
+        sources = (*values, Partial(state, last) if offset else last)
+        return tuple(attention_residuals._formed(each) for each in sources), state
 
-    def apart(sources, starts, at, tables, state):
-        formed = tuple(attention_residuals._formed(each) for each in sources)
-        departure = attention_residuals._formed_departure(formed, starts, at, tables, norm_eps=1e-6)
+    def read(sources, state, starts, at, tables):
+        return attention_residuals._adapted_shift(sources, at, state, starts, tables, None, norm_eps=1e-6,
+                                                  scaled=True, interpret=True)
+
+    def apart(sources, state, starts, at, tables):
+        departure = attention_residuals._formed_departure(sources, starts, at, tables, norm_eps=1e-6)
         return departure if state is None else (state.astype(departure.dtype) + departure).astype(state.dtype)
 
     def stepped(fn):
@@ -1030,9 +1036,8 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
         tables, `fn` the read (`read`, `apart`)."""
         def step(streams, starts, at, queries, bias, adapter_a, adapter_b, cotangent):
             def departed(streams, tables, shifted=False):
-                *values, state, last = streams
-                sources = (*values, Partial(state, last) if offset else last)
-                return fn(sources, starts, at, tables, state if shifted else None)
+                sources, state = formed(streams)
+                return fn(sources, state if shifted else None, starts, at, tables)
 
             tables = ReadTables(queries, None if mixture else bias, adapter_a, adapter_b)
             departure, pull = jax.vjp(departed, streams, tables)
@@ -1040,7 +1045,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
         return step
 
     def interpreted(*drawn):
-        """The read with its template's launches an sm90's, interpreted: its forward's and its reverse's."""
+        """The read with its seams an sm90's, interpreted: its forward's and its reverse's."""
         with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
             return stepped(read)(*drawn)
 
@@ -1049,8 +1054,8 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     hooked = [each.arguments.arguments["epilogue_operands"] for each in launched
               if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
               is not None]
-    # The shifted read's one launch and the departure's, and nothing of either formed apart.
-    # Each source's tile and its row's weight, and an anchored read's row's scale and batch row's columns.
+    # The shifted read's one launch and the departure's: each source's tile and its row's weight, and an
+    # anchored read's row's scale and batch row's columns, beside the shifted read's state.
     assert sorted(map(len, hooked)) == [(4 - 2 * mixture) * count + shifted for shifted in (False, True)], (
         launched)
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",

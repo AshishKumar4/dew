@@ -904,14 +904,15 @@ def _batch_rows(at, value) -> int | None:
 
 
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
-                   valid: jax.Array | None, *, norm_eps: float, scaled: bool) -> jax.Array:
+                   valid: jax.Array | None, *, norm_eps: float, scaled: bool, interpret=None) -> jax.Array:
     """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`,
     row 17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
     (`mixed_sources.adapter_inputs`, `_adapted_low`), then the second product, its epilogue forming the
     departure and the
     state's shift (`state`, None for the departure alone in the read's wide dtype) from the sources and each
     one's weight, `share_s·β_s + ω_s·(share_s - 1)` (`β_s = at @ bias_s` each batch row's), a mixture's
-    `share_s - ω_s`, rounded once: no wide departure or second product's output written."""
+    `share_s - ω_s`, rounded once: no wide departure or second product's output written. `interpret`, its
+    row walk and its product interpreted in a CPU process as the GPU it emulates (their own seams)."""
     from .kernels import mixed_sources
     from .kernels.adapted_read import shifted as adapted_shifted
 
@@ -922,7 +923,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     # arithmetic of the same (`mixed_sources.adapter_inputs`), then the adapters' first product.
     shares, normed = mixed_sources.adapter_inputs(
         values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(values[0]))
+        norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(values[0]), interpret=interpret)
     low = _adapted_low(normed, at, tables, values[0]).astype(compute)
     rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
     shares, starts = shares.reshape(-1, len(values)), jnp.asarray(starts, wide)
@@ -936,7 +937,8 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     held = None if state is None else state.reshape(-1, width)
     shifted = adapted_shifted(tuple(value.reshape(-1, width) for value in values), rowed,
                               low.reshape(-1, rows * rank), tables.adapter_b.reshape(rows * rank, width),
-                              scales=scales, columns=columns, state=held)
+                              scales=scales, columns=columns, state=held,
+                              interpret_on_cpu=interpret is not None)
     return shifted.reshape(shape)
 
 

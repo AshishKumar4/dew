@@ -25,14 +25,15 @@ from .templates.hooks import Hook, Side
 
 
 def shifted(sources: tuple, rowed: jax.Array, low: jax.Array, matrix: jax.Array, *, scales: jax.Array | None,
-            columns: jax.Array | None, state: jax.Array | None) -> jax.Array:
+            columns: jax.Array | None, state: jax.Array | None, interpret_on_cpu: bool = False) -> jax.Array:
     """The adapted read's shift over `tokens` rows: `low` `[tokens, r·k]` (the adapters' first product times
     its time rows, in the compute dtype) times `matrix` `[r·k, width]` (the second projection), its epilogue
     adding `Σ_s (scales_s·columns_s + rowed_s)·v_s` (`sources` each `[tokens, width]`; `rowed` `[tokens, n]`
     and `scales` `[tokens, n]` a row's values in the read's wide dtype, at least fp32; `columns` `[groups, n,
     width]` a group's, each group a batch row's tokens, equal in count; `scales` and `columns` None, a
     mixture's weights a row's alone) and `state` `[tokens, width]`, summed in the wide dtype and rounded once
-    to the state's; without a state the departure in the wide dtype."""
+    to the state's; without a state the departure in the wide dtype. `interpret_on_cpu`, its launch
+    interpreted in a CPU process as the GPU it emulates (`gemm.gemm`'s)."""
     tokens = sources[0].shape[0]
     wide = rowed.dtype
     groups = 1 if columns is None else columns.shape[0]
@@ -51,7 +52,8 @@ def shifted(sources: tuple, rowed: jax.Array, low: jax.Array, matrix: jax.Array,
     shift = functools.partial(_shift, count=count, stated=state is not None, mixed=columns is None)
     epilogue = Hook(ColumnLocal(shift, rows_local=True), sides)
     out_dtype = wide if state is None else state.dtype
-    return gemm.gemm(low, matrices, sizes, epilogue=epilogue, out_dtype=out_dtype)
+    return gemm.gemm(low, matrices, sizes, epilogue=epilogue, out_dtype=out_dtype,
+                     interpret_on_cpu=interpret_on_cpu)
 
 
 def _shift(acc: jax.Array, *sides: jax.Array, count: int, stated: bool, mixed: bool) -> jax.Array:
