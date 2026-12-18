@@ -344,7 +344,8 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
                          "partial offset", scaled=8e-3)
 
 
-def _anchored_launches(sources: int, shared: bool, width: int = WIDTH) -> list[tuple[str, object, str]]:
+def _anchored_launches(sources: int, shared: bool, width: int = WIDTH
+                       ) -> list[tuple[str, assembled.Binary, str]]:
     """An anchored read's forward and its reverse over `sources` 64 bf16 rows of `width` compiled for a
     compile-only B300 (its every row's weights where `shared`): each launch's name, binary and SASS."""
     from dew.nn.kernels.templates import sass
