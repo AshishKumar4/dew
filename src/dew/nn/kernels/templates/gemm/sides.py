@@ -31,7 +31,9 @@ def split(sides: tuple[Side, ...], hook: str,
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
-    axis; an epilogue's `runs` its runs' axis between its rows and its columns (`axes.RUNS`)."""
+    axis but an epilogue's scalar a group (`groups` alone: its tile's group's value, staged as one, over the
+    tile's rows, `axes.by_rows`); an epilogue's `runs` its runs' axis between its rows and its columns
+    (`axes.RUNS`)."""
     groups = 1 if group_sizes is None else group_sizes.shape[0]
     arrays, axes_of = [], []
     for side in sides:
@@ -40,7 +42,9 @@ def split(sides: tuple[Side, ...], hook: str,
             raise ValueError(f"a side operand's runs lie between an epilogue's rows and columns "
                              f"('rows', {RUNS!r}, 'columns'), not {hook} axes {axes}")
         named = [axis for axis in axes if axis not in (None, GROUPS, RUNS)]
-        if (len(axes) != array.ndim or not named or any(axis not in LAUNCH_AXES[hook] for axis in named)
+        scalar = hook == 'epilogue' and axes == (GROUPS,)
+        if (len(axes) != array.ndim or not (named or scalar)
+                or any(axis not in LAUNCH_AXES[hook] for axis in named)
                 or any(extent != 1 for axis, extent in zip(axes, array.shape, strict=True) if axis is None)):
             raise ValueError(f"a {hook} side operand of shape {array.shape} does not take axes {axes}: one "
                              f"per dimension, each one of {LAUNCH_AXES[hook]}, {GROUPS!r} beside one, or "

@@ -812,8 +812,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     if adapted and _batch_rows(at, values[0]) is not None:
         formed = tuple(_formed(value) for value in values)
-        return _adapted_shift(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid,
-                              state=state)
+        read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled)
+        return _rows_per_shard(read, formed, jnp.asarray(at), state, jnp.asarray(starts), tables, valid)
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted:
         formed = tuple(_formed(value) for value in values)
@@ -902,8 +902,32 @@ def _batch_rows(at, value) -> int | None:
     return weights[0]
 
 
-def _adapted_shift(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
-                   valid: jax.Array | None, state: jax.Array | None) -> jax.Array:
+def _rows_per_shard(read, values, at, state, *replicated):
+    """`read(values, at, state, *replicated)` (`_adapted_shift`'s) on each shard's whole rows where an
+    automatic mesh axis splits them (`sharding.manual_map`), as a mixed read's own (`mixed_sources`): the
+    sources and the state placed as the first source's rows (`norm_swiglu.whole_rows`: a split of its features
+    moved onto them, or gathered), the time rows as those rows where they hold a row's own, so each shard's
+    product groups its own batch rows; the starts, tables and mask whole on every shard (their gradients
+    summed over the shards, the map's transpose); the result placed back as the sources were given."""
+    from .kernels.norm_swiglu import whole_rows
+    from .sharding import automatic_axes, explicit_spec, manual_map
+
+    if not automatic_axes():
+        return read(values, at, state, *replicated)
+    given = explicit_spec(values[0])
+    first, lead, _ = whole_rows(values[0], residual_axes(values[0]), 1)
+    place = jax.sharding.PartitionSpec
+    rowed = place(*lead, None)
+    weighed = place() if at.ndim == 1 else place(*(
+        entry if extent == first.shape[axis] else None
+        for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
+    mapped = manual_map(read, (rowed, weighed, rowed, *(place(),) * len(replicated)), rowed)(
+        (first, *values[1:]), at, state, *replicated)
+    return mapped if given is None else jax.sharding.reshard(mapped, given)
+
+
+def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
+                   valid: jax.Array | None, *, norm_eps: float, scaled: bool) -> jax.Array:
     """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`,
     row 17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
     (`_formed_shares`, `_adapters_low`), then the second product, its epilogue forming the departure and the

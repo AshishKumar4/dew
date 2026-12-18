@@ -1085,6 +1085,35 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
     assert shifts, launched
 
 
+@pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
+def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
+    """An adapted residual-read loop's step (`ResidualReads(adapter_rank=4)`, its time rows a batch row's),
+    lowered for H100s with the template named, on one device and on an automatic data axis splitting its
+    rows: each read's shift is its adapters' second product's launch on its shard's own rows, its batch rows
+    its groups (`attention_residuals._rows_per_shard`, as a mixed read's own), forward and reverse (row
+    17674), not XLA's program of the whole rows."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=4)
+    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128)
+    tokens = ids(length=16)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
+                                                                 PartitionSpec("data")), frozenset())
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launched):
+        lowered_for(_stepped(looped), specs, "sm90", placed)
+    shifts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+              and each.arguments.arguments["hooks"].epilogue is not None
+              and each.arguments.arguments["tokens"].shape[0] == tokens.size // rows]
+    assert shifts, launched
+
+
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
                          ids=["scaled", "unscaled", "unscaled mixture"])
 def test_an_anchored_departure_reads_its_formula(scaled, mixture):

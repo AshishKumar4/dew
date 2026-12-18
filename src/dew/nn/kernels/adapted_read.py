@@ -37,13 +37,13 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
     sizes = jnp.full((groups,), tokens // groups, jnp.int32)
     matrices = jnp.broadcast_to(matrix.astype(low.dtype), (groups, *matrix.shape))
     count = len(sources)
-    # Each source's weight a value of each row (every row's alike): an operand, never a constant, so a scan's
-    # layer row reads it (as `mixed_sources` reads its starts), its row's one register beside its share.
-    weighed = jnp.broadcast_to(jnp.asarray(starts, wide), (tokens, count))
+    # Each source's weight a value of each group (every group's alike), one scalar a tile stages: an operand,
+    # never a constant, so a scan's layer row reads it (as `mixed_sources` reads its starts).
+    weighed = jnp.broadcast_to(jnp.asarray(starts, wide), (groups, count))
     sides = (*(() if state is None else (Side(state, ("rows", "columns")),)),
              *(Side(source, ("rows", "columns")) for source in sources),
              *(Side(shares[:, at], ("rows",)) for at in range(count)),
-             *(Side(weighed[:, at], ("rows",)) for at in range(count)),
+             *(Side(weighed[:, at], ("groups",)) for at in range(count)),
              *(() if coefficients is None else
                (Side(coefficients[:, at], ("groups", "columns")) for at in range(count))))
     # Each entry of the shift its sides' same entry's, its row's shares and its column's `c` (column- and
