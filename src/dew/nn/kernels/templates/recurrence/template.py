@@ -487,7 +487,7 @@ def _waves(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     two."""
     if target.multiprocessors is None:
         return 1
-    return -(-states.programs // (target.multiprocessors * max(states.resident, 1)))
+    return -(-states.walked // (target.multiprocessors * max(states.resident, 1)))
 
 
 def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget, steps: int) -> bool:
@@ -1317,7 +1317,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """The walk's value blocks at `tiles`, its launch's grid as planned (`_states`): a block of each laid
         sequence and head, `tiles.walkers` of them a program, a forward's values padded as it pads them;
         a forked call's sequences its rows, each walking its documents in turn (`forked_table`)."""
-        return self._states(ba, tiles, target, training=training).programs * tiles.walkers
+        return self._states(ba, tiles, target, training=training).walked * tiles.walkers
 
     def _one_wave(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
                   target: targets.GpuTarget, *, training: bool = False) -> bool:

@@ -1194,9 +1194,18 @@ class Launch:
     walks_roles: bool = False
     """Whether its program runs its own roles (`sequence_walk`: the states and reverse walks), its producer
     lowered where it walks to its call's cap for it (`Call.producer`)."""
+    walks: int | None = None
+    """The sequence-and-tile pairs its programs take in turn where they loop (`walk_lanes`), as its plan
+    counts them; None where a program walks its own pair (`walked`)."""
     scope: resources.Scope = dataclasses.field(kw_only=True, compare=False)
     """Its allocations at its depth (`shared_allocation`'s scope, whose bytes `shared` counts): its walked
     and once streams as staged, each at its swizzle."""
+
+    @property
+    def walked(self) -> int:
+        """Its walks as its plan counts them (`walks`), its programs' where a program walks its own: the
+        work its waves count (`template._waves`), however few programs loop over it."""
+        return self.programs if self.walks is None else self.walks
 
     def deepened(self, stages: int, target: targets.GpuTarget) -> "Launch":
         """This launch as a trace at tiles `stages` deep on `target` records it: its plan at that depth
@@ -1467,6 +1476,8 @@ class Laid(NamedTuple):
     """The grid axes it claims its tiles along as it runs (`Call.claimed`), none for most launches."""
     producer: int | None
     """The registers its producer lowers to (`Call.producers`, a claimer's `CLAIMING_REGISTERS` up)."""
+    walks: int | None = None
+    """A looping walk's pairs as its plan counts them (`Launch.walks`, `walk_lanes`)."""
 
     def holds(self, family: mosaic.Family) -> bool:
         """Whether a multiprocessor holds a program of it and a consumer thread its stated registers."""
@@ -1604,7 +1615,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                                 after_walks=after_walks, persistent=persistent, grid_names=grid_names)
     assert laid.claimed == (call.claimed(grid_names) if persistent else ()), "laid along its own grid's axes"
     (found, programs, planning, registers, allocations, scope, staging, landing, after_walks, claimed,
-     producer) = laid
+     producer, walks) = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
@@ -1619,7 +1630,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         scoped = scope(stages)
         record = Launch(name, programs, threads, resources.shared_bytes(family, scoped), registers, stages,
                         stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=scoped)
+                        planning if ringed else None, consumers * reducing, block, walks_roles, walks,
+                        scope=scoped)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a
@@ -2286,7 +2298,11 @@ def walk_lanes(call: Call, name: str, held: Held, tiles: dict[str, int], sequenc
         # Its plan its residency's alone, whatever its grid.
         wave = cost.wave(call.target.multiprocessors or None, laid.plan.programs if laid.plan else 1)
         if sequences * count > wave:
-            return {"sequences": wave}, laid._replace(programs=wave), wave
+            # Its pairs as its plan counts them (`Launch.walks`): every laid sequence's where each is live
+            # (`Call.walks_live`), else as many whole sequences' as fill a wave and at least one's, a packed
+            # row's live documents, which no plan counts.
+            planned = sequences if call.walks_live else max(1, min(sequences, wave // count))
+            return {"sequences": wave}, laid._replace(programs=wave, walks=planned * count), wave
     return {"sequences": sequences, **tiles}, laid._replace(programs=sequences * count), None
 
 
