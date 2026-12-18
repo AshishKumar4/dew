@@ -76,8 +76,8 @@ from dew.layout import (
     token_layout,
     token_positions,
 )
-from dew.nn.backbones.loop_stopping import never_exiting
 from dew.nn.backbones.loop_gathering import query_weights
+from dew.nn.backbones.loop_stopping import never_exiting
 from dew.nn.backbones.looping import exit_objective
 from dew.nn.continuum import feedforward_levels
 from dew.nn.cross_attention import crosses_alone
