@@ -1081,9 +1081,14 @@ class Checkpoints:
         write_atomically(path, json.dumps(dict(pending), sort_keys=True))
 
     def memory_timing(self, step: int) -> str:
-        """The timing step `step`'s looped memory ran at (`stored_memory_timing`), read off its persistent
-        directory, or off the local replica a process holding it read where a process lost its own
-        (`_from_holder`)."""
+        """The timing step `step`'s looped memory ran at: as its inference declaration states it, a step this
+        Dew saved (`stated_memory_timing`, its declaration as written: no read of it asks this back), else as
+        its tables' names say (`stored_memory_timing`), read off its persistent directory, or off the local
+        replica a process holding it read where a process lost its own (`_from_holder`)."""
+        from dew.inference.tasks import stated_memory_timing
+
+        if (stated := stated_memory_timing(saved_under(self, step, "artifact"))) is not None:
+            return stated
         local = step == self._local_latest()
         recovery = self._recovering(step) if local else None
 

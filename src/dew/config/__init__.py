@@ -648,6 +648,27 @@ def _unset_default(owner: "RunConfig | DataclassInstance | type[DataclassInstanc
     return None if stated else kinds[0]()
 
 
+def _rebased[T](current: T, untimed: T, timed: T) -> T:
+    """`current` with each leaf where `timed` differs from `untimed` (a saved record read without a field it
+    predates and with it stated) taking `timed`'s, where `current` still holds `untimed`'s there: dataclasses
+    and tuples of one shape walked field by field, so an override of another leaf of the same field (an
+    execution option of the model) leaves the stated one to it, and a leaf `current` states otherwise is
+    kept (`RunConfig._timed_as`, row 17554's review)."""
+    if untimed == timed:
+        return current
+    if (dataclasses.is_dataclass(current) and not isinstance(current, type)
+            and type(current) is type(untimed) is type(timed)):
+        return dataclasses.replace(current, **{
+            field.name: _rebased(getattr(current, field.name), getattr(untimed, field.name),
+                                 getattr(timed, field.name))
+            for field in dataclasses.fields(current) if field.init
+            and getattr(untimed, field.name) != getattr(timed, field.name)})
+    if isinstance(current, tuple) and type(current) is type(untimed) is type(timed) and (
+            len(current) == len(untimed) == len(timed)):
+        return type(current)(_rebased(*leaves) for leaves in zip(current, untimed, timed, strict=True))
+    return timed if current == untimed else current
+
+
 def _placed(config: "RunConfig | DataclassInstance", path: str, record: Mapping[str, JSON] | None = None
             ) -> tuple[list[str], dict[str, JSON]]:
     """The keys of `path`'s value in `config`'s record, and the record of the default each unset optional
@@ -907,7 +928,8 @@ class RunConfig:
         # record, its chains' too, strict within a saved run's reading (`_records.reading_saved`).
         with _records.reading_saved(saved=False):
             chains = _overridden({name: getattr(self, name) for name in CHAINS}, chained)
-            return dataclasses.replace(type(self).from_dict(record), **chains)
+            # The saved record a resume still times (`_untimed`) carried over, as no record holds it.
+            return dataclasses.replace(type(self).from_dict(record), _untimed=self._untimed, **chains)
 
     def save(self, directory: str) -> str:
         """Write this config as `run.json` in `directory` and return the path.
@@ -1228,20 +1250,18 @@ class RunConfig:
 
     def _timed_as(self, read: ResumeRead) -> Self:
         """This run, read from a saved record stating memory lanes of no timing no committed step beside it
-        said (`_untimed`, `load`: its step a local copy alone), each field it still holds as that record reads
-        (its model's loop, its own loop over a pretrained decoder) stating the timing the step its resume
-        selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`, row 17554); a field it
-        states otherwise kept, as a run built stating its own timing is."""
+        said (`_untimed`, `load`: its step a local copy alone), each timing it still holds as that record
+        reads (its model's loop's, its own loop's over a pretrained decoder) stating the one the step its
+        resume selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`, row 17554),
+        whatever else of the field an override changed (`_rebased`); a timing it states otherwise kept, as a
+        run built stating its own is."""
         from dew.inference.tasks import with_record_memory_timing
 
         if self._untimed is None or (timing := read.memory_timing()) is None:
             return self
         untimed, timed = (type(self)._from_saved(_records.record(fields, "saved run"))
                           for fields in (self._untimed, with_record_memory_timing(self._untimed, timing)))
-        changed = {field.name: getattr(timed, field.name) for field in dataclasses.fields(self)
-                   if getattr(timed, field.name) != getattr(untimed, field.name)
-                   and getattr(self, field.name) == getattr(untimed, field.name)}
-        return dataclasses.replace(self, _untimed=None, **changed)
+        return dataclasses.replace(_rebased(self, untimed, timed), _untimed=None)
 
     def _defaulted_as(self, recorded: Self) -> Self:
         """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the

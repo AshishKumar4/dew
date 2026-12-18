@@ -1226,11 +1226,11 @@ _RESIDUAL_READS = "dew.nn.pass_rules:ResidualReads"
 """A residual-read rule's import path, as a loop's record names it (`Loop.rule`, a union's member)."""
 
 
-def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
+def _memory_rule(held: dict[str, JSON]) -> dict[str, JSON] | None:
     """The fields of the residual-read rule `held` records (`dew.nn.pass_rules.ResidualReads`), by its class
     record or by its fields alone (every record of one holds its block size, its reads and the previous
-    estimate's weight, which no messaged loop's `CrossPass` holds), where its memory lanes
-    (`memory_lanes` past zero) state no `memory_timing`; None for any other mapping."""
+    estimate's weight, which no messaged loop's `CrossPass` holds), where it reads memory lanes
+    (`memory_lanes` past zero); None for any other mapping."""
     from dew.registry import class_record
 
     named, inner = class_record(held), held.get("fields")
@@ -1241,22 +1241,43 @@ def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
     if fields is None:
         return None
     lanes = fields.get("memory_lanes", 0)
-    if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1 or "memory_timing" in fields:
-        return None
-    return fields
+    return None if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1 else fields
+
+
+def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
+    """The fields of the residual-read rule of memory lanes `held` records (`_memory_rule`) where they state
+    no `memory_timing`; None for any other mapping."""
+    fields = _memory_rule(held)
+    return None if fields is None or "memory_timing" in fields else fields
+
+
+def _memory_rules(value: JSON) -> Iterator[dict[str, JSON]]:
+    """The fields of each residual-read rule of memory lanes in `value` (a saved record's JSON), at any depth
+    (`_memory_rule`), in order, read where they lie: nothing copied."""
+    if isinstance(value, list):
+        for entry in value:
+            yield from _memory_rules(entry)
+    elif isinstance(value, dict):
+        if (fields := _memory_rule(value)) is not None:
+            yield fields
+        for entry in value.values():
+            yield from _memory_rules(entry)
 
 
 def _untimed_rules(value: JSON) -> Iterator[dict[str, JSON]]:
-    """The fields of each residual-read rule of memory lanes stating no timing in `value` (a saved record's
-    JSON), at any depth (`_untimed_memory`), in order, read where they lie: nothing copied."""
-    if isinstance(value, list):
-        for entry in value:
-            yield from _untimed_rules(entry)
-    elif isinstance(value, dict):
-        if (fields := _untimed_memory(value)) is not None:
-            yield fields
-        for entry in value.values():
-            yield from _untimed_rules(entry)
+    """The fields of each residual-read rule of memory lanes in `value` stating no timing
+    (`_memory_rules`)."""
+    return (fields for fields in _memory_rules(value) if "memory_timing" not in fields)
+
+
+def stated_memory_timing(value: JSON) -> str | None:
+    """The timing the first residual-read rule of memory lanes in `value` (a saved record's JSON, a step's
+    inference declaration) states, None where none states one (a record before row 17554's): what a step
+    this Dew saved says of its memory's timing before its tables' names are read (`Checkpoints.memory_timing`,
+    row 17554's review: a writer resumed and saved under its modern names read as a reader)."""
+    timing = next((fields["memory_timing"] for fields in _memory_rules(value) if "memory_timing" in fields),
+                  None)
+    return timing if isinstance(timing, str) else None
 
 
 def _memory_timed(value: JSON, timing: str) -> JSON:

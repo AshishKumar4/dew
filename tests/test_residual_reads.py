@@ -756,11 +756,12 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     resume as `dew train run.json` reads it, whose next Muon step is bit for bit the step of the run trained
     on without a stop. A run whose step is its local copy alone (its persistent save never landed), its loop
     its model's or its own over a pretrained decoder, holds its record's timing unresolved until its resume
-    reads it off the local step it selects (`RunConfig._timed_as`), and a run stating the other timing is
-    refused its step. Row 17554: such a run read as the reader's, so a writer's resumed under another
-    recurrence and served another model, a `run.json` loaded by its file read its loop at the reader's
-    timing while its resume read the writer's, and a fit compared a declaration stating no timing and
-    resumed under any."""
+    reads it off the local step it selects (`RunConfig._timed_as`), through an override of the run too, and a
+    run stating the other timing is refused its step; a step the fit then saved beside the record is read at
+    the timing its declaration states. Row 17554: such a run read as the reader's, so a writer's resumed
+    under another recurrence and served another model, a `run.json` loaded by its file read its loop at the
+    reader's timing while its resume read the writer's, and a fit compared a declaration stating no timing
+    and resumed under any."""
     from dew._cli.main import run_named
     from dew.checkpoints import Checkpoints
     from dew.config.lm import LMRunConfig
@@ -776,7 +777,9 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
         _assert_served_and_fit_at(configured, directory, first, timing)
         with Checkpoints(str(directory)) as checkpoints:
             assert checkpoints.memory_timing(1) == timing
-    resumed = dataclasses.replace(named, trainer=dataclasses.replace(named.trainer, steps=2)).run()
+        # The copy the fit continued saved its step under the timing's own names, its record as it was.
+        assert _timings(LMRunConfig.load(str(directory.parent / "copied")).record()) == {timing}
+    resumed = named.override({"trainer.steps": 2}).run()
     straight = configured(timing, "straight", 2).run()
     assert int(resumed.step) == int(straight.step) == 2
     for tree in ("variables", "opt_state"):
